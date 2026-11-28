@@ -129,7 +129,7 @@ class RetainedStepExecution:
         self._stop = threading.Event()
         self._admissions: list[AdmissionReference] = []
         self._handles: list[AssignmentHandle] = []
-        self._unit_decisions = threading.RLock()
+        self._unit_decisions: dict[AssignmentAttempt, threading.RLock] = {}
         self._cancelled_units: dict[AssignmentAttempt, CancellationAcknowledgement] = {}
         self._worker_owners: list[WorkerOwner] = []
         self._future: Future[StepResult] | None = None
@@ -289,7 +289,7 @@ class RetainedStepExecution:
                 CancellationStatus.REJECTED,
                 "This owner has no handle for the selected unit",
             )
-        with self._unit_decisions:
+        with self._unit_decisions[attempt]:
             prior = self._cancelled_units.get(attempt)
             if prior and prior.status in {
                 CancellationStatus.UNKNOWN,
@@ -560,6 +560,8 @@ class RetainedStepExecution:
     ) -> None:
         with self._lock:
             self._handles.extend(handles)
+            for handle in handles:
+                self._unit_decisions.setdefault(handle.attempt, threading.RLock())
             for owner in (
                 *owners,
                 *(handle.worker_owner for handle in handles),
@@ -578,7 +580,7 @@ class RetainedStepExecution:
             self._closure_unknown = True
             raise
         except (AssignmentExecutionError, CancelledError) as error:
-            with self._unit_decisions:
+            with self._unit_decisions[handle.attempt]:
                 if (
                     isinstance(error, CancelledError)
                     and handle.attempt in self._cancelled_units
@@ -609,7 +611,7 @@ class RetainedStepExecution:
         if receipt.delivery.attempt != handle.attempt:
             msg = "Runner returned a delivery for another assignment attempt"
             raise ValueError(msg)
-        with self._unit_decisions:
+        with self._unit_decisions[handle.attempt]:
             state = self.tracker.committer.journal.state(handle.attempt.assignment)
             if state is not None and state.cancelled and state.winner is None:
                 failures[handle.attempt.assignment.unit_index] = StepUnitFailure(

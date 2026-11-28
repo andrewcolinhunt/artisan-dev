@@ -384,6 +384,45 @@ def test_unit_with_unconfirmed_stop_rejects_late_result_and_keeps_uncertainty(
     assert sibling.winner is not None
 
 
+def test_slow_sibling_acceptance_does_not_block_targeted_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execution = _execution(
+        tmp_path,
+        PredictMeasure,
+        {"structure": [structure(0), structure(1)]},
+        batch=BatchStrategy(units_per_worker=2),
+    )
+    writing, release = threading.Event(), threading.Event()
+    committer = execution.tracker.committer
+    original = committer.accept
+
+    def accept(
+        receipt: SealedDelivery, *, preserve_staging: bool = False
+    ) -> RetainedCommitPlan:
+        writing.set()
+        assert release.wait(15)
+        return original(receipt, preserve_staging=preserve_staging)
+
+    monkeypatch.setattr(committer, "accept", accept)
+    with ThreadPoolExecutor() as pool:
+        step = execution.submit(pool)
+        try:
+            assert writing.wait(15)
+            _, second = _wait_for_dispatched_pair(execution)
+            outcome = pool.submit(execution.cancel_unit, second.attempt).result(
+                timeout=5
+            )
+            assert outcome.status in {
+                CancellationStatus.CONFIRMED,
+                CancellationStatus.UNKNOWN,
+            }
+        finally:
+            release.set()
+        result = step.result(timeout=30)
+    assert result.succeeded_count == 1
+
+
 def test_pack_slot_waits_for_every_member_and_preserves_unit_order(
     tmp_path: Path,
 ) -> None:
