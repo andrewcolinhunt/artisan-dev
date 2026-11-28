@@ -129,6 +129,8 @@ class RetainedStepExecution:
         self._stop = threading.Event()
         self._admissions: list[AdmissionReference] = []
         self._handles: list[AssignmentHandle] = []
+        self._unit_decisions = threading.RLock()
+        self._cancelled_units: dict[AssignmentAttempt, CancellationAcknowledgement] = {}
         self._worker_owners: list[WorkerOwner] = []
         self._future: Future[StepResult] | None = None
         self._plan: CompiledPlan | None = None
@@ -278,6 +280,52 @@ class RetainedStepExecution:
                 "Controller work has not settled before the cleanup deadline",
             )
         return outcome
+
+    def cancel_unit(self, attempt: AssignmentAttempt) -> CancellationAcknowledgement:
+        """Fence one dispatched attempt and ask only its runner to stop it."""
+        handle = next((item for item in self.handles if item.attempt == attempt), None)
+        if handle is None:
+            return CancellationAcknowledgement(
+                CancellationStatus.REJECTED,
+                "This owner has no handle for the selected unit",
+            )
+        with self._unit_decisions:
+            prior = self._cancelled_units.get(attempt)
+            if prior and prior.status in {
+                CancellationStatus.UNKNOWN,
+                CancellationStatus.CONFIRMED,
+            }:
+                return prior
+            journal = self.tracker.committer.journal
+            state = journal.state(attempt.assignment)
+            if state is None or state.attempt != attempt or state.winner or state.reuse:
+                return CancellationAcknowledgement(
+                    CancellationStatus.REJECTED,
+                    "Unit was superseded or already accepted",
+                )
+            journal.cancel(attempt)
+            try:
+                outcome = handle.cancel()
+            except Exception:
+                outcome = CancellationAcknowledgement(
+                    CancellationStatus.UNKNOWN,
+                    "Runner did not acknowledge unit cancellation",
+                )
+            if outcome.status == CancellationStatus.REJECTED:
+                closed = (
+                    handle.done() and handle.ownership_state() == OwnershipState.CLOSED
+                )
+                outcome = CancellationAcknowledgement(
+                    CancellationStatus.CONFIRMED
+                    if closed
+                    else CancellationStatus.UNKNOWN,
+                    "Unit closed before result acceptance"
+                    if closed
+                    else "Unit was fenced but closure is unconfirmed",
+                )
+            self._cancelled_units[attempt] = outcome
+            self._closure_unknown |= outcome.status == CancellationStatus.UNKNOWN
+            return outcome
 
     def _run(self) -> StepResult:
         started = time.monotonic()
@@ -530,6 +578,15 @@ class RetainedStepExecution:
             self._closure_unknown = True
             raise
         except (AssignmentExecutionError, CancelledError) as error:
+            with self._unit_decisions:
+                if (
+                    isinstance(error, CancelledError)
+                    and handle.attempt in self._cancelled_units
+                ):
+                    failures[handle.attempt.assignment.unit_index] = StepUnitFailure(
+                        error="Unit cancelled before controller acceptance"
+                    )
+                    return
             if isinstance(error, CancelledError) and not self._stop.is_set():
                 raise
             delivery = (
@@ -552,15 +609,16 @@ class RetainedStepExecution:
         if receipt.delivery.attempt != handle.attempt:
             msg = "Runner returned a delivery for another assignment attempt"
             raise ValueError(msg)
-        state = self.tracker.committer.journal.state(handle.attempt.assignment)
-        if state is not None and state.cancelled and state.winner is None:
-            failures[handle.attempt.assignment.unit_index] = StepUnitFailure(
-                error="Assignment was fenced before controller acceptance"
+        with self._unit_decisions:
+            state = self.tracker.committer.journal.state(handle.attempt.assignment)
+            if state is not None and state.cancelled and state.winner is None:
+                failures[handle.attempt.assignment.unit_index] = StepUnitFailure(
+                    error="Assignment was fenced before controller acceptance"
+                )
+                return
+            self.tracker.committer.accept(
+                receipt, preserve_staging=self.dispatch.preserve_staging
             )
-            return
-        self.tracker.committer.accept(
-            receipt, preserve_staging=self.dispatch.preserve_staging
-        )
         if self.replay_diagnostic is not None:
             record_replay_diagnostic(
                 receipt,
