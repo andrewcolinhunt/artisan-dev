@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from artisan.execution.local_profile import LocalWorkerProfile
+from artisan.execution.unit_command_gate import PackedUnitGate
 from artisan.schemas.execution.worker_ownership import OwnershipState, WorkerOwner
 from artisan.schemas.execution.worker_transport import WorkerTransportHeader
 from artisan.schemas.orchestration.step_lifecycle import (
@@ -57,6 +58,7 @@ class LocalCallHandle[ResultT](ABC):
         preserve_working: bool = False,
         dispatch: Callable[[LocalCallHandle[ResultT], Path], ResultT] | None = None,
         worker_owner: WorkerOwner | None = None,
+        gate: PackedUnitGate | None = None,
     ) -> None:
         reject_nested_native_scope()
         self._profile = profile
@@ -71,7 +73,8 @@ class LocalCallHandle[ResultT](ABC):
         self._cancel_deadline: float | None = None
         self._cancel_unknown = False
         self._outcome: OwnershipOutcome | None = None
-        self._owner = CommandSupervisor.start()
+        self.gate = gate
+        self._owner = gate if gate is not None else CommandSupervisor.start()
         self._thread = threading.Thread(target=self._run, name="artisan-local-call")
         try:
             self._thread.start()
@@ -183,6 +186,16 @@ class LocalCallHandle[ResultT](ABC):
                 outcome = OwnershipOutcome(
                     "unknown", reason="Local owner collection failed"
                 )
+            with self._lock:
+                if (
+                    self._cancel_deadline is not None
+                    and time.monotonic() >= self._cancel_deadline
+                ):
+                    self._cancel_unknown = True
+                if self._cancel_unknown:
+                    outcome = OwnershipOutcome(
+                        "unknown", reason="Local dispatch exceeded its cleanup deadline"
+                    )
             if outcome.state == "closed" and directory is not None:
                 try:
                     self._cleanup(directory)
@@ -241,6 +254,7 @@ class LocalCallHandle[ResultT](ABC):
             ]
         )
         self._check_cancelled()
+        assert isinstance(self._owner, CommandSupervisor)
         process = ManagedCommand(
             self._owner.attachment,
             command,
@@ -274,8 +288,15 @@ class LocalCallHandle[ResultT](ABC):
         return (
             *self._profile.sensitive_values,
             *self._runtime_env.values(),
-            *self._owner.attachment.values(),
+            *self.owner_sensitive_values,
         )
+
+    @property
+    def owner_sensitive_values(self) -> tuple[str, ...]:
+        if isinstance(self._owner, CommandSupervisor):
+            return tuple(self._owner.attachment.values())
+        assert self.gate is not None
+        return (*self.gate.attachment.values(), self._owner.secret)
 
     @abstractmethod
     def _preflight(self) -> None:
@@ -340,6 +361,7 @@ class InertLocalCallHandle(LocalCallHandle[bytes]):
         preserve_working: bool = False,
         dispatch: Callable[[LocalCallHandle[bytes], Path], bytes] | None = None,
         worker_owner: WorkerOwner | None = None,
+        gate: PackedUnitGate | None = None,
     ) -> None:
         from artisan.execution.compute.prepared import freeze_runtime_injections
 
@@ -352,6 +374,7 @@ class InertLocalCallHandle(LocalCallHandle[bytes]):
             preserve_working=preserve_working,
             dispatch=dispatch,
             worker_owner=worker_owner,
+            gate=gate,
         )
 
     def _preflight(self) -> None:

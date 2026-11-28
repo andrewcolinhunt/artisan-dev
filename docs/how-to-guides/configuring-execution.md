@@ -157,6 +157,11 @@ Choose Pixi, Docker, or Apptainer through the configured runner's `tool_backend`
 The [environment guide](execute-environments.md) covers preparation and launchers.
 Operations without a separate declaration intentionally inherit worker software.
 
+A packed Linux worker has one supervisor for the worker process. Each unit starts
+its own command supervisor when it first calls a managed tool. Native Python
+operations and compatible nested Python calls share the worker interpreter.
+A unit that only computes in Python starts no command supervisor.
+
 ### Keep managed commands in the foreground
 
 Use Artisan's `run_command` for commands that belong to an execution. The worker
