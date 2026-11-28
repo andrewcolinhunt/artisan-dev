@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from artisan.execution.assignment_reply import AssignmentReply, AssignmentReplyContext
 from artisan.execution.curator_reply import CuratorReply
 from artisan.execution.local_call import InertWorkerCall
+from artisan.execution.unit_command_gate import UnitCommandGate
 from artisan.execution.worker_directory import worker_directory_scope
 from artisan.execution.worker_reply import execute_call_directory, parse_reply_context
 from artisan.schemas.execution.worker_ownership import OwnershipState
@@ -43,7 +44,7 @@ class InertCallControl:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._owner: CommandSupervisor | None = None
+        self._owner = UnitCommandGate()
         self._used = False
         self._active = False
         self._deadline: float | None = None
@@ -63,8 +64,7 @@ class InertCallControl:
                 else deadline
             )
             self._refresh()
-            if self._owner is not None:
-                self._request_owner()
+            self._request_owner()
 
     def ownership_state(self) -> OwnershipState:
         """Observe retained closure independently of command or result readiness."""
@@ -95,15 +95,7 @@ class InertCallControl:
             self._active = True
             return True
 
-    def _bind(self, owner: CommandSupervisor) -> None:
-        with self._lock:
-            self._owner = owner
-            self._refresh()
-            if self._deadline is not None:
-                self._request_owner()
-
     def _request_owner(self) -> None:
-        assert self._owner is not None
         assert self._deadline is not None
         try:
             self._owner.request_close(self._deadline)
@@ -181,11 +173,10 @@ def execute_inert_call(
         raise
     entry_id = uuid4()
     directory: Path | None = None
-    owner: CommandSupervisor | None = None
+    gate = control._owner
     reply: bytes | None = None
     error: BaseException | None = None
     unknown = False
-    start_attempted = False
     try:
         if control._start():
             working_root.mkdir(parents=True, exist_ok=True)
@@ -195,16 +186,11 @@ def execute_inert_call(
             transport, worker = directory / "transport", directory / "worker"
             transport.mkdir()
             worker.mkdir()
-            start_attempted = True
-            owner = CommandSupervisor.start()
-            control._bind(owner)
             if not control._cancelled():
-                call.write(transport, sensitive_values=tuple(owner.attachment.values()))
+                call.write(transport, sensitive_values=(gate.secret,))
                 with worker_directory_scope(worker, preserve_working=preserve_working):
                     if not control._cancelled():
-                        reply = execute_call_directory(
-                            transport, attachment=owner.attachment
-                        )
+                        reply = execute_call_directory(transport, attachment=gate)
             if reply is not None:
                 unknown = _reply_unknown(reply, call.reply_context)
     except BaseException as failure:
@@ -212,11 +198,11 @@ def execute_inert_call(
         unknown = isinstance(failure, CommandOwnershipError)
     finally:
         closed, cleanup_error = _finish(
-            owner,
+            gate,
             failed=error is not None or unknown or control._cancelled(),
             deadline=control._finish_deadline(),
         )
-        unknown |= not closed or (start_attempted and owner is None)
+        unknown |= not closed
         if (
             cleanup_error is not None
             and not isinstance(cleanup_error, Exception)
@@ -241,7 +227,7 @@ def execute_inert_call(
             )
             cancelled = control._deadline is not None and not unknown
             if unknown:
-                _retained.append((owner, directory))
+                _retained.append((gate.owner, directory))
             else:
                 _lease.release()
     if error is not None and not isinstance(error, Exception):
@@ -269,10 +255,8 @@ def execute_inert_call(
 
 
 def _finish(
-    owner: CommandSupervisor | None, *, failed: bool, deadline: float
+    owner: UnitCommandGate, *, failed: bool, deadline: float
 ) -> tuple[bool, BaseException | None]:
-    if owner is None:
-        return True, None
     cleanup_error: BaseException | None = None
     if failed:
         try:

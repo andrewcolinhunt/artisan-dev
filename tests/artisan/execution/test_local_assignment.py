@@ -1159,7 +1159,15 @@ def test_swapped_payload_pair_rejects_before_worker_call(
             worker_reply, "attached_worker_unit", lambda *_: contextlib.nullcontext()
         )
         index = tmp_path / "units.json"
-        index.write_text(json.dumps([{"directory": str(tmp_path), "attachment": {}}]))
+        attachment = {
+            "socket": str(tmp_path / "units.sock"),
+            "secret": "example",
+            "parent": "",
+            "scope": "root",
+        }
+        index.write_text(
+            json.dumps([{"directory": str(tmp_path), "attachment": attachment}])
+        )
         monkeypatch.setattr(sys, "argv", ["worker", str(index)])
         output = tmp_path / "reply.json"
     else:

@@ -12,7 +12,7 @@ from artisan.execution.recording.parquet_writer import StagingResult
 from artisan.execution.worker_bootstrap import PreparedProcessCall, execute_worker_call
 from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.execution.worker_transport import WorkerTransportHeader
-from artisan.utils.command_supervisor import attached_worker_unit
+from artisan.utils.command_supervisor import CommandGate, attached_worker_unit
 
 
 def parse_reply_context(encoded: bytes) -> AssignmentReplyContext | CuratorReplyContext:
@@ -44,7 +44,7 @@ def validate_reply(
 
 
 def execute_call_directory(
-    directory: Path, *, attachment: dict[str, str] | None = None
+    directory: Path, *, attachment: dict[str, str] | CommandGate | None = None
 ) -> bytes:
     """Verify context, attachment and header before loading an authorized live call."""
     context = parse_reply_context((directory / "reply-context.json").read_bytes())

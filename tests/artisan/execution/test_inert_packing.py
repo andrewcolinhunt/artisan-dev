@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import signal
 import sys
 import time
 from collections.abc import Callable
@@ -114,12 +115,23 @@ def _call(
                         raise TimeoutError(msg)
                     time.sleep(0.01)
             elif mode == "command":
+                child = (
+                    "import os,time; from pathlib import Path; os.setsid(); "
+                    f"Path({str(evidence / 'detached-pid')!r}).write_text(str(os.getpid())); "
+                    "time.sleep(30)"
+                )
+                spawn = (
+                    f"subprocess.Popen([sys.executable,'-c',{child!r}]); "
+                    if sys.platform == "linux"
+                    else ""
+                )
                 run_command(
                     ProbeCommandEnvironment(),
                     [
                         sys.executable,
                         "-c",
-                        "import time; from pathlib import Path; "
+                        "import subprocess,sys,time; from pathlib import Path; "
+                        f"{spawn}"
                         f"Path({str(evidence / 'command-started')!r}).touch(); "
                         "time.sleep(20)",
                     ],
@@ -165,6 +177,40 @@ def _close(handles: tuple[InertLocalCallHandle, ...], evidence: Path) -> None:
     for handle in handles:
         with suppress(Exception):
             handle.result(timeout=5)
+
+
+def test_packed_native_calls_start_only_the_transport_supervisor(
+    worker: LocalWorkerProfile, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owners: list[CommandSupervisor] = []
+    start = CommandSupervisor.start
+
+    def counted(*, secret: str | None = None) -> CommandSupervisor:
+        owner = start(secret=secret)
+        owners.append(owner)
+        return owner
+
+    monkeypatch.setattr(CommandSupervisor, "start", counted)
+    evidence = tmp_path / "evidence"
+    calls = tuple(_call(worker, evidence, index) for index in range(10))
+    handles = launch_inert_calls(calls, worker, working_root=tmp_path / "workers")
+    try:
+        for handle in handles:
+            assert AssignmentReply.model_validate_json(
+                handle.result(timeout=20)
+            ).receipt
+        assert len(owners) == 1
+        assert (
+            len(
+                {
+                    json.loads(path.read_text())["pid"]
+                    for path in evidence.glob("unit-*.json")
+                }
+            )
+            == 1
+        )
+    finally:
+        _close(handles, evidence)
 
 
 @pytest.mark.parametrize("second", ["success", "science"])
@@ -235,6 +281,9 @@ def test_inert_unit_cancel_keeps_sibling_and_native_unknown(
     try:
         marker = evidence / ("command-started" if mode == "command" else "unit-0.json")
         _wait_for(marker.exists)
+        child = evidence / "detached-pid"
+        if mode == "command" and sys.platform == "linux":
+            _wait_for(lambda: child.exists() and bool(child.read_text()))
         if mode == "native":
             monkeypatch.setattr("artisan.execution.local_call.CLEANUP_SECONDS", 0.1)
         assert handles[0].cancel().status == CancellationStatus.REQUESTED
@@ -253,6 +302,39 @@ def test_inert_unit_cancel_keeps_sibling_and_native_unknown(
         ).receipt
         if mode == "native":
             assert handles[0].ownership_state() == OwnershipState.UNKNOWN
+        elif sys.platform == "linux":
+            with pytest.raises(ProcessLookupError):
+                os.kill(int(child.read_text()), 0)
+    finally:
+        _close(handles, evidence)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="detached descendant cleanup requires Linux"
+)
+def test_worker_death_during_lazy_command_reaps_detached_child(
+    worker: LocalWorkerProfile, tmp_path: Path
+) -> None:
+    evidence = tmp_path / "evidence"
+    calls = tuple(
+        _call(worker, evidence, i, mode)
+        for i, mode in enumerate(("success", "command", "success"))
+    )
+    handles = launch_inert_calls(calls, worker, working_root=tmp_path / "workers")
+    try:
+        assert AssignmentReply.model_validate_json(
+            handles[0].result(timeout=15)
+        ).receipt
+        child = evidence / "detached-pid"
+        _wait_for(lambda: child.exists() and bool(child.read_text()))
+        worker_pid = json.loads((evidence / "unit-1.json").read_text())["pid"]
+        os.kill(worker_pid, signal.SIGKILL)
+        for handle in handles[1:]:
+            with pytest.raises((CommandOwnershipError, RuntimeError)):
+                handle.result(timeout=15)
+        assert not (evidence / "unit-2.json").exists()
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(child.read_text()), 0)
     finally:
         _close(handles, evidence)
 

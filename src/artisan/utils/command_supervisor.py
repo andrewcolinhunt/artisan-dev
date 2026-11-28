@@ -27,7 +27,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from artisan.errors import ArtisanError, ErrorCode
 from artisan.utils._command_supervisor import (
@@ -125,8 +125,8 @@ def attachment_sensitive_values() -> tuple[str, ...]:
     """Return known scope secrets even when the remaining attachment is invalid."""
     values = {os.environ.get(ATTACHMENT_ENV[1], "")}
     for invocation in (_current, _bootstrap):
-        if invocation is not None:
-            values.add(invocation.attachment.get("secret", ""))
+        if invocation is not None and invocation._attachment is not None:
+            values.add(invocation._attachment["secret"])
     return tuple(value for value in values if value)
 
 
@@ -235,7 +235,7 @@ def _record_uncertainty(
     deadlines = [d for d in (deadline, error.cleanup_deadline) if d is not None]
     error.cleanup_deadline = min(deadlines, default=None)
     for invocation in (_current, _bootstrap):
-        if invocation is not None and invocation.attachment == attachment:
+        if invocation is not None and invocation._attachment == attachment:
             invocation.uncertain = True
             if error.cleanup_deadline is not None:
                 invocation.deadline = min(
@@ -307,11 +307,11 @@ class CommandSupervisor:
         self._lock = threading.RLock()
 
     @classmethod
-    def start(cls) -> CommandSupervisor:
+    def start(cls, *, secret: str | None = None) -> CommandSupervisor:
         """Start the owner before any worker or command can be submitted."""
         root = tempfile.mkdtemp(prefix="artisan-owner-", dir="/tmp")
         parent, child = socket.socketpair()
-        secret = uuid.uuid4().hex + uuid.uuid4().hex
+        secret = secret or uuid.uuid4().hex + uuid.uuid4().hex
         process: subprocess.Popen[bytes] | None = None
         try:
             process = subprocess.Popen(
@@ -467,15 +467,28 @@ class CommandSupervisor:
         return outcome
 
 
+class CommandGate(Protocol):
+    """Validate one unit before decode and acquire ownership on first tool use."""
+
+    def check(self) -> None: ...
+
+    def activate(self) -> Attachment: ...
+
+
 class _Invocation:
     def __init__(
         self,
-        attachment: Attachment,
+        attachment: Attachment | CommandGate,
         *,
         owner: CommandSupervisor | None = None,
         bootstrap: bool = False,
+        parent: _Invocation | None = None,
     ) -> None:
-        self.connection = _Connection(attachment)
+        self.gate = None if isinstance(attachment, dict) else attachment
+        self._parent = parent
+        self._bootstrap_scope = bootstrap
+        self._handoff = False
+        self._attachment: Attachment | None = None
         self.owner = owner
         self.observer: Any = None
         self.diagnostics: tuple[int | None, Any] = (None, None)
@@ -483,27 +496,79 @@ class _Invocation:
         self.reported = False
         self.closed = False
         self.deadline: float | None = None
+        if isinstance(attachment, dict):
+            self._open(attachment)
+        else:
+            attachment.check()
+
+    @property
+    def attachment(self) -> Attachment:
+        with _invocation_lock:
+            if self._attachment is None:
+                if self.closed or self.uncertain:
+                    raise CommandOwnershipError(_INVALID)
+                assert self.gate is not None
+                source = (
+                    self._parent.attachment if self._parent else self.gate.activate()
+                )
+                self._open(source)
+                if self._handoff:
+                    self.handoff()
+            assert self._attachment is not None
+            return self._attachment
+
+    def _open(self, attachment: Attachment) -> None:
+        self.connection = _Connection(attachment)
         identity = uuid.uuid4().hex
         try:
             response = self.connection.request(
                 "open",
                 id=identity,
                 parent=attachment["parent"] or None,
-                bootstrap=bootstrap,
+                bootstrap=self._bootstrap_scope,
             )
             if response.get("state") != "open":
                 raise CommandOwnershipError(_INVALID)
         except BaseException:
             self.connection.close()
             raise
-        self.attachment = {**attachment, "scope": identity}
-        self.connection.attachment = self.attachment
+        self._attachment = {**attachment, "scope": identity}
+        self.connection.attachment = self._attachment
+
+    def handoff(self) -> None:
+        """Close bootstrap command admission before the first operation scope."""
+        self._handoff = True
+        if self._attachment is None:
+            assert self.gate is not None
+            self.gate.check()
+            return
+        if self.uncertain:
+            raise CommandOwnershipError(_UNKNOWN)
+        deadline = self.deadline or time.monotonic() + CLEANUP_SECONDS
+        response = self.connection.request("bootstrap", expires_at=deadline)
+        while (
+            response.get("collecting")
+            and not response.get("uncertain")
+            and time.monotonic() < deadline
+        ):
+            time.sleep(min(POLL_SECONDS, max(0, deadline - time.monotonic())))
+            response = self.connection.request("check", expires_at=deadline)
+        if (
+            response.get("uncertain")
+            or response.get("state") == "unknown"
+            or not response.get("active")
+        ):
+            raise CommandOwnershipError(_UNKNOWN)
 
     def check(self) -> None:
         if self.closed:
             raise CommandOwnershipError(
                 _UNKNOWN if self.uncertain else "Managed invocation is closed"
             )
+        if self._attachment is None:
+            assert self.gate is not None
+            self.gate.check()
+            return
         try:
             response = self.connection.request("check")
         except CommandOwnershipError as error:
@@ -522,6 +587,13 @@ class _Invocation:
             )
 
     def close(self, error: BaseException | None = None) -> bool:
+        with _invocation_lock:
+            if self._attachment is None:
+                self.closed = True
+                self.uncertain |= isinstance(error, CommandOwnershipError)
+                if self.uncertain and error is None:
+                    raise CommandOwnershipError(_UNKNOWN)
+                return not self.uncertain
         if self.closed and not self.uncertain:
             self._finish_owner()
             if not self.uncertain:
@@ -567,7 +639,8 @@ class _Invocation:
         return True
 
     def dispose(self) -> None:
-        self.connection.close()
+        if self._attachment is not None:
+            self.connection.close()
         self._finish_owner()
 
     def _finish_owner(self) -> None:
@@ -589,7 +662,7 @@ def initialize_native_worker(attachment: Attachment) -> None:
 
 
 @contextlib.contextmanager
-def attached_worker_unit(attachment: Attachment) -> Iterator[None]:
+def attached_worker_unit(attachment: Attachment | CommandGate) -> Iterator[None]:
     """Attach one sequential packed unit before loading its live payload.
 
     The process-wide attachment covers joined operation threads. Closing a unit
@@ -601,7 +674,12 @@ def attached_worker_unit(attachment: Attachment) -> Iterator[None]:
             msg = "A packed worker unit is already active"
             raise CommandOwnershipError(msg)
         previous = _bootstrap
-        invocation = _Invocation(_validate_attachment(attachment), bootstrap=True)
+        invocation = _Invocation(
+            _validate_attachment(attachment)
+            if isinstance(attachment, dict)
+            else attachment,
+            bootstrap=True,
+        )
         _bootstrap = _attached_unit = invocation
     try:
         yield
@@ -623,6 +701,9 @@ def validate_worker_attachment() -> None:
     if _bootstrap is not None:
         if _bootstrap.uncertain:
             raise CommandOwnershipError(_UNKNOWN)
+        if _bootstrap.gate is not None:
+            _bootstrap.check()
+            return
         response = _bootstrap.connection.request("check")
         if response.get("uncertain") or response.get("state") in {"unknown", "closed"}:
             raise CommandOwnershipError(_INVALID)
@@ -644,31 +725,20 @@ def managed_invocation() -> Iterator[_Invocation]:
     global _current  # noqa: PLW0603
     with _invocation_lock:
         previous = _current
-        attachment = _ambient_attachment()
+        parent = previous or _bootstrap
+        source: Attachment | CommandGate | None = (
+            parent.gate
+            if parent is not None and parent.gate is not None
+            else _ambient_attachment()
+        )
         owner = None
-        if attachment is None:
+        if source is None:
             owner = CommandSupervisor.start()
-            attachment = owner.attachment
+            source = owner.attachment
         if _bootstrap is not None and previous is None:
-            if _bootstrap.uncertain:
-                raise CommandOwnershipError(_UNKNOWN)
-            deadline = _bootstrap.deadline or time.monotonic() + CLEANUP_SECONDS
-            response = _bootstrap.connection.request("bootstrap", expires_at=deadline)
-            while (
-                response.get("collecting")
-                and not response.get("uncertain")
-                and time.monotonic() < deadline
-            ):
-                time.sleep(min(POLL_SECONDS, max(0, deadline - time.monotonic())))
-                response = _bootstrap.connection.request("check", expires_at=deadline)
-            if (
-                response.get("uncertain")
-                or response.get("state") == "unknown"
-                or not response.get("active")
-            ):
-                raise CommandOwnershipError(_UNKNOWN)
+            _bootstrap.handoff()
         try:
-            invocation = _Invocation(attachment, owner=owner)
+            invocation = _Invocation(source, owner=owner, parent=parent)
         except BaseException as error:
             if owner is not None:
                 deadline = time.monotonic() + CLEANUP_SECONDS
@@ -992,6 +1062,9 @@ class ManagedCommand:
 
 def configured_call_context() -> dict[str, Any] | None:
     """Read the running command's transient configuration from its existing owner."""
+    invocation = _current or _bootstrap
+    if invocation is not None and invocation.gate is not None:
+        return None
     attachment = _ambient_attachment()
     if attachment is None:
         return None
