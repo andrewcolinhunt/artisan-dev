@@ -150,6 +150,12 @@ combine child resource requests. A nested composite's own outer defaults are
 not reapplied inside `ctx.call`; the parent controls the boundary. Its children
 keep their declared tool environments and creator invocation behavior.
 
+The submitting `PipelineManager` can cancel one dispatched creator unit with
+`pipeline.cancel_unit(attempt)`. Pass the exact `AssignmentAttempt` supplied
+to the runner. Artisan fences that unit's result before requesting cleanup.
+A sibling keeps running and an already accepted result remains available.
+A request for an already accepted or superseded attempt returns `REJECTED`.
+
 ## Select an external tool environment
 
 Declare `environment = Environment.from_pixi(...)` on a command operation.
