@@ -193,7 +193,7 @@ def test_unknown_cleanup_hides_reply_retains_owner_and_poisons_warm_entry(
     assert "synthetic-secret" not in result.model_dump_json()
     assert result.retained_working
     assert seen[0].exists()
-    assert inert_worker._retained[0][0] is owner
+    assert inert_worker._retained[0][0].owner is owner
     assert owner.finish.call_count == 1
     with pytest.raises(CommandOwnershipError, match="active or unresolved"):
         execute_inert_call(inert, working_root=tmp_path)
@@ -658,7 +658,7 @@ def test_slow_cleanup_keeps_control_prompt_and_deadline_unknown(
     assert seen[0].exists()
     assert (seen[0].parent / "transport").exists() is remove_error
     assert "synthetic-secret" not in result.model_dump_json()
-    assert inert_worker._retained[0][0] is owner
+    assert inert_worker._retained[0][0].owner is owner
     with pytest.raises(CommandOwnershipError, match="unresolved"):
         execute_inert_call(inert, working_root=tmp_path)
 

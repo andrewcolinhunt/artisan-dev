@@ -23,12 +23,11 @@ from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.utils._command_supervisor import CLEANUP_SECONDS
 from artisan.utils.command_supervisor import (
     CommandOwnershipError,
-    CommandSupervisor,
     reject_nested_native_scope,
 )
 
 _lease = threading.Lock()
-_retained: list[tuple[CommandSupervisor | None, Path | None]] = []
+_retained: list[tuple[UnitCommandGate, Path | None]] = []
 _UNKNOWN = "Worker cleanup could not be confirmed; its lease and scratch are retained"
 _INFRASTRUCTURE = "Worker infrastructure failed before producing a typed reply"
 _CANCELLED = "Worker call cancelled after confirmed cleanup"
@@ -227,7 +226,7 @@ def execute_inert_call(
             )
             cancelled = control._deadline is not None and not unknown
             if unknown:
-                _retained.append((gate.owner, directory))
+                _retained.append((gate, directory))
             else:
                 _lease.release()
     if error is not None and not isinstance(error, Exception):
