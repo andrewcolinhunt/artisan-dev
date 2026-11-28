@@ -323,9 +323,11 @@ class _LocalPack[ResultT]:
             self.fail_pending(error)
         finally:
             try:
-                if gates is not None:
-                    gates.close()
-                self.finish_transport(process)
+                try:
+                    if gates is not None:
+                        gates.close()
+                finally:
+                    self.finish_transport(process)
             finally:
                 self.fail_pending(
                     CommandOwnershipError("Packed worker did not complete this unit")
