@@ -37,8 +37,10 @@ from artisan.orchestration.runner_api import (
     StagingResult,
 )
 from artisan.utils.command_supervisor import (
+    CommandGate,
     ManagedCommand,
     attached_worker_unit,
+    command_attachment,
     managed_invocation,
 )
 
@@ -61,7 +63,7 @@ def test_real_detached_command_cancel_preserves_next_siblings(
     children = []
     seen = []
 
-    def execute(directory: Path, *, attachment: dict[str, str]) -> bytes:
+    def execute(directory: Path, *, attachment: CommandGate) -> bytes:
         context = CuratorReplyContext.model_validate_json(
             (directory / "reply-context.json").read_bytes()
         )
@@ -72,9 +74,13 @@ def test_real_detached_command_cancel_preserves_next_siblings(
             if len(seen) == 1
             else "print('sibling completed')"
         )
-        with attached_worker_unit(attachment), managed_invocation():
+        with (
+            attached_worker_unit(attachment),
+            managed_invocation(),
+            command_attachment() as active_attachment,
+        ):
             command = ManagedCommand(
-                attachment,
+                active_attachment,
                 [sys.executable, "-c", program],
                 dict(os.environ),
                 str(resolve_worker_directory(None)),
