@@ -43,6 +43,13 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
         "load_evidence_export",
         "read_operating_guide",
     ),
+    "artisan.modal": (
+        "CallObservation",
+        "ModalRunner",
+        "ModalSoftware",
+        "ModalVolumeBinding",
+        "modal_owner_observations",
+    ),
     "artisan.operations.base": (
         "OperationDefinition",
         "PerArtifact",

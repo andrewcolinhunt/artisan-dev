@@ -86,13 +86,6 @@ jobs:
       - name: Run S3 tests
         run: ~/.pixi/bin/pixi run --locked -e dev test-s3
 
-      - name: Run offline Modal provider tests
-        env:
-          PYTHONPATH: ${{ github.workspace }}/packages/artisan-modal/src
-        run: >-
-          ~/.pixi/bin/pixi run --locked -e dev python -m pytest
-          packages/artisan-modal/tests -m 'not modal'
-
   test-notebooks:
     runs-on: ubuntu-latest
     env:
@@ -381,7 +374,7 @@ jobs:
           python -m zipfile --list dist/*.whl | grep -q 'artisan/py.typed'
           python -m zipfile --list dist/*.whl | grep -q 'artisan_mcp/py.typed'
 
-      - name: Verify base-only guidance from wheel, sdist and editable installs
+      - name: Verify operating guidance and Modal imports from base installs
         run: |
           pixi run --locked -e dev python - <<'PY'
           import json
@@ -407,6 +400,7 @@ jobs:
           }
           check = r'''
           import importlib.metadata
+          import importlib.resources
           import importlib.util
           import json
           from pathlib import Path
@@ -416,6 +410,7 @@ jobs:
 
           from artisan import __version__
           from artisan.inspection import inspect_evidence, list_operating_guides, read_operating_guide
+          from artisan.modal import ModalRunner
           from artisan.operations.examples import DataGenerator
           from artisan.orchestration import PipelineManager
           from artisan.utils.hashing import compute_content_digest
@@ -423,7 +418,9 @@ jobs:
           origin, expected_path, source = sys.argv[1:]
           expected = json.loads(Path(expected_path).read_text())
           assert all(importlib.util.find_spec(name) is None for name in
-                     ("mcp", "fastmcp", "typer", "pydantic_settings"))
+                     ("mcp", "fastmcp", "typer", "pydantic_settings", "modal", "botocore", "s3fs"))
+          assert ModalRunner.__module__ == "artisan.modal.runner"
+          assert importlib.resources.files("artisan.modal").joinpath("_worker_entrypoint.py").is_file()
           catalog = list_operating_guides()
           assert catalog.origin == origin
           assert catalog.artisan_version == __version__

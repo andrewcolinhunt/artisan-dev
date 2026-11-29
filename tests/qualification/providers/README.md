@@ -5,7 +5,7 @@ installed command environments. They cover the prototype protocol described
 below and use explicit resources outside ordinary pytest discovery.
 
 For current production coverage, see the [environment qualification checks](../environments/README.md),
-the [Modal provider tests](../../../packages/artisan-modal/tests/), and the
+the [Modal runner tests](../../artisan/modal/), and the
 [remote worker guide](../../../docs/how-to-guides/running-remote-workers.md).
 
 The worker receives an inert compatibility header plus serialized bytes. It
