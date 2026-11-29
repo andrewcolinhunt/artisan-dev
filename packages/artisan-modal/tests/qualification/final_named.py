@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import signal
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -23,8 +24,10 @@ from artisan_modal.bindings import PreparedModalImage
 from assignment import _expire
 from final_cases import (
     APPLICATIONS,
+    cancel_running_unit,
     cancellation,
     curator_gpu,
+    native_callbacks,
     nominal,
     nonzero,
     stale_gpu,
@@ -118,7 +121,13 @@ def _exercise(
     progress.update(
         phase="science", group=group, pipeline_run_id=pipeline.config.pipeline_run_id
     )
-    if group == "cpu":
+    if group == "callbacks":
+        results["native_callbacks"] = native_callbacks(pipeline, resources)
+        progress.update(phase="sibling_cancel")
+        results["sibling_cancel"] = cancel_running_unit(
+            pipeline, runner, manifest, resources
+        )
+    elif group == "cpu":
         results["named_pack"] = nominal(pipeline, manifest, resources)
         progress.update(phase="nonzero")
         results["nonzero_continue"] = nonzero(pipeline, manifest, resources)
@@ -143,7 +152,7 @@ def _exercise(
             pipeline, runner, manifest, resources, unknown=True
         )
     report["pipeline_ownership"] = pipeline.ownership_state().value
-    if group in {"cpu", "redelivery"}:
+    if group in {"cpu", "redelivery", "callbacks"}:
         assert pipeline.ownership_state() == OwnershipState.CLOSED
     else:
         assert pipeline.ownership_state() == OwnershipState.UNKNOWN
@@ -303,7 +312,9 @@ def finish_report(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--case", required=True, choices=("cpu", "gpu", "redelivery", "unknown")
+        "--case",
+        required=True,
+        choices=("cpu", "gpu", "redelivery", "unknown", "callbacks"),
     )
     parser.add_argument("--binding", required=True, type=Path)
     parser.add_argument("--manifest", required=True, type=Path)
@@ -321,6 +332,7 @@ def main() -> int:
     report: dict[str, Any] = {
         "passed": False,
         "case": args.case,
+        "controller_platform": sys.platform,
         "named_discovery_substituted": False,
         "image_id": binding.image_id,
         "image_digest": binding.digest,

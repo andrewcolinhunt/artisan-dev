@@ -15,6 +15,7 @@ import polars as pl
 from pydantic import BaseModel, Field
 
 from artisan.composites import CompositeContext, CompositeDefinition
+from artisan.execution import run_operation
 from artisan.operations.base import OperationDefinition, PerArtifact
 from artisan.schemas import (
     Artifact,
@@ -75,6 +76,46 @@ class Seeds(OperationDefinition):
                 sources={},
             )
         return result
+
+
+class CallbackReward(Seeds):
+    name = "modal_qualification_callback_reward"
+
+    class Params(BaseModel):
+        value: int = Field(default=0, description="Candidate value to score.")
+
+    params: Params = Params()
+
+    def execute_function(self, _inputs: ExecuteInput) -> dict[str, Any]:
+        return {"rows": [{"value": self.params.value**2, "pid": os.getpid()}]}
+
+    def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
+        (row,) = inputs.memory_outputs["rows"]
+        return ArtifactResult(
+            artifacts={"values": [MetricArtifact.draft(row, "reward.json")]},
+            lineage={"values": []},
+        )
+
+
+class CallbackLoop(CallbackReward):
+    name = "modal_qualification_callback_loop"
+    calls_operations = True
+
+    def execute_function(self, _inputs: ExecuteInput) -> dict[str, Any]:
+        pid = os.getpid()
+        total = 0
+        for candidate in range(100):
+            reward = run_operation(
+                CallbackReward, selection_key="reward", params={"value": candidate}
+            )
+            metric = _metric(reward.artifacts["values"][0])
+            assert metric.values == {"value": candidate**2, "pid": pid}
+            total += metric.values["value"]
+        return {
+            "rows": [
+                {"total": total, "pid": pid, "platform": sys.platform, "calls": 100}
+            ]
+        }
 
 
 class NativeProbe(OperationDefinition):

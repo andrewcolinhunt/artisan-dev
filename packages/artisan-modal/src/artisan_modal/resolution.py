@@ -10,6 +10,7 @@ from artisan.orchestration.runner_api import (
     Environment,
     NativeGPUSoftware,
     OperationDefinition,
+    PreparedCalledOperation,
     PreparedExternalFiles,
     PreparedLocalBindings,
     PreparedToolBinding,
@@ -43,6 +44,12 @@ def requirements(
 ) -> tuple[tuple[str, ...], tuple[Environment, ...]]:
     """Use the trusted collector and compiled command selections as the sole recipe."""
     if isinstance(subject, CompiledPlan):
+        if any(
+            item.contract.execution.mode != "native"
+            for item in subject.called_operations
+        ):
+            msg = "Modal configured callbacks must be native Python operations"
+            raise ValueError(msg)
         names, _ = observed_controller_sources(
             subject, providers, application_modules=applications
         )
@@ -156,6 +163,12 @@ def bind_software(
     local = PreparedLocalBindings(
         worker=worker,
         tools=tools,
+        called_operations=tuple(
+            PreparedCalledOperation(contract=item.contract, environment_key=None)
+            for item in subject.called_operations
+        )
+        if isinstance(subject, CompiledPlan)
+        else (),
         pixi=PIXI,
         system_env=Path("/usr/bin/env"),
         launcher=image.startup.launcher,
