@@ -72,10 +72,24 @@ Application imports can run code; use only modules you trust. Discovery queries
 expose import failures, while store queries stop when required application
 registration fails.
 
-Local execution can read a configured remote store. Keep the intended store and
-credentials consistent when moving between interfaces. If a task specifies an
-existing MCP target, use that target rather than guessing an equivalent local
-path. See [connect an MCP client](connecting-mcp.md) for that interface.
+### Read a remote store or a custom files root
+
+Pass `--files-root` with the store's managed files location when it differs from
+the local sibling `files` directory or the Delta root is remote. The CLI infers
+the storage protocol from the Delta root. This example uses the S3 installation
+extra and credentials in the environment.
+
+```bash
+artisan inspect run list_runs \
+  --delta-root s3://my-bucket/runs/delta \
+  --files-root s3://my-bucket/runs/files \
+  --json
+```
+
+For a custom endpoint or other backend options, add `--storage-config` with a
+local file containing the JSON representation of the store's `StorageConfig`.
+This file may contain credentials. See [Configure S3-Compatible Storage](configuring-s3.md)
+for the backend settings.
 
 ## Use the same contract from Python
 
@@ -104,6 +118,11 @@ print([run["pipeline_run_id"] for run in runs])
 
 The printed IDs cover every page of the selected run list. Keep one run ID when
 moving on to status, outputs or failure evidence.
+
+For a remote store or custom files root, pass `files_root` to each
+`inspect_evidence` call, including continuations. Use
+`storage=StorageConfig(...)` to select a remote backend or supply custom
+backend settings.
 
 For Python discovery, `list_inspections()` and `describe_inspection(name)` from
 `artisan.inspection` provide the same catalog and schemas as the CLI. They do not

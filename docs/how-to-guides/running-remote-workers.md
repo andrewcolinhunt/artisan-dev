@@ -35,6 +35,12 @@ it deliberately as setup. It is separate from pipeline execution. Pass the same
 scientific parameters and hardware choices to preparation and submission when
 they affect the selected software or deployed worker.
 
+For [configuration-selected calls](writing-creator-operations.md#select-calls-through-run-configuration)
+on Modal, pass the same `called_operations` mapping to preparation and submission.
+The selected callbacks must be native Python creators. The parent and callbacks
+use the prepared worker environment, including when the parent uses a command
+adapter in that environment.
+
 For a Mac controller and Linux Modal workers, prepare the worker image on
 Linux. Give the controller the same locked worker project, local source files
 referenced by that lock, prepared Modal image binding in the runner cache,
@@ -84,11 +90,9 @@ and only selected outputs should be retained.
 
 ## Cancellation and verification
 
-Provider cancellation is a request. Artisan confirms cancellation only with
-evidence that the owned work never started or has closed. An SDK acknowledgement,
-a scheduler state, or a completed result future alone is insufficient. Earlier
-accepted units remain available when a later unit fails; unresolved work keeps
-its evidence and cannot be reused as a healthy worker.
+Artisan confirms provider cancellation when it has evidence that the owned work
+never started or has closed. See [pipeline and unit cancellation](../concepts/execution-flow.md#cancellation)
+for cleanup and result outcomes.
 
 Before using a new provider setup, run a small installed operation and check its
 accepted outputs, tool activation, and cleanup. Exercise cancellation as well as

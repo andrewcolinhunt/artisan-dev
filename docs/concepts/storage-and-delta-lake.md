@@ -18,7 +18,8 @@ contract:
 This domain records retained output occurrences, their lineage and associations,
 explicit input snapshots, and acceptance decisions. Content-addressed artifacts
 can deduplicate while distinct output occurrences keep their original identities.
-The built-in CSV type uses `artifacts/csvs`; complete external files use `file_ref`.
+The built-in CSV type uses `artifacts/csvs`. `FileRefArtifact` metadata uses
+`artifacts/file_refs`. Managed copies of file payloads live under `files_root`.
 
 Initialization claims an empty root and creates every required table. Opening a
 store validates the manifest and all registered physical schemas without creating

@@ -307,15 +307,17 @@ Raw Delta reads bypass that boundary and can show incomplete physical writes.
 
 Two graph views show pipeline structure and individual artifact history.
 
-**Macro graphs** show the pipeline at the step level. Each step appears as an
-execution node, each output role as a data node, and edges trace the data flow
-between steps. This view answers "what is the pipeline shape?" and comes from
-the steps table alone -- no artifact-level provenance needed.
+**Macro graphs** show the current succeeded and partial steps in the selected
+run. Each step appears as an execution node and each output role as a data node.
+Connections follow the exact source attempts named by the submitted output
+references. When a source attempt is outside the selected steps, its output
+role appears as a separate source node.
 
-**Micro graphs** show selected individual artifacts and executions, with
-execution edges (artifact-to-execution links) and lineage edges
-(artifact-to-artifact derivations) overlaid. This view answers "what happened to this specific
-artifact?" and uses all three provenance tables.
+**Micro graphs** show individual artifacts and executions. Execution edges
+show consumption and production. Lineage edges show artifact derivation,
+including ancestry projected across discarded composite intermediates. A
+run-scoped graph shows a separate participation node at each logical step
+that reused an execution.
 
 Both graphs use left-to-right layout with strict column ordering
 (execution column -> data column -> next execution column) to maintain
@@ -333,16 +335,16 @@ and follow edges to its sources. A single hop returns direct parents; a
 transitive walk returns all ancestors.
 
 **Forward queries** ("what was derived from this?") start from a source artifact
-and follow edges to its targets. These can be filtered by artifact type --
-for example, finding all metrics derived from a specific data artifact.
+and follow edges to its targets. A type filter limits the returned IDs and
+can still reach them through artifacts of other types. For example, a query
+can follow a CSV intermediate to find a metric derived from the original CSV.
 
-**Type-filtered queries** combine forward or backward traversal with artifact
-type filtering, taking advantage of the denormalized type fields on edge records
-to avoid extra index scans.
-
-**Full graph maps** load the entire backward or forward provenance map in a
-single Delta scan, enabling efficient batch analysis when you need to explore
-the full graph rather than starting from a single artifact.
+**Bulk traversal** follows edges through a supplied DataFrame. Forward walks
+return each reachable source–descendant pair once, including when several paths
+converge on the same descendant. Backward walks select one nearest match
+for each candidate ID. Use a single-artifact ancestry query when you need
+the full ancestor set. For repeated queries over the whole visible graph, you
+can load a forward or backward adjacency map once.
 
 Artifact ancestry belongs to the shared store. To inspect what a particular
 run executed or reused, select that run explicitly; artifact origin step
