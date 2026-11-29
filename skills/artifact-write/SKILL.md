@@ -151,7 +151,12 @@ class BinaryTypeDef(ArtifactTypeDef):
     key = "domain_binary"
     table_path = "artifacts/domain_binaries"
     model = BinaryArtifact
+    required_references = None
 ```
+
+Declare `required_references = None` when the content is self-contained. For
+content that depends on other artifacts, supply a resolver for their exact
+occurrences. Admission requires an explicit policy.
 
 Keep optional descriptors out until the domain needs them. If adding a byte
 count, for example, derive it in `draft()`, persist it, and validate it against

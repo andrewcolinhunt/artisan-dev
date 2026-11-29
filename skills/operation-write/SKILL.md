@@ -36,9 +36,9 @@ them with field descriptions or an Attributes section. Omit both when unnecessar
 For each output, decide whether it is required and which parent roles it uses.
 Creators and artifact-producing curators declare `derives_from` explicitly:
 input parents, co-produced output parents, or `{"inputs": []}` for roots.
-Every declared parent role needs an actual parent, even if that input role is
-optional. Passthrough outputs preserve existing identity and use their existing
-contract instead of redrafting content.
+Each output occurrence needs a parent from every role unless the output spec
+lists that role in `optional_parent_roles`. When an optional parent is used,
+declare its exact reference. Passthrough outputs preserve existing identity.
 
 Use existing public `InputSpec`, `OutputSpec`, and result models from
 `artisan.schemas`. Consult their installed docstrings for materialization,

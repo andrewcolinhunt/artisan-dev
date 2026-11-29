@@ -3,9 +3,6 @@
 Create a pipeline, use operations or composites as steps, and connect their
 outputs to the next step.
 
-**Prerequisites:** [Operations Model](../concepts/operations-model.md)
-and operations to compose. The example below uses Artisan's built-in examples.
-
 Check your application's existing operations before writing a new one. Use the
 [creator authoring guide](writing-creator-operations.md) if none fits your task.
 
@@ -272,28 +269,39 @@ Pass inputs as a list. The merged output role is always `"merged"`.
 
 ### Filtering by metrics
 
-Use `Filter` to keep artifacts that meet criteria:
+Score the artifacts before filtering them. This example continues from the
+transform step and selects the metric source by its step number.
 
 ```python
 from artisan.operations.curator import Filter
 
+scored = pipeline.run(
+    MetricCalculator,
+    name="score",
+    inputs={"dataset": transformed.output("dataset")},
+)
 filtered = pipeline.run(
     Filter,
     name="filter",
     inputs={"passthrough": transformed.output("dataset")},
     params={
         "criteria": [
-            {"metric": "distribution.median", "operator": "gt", "value": 0.5},
+            {
+                "metric": "distribution.median",
+                "operator": "gt",
+                "value": 0.5,
+                "step_number": scored.step_number,
+            },
         ],
     },
 )
 # Downstream uses: filtered.output("passthrough")
 ```
 
-`"passthrough"` names both the input and output role. `Filter` discovers descendant
-metrics and requires every criterion to pass. See the
-[Filter guide](writing-curator-operations.md#filter) for ambiguous metric names
-and threshold previews.
+`"passthrough"` names both the input and output role. `Filter` follows provenance
+to match metrics to inputs. Each artifact must meet every criterion. See the
+[Filter guide](writing-curator-operations.md#filter) for metric discovery and
+threshold previews.
 
 ### Composing operations with composites
 
@@ -316,6 +324,13 @@ combined = pipeline.run(
 steps exactly like an operation result. Execution settings apply to the outer
 submission. See
 [composite submission](writing-composite-operations.md#forward-execution-overrides).
+
+### Select creator calls at submission
+
+When a step calls creators selected for the run, pass the same
+`called_operations` mapping to the runner's `prepare()` and to `run()` or
+`submit()`. The calling step retains results through its declared outputs.
+See [Select calls through run configuration](writing-creator-operations.md#select-calls-through-run-configuration).
 
 ### Optional SLURM execution
 

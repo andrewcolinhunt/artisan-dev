@@ -150,23 +150,12 @@ combine child resource requests. A nested composite's own outer defaults are
 not reapplied inside `ctx.call`; the parent controls the boundary. Its children
 keep their declared tool environments and creator invocation behavior.
 
-The submitting `PipelineManager` can cancel one dispatched creator unit with
-`pipeline.cancel_unit(attempt)`. Pass the exact `AssignmentAttempt` supplied
-to the runner. Artisan fences that unit's result before requesting cleanup.
-A sibling keeps running and an already accepted result remains available.
-A request for an already accepted or superseded attempt returns `REJECTED`.
-
 ## Select an external tool environment
 
 Declare `environment = Environment.from_pixi(...)` on a command operation.
 Choose Pixi, Docker, or Apptainer through the configured runner's `tool_backend`.
 The [environment guide](execute-environments.md) covers preparation and launchers.
 Operations without a separate declaration intentionally inherit worker software.
-
-A packed Linux worker has one supervisor for the worker process. Each unit starts
-its own command supervisor when it first calls a managed tool. Native Python
-operations and compatible nested Python calls share the worker interpreter.
-A unit that only computes in Python starts no command supervisor.
 
 ### Keep managed commands in the foreground
 
@@ -176,11 +165,9 @@ accepting success. Join operation threads and nested commands before returning
 from a phase. Direct subprocesses or external services outside the managed
 contract do not become owned merely because an operation started them.
 
-Cancellation can be confirmed, rejected because work already finished, or
-unknown when closure cannot be established. A provider acknowledgement alone
-is not proof that computation stopped. Uncertain work retains its evidence and
-prevents later science from using that unresolved worker. Independently completed
-units retain their results.
+See [Cancellation](../concepts/execution-flow.md#cancellation) for pipeline-wide
+requests and [Cancel one dispatched unit](../concepts/execution-flow.md#cancel-one-dispatched-unit)
+for requests that target a specific unit in a worker.
 
 ## Set failure policy
 

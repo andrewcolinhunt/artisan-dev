@@ -169,9 +169,10 @@ comparison = compare_runs(
 )
 ```
 
-Verify that both runs use the declared measurement, version, and unit. Artisan
-checks stored identity and exact keys, treating integers and strings as distinct.
-Duplicate keys make correspondence ambiguous and suppress numeric comparison.
+Verify that both runs use the declared measurement, version, and unit. These
+fields record your comparison criteria. Artisan checks artifact identity and
+exact case keys, treating integers and strings as distinct. Duplicate keys
+make correspondence ambiguous and suppress numeric comparison.
 When no shared key exists, use `ExplicitPairsMatch`
 with known artifact IDs and unique case labels.
 
@@ -198,12 +199,14 @@ from artisan.storage import ArtifactStore
 
 store = ArtifactStore(delta_root)
 artifact = store.get_artifact("<artifact ID>", artifact_type="csv")
+if artifact is None:
+    raise ValueError("Artifact ID was not found in the selected store")
 path = artifact.materialize_to(str(output_dir))
 ```
 
-The type hint avoids a separate type lookup. Omit it when the type is unknown.
-The store loads content by default; metadata-only objects cannot materialize
-embedded content until hydrated.
+`artifact_type` checks that the stored type matches what you expect. Omit it
+when the type is unknown. The store loads content by default. Keep hydration
+enabled when you need to materialize embedded content.
 
 For several known IDs:
 

@@ -64,6 +64,11 @@ environment in a composite once and reuses existing compatible targets. If
 parameters change which tools the composite uses, supply those parameters to
 both preparation and submission.
 
+If a creator uses [configuration-selected calls](writing-creator-operations.md#select-calls-through-run-configuration),
+also pass the same `called_operations` mapping to `prepare()` and submission.
+The local runner supports these calls with the native Pixi backend. Modal
+supports native Python callbacks within the prepared worker environment.
+
 For native Pixi preparation, set `PIXI_OFFLINE=true` to use packages already
 available in the local cache. Preparation fails if required packages are
 unavailable in offline mode.

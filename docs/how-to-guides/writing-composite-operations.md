@@ -55,8 +55,8 @@ class TransformAndScore(CompositeDefinition):
 ```
 
 `ctx.call` declares wiring. It does not execute anything during `compose`.
-`ctx.output` selects the public outputs. The child operations declare ordinary
-lineage, so the composite does not repeat their lineage mappings.
+`ctx.output` selects the public outputs. Leave `derives_from` unset on the
+composite's `OutputSpec`s because Artisan projects lineage from the children.
 
 ## Run the composite in a pipeline
 
@@ -135,6 +135,8 @@ software inside `compose`.
 Operations and composites can declare [fixed artifact defaults](writing-creator-operations.md#fixed-artifact-defaults)
 on their inputs. When `ctx.call` omits a role, that child uses its own declaration.
 Explicit wiring takes precedence, including wiring that later produces no values.
+To supply an explicitly empty role, use `inputs={"role": []}` in `ctx.call`.
+The child's ordinary input validation still applies.
 
 Artisan captures those dependencies with the outer submission before returning
 its future. They do not add steps or change the outer batch sizes. Two children

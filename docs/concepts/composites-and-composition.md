@@ -21,9 +21,9 @@ An ordered list of references concatenates streams without deduplicating them.
 
 Parameter-dependent loops can build a fixed sequence of calls. Reading the
 contents of a future output to decide the next call is outside this plan model.
-Creator children require static input roles and support ZIP or CROSS_PRODUCT
-grouping. Store-dependent NAME/LINEAGE grouping and curators remain at the
-pipeline level.
+Creator children require static input roles. If a child pairs inputs, use ZIP
+or CROSS_PRODUCT. Submit curators and operations that use NAME or LINEAGE
+grouping at the pipeline level.
 
 ## How a composite executes
 
@@ -110,12 +110,17 @@ without adding worker, persistence, or cache boundaries. See the
 ## Relationship to operations
 
 An operation implements a transformation's lifecycle. A composite connects
-transformations and chooses outputs. Both can be submitted through
-`PipelineManager.run` and `submit`. Use
-[`run_operation`](../how-to-guides/writing-creator-operations.md#call-operation-directly)
-to call either directly with caller-owned files and no store. `Executor.run` adds
-an owned scratch lifetime and remembers context across sequential calls. Neither
-entry point publishes results.
+transformations and chooses outputs. Submit either through `PipelineManager.run`
+or `submit`. Use [`run_operation`](../how-to-guides/writing-creator-operations.md#call-operation-directly)
+with caller-owned scratch files or `Executor.run` to let Artisan manage scratch
+and carry context across sequential calls. Both direct APIs return results in
+memory.
+
+When a creator needs to compute arguments from intermediate results and then
+invoke another creator, use a [configured operation call](../how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration).
+The parent receives the result in memory and declares its own outputs and
+lineage. A static composite uses its declared wiring to select outputs and
+project lineage from child results.
 
 Direct calls, executor sessions and pipeline workers share plan interpretation,
 operation phases, artifact validation and in-memory lineage construction. Direct

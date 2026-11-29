@@ -86,6 +86,9 @@ computing a complete report. It prints one receipt object on success. Use
 `compare_runs` with a request containing `baseline`, `candidate` and `spec`.
 Add the application's trusted
 `--load-module` options when its store requires custom definitions.
+To read a remote source store or one with a custom files root, supply the same
+[storage options as `artisan inspect run`](inspecting-evidence.md#read-a-remote-store-or-a-custom-files-root).
+The report directory is local even when the source store is remote.
 
 Omit `cursor`, `limit`, and `view`, even as null or default values. Exports reject
 page controls and unknown fields.

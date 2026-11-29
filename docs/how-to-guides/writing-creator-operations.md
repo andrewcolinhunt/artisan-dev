@@ -192,10 +192,11 @@ class SampleScaleData(ScaleData):
     }
 ```
 
-With an existing `pipeline`, `pipeline.run(SampleScaleData)` uses that dataset.
-Pass `inputs={"dataset": [another_dataset]}` to replace it in the same call.
-Explicit empty inputs also replace the default and follow ordinary validation;
-they do not request fallback. A top-level `inputs=[]` retains its no-work meaning.
+With the subclass installed for your workers, `pipeline.run(SampleScaleData)`
+uses that dataset. Direct calls through `run_operation` and `Executor.run`
+also use it when the role is omitted. Pass `inputs={"dataset": [another_dataset]}`
+to replace it. Pass `inputs={"dataset": []}` to supply an empty role subject to
+ordinary validation. In a pipeline, a top-level `inputs=[]` requests no work.
 
 The selected artifacts become ordinary recorded dependencies before execution.
 Replay keeps the recorded selection even if the declaration later changes;
@@ -938,10 +939,10 @@ class AlignOp(OperationDefinition):
                     {
                         "data": g["data"].materialized_path,
                         "reference": g["reference"].materialized_path,
-                        "data_id": g["data"].artifact_id,
-                        "reference_id": g["reference"].artifact_id,
+                        "data_parent": inputs.ref("data", index=index),
+                        "reference_parent": inputs.ref("reference", index=index),
                     }
-                    for g in inputs.grouped()
+                    for index, g in enumerate(inputs.grouped())
                 ]
             )
         }
@@ -949,7 +950,7 @@ class AlignOp(OperationDefinition):
 
 | Strategy | Behavior | Use when |
 |----------|----------|----------|
-| `LINEAGE` | Follows a directed provenance path from a candidate to a target ancestor | Pair an artifact with its ancestor; sibling branches sharing a root do not qualify |
+| `LINEAGE` | Follows accepted provenance from each candidate to its nearest target ancestor | Pair two upstream output streams by ancestry |
 | `ZIP` | Pairs by position (index-aligned) | Inputs in a known, consistent order |
 | `CROSS_PRODUCT` | Every combination across roles | Every input combined with every other |
 | `NAME` | Pairs artifacts whose `original_name` stems match | Independently-ingested streams that share filename conventions but no ancestry |
@@ -975,15 +976,15 @@ Use `inputs.ref("reference", index=0)` for its output lineage. The existing
 stream lengths. Shared roles cannot be combined with independent whole-stream
 inputs, and at least one nonshared role must remain.
 
-The selected artifact participates in ordinary dependencies, cache identity and
-replay. The declaration does not infer a default or fetch an artifact. Existing
-CROSS_PRODUCT operations keep their repeated paired references unless they
-explicitly opt into singleton sharing.
+The selected artifact participates in ordinary dependencies, cache identity, and
+replay. To supply a shared artifact when the caller omits the role, set a
+[fixed artifact default](#fixed-artifact-defaults) containing exactly one artifact.
 
 #### Pairing by name
 
 Use `NAME` for independent input streams with matching filename stems. Artisan
 strips all extensions: `data.tar.gz` and `data.csv` both have the stem `data`.
+It pairs stems shared by every role in sorted order.
 
 ```python
 class JoinByName(OperationDefinition):
@@ -1098,7 +1099,9 @@ assert result.artifacts["metrics"][0].values == {"score": 7}
 ```
 
 For operations with inputs, pass finalized artifacts in `inputs={"role": [artifact]}`
-and settings in `params`. To stay fileless, input specs must use `materialize=False`
+and settings in `params`. Direct calls support implicit alignment, ZIP, and
+CROSS_PRODUCT. Submit operations that use NAME or LINEAGE pairing to a pipeline.
+To stay fileless, input specs must use `materialize=False`
 and every phase must work without paths. The phase directory fields are then
 `None`. A standalone native call using only memory creates no scratch directory
 or command supervisor.
@@ -1127,9 +1130,10 @@ supported; recursive helper calls and concurrent calls in one process are not.
 
 ### Select calls through run configuration
 
-Use `CalledOperation` when a running operation needs to call creators chosen by
-configuration. Supply the same selection to explicit preparation and submission.
-The parent definition does not need a list of possible operations.
+Use `CalledOperation` to bind a callback key to a creator class and fixed
+parameters before submitting the parent step. Supply the same selection to
+runner preparation and submission. The parent calls `run_operation` with the
+key and the exact creator class bound to it.
 
 ```python
 from pathlib import Path
@@ -1154,7 +1158,8 @@ with TemporaryDirectory() as directory:
         default_step_runner=runner,
     ) as pipeline:
         result = pipeline.run(ConfiguredGenerator, called_operations=selected)
-        assert result.status == StepStatus.SUCCEEDED
+        assert result.status is StepStatus.SUCCEEDED, result.error
+        assert result.output_roles == {"datasets"}
         assert len(pipeline) == 1
 ```
 
@@ -1171,18 +1176,17 @@ result = run_operation(
 ```
 
 This fragment assumes a candidate `seed` and a caller-owned working directory.
-Fixed settings such as `count` come from the captured selection. A request cannot
-overwrite them. Required candidate parameters need not exist during preparation.
-Parameter default factories require an explicit fixed value so preparation does
-not invent candidate-dependent settings.
+Pass candidate inputs through the callback's `inputs` argument. Fixed parameters
+such as `count` come from the captured selection. Supply required parameters
+such as a candidate seed at invocation if the selection omits them. Provide an
+explicit fixed value for any parameter with a default factory.
 
 Submission checks prepared software without installing it. Configured calls reuse
 the bound targets without looking up software again. Native phases run in the
 actual caller's Python process; command bodies may use separate environments.
-A selected command that itself hosts callbacks declares `calls_operations = True`
-so preparation checks its Python package coverage. This flag declares a software
-requirement, not a list of callable operations. Python command adapters require
-this package coverage automatically. Ordinary leaf tools need not install Artisan.
+A command body that calls `run_operation` declares `calls_operations = True`
+so preparation can verify that its environment contains the Python packages
+needed for the selected creators. Python command adapters are checked automatically.
 
 `LocalRunner` supports configured calls with native Pixi tools. With
 `ModalRunner`, pass the same `called_operations` mapping to `prepare()` and
@@ -1198,6 +1202,10 @@ bypass its cache. Child calls have no independent durable step or result cache;
 the parent retains its declared outputs and reference support through normal
 publication. Runtime handoff files live in command scratch and follow its existing
 cleanup lifetime.
+
+To [replay](debugging-executions.md) a parent execution, supply its configured
+creator classes alongside any static composite children. Artisan restores the
+recorded keys and fixed settings.
 
 ### Supply declared supporting artifacts
 
