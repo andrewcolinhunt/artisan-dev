@@ -276,6 +276,17 @@ def test_cached_membership_keeps_current_and_origin_distinct(tmp_path) -> None:
     assert row.step_run_id == current.step_run_id
 
 
+def test_observations_preserve_a_missing_origin(tmp_path: Path) -> None:
+    root = tmp_path / "store"
+    metric = MetricArtifact.draft({"score": 1}, "score.json").finalize()
+    selection = append_metric_attempt(root, [metric], step_number=4)
+
+    report = read_metric_observations(str(root), selection, [["score"]])
+    assert report.observation_count == 1
+    row = report.observations[0]
+    assert (row.step_number, row.origin_step_number) == (4, None)
+
+
 def test_repeated_output_edges_count_one_artifact_membership(tmp_path) -> None:
     root = tmp_path / "store"
     metric = _metric({"score": 1})

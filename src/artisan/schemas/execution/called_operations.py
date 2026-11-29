@@ -35,3 +35,4 @@ class ConfiguredCallScope(BaseModel):
     witness: PreparedCommandWitness | None = None
     gpu: NativeGPUAllocation | None = None
     runtime_env: dict[str, str]
+    step_number: int | None = None

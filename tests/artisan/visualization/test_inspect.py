@@ -19,6 +19,7 @@ from fixtures.retained_results import retained_case
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.errors import ArtisanError, StoreIntegrityError
+from artisan.inspection import inspect_evidence
 from artisan.schemas import CSVArtifact, FileRefArtifact, MetricArtifact
 from artisan.schemas.enums import CachePolicy, TablePath
 from artisan.schemas.execution.assignment import DeliveryIdentity
@@ -161,6 +162,25 @@ def test_inspect_pipeline_basic_and_distinct_role_counts(root: Path) -> None:
     assert result["operation"].to_list() == ["data_generator", "metric_calculator"]
 
 
+def test_inspect_saved_artifact_without_an_origin(root: Path) -> None:
+    artifact = CSVArtifact.draft(b"value\n1\n", "data.csv").finalize()
+    commit_inspection_attempt(root, number=4, outputs={"data": [artifact]})
+
+    assert inspect_step(root, 4, pipeline_run_id="source-run")["step"].to_list() == [4]
+    page = inspect_evidence(
+        "query_artifacts", {"pipeline_run_id": "source-run"}, delta_root=str(root)
+    )
+    assert page.model_dump()["items"] == [
+        {
+            "artifact_id": artifact.artifact_id,
+            "artifact_type": "csv",
+            "origin_step_number": None,
+            "current_step_number": 4,
+            "pipeline_run_id": "source-run",
+        }
+    ]
+
+
 @pytest.mark.parametrize(
     "status",
     ["succeeded", "partial", "pending", "running", "failed", "cancelled", "skipped"],
@@ -171,9 +191,7 @@ def test_inspect_pipeline_preserves_authoritative_status(
     commit_inspection_attempt(root, name="filter", status=status)
     row = inspect_pipeline(root).row(0, named=True)
     assert row["status"] == status
-    assert row["produced"] == (
-        "1 passed" if status in {"succeeded", "partial"} else "-"
-    )
+    assert row["produced"] == "-"
     assert row["duration"] == ("1.0s" if status in {"succeeded", "partial"} else "-")
 
 

@@ -74,6 +74,7 @@ def execute_local_call(
     adapter_factory: Callable[[], ExecuteAdapter] | None = None,
     tool_backend: Literal["pixi", "docker", "apptainer"] = "pixi",
     cache_root: Path | None = None,
+    step_number: int | None = None,
 ) -> ArtifactResult:
     """Execute a validated local boundary using caller-owned paths and context."""
     if next(partition_local_inputs(inputs, plan.recipe.policy), None) is None:
@@ -119,6 +120,7 @@ def execute_local_call(
         execute_adapter=adapter,
         context_artifacts=captured,
         frozen_context=context,
+        step_number=step_number,
     )
     return execution.result
 

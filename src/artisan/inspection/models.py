@@ -224,7 +224,7 @@ class ArtifactIdentity(Projection):
 
     artifact_id: str
     artifact_type: str
-    origin_step_number: int
+    origin_step_number: int | None
     current_step_number: int | None
     pipeline_run_id: str | None
 
