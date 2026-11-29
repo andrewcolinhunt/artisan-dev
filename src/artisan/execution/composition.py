@@ -162,10 +162,11 @@ def execute_local_plan(
     execute_adapter: ExecuteAdapter,
     context_artifacts: Mapping[OccurrenceAddress, Artifact],
     frozen_context: FrozenBoundaryContext,
+    step_number: int | None = None,
 ) -> PlanExecution:
-    """Partition a standalone root while retaining one exact visible boundary."""
+    """Partition a local call while retaining one exact visible boundary."""
     runtime = _PlanRuntime(
-        invoke, invocation_id, execute_adapter, frozen_context, None, None
+        invoke, invocation_id, execute_adapter, frozen_context, step_number, None
     )
     boundary = runtime.admit(inputs, context_artifacts, None)
     runtime.validate_constants(plan, None)

@@ -24,7 +24,7 @@ class ArtifactRef(BaseModel):
     Attributes:
         artifact_id: The artifact's identifier.
         artifact_type: Registered artifact type (csv, metric, file_ref, …).
-        origin_step_number: The step number that produced the artifact.
+        origin_step_number: The step number that produced the artifact, if recorded.
         current_step_number: The artifact's logical step in a run-scoped
             projection. None for an unscoped global query.
         pipeline_run_id: The run this ref was matched under when a run
@@ -37,7 +37,7 @@ class ArtifactRef(BaseModel):
 
     artifact_id: str
     artifact_type: str
-    origin_step_number: int
+    origin_step_number: int | None
     current_step_number: int | None = None
     pipeline_run_id: str | None = None
     metadata: dict[str, Any] = {}

@@ -269,6 +269,7 @@ def test_assignment_adapter_includes_captured_context_and_direct_external_inputs
         SimpleNamespace(
             inputs={"source": [artifacts[0]]},
             context_artifacts={"captured": artifacts[1]},
+            step_number=7,
         ),
     )
     adapter = bindings.create_adapter(
@@ -278,3 +279,4 @@ def test_assignment_adapter_includes_captured_context_and_direct_external_inputs
     adapter(operation, ())
     assert route.call_args.kwargs["external_files"] == (context, direct)
     assert route.call_args.kwargs["input_files"] == ()
+    assert route.call_args.kwargs["step_number"] == 7

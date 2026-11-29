@@ -73,9 +73,7 @@ def _step_status(state: StepState, counts: Mapping[str, int]) -> RunStepStatus:
     """Format authoritative lifecycle and unique-content counts for inspection."""
     produced, duration = "-", "-"
     if state.status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:
-        if "Filter" in (state.operation_class or "") or "filter" in state.step_name:
-            produced = f"{state.succeeded_count or 0} passed"
-        elif counts:
+        if counts:
             produced = ", ".join(
                 f"{count} {kind}" for kind, count in sorted(counts.items())
             )

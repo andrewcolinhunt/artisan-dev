@@ -11,6 +11,7 @@ from artisan.orchestration import PipelineManager, StepDisposition
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.runners import LocalRunner
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
+from artisan.storage.core.artifact_query import query_artifacts
 
 pytestmark = pytest.mark.integration
 
@@ -43,3 +44,16 @@ def test_configured_calls_publish_only_parent_step(
             outputs = read_current_step_outputs(pipeline.committer, result.step_run_id)
             assert len(outputs) == 1
             assert len(outputs[0].occurrences) == count
+
+        references = query_artifacts(
+            pipeline_env["delta_root"], pipeline_run_id=pipeline.config.pipeline_run_id
+        )
+        origins: dict[str, int] = {}
+        for reference in references:
+            assert reference.current_step_number is not None
+            origin = origins.setdefault(
+                reference.artifact_id, reference.current_step_number
+            )
+            assert reference.origin_step_number == origin
+        assert sum(origin == 0 for origin in origins.values()) == 2
+        assert sum(origin == 1 for origin in origins.values()) == 2

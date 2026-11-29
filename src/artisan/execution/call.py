@@ -116,6 +116,7 @@ def run_operation(
             captured=captured,
             external_files=external_files,
             adapter_factory=adapter_factory,
+            step_number=scope.step_number if scope is not None else None,
         )
     finally:
         _call_lock.release()

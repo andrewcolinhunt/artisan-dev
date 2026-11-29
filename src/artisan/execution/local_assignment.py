@@ -385,6 +385,7 @@ class PreparedLocalBindings:
             runtime_env=runtime_env,
             input_files=input_files,
             external_files=external_files,
+            step_number=assignment.step_number,
         )
 
     def adapter(
@@ -395,6 +396,7 @@ class PreparedLocalBindings:
         runtime_env: Mapping[str, str],
         input_files: tuple[Path, ...] = (),
         external_files: tuple[PreparedExternalFiles, ...] = (),
+        step_number: int | None = None,
     ) -> PreparedExecuteRouter:
         """Route one operation and carry configured calls into its actual process."""
         router = self._adapter(
@@ -413,17 +415,19 @@ class PreparedLocalBindings:
                 msg = "Configured calls require native command targets"
                 raise ValueError(msg)
             router.native_call_context = self._call_scope(
-                self.worker, runtime_env
+                self.worker, runtime_env, step_number=step_number
             ).model_dump(mode="json")
-            router.call_context = self._call_scope(target, runtime_env).model_dump(
-                mode="json"
-            )
+            router.call_context = self._call_scope(
+                target, runtime_env, step_number=step_number
+            ).model_dump(mode="json")
         return router
 
     def _call_scope(
         self,
         target: PreparedNativeEnvironment | ObservedWorker,
         runtime_env: Mapping[str, str],
+        *,
+        step_number: int | None,
     ) -> ConfiguredCallScope:
         assert target.compatibility is not None
         return ConfiguredCallScope(
@@ -438,6 +442,7 @@ class PreparedLocalBindings:
             witness=self.command_witness,
             gpu=self.native_gpu,
             runtime_env=dict(runtime_env),
+            step_number=step_number,
         )
 
     def _adapter(
