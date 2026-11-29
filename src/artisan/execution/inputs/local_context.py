@@ -57,13 +57,18 @@ def capture_local_context(
         )
         for (role, index, kind), members in context.associations.items()
     )
-    references = [
-        FrozenReferences(
-            source=context.ref(role, index=index).address,
-            members=tuple(add(artifact) for artifact in members.values()),
+    references = []
+    reference_contexts = {}
+    for (role, index), members in context.references.items():
+        group = {add(artifact): artifact for artifact in members.values()}
+        references.append(
+            FrozenReferences(
+                source=context.ref(role, index=index).address, members=tuple(group)
+            )
         )
-        for (role, index), members in context.references.items()
-    ]
+        for address, artifact in group.items():
+            if isinstance(artifact, ExecutionConfigArtifact):
+                reference_contexts[address] = ReferenceContext(group)
     constants = tuple(
         FrozenConstant(
             call_path=binding.call_path,
@@ -81,11 +86,13 @@ def capture_local_context(
             continue
         if source in supplied:
             continue
-        if source in constant_addresses:
+        if source in constant_addresses or source in reference_contexts:
             required = ArtifactTypeDef.get(
                 artifact.artifact_type
             ).resolve_required_references(
-                artifact, ReferenceContext({**inventory, **captured})
+                artifact,
+                reference_contexts.get(source)
+                or ReferenceContext({**inventory, **captured}),
             )
             references.append(
                 FrozenReferences(

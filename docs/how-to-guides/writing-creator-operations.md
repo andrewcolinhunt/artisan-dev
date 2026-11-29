@@ -1112,6 +1112,12 @@ Each call creates separate directories beneath that path. Files remain after
 success or failure until you remove them. Keep them while using file-backed
 outputs or supporting artifacts. A failed call raises and returns no result.
 
+A referenced config remains an ordinary config artifact; its materialized JSON
+keeps its artifact-reference markers. For a direct call, both the nested config
+and its dependencies must be explicit references of the input config and supplied
+in that input's `config_references` map. Missing nested dependencies fail before
+operation phases run. The call does not retrieve them from a store.
+
 The operation's execution method determines its process and software:
 
 | Execution method | Where it runs | Software |

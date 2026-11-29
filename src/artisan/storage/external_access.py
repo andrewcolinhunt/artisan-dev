@@ -23,6 +23,7 @@ from artisan.utils.hashing import STREAM_CHUNK_BYTES, compute_stream_digest
 
 __all__ = [
     "PreparedExternalFiles",
+    "expected_receipt_digest",
     "prepare_external_files",
     "verify_prepared_external_files",
 ]
