@@ -29,6 +29,12 @@ def test_package_version_matches_manifest_and_installed_metadata() -> None:
 _PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
     "artisan": ("__version__",),
     "artisan.execution.environments": (),
+    "artisan.storage.external_access": (
+        "PreparedExternalFiles",
+        "expected_receipt_digest",
+        "prepare_external_files",
+        "verify_prepared_external_files",
+    ),
     "artisan.inspection": (
         "EvidenceExportReceipt",
         "InspectionCatalog",

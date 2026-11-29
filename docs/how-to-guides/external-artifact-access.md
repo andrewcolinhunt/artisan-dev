@@ -161,6 +161,13 @@ rewrite historical evidence to enable the feature.
 
 ## Expose the installation to Docker or Modal
 
+When passing an already-prepared installation between operations, use
+`expected_receipt_digest(descriptor)` from `artisan.storage.external_access` to
+reconstruct its `PreparedExternalFiles` metadata. This function uses only the
+descriptor; it does not prepare or verify files. Call
+`verify_prepared_external_files` before using the reconstructed binding. That
+check reads the existing receipt and checks the layout without hashing payloads.
+
 Docker uses the local runner's explicit external-file mapping with the prepared
 Docker tool backend. The selected installation is mounted read-only through the
 existing command adapter. The operation receives its runtime path through the

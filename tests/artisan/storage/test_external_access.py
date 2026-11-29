@@ -16,9 +16,9 @@ from artisan.schemas.artifact.external_descriptor import (
     ExternalFilesDescriptor,
     PreparedExternalFiles,
     expected_receipt_bytes,
-    expected_receipt_digest,
 )
 from artisan.storage.external_access import (
+    expected_receipt_digest,
     prepare_external_files,
     verify_prepared_external_files,
 )
@@ -86,8 +86,14 @@ def test_repeated_verification_never_reads_or_hashes_payload(
     monkeypatch.setattr(
         "artisan.storage.external_access.compute_stream_digest", forbidden
     )
-    assert verify_prepared_external_files(prepared) == tmp_path
-    assert verify_prepared_external_files(prepared) == tmp_path
+    restored = PreparedExternalFiles(
+        root=tmp_path,
+        descriptor=prepared.descriptor,
+        receipt_digest=expected_receipt_digest(prepared.descriptor),
+    )
+    assert restored == prepared
+    assert verify_prepared_external_files(restored) == tmp_path
+    assert verify_prepared_external_files(restored) == tmp_path
 
 
 @pytest.mark.parametrize(
