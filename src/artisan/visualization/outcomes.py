@@ -180,7 +180,7 @@ class MetricEvidenceRef(StrictModel):
     step_run_id: str
     role: str
     artifact_id: str
-    origin_step_number: int
+    origin_step_number: int | None
     original_name: str | None = None
 
 
@@ -347,7 +347,7 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _hydrate_metric(row: dict[str, Any], origin: int) -> MetricArtifact:
+def _hydrate_metric(row: dict[str, Any], origin: int | None) -> MetricArtifact:
     try:
         if row.get("metadata"):
             metadata = json.loads(row["metadata"], object_pairs_hook=_unique_object)
@@ -446,7 +446,7 @@ def _reference(
 
 def _observations_from_rows(
     rows: pl.DataFrame,
-    origins: dict[str, int],
+    origins: dict[str, int | None],
     selection: ResolvedOutcomeSelection,
     projection: _Projection,
 ) -> list[MetricObservation]:

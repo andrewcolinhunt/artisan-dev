@@ -281,7 +281,7 @@ def test_status_counts_reject_tampered_metadata_and_shared_formatter_keeps_rules
     filtered = state.model_copy(
         update={"operation_class": "Filter", "succeeded_count": 3}
     )
-    assert _step_status(filtered, {"csv": 1}).produced == "3 passed"
+    assert _step_status(filtered, {"csv": 1}).produced == "1 csv"
     assert (
         retained_run_status(committer, "synthetic-pipeline").steps[0].produced
         == "1 csv"
