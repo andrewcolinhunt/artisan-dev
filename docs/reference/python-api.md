@@ -33,7 +33,8 @@ signature and docstring for arguments, defaults, return values, and exceptions.
 | Traverse provenance | `artisan.provenance` | `provenance_edges`, `walk_forward`, `walk_backward` |
 | Read direct retained edges, with optional role and execution filters | `artisan.storage` | `ArtifactStore.provenance.load_direct_edges_df` |
 | Implement a runner provider | `artisan.orchestration.runner_api` | `LocalRunner`, `AssignmentAttempt`, `AssignmentHandle`, `CuratorHandle`, `WorkerOwner`, `PreparedCalledOperation` |
-| Inspect a Modal worker boundary | `artisan_modal` (optional package) | `ModalSoftware`, `CallObservation`, `modal_owner_observations` |
+| Prepare and run workers on Modal | `artisan.modal` | `ModalRunner`, `ModalVolumeBinding` |
+| Inspect a Modal worker boundary | `artisan.modal` | `ModalSoftware`, `CallObservation`, `modal_owner_observations` |
 
 For structured error definitions, see `artisan.errors`: `ArtisanError`,
 `ArtisanErrorEnvelope`, and `ErrorCode`. See

@@ -7,20 +7,19 @@ their definitions.
 
 ## Prepare software before submitting work
 
-Install the provider version matching your Artisan version and the application
-packages needed by your definitions. Declare worker software in a locked Pixi
-project containing Artisan, the provider, and those packages. Tool dependencies
-remain in the operations' own `Environment` declarations.
+Declare worker software in a locked Pixi project with the same Artisan version
+as the controller and the application packages your definitions use. Tool
+dependencies remain in the operations' own `Environment` declarations.
 
-With the optional Modal provider installed and your account configured, this
-fragment prepares an imported operation. Replace the project path and operation
-with your application:
+For Modal, install `dexterity-artisan[modal]` in the controller and worker
+environments and configure your Modal account. Replace the project path and
+operation in this example with your own.
 
 ```python
 from pathlib import Path
 
+from artisan.modal import ModalRunner
 from artisan.schemas import Environment
-from artisan_modal import ModalRunner
 from my_application.operations import Align
 
 runner = ModalRunner(
