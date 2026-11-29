@@ -34,7 +34,8 @@ While building a pipeline, obtain this ID from
 
 Suppose a run reuses three datasets at step 2 that were first created at step 0
 of an older run. A run-scoped query at step 2 shows those three datasets. Their
-`origin_step_number` remains 0.
+`origin_step_number` remains 0. When an artifact has no recorded pipeline
+origin, the query still shows its current step and returns `null` for the origin.
 
 `inspect_pipeline` defaults to the latest run. In contrast, omitting
 `pipeline_run_id` from `inspect_step`, `inspect_metrics`, or `inspect_csv`
@@ -46,8 +47,10 @@ skipped, or unfinished retry has no accepted outputs; an earlier success is not
 used as a fallback. Partial results include only accepted successful outputs.
 An older execution contributes only when the selected attempt explicitly reuses it.
 
-To count the artifacts accepted by a `Filter` step, use `inspect_step`. The
-`produced` summary in `inspect_pipeline` counts the successful curator execution.
+The `produced` column in `inspect_pipeline` counts distinct accepted artifacts by
+type. In a `Filter` preview, it includes artifacts passed through even if they
+failed the criteria. The filter's `total_passed` diagnostic counts the artifacts
+that met the criteria.
 
 To inspect a particular attempt, retain its `StepResult.step_run_id` and pass it
 as `step_run_id` to `inspect_step`, `inspect_metrics`, or `inspect_csv`. For example,

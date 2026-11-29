@@ -26,7 +26,9 @@ from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
 from artisan.schemas.specs.input_models import PreprocessInput
 
 
-def scope_for(selections: dict[str, CalledOperation]) -> ConfiguredCallScope:
+def scope_for(
+    selections: dict[str, CalledOperation], *, step_number: int | None = None
+) -> ConfiguredCallScope:
     return ConfiguredCallScope(
         operations=tuple(
             PreparedCalledOperation(contract=item.contract, environment_key=None)
@@ -37,6 +39,7 @@ def scope_for(selections: dict[str, CalledOperation]) -> ConfiguredCallScope:
         pixi=Path.home() / ".pixi/bin/pixi",
         system_env=Path("/usr/bin/env"),
         runtime_env={},
+        step_number=step_number,
     )
 
 
@@ -124,7 +127,8 @@ def test_running_command_reuses_selection_for_native_and_command_calls(
                 f"candidate_{index}": CalledOperation(Scale, {"factor": index})
                 for index in range(100)
             },
-        }
+        },
+        step_number=7,
     )
     assert len(scope.model_dump_json()) > 65_536
     worker = observe_current_worker(TRANSPORT_PACKAGES)
@@ -146,12 +150,15 @@ def reject_lookup(*args: object, **kwargs: object) -> None:
     raise AssertionError("Configured call performed software lookup")
 local_execution.select_local_software = reject_lookup
 values = []
+origins = []
 for value in (2, 4):
     native = run_operation(Scale, selection_key="native", params={"value": value})
     command = run_operation(CommandScale, selection_key="command", params={"value": value}, work_dir=Path.cwd())
-    values.append([native.artifacts["metrics"][0].values, command.artifacts["metrics"][0].values])
+    artifacts = [native.artifacts["metrics"][0], command.artifacts["metrics"][0]]
+    values.append([artifact.values for artifact in artifacts])
+    origins.append([artifact.origin_step_number for artifact in artifacts])
 controller = run_operation(ControllerScale, selection_key="controller", params={"value": 7}, work_dir=Path.cwd())
-Path("report.json").write_text(json.dumps({"pid": os.getpid(), "values": values, "controller": controller.artifacts["metrics"][0].values}))
+Path("report.json").write_text(json.dumps({"pid": os.getpid(), "values": values, "origins": origins, "controller": controller.artifacts["metrics"][0].values}))
 """
     run_command(
         environment,
@@ -159,6 +166,7 @@ Path("report.json").write_text(json.dumps({"pid": os.getpid(), "values": values,
         cwd=str(tmp_path),
     )
     report = json.loads((tmp_path / "report.json").read_text())
+    assert report["origins"] == [[7, 7], [7, 7]]
     assert report["controller"]["value"] == 14
     assert report["controller"]["pid"] != report["pid"]
     assert [pair[0]["value"] for pair in report["values"]] == [4, 8]
