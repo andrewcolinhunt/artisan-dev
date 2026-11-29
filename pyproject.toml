@@ -42,7 +42,7 @@ dependencies = [
 [project.optional-dependencies]
 s3 = ["botocore", "s3fs"]
 gcs = ["gcsfs"]
-modal = ["modal"]
+modal = ["modal==1.4.1", "s3fs==2026.2.0"]
 mcp = ["fastmcp>=3.4.0", "pydantic-settings", "typer"]
 
 [project.scripts]

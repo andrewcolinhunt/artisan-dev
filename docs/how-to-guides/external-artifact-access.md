@@ -179,7 +179,7 @@ are already prepared:
 ```python
 from pathlib import Path
 
-from artisan_modal import ModalRunner, ModalVolumeBinding
+from artisan.modal import ModalRunner, ModalVolumeBinding
 from artisan.storage.external_access import PreparedExternalFiles
 
 remote_files = PreparedExternalFiles(

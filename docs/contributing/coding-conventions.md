@@ -204,6 +204,6 @@ every selected test passes without skips. The full and integration test tasks
 also require these container checks; `test-unit` remains service-free.
 
 Native platform checks and these container checks run in CI. Live Modal
-checks use the optional provider's
-[qualification harness](../../packages/artisan-modal/tests/qualification/final_launch.py).
+checks use the
+[qualification harness](../../tests/qualification/modal/final_launch.py).
 They require a configured account and allocate temporary cloud resources.
