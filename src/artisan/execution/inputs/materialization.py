@@ -279,12 +279,6 @@ def materialize_captured_references(
             if any(not is_hex_id(key) for key in captured):
                 msg = "Config references must be 32-character hexadecimal artifact IDs"
                 raise ValueError(msg)
-            if any(
-                isinstance(value, ExecutionConfigArtifact)
-                for value in captured.values()
-            ):
-                msg = "Typed config references cannot target another config"
-                raise ValueError(msg)
             assert config.artifact_id is not None
             result[config.artifact_id] = captured
     loaded = {key: value for values in result.values() for key, value in values.items()}

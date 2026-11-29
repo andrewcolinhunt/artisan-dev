@@ -418,6 +418,63 @@ def test_run_operation_unexported_support_supplies_next_call(tmp_path: Path) -> 
     assert following.artifacts["metrics"][0].values == {"score": 5}
 
 
+@pytest.mark.parametrize("complete", [False, True])
+def test_run_operation_nested_configs_use_each_explicit_reference_group(
+    tmp_path: Path,
+    complete: bool,
+) -> None:
+    phases = []
+
+    class ReadNestedConfig(_ReadConfig):
+        name = "direct_read_nested_config"
+
+        def preprocess(self, inputs: PreprocessInput) -> dict[str, Any]:
+            phases.append("preprocess")
+            values = []
+            for index in range(len(inputs.input_artifacts["config"])):
+                captured = inputs.referenced_artifacts(
+                    inputs.ref("config", index=index)
+                )
+                nested = next(
+                    item
+                    for item in captured.values()
+                    if isinstance(item, ExecutionConfigArtifact)
+                )
+                assert Path(nested.materialized_path).read_bytes() == nested.content
+                (reference,) = nested.get_artifact_references()
+                values.append(coordinate(captured[reference]))
+            return {"values": PerArtifact(values)}
+
+    leaf = structure(7)
+    nested = ExecutionConfigArtifact.draft(
+        {"source": {"$artifact": leaf.artifact_id}}, "nested"
+    ).finalize()
+    content = {"nested": {"$artifact": nested.artifact_id}}
+    captured = {nested.artifact_id: nested}
+    if complete:
+        content["source"] = {"$artifact": leaf.artifact_id}
+        captured[leaf.artifact_id] = leaf
+    config = ExecutionConfigArtifact.draft(content, "parent").finalize()
+    kwargs = {
+        "inputs": {"config": [config, config]},
+        "config_references": {("config", index): captured for index in range(2)},
+        "work_dir": tmp_path / "calls",
+    }
+    if not complete:
+        with pytest.raises(ValueError, match="referent is missing or ambiguous"):
+            run_operation(ReadNestedConfig, **kwargs)
+        assert phases == []
+        assert not list((tmp_path / "calls").rglob("*.json"))
+        return
+    result = run_operation(ReadNestedConfig, **kwargs)
+    assert [item.values for item in result.artifacts["metrics"]] == [
+        {"score": 7},
+        {"score": 7},
+    ]
+    assert [edge.source_input_index for edge in result.lineage["metrics"]] == [0, 1]
+    assert nested.values == {"source": {"$artifact": leaf.artifact_id}}
+
+
 def test_run_operation_reentrant_calls_fail_and_release_entry_guard() -> None:
     class Recursive(Transform):
         name = "direct_recursive"
