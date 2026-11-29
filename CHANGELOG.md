@@ -10,6 +10,12 @@ User-facing changes are recorded here using
 - Call a creator or composite in the current process with `run_operation`.
   Use `Executor` for a scoped scratch directory across calls. See
   [direct operation calls](docs/how-to-guides/writing-creator-operations.md#call-operation-directly).
+- Select creator calls at preparation and submission with `CalledOperation`.
+  The containing step captures the selection and publishes its own outputs. See
+  [configured calls](docs/how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration).
+- Cancel one dispatched creator unit by its exact attempt with
+  `PipelineManager.cancel_unit()`. Other units can finish and publish their
+  results. See [targeted cancellation](docs/concepts/execution-flow.md#cancel-one-dispatched-unit).
 - Define fixed finalized artifacts in `InputSpec.default`. Omitted roles use
   those artifacts, while explicit inputs replace them. Creators can declare
   inputs shared across batches and optional parent roles on individual results.
@@ -94,8 +100,10 @@ User-facing changes are recorded here using
 ### Fixed
 
 - Filter criteria detect ambiguous metric fields even when their names start
-  with an underscore. Specify a step name or number to select the metric source.
-
+  with an underscore. Step-qualified criteria select metrics by their recorded
+  origin step number.
+- The evidence export command uses the supplied files root and storage options
+  when opening the source store.
 - File reference materialization restores the recorded original filename,
   including its extension, inside the artifact's own directory.
 - Native Pixi preparation honors an explicitly supplied `PIXI_OFFLINE` setting.
@@ -104,6 +112,8 @@ User-facing changes are recorded here using
 
 ### Removed
 
+- Removed `AnchoredNameGrouping`. For exact-name input pairing, see
+  [name-based pairing](docs/tutorials/02-pipeline-design/05-name-based-pairing.ipynb).
 - Removed the notebook `InteractiveFilter` and its selection operation. For new
   selections, see the [Metrics and Filtering tutorial](docs/tutorials/02-pipeline-design/03-metrics-and-filtering.ipynb).
   Existing selections in retained stores remain readable through ordinary

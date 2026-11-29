@@ -90,6 +90,16 @@ and skipped attempts never qualify.
 
 ---
 
+(glossary-called-operation)=
+## CalledOperation
+
+A creator definition and its fixed settings, selected by key when you prepare
+and submit a step. The running operation uses that key to call the creator
+inside its own step. See
+[Select calls through run configuration](../how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration).
+
+---
+
 (glossary-cancellation-status)=
 ## CancellationStatus
 
@@ -149,10 +159,10 @@ new artifacts from inputs, run in worker processes via a
 (glossary-curator-operation)=
 ## Curator operation
 
-A lightweight [operation](#glossary-operation) subclass that routes, filters,
-or merges artifacts without heavy computation. Curators implement a single
-`execute_curator()` method and run in an isolated spawned subprocess on the
-orchestrator, with no external step-runner dispatch or working sandbox. See
+An [operation](#glossary-operation) subclass that ingests, routes, filters,
+or merges artifacts. A [step runner](#glossary-backend) places the curator
+worker, which calls `execute_curator()` without the creator's three-phase
+working directories. See
 [Operations Model](../concepts/operations-model.md).
 
 ---
@@ -283,10 +293,9 @@ See [Hydration](../concepts/artifacts-and-content-addressing.md#hydration-contro
 (glossary-input-spec)=
 ## InputSpec
 
-An input role's artifact type, required status, and delivery settings, declared
-in an operation's `inputs` mapping. See
-[Input specs](../concepts/operations-model.md#input-specs) for hydration,
-materialization, and typed config dependencies.
+An input role's artifact type, required status, delivery settings, and optional
+fixed artifact defaults, declared in an operation's `inputs` mapping. See
+[Input specs](../concepts/operations-model.md#input-specs).
 
 ---
 
@@ -295,6 +304,7 @@ materialization, and typed config dependencies.
 
 An exact parent relationship declared in `ArtifactResult.lineage`. It identifies
 an output by role and index, and its parent by input ID or sibling-output index.
+For repeated input IDs, the input position and invocation identify the occurrence.
 See [Explicit lineage](../concepts/provenance-system.md#explicit-lineage).
 
 ---
@@ -346,10 +356,10 @@ configuration, method implementations) and registers the operation by name.
 (glossary-output-reference)=
 ## OutputReference
 
-A lightweight reference to a previous step's output, created by
-`step_result.output("role")` or `step_future.output("role")`. Used to wire
-steps together without moving data. The framework resolves references to
-concrete artifact IDs during downstream input preparation.
+A reference to the output role of an exact step attempt in one store. Use
+`step_result.output("role")` or `step_future.output("role")` to wire steps
+together. The framework resolves the accepted artifacts during downstream
+input preparation.
 
 ---
 

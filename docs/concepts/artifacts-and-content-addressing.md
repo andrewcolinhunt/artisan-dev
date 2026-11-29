@@ -169,6 +169,10 @@ definition class is imported. It requires a matching concrete artifact type,
 a unique non-reserved table path, and, for external types, the common locator,
 verification, and materialization contract.
 
+Every type admitted for execution also declares a required-reference policy.
+This policy identifies other artifact occurrences needed to use the artifact's
+content. A self-contained type sets `required_references = None`.
+
 Keep these classes in the application package. Every worker, reader, repair
 process, and replay process that needs the type must load its definitions.
 Declare trusted application modules before opening the store; importing a type

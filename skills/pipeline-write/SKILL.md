@@ -36,8 +36,9 @@ Pass a canonical worker `Environment` when qualified prepared software is needed
 Operation declarations independently select their command environments.
 
 Call the chosen runner's preparation methods for the definitions and effective
-parameters before execution when software must be built or installed. Normal
-run/submit/resolve does not provision. See
+parameters before execution when software must be built or installed. When a
+step uses [configured creator calls](../../docs/how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration),
+pass the same `called_operations` mapping to preparation and submission. See
 [Prepare Execute Environments](../../docs/how-to-guides/execute-environments.md).
 Use provider documentation for its preparation, credentials, storage access, and
 resource requirements. Core does not reconstruct arbitrary provider instances.

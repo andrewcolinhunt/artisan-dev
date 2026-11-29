@@ -8,9 +8,9 @@ fixtures or companion modules from that checkout.
 Follow the sections below for the local learning path. The two optional Modal
 tutorials appear at the end. Both need Modal and object-storage credentials.
 
-Each notebook creates a named directory under `runs/`. Rerunning its
-`tutorial_setup` cell deletes that tutorial's previous results unless the call
-sets `clean=False`. The caching examples show when to preserve a previous run.
+Local notebooks keep their results in temporary workspaces. Within a workspace,
+rerunning `tutorial_setup` clears that named run directory unless the call
+sets `clean=False`. The caching examples show when to keep a previous run.
 
 ## Getting started
 

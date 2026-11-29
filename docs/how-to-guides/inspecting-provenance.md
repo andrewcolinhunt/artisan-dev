@@ -46,6 +46,9 @@ skipped, or unfinished retry has no accepted outputs; an earlier success is not
 used as a fallback. Partial results include only accepted successful outputs.
 An older execution contributes only when the selected attempt explicitly reuses it.
 
+To count the artifacts accepted by a `Filter` step, use `inspect_step`. The
+`produced` summary in `inspect_pipeline` counts the successful curator execution.
+
 To inspect a particular attempt, retain its `StepResult.step_run_id` and pass it
 as `step_run_id` to `inspect_step`, `inspect_metrics`, or `inspect_csv`. For example,
 given a saved `previous_result` from step 0:
@@ -87,8 +90,9 @@ from artisan.visualization import inspect_csv
 data = inspect_csv(delta_root, step_number=0, pipeline_run_id=run_id)
 ```
 
-Use `name="dataset_00000"` to narrow the query by original name. Use
-`inspect_step` first to check available names and types. See
+Use `name="dataset_00000"` to read the first match by original name. If names
+repeat, select by artifact ID when exporting. Use `inspect_step` to check
+available names and types. See
 [Export Pipeline Results](exporting-results.md) to save these tables or
 materialize individual artifacts.
 
@@ -155,9 +159,10 @@ ancestor_ids = store.provenance.get_ancestor_ids(artifact_id)
 metric_ids = store.provenance.get_descendant_ids(artifact_id, descendant_type="metric")
 ```
 
-The descendant query follows every reachable derivation edge. Do not restrict
-it to the source artifact's origin step: descendants can originate in later
-steps or other runs.
+The descendant query follows reachable derivations across steps and runs.
+Transitive queries include ancestry projected across discarded composite
+intermediates. A type filter selects which IDs to return and still follows
+edges through other artifact types.
 
 To keep the roles on direct relations, continue with the same store and artifact:
 
@@ -165,13 +170,11 @@ To keep the roles on direct relations, continue with the same store and artifact
 edges = store.provenance.load_direct_edges_df({artifact_id}, include_roles=True)
 ```
 
-This includes parents without an origin step, such as externally referenced
-artifacts. It reads the visible ordinary direct graph across executions; selecting
-accepted target content IDs alone does not select the execution that produced
-them. Pass `execution_ids` from authoritative run or attempt membership when you
-need that narrower scope. An explicitly empty execution selection matches no
-edges. The existing `load_edges_df` method instead filters both endpoints by
-their first origin step numbers.
+This includes direct parents without an origin step, such as externally
+referenced artifacts. The same target content ID can occur in several
+executions. Pass `execution_ids` from authoritative run or attempt membership
+to restrict the result to those producers. An empty execution selection returns
+no edges. Use `load_edges_df` for a graph scoped by both endpoints' origin steps.
 
 To load directly associated metrics as artifact objects:
 
@@ -186,6 +189,24 @@ ancestors_a = set(store.provenance.get_ancestor_ids(artifact_a_id))
 ancestors_b = set(store.provenance.get_ancestor_ids(artifact_b_id))
 shared = ancestors_a & ancestors_b
 ```
+
+### Inspect a limited neighborhood
+
+When you need the edges near an artifact, continue with the same store and
+artifact ID and set the maximum number of hops.
+
+```python
+from artisan.provenance import provenance_edges
+
+neighborhood = provenance_edges(delta_root, artifact_id, depth=2)
+print(neighborhood.edges)
+print(neighborhood.truncated)
+```
+
+Use `direction="forward"` for descendants. `truncated=True` means the walk
+stopped at the depth limit with unvisited neighbors. The reader loads the full
+directional adjacency before walking, so reducing depth limits the walk and
+returned neighborhood.
 
 ### Look up origin metadata
 

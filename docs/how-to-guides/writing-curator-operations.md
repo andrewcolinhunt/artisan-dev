@@ -46,7 +46,6 @@ class SimpleMerge(OperationDefinition):
 
     runtime_defined_inputs: ClassVar[bool] = True
     independent_input_streams: ClassVar[bool] = True
-    hydrate_inputs: ClassVar[bool] = False
 
     inputs: ClassVar[dict[str, InputSpec]] = {}
 
@@ -234,9 +233,8 @@ process that uses the operation; see
 
 For a merge-like operation, `runtime_defined_inputs=True` lets callers choose
 input roles, and `independent_input_streams=True` allows different stream lengths.
-Use `hydrate_inputs=False` when only IDs are needed. The complete `SimpleMerge`
-example above combines these settings; see the
-[operation docstrings](../reference/python-api.md) for their exact contracts.
+Artisan supplies artifact IDs in each role's DataFrame. Read content through
+the store when your curator needs it.
 
 ### Input and output specs
 
@@ -250,9 +248,9 @@ match at class definition time.
 
 For curator input and output validation:
 
-- `derives_from=None` is valid for passthrough outputs. When a curator returns
-  drafts in `ArtifactResult`, it must declare parent roles and exact parents,
-  using the same validation as creators.
+- Passthrough outputs use `derives_from=None`. A declared output that produces
+  drafts uses the same lineage contract as a creator. A dynamic output role
+  produces roots and supplies an empty lineage list.
 - `preprocess()` is not required, even when inputs are declared
 
 ### Method signature
@@ -376,7 +374,6 @@ class TaggedMerge(OperationDefinition):
 
     runtime_defined_inputs: ClassVar[bool] = True
     independent_input_streams: ClassVar[bool] = True
-    hydrate_inputs: ClassVar[bool] = False
 
     inputs: ClassVar[dict[str, InputSpec]] = {}
 
@@ -478,55 +475,56 @@ source-pipeline ancestry or create edges to foreign IDs.
 (filter)=
 ### Filter
 
-Keep artifacts whose metrics pass all criteria:
+Keep artifacts whose metrics pass all criteria. In an open pipeline, generate
+two sample datasets and filter them on their mean score and row count:
 
 ```python
 from artisan.operations.curator import Filter
+from artisan.operations.examples import DataGeneratorWithMetrics, MetricCalculator
+from artisan.orchestration import StepStatus
 
-pipeline.run(
-    definition=Filter,
-    name="filter",
-    inputs={"passthrough": output("prev_step", "results")},
+generated = pipeline.run(
+    DataGeneratorWithMetrics,
+    params={"count": 2, "rows_per_file": 1, "seed": 42},
+)
+measured = pipeline.run(
+    MetricCalculator,
+    inputs={"dataset": generated.output("datasets")},
+)
+filtered = pipeline.run(
+    Filter,
+    inputs={"passthrough": generated.output("datasets")},
     params={
         "criteria": [
-            {"metric": "score", "operator": "gt", "value": 0.5},
+            {"metric": "mean_score", "operator": "gt", "value": 0.2},
+            {
+                "metric": "summary.row_count",
+                "operator": "eq",
+                "value": 1,
+                "step_number": measured.step_number,
+            },
         ],
     },
 )
+assert filtered.status is StepStatus.SUCCEEDED, filtered.error
+assert filtered.metadata["diagnostics"]["total_passed"] == 1
 ```
 
-Use bare metric field names. `Filter` finds descendant metrics through provenance;
-add `step` or `step_number` when field names collide:
+Use field names such as `score`, or dotted names such as `quality.score` for
+nested values. Without a step selector, `Filter` finds descendant metrics by
+walking forward from the input artifacts. A field with non-null values from
+more than one producing step is ambiguous. Set `step` or `step_number` to
+choose a producer.
 
-```python
-pipeline.run(
-    definition=Filter,
-    name="multi_filter",
-    inputs={"passthrough": output("generate", "results")},
-    params={
-        "criteria": [
-            {"metric": "mean_score", "operator": "gt", "value": 0.3},
-            {"metric": "score", "operator": "gt", "value": 0.8, "step": "calc_quality"},
-        ],
-    },
-)
-```
+When you select a step, Artisan walks backward from metrics that originated at
+that step number to match each metric to a nearest artifact in the input
+selection. Reusing a metric from cache preserves its original production step.
+Use `step_number` when a step name matches more than one step. A missing or
+null value fails the criterion. Operators are `gt`, `ge`, `lt`, `le`, `eq`, and `ne`.
 
-Supported operators: `gt`, `ge`, `lt`, `le`, `eq`, `ne`.
-
-Set `passthrough_failures=True` to preview removals while retaining every artifact:
-
-```python
-pipeline.run(
-    definition=Filter,
-    name="dry_run_filter",
-    inputs={"passthrough": output("generate", "results")},
-    params={
-        "criteria": [{"metric": "score", "operator": "gt", "value": 0.9}],
-        "passthrough_failures": True,
-    },
-)
-```
+Set `passthrough_failures=True` in `params` to retain every input while
+previewing the filter. Read `metadata["diagnostics"]["funnel"]` on the result to
+see how many artifacts would survive after each criterion.
 
 ### Merge
 

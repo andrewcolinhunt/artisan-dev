@@ -99,8 +99,8 @@ your first pipeline and the mental model behind the framework.
 ## Quick example
 
 This pipeline reuses the built-in example operations to generate datasets,
-transform them, and compute metrics. `Filter` follows provenance from each
-transformed dataset to its metrics to select results.
+transform them, and compute metrics. `Filter` uses the scores from the selected
+step and keeps three of the five datasets.
 
 ```python
 from pathlib import Path
@@ -108,41 +108,51 @@ from pathlib import Path
 from artisan.orchestration import PipelineManager
 from artisan.operations.examples import DataGenerator, DataTransformer, MetricCalculator
 from artisan.operations.curator import Filter
+from artisan.visualization import inspect_step
 
+run_root = Path("runs").resolve()
 pipeline = PipelineManager.create(
     name="my_pipeline",
-    delta_root="runs/delta",
-    staging_root="runs/staging",
-    working_root=str(Path("runs/working").resolve()),
+    delta_root=str(run_root / "delta"),
+    staging_root=str(run_root / "staging"),
+    working_root=str(run_root / "working"),
 )
-output = pipeline.output
 
-# Generate datasets -> transform -> compute metrics -> filter by score
-pipeline.run(definition=DataGenerator, name="generate", params={"count": 5, "seed": 42})
-pipeline.run(
-    definition=DataTransformer,
+generated = pipeline.run(DataGenerator, name="generate", params={"count": 5, "seed": 42})
+transformed = pipeline.run(
+    DataTransformer,
     name="transform",
-    inputs={"dataset": output("generate", "datasets")},
-    params={"scale_factor": 2.0, "seed": 42},
+    inputs={"dataset": generated.output("datasets")},
+    params={"scale_factor": 2.0, "noise_amplitude": 0.0},
 )
-pipeline.run(
-    definition=MetricCalculator,
+scored = pipeline.run(
+    MetricCalculator,
     name="score",
-    inputs={"dataset": output("transform", "dataset")},
+    inputs={"dataset": transformed.output("dataset")},
 )
-pipeline.run(
-    definition=Filter,
+filtered = pipeline.run(
+    Filter,
     name="filter",
-    inputs={"passthrough": output("transform", "dataset")},
+    inputs={"passthrough": transformed.output("dataset")},
     params={
         "criteria": [
-            {"metric": "distribution.median", "operator": "gt", "value": 0.5},
+            {
+                "metric": "distribution.median",
+                "operator": "gt",
+                "value": 1.0,
+                "step_number": scored.step_number,
+            },
         ]
     },
 )
 
-result = pipeline.finalize()
-assert result["overall_success"]
+assert pipeline.finalize()["overall_success"]
+selected = inspect_step(
+    str(run_root / "delta"),
+    filtered.step_number,
+    pipeline_run_id=pipeline.config.pipeline_run_id,
+)
+assert selected.height == 3
 ```
 
 ## Development setup
@@ -189,10 +199,10 @@ pixi run -e dev test
 pixi run -e dev test-unit
 ```
 
-`test` includes local notebooks and S3 tests; it needs Docker/MinIO or a
-configured S3 endpoint. Modal checks are separate. See the
-[development task list](docs/getting-started/using-pixi.md#dev-environment) for
-focused suites and their resource requirements.
+`test` includes local notebooks and requires Docker for container checks. S3
+tests use MinIO in Docker or a configured S3 endpoint. Modal checks are separate.
+See the [development task list](docs/getting-started/using-pixi.md#dev-environment)
+for focused suites and their resource requirements.
 
 ### Formatting and linting
 

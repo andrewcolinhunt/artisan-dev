@@ -29,7 +29,7 @@ undeclared inputs or nondeterministic computations reproducible.
 See [Artifacts and Content Addressing](artifacts-and-content-addressing.md) and
 [cache policy](../how-to-guides/configuring-execution.md#set-cache-policy).
 
-## Provenance is always captured, never reconstructed
+## Operations declare exact parents
 
 Execution provenance records which artifacts an execution consumed and produced.
 Artifact provenance records the exact parents of each new output. A batch that
@@ -61,13 +61,12 @@ Keep undeclared external state out of cacheable operations, and use managed
 command execution when Artisan needs to own command cancellation.
 
 Curators receive an `ArtifactStore` because filtering, merging, and ingestion
-need collection queries. They run in isolated local subprocesses even when the
-pipeline uses an external runner for creators. Curators return result objects;
-the orchestrator owns their commits.
+need collection queries. The selected step runner places the curator worker.
+Curators return result objects, and the orchestrator owns their commits.
 
 Pipeline code chooses runner instances and per-step placement. Operations
-provide provider-neutral resource and batching defaults. Composites reuse
-wiring over ordinary steps, each with its own persistence boundary.
+provide provider-neutral resource and batching defaults. Composites run
+reusable creator wiring within one persistence boundary.
 
 See [Operations Model](operations-model.md) and
 [Configure Execution](../how-to-guides/configuring-execution.md).

@@ -99,9 +99,9 @@ result = pipeline.finalize()
 ```
 
 Each `run()` call executes a step, and `output("step_name", "role")` creates a
-lazy reference that connects one step's outputs to another step's inputs. Core
-uses the native `"local"` process runner; optional packages provide runner
-instances for cluster dispatch. Configure either per pipeline or per step.
+reference to the output role of a specific step attempt. Artisan resolves the
+reference when the consumer prepares its inputs. The default runner uses local
+processes. Configure a runner per pipeline or per step to use another provider.
 
 See [Execution Flow](../concepts/execution-flow.md) for how a step runs.
 
