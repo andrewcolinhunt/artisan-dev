@@ -293,3 +293,42 @@ def test_finalize_terminalizes_running_and_queued_cancellations(
     running.result(timeout=5)
     assert pipeline.finalize() is summary
     assert len(pipeline) == 2
+
+
+def test_cancel_one_unit_through_pipeline_manager_keeps_its_packed_sibling(
+    pipeline_env: dict[str, str],
+) -> None:
+    import time
+
+    from artisan.orchestration.engine.retained_executor import RetainedStepExecution
+    from artisan.schemas import BatchStrategy
+    from artisan.schemas.orchestration.step_lifecycle import CancellationStatus
+
+    with PipelineManager.create("cancel-one-unit", **pipeline_env) as pipeline:
+        generated = pipeline.run(DataGenerator, params={"count": 2, "seed": 42})
+        pending = pipeline.submit(
+            DataTransformer,
+            inputs={"dataset": generated.output("datasets")},
+            batch_strategy=BatchStrategy(units_per_worker=2),
+        )
+        execution = pipeline.executions[-1]
+        assert isinstance(execution, RetainedStepExecution)
+        deadline = time.monotonic() + 30
+        while not execution.handles:
+            if pending.done or time.monotonic() >= deadline:
+                pytest.fail("No live packed unit was registered")
+            time.sleep(0.01)
+        selected, sibling = execution.handles
+        assert pipeline.cancel_unit(selected.attempt).status in {
+            CancellationStatus.REQUESTED,
+            CancellationStatus.CONFIRMED,
+        }
+        result = pending.result(timeout=30)
+        assert (result.succeeded_count, result.failed_count) == (1, 1)
+        assert (
+            pipeline.cancel_unit(selected.attempt).status
+            == CancellationStatus.CONFIRMED
+        )
+        assert (
+            pipeline.cancel_unit(sibling.attempt).status == CancellationStatus.REJECTED
+        )

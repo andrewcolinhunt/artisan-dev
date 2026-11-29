@@ -138,6 +138,7 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
         "OwnershipState",
         "Parameters",
         "PreparedAssignmentSoftware",
+        "PreparedCalledOperation",
         "PreparedCommandWitness",
         "PreparedCuratorSoftware",
         "PreparedExternalFiles",

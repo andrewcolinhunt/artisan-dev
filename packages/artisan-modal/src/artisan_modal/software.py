@@ -7,7 +7,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import ClassVar, Literal
 
 from artisan.orchestration.runner_api import (
     Assignment,
@@ -31,6 +31,7 @@ from artisan_modal.volumes import validate_external_roots
 class ModalSoftware:
     """Bind canonical prefixes, actual SDK/image and exact function resources."""
 
+    supports_configured_calls: ClassVar[bool] = True
     image: PreparedModalImage
     local: PreparedLocalBindings
     function: ModalFunctionProfile
@@ -90,6 +91,19 @@ class ModalSoftware:
         witness = self.image.startup.layout.witness if self.local.tools else None
         if self.local.command_witness != witness:
             message = "Modal command witness differs from its measured image input"
+            raise ValueError(message)
+        if self.local.called_operations and (
+            any(
+                item.contract.execution.mode != "native"
+                or item.target is not None
+                or item.environment_key is not None
+                for item in self.local.called_operations
+            )
+            or any(tool.target != self.local.worker for tool in self.local.tools)
+        ):
+            message = (
+                "Modal configured callbacks must run in the prepared worker environment"
+            )
             raise ValueError(message)
 
     @property

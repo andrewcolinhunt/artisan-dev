@@ -1184,10 +1184,12 @@ so preparation checks its Python package coverage. This flag declares a software
 requirement, not a list of callable operations. Python command adapters require
 this package coverage automatically. Ordinary leaf tools need not install Artisan.
 
-The initial configured-call path supports `LocalRunner` with native Pixi tools.
-Docker, Apptainer, and Modal delivery is not yet supported. Ordinary standalone
-calls retain their existing behavior. Configured selections currently contain
-creator operations; static composites remain available through standalone calls.
+`LocalRunner` supports configured calls with native Pixi tools. With
+`ModalRunner`, pass the same `called_operations` mapping to `prepare()` and
+the pipeline run. Select native Python creators and run the parent in the
+prepared worker environment. Each callback runs inside its caller's interpreter.
+Docker and Apptainer tool delivery do not support configured calls. Static
+composites remain available through standalone calls.
 
 Changing a selected operation or fixed setting changes the parent's cache
 identity. Selecting a noncacheable operation disables parent reuse. The parent

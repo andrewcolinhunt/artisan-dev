@@ -72,10 +72,10 @@ def capture_container_inputs(
 
 
 def verify_container_source(
-    declaration: Environment, expected: EnvironmentSource
+    declaration: Environment, expected: EnvironmentSource, platform: str | None = None
 ) -> None:
     """Check canonical source bytes and membership without building or installing."""
-    _verify_current_source(declaration, expected, native_platform())
+    _verify_current_source(declaration, expected, platform or native_platform())
 
 
 def write_container_payload(

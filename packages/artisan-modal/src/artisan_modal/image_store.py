@@ -57,13 +57,13 @@ def publish_image(binding: PreparedModalImage, *, cache_root: Path) -> Path:
 
 def _source_matches(
     declaration: Environment,
-    source: EnvironmentSource,
-    observed: dict[tuple[Environment, EnvironmentSource], bool],
+    target: PreparedNativeEnvironment,
+    observed: dict[tuple[Environment, EnvironmentSource, str], bool],
 ) -> bool:
-    key = declaration, source
+    key = declaration, target.source, target.platform
     if key not in observed:
         try:
-            verify_container_source(declaration, source)
+            verify_container_source(declaration, target.source, target.platform)
         except (FileNotFoundError, ValueError):
             observed[key] = False
         else:
@@ -74,13 +74,13 @@ def _source_matches(
 def _select_target(
     binding: PreparedModalImage,
     declaration: Environment,
-    observed: dict[tuple[Environment, EnvironmentSource], bool],
+    observed: dict[tuple[Environment, EnvironmentSource, str], bool],
 ) -> PreparedNativeEnvironment:
     matches = [
         target
         for target in binding.startup.targets
         if target.source.name == declaration.name
-        and _source_matches(declaration, target.source, observed)
+        and _source_matches(declaration, target, observed)
     ]
     if not matches:
         message = "No unchanged image environment; prepare explicitly"
@@ -110,7 +110,7 @@ def _select_image(
     worker: Environment,
     tools: Sequence[Environment],
     package_names: tuple[str, ...],
-    observed: dict[tuple[Environment, EnvironmentSource], bool],
+    observed: dict[tuple[Environment, EnvironmentSource, str], bool],
 ) -> ImageSelection:
     targets = {
         declaration: _select_target(binding, declaration, observed)
@@ -142,7 +142,7 @@ def lookup_image(
     source observations last for this lookup only; subsequent submissions read
     current authored inputs again. Invalid or ambiguous bindings remain errors.
     """
-    observed: dict[tuple[Environment, EnvironmentSource], bool] = {}
+    observed: dict[tuple[Environment, EnvironmentSource, str], bool] = {}
     matches = []
     for path in sorted(cache_root.glob("modal/images-v2/*/binding.json")):
         binding = PreparedModalImage.model_validate_json(path.read_bytes())
