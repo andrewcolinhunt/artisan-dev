@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -81,12 +82,19 @@ def test_later_startup_failure_retains_paused_transport_until_thread_finishes(
     cast(
         Mock, assignment_request.bindings.worker_profile.environment
     ).side_effect = environment
-    monkeypatch.setattr(CommandSupervisor, "start", lambda: _owner(tmp_path))
     monkeypatch.setattr(threading.Thread, "start", start)
     monkeypatch.setattr("artisan.execution.local_packing.CLEANUP_SECONDS", 0.1)
     launch = Mock(side_effect=AssertionError("Stopped pack attempted a new launch"))
     monkeypatch.setattr("artisan.execution.local_packing.ManagedCommand", launch)
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    with (
+        tempfile.TemporaryDirectory(dir="/tmp") as socket_root,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        monkeypatch.setattr(
+            CommandSupervisor,
+            "start",
+            lambda: _owner(Path(tempfile.mkdtemp(dir=socket_root))),
+        )
         pending = pool.submit(
             launch_local_assignments,
             [assignment_request, assignment_request],
