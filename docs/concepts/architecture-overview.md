@@ -76,9 +76,11 @@ files; the orchestrator owns shared store writes.
 ```
 
 An admitted scientific unit binds the compiled operation or composite, exact
-input occurrences, parameters, and selected software. Dispatch configuration
-supplies storage and working locations. A curator has its own admitted
-store-bound request. Both use the same controller acceptance rules.
+input occurrences, parameters, and selected software. When configuration
+selects additional creator calls, admission also captures those choices and
+their fixed parameters. Dispatch configuration supplies storage and working
+locations. A curator has its own admitted store-bound request. Both use the
+same controller acceptance rules.
 
 Incomplete worker output is not accepted as a successful result. Recovery can
 finish verified output only after the controller has recorded its acceptance claim. The orchestrator writes the
@@ -103,9 +105,9 @@ units sequentially, and its owner remains active until shared resources close.
 Result delivery and worker closure are separate facts. The worker uses the shared
 Artisan lifecycle; providers do not implement their own persistence rules.
 
-Confirmed cancellation requires evidence that work never started, or that
-workers and managed commands stopped.
-An accepted remote cancellation request alone does not prove termination. See
+The controller can cancel a pipeline or target one dispatched creator unit
+while its siblings continue. Confirmed cancellation requires evidence that
+the target never started or that its work stopped. See
 [Error Handling](error-handling.md#cancellation-and-uncertain-cleanup).
 
 ---

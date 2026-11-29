@@ -86,8 +86,11 @@ separate from scientific inputs and cache identity.
 
 Pass one `ModelWeightsArtifact` as `weights=` to replace the default. Passing the
 same checkpoint explicitly produces the same effective inputs and results.
-The execution engine always receives the selected artifact as an ordinary input;
-it never discovers an omitted checkpoint or chooses whichever files are installed.
+The helper supplies the chosen artifact as an ordinary input. For a checkpoint
+that always has the same default, you can also declare a
+[fixed artifact default](writing-creator-operations.md#fixed-artifact-defaults).
+Both approaches require an explicit prepared installation for the selected
+descriptor.
 
 This example declares `CROSS_PRODUCT` for exactly two input roles. One checkpoint
 therefore serves every value. To compare several checkpoints, explicitly supply

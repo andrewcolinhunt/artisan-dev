@@ -27,8 +27,10 @@ rules live in the installed docstrings; see [Python API Lookup](python-api.md).
 
 Inside `compose`, use only plan references. Every output role is bound once;
 an ordered sequence concatenates compatible streams. Parameters configure the
-selected child definition. Duplicate call names, foreign references, invalid
-roles, and incompatible artifact types fail during compilation.
+selected child definition. An omitted child input uses its declared artifact
+default when present. An explicit binding always takes precedence. Duplicate
+call names, foreign references, invalid roles, and incompatible artifact types
+fail during compilation.
 
 Outside the composite, `StepResult.output(role)` and `StepFuture.output(role)`
 provide source-bound references for downstream steps. Completed outputs can

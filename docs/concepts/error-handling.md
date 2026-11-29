@@ -189,16 +189,14 @@ For the full composites model, see
 
 ## Cancellation and uncertain cleanup
 
-Cancellation is a request until Artisan can establish what happened to the
-worker and its managed commands. Confirmed cleanup produces a `cancelled` step;
-unknown cleanup produces a `failed` step without accepted outputs. Work that
-already completed can reject cancellation and keep its natural result.
+When you cancel a pipeline, confirmed cleanup produces a `cancelled` step.
+An `unknown` cleanup outcome fails the step and hides its outputs. A completed
+step can reject cancellation and keep its result.
 
-For example, a successful request to cancel a Modal call does not prove that its
-container stopped. Artisan records `unknown` and prevents result acceptance for
-that call. Check the provider before reusing external files. See
-[Cancellation](execution-flow.md#cancellation) for native, container, and remote
-limits.
+A request to [cancel one dispatched unit](execution-flow.md#cancel-one-dispatched-unit)
+can leave successful sibling outputs available. See
+[Cancellation](execution-flow.md#cancellation) for the evidence required to
+confirm cleanup locally and on a remote provider.
 
 ## Crash recovery
 
@@ -229,7 +227,7 @@ work, or inspect the store before attempting repair.
 - [Error Handling in Practice tutorial](../tutorials/05-errors-and-control/02-error-visibility.ipynb) --
   Runtime failures, failure logs, and FailurePolicy in action
 - [Pipeline Cancellation tutorial](../tutorials/05-errors-and-control/03-pipeline-cancellation.ipynb) --
-  Cooperative cancellation, signal handling, and cancelled step metadata
+  Pending steps, signal handling, and cancelled step metadata
 - [Resume and Caching tutorial](../tutorials/03-caching/01-resume-and-caching.ipynb) --
   How caching interacts with failures during re-runs
 - [Coding Conventions: Error Handling](../contributing/coding-conventions.md#error-handling) --

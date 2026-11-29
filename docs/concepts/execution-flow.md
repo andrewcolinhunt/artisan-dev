@@ -65,9 +65,9 @@ boundaries respect paired groups. The operation's `group_by` selects `ZIP`,
 [Pairing strategies](operations-model.md#pairing-strategies) for their matching
 rules, unmatched inputs, and ambiguity handling.
 
-For operations with a primary input role (such as Filter), a variant called
-anchor-based matching pairs each primary artifact independently against every
-other role, retaining only complete matches.
+Creators can declare a shared singleton input, such as a reference artifact.
+Artisan adds it to each group after pairing the other roles. Curators such as
+`Filter` receive tables and apply their own matching rules.
 
 ### Two-level caching
 
@@ -210,8 +210,8 @@ depends on the largest conversion, bounded staging buffers, and retained input
 and provenance metadata. See [streamed curator results](../how-to-guides/writing-curator-operations.md#artifactstreamresult-emit-one-draft-at-a-time).
 
 A killed curator process produces a failed step with available diagnostics.
-Artisan attempts to persist a synthetic execution failure, and any managed
-commands still require cleanup before their files are safe to collect.
+If the worker left no trustworthy execution result, the controller keeps an
+infrastructure diagnostic on the step. Managed commands still require cleanup.
 
 ### Composite execution
 
@@ -241,14 +241,20 @@ source. A composite may call tools with different declarations while keeping one
 worker. Normal invocation reuses prepared targets and never installs dependencies
 or deploys a provider. See [environment preparation](../how-to-guides/execute-environments.md).
 
+On Linux, a local worker pack has a supervisor for its shared worker process.
+Each unit starts its own command supervisor on its first managed command. Units
+that run entirely in the worker's Python interpreter need no command supervisor.
+Configured native calls run in the caller's interpreter, whether the caller is
+the worker or a prepared Python command.
+
 ---
 
 ## Lineage capture
 
 After postprocess, Artisan validates `ArtifactResult.lineage` against each
-output's `derives_from` contract. It finalizes drafts in their original order,
-resolves output indices to artifact IDs, and records the declared edges and
-joint parent groups. Input pairing and config materialization add no parents.
+output's `derives_from` contract. It finalizes drafts in their original order
+and records the declared edges and joint parent groups using exact occurrence
+identities. Input pairing and config materialization add no parents.
 See [Provenance System](provenance-system.md) for the declaration contract.
 
 ---
@@ -349,7 +355,7 @@ An error's phase determines where Artisan records it:
 | Postprocess/lineage (worker) | Caught, failure staged | Same as execute failure |
 | Dispatch infrastructure | Caught in step executor | Failed step + single `error` diagnostic |
 | Commit (orchestrator) | Attempt becomes `failed` | Error plus any physical records already written |
-| Subprocess OOM (curator) | Broken pool detected | Synthetic failure record staged with diagnostics |
+| Curator worker exits without a result | Attempt becomes `failed` | Step-level infrastructure diagnostics |
 
 **Recording failures.** Before an execution is sealed, failure-recording errors
 are combined with the original error in the returned diagnostic. An error after
@@ -359,8 +365,8 @@ seal publication propagates without rewriting the immutable staging evidence.
 failed execution, containing the run ID, operation name, step number, step
 runner, timestamp, traceback, and available tool output. These live in
 `logs/failures/YYYYMMDD/YYYYMMDDTHHMMSSffffffZ_executionID.log` alongside
-local Delta tables, named by the source execution's UTC start time. Cloud stores
-keep these files under the local working root.
+the Delta root, named by the source execution's UTC start time. For an S3 store,
+Artisan publishes the logs through its configured filesystem.
 
 The default `continue` policy makes a mix of successes and failures `partial`;
 `fail_fast` makes an observed failure fail the step. See
@@ -371,17 +377,33 @@ availability and retained evidence.
 
 ## Cancellation
 
-Request cancellation with `pipeline.cancel()` or the installed SIGINT/SIGTERM
-handlers. The request starts cleanup; it does not by itself prove that work
-stopped. Artisan records cancellation evidence separately from the step's
-lifecycle status:
+Request pipeline-wide cancellation with `pipeline.cancel()` or the installed
+SIGINT/SIGTERM handlers. The request starts cleanup. Artisan records cleanup
+evidence separately from the step's lifecycle status:
 
 | Evidence | Meaning | Step outcome |
 | --- | --- | --- |
 | `requested` | Cleanup is still being evaluated. | No terminal cancellation outcome yet. |
 | `confirmed` | Work never started, or required worker and command cleanup was proved. | `cancelled` |
 | `rejected` | Work completed before cancellation could take effect. | Its natural outcome. |
-| `unknown` | Artisan cannot prove the required cleanup. | `failed`, with no accepted outputs. |
+| `unknown` | Artisan cannot prove the required cleanup. | `failed`, with no outputs exposed by the step. |
+
+### Cancel one dispatched unit
+
+The submitting `PipelineManager` can call `pipeline.cancel_unit(attempt)` with
+the exact `AssignmentAttempt` on the runner's unit handle. Artisan records that
+the unit's result cannot be accepted, then asks the runner to stop that unit.
+Sibling units can continue, including siblings in the same worker. Requests for
+unowned, superseded, or already accepted attempts return `REJECTED`.
+
+A managed command can stop independently. When native Python shares a packed
+worker's interpreter, Artisan waits for that code to return. Cleanup remains
+unresolved if the code runs past the cleanup deadline.
+
+A confirmed unit cancellation counts as a failed unit. Under `CONTINUE`, one
+cancelled unit and one successful sibling give a `partial` step with the sibling's
+outputs. If cleanup is `unknown`, the step fails and exposes no outputs. Each
+previously accepted sibling result keeps its acceptance record.
 
 ### Cancel checkpoints
 
@@ -431,5 +453,5 @@ replay do not create cache eligibility. See
 ## Cross-references
 
 - [First Pipeline Tutorial](../tutorials/01-getting-started/01-first-pipeline.ipynb) -- See the execution flow in action
-- [Pipeline Cancellation Tutorial](../tutorials/05-errors-and-control/03-pipeline-cancellation.ipynb) -- Cooperative cancellation in action
+- [Pipeline Cancellation Tutorial](../tutorials/05-errors-and-control/03-pipeline-cancellation.ipynb) -- Cancel pending steps and inspect their outcomes
 - [Compute Routing Tutorial](../tutorials/07-compute-backends/01-compute-routing.ipynb) -- Select worker placement and tool software

@@ -93,6 +93,10 @@ The server discovers modules at startup. Restart it after changing its module
 configuration. Discovery reports import failures; store-reading calls fail until
 the configured application definitions load successfully.
 
+Store-reading tools support a local Delta root with the default sibling `files`
+directory. Use the [inspection CLI or Python API](inspecting-evidence.md#read-a-remote-store-or-a-custom-files-root)
+for a remote store or a custom managed files root.
+
 ---
 
 ## Verify the connection

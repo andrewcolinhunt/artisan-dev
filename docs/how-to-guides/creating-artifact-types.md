@@ -103,6 +103,7 @@ class DataRecordTypeDef(ArtifactTypeDef):
     key = "data_record"
     table_path = "artifacts/data_records"
     model = DataRecordArtifact
+    required_references = None
 ```
 
 The package must be installed in each environment that reads or executes this
@@ -239,14 +240,12 @@ The base `materialize_to()` rejects format conversion and calls
 ## Register the type definition
 
 Add an `ArtifactTypeDef` subclass in your application package, beside the
-model or in a package registration module:
-
-```python
-class DataRecordTypeDef(ArtifactTypeDef):
-    key = "data_record"
-    table_path = "artifacts/data_records"
-    model = DataRecordArtifact
-```
+model or in a package registration module. Set `required_references = None`
+for self-contained types such as `DataRecordArtifact`. If the artifact's content
+requires other artifacts to remain usable, provide a resolver that returns their
+exact occurrences. Artisan requires this policy when it admits artifacts for
+execution. See [semantic references](../concepts/provenance-system.md) for how
+these dependencies relate to lineage.
 
 Importing the class:
 
@@ -257,7 +256,7 @@ Importing the class:
   framework-reserved table paths
 - For external types, validates one real relation-backed locator plus explicit
   verification and materialization hooks
-- Registers `"data_record"` in `ArtifactTypes` (so `ArtifactTypes.CSV_RECORD` works at runtime)
+- Registers `"data_record"` as `ArtifactTypes.DATA_RECORD`
 
 Invalid definitions raise `TypeError` or `ValueError` during import.
 
@@ -399,6 +398,7 @@ def test_type_registered():
     assert type_def.key == "data_record"
     assert type_def.table_path == "artifacts/data_records"
     assert type_def.model is DataRecordArtifact
+    assert type_def.reference_policy() is None
 ```
 
 ---

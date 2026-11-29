@@ -21,8 +21,8 @@ queries. They use different lifecycles and input delivery:
 | Purpose | Heavy computation, file I/O | Metadata coordination |
 | Lifecycle | `preprocess` → `execute_function` / `execute_command` → `postprocess` | `execute_curator` |
 | Sandboxing | Isolated directories per phase | Isolated process without creator phase directories |
-| Input delivery | Artifact models, optionally hydrated and materialized | DataFrames of artifact metadata |
-| Worker dispatch | Built-in local runner or external provider instance | Local spawned subprocess only |
+| Input delivery | Artifact models, optionally hydrated and materialized | DataFrames of artifact IDs |
+| Worker dispatch | Built-in local runner or external provider | Built-in local runner or external provider |
 | Return type | `ArtifactResult` (from postprocess) | `ArtifactResult`, `ArtifactStreamResult`, or `PassthroughResult` |
 
 The framework detects the type from its methods. If your class overrides
@@ -58,9 +58,9 @@ lets you test input adaptation without running the computation.
 ### Execute: compute
 
 `execute_function` receives a frozen `ExecuteInput` containing the prepared
-dict and a working directory. It can write output files, call external tools,
-or run inference. Artisan passes its return value to postprocess without
-inspecting it and records exceptions as failures.
+inputs and, when available, a working directory. It can write output files or
+return values in a dictionary. Artisan combines the returned dictionaries from
+per-artifact calls into `PostprocessInput.memory_outputs`.
 
 Operations that invoke a command implement `execute_command`, returning an argv
 for a managed subprocess. Both function and command operations can run in local
@@ -101,11 +101,10 @@ that command in its prepared environment inside the selected worker's host or
 container. `Environment.from_pixi(...)` supplies software independently of the
 runner that places the worker.
 
-A Python-body op opts into the same path by setting `execute_as_tool=True`: the
-framework supplies the argv (`artisan op run <module:Qualname>`), runs it as a
-managed subprocess in the selected environment. The operation
-must satisfy the file-based command contract: prepared file inputs, file
-outputs, and no Python return-value transport.
+An operation with `execute_as_tool=True` runs its Python body in a managed
+subprocess in the selected environment. Artisan supplies the command
+(`artisan op run <module:Qualname>`). Use prepared file inputs and collect
+output files in postprocess.
 
 See [Writing Creator Operations — Python body as a
 command](../how-to-guides/writing-creator-operations.md#execute-as-tool) and
@@ -116,9 +115,9 @@ preparation mechanics.
 
 ## The curator lifecycle
 
-Curators implement a single `execute_curator` method that receives DataFrames
-of artifact metadata (each with at least an
-`artifact_id` column, keyed by role name). They return new artifacts as a
+Curators implement a single `execute_curator` method. It receives a DataFrame
+of artifact IDs for each input role and can read content from the store.
+Curators return new artifacts as a
 collection (`ArtifactResult`) or stream (`ArtifactStreamResult`), or route
 existing artifact IDs (`PassthroughResult`).
 
@@ -145,8 +144,9 @@ Filter and Merge use this pattern to select which artifacts continue.
 ### Explicit lineage in ArtifactResult
 
 Every `ArtifactResult` needs a `lineage` entry for each emitted artifact role.
-Derived outputs name exact input IDs or sibling-output indices; roots use an
-empty list. Build declarations manually or with `add_artifact`. The
+Derived outputs name exact input occurrences, sibling-output indices, or both.
+Use an empty lineage list for a role that emits only roots. Build declarations
+manually or with `add_artifact`. The
 [provenance system](provenance-system.md#explicit-lineage) defines the contract
 and joint parent groups.
 
@@ -180,6 +180,8 @@ content before cache lookup or dispatch; see
 
 See [Writing Creator Operations](../how-to-guides/writing-creator-operations.md)
 for usage and [Python API](../reference/python-api.md) for the spec definitions.
+To supply a stable reference or sample dataset when a caller omits a role, use
+an [artifact default](../how-to-guides/writing-creator-operations.md#fixed-artifact-defaults).
 
 Config inputs can opt into `resolve_references=True` with `materialize=False`
 and hydration enabled. Preprocess and postprocess then access direct
@@ -205,8 +207,8 @@ operation selects the exact artifacts:
 - `{"inputs": []}` — generative output with no parents
 
 Creator operations must set `derives_from` on every output. Curator outputs
-may leave it as `None` only when returning passthrough artifacts. Curators
-returning new drafts receive the same runtime validation as creators.
+returning new drafts follow the same lineage contract. Passthrough and composite
+outputs use `derives_from=None`. A composite projects lineage from its children.
 An empty dict `{}` and output-role dependency cycles are rejected. Each listed
 role is allowed for every derived occurrence and is required unless its name
 appears in `optional_parent_roles`. Input and output namespaces are checked
@@ -331,44 +333,35 @@ The `group_by` field controls how inputs from different roles are matched
 | Strategy | Behavior | When to use |
 |----------|----------|-------------|
 | `LINEAGE` | Pairs a candidate with its nearest target ancestor along directed provenance edges | An artifact paired with a result derived from it |
-| `ZIP` | Pairs inputs by position (index-aligned) | Inputs in a known, consistent order |
+| `ZIP` or `None` | Aligns equal-length roles by position | Inputs in a known, consistent order |
 | `CROSS_PRODUCT` | Every combination of inputs across roles | When every input should be combined with every other |
 | `NAME` | Pairs inputs whose `original_name` stems match exactly | Independently-ingested streams that share a filename convention but no ancestry |
-| `None` | No pairing (single-role or independent) | Operations with one input role |
 
 Pairing happens between the resolve and batch phases in the orchestrator. The
-operation iterates paired inputs via the `grouped()` method on
-`PreprocessInput`.
+`grouped()` method on `PreprocessInput` iterates positionally aligned roles.
+When your operation also declares a [shared input](../how-to-guides/writing-creator-operations.md#share-one-selected-input-across-batches),
+iterate the paired roles explicitly and read the shared artifact separately.
 
-`LINEAGE` normally pairs two roles, using the role from the earlier producing step as targets and
-walking backward from each candidate. For `root → transformed → metric`,
-`root` can pair with `metric`; if both `root` and `transformed` are targets,
-`transformed` is the nearer match. For sibling branches `root → left` and
-`root → right`, `left` and `right` do not pair merely because they share
-`root`. An unmatched candidate is dropped with a warning. Equally near target
-ancestors are ambiguous and raise an error. Operations with a primary role use
-that role as the anchor when matching the other roles.
+`LINEAGE` requires exactly two paired roles backed by accepted upstream
+outputs. Artisan compares the producing steps of the first occurrence in each
+role. It uses the earlier role as targets, or the first supplied role if the
+step numbers tie, and walks backward from each candidate. For
+`root → transformed → metric`, if `root` and `transformed` are both targets,
+`transformed` is the nearer match. An unmatched candidate is dropped with a
+warning. Equally near targets raise an ambiguity error.
 
 `NAME` strips all extensions before matching (`sample_001.csv` and
-`sample_001.json` both reduce to the stem `sample_001`), so different
-formats of the same logical entity pair naturally. Each role must have
-unique stems among artifacts that carry an `original_name`; duplicates
-raise `ValueError`. Stems present in some but not all roles are skipped
-and logged at WARNING.
+`sample_001.json` both reduce to `sample_001`). Artisan pairs stems shared by
+all roles in sorted order. Duplicate stems within a role raise `ValueError`.
 
 ### Behavioral flags
 
 ClassVar flags control runtime input roles and independent streams:
 
-**`runtime_defined_inputs`** — when `True`, input roles are provided by the
-user at pipeline construction time instead of being declared in `inputs`. This
-enables operations like Merge that accept a variable number of streams. Inputs
+**`runtime_defined_inputs`** lets callers choose a curator's input roles at
+submission. For example, Merge accepts a variable number of streams. Inputs
 can be provided as a list (all artifacts flattened into a single
 `_merged_streams` role) or as a dict with explicit role names.
-
-**`hydrate_inputs`** — the default hydration mode for runtime-defined inputs
-when no `InputSpec` exists for the role. Set to `False` for passthrough
-operations that route artifact IDs without reading content.
 
 **`independent_input_streams`** — when `True`, input roles can have different
 numbers of artifacts. Most operations require equal-length roles for 1:1

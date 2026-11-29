@@ -32,10 +32,11 @@ print(result.execution_run_id)
 print(result.diagnostic_roots)
 ```
 
-For a composite, pass its class as `operation` and its selected child definitions
-through `definitions=(...)`. Supply trusted application registration modules
-through `application_modules` when your artifact types need them. Stored module
-names never authorize imports.
+Pass a composite's root class as `operation`. Include its child classes and any
+configuration-selected creator classes in `definitions=(...)`. Artisan restores
+the recorded configured selections and fixed parameters using those classes.
+Supply trusted registration modules through `application_modules` when your
+artifact types need them. The caller authorizes every definition used in replay.
 
 Artisan creates fresh working and staging children and records a new diagnostic
 run in the same store. Replay preserves the captured input occurrences, ordering,
@@ -63,11 +64,11 @@ artisan execution replay EXECUTION_RUN_ID \
   --delta-root runs/delta --debug-root debug/case-17 --json
 ```
 
-Use repeatable `--definition MODULE:CLASS` for composite children and
-`--load-module MODULE` for trusted registrations. `--debug-root` chooses the
-parent for fresh local working files. `--staging-root` must use the source store's
-configured protocol. `--files-root` names the source's managed artifact files,
-not a separate debug files directory. Nonlocal stores require it explicitly.
+Use repeatable `--definition MODULE:CLASS` for composite children and configured
+creators. Use `--load-module MODULE` for trusted registrations. `--debug-root`
+chooses the parent for fresh local working files. `--staging-root` must use the
+source store's configured protocol. Use `--files-root` for the source store's
+managed artifact files. Nonlocal stores require it explicitly.
 
 Use `--storage-config path/to/storage.json` for an explicit `StorageConfig` JSON
 file. The Python API accepts `storage=StorageConfig(...)`. Credentials remain

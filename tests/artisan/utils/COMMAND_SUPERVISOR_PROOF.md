@@ -1,9 +1,8 @@
 # Managed Command Platform Proof
 
-Run this test-only prototype to qualify the operating-system primitives for
-managed command cancellation. It does not change Artisan's production command
-launcher or cancellation behavior. Passing this stage is required before the
-supervisor is integrated into production paths.
+Run this test fixture to qualify the operating-system primitives used by
+Artisan's managed command supervisor. The fixture exercises process ownership
+and cleanup independently of pipeline execution.
 
 ## Run the proof
 
@@ -60,9 +59,9 @@ The runner label does not define a minimum supported OS release. Record the
 actual release tested, and qualify any additional release targets before claiming
 support for them. A Linux pass does not qualify macOS or another architecture.
 
-This proof does not qualify the complete cancellation design. Production
-integration still needs creator, curator, standalone, replay, nested-command,
-endpoint, deadline, publication, and secret-protection regressions plus independent
-review. Pixi wrapping, Docker, Apptainer, remote providers, and destruction of the
-supervisor have separate qualification boundaries. Ordinary Docker/MinIO test
-passes do not establish container cancellation ownership.
+Run the production [cancellation tests](../../integration/test_cancellation.py)
+to check pipeline integration. Use the
+[environment qualification checks](../../qualification/environments/README.md)
+for container command ownership and the
+[provider fixtures](../../qualification/providers/README.md) for provider-specific
+cancellation.
