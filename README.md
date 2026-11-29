@@ -118,7 +118,9 @@ pipeline = PipelineManager.create(
     working_root=str(run_root / "working"),
 )
 
-generated = pipeline.run(DataGenerator, name="generate", params={"count": 5, "seed": 42})
+generated = pipeline.run(
+    DataGenerator, name="generate", params={"count": 5, "seed": 42}
+)
 transformed = pipeline.run(
     DataTransformer,
     name="transform",
