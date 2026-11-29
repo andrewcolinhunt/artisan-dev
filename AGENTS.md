@@ -173,6 +173,7 @@ src/artisan/                # Framework (domain-agnostic)
 │   ├── executor.py         # Local definition execution and scratch ownership
 │   ├── exceptions.py       # Execution-phase exceptions
 │   └── utils.py            # Execution helpers (run-id generation, artifact finalization)
+├── modal/                  # Optional Modal runner and worker runtime
 ├── operations/             # Base class + framework ops
 │   ├── base/               # OperationDefinition base class
 │   ├── curator/            # Curator ops (Filter, Merge, Ingest*, DeclareLineage)
@@ -210,10 +211,10 @@ src/artisan/                # Framework (domain-agnostic)
 └── errors.py               # ArtisanError base + domain exception hierarchy
 ```
 
-`packages/artisan-modal/` contains the optional Modal runner. Slurm integration
-lives in the separate `artisan-submitit` provider. Providers implement the
-contract in `orchestration/runner_api.py`; operation dependencies remain declared
-independently of provider placement.
+`artisan.modal` contains the Modal runner. Install the `modal` extra for its
+runtime dependencies. Slurm integration lives in the `artisan-submitit` provider.
+Providers implement the contract in `orchestration/runner_api.py`. Operation
+dependencies remain declared independently of provider placement.
 
 ---
 
