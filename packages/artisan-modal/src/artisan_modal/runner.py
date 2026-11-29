@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import ClassVar
 from uuid import uuid4
 
+from artisan.execution import CalledOperation
 from artisan.orchestration.runner_api import (
     AdmittedAssignment,
     AdmittedCurator,
@@ -139,11 +140,14 @@ class ModalRunner:
         definition: Definition,
         *,
         params: Parameters = None,
+        called_operations: Mapping[str, CalledOperation] | None = None,
         runner_resources: RunnerResources | None = None,
         application_modules: tuple[str, ...] = (),
     ) -> None:
         bootstrap_applications(application_modules, purpose="Modal worker preparation")
-        plan = compile_definition(definition, params=params)
+        plan = compile_definition(
+            definition, params=params, called_operations=called_operations
+        )
         self._prepare(
             plan,
             merge_runner_resources(
@@ -230,9 +234,6 @@ class ModalRunner:
         *,
         application_modules: tuple[str, ...] = (),
     ) -> AssignmentSoftware:
-        if plan.called_operations:
-            msg = "Configured operation callbacks are not yet supported by Modal"
-            raise ValueError(msg)
         return self._resolve(plan, runner_resources, application_modules)
 
     def resolve_curator(

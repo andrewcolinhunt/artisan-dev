@@ -393,7 +393,7 @@ def test_watchdog_wait_error_keeps_original_command_and_scratch(
 
 
 @pytest.mark.parametrize(
-    "phase", ["image", "activation", "cpu", "redelivery", "gpu", "unknown"]
+    "phase", ["image", "activation", "cpu", "redelivery", "gpu", "unknown", "callbacks"]
 )
 def test_fixed_phase_argv_stays_inside_owned_profile(launcher, tmp_path, phase) -> None:
     inputs = launcher.LaunchInputs(

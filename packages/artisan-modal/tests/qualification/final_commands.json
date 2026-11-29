@@ -177,6 +177,17 @@
         "--phase",
         "unknown"
       ]
+    },
+    {
+      "id": "callbacks",
+      "argv": [
+        "${PYTHON}",
+        "${HARNESS}/final_launch.py",
+        "--inputs",
+        "${INPUTS}",
+        "--phase",
+        "callbacks"
+      ]
     }
   ],
   "outer_limits": {
@@ -214,6 +225,11 @@
     "shared_store_data_MiB": 32
   },
   "remote_inputs": {
+    "callbacks": {
+      "scientific": 3,
+      "max_units_each": 2,
+      "native_reward_calls": 100
+    },
     "cpu": {
       "scientific": 3,
       "units_each": 2

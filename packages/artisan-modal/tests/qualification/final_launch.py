@@ -39,8 +39,10 @@ WORK_SECONDS = 900
 LOCAL_CLOSE_SECONDS = 10
 WATCHDOG_SECONDS = 1030
 REMOTE_CLOSE_SECONDS = 90
-PHASES = ("image", "activation", "cpu", "redelivery", "gpu", "unknown")
-type Phase = Literal["image", "activation", "cpu", "redelivery", "gpu", "unknown"]
+PHASES = ("image", "activation", "cpu", "redelivery", "gpu", "unknown", "callbacks")
+type Phase = Literal[
+    "image", "activation", "cpu", "redelivery", "gpu", "unknown", "callbacks"
+]
 
 
 class LaunchInputs(BaseModel):

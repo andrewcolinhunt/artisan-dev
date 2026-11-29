@@ -15,9 +15,11 @@ from artisan_modal.pack_owner import ModalPackOwner
 from artisan_modal.software import ModalSoftware
 
 from artisan.composites.examples import GenerateAndScore
+from artisan.execution import CalledOperation
 from artisan.operations.curator.merge import Merge
 from artisan.operations.examples.data_generator import DataGenerator
 from artisan.operations.examples.data_transformer import DataTransformer
+from artisan.operations.examples.streaming_echo import StreamingEcho
 from artisan.orchestration.engine.pipeline_submission import freeze_submission
 from artisan.orchestration.runner_api import (
     AssignmentLaunchError,
@@ -128,7 +130,31 @@ def test_resolve_creator_and_curator_only_read_prepared_requirements(
     assert isinstance(curator, ModalSoftware)
     assert first.image == changed.image == curator.image == image
     assert first.software_digest == changed.software_digest == curator.software_digest
+    callbacks = {"reward": CalledOperation(DataGenerator, {"count": 2})}
+    plan = compile_definition(DataTransformer, called_operations=callbacks)
+    callback_software = selected.resolve(plan, resources)
+    assert isinstance(callback_software, ModalSoftware)
+    assert callback_software.supports_configured_calls
+    assert callback_software.software_digest != first.software_digest
+    (bound,) = callback_software.local.called_operations
+    assert bound.contract == plan.recipe.called_operations[0]
+    assert bound.target is None
+    assert bound.environment_key is None
+    prepare = Mock()
+    monkeypatch.setattr(ModalRunner, "_prepare", prepare)
+    selected.prepare(DataTransformer, called_operations=callbacks)
+    assert prepare.call_args.args[0].recipe == plan.recipe
     provision.assert_not_called()
+
+
+def test_modal_rejects_command_callbacks_before_provisioning(tmp_path: Path) -> None:
+    selected = ModalRunner(Environment.from_pixi(tmp_path / "pixi.toml"), "sample")
+    callbacks = {"tool": CalledOperation(StreamingEcho)}
+    with pytest.raises(ValueError, match="must be native Python"):
+        selected.resolve(
+            compile_definition(DataTransformer, called_operations=callbacks),
+            RunnerResources(),
+        )
 
 
 def test_prepare_reuses_completed_image_after_failed_deployment(

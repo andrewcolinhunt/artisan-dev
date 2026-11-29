@@ -78,6 +78,7 @@ from artisan.orchestration.runners.curator import CuratorHandle, CuratorLaunchEr
 from artisan.orchestration.runners.local import LocalRunner
 from artisan.schemas.artifact.external_descriptor import PreparedExternalFiles
 from artisan.schemas.execution.assignment import AssignmentAttempt, SealedDelivery
+from artisan.schemas.execution.called_operations import PreparedCalledOperation
 from artisan.schemas.execution.command_witness import PreparedCommandWitness
 from artisan.schemas.execution.container_environment import (
     ContainerLauncherIdentity,
@@ -151,6 +152,7 @@ __all__ = [
     "OwnershipState",
     "Parameters",
     "PreparedAssignmentSoftware",
+    "PreparedCalledOperation",
     "PreparedCommandWitness",
     "PreparedCuratorSoftware",
     "PreparedExternalFiles",

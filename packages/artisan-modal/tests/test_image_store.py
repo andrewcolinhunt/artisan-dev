@@ -103,12 +103,19 @@ def test_shared_declarations_resolve_once_then_bind_without_authored_files(
 ) -> None:
     image, worker, tool = prepared
     publish_image(image, cache_root=tmp_path)
+    monkeypatch.setattr(
+        "artisan.execution.environments.container_source.native_platform",
+        lambda: "osx-arm64",
+    )
     verify = image_store.verify_container_source
     observed = []
 
-    def capture(declaration: Environment, source: EnvironmentSource) -> None:
+    def capture(
+        declaration: Environment, source: EnvironmentSource, platform: str
+    ) -> None:
         observed.append(declaration)
-        verify(declaration, source)
+        assert platform == "linux-64"
+        verify(declaration, source, platform)
 
     monkeypatch.setattr(image_store, "verify_container_source", capture)
     selected = lookup_image(
