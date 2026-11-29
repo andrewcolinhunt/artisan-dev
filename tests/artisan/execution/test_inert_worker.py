@@ -27,6 +27,7 @@ from artisan.execution.inert_worker import (
 )
 from artisan.execution.local_call import InertWorkerCall
 from artisan.execution.recording.parquet_writer import StagingResult
+from artisan.execution.unit_command_gate import UnitCommandGate
 from artisan.execution.worker_directory import (
     resolve_worker_directory,
     worker_directory_scope,
@@ -107,7 +108,12 @@ def owner(monkeypatch: pytest.MonkeyPatch) -> Mock:
         "parent": "",
     }
     value.finish.return_value = OwnershipOutcome("closed")
-    monkeypatch.setattr(CommandSupervisor, "start", lambda: value)
+
+    def start(*, secret: str) -> Mock:
+        value.attachment["secret"] = secret
+        return value
+
+    monkeypatch.setattr(CommandSupervisor, "start", start)
     return value
 
 
@@ -120,11 +126,11 @@ def science(
 ) -> list[Path]:
     seen = []
 
-    def execute(directory: Path, **_kwargs: object) -> bytes:
+    def execute(directory: Path, *, attachment: UnitCommandGate) -> bytes:
         context = CuratorReplyContext.model_validate_json(
             (directory / "reply-context.json").read_bytes()
         )
-        assert "synthetic-owner" in context.sensitive_values
+        assert attachment.activate()["secret"] in context.sensitive_values
         worker = resolve_worker_directory(None, preserve_working=preserve)
         (worker / "result.txt").write_text("worker result")
         seen.append(worker)
@@ -187,11 +193,32 @@ def test_unknown_cleanup_hides_reply_retains_owner_and_poisons_warm_entry(
     assert "synthetic-secret" not in result.model_dump_json()
     assert result.retained_working
     assert seen[0].exists()
-    assert inert_worker._retained[0][0] is owner
+    assert inert_worker._retained[0][0].owner is owner
     assert owner.finish.call_count == 1
     with pytest.raises(CommandOwnershipError, match="active or unresolved"):
         execute_inert_call(inert, working_root=tmp_path)
     assert len(seen) == 1
+
+
+def test_native_provider_call_starts_no_command_supervisor(
+    inert: InertWorkerCall, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = Mock(side_effect=AssertionError("native unit started a command supervisor"))
+    monkeypatch.setattr(CommandSupervisor, "start", start)
+
+    def execute(_directory: Path, *, attachment: UnitCommandGate) -> bytes:
+        with (
+            attached_worker_unit(attachment),
+            managed_invocation(),
+            managed_invocation(),
+        ):
+            return reply(inert)
+
+    monkeypatch.setattr(inert_worker, "execute_call_directory", execute)
+    result = execute_inert_call(inert, working_root=tmp_path)
+    assert result.reply == reply(inert)
+    assert result.ownership == OwnershipState.CLOSED
+    start.assert_not_called()
 
 
 class ProviderCancellation(BaseException):
@@ -208,7 +235,8 @@ def test_provider_cancellation_propagates_after_cleanup_and_resets_directory(
 ) -> None:
     cancellation = ProviderCancellation()
 
-    def execute(*_args: object, **_kwargs: object) -> bytes:
+    def execute(*_args: object, attachment: UnitCommandGate) -> bytes:
+        attachment.activate()
         assert resolve_worker_directory(None).is_dir()
         raise cancellation
 
@@ -237,7 +265,9 @@ def test_provider_cancellation_propagates_after_cleanup_and_resets_directory(
 def test_interrupted_owner_start_retains_lease(
     inert: InertWorkerCall, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def start() -> None:
+    science(monkeypatch, inert)
+
+    def start(*, secret: str) -> None:
         raise ProviderCancellation
 
     monkeypatch.setattr(CommandSupervisor, "start", start)
@@ -268,7 +298,7 @@ def test_overlapping_warm_entry_rejects_before_science(
         finally:
             release.set()
         assert future.result(5).ownership == OwnershipState.CLOSED
-    assert owner.finish.call_count == 1
+    owner.finish.assert_not_called()
 
 
 def test_worker_directory_requires_scope_for_both_admitted_entries(
@@ -306,14 +336,14 @@ def test_real_managed_child_closes_before_wrapper_returns(
     owners = []
     start = CommandSupervisor.start
 
-    def capture() -> CommandSupervisor:
-        value = start()
+    def capture(*, secret: str) -> CommandSupervisor:
+        value = start(secret=secret)
         owners.append(value)
         return value
 
     monkeypatch.setattr(CommandSupervisor, "start", capture)
 
-    def execute(_directory: Path, *, attachment: dict[str, str]) -> bytes:
+    def execute(_directory: Path, *, attachment: UnitCommandGate) -> bytes:
         with attached_worker_unit(attachment), managed_invocation():
             result = run_command(
                 IdentityCommandEnvironment(),
@@ -353,7 +383,7 @@ def test_bootstrap_failure_is_bounded_infrastructure_after_closed_cleanup(
     assert result.error
     assert "synthetic-secret" not in result.model_dump_json()
     assert not list(tmp_path.glob("call-*"))
-    owner.request_close.assert_called_once()
+    owner.request_close.assert_not_called()
     science(monkeypatch, inert)
     assert execute_inert_call(inert, working_root=tmp_path).reply == reply(inert)
 
@@ -431,20 +461,26 @@ def test_preentry_cancellation_skips_owner_and_decode_and_control_is_single_use(
     assert execute_inert_call(inert, working_root=tmp_path).reply == reply(inert)
 
 
-def test_cancellation_during_owner_start_is_applied_before_live_entry(
+def test_cancellation_during_first_command_start_denies_tool_entry(
     inert: InertWorkerCall, owner: Mock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     control = InertCallControl()
     starting, release = threading.Event(), threading.Event()
 
-    def start() -> Mock:
+    def start(*, secret: str) -> Mock:
         starting.set()
         assert release.wait(5)
         return owner
 
     monkeypatch.setattr(CommandSupervisor, "start", start)
     entered = Mock(side_effect=AssertionError("cancelled bootstrap entered"))
-    monkeypatch.setattr(inert_worker, "execute_call_directory", entered)
+
+    def execute(*_args: object, attachment: UnitCommandGate) -> bytes:
+        attachment.activate()
+        entered()
+        return reply(inert)
+
+    monkeypatch.setattr(inert_worker, "execute_call_directory", execute)
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(
             execute_inert_call, inert, working_root=tmp_path, control=control
@@ -506,8 +542,8 @@ def test_native_return_honors_shortest_deadline_and_sticky_unknown(
         finally:
             release.set()
         result = future.result(5)
-    assert owner.finish.call_args.args == (103.0,)
-    assert owner.request_close.call_args.args == (103.0,)
+    owner.finish.assert_not_called()
+    owner.request_close.assert_not_called()
     assert result.reply is None
     if expired:
         assert result.ownership == control.ownership_state() == OwnershipState.UNKNOWN
@@ -622,7 +658,7 @@ def test_slow_cleanup_keeps_control_prompt_and_deadline_unknown(
     assert seen[0].exists()
     assert (seen[0].parent / "transport").exists() is remove_error
     assert "synthetic-secret" not in result.model_dump_json()
-    assert inert_worker._retained[0][0] is owner
+    assert inert_worker._retained[0][0].owner is owner
     with pytest.raises(CommandOwnershipError, match="unresolved"):
         execute_inert_call(inert, working_root=tmp_path)
 
@@ -637,7 +673,8 @@ def test_cancel_cleanup_failure_remains_unknown_without_reply(
 ) -> None:
     control = InertCallControl()
 
-    def execute(*_args: object, **_kwargs: object) -> bytes:
+    def execute(*_args: object, attachment: UnitCommandGate) -> bytes:
+        attachment.activate()
         if failure == "request":
             owner.request_close.side_effect = RuntimeError("synthetic-secret")
             with pytest.raises(RuntimeError):
@@ -679,7 +716,7 @@ def test_real_cancelled_detached_command_closes_before_next_call(
     children: list[int] = []
     calls = 0
 
-    def execute(_directory: Path, *, attachment: dict[str, str]) -> bytes:
+    def execute(_directory: Path, *, attachment: UnitCommandGate) -> bytes:
         nonlocal calls
         calls += 1
         program = (
@@ -690,7 +727,7 @@ def test_real_cancelled_detached_command_closes_before_next_call(
         )
         with attached_worker_unit(attachment), managed_invocation():
             command = ManagedCommand(
-                attachment,
+                attachment.activate(),
                 [sys.executable, "-c", program],
                 dict(os.environ),
                 str(resolve_worker_directory(None)),

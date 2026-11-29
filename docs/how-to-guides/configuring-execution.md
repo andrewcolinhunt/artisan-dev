@@ -150,12 +150,23 @@ combine child resource requests. A nested composite's own outer defaults are
 not reapplied inside `ctx.call`; the parent controls the boundary. Its children
 keep their declared tool environments and creator invocation behavior.
 
+The submitting `PipelineManager` can cancel one dispatched creator unit with
+`pipeline.cancel_unit(attempt)`. Pass the exact `AssignmentAttempt` supplied
+to the runner. Artisan fences that unit's result before requesting cleanup.
+A sibling keeps running and an already accepted result remains available.
+A request for an already accepted or superseded attempt returns `REJECTED`.
+
 ## Select an external tool environment
 
 Declare `environment = Environment.from_pixi(...)` on a command operation.
 Choose Pixi, Docker, or Apptainer through the configured runner's `tool_backend`.
 The [environment guide](execute-environments.md) covers preparation and launchers.
 Operations without a separate declaration intentionally inherit worker software.
+
+A packed Linux worker has one supervisor for the worker process. Each unit starts
+its own command supervisor when it first calls a managed tool. Native Python
+operations and compatible nested Python calls share the worker interpreter.
+A unit that only computes in Python starts no command supervisor.
 
 ### Keep managed commands in the foreground
 

@@ -36,6 +36,11 @@ from artisan.execution.local_call import (
 )
 from artisan.execution.local_profile import LocalWorkerProfile
 from artisan.execution.local_worker import LocalAssignmentHandle
+from artisan.execution.unit_command_gate import (
+    PackedUnitGate,
+    PackGateServer,
+    RemoteUnitGate,
+)
 from artisan.execution.worker_reply import execute_call_directory
 from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.execution.worker_ownership import OwnershipState, WorkerOwner
@@ -92,6 +97,7 @@ class _CallFactory[ResultT](Protocol):
         *,
         dispatch: Callable[[LocalCallHandle[ResultT], Path], ResultT],
         worker_owner: WorkerOwner,
+        gate: PackedUnitGate,
     ) -> LocalCallHandle[ResultT]: ...
 
 
@@ -124,9 +130,16 @@ class _LocalPack[ResultT]:
         self._thread: threading.Thread | None = None
         self._finished = threading.Event()
         self._stop = threading.Event()
+        self.gate_endpoint = str(Path(self.owner.root) / "units.sock")
         try:
             for factory in factories:
-                self.handles.append(factory(dispatch=self.dispatch, worker_owner=self))
+                self.handles.append(
+                    factory(
+                        dispatch=self.dispatch,
+                        worker_owner=self,
+                        gate=PackedUnitGate(self.gate_endpoint),
+                    )
+                )
             self._thread = threading.Thread(target=self.run, name="artisan-local-pack")
             self._thread.start()
         except BaseException as error:
@@ -241,6 +254,7 @@ class _LocalPack[ResultT]:
 
     def run(self) -> None:
         process: ManagedCommand | None = None
+        gates: PackGateServer | None = None
         try:
             with self.condition:
                 while any(
@@ -258,11 +272,15 @@ class _LocalPack[ResultT]:
                 except CancelledError as error:
                     reply.set_exception(error)
                     continue
+                assert handle.gate is not None
                 entries.append(
-                    _UnitEntry(directory=directory, attachment=handle._owner.attachment)
+                    _UnitEntry(directory=directory, attachment=handle.gate.attachment)
                 )
             if not entries:
                 return
+            gates = PackGateServer(
+                self.gate_endpoint, [h.gate for h in self.handles if h.gate is not None]
+            )
             index = self.directory / "units.json"
             _write_private(
                 index,
@@ -305,7 +323,11 @@ class _LocalPack[ResultT]:
             self.fail_pending(error)
         finally:
             try:
-                self.finish_transport(process)
+                try:
+                    if gates is not None:
+                        gates.close()
+                finally:
+                    self.finish_transport(process)
             finally:
                 self.fail_pending(
                     CommandOwnershipError("Packed worker did not complete this unit")
@@ -482,7 +504,9 @@ def main() -> None:
         for value in json.loads(args.index.read_bytes())
     ]
     for entry in entries:
-        encoded = execute_call_directory(entry.directory, attachment=entry.attachment)
+        encoded = execute_call_directory(
+            entry.directory, attachment=RemoteUnitGate(entry.attachment)
+        )
         temporary = entry.directory / "reply.pending"
         _write_private(temporary, encoded)
         temporary.replace(entry.directory / "reply.json")

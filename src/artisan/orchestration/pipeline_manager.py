@@ -65,6 +65,7 @@ from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.external import validate_persistable_uri
 from artisan.schemas.artifact.types import ArtifactTypes
 from artisan.schemas.enums import CachePolicy, FailurePolicy, GroupByStrategy
+from artisan.schemas.execution.assignment import AssignmentAttempt
 from artisan.schemas.execution.batch_strategy import BatchStrategy
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_ownership import OwnershipState
@@ -920,6 +921,17 @@ class PipelineManager:
             failure_policy=failure_policy,
             name=name,
         ).result()
+
+    def cancel_unit(self, attempt: AssignmentAttempt) -> CancellationAcknowledgement:
+        """Cancel one dispatched creator unit by its exact admitted identity."""
+        with self._lock:
+            execution = self._executions.get(attempt.assignment.step_run_id)
+        if not isinstance(execution, RetainedStepExecution):
+            return CancellationAcknowledgement(
+                CancellationStatus.REJECTED,
+                "This pipeline does not own the selected unit",
+            )
+        return execution.cancel_unit(attempt)
 
     def cancel(self) -> tuple[CancellationAcknowledgement, ...]:
         """Fence every pending/running controller without cancelling its Python future."""

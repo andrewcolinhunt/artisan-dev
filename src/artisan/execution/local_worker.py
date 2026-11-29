@@ -12,6 +12,7 @@ from artisan.execution.assignment_transport import (
     AssignmentDispatch,
 )
 from artisan.execution.local_call import InertWorkerCall, LocalCallHandle
+from artisan.execution.unit_command_gate import PackedUnitGate
 from artisan.execution.worker_bootstrap import serialize_worker_call
 from artisan.schemas.execution.assignment import AssignmentAttempt, SealedDelivery
 from artisan.schemas.execution.worker_ownership import WorkerOwner
@@ -37,6 +38,7 @@ class LocalAssignmentHandle(LocalCallHandle[SealedDelivery]):
         dispatch: Callable[[LocalCallHandle[SealedDelivery], Path], SealedDelivery]
         | None = None,
         worker_owner: WorkerOwner | None = None,
+        gate: PackedUnitGate | None = None,
     ) -> None:
         if isinstance(assignment, AdmittedAssignment):
             if (
@@ -64,6 +66,7 @@ class LocalAssignmentHandle(LocalCallHandle[SealedDelivery]):
             ),
             dispatch=dispatch,
             worker_owner=worker_owner,
+            gate=gate,
         )
 
     @property
@@ -115,7 +118,7 @@ class LocalAssignmentHandle(LocalCallHandle[SealedDelivery]):
             sensitive_values=(
                 *self._bindings.diagnostic_sensitive_values,
                 *self._runtime_env.values(),
-                *self._owner.attachment.values(),
+                *self.owner_sensitive_values,
             ),
         )
         InertWorkerCall(

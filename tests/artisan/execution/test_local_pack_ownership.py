@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -19,6 +20,7 @@ from artisan.execution.local_packing import (
 )
 from artisan.execution.local_profile import LocalWorkerProfile
 from artisan.execution.local_worker import LocalAssignmentHandle
+from artisan.execution.unit_command_gate import PackedUnitGate
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.orchestration.step_lifecycle import (
     CancellationAcknowledgement,
@@ -46,8 +48,9 @@ def assignment_request(monkeypatch: pytest.MonkeyPatch) -> LocalAssignmentReques
     return LocalAssignmentRequest(Mock(spec=Assignment), bindings, Mock())
 
 
-def _owner(closure: Literal["closed", "unknown"] = "closed") -> Mock:
+def _owner(root: Path, closure: Literal["closed", "unknown"] = "closed") -> Mock:
     owner = Mock(spec=CommandSupervisor)
+    owner.root = str(root)
     owner.attachment = {"socket": "owned", "secret": "synthetic", "scope": "root"}
     owner.finish.return_value = OwnershipOutcome(closure)
     return owner
@@ -79,12 +82,19 @@ def test_later_startup_failure_retains_paused_transport_until_thread_finishes(
     cast(
         Mock, assignment_request.bindings.worker_profile.environment
     ).side_effect = environment
-    monkeypatch.setattr(CommandSupervisor, "start", _owner)
     monkeypatch.setattr(threading.Thread, "start", start)
     monkeypatch.setattr("artisan.execution.local_packing.CLEANUP_SECONDS", 0.1)
     launch = Mock(side_effect=AssertionError("Stopped pack attempted a new launch"))
     monkeypatch.setattr("artisan.execution.local_packing.ManagedCommand", launch)
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    with (
+        tempfile.TemporaryDirectory(dir="/tmp") as socket_root,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        monkeypatch.setattr(
+            CommandSupervisor,
+            "start",
+            lambda: _owner(Path(tempfile.mkdtemp(dir=socket_root))),
+        )
         pending = pool.submit(
             launch_local_assignments,
             [assignment_request, assignment_request],
@@ -140,7 +150,7 @@ def test_pack_abort_preserves_all_handles_when_one_cancellation_is_unresolved(
             raise RuntimeError(msg)
         original_start(thread)
 
-    monkeypatch.setattr(CommandSupervisor, "start", _owner)
+    monkeypatch.setattr(CommandSupervisor, "start", lambda: _owner(tmp_path))
     monkeypatch.setattr(LocalAssignmentHandle, "cancel", cancel)
     monkeypatch.setattr(threading.Thread, "start", start)
     with pytest.raises(LocalPackStartupError) as caught:
@@ -165,11 +175,14 @@ def test_failed_unit_thread_start_retains_its_distinct_cleanup_authority(
     monkeypatch: pytest.MonkeyPatch,
     cleanup: str,
 ) -> None:
-    pack_owner, unit_owner = _owner(), _owner("unknown")
+    pack_owner = _owner(tmp_path)
+    unit_owner = Mock(spec=PackedUnitGate)
+    unit_owner.finish.return_value = OwnershipOutcome("unknown")
     if cleanup == "raises":
         unit_owner.finish.side_effect = OSError("Unit owner collection failed")
+    monkeypatch.setattr(CommandSupervisor, "start", Mock(return_value=pack_owner))
     monkeypatch.setattr(
-        CommandSupervisor, "start", Mock(side_effect=[pack_owner, unit_owner])
+        "artisan.execution.local_packing.PackedUnitGate", Mock(return_value=unit_owner)
     )
     original_start = threading.Thread.start
 

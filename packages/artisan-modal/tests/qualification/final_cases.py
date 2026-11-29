@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -12,6 +13,8 @@ from artisan_modal.pack_owner import ModalPackOwner
 from artisan_modal.software import ModalSoftware
 from final_control import ControlledRunner
 from modal_qualification_app import (
+    CallbackLoop,
+    CallbackReward,
     CommandProbe,
     GPUCurator,
     NativeProbe,
@@ -19,12 +22,14 @@ from modal_qualification_app import (
     TwoTools,
 )
 
+from artisan.execution import CalledOperation
 from artisan.orchestration import PipelineManager
 from artisan.orchestration.runner_api import (
     AdmittedAssignment,
     AssignmentDispatch,
     AssignmentHandle,
     AssignmentSoftware,
+    CancellationStatus,
     CompiledPlan,
     CuratorHandle,
     LocalRunner,
@@ -42,6 +47,69 @@ from artisan.storage.core.artifact_query import query_artifacts
 
 APPLICATIONS = ("modal_qualification_app",)
 BATCH = BatchStrategy(artifacts_per_unit=1, units_per_worker=2, max_workers=1)
+
+
+def native_callbacks(
+    pipeline: PipelineManager, resources: RunnerResources
+) -> dict[str, Any]:
+    result = pipeline.run(
+        CallbackLoop,
+        called_operations={"reward": CalledOperation(CallbackReward)},
+        runner_resources=resources,
+        skip_cache=True,
+    )
+    assert result.status == StepStatus.SUCCEEDED, result.error
+    (value,) = metrics(pipeline, result.step_number)
+    assert value["total"] == sum(i**2 for i in range(100))
+    assert value["platform"] == "linux"
+    assert value["calls"] == 100
+    assert len(pipeline.executions[-1].handles) == 1
+    return value
+
+
+def cancel_running_unit(
+    pipeline: PipelineManager,
+    runner: ModalRunner,
+    manifest: Path,
+    resources: RunnerResources,
+) -> dict[str, object]:
+    source = pipeline.run(Seeds, runner_resources=resources, skip_cache=True)
+    assert source.status == StepStatus.SUCCEEDED, source.error
+    observed = ControlledRunner(runner, "observe")
+    future = pipeline.submit(
+        CommandProbe,
+        inputs={"source": source.output("values")},
+        params={"manifest": str(manifest), "role": "a", "mode": "hold"},
+        step_runner=observed,
+        runner_resources=resources,
+        batch_strategy=BATCH,
+        failure_policy=FailurePolicy.CONTINUE,
+        skip_cache=True,
+    )
+    execution = pipeline.executions[-1]
+    deadline = time.monotonic() + 180
+    fs = pipeline.dispatch.storage.filesystem()
+    while time.monotonic() < deadline:
+        root = observed.evidence.get("readiness_root")
+        if execution.handles and root and fs.exists(f"{root}/0.json"):
+            break
+        assert not future.done, "Command exited before publishing its detached child"
+        time.sleep(0.1)
+    else:
+        message = "Modal command did not register its detached child"
+        raise TimeoutError(message)
+    first, sibling = execution.handles
+    assert pipeline.cancel_unit(first.attempt).status in {
+        CancellationStatus.REQUESTED,
+        CancellationStatus.CONFIRMED,
+    }
+    result = future.result(timeout=120)
+    assert (result.succeeded_count, result.failed_count) == (1, 1), result.error
+    assert pipeline.cancel_unit(first.attempt).status == CancellationStatus.CONFIRMED
+    assert pipeline.cancel_unit(sibling.attempt).status == CancellationStatus.REJECTED
+    (value,) = metrics(pipeline, result.step_number)
+    assert value["input"] == 1
+    return {"cancellation": "confirmed", "accepted_sibling": value["input"]}
 
 
 def metrics(pipeline: PipelineManager, step_number: int) -> list[dict[str, Any]]:

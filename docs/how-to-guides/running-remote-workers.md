@@ -35,6 +35,13 @@ it deliberately as setup. It is separate from pipeline execution. Pass the same
 scientific parameters and hardware choices to preparation and submission when
 they affect the selected software or deployed worker.
 
+For a Mac controller and Linux Modal workers, prepare the worker image on
+Linux. Give the controller the same locked worker project, local source files
+referenced by that lock, prepared Modal image binding in the runner cache,
+and access to the deployment and shared store. Image lookup verifies the
+lock for the Linux worker platform. Keep the controller running until it has
+collected the results.
+
 Once prepared, the same compatible image/deployment can serve other operations
 and pipelines with covered requirements. Repeated preparation reuses it. Within
 a Modal image, operations sharing an environment use one installation; on Slurm,

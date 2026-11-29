@@ -298,6 +298,131 @@ class _GatedRunner(NativeRunner):
         return super()._invoke(assignment, dispatch)
 
 
+def _wait_for_dispatched_pair(
+    execution: RetainedStepExecution,
+) -> tuple[AssignmentHandle, AssignmentHandle]:
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        handles = execution.handles
+        if len(handles) == 2:
+            return handles[0], handles[1]
+        time.sleep(0.01)
+    pytest.fail("Controller did not register both unit handles")
+
+
+def test_cancel_one_dispatched_unit_preserves_sibling_and_accepted_result(
+    tmp_path: Path,
+) -> None:
+    execution = _execution(
+        tmp_path,
+        PredictMeasure,
+        {"structure": [structure(0), structure(1)]},
+        batch=BatchStrategy(units_per_worker=2),
+    )
+    assert isinstance(execution.runner, NativeRunner)
+    runner = _GatedRunner(execution.runner, blocked_index=0)
+    execution.runner = runner
+    with ThreadPoolExecutor() as pool:
+        step = execution.submit(pool)
+        try:
+            assert runner.entered.wait(15)
+            first, second = _wait_for_dispatched_pair(execution)
+            assert (
+                execution.cancel_unit(second.attempt).status
+                == CancellationStatus.CONFIRMED
+            )
+            assert (
+                execution.cancel_unit(second.attempt).status
+                == CancellationStatus.CONFIRMED
+            )
+        finally:
+            runner.release.set()
+        result = step.result(timeout=30)
+    assert (result.succeeded_count, result.failed_count) == (1, 1)
+    assert execution.cancel_unit(first.attempt).status == CancellationStatus.REJECTED
+    winner = runner.committer.journal.state(first.attempt.assignment)
+    fenced = runner.committer.journal.state(second.attempt.assignment)
+    assert winner is not None
+    assert winner.winner is not None
+    assert not winner.cancelled
+    assert fenced is not None
+    assert fenced.cancelled
+    assert fenced.winner is None
+
+
+def test_unit_with_unconfirmed_stop_rejects_late_result_and_keeps_uncertainty(
+    tmp_path: Path,
+) -> None:
+    execution = _execution(
+        tmp_path,
+        PredictMeasure,
+        {"structure": [structure(0), structure(1)]},
+        batch=BatchStrategy(units_per_worker=2),
+    )
+    assert isinstance(execution.runner, NativeRunner)
+    runner = _GatedRunner(execution.runner, blocked_index=0)
+    execution.runner = runner
+    with ThreadPoolExecutor() as pool:
+        step = execution.submit(pool)
+        try:
+            assert runner.entered.wait(15)
+            first, second = _wait_for_dispatched_pair(execution)
+            assert (
+                execution.cancel_unit(first.attempt).status
+                == CancellationStatus.UNKNOWN
+            )
+        finally:
+            runner.release.set()
+        result = step.result(timeout=30)
+    assert result.cancellation_status == CancellationStatus.UNKNOWN
+    assert execution.cancel_unit(first.attempt).status == CancellationStatus.UNKNOWN
+    fenced = runner.committer.journal.state(first.attempt.assignment)
+    assert fenced is not None
+    assert fenced.winner is None
+    sibling = runner.committer.journal.state(second.attempt.assignment)
+    assert sibling is not None
+    assert sibling.winner is not None
+
+
+def test_slow_sibling_acceptance_does_not_block_targeted_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execution = _execution(
+        tmp_path,
+        PredictMeasure,
+        {"structure": [structure(0), structure(1)]},
+        batch=BatchStrategy(units_per_worker=2),
+    )
+    writing, release = threading.Event(), threading.Event()
+    committer = execution.tracker.committer
+    original = committer.accept
+
+    def accept(
+        receipt: SealedDelivery, *, preserve_staging: bool = False
+    ) -> RetainedCommitPlan:
+        writing.set()
+        assert release.wait(15)
+        return original(receipt, preserve_staging=preserve_staging)
+
+    monkeypatch.setattr(committer, "accept", accept)
+    with ThreadPoolExecutor() as pool:
+        step = execution.submit(pool)
+        try:
+            assert writing.wait(15)
+            _, second = _wait_for_dispatched_pair(execution)
+            outcome = pool.submit(execution.cancel_unit, second.attempt).result(
+                timeout=5
+            )
+            assert outcome.status in {
+                CancellationStatus.CONFIRMED,
+                CancellationStatus.UNKNOWN,
+            }
+        finally:
+            release.set()
+        result = step.result(timeout=30)
+    assert result.succeeded_count == 1
+
+
 def test_pack_slot_waits_for_every_member_and_preserves_unit_order(
     tmp_path: Path,
 ) -> None:
