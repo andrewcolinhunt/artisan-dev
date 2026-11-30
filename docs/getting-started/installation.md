@@ -1,7 +1,6 @@
 # Installation
 
 Install Artisan from a checkout using the repository's Pixi environment.
-The same environment supplies Python, Graphviz, and the notebook kernel.
 
 ---
 
@@ -14,6 +13,9 @@ The same environment supplies Python, Graphviz, and the notebook kernel.
 ---
 
 ## Before upgrading
+
+NOTE: Can first-time readers get to “Install Artisan” before the upgrade instructions?
+The changelog links to this section, so keep a destination for returning users if it moves.
 
 Start **fresh Delta and staging roots for the retained store domain**. Earlier stores and
 their staging cannot be migrated or read by this release; keep each older root

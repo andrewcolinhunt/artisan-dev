@@ -71,6 +71,10 @@ Ask the agent to use `pipeline-operate` with a specific run or question, such as
 key." Supply the store or remote connection so the agent can select the intended
 evidence.
 
+NOTE: Who runs the examples below? For developers typing them locally, the
+Pixi guide uses plain `pixi run`. If these are instructions for an agent,
+label them that way so readers know why the examples use `--locked`.
+
 For local work, run these commands through your project's environment:
 
 ```bash
@@ -134,23 +138,11 @@ Example requests:
 
 ---
 
-## Tips for effective use
-
-- State the expected inputs and outputs in your request.
-- Use skills to scaffold code, then check it against your requirements and
-  existing project patterns.
-- Ask the agent to run the checks in `AGENTS.md` and report which passed or could
-  not run. Review the code and results before committing.
-
----
-
 ## Personal instructions
 
 Keep shared conventions in `AGENTS.md` and personal preferences in your agent's
 local settings. Keep personal files out of version control; add an ignore rule
 when needed.
-
-For Claude Code, `CLAUDE.local.md` is already gitignored in this repository.
 
 ---
 

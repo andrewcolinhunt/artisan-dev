@@ -37,6 +37,9 @@ Artisan provides five built-in artifact types:
 | `file_ref` | `FileRefArtifact` | Complete files of any size, including existing inputs and generated outputs, at verified local or object-store locations |
 | `appendable` | `AppendableArtifact` | Individual records stored in a shared JSONL file |
 
+NOTE: Could we just say you can create custom artifact types and keep the how-to
+link? The guide already explains registration and how workers load the types.
+
 Custom artifact types use the `ArtifactTypeDef` registry. Configure their
 application modules so workers and readers can load the registrations; see
 [creating artifact types](../how-to-guides/creating-artifact-types.md).
@@ -52,6 +55,13 @@ artifacts. Operations declare typed input and output specifications via
 `Environment` selects its tool software independently.
 
 There are two kinds:
+
+NOTE: Could we distinguish creators and curators with an example of each,
+such as transforming a dataset and selecting which datasets continue?
+Ingestion can also create artifacts. The lifecycle details can go in the
+operations guide. Would a small PROV-style diagram help introduce the graph
+here? It could show an operation consuming and producing artifacts alongside
+the link from an output to its parent, as in the provenance guide.
 
 - **Creator operations** run computation (external tools, GPU work) in a
   three-phase lifecycle: `preprocess`, an execute function or command, and
@@ -70,10 +80,17 @@ and connects its creators through `compose()`. Their calls share one worker per
 input unit. Only the composite's selected outputs and required support persist,
 under one outer cache and provenance boundary.
 
+NOTE: The transform-and-score example already explains why someone would
+bundle operations. Could we stop there and leave `compose()`, workers, and
+caching to the linked concepts page?
+
 See [Operations Model](../concepts/operations-model.md) and
 [Composites and Composition](../concepts/composites-and-composition.md).
 
 ### Pipelines
+
+NOTE: Could this section describe how one step’s output feeds the next
+and point readers to the first pipeline tutorial for runnable code?
 
 A **pipeline** is a directed acyclic graph (DAG) of steps. `PipelineManager`
 handles dispatch, caching, and publishing completed results:
@@ -114,6 +131,10 @@ The framework records **dual provenance**:
 - **Artifact provenance** records which input artifacts produced which output
   artifacts, forming a derivation graph across the entire pipeline.
 
+NOTE: Could we show what a reader can do with these records here? For example,
+which run produced a measurement, and which dataset did it come from? The
+linked provenance guide covers the API details below.
+
 Operations declare required parent roles through `derives_from` and supply
 exact parents for every derived output in `ArtifactResult.lineage`. Artisan
 validates and records those declarations. Root outputs explicitly have no
@@ -135,6 +156,8 @@ exposing incomplete writes across tables.
 
 Use Artisan's inspection helpers and `ArtifactStore` to read accepted results.
 For example, after running the pipeline above:
+
+NOTE: again, probs no api details. simplify.
 
 ```python
 from artisan.visualization import inspect_step
