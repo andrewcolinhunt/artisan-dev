@@ -7,6 +7,7 @@ finalize() ordering, and pipeline state inspection with real operations.
 from __future__ import annotations
 
 import pytest
+from fixtures.pipeline_store import pipeline_store
 
 pytestmark = pytest.mark.integration
 
@@ -205,7 +206,7 @@ class TestOutputNameLookup:
         ref = pipeline.output("gen_step", "datasets")
         assert isinstance(ref, OutputReference)
         assert ref.source.step_run_id == pipeline[0].step_run_id
-        assert ref.source.store == pipeline.committer.store_identity
+        assert ref.source.store == pipeline_store(pipeline).store_identity
         assert ref.role == "datasets"
 
         pipeline.finalize()
@@ -226,7 +227,7 @@ class TestOutputNameLookup:
 
         ref = pipeline.output("data_generator", "datasets")
         assert ref.source.step_run_id == pipeline[0].step_run_id
-        assert ref.source.store == pipeline.committer.store_identity
+        assert ref.source.store == pipeline_store(pipeline).store_identity
 
         pipeline.finalize()
 
@@ -322,7 +323,9 @@ class TestOutputNameLookup:
 
         assert step1.status is StepStatus.SUCCEEDED
         assert step1.total_count == step1.succeeded_count == 1
-        (outputs,) = read_current_step_outputs(pipeline.committer, step1.step_run_id)
+        (outputs,) = read_current_step_outputs(
+            pipeline_store(pipeline), step1.step_run_id
+        )
         assert outputs.role == "metrics"
         assert len(outputs.occurrences) == 2
 
@@ -348,11 +351,10 @@ class TestStepFutureProperties:
 
         ref = future.output("datasets")
         assert isinstance(ref, OutputReference)
-        assert ref.source.step_run_id == pipeline.executions[0].record.step_run_id
-        assert ref.source.store == pipeline.committer.store_identity
+        assert ref.source.store == pipeline_store(pipeline).store_identity
         assert ref.role == "datasets"
 
-        future.result(timeout=30)
+        assert ref.source.step_run_id == future.result(timeout=30).step_run_id
         pipeline.finalize()
 
     def test_step_future_done_and_status(self, pipeline_env: dict[str, str]):

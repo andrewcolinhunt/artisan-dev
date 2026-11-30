@@ -6,11 +6,14 @@ Installed worker qualification is exercised by the public pipeline cache driver.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
 from typing import ClassVar
 
 import pytest
+from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.composites import CompositeContext, CompositeDefinition
@@ -29,13 +32,14 @@ from .conftest import FailingTransformer
 pytestmark = pytest.mark.integration
 
 
+@contextmanager
 def _pipeline(
     roots: dict[str, str],
     *,
     policy: CachePolicy = CachePolicy.ALL_SUCCEEDED,
     skip_cache: bool = False,
     resume: str | None = None,
-) -> PipelineManager:
+) -> Iterator[tuple[PipelineManager, NativePipelineRunner]]:
     files = str(Path(roots["delta_root"]).parent / "files")
     committer = create_retained_store(
         roots["delta_root"], files, fs=StorageConfig().filesystem()
@@ -49,8 +53,11 @@ def _pipeline(
         "skip_cache": skip_cache,
     }
     if resume is not None:
-        return PipelineManager.resume(**common, pipeline_run_id=resume)
-    return PipelineManager.create("cache-policy", **common)
+        manager = PipelineManager.resume(**common, pipeline_run_id=resume)
+    else:
+        manager = PipelineManager.create("cache-policy", **common)
+    with manager:
+        yield manager, runner
 
 
 def _generate(pipeline: PipelineManager) -> StepResult:
@@ -70,7 +77,7 @@ def _transform(pipeline: PipelineManager, source: StepResult, **options) -> Step
 
 
 def _seed(roots: dict[str, str]) -> tuple[PipelineManager, StepResult]:
-    with _pipeline(roots) as pipeline:
+    with _pipeline(roots) as (pipeline, _):
         result = _transform(pipeline, _generate(pipeline))
         assert result.status == StepStatus.PARTIAL, result.error
         assert (result.succeeded_count, result.failed_count) == (2, 1)
@@ -85,11 +92,12 @@ def test_step_override_controls_whole_step_and_unit_reuse(
     method: str,
 ) -> None:
     original, source = _seed(pipeline_env)
-    before = original.tracker.current_state(source.step_run_id)
-    selected = read_current_step_outputs(original.committer, source.step_run_id)
+    before = pipeline_tracker(original).current_state(source.step_run_id)
+    selected = read_current_step_outputs(pipeline_store(original), source.step_run_id)
     opposite = next(value for value in CachePolicy if value != policy)
-    with _pipeline(pipeline_env, policy=opposite) as current:
+    with _pipeline(pipeline_env, policy=opposite) as (current, runner):
         generated = _generate(current)
+        runner.packs.clear()
         result = getattr(current, method)(
             FailingTransformer,
             inputs={"dataset": generated.output("datasets")},
@@ -102,16 +110,17 @@ def test_step_override_controls_whole_step_and_unit_reuse(
         assert result.status == StepStatus.PARTIAL, result.error
         assert (result.succeeded_count, result.failed_count) == (2, 1)
         assert (
-            read_current_step_outputs(current.committer, result.step_run_id) == selected
+            read_current_step_outputs(pipeline_store(current), result.step_run_id)
+            == selected
         )
-        execution = current.executions[-1]
+        units = [unit for pack in runner.packs for unit in pack]
         if policy is CachePolicy.STEP_COMPLETED:
             assert result.disposition == StepDisposition.CACHE_HIT
-            assert execution.handles == ()
+            assert units == []
         else:
             assert result.disposition == StepDisposition.EXECUTED
-            assert len(execution.handles) == 1
-            assert execution.handles[0].attempt.assignment.unit_index == 1
+            assert len(units) == 1
+            assert units[0] == 1
         downstream = current.run(
             DataTransformer,
             inputs={"dataset": result.output("dataset")},
@@ -120,13 +129,13 @@ def test_step_override_controls_whole_step_and_unit_reuse(
         assert downstream.status == StepStatus.SUCCEEDED, downstream.error
         assert (
             len(
-                read_current_step_outputs(current.committer, downstream.step_run_id)[
-                    0
-                ].occurrences
+                read_current_step_outputs(
+                    pipeline_store(current), downstream.step_run_id
+                )[0].occurrences
             )
             == 2
         )
-    assert original.tracker.current_state(source.step_run_id) == before
+    assert pipeline_tracker(original).current_state(source.step_run_id) == before
 
 
 @pytest.mark.parametrize("policy", list(CachePolicy))
@@ -147,16 +156,23 @@ def test_cache_bypass_precedence_preserves_recipe(
     expected: bool,
 ) -> None:
     original, _source = _seed(pipeline_env)
-    source_recipe = original.tracker.read_admission(_source.step_run_id).recipe
-    with _pipeline(pipeline_env, policy=policy, skip_cache=pipeline_skip) as current:
+    source_recipe = (
+        pipeline_tracker(original).read_admission(_source.step_run_id).recipe
+    )
+    with _pipeline(pipeline_env, policy=policy, skip_cache=pipeline_skip) as (
+        current,
+        runner,
+    ):
         generated = _generate(current)
+        runner.packs.clear()
         result = _transform(current, generated, skip_cache=step_skip)
         assert result.status == StepStatus.PARTIAL
-        execution = current.executions[-1]
+        units = [unit for pack in runner.packs for unit in pack]
         assert (
-            current.tracker.read_admission(result.step_run_id).recipe == source_recipe
+            pipeline_tracker(current).read_admission(result.step_run_id).recipe
+            == source_recipe
         )
-        assert len(execution.handles) == (
+        assert len(units) == (
             3 if expected else 0 if policy == CachePolicy.STEP_COMPLETED else 1
         )
 
@@ -198,8 +214,9 @@ def test_nested_composite_cache_selection_is_at_outer_boundary(
     policy: CachePolicy,
 ) -> None:
     for index in range(2):
-        with _pipeline(pipeline_env, policy=policy) as pipeline:
+        with _pipeline(pipeline_env, policy=policy) as (pipeline, runner):
             source = _generate(pipeline)
+            runner.packs.clear()
             result = pipeline.run(
                 _PolicyNested,
                 inputs={"dataset": source.output("datasets")},
@@ -207,7 +224,7 @@ def test_nested_composite_cache_selection_is_at_outer_boundary(
             )
             assert result.status == StepStatus.PARTIAL, result.error
             assert len(pipeline) == 2
-            assert len(pipeline.executions[-1].handles) == (
+            assert sum(map(len, runner.packs)) == (
                 3 if index == 0 else 0 if policy == CachePolicy.STEP_COMPLETED else 1
             )
 
@@ -215,26 +232,33 @@ def test_nested_composite_cache_selection_is_at_outer_boundary(
 def test_resume_keeps_partial_hit_and_applies_policy_only_to_new_work(
     pipeline_env: dict[str, str],
 ) -> None:
-    with _pipeline(pipeline_env) as history:
+    with _pipeline(pipeline_env) as (history, runner):
         generated = _generate(history)
         for _ in range(3):
             assert _transform(history, generated).status == StepStatus.PARTIAL
-    with _pipeline(pipeline_env, policy=CachePolicy.STEP_COMPLETED) as consumer:
+    with _pipeline(pipeline_env, policy=CachePolicy.STEP_COMPLETED) as (
+        consumer,
+        runner,
+    ):
         generated = _generate(consumer)
         reused = _transform(consumer, generated)
         assert reused.disposition == StepDisposition.CACHE_HIT
-    before = consumer.tracker.current_state(reused.step_run_id)
-    with _pipeline(pipeline_env, resume=consumer.config.pipeline_run_id) as resumed:
+    before = pipeline_tracker(consumer).current_state(reused.step_run_id)
+    with _pipeline(pipeline_env, resume=consumer.config.pipeline_run_id) as (
+        resumed,
+        runner,
+    ):
         assert resumed[1] == reused
         inherited = _transform(resumed, resumed[0])
         assert inherited.disposition == StepDisposition.EXECUTED
-        assert len(resumed.executions[-1].handles) == 1
+        assert sum(map(len, runner.packs)) == 1
+        runner.packs.clear()
         overridden = _transform(
             resumed, resumed[0], cache_policy=CachePolicy.STEP_COMPLETED
         )
         assert overridden.disposition == StepDisposition.CACHE_HIT
-        assert resumed.executions[-1].handles == ()
-    assert consumer.tracker.current_state(reused.step_run_id) == before
+        assert runner.packs == []
+    assert pipeline_tracker(consumer).current_state(reused.step_run_id) == before
 
 
 def test_cached_creator_chain_keeps_original_output_references(
@@ -242,7 +266,7 @@ def test_cached_creator_chain_keeps_original_output_references(
 ) -> None:
     selections = []
     for index in range(2):
-        with _pipeline(pipeline_env) as pipeline:
+        with _pipeline(pipeline_env) as (pipeline, runner):
             generated = _generate(pipeline)
             transformed = pipeline.run(
                 DataTransformer,
@@ -252,7 +276,9 @@ def test_cached_creator_chain_keeps_original_output_references(
             )
             assert transformed.status == StepStatus.SUCCEEDED
             selections.append(
-                read_current_step_outputs(pipeline.committer, transformed.step_run_id)
+                read_current_step_outputs(
+                    pipeline_store(pipeline), transformed.step_run_id
+                )
             )
             if index:
                 assert (
@@ -260,5 +286,5 @@ def test_cached_creator_chain_keeps_original_output_references(
                     == transformed.disposition
                     == StepDisposition.CACHE_HIT
                 )
-                assert all(not execution.handles for execution in pipeline.executions)
+                assert runner.packs == []
     assert selections[1] == selections[0]

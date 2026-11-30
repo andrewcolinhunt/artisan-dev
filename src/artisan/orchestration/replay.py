@@ -17,17 +17,17 @@ from artisan.errors import ArtisanError, ErrorCode, StoreIntegrityError
 from artisan.execution.assignment_transport import AssignmentDispatch
 from artisan.execution.recording.retained_replay import read_replay_diagnostic
 from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.orchestration._creator_step import CreatorStep
+from artisan.orchestration._curator_step import (
+    CuratorStep,
+)
 from artisan.orchestration.curator_replay import (
     curator_replay_record,
     prepare_curator_replay,
 )
-from artisan.orchestration.engine.retained_curator_executor import (
-    RetainedCuratorExecution,
-)
 from artisan.orchestration.engine.retained_execution_query import (
     read_retained_execution_membership,
 )
-from artisan.orchestration.engine.retained_executor import RetainedStepExecution
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.pipeline_manager import PipelineManager, PipelineRunner
 from artisan.orchestration.retained_replay import Definition, prepare_retained_replay
@@ -37,6 +37,7 @@ from artisan.schemas.execution.replay import ReplaySnapshot
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.operation_config.runner_resources import RunnerResources
+from artisan.schemas.orchestration.pipeline_config import PipelineConfig
 from artisan.schemas.orchestration.replay_result import ReplayResult
 from artisan.storage.core.execution_source import (
     CuratorExecutionSource,
@@ -142,17 +143,14 @@ def replay_execution(
             runtime_replacements=dispatch.runtime_env,
             allow_code_change=allow_code_change,
         )
-        execution: RetainedStepExecution | RetainedCuratorExecution = (
-            RetainedCuratorExecution(
-                curator_replay_record(replay, runner_name=runner.name),
-                operation=replay.operation,
-                resolve_inputs=None,
-                tracker=RetainedStepTracker(committer, f"replay-{uuid4().hex}"),
-                runner=runner,
-                dispatch=dispatch,
-                runner_resources=resources,
-                replay=replay,
-            )
+        execution: CreatorStep | CuratorStep = CuratorStep(
+            curator_replay_record(replay, runner_name=runner.name),
+            operation=replay.operation,
+            source=replay,
+            tracker=RetainedStepTracker(committer, f"replay-{uuid4().hex}"),
+            runner=runner,
+            dispatch=dispatch,
+            runner_resources=resources,
         )
     else:
         if configuration_replacements:
@@ -172,23 +170,33 @@ def replay_execution(
                 ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
                 "Supplied root operation differs from the captured root",
             )
-        execution = RetainedStepExecution.from_replay(
+        execution = CreatorStep.from_replay(
             captured,
             committer=committer,
             runner=runner,
             dispatch=dispatch,
             runner_resources=resources,
         )
-    manager = PipelineManager(
-        committer,
-        execution.dispatch,
-        pipeline_run_id=execution.tracker._pipeline_run_id,
-        default_step_runner=runner,
+    run_id = execution.tracker._pipeline_run_id
+    config = PipelineConfig(
+        name=run_id,
+        pipeline_run_id=run_id,
+        delta_root=dispatch.delta_root,
+        files_root=dispatch.files_root,
+        staging_root=dispatch.staging_root,
+        working_root=str(dispatch.working_root),
+        storage=dispatch.storage,
+        application_modules=dispatch.application_modules,
+        default_step_runner=runner.name,
         skip_cache=True,
+        recover_staging=False,
+        preserve_staging=dispatch.preserve_staging,
+        preserve_working=dispatch.preserve_working,
     )
+    manager = PipelineManager._open_run(committer, execution.dispatch, config, runner)
     try:
         with manager:
-            result = manager._submit_execution(execution).result()
+            result = manager._queue_step(execution).result()
     finally:
         if manager.ownership_state() != OwnershipState.CLOSED:
             _unresolved_replays.append(manager)

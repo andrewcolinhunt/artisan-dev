@@ -113,6 +113,7 @@ def test_cached_attempt_records_current_application_selection(tmp_path: Path) ->
         from pathlib import Path
         import polars as pl
         from integration.conftest import create_native_pipeline
+        from fixtures.pipeline_store import pipeline_tracker
         from artisan.orchestration import StepDisposition
         from artisan.operations.examples import DataGenerator
         root = Path(sys.argv[1])
@@ -124,16 +125,18 @@ def test_cached_attempt_records_current_application_selection(tmp_path: Path) ->
             changed = manager.run(DataGenerator, params={"count": 1, "seed": 9})
             assert changed.disposition == StepDisposition.EXECUTED, changed
         with create_native_pipeline(name="cached", **kwargs, application_modules=("json",)) as manager:
-            second = manager.run(DataGenerator, params={"count": 1, "seed": 9})
+            pending = manager.submit(DataGenerator, params={"count": 1, "seed": 9})
+            second = pending.result()
             assert second.disposition == StepDisposition.CACHE_HIT, second
-            with manager.committer._read_snapshot() as read:
-                rows, states = manager.tracker._read_lifecycle(read)
+            tracker = pipeline_tracker(manager)
+            with tracker.committer._read_snapshot() as read:
+                rows, states = tracker._read_lifecycle(read)
             selected = rows.filter(pl.col("step_run_id") == second.step_run_id)
             assert all(json.loads(value)["application_modules"] == ["json"] for value in selected["compute_options_json"])
             original = rows.filter(pl.col("step_run_id") == first.step_run_id)
             assert all(json.loads(value)["application_modules"] == [] for value in original["compute_options_json"])
             assert first.step_run_id != changed.step_run_id != second.step_run_id
-            assert manager.executions[0].handles == ()
+            assert pending.dispatched_attempts() == ()
     """,
         tmp_path,
     )

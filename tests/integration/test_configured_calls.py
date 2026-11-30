@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from fixtures.pipeline_store import pipeline_store
 
 from artisan.execution import CalledOperation
 from artisan.operations.examples.configured_generator import ConfiguredGenerator
@@ -41,7 +42,9 @@ def test_configured_calls_publish_only_parent_step(
         assert repeated.disposition == StepDisposition.EXECUTED
         assert len(pipeline) == 3
         for result, count in ((first, 2), (second, 4)):
-            outputs = read_current_step_outputs(pipeline.committer, result.step_run_id)
+            outputs = read_current_step_outputs(
+                pipeline_store(pipeline), result.step_run_id
+            )
             assert len(outputs) == 1
             assert len(outputs[0].occurrences) == count
 

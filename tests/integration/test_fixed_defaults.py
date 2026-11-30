@@ -12,6 +12,7 @@ from fixtures.fixed_default_operations import (
     OtherDefaultOffset,
 )
 from fixtures.input_contract_operations import metric
+from fixtures.pipeline_store import pipeline_store
 
 from artisan.orchestration import replay_execution
 from artisan.orchestration.engine.retained_execution_query import (
@@ -69,7 +70,8 @@ def test_nested_defaults_keep_old_selection_on_replay_after_declaration_change(
         sources = [
             item.source
             for item in read_retained_execution_membership(
-                pipeline.committer, pipeline_run_id=pipeline.config.pipeline_run_id
+                pipeline_store(pipeline),
+                pipeline_run_id=pipeline.config.pipeline_run_id,
             )
             if item.state.step_run_id == first.step_run_id
         ]
@@ -79,7 +81,7 @@ def test_nested_defaults_keep_old_selection_on_replay_after_declaration_change(
         assert original.admission.recipe.schema_version == 3
         assert list(original.admission.boundary.input_roles()) == ["source"]
         assert len(original.admission.boundary.frozen_context.constants) == 3
-        reader = RetainedReader(pipeline.committer)
+        reader = RetainedReader(pipeline_store(pipeline))
         accepted = reader.read(original.plan.receipt)
         positions = {
             address
@@ -105,17 +107,19 @@ def test_nested_defaults_keep_old_selection_on_replay_after_declaration_change(
         assert changed.disposition != StepDisposition.CACHE_HIT
     diagnostic = replay_execution(
         original.plan.receipt.delivery.delivery_id,
-        delta_root=pipeline.committer.delta_root,
+        delta_root=pipeline.config.delta_root,
         operation=NestedDefaultPair,
         definitions=(DefaultPair, DefaultOffset, OtherDefaultOffset),
-        step_runner=_SerialNativePipelineRunner(pipeline.committer),
+        step_runner=_SerialNativePipelineRunner(pipeline_store(pipeline)),
         working_root=tmp_path / "replay-work",
         staging_root=str(tmp_path / "replay-staging"),
     )
     assert diagnostic.step_result.status == StepStatus.SUCCEEDED, (
         diagnostic.step_result.error
     )
-    selected = read_execution_source(pipeline.committer, diagnostic.execution_run_id)
+    selected = read_execution_source(
+        pipeline_store(pipeline), diagnostic.execution_run_id
+    )
     assert isinstance(selected, ScientificExecutionSource)
     assert selected.admission.recipe == original.admission.recipe
     assert [

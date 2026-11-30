@@ -7,6 +7,7 @@ skip cascade behaviour with real operations.
 from __future__ import annotations
 
 import pytest
+from fixtures.pipeline_store import pipeline_store
 
 pytestmark = pytest.mark.integration
 
@@ -212,23 +213,24 @@ def test_cancel_after_terminal_selection_preserves_completed_result(
     def cancel_after_selection(results: RetainedStepResults, event: str) -> None:
         if event == "plan":
             pipeline.cancel()
-            observations.append(
-                pipeline.tracker.current_state(
-                    pipeline.executions[0].record.step_run_id
-                ).status
-            )
+            observations.append(pipeline.get_step(0).status)
 
     monkeypatch.setattr(RetainedStepResults, "_checkpoint", cancel_after_selection)
-    result = pipeline.run(DataGenerator, params={"count": 2, "seed": 42})
+    future = pipeline.submit(DataGenerator, params={"count": 2, "seed": 42})
+    result = future.result()
     pipeline.finalize()
 
     assert observations == [StepStatus.SUCCEEDED]
     assert result.status is StepStatus.SUCCEEDED, result.error
     assert pipeline.ownership_state() is OwnershipState.CLOSED
-    execution = pipeline.executions[0]
-    assert execution.cancel().status is CancellationStatus.REJECTED
-    receipt = execution.handles[0].result()
-    source = read_execution_source(pipeline.committer, receipt.delivery.delivery_id)
+    (attempt,) = future.dispatched_attempts()
+    assert pipeline.cancel_unit(attempt).status is CancellationStatus.REJECTED
+    store = pipeline_store(pipeline)
+    decision = store.journal.state(attempt.assignment)
+    assert decision is not None
+    assert decision.winner is not None
+    receipt = decision.winner.receipt
+    source = read_execution_source(store, receipt.delivery.delivery_id)
     assert isinstance(source, ScientificExecutionSource)
     assert source.plan.receipt == receipt
 
@@ -300,7 +302,6 @@ def test_cancel_one_unit_through_pipeline_manager_keeps_its_packed_sibling(
 ) -> None:
     import time
 
-    from artisan.orchestration.engine.retained_executor import RetainedStepExecution
     from artisan.schemas import BatchStrategy
     from artisan.schemas.orchestration.step_lifecycle import CancellationStatus
 
@@ -311,24 +312,20 @@ def test_cancel_one_unit_through_pipeline_manager_keeps_its_packed_sibling(
             inputs={"dataset": generated.output("datasets")},
             batch_strategy=BatchStrategy(units_per_worker=2),
         )
-        execution = pipeline.executions[-1]
-        assert isinstance(execution, RetainedStepExecution)
         deadline = time.monotonic() + 30
-        while not execution.handles:
+        while not (attempts := pending.dispatched_attempts()):
             if pending.done or time.monotonic() >= deadline:
                 pytest.fail("No live packed unit was registered")
             time.sleep(0.01)
-        selected, sibling = execution.handles
-        assert pipeline.cancel_unit(selected.attempt).status in {
+        selected, sibling = sorted(
+            attempts, key=lambda item: item.assignment.unit_index
+        )
+        assert pipeline.cancel_unit(selected).status in {
             CancellationStatus.REQUESTED,
             CancellationStatus.CONFIRMED,
         }
         result = pending.result(timeout=30)
+        assert result.status is StepStatus.PARTIAL
         assert (result.succeeded_count, result.failed_count) == (1, 1)
-        assert (
-            pipeline.cancel_unit(selected.attempt).status
-            == CancellationStatus.CONFIRMED
-        )
-        assert (
-            pipeline.cancel_unit(sibling.attempt).status == CancellationStatus.REJECTED
-        )
+        assert pipeline.cancel_unit(selected).status == CancellationStatus.CONFIRMED
+        assert pipeline.cancel_unit(sibling).status == CancellationStatus.REJECTED

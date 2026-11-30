@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import Literal
 from uuid import uuid4
 
@@ -22,6 +22,7 @@ from artisan.orchestration.runner_api import (
     CancellationStatus,
     CompiledPlan,
     CuratorHandle,
+    CuratorLaunchError,
     OperationDefinition,
     OwnershipState,
     RunnerResources,
@@ -39,14 +40,20 @@ def wait_closed(handles: Sequence[AssignmentHandle], deadline: float) -> None:
         time.sleep(0.05)
 
 
-@dataclass
-class ControlledRunner:
-    """Observe real handle cancellation separately from controller failure policy."""
+class ObservedRunner:
+    """Capture the actual provider handles returned by each launch."""
 
-    delegate: ModalRunner
-    mode: Literal["sibling", "unknown", "observe"]
-    evidence: dict[str, object] = field(default_factory=dict)
-    name: str = "modal"
+    name = "modal"
+
+    def __init__(
+        self,
+        delegate: ModalRunner,
+        *,
+        on_dispatch: Callable[[AssignmentDispatch], None] | None = None,
+    ) -> None:
+        self.delegate = delegate
+        self.on_dispatch = on_dispatch
+        self.handles: list[AssignmentHandle | CuratorHandle] = []
 
     def resolve(
         self,
@@ -77,9 +84,47 @@ class ControlledRunner:
         software: AssignmentSoftware,
         dispatch: AssignmentDispatch,
     ) -> CuratorHandle:
-        return self.delegate.launch_curator(
-            curator, software=software, dispatch=dispatch
-        )
+        if self.on_dispatch is not None:
+            self.on_dispatch(dispatch)
+        try:
+            handle = self.delegate.launch_curator(
+                curator, software=software, dispatch=dispatch
+            )
+        except CuratorLaunchError as error:
+            self.handles.extend(error.handles)
+            raise
+        self.handles.append(handle)
+        return handle
+
+    def launch(
+        self,
+        assignments: Sequence[AdmittedAssignment],
+        *,
+        software: AssignmentSoftware,
+        dispatch: AssignmentDispatch,
+    ) -> tuple[AssignmentHandle, ...]:
+        if self.on_dispatch is not None:
+            self.on_dispatch(dispatch)
+        try:
+            handles = self.delegate.launch(
+                assignments, software=software, dispatch=dispatch
+            )
+        except AssignmentLaunchError as error:
+            self.handles.extend(error.handles)
+            raise
+        self.handles.extend(handles)
+        return handles
+
+
+class ControlledRunner(ObservedRunner):
+    """Exercise real handle cancellation with readiness evidence from the worker."""
+
+    def __init__(
+        self, delegate: ModalRunner, mode: Literal["sibling", "unknown", "observe"]
+    ) -> None:
+        super().__init__(delegate)
+        self.mode = mode
+        self.evidence: dict[str, object] = {}
 
     def launch(
         self,
@@ -107,8 +152,7 @@ class ControlledRunner:
                 "ARTISAN_QUAL_CHANNEL": json.dumps(channel),
             },
         )
-        handles = self.delegate.launch(assignments, software=software, dispatch=scoped)
-        self.evidence["handles"] = handles
+        handles = super().launch(assignments, software=software, dispatch=scoped)
         self.evidence["readiness_root"] = root
         if self.mode == "observe":
             return handles

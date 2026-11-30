@@ -12,6 +12,7 @@ from unittest.mock import Mock
 
 import polars as pl
 import pytest
+from fixtures.pipeline_store import pipeline_store
 from fixtures.retained_pipeline import NativePipelineRunner
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 
@@ -22,6 +23,7 @@ from artisan.operations.examples import DataGenerator
 from artisan.orchestration import PipelineManager
 from artisan.orchestration.curator_replay import prepare_curator_replay
 from artisan.schemas import ArtifactResult, MetricArtifact
+from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.replay import ReplaySnapshot
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.storage import ArtifactStore
@@ -29,6 +31,7 @@ from artisan.storage.core.execution_source import (
     CuratorExecutionSource,
     read_execution_source,
 )
+from artisan.storage.io.curator_plan import CuratorCommitPlan, read_curator_plan
 from artisan.storage.io.retained_commit import RetainedCommitter
 
 replay = importlib.import_module("artisan.orchestration.replay")
@@ -94,17 +97,21 @@ def case(tmp_path: Path) -> Case:
         result = manager.run(
             PrivateCurator,
             params={"supplied_password": "source-private-value"},
-            step_runner=NativePipelineRunner(manager.committer),
+            step_runner=NativePipelineRunner(pipeline_store(manager)),
         )
         assert result.status == StepStatus.SUCCEEDED, result.error
-        staged = manager.executions[0].handles[0].result()
-        assert staged.execution_run_id is not None
-        source = read_execution_source(manager.committer, staged.execution_run_id)
+        committer = pipeline_store(manager)
+        plan = read_curator_plan(committer.delta_root, result.step_run_id, committer.fs)
+        assert isinstance(plan, CuratorCommitPlan)
+        execution_table = plan.effects.table(TablePath.EXECUTIONS.value)
+        assert execution_table is not None
+        ((execution_id,),) = execution_table.row_keys
+        source = read_execution_source(committer, execution_id)
         assert isinstance(source, CuratorExecutionSource)
     return Case(
-        manager.committer,
+        committer,
         source,
-        staged.execution_run_id,
+        execution_id,
         manager.config.pipeline_run_id,
         tmp_path,
     )

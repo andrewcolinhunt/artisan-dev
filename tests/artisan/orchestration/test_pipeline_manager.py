@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from fixtures.composition_operations import PredictMeasure, Transform, structure
+from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.operations.curator.ingest_csv import IngestCSV
@@ -32,7 +33,7 @@ def _pipeline(tmp_path: Path) -> tuple[PipelineManager, NativePipelineRunner]:
         str(tmp_path / "staging"),
         working_root=str(tmp_path / "work"),
     )
-    runner = NativePipelineRunner(pipeline.committer)
+    runner = NativePipelineRunner(pipeline_store(pipeline))
     pipeline.runner = runner
     return pipeline, runner
 
@@ -56,7 +57,7 @@ def test_explicit_default_instance_and_composite_share_public_submission(
             first.step_run_id,
             second.step_run_id,
         ]
-        assert len(pipeline.executions) == 2
+        assert len(pipeline) == 2
     assert pipeline.ownership_state() == OwnershipState.CLOSED
 
 
@@ -70,9 +71,12 @@ def test_failed_science_is_recorded_and_independent_work_continues(
         assert failed.status == StepStatus.FAILED
         assert failed.failed_count == failed.total_count == 1
         assert "authored preprocessing failure" in failed.error
-        assert read_current_step_outputs(pipeline.committer, failed.step_run_id) == ()
+        assert (
+            read_current_step_outputs(pipeline_store(pipeline), failed.step_run_id)
+            == ()
+        )
         assert independent.status == StepStatus.SUCCEEDED
-        state = pipeline.tracker.current_state(failed.step_run_id)
+        state = pipeline_tracker(pipeline).current_state(failed.step_run_id)
         assert state.status == StepStatus.FAILED
         assert state.step_name == _FailingTransform.name
         assert pipeline[0] == failed
@@ -100,10 +104,13 @@ def test_failed_predecessor_resolves_without_reusing_earlier_outputs(
         assert skipped.status == StepStatus.SKIPPED
         assert runner.resolutions == 1
         assert (
-            pipeline.tracker.current_state(skipped.step_run_id).status
+            pipeline_tracker(pipeline).current_state(skipped.step_run_id).status
             == StepStatus.SKIPPED
         )
-        assert read_current_step_outputs(pipeline.committer, skipped.step_run_id) == ()
+        assert (
+            read_current_step_outputs(pipeline_store(pipeline), skipped.step_run_id)
+            == ()
+        )
 
 
 @pytest.mark.parametrize("bad_input", ["missing", "directory", "mixed"])
@@ -126,9 +133,12 @@ def test_invalid_raw_input_set_publishes_no_partial_registration(
         assert failed.status == StepStatus.FAILED
         assert runner.curator_resolutions == 0
         assert runner.curator_launches == 0
-        snapshot = pipeline.committer._snapshot(TablePath.ARTIFACT_INDEX.value)
+        snapshot = pipeline_store(pipeline)._snapshot(TablePath.ARTIFACT_INDEX.value)
         assert all(frame.is_empty() for frame in snapshot.iter_frames())
-        assert read_current_step_outputs(pipeline.committer, failed.step_run_id) == ()
+        assert (
+            read_current_step_outputs(pipeline_store(pipeline), failed.step_run_id)
+            == ()
+        )
 
 
 def test_valid_raw_inputs_are_registered_and_curator_cache_keeps_source(
@@ -144,8 +154,8 @@ def test_valid_raw_inputs_are_registered_and_curator_cache_keeps_source(
         assert cached.disposition == StepDisposition.CACHE_HIT
         assert runner.curator_launches == 1
         assert read_current_step_outputs(
-            pipeline.committer, cached.step_run_id
-        ) == read_current_step_outputs(pipeline.committer, first.step_run_id)
+            pipeline_store(pipeline), cached.step_run_id
+        ) == read_current_step_outputs(pipeline_store(pipeline), first.step_run_id)
 
 
 def test_invalid_creator_role_rejects_before_raw_input_registration(
@@ -158,9 +168,11 @@ def test_invalid_creator_role_rejects_before_raw_input_registration(
         with pytest.raises(ValueError, match="missing required or undeclared roles"):
             pipeline.run(Transform, inputs=[str(source)])
         assert pipeline.current_step == 0
-        assert not pipeline.tracker.load_current_states(pipeline.config.pipeline_run_id)
+        assert not pipeline_tracker(pipeline).load_current_states(
+            pipeline.config.pipeline_run_id
+        )
         assert runner.resolutions == 0
-        snapshot = pipeline.committer._snapshot(TablePath.ARTIFACT_INDEX.value)
+        snapshot = pipeline_store(pipeline)._snapshot(TablePath.ARTIFACT_INDEX.value)
         assert all(frame.is_empty() for frame in snapshot.iter_frames())
 
 
@@ -178,6 +190,7 @@ def test_closed_manager_rejects_new_work_without_new_pending_attempt(
     with pytest.raises(RuntimeError, match="closed"):
         pipeline.submit(Transform, inputs={"structure": [structure(0)]})
     assert pipeline.current_step == 0
-    assert not pipeline.executions
-    assert not pipeline.tracker.load_current_states(pipeline.config.pipeline_run_id)
+    assert not pipeline_tracker(pipeline).load_current_states(
+        pipeline.config.pipeline_run_id
+    )
     assert runner.resolutions == 0

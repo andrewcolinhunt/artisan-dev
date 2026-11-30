@@ -104,18 +104,6 @@ class RetainedStepTracker(StepTracker):
                 step_run_id, StepStatus.PENDING, StepStatus.SKIPPED, result=result
             ).to_step_result()
 
-    def require_prework_skip(self, step_run_id: str, result: StepResult) -> StepResult:
-        """Accept only this owner's already durable skipped result from preflight."""
-        state = self.current_state(step_run_id)
-        if (
-            state.status != StepStatus.SKIPPED
-            or result.step_run_id != step_run_id
-            or state.to_step_result() != result
-        ):
-            msg = "Pre-work skip differs from the current persisted step owner"
-            raise StoreIntegrityError(msg)
-        return result
-
     def admit(self, admission: StepAdmission) -> StepState:
         """Bind complete unit membership before either cache lookup or dispatch."""
         admission = StepAdmission.model_validate(admission)

@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from fixtures.pipeline_store import pipeline_store
 
 from artisan.operations.curator import IngestCSV
 from artisan.operations.examples import DataGenerator, DataTransformer
@@ -49,7 +50,7 @@ def test_replay_cli_json_retains_committed_outcome(
     expected = StepStatus.SUCCEEDED if successful else StepStatus.FAILED
     assert step.status == expected, step.error
     before = read_retained_execution_membership(
-        manager.committer, pipeline_run_id=manager.config.pipeline_run_id
+        pipeline_store(manager), pipeline_run_id=manager.config.pipeline_run_id
     )
     source = next(
         item.source for item in before if item.state.step_run_id == step.step_run_id
@@ -100,11 +101,14 @@ def test_replay_cli_json_retains_committed_outcome(
     assert result.diagnostic_status == "complete", result.diagnostic_errors
     if not successful:
         assert "replay-invalid-number" in (result.step_result.error or "")
-    assert read_execution_source(manager.committer, result.execution_run_id) is not None
-    assert read_execution_source(manager.committer, source_id) == source
+    assert (
+        read_execution_source(pipeline_store(manager), result.execution_run_id)
+        is not None
+    )
+    assert read_execution_source(pipeline_store(manager), source_id) == source
     assert (
         read_retained_execution_membership(
-            manager.committer, pipeline_run_id=manager.config.pipeline_run_id
+            pipeline_store(manager), pipeline_run_id=manager.config.pipeline_run_id
         )
         == before
     )

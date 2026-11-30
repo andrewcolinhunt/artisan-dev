@@ -13,8 +13,13 @@ from unittest.mock import patch
 from artisan.composites.base.compiler import Definition, compile_definition
 from artisan.execution.assignment_transport import AssignmentDispatch
 from artisan.execution.environments.container_runtime import DockerRuntime
-from artisan.orchestration.engine.retained_executor import RetainedStepExecution
-from artisan.orchestration.engine.retained_inputs import prepare_step_inputs
+from artisan.orchestration._creator_step import CreatorStep
+from artisan.orchestration._step_queue import RunSteps
+from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
+from artisan.orchestration.engine.pipeline_submission import (
+    SubmittedStep,
+    freeze_submission,
+)
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.runners.local import LocalRunner
 from artisan.schemas.artifact.base import Artifact
@@ -24,10 +29,9 @@ from artisan.schemas.operation_config.environment import Environment
 from artisan.schemas.operation_config.runner_resources import RunnerResources
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
-from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReader
-from artisan.storage.core.store_format import initialize_retained_store
-from artisan.storage.io.assignment_journal import AssignmentJournal
+from artisan.storage.core.retained_reader import AcceptedArtifact
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_store import create_retained_store
 from prepared_local_application import (
     ApplicationMetric,
     ReadFile,
@@ -44,7 +48,7 @@ def _step(
     definition: Definition,
     inputs: Mapping[str, Sequence[Artifact | AcceptedArtifact]],
     params: dict[str, Any] | None = None,
-) -> RetainedStepExecution:
+) -> CreatorStep:
     plan = compile_definition(definition, params=params)
     identity = f"{number + 1:032x}"
     record = StepStartRecord(
@@ -61,14 +65,11 @@ def _step(
             {item.role: item.artifact_type for item in plan.recipe.outputs}
         ),
     )
-    return RetainedStepExecution(
+    return CreatorStep(
         record,
-        resolve_plan=lambda: plan,
-        resolve_inputs=lambda compiled: prepare_step_inputs(
-            compiled.recipe,
-            inputs,
-            step_run_id=identity,
-            reader=RetainedReader(committer),
+        source=SubmittedStep(
+            freeze_submission(definition, params=params),
+            normalize_pipeline_inputs(inputs, store_identity=committer.store_identity),
         ),
         tracker=RetainedStepTracker(committer, "installed-controller-proof"),
         runner=runner,
@@ -90,7 +91,7 @@ def _step(
     )
 
 
-def _outputs(step: RetainedStepExecution, role: str) -> tuple[AcceptedArtifact, ...]:
+def _outputs(step: CreatorStep, role: str) -> tuple[AcceptedArtifact, ...]:
     return next(
         item.occurrences
         for item in step.results.outputs(step.record.step_run_id)
@@ -115,11 +116,7 @@ def run(args: argparse.Namespace) -> dict[str, object]:
     storage = StorageConfig()
     fs = storage.filesystem()
     delta_root = str(args.work / "store")
-    initialize_retained_store(delta_root, fs)
-    journal = AssignmentJournal(delta_root, fs=fs)
-    journal.initialize()
-    committer = RetainedCommitter(delta_root, str(args.work / "files"), journal, fs=fs)
-    committer.initialize()
+    committer = create_retained_store(delta_root, str(args.work / "files"), fs=fs)
     source = [
         ApplicationMetric.draft({"value": value}, "input.json").finalize()
         for value in (5, 6)
@@ -132,6 +129,7 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         compile_definition(TwoToolSequence, params=params),
         RunnerResources(cpus=1, memory_gb=4, gpus=0),
     )
+    steps = RunSteps()
     with (
         patch(
             "artisan.orchestration.runners.local.prepare_native_environment",
@@ -152,9 +150,15 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
         first = _step(
-            args.work, runner, committer, 0, TwoToolSequence, {"source": source}, params
+            args.work,
+            runner,
+            committer,
+            0,
+            TwoToolSequence,
+            {"source": source},
+            params,
         )
-        result = first.run(pool)
+        result = steps.submit(first, pool).result()
         assert result.status == StepStatus.SUCCEEDED, result.error
         metrics = _outputs(first, "metrics")
         assert [item.artifact.values["value"] for item in metrics] == [16, 18]
@@ -170,9 +174,15 @@ def run(args: argparse.Namespace) -> dict[str, object]:
                     for item in captured.artifacts.values()
                 )
         cached = _step(
-            args.work, runner, committer, 1, TwoToolSequence, {"source": source}, params
+            args.work,
+            runner,
+            committer,
+            1,
+            TwoToolSequence,
+            {"source": source},
+            params,
         )
-        cached_result = cached.run(pool)
+        cached_result = steps.submit(cached, pool).result()
         assert cached_result.disposition == StepDisposition.CACHE_HIT, (
             cached_result.error
         )
@@ -192,11 +202,11 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             {"source": source[:1]},
             changed_params,
         )
-        changed_result = changed.run(pool)
+        changed_result = steps.submit(changed, pool).result()
         assert changed_result.status == StepStatus.SUCCEEDED, changed_result.error
         assert _outputs(changed, "metrics")[0].artifact.values["value"] == 18
         downstream = _step(args.work, runner, committer, 3, ReadFile, {"source": files})
-        downstream_result = downstream.run(pool)
+        downstream_result = steps.submit(downstream, pool).result()
         assert downstream_result.status == StepStatus.SUCCEEDED, downstream_result.error
         assert [
             item.artifact.values["value"] for item in _outputs(downstream, "metrics")
@@ -214,7 +224,7 @@ def run(args: argparse.Namespace) -> dict[str, object]:
                 ]
             },
         )
-        partial_result = partial.run(pool)
+        partial_result = steps.submit(partial, pool).result()
         assert partial_result.status == StepStatus.PARTIAL, partial_result.error
         assert partial_result.succeeded_count == partial_result.failed_count == 1
         assert "synthetic-selected" not in (partial_result.error or "")

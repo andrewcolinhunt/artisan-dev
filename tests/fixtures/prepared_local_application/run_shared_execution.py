@@ -26,6 +26,7 @@ from artisan.orchestration.engine.current_outputs import read_current_step_outpu
 from artisan.orchestration.runners import LocalRunner
 from artisan.schemas import ArtifactResult, Environment, RunnerResources
 from artisan.storage import ArtifactStore
+from artisan.storage.io.retained_store import open_configured_store
 
 
 def check_result(result: ArtifactResult, parent_id: str) -> str:
@@ -95,6 +96,9 @@ def main() -> None:
         seed = pipeline.run(SeedValue)
         assert seed.status == StepStatus.SUCCEEDED, seed.error
         store = ArtifactStore(str(root / "delta"))
+        committed = open_configured_store(
+            pipeline.config.delta_root, files_root=pipeline.config.files_root
+        )
         for edge_count, (name, definition, selection) in enumerate(
             (
                 ("pipeline", ScaleValue, None),
@@ -108,7 +112,7 @@ def main() -> None:
                 called_operations=selection,
             )
             assert result.status == StepStatus.SUCCEEDED, result.error
-            outputs = read_current_step_outputs(pipeline.committer, result.step_run_id)
+            outputs = read_current_step_outputs(committed, result.step_run_id)
             assert len(outputs) == len(outputs[0].occurrences) == 1
             artifact_id = outputs[0].occurrences[0].artifact.artifact_id
             output = store.get_artifact(artifact_id)
