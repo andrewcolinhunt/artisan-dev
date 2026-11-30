@@ -52,6 +52,8 @@ running it again from another environment replaces that kernel registration.
 
 Use `pixi run` for one command or open a shell for interactive work:
 
+NOTE: should provide a couple of sentences about the other common options that people would be used to. conda activate, uv ..., venv... etc.
+
 ```bash
 pixi shell                 # Default environment
 pixi shell -e dev          # Dev environment (pytest, ruff, ipython)
@@ -73,6 +75,9 @@ Each terminal can use a different environment.
 
 (working-in-multiple-worktrees)=
 ## Working in multiple worktrees
+
+NOTE: Remove this section from the getting-started guide. The README and
+CONTRIBUTING both link here, so update those links when moving the instructions.
 
 Run Pixi from the Git worktree you are editing. Each checkout keeps its own
 environments under `.pixi/envs/`, with its editable Artisan install pointing at
