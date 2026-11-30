@@ -16,6 +16,7 @@ from __future__ import annotations
 import polars as pl
 import pytest
 from fixtures.composition_operations import PredictMeasure, coordinate, structure
+from fixtures.pipeline_store import pipeline_store
 
 pytestmark = pytest.mark.integration
 
@@ -60,10 +61,11 @@ def test_cache_hit(pipeline_env: dict[str, str]) -> None:
         staging_root=staging,
         working_root=working,
     )
-    result2 = p2.run(
+    cached = p2.submit(
         DataGenerator,
         params={"count": 2, "seed": 42},
     )
+    result2 = cached.result()
     p2.finalize()
 
     assert result2.step_name == result1.step_name
@@ -83,19 +85,19 @@ def test_cache_hit(pipeline_env: dict[str, str]) -> None:
     assert terminal.item(0, "step_run_id") == result2.step_run_id
 
     members = read_retained_execution_membership(
-        p1.committer, pipeline_run_id=p1.config.pipeline_run_id
+        pipeline_store(p1), pipeline_run_id=p1.config.pipeline_run_id
     )
     assert len(members) == 1
     assert isinstance(members[0].source, ScientificExecutionSource)
     source_execution_ids = {members[0].source.plan.receipt.delivery.delivery_id}
     reused = read_retained_execution_membership(
-        p2.committer, pipeline_run_id=p2.config.pipeline_run_id
+        pipeline_store(p2), pipeline_run_id=p2.config.pipeline_run_id
     )
     assert len(reused) == 1
     assert reused[0].cache_hit
     assert reused[0].source == members[0].source
     assert reused[0].state.step_run_id == result2.step_run_id
-    assert p2.executions[0].handles == ()
+    assert cached.dispatched_attempts() == ()
     assert len(source_execution_ids) == 1
 
 
@@ -117,7 +119,7 @@ def test_cached_step_output_preserves_downstream_producer(
     assert first.step_run_id is not None
     assert downstream.step_run_id is not None
     original, reused, consumed = read_retained_execution_membership(
-        pipeline.committer, pipeline_run_id=pipeline.config.pipeline_run_id
+        pipeline_store(pipeline), pipeline_run_id=pipeline.config.pipeline_run_id
     )
     assert reused.cache_hit
     assert reused.source == original.source
@@ -125,20 +127,22 @@ def test_cached_step_output_preserves_downstream_producer(
 
     source = next(
         group.occurrences[0]
-        for group in read_current_step_outputs(pipeline.committer, first.step_run_id)
+        for group in read_current_step_outputs(
+            pipeline_store(pipeline), first.step_run_id
+        )
         if group.role == "structure"
     )
     output = next(
         group.occurrences[0]
         for group in read_current_step_outputs(
-            pipeline.committer, downstream.step_run_id
+            pipeline_store(pipeline), downstream.step_run_id
         )
         if group.role == "structure"
     )
     assert coordinate(output.artifact) == 2
 
     assert isinstance(consumed.source, ScientificExecutionSource)
-    reader = RetainedReader(pipeline.committer)
+    reader = RetainedReader(pipeline_store(pipeline))
     with reader.capture_inputs(consumed.source.plan.receipt) as captured:
         assert (
             captured.record.boundary.input_attribution[0].producer == source.reference
@@ -369,7 +373,7 @@ def test_resume(pipeline_env: dict[str, str]) -> None:
 
     ref = p2[1].output("dataset")
     assert ref.source.step_run_id == p2[1].step_run_id
-    assert ref.source.store == p2.committer.store_identity
+    assert ref.source.store == pipeline_store(p2).store_identity
     assert ref.role == "dataset"
     p2.close()
 
@@ -393,11 +397,11 @@ def test_async_submit(pipeline_env: dict[str, str]) -> None:
     )
 
     ref = future.output("datasets")
-    assert ref.source.step_run_id == pipeline.executions[0].record.step_run_id
-    assert ref.source.store == pipeline.committer.store_identity
+    assert ref.source.store == pipeline_store(pipeline).store_identity
     assert ref.role == "datasets"
 
     result = future.result()
+    assert ref.source.step_run_id == result.step_run_id
     assert result.status is StepStatus.SUCCEEDED
     assert result.step_name == "data_generator"
 

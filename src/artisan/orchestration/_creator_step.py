@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import contextvars
 import json
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Sequence
-from concurrent.futures import CancelledError, Executor, Future
+from collections.abc import Iterator, Sequence
+from concurrent.futures import CancelledError, Future
 from dataclasses import replace
 from functools import partial
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 from artisan.composites.base.compiled import CompiledPlan
@@ -26,7 +25,12 @@ from artisan.execution.recording.retained_replay import (
     record_replay_diagnostic,
     record_selected_failed_replay_diagnostic,
 )
-from artisan.orchestration.engine.retained_inputs import PreparedAssignmentInputs
+from artisan.orchestration.engine.pipeline_inputs import resolve_creator_inputs
+from artisan.orchestration.engine.pipeline_submission import SubmittedStep
+from artisan.orchestration.engine.retained_inputs import (
+    PreparedAssignmentInputs,
+    prepare_step_inputs,
+)
 from artisan.orchestration.engine.retained_step_results import RetainedStepResults
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.retained_replay import RetainedReplayPreparation
@@ -36,7 +40,6 @@ from artisan.orchestration.runners.assignment import (
     AssignmentRunner,
     AssignmentSoftware,
 )
-from artisan.orchestration.step_future import StepFuture
 from artisan.schemas.enums import CachePolicy, FailurePolicy
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import AssignmentAttempt
@@ -45,7 +48,6 @@ from artisan.schemas.execution.retained_replay import RetainedReplayDiagnostic
 from artisan.schemas.execution.step_admission import StepAdmission
 from artisan.schemas.execution.worker_ownership import OwnershipState, WorkerOwner
 from artisan.schemas.operation_config.runner_resources import RunnerResources
-from artisan.schemas.orchestration.output_reference import StepSource
 from artisan.schemas.orchestration.step_lifecycle import (
     TERMINAL_STEP_STATUSES,
     CancellationAcknowledgement,
@@ -69,20 +71,125 @@ from artisan.utils._command_supervisor import CLEANUP_SECONDS
 from artisan.utils.command_supervisor import CommandOwnershipError
 from artisan.utils.external_tools import redact_values
 
+if TYPE_CHECKING:
+    from artisan.orchestration._step_queue import RunSteps
 
-class RetainedStepExecution:
-    """Own one step's controller work; the manager retains numbering and futures.
 
-    Resolvers run only after a pending owner exists. Provider handles remain on
-    this object even when cancellation cannot prove that execution has stopped.
-    """
+class CreatorStep:
+    """Run a creator attempt and retain its workers until cleanup is confirmed."""
+
+    replay_diagnostic: RetainedReplayDiagnostic | None
+
+    def execute(self, run: RunSteps) -> StepResult:
+        """Run the queued attempt and publish its terminal result."""
+        started = time.monotonic()
+        try:
+            self.check_cancelled()
+            source = self.source
+            if isinstance(source, SubmittedStep):
+                skipped = run.wait_to_start(self, source.inputs)
+                if skipped is not None:
+                    return skipped
+                roles = resolve_creator_inputs(
+                    source.inputs,
+                    record=self.record,
+                    committer=self.tracker.committer,
+                    storage=self.dispatch.storage,
+                    check_cancelled=partial(run.check_cancellation, self),
+                    input_specs=source.submission.definition.inputs,
+                )
+                if roles and not any(roles.values()):
+                    return run.stop_for_empty_inputs(self)
+                run.check_cancellation(self)
+                assert self.plan is not None
+                plan = self.plan
+                prepared = prepare_step_inputs(
+                    plan.recipe,
+                    roles,
+                    step_run_id=self.record.step_run_id,
+                    reader=self.reader,
+                    constants=plan.constants,
+                )
+            else:
+                plan = source.plan
+                prepared = (
+                    PreparedAssignmentInputs(
+                        source.identity, source.boundary, source.artifacts
+                    ),
+                )
+            self.check_cancelled()
+            _validate_partition_owners(prepared, self.record)
+            if not prepared:
+                return self.tracker.admit(
+                    self._step_admission(plan, None)
+                ).to_step_result()
+            software = self.runner.resolve(
+                plan,
+                self.runner_resources,
+                application_modules=self.dispatch.application_modules,
+            )
+            if plan.called_operations and not getattr(
+                software, "supports_configured_calls", False
+            ):
+                msg = "Selected runner does not support configured operation calls"
+                raise ValueError(msg)
+            self.check_cancelled()
+            if isinstance(source, RetainedReplayPreparation):
+                self.replay_diagnostic = source.validate_selection(
+                    self.tracker.committer, software.software_digest
+                )
+                self.check_cancelled()
+            self._publish_unit_admissions(plan, prepared, software)
+        except CancelledError:
+            return self._cancel_unadmitted()
+        except AssignmentLaunchError as error:
+            self._retain_owners(error.handles, error.worker_owners)
+            self._closure_unknown |= (
+                error.cancellation.status == CancellationStatus.UNKNOWN
+            )
+            if error.handles:
+                message = "Software resolution returned scientific assignment handles"
+                return self._finish_error(ValueError(message), started)
+            return self._finish_error(error, started)
+        except Exception as error:
+            return self.fail_before_admission(error)
+        try:
+            self.tracker.admit(self._step_admission(plan, software.software_digest))
+            self.check_cancelled()
+            if not self.skip_cache:
+                whole = self.results.lookup(self.record.step_run_id, self.cache_policy)
+                self.check_cancelled()
+                if whole is not None:
+                    return self.results.reuse(
+                        whole, duration_seconds=time.monotonic() - started
+                    )
+            pending = self._select_cache_misses(plan)
+            observed = self._dispatch_and_collect(pending, software)
+            failures = self._terminal_failures(observed)
+            self._settle_cancellation()
+            result = self.results.finish(
+                self.record.step_run_id,
+                failures=failures,
+                duration_seconds=time.monotonic() - started,
+                failure_policy=self.failure_policy,
+            )
+            if self.replay_diagnostic is not None:
+                for failure in failures.values():
+                    if failure.failed_delivery is not None:
+                        record_selected_failed_replay_diagnostic(
+                            failure.failed_delivery,
+                            self.replay_diagnostic,
+                            committer=self.tracker.committer,
+                        )
+            return result
+        except Exception as error:
+            return self._finish_error(error, started)
 
     def __init__(
         self,
         record: StepStartRecord,
         *,
-        resolve_plan: Callable[[], CompiledPlan],
-        resolve_inputs: Callable[[CompiledPlan], tuple[PreparedAssignmentInputs, ...]],
+        source: SubmittedStep | RetainedReplayPreparation,
         tracker: RetainedStepTracker,
         runner: AssignmentRunner,
         dispatch: AssignmentDispatch,
@@ -92,14 +199,9 @@ class RetainedStepExecution:
         cache_policy: CachePolicy = CachePolicy.ALL_SUCCEEDED,
         failure_policy: FailurePolicy = FailurePolicy.CONTINUE,
         recorder: CommandRecorder | None = None,
-        before_resolve: Callable[[], StepResult | None] | None = None,
-        replay: RetainedReplayPreparation | None = None,
-        capture_plan: bool = False,
     ) -> None:
         self.record = record
-        self.resolve_plan = resolve_plan
-        self.capture_plan = capture_plan
-        self.resolve_inputs = resolve_inputs
+        self.source = source
         self.tracker = tracker
         self.results = RetainedStepResults(tracker)
         self.reader = self.results.reader
@@ -107,8 +209,8 @@ class RetainedStepExecution:
         self.dispatch = dispatch
         self.runner_resources = runner_resources.model_copy(deep=True)
         self.batch_strategy = batch_strategy.model_copy(deep=True)
-        self.replay = replay
-        self.replay_diagnostic: RetainedReplayDiagnostic | None = None
+        replay = source if isinstance(source, RetainedReplayPreparation) else None
+        self.replay_diagnostic = None
         if replay is not None and (
             record.step_run_id != replay.identity.step_run_id
             or record.replay_of_execution_run_id != replay.delivery.delivery_id
@@ -121,19 +223,18 @@ class RetainedStepExecution:
             raise TypeError(msg)
         self.cache_policy = cache_policy
         self.failure_policy = failure_policy
-        self.before_resolve = before_resolve
         self.recorder = recorder or CommandRecorder()
         self.recorder._learn_json(dispatch.storage)
         self.recorder.add_sensitive_data(dict(dispatch.runtime_env))
-        self._lock = threading.RLock()
+        self.lock = threading.RLock()
         self._stop = threading.Event()
         self._admissions: list[AdmissionReference] = []
         self._handles: list[AssignmentHandle] = []
         self._unit_decisions: dict[AssignmentAttempt, threading.RLock] = {}
         self._cancelled_units: dict[AssignmentAttempt, CancellationAcknowledgement] = {}
         self._worker_owners: list[WorkerOwner] = []
-        self._future: Future[StepResult] | None = None
-        self._plan: CompiledPlan | None = None
+        self.future: Future[StepResult] | None = None
+        self.plan: CompiledPlan | None = None
         self._cancel_deadline: float | None = None
         self._user_cancelled = False
         self._closure_unknown = False
@@ -150,7 +251,7 @@ class RetainedStepExecution:
         runner: AssignmentRunner,
         dispatch: AssignmentDispatch,
         runner_resources: RunnerResources | None = None,
-    ) -> RetainedStepExecution:
+    ) -> CreatorStep:
         """Run one frozen unit under a fresh, isolated diagnostic pipeline owner."""
         recipe = replay.plan.recipe
         record = StepStartRecord(
@@ -170,79 +271,46 @@ class RetainedStepExecution:
         )
         return cls(
             record,
-            resolve_plan=lambda: replay.plan,
-            resolve_inputs=lambda _plan: (
-                PreparedAssignmentInputs(
-                    replay.identity, replay.boundary, replay.artifacts
-                ),
-            ),
+            source=replay,
             tracker=RetainedStepTracker(committer, f"replay-{uuid4().hex}"),
             runner=runner,
             dispatch=replace(dispatch, runtime_env=replay.runtime_env),
             runner_resources=runner_resources or RunnerResources.model_validate({}),
             batch_strategy=BatchStrategy.model_validate({}),
-            replay=replay,
         )
 
     @property
     def handles(self) -> tuple[AssignmentHandle, ...]:
         """Keep transport owners reachable after partial startup or unknown closure."""
-        with self._lock:
+        with self.lock:
             return tuple(self._handles)
+
+    def dispatched_attempts(self) -> tuple[AssignmentAttempt, ...]:
+        with self.lock:
+            return tuple(self._unit_decisions)
 
     def ownership_state(self) -> OwnershipState:
         """Keep unresolved owners visible independently of the completed step future."""
-        with self._lock:
+        with self.lock:
             if self._closure_unknown:
                 return OwnershipState.UNKNOWN
-            if self._future is None or not self._future.done():
+            if self.future is None or not self.future.done():
                 return OwnershipState.PENDING
         return self._pack_ownership((*self.handles, *self.worker_owners))
 
     @property
     def worker_owners(self) -> tuple[WorkerOwner, ...]:
         """Retain transport authority even when startup returned no unit handle."""
-        with self._lock:
+        with self.lock:
             return tuple(self._worker_owners)
-
-    def submit(self, pool: Executor) -> StepFuture:
-        """Persist ownership and optionally capture the plan before scheduling work."""
-        with self._lock:
-            if self._future is not None:
-                msg = "A step execution can only be submitted once"
-                raise RuntimeError(msg)
-            state = self.tracker.create_attempt(self.record)
-            try:
-                if self.capture_plan:
-                    self._plan = self.resolve_plan()
-                self._future = pool.submit(contextvars.copy_context().run, self._run)
-            except Exception as error:
-                self._future = Future()
-                self._future.set_result(self._fail_unadmitted(error))
-            return StepFuture(
-                state.step_number,
-                state.step_name,
-                state.output_roles,
-                state.output_types,
-                self._future,
-                lambda: self.tracker.current_state(self.record.step_run_id).status,
-                source=StepSource(
-                    store=self.tracker.committer.store_identity,
-                    step_run_id=self.record.step_run_id,
-                ),
-            )
-
-    def run(self, pool: Executor) -> StepResult:
-        """Use the same submission and durable result path synchronously."""
-        return self.submit(pool).result()
 
     def cancel(self) -> CancellationAcknowledgement:
         """Fence current units before requesting provider cleanup; never retry."""
-        with self._lock:
-            if self._future is None:
+        with self.lock:
+            if self.future is None:
                 msg = "Submit the step before requesting cancellation"
                 raise RuntimeError(msg)
-            if self._future.done():
+            if self.future.done():
                 if self.ownership_state() != OwnershipState.CLOSED:
                     self._request_worker_closure(time.monotonic() + CLEANUP_SECONDS)
                     return CancellationAcknowledgement(
@@ -289,7 +357,13 @@ class RetainedStepExecution:
                 CancellationStatus.REJECTED,
                 "This owner has no handle for the selected unit",
             )
-        with self._unit_decisions[attempt]:
+        with self.lock:
+            decision = self._unit_decisions.get(attempt)
+        if decision is None:
+            return CancellationAcknowledgement(
+                CancellationStatus.REJECTED, "Unit was not dispatched by this step"
+            )
+        with decision:
             prior = self._cancelled_units.get(attempt)
             if prior and prior.status in {
                 CancellationStatus.UNKNOWN,
@@ -327,95 +401,14 @@ class RetainedStepExecution:
             self._closure_unknown |= outcome.status == CancellationStatus.UNKNOWN
             return outcome
 
-    def _run(self) -> StepResult:
-        started = time.monotonic()
-        try:
-            self._check_stopped()
-            if self.before_resolve is not None:
-                skipped = self.before_resolve()
-                if skipped is not None:
-                    return self.tracker.require_prework_skip(
-                        self.record.step_run_id, skipped
-                    )
-                self._check_stopped()
-            plan = self._plan if self._plan is not None else self.resolve_plan()
-            self._check_stopped()
-            prepared = self.resolve_inputs(plan)
-            self._check_stopped()
-            _validate_partition_owners(prepared, self.record)
-            if not prepared:
-                return self.tracker.admit(
-                    self._step_admission(plan, None)
-                ).to_step_result()
-            software = self.runner.resolve(
-                plan,
-                self.runner_resources,
-                application_modules=self.dispatch.application_modules,
-            )
-            if plan.called_operations and not getattr(
-                software, "supports_configured_calls", False
-            ):
-                msg = "Selected runner does not support configured operation calls"
-                raise ValueError(msg)
-            self._check_stopped()
-            if self.replay is not None:
-                self.replay_diagnostic = self.replay.validate_selection(
-                    self.tracker.committer, software.software_digest
-                )
-                self._check_stopped()
-            self._publish(plan, prepared, software)
-        except CancelledError:
-            return self._cancel_unadmitted()
-        except AssignmentLaunchError as error:
-            self._retain_owners(error.handles, error.worker_owners)
-            self._closure_unknown |= (
-                error.cancellation.status == CancellationStatus.UNKNOWN
-            )
-            if error.handles:
-                message = "Software resolution returned scientific assignment handles"
-                return self._finish_error(ValueError(message), started)
-            return self._finish_error(error, started)
-        except Exception as error:
-            return self._fail_unadmitted(error)
-        try:
-            self.tracker.admit(self._step_admission(plan, software.software_digest))
-            self._check_stopped()
-            if not self.skip_cache:
-                whole = self.results.lookup(self.record.step_run_id, self.cache_policy)
-                self._check_stopped()
-                if whole is not None:
-                    return self.results.reuse(
-                        whole, duration_seconds=time.monotonic() - started
-                    )
-            pending = self._reuse(plan)
-            failures = self._terminal_failures(self._dispatch(pending, software))
-            self._settle_cancellation()
-            result = self.results.finish(
-                self.record.step_run_id,
-                failures=failures,
-                duration_seconds=time.monotonic() - started,
-                failure_policy=self.failure_policy,
-            )
-            if self.replay_diagnostic is not None:
-                for failure in failures.values():
-                    if failure.failed_delivery is not None:
-                        record_selected_failed_replay_diagnostic(
-                            failure.failed_delivery,
-                            self.replay_diagnostic,
-                            committer=self.tracker.committer,
-                        )
-            return result
-        except Exception as error:
-            return self._finish_error(error, started)
-
-    def _publish(
+    def _publish_unit_admissions(
         self,
         plan: CompiledPlan,
         prepared: Sequence[PreparedAssignmentInputs],
         software: AssignmentSoftware,
     ) -> None:
         for unit in prepared:
-            self._check_stopped()
+            self.check_cancelled()
             reference = _publish_assignment(
                 unit,
                 plan,
@@ -423,9 +416,9 @@ class RetainedStepExecution:
                 software,
                 self.tracker.committer,
             )
-            with self._lock:
+            with self.lock:
                 self._admissions.append(reference)
-        self._check_stopped()
+        self.check_cancelled()
 
     def _step_admission(
         self, plan: CompiledPlan, software_digest: str | None
@@ -438,7 +431,9 @@ class RetainedStepExecution:
             assignments=tuple(self._admissions),
         )
 
-    def _reuse(self, plan: CompiledPlan) -> tuple[AdmittedAssignment, ...]:
+    def _select_cache_misses(
+        self, plan: CompiledPlan
+    ) -> tuple[AdmittedAssignment, ...]:
         reused = set()
         if not self.skip_cache and not self._stop.is_set():
             for hit in _cache_hits(self._admissions, self.reader):
@@ -456,7 +451,7 @@ class RetainedStepExecution:
             if reference.attempt.assignment not in reused
         )
 
-    def _dispatch(
+    def _dispatch_and_collect(
         self, assignments: Sequence[AdmittedAssignment], software: AssignmentSoftware
     ) -> dict[int, StepUnitFailure]:
         size = self.batch_strategy.units_per_worker
@@ -471,13 +466,13 @@ class RetainedStepExecution:
         while pending or active:
             while pending and len(active) < limit and not self._stop.is_set():
                 pack = pending.popleft()
-                handles = self._launch(pack, software)
+                handles = self._launch_pack(pack, software)
                 if handles:
                     active.append(handles)
             for running in active:
                 for handle in running:
                     if handle.attempt not in observed and handle.done():
-                        self._collect(handle, failures)
+                        self._accept_finished_unit(handle, failures)
                         observed.add(handle.attempt)
             retained = []
             for running in active:
@@ -524,19 +519,19 @@ class RetainedStepExecution:
             return OwnershipState.PENDING
         return OwnershipState.CLOSED
 
-    def _launch(
+    def _launch_pack(
         self,
         pack: tuple[AdmittedAssignment, ...],
         software: AssignmentSoftware,
     ) -> tuple[AssignmentHandle, ...]:
+        expected = {unit.admission.attempt for unit in pack}
         try:
             handles = self.runner.launch(
                 pack, software=software, dispatch=self.dispatch
             )
         except AssignmentLaunchError as error:
             handles = error.handles
-            self._retain_owners(handles, error.worker_owners)
-            expected = {unit.admission.attempt for unit in pack}
+            self._retain_owners(handles, error.worker_owners, expected=expected)
             actual = [handle.attempt for handle in handles]
             if len(actual) != len(set(actual)) or set(actual) - expected:
                 msg = "Runner startup error returned foreign or duplicate assignment ownership"
@@ -545,7 +540,7 @@ class RetainedStepExecution:
                 error.cancellation.status == CancellationStatus.UNKNOWN
             )
             raise
-        self._retain_owners(handles)
+        self._retain_owners(handles, expected=expected)
         if tuple(handle.attempt for handle in handles) != tuple(
             unit.admission.attempt for unit in pack
         ):
@@ -557,11 +552,14 @@ class RetainedStepExecution:
         self,
         handles: Sequence[AssignmentHandle],
         owners: Sequence[WorkerOwner] = (),
+        *,
+        expected: set[AssignmentAttempt] | None = None,
     ) -> None:
-        with self._lock:
+        with self.lock:
             self._handles.extend(handles)
             for handle in handles:
-                self._unit_decisions.setdefault(handle.attempt, threading.RLock())
+                if expected is not None and handle.attempt in expected:
+                    self._unit_decisions.setdefault(handle.attempt, threading.RLock())
             for owner in (
                 *owners,
                 *(handle.worker_owner for handle in handles),
@@ -571,7 +569,7 @@ class RetainedStepExecution:
                 ):
                     self._worker_owners.append(owner)
 
-    def _collect(
+    def _accept_finished_unit(
         self, handle: AssignmentHandle, failures: dict[int, StepUnitFailure]
     ) -> None:
         try:
@@ -630,7 +628,7 @@ class RetainedStepExecution:
             )
 
     def _cancel_live(self) -> CancellationAcknowledgement:
-        with self._lock:
+        with self.lock:
             references = tuple(self._admissions)
             handles = tuple(self._handles)
             self._cancel_deadline = self._cancel_deadline or (
@@ -693,7 +691,7 @@ class RetainedStepExecution:
             return (
                 self._cancel_unadmitted()
                 if self._user_cancelled
-                else self._fail_unadmitted(error)
+                else self.fail_before_admission(error)
             )
         return self.results.finish(
             state.step_run_id,
@@ -746,7 +744,7 @@ class RetainedStepExecution:
                 CancellationAcknowledgement(status),
             )
 
-    def _check_stopped(self) -> None:
+    def check_cancelled(self) -> None:
         if self._stop.is_set():
             raise CancelledError()
 
@@ -774,7 +772,7 @@ class RetainedStepExecution:
             state.step_run_id, state.status, result.status, result=result
         ).to_step_result()
 
-    def _fail_unadmitted(self, error: Exception) -> StepResult:
+    def fail_before_admission(self, error: Exception) -> StepResult:
         if self._user_cancelled:
             return self._cancel_unadmitted()
         for reference in self._admissions:

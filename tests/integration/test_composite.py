@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from fixtures.pipeline_store import pipeline_store
 
 from artisan.composites.examples import GenerateAndScore, TransformAndScore
 from artisan.operations.examples import DataGenerator, DataTransformer
@@ -23,7 +24,9 @@ def test_nested_composite_is_one_outer_step(pipeline_env: dict[str, str]) -> Non
         assert result.status == StepStatus.SUCCEEDED, result.error
         assert result.total_count == result.succeeded_count == 1
         assert result.output_types == {"dataset": "csv", "metrics": "metric"}
-        outputs = read_current_step_outputs(pipeline.committer, result.step_run_id)
+        outputs = read_current_step_outputs(
+            pipeline_store(pipeline), result.step_run_id
+        )
         assert {role.role: len(role.occurrences) for role in outputs} == {
             "dataset": 2,
             "metrics": 2,
@@ -52,7 +55,9 @@ def test_composite_consumes_pending_upstream_and_feeds_next_step(
         assert composite.result().status == StepStatus.SUCCEEDED
         assert transformed.status == StepStatus.SUCCEEDED, transformed.error
         assert len(pipeline) == 3
-        outputs = read_current_step_outputs(pipeline.committer, transformed.step_run_id)
+        outputs = read_current_step_outputs(
+            pipeline_store(pipeline), transformed.step_run_id
+        )
         assert len(outputs[0].occurrences) == 2
 
 
@@ -71,7 +76,7 @@ def test_composite_display_name_does_not_change_scientific_output(
             "second label",
         ]
         selected = [
-            read_current_step_outputs(pipeline.committer, result.step_run_id)
+            read_current_step_outputs(pipeline_store(pipeline), result.step_run_id)
             for result in results
         ]
         assert [
@@ -104,7 +109,9 @@ def test_composite_root_partitioning_preserves_child_output_count(
         )
         assert result.status == StepStatus.SUCCEEDED, result.error
         assert result.total_count == result.succeeded_count == 3
-        outputs = read_current_step_outputs(pipeline.committer, result.step_run_id)
+        outputs = read_current_step_outputs(
+            pipeline_store(pipeline), result.step_run_id
+        )
         assert {role.role: len(role.occurrences) for role in outputs} == {
             "dataset": 3,
             "metrics": 3,

@@ -6,7 +6,6 @@ import gc
 import logging
 import weakref
 from collections.abc import Iterator
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -14,15 +13,22 @@ from uuid import uuid4
 import pytest
 from fixtures.composition_operations import Transform, coordinate, structure
 from fixtures.curator_cache import DynamicCurator
+from fixtures.pipeline_store import pipeline_store, pipeline_tracker, recorded_step
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.errors import PersistenceIntegrityError
 from artisan.orchestration import pipeline_manager as module
-from artisan.orchestration.engine.retained_executor import RetainedStepExecution
+from artisan.orchestration.engine.retained_step_results import RetainedStepResults
+from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.pipeline_manager import PipelineManager
-from artisan.schemas.execution.storage_config import StorageConfig
+from artisan.orchestration.runners.curator import CuratorLaunchError
 from artisan.schemas.execution.worker_ownership import OwnershipState
-from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
+from artisan.schemas.orchestration.step_lifecycle import (
+    CancellationAcknowledgement,
+    CancellationStatus,
+    StepDisposition,
+    StepStatus,
+)
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.specs.input_models import PreprocessInput
 from artisan.utils.command_supervisor import CommandOwnershipError
@@ -35,7 +41,7 @@ def _pipeline(tmp_path: Path, name: str = "example") -> PipelineManager:
         str(tmp_path / "staging"),
         working_root=str(tmp_path / "work"),
     )
-    pipeline.runner = NativePipelineRunner(pipeline.committer)
+    pipeline.runner = NativePipelineRunner(pipeline_store(pipeline))
     return pipeline
 
 
@@ -165,7 +171,7 @@ def test_explicit_falsey_step_runner_is_not_replaced_by_pipeline_default(
             return False
 
     with _pipeline(tmp_path) as pipeline:
-        selected = FalseyRunner(pipeline.committer)
+        selected = FalseyRunner(pipeline_store(pipeline))
 
         def forbidden(*args: object, **kwargs: object) -> None:
             pytest.fail("Explicit falsey runner was replaced by the default")
@@ -176,7 +182,7 @@ def test_explicit_falsey_step_runner_is_not_replaced_by_pipeline_default(
         )
         assert result.status == StepStatus.SUCCEEDED
         assert selected.resolutions == 1
-        state = pipeline.tracker.current_state(result.step_run_id)
+        state = pipeline_tracker(pipeline).current_state(result.step_run_id)
         assert state.compute_backend == selected.name
 
 
@@ -212,15 +218,17 @@ def test_latest_pending_and_failed_attempt_masks_older_success_and_declarations(
     tmp_path: Path,
 ) -> None:
     pipeline = _pipeline(tmp_path)
-    pipeline.run(Transform, inputs={"structure": [structure(0)]}, name="repeated")
-    record = pipeline.executions[0].record.model_copy(
+    first = pipeline.run(
+        Transform, inputs={"structure": [structure(0)]}, name="repeated"
+    )
+    record = recorded_step(pipeline, first.step_run_id).model_copy(
         update={
             "step_run_id": uuid4().hex,
             "output_roles_json": '["replacement"]',
             "output_types_json": '{"replacement":"csv"}',
         }
     )
-    pipeline.tracker.create_attempt(record)
+    pipeline_tracker(pipeline).create_attempt(record)
     assert len(pipeline) == 0
     assert not pipeline
     assert (
@@ -232,7 +240,7 @@ def test_latest_pending_and_failed_attempt_masks_older_success_and_declarations(
     with pytest.raises(PersistenceIntegrityError, match="unfinished current"):
         pipeline.finalize()
     assert pipeline._summary is None
-    pipeline.tracker.transition(
+    pipeline_tracker(pipeline).transition(
         record.step_run_id, StepStatus.PENDING, StepStatus.RUNNING
     )
     result = StepResult(
@@ -242,7 +250,7 @@ def test_latest_pending_and_failed_attempt_masks_older_success_and_declarations(
         status=StepStatus.FAILED,
         error="closed fixture failure",
     )
-    pipeline.tracker.transition(
+    pipeline_tracker(pipeline).transition(
         record.step_run_id, StepStatus.RUNNING, StepStatus.FAILED, result=result
     )
     assert [item.model_dump() for item in pipeline[:]] == [result.model_dump()]
@@ -256,21 +264,25 @@ def test_finalize_surfaces_closed_controller_failure_instead_of_prior_success(
     pipeline = _pipeline(tmp_path)
     pipeline.run(Transform, inputs={"structure": [structure(0)]})
 
-    def fail(self: RetainedStepExecution) -> StepResult:
-        msg = "controller interrupted before terminal selection"
-        raise RuntimeError(msg)
+    class Interrupted(BaseException):
+        pass
 
-    monkeypatch.setattr(RetainedStepExecution, "_run", fail)
+    def fail(self: RetainedStepResults, checkpoint: str) -> None:
+        if checkpoint == "plan":
+            msg = "controller interrupted before terminal selection"
+            raise Interrupted(msg)
+
+    monkeypatch.setattr(RetainedStepResults, "_checkpoint", fail)
     future = pipeline.submit(Transform, inputs={"structure": [structure(2)]})
-    with pytest.raises(RuntimeError, match="controller interrupted"):
+    with pytest.raises(Interrupted, match="controller interrupted"):
         future.result(5)
     assert pipeline.ownership_state() == OwnershipState.CLOSED
     assert len(pipeline) == 1
     for _ in range(2):
-        with pytest.raises(RuntimeError, match="controller interrupted"):
+        with pytest.raises(Interrupted, match="controller interrupted"):
             pipeline.finalize()
         assert pipeline._summary is None
-    assert len(pipeline.executions) == 2
+    assert pipeline.current_step == 2
 
 
 def test_finalize_unknown_preserves_owners_and_closes_only_log_sink(
@@ -278,14 +290,33 @@ def test_finalize_unknown_preserves_owners_and_closes_only_log_sink(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pipeline = _pipeline(tmp_path)
-    pipeline.run(DynamicCurator)
-    execution = pipeline.executions[0]
-    monkeypatch.setattr(execution, "ownership_state", lambda: OwnershipState.UNKNOWN)
+
+    class UnresolvedOwner:
+        def ownership_state(self) -> OwnershipState:
+            return OwnershipState.UNKNOWN
+
+        def request_close(self, deadline: float) -> None:
+            pass
+
+    owner = UnresolvedOwner()
+
+    def fail(*args: object, **kwargs: object) -> None:
+        msg = "curator startup did not establish closure"
+        raise CuratorLaunchError(
+            msg,
+            handles=(),
+            worker_owners=(owner,),
+            cancellation=CancellationAcknowledgement(CancellationStatus.UNKNOWN),
+        )
+
+    monkeypatch.setattr(pipeline.runner, "launch_curator", fail)
+    result = pipeline.run(DynamicCurator)
+    assert result.status == StepStatus.FAILED
     for _ in range(2):
         with pytest.raises(CommandOwnershipError, match="ownership remains retained"):
             pipeline.finalize()
     assert pipeline._summary is None
-    assert pipeline.executions == (execution,)
+    assert pipeline.ownership_state() == OwnershipState.UNKNOWN
     assert pipeline._log_session is not None
     assert pipeline._log_session._handler.stream is None
 
@@ -345,14 +376,14 @@ def test_each_facade_read_uses_one_finite_lifecycle_snapshot(
     pipeline = _pipeline(tmp_path)
     pipeline.run(Transform, inputs={"structure": [structure(0)]})
     pipeline.run(DynamicCurator)
-    original = pipeline.tracker._read_lifecycle
+    original = RetainedStepTracker._read_lifecycle
     calls = []
 
     def read(*args: object, **kwargs: object) -> object:
         calls.append(None)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(pipeline.tracker, "_read_lifecycle", read)
+    monkeypatch.setattr(RetainedStepTracker, "_read_lifecycle", read)
     assert len(tuple(iter(pipeline))) == 2
     assert len(calls) == 1
     pipeline.output(DynamicCurator.name, "found")
@@ -407,33 +438,6 @@ def test_logging_reaches_controller_context_and_isolates_sessions(
     assert first._log_session._handler not in log_capture.handlers
     assert first.finalize()["total_steps"] == 1
     assert Path(first.log_path).read_text() == one
-
-
-@pytest.mark.parametrize("remote", [False, True])
-def test_disabled_or_remote_logging_has_no_local_sink(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    remote: bool,
-) -> None:
-    original = _pipeline(tmp_path)
-    original.close()
-
-    def forbidden(*args: object, **kwargs: object) -> None:
-        pytest.fail("Unexpected local log sink")
-
-    monkeypatch.setattr(module, "_RunLogSession", forbidden)
-    dispatch = (
-        replace(original.dispatch, storage=StorageConfig(protocol="memory"))
-        if remote
-        else original.dispatch
-    )
-    with PipelineManager(
-        original.committer,
-        dispatch,
-        pipeline_run_id=original.config.pipeline_run_id,
-        configure_logging=remote,
-    ) as pipeline:
-        assert pipeline.log_path is None
 
 
 def test_log_setup_and_cleanup_errors_do_not_replace_execution_error(

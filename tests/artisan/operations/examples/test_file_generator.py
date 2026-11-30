@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 import pytest
+from fixtures.pipeline_store import pipeline_store
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.operations.examples.file_generator import FileGenerator
@@ -124,13 +125,15 @@ class TestFileGeneratorLifecycle:
             files_root=files_root,
             storage=storage,
         ) as pipeline:
-            pipeline.runner = NativePipelineRunner(pipeline.committer)
+            pipeline.runner = NativePipelineRunner(pipeline_store(pipeline))
             result = pipeline.run(
                 FileGenerator,
                 params=FileGenerator.Params(count=2, file_size_bytes=256, seed=0),
             )
             assert result.status == StepStatus.SUCCEEDED, result.error
-            selected = read_current_step_outputs(pipeline.committer, result.step_run_id)
+            selected = read_current_step_outputs(
+                pipeline_store(pipeline), result.step_run_id
+            )
             artifacts = [
                 occurrence.artifact
                 for group in selected

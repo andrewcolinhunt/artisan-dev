@@ -9,29 +9,46 @@ downstream steps.
 
 ## Three phases, two roles
 
-Each pipeline step flows through three phases split across two runtime roles:
-
-```
-  Orchestrator                    Workers                     Orchestrator
-┌────────────────────┐  ┌──────────────────────────┐  ┌────────────────────────┐
-│      DISPATCH      │  │        EXECUTE           │  │        COMMIT          │
-│                    │  │                          │  │                        │
-│  Resolve inputs    │  │  Set up sandbox          │  │  Verify staging files  │
-│  Pair multi-inputs │  │  Materialize inputs      │  │  Capture worker logs   │
-│  Compute cache key │──│  Run operation lifecycle │──│  Collect staged files  │
-│  Check cache       │  │  Capture lineage         │  │  Deduplicate           │
-│  Batch + dispatch  │  │  Stage to Parquet        │  │  Write to Delta Lake   │
-│                    │  │                          │  │  Complete commit       │
-│                    │  │                          │  │  Return StepResult     │
-└────────────────────┘  └──────────────────────────┘  └────────────────────────┘
+```text
+  Orchestrator                   Workers                     Orchestrator
+┌────────────────────┐      ┌────────────────────┐      ┌──────────────────────┐
+│ Dispatch           │      │ Execute            │      │ Commit               │
+│                    │      │                    │      │                      │
+│ Resolve inputs     │      │ Materialize inputs │      │ Verify unit receipt  │
+│ Partition units    │      │ Preprocess         │      │ Check cancellation   │
+│ Resolve software   │      │ Run authored hook  │      │ Accept each unit     │
+│ Admit units        │      │ Postprocess        │      │ Settle unit outcomes │
+│ Check cache        │      │ Validate lineage   │      │ Publish step result  │
+│ Launch cache misses├─────►│ Stage outputs      ├─────►│ Return StepResult    │
+└────────────────────┘      └────────────────────┘      └──────────────────────┘
 ```
 
-The orchestrator coordinates the pipeline and owns Delta Lake writes. Workers
-run in isolation, possibly on remote cluster nodes, and return staged files.
-For the rationale behind this split, see
+A unit can be accepted while its siblings are still running. The step’s
+published result determines which outputs downstream steps can use. See
 [Architecture Overview](architecture-overview.md#the-orchestrator-worker-split).
 
----
+## Follow one generator step
+
+When you call `pipeline.run(DataGenerator, ...)`, the manager submits the step
+and waits for its future. Submission validates the request, records the pending
+attempt and captures the generator’s plan. The queue starts one step at a time.
+The generator has no input roles, so it can run immediately.
+
+The attempt resolves the worker software and records which units may run. A
+whole-step cache hit can supply the result immediately. Otherwise the attempt
+checks individual units for reuse and sends the remaining units to the runner.
+The runner can launch several worker packs for one step.
+
+On a cache miss, the worker preprocesses inputs and calls the generator’s
+`execute_function`, which writes CSV files. Its `postprocess` method returns
+CSV artifact drafts with the `datasets` role. The worker validates lineage,
+stages the result and returns a receipt. As each unit finishes, the controller
+checks its receipt and cancellation status and asks the store to accept it.
+
+Once the unit outcomes are settled, the store publishes the step’s selected
+outputs. A transform wired with `generated.output("datasets")` reads that
+selection from the exact generator attempt. A reference made earlier through
+the generator’s future selects the same attempt and waits for that selection.
 
 ## Dispatch: preparing work
 
@@ -52,10 +69,10 @@ dispatch consume this same prepared snapshot. The runner resolves the required
 worker and tool software before cache lookup; normal execution cannot install
 dependencies or deploy missing targets.
 
-**Empty input handling.** When every input role resolves to zero artifact IDs,
-the step is skipped entirely. The orchestrator records a "skipped" result
-(with the reason `empty_inputs`) in the steps table so that downstream steps
-and resume logic know the step was attempted but produced no work.
+**Empty input handling.** If the caller supplies input roles and all resolve
+empty, Artisan records `empty_inputs` and stops later queued steps. A generator
+with no supplied inputs can still run. If partitioning yields zero units,
+Artisan records `no_outer_work` and later steps can continue.
 
 ### Multi-input pairing
 
@@ -391,7 +408,11 @@ evidence separately from the step's lifecycle status:
 ### Cancel one dispatched unit
 
 The submitting `PipelineManager` can call `pipeline.cancel_unit(attempt)` with
-the exact `AssignmentAttempt` on the runner's unit handle. Artisan records that
+an exact identity from `future.dispatched_attempts()`. This read-only tuple is
+a snapshot of the creator units dispatched so far. It is empty before launch
+and for cache-only and curator steps. Select a unit by its
+`attempt.assignment.unit_index` and check the cancellation acknowledgement
+because the unit may finish after the snapshot. Artisan records that
 the unit's result cannot be accepted, then asks the runner to stop that unit.
 Sibling units can continue, including siblings in the same worker. Requests for
 unowned, superseded, or already accepted attempts return `REJECTED`.

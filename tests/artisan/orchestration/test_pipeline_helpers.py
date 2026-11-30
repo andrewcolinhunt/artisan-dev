@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from fixtures.composition_operations import Transform
 from fixtures.output_references import SYNTHETIC_STORE, output_reference
+from fixtures.pipeline_store import recorded_step
 
 from artisan.orchestration import PipelineManager
 from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
@@ -33,7 +34,7 @@ def test_run_and_attempt_identities_are_unique_and_names_are_explicit(
             result = pipeline.run(Transform, inputs={"structure": []})
             attempts.append(result.step_run_id)
             assert re.fullmatch(r"[0-9a-f]{32}", result.step_run_id)
-            assert pipeline.executions[0].record.operation_class == (
+            assert recorded_step(pipeline, result.step_run_id).operation_class == (
                 f"{Transform.__module__}.{Transform.__qualname__}"
             )
     assert len(set(identities)) == len(set(attempts)) == 2

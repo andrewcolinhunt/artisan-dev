@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import pytest
+from fixtures.pipeline_store import pipeline_tracker
 
 from artisan.operations.curator import IngestPipelineStep, Merge
 from artisan.operations.examples import (
@@ -97,7 +98,7 @@ def test_config_import_rejects_foreign_reference_even_with_redrafted_csv(
         assert imported.status == StepStatus.FAILED
         assert "referent" in imported.error.lower()
         assert (
-            source.tracker.current_state(configs.step_run_id).status
+            pipeline_tracker(source).current_state(configs.step_run_id).status
             == StepStatus.SUCCEEDED
         )
         store = ArtifactStore(

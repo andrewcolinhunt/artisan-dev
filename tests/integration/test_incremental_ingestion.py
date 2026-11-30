@@ -6,6 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from fixtures.pipeline_store import pipeline_store
 from fsspec import AbstractFileSystem
 from pydantic import BaseModel, Field
 
@@ -55,10 +56,12 @@ def test_hundred_csvs_publish_one_complete_curator_execution(
         result = pipeline.run(IngestCSV, inputs=files)
         assert result.status == StepStatus.SUCCEEDED, result.error
         plan = read_curator_plan(
-            pipeline.committer.delta_root, result.step_run_id, pipeline.committer.fs
+            pipeline.config.delta_root,
+            result.step_run_id,
+            pipeline.config.storage.filesystem(),
         )
         assert plan is not None
-        accepted = CuratorReader(pipeline.committer).read_result(
+        accepted = CuratorReader(pipeline_store(pipeline)).read_result(
             result.step_run_id, plan.plan_digest
         )
         assert len(accepted.output("csv")) == 100

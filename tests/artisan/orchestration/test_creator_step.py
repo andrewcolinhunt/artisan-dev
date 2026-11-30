@@ -19,7 +19,6 @@ from fixtures.composition_operations import (
     coordinate,
     structure,
 )
-from fixtures.retained_acceptance import open_committer
 from fixtures.retained_execution import NativeHandle, NativeRunner, NativeSoftware
 
 from artisan.composites.base.compiled import CompiledPlan
@@ -34,11 +33,16 @@ from artisan.execution.assignment_transport import (
 from artisan.execution.composition import ExecuteAdapter
 from artisan.execution.exceptions import AssignmentExecutionError
 from artisan.operations.base import OperationDefinition
-from artisan.orchestration.engine import retained_executor
-from artisan.orchestration.engine.retained_executor import RetainedStepExecution
+from artisan.orchestration import _creator_step
+from artisan.orchestration._creator_step import CreatorStep
+from artisan.orchestration._step_queue import RunSteps
+from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
+from artisan.orchestration.engine.pipeline_submission import (
+    SubmittedStep,
+    freeze_submission,
+)
 from artisan.orchestration.engine.retained_inputs import (
     PreparedAssignmentInputs,
-    prepare_step_inputs,
 )
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.retained_replay import Definition, prepare_retained_replay
@@ -73,6 +77,7 @@ from artisan.storage.cache.retained_lookup import RetainedCacheHit, lookup_assig
 from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReader
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_plan import RetainedCommitPlan
+from artisan.storage.io.retained_store import create_retained_store
 from artisan.storage.io.step_result_plan import StepUnitFailure
 
 
@@ -86,13 +91,13 @@ def _execution(
     runner: NativeRunner | None = None,
     batch: BatchStrategy | None = None,
     preserve_staging: bool = False,
-) -> RetainedStepExecution:
+) -> CreatorStep:
     storage = StorageConfig()
     committer = (
         runner.committer
         if runner is not None
-        else open_committer(
-            str(root / "store"), storage.filesystem(), storage, initialize=True
+        else create_retained_store(
+            str(root / "store"), str(root / "store" / "files"), fs=storage.filesystem()
         )
     )
     tracker = RetainedStepTracker(committer, "synthetic-pipeline")
@@ -113,14 +118,11 @@ def _execution(
             {item.role: item.artifact_type for item in plan.recipe.outputs}
         ),
     )
-    return RetainedStepExecution(
+    return CreatorStep(
         record,
-        resolve_plan=lambda: plan,
-        resolve_inputs=lambda compiled: prepare_step_inputs(
-            compiled.recipe,
-            inputs,
-            step_run_id=identity,
-            reader=RetainedReader(committer),
+        source=SubmittedStep(
+            freeze_submission(definition),
+            normalize_pipeline_inputs(inputs, store_identity=committer.store_identity),
         ),
         tracker=tracker,
         runner=runner,
@@ -141,7 +143,7 @@ def _execution(
     ("definition", "expected"), [(PredictMeasure, 1), (Iterate, 14)]
 )
 @pytest.mark.parametrize("preserve", [False, True])
-def test_sync_and_async_scientific_compositions(
+def test_composite_step_publishes_exact_outputs(
     tmp_path: Path,
     definition: type[CompositeDefinition],
     expected: int,
@@ -154,11 +156,7 @@ def test_sync_and_async_scientific_compositions(
         preserve_staging=preserve,
     )
     with ThreadPoolExecutor() as pool:
-        final = (
-            execution.run(pool)
-            if definition is PredictMeasure
-            else execution.submit(pool).result(timeout=30)
-        )
+        final = RunSteps().submit(execution, pool).result(timeout=30)
     assert final.status == StepStatus.SUCCEEDED, final.model_dump_json()
     assert final.total_count == 1
     outputs = {
@@ -205,7 +203,7 @@ def test_unqualified_software_can_execute_but_cannot_supply_or_consume_cache(
                 step_number=index,
                 runner=runner,
             )
-            result = execution.run(pool)
+            result = RunSteps().submit(execution, pool).result()
             assert result.status == StepStatus.SUCCEEDED, result.error
             assert (result.disposition == StepDisposition.CACHE_HIT) == (index == 3)
             for handle in execution.handles:
@@ -217,7 +215,7 @@ def test_unqualified_software_can_execute_but_cannot_supply_or_consume_cache(
 def test_pending_owner_precedes_operational_failure(tmp_path: Path) -> None:
     execution = _execution(tmp_path, PredictMeasure, {"structure": [structure(0)]})
 
-    def fail() -> CompiledPlan:
+    def fail(*args, **kwargs) -> AssignmentSoftware:
         assert (
             execution.tracker.current_state(execution.record.step_run_id).status
             == StepStatus.PENDING
@@ -225,9 +223,9 @@ def test_pending_owner_precedes_operational_failure(tmp_path: Path) -> None:
         message = "prepared software unavailable"
         raise RuntimeError(message)
 
-    execution.resolve_plan = fail
+    execution.runner.resolve = fail
     with ThreadPoolExecutor() as pool:
-        final = execution.run(pool)
+        final = RunSteps().submit(execution, pool).result()
     assert final.status == StepStatus.FAILED
     assert final.error == "prepared software unavailable"
     assert final.total_count == 0
@@ -237,44 +235,26 @@ def test_pending_owner_precedes_operational_failure(tmp_path: Path) -> None:
 def test_empty_input_skips_without_resolving_software(tmp_path: Path) -> None:
     execution = _execution(tmp_path, PredictMeasure, {"structure": []})
     with ThreadPoolExecutor() as pool:
-        final = execution.run(pool)
+        final = RunSteps().submit(execution, pool).result()
     assert final.status == StepStatus.SKIPPED
     assert isinstance(execution.runner, NativeRunner)
     assert execution.runner.resolutions == 0
-    assert not execution.tracker.read_admission(
-        execution.record.step_run_id
-    ).assignments
-
-
-def test_preflight_cannot_return_another_owners_skipped_result(tmp_path: Path) -> None:
-    execution = _execution(tmp_path, PredictMeasure, {"structure": []})
-    execution.before_resolve = lambda: StepResult(
-        step_run_id="f" * 32,
-        step_number=0,
-        step_name="foreign",
-        status=StepStatus.SKIPPED,
-    )
-    with ThreadPoolExecutor() as pool:
-        result = execution.run(pool)
-    assert result.status == StepStatus.FAILED
-    assert "Pre-work skip differs" in (result.error or "")
-    assert result.step_run_id == execution.record.step_run_id
-    assert not execution.handles
+    assert final.metadata == {"skip_reason": "empty_inputs"}
 
 
 def test_pending_future_does_not_block_submit(tmp_path: Path) -> None:
     execution = _execution(tmp_path, PredictMeasure, {"structure": [structure(0)]})
     entered, release = threading.Event(), threading.Event()
-    original = execution.resolve_plan
+    original = execution.runner.resolve
 
-    def waiting() -> CompiledPlan:
+    def waiting(*args, **kwargs) -> AssignmentSoftware:
         entered.set()
         assert release.wait(10)
-        return original()
+        return original(*args, **kwargs)
 
-    execution.resolve_plan = waiting
+    execution.runner.resolve = waiting
     with ThreadPoolExecutor() as pool:
-        future = execution.submit(pool)
+        future = RunSteps().submit(execution, pool)
         assert entered.wait(5)
         assert future.status == StepStatus.PENDING
         assert not future.done
@@ -299,7 +279,7 @@ class _GatedRunner(NativeRunner):
 
 
 def _wait_for_dispatched_pair(
-    execution: RetainedStepExecution,
+    execution: CreatorStep,
 ) -> tuple[AssignmentHandle, AssignmentHandle]:
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
@@ -323,7 +303,7 @@ def test_cancel_one_dispatched_unit_preserves_sibling_and_accepted_result(
     runner = _GatedRunner(execution.runner, blocked_index=0)
     execution.runner = runner
     with ThreadPoolExecutor() as pool:
-        step = execution.submit(pool)
+        step = RunSteps().submit(execution, pool)
         try:
             assert runner.entered.wait(15)
             first, second = _wait_for_dispatched_pair(execution)
@@ -363,7 +343,7 @@ def test_unit_with_unconfirmed_stop_rejects_late_result_and_keeps_uncertainty(
     runner = _GatedRunner(execution.runner, blocked_index=0)
     execution.runner = runner
     with ThreadPoolExecutor() as pool:
-        step = execution.submit(pool)
+        step = RunSteps().submit(execution, pool)
         try:
             assert runner.entered.wait(15)
             first, second = _wait_for_dispatched_pair(execution)
@@ -406,7 +386,7 @@ def test_slow_sibling_acceptance_does_not_block_targeted_cancel(
 
     monkeypatch.setattr(committer, "accept", accept)
     with ThreadPoolExecutor() as pool:
-        step = execution.submit(pool)
+        step = RunSteps().submit(execution, pool)
         try:
             assert writing.wait(15)
             _, second = _wait_for_dispatched_pair(execution)
@@ -436,7 +416,7 @@ def test_pack_slot_waits_for_every_member_and_preserves_unit_order(
     runner = _GatedRunner(execution.runner)
     execution.runner = runner
     with ThreadPoolExecutor() as pool:
-        future = execution.submit(pool)
+        future = RunSteps().submit(execution, pool)
         try:
             assert runner.entered.wait(15)
             assert execution.handles[0].done()
@@ -529,7 +509,7 @@ def test_accepted_unit_retains_pack_capacity_until_transport_closes(
 
     monkeypatch.setattr(execution.tracker.committer, "accept", accept)
     with ThreadPoolExecutor() as pool:
-        future = execution.submit(pool)
+        future = RunSteps().submit(execution, pool)
         try:
             assert accepted.wait(20)
             assert execution.handles[0].done()
@@ -586,7 +566,7 @@ def test_step_cancel_closes_shared_worker_after_all_unit_results(
 
     monkeypatch.setattr(execution.tracker.committer, "accept", accept)
     with ThreadPoolExecutor() as pool:
-        future = execution.submit(pool)
+        future = RunSteps().submit(execution, pool)
         try:
             assert accepted.wait(20)
             assert all(handle.done() for handle in execution.handles)
@@ -628,7 +608,7 @@ def test_terminal_unknown_before_future_completion_still_retains_cleanup(
     monkeypatch.setattr(execution.tracker.committer, "accept", accept)
     monkeypatch.setattr(execution.results, "finish", finish)
     with ThreadPoolExecutor() as pool:
-        future = execution.submit(pool)
+        future = RunSteps().submit(execution, pool)
         try:
             assert persisted.wait(20)
             assert not future.done
@@ -646,7 +626,7 @@ def test_partial_assignment_cache_dispatches_only_misses(tmp_path: Path) -> None
     first = _execution(tmp_path, PredictMeasure, {"structure": [structure(0)]})
     assert isinstance(first.runner, NativeRunner)
     with ThreadPoolExecutor() as pool:
-        first.run(pool)
+        RunSteps().submit(first, pool).result()
         next_execution = _execution(
             tmp_path,
             PredictMeasure,
@@ -654,7 +634,7 @@ def test_partial_assignment_cache_dispatches_only_misses(tmp_path: Path) -> None
             step_number=1,
             runner=first.runner,
         )
-        final = next_execution.run(pool)
+        final = RunSteps().submit(next_execution, pool).result()
     assert final.status == StepStatus.SUCCEEDED
     assert final.total_count == 2
     assert final.disposition == StepDisposition.EXECUTED
@@ -693,7 +673,7 @@ def test_first_success_survives_second_failure_in_one_pack(
     execution.runner = _FailingRunner(execution.runner.committer)
     execution.failure_policy = policy
     with ThreadPoolExecutor() as pool:
-        final = execution.run(pool)
+        final = RunSteps().submit(execution, pool).result()
     assert final.status == status
     assert "Call second [execute]" in (final.error or "")
     assert (final.total_count, final.succeeded_count, final.failed_count) == (2, 1, 1)
@@ -720,14 +700,14 @@ def test_step_completed_preserves_partial_before_per_unit_fallback(
     runner = _FailingRunner(first.runner.committer)
     first.runner = runner
     with ThreadPoolExecutor() as pool:
-        partial = first.run(pool)
+        partial = RunSteps().submit(first, pool).result()
         assert partial.status == StepStatus.PARTIAL
         reused = _execution(
             tmp_path, PredictMeasure, inputs, step_run_id="b" * 32, runner=runner
         )
         reused.cache_policy = CachePolicy.STEP_COMPLETED
         reused.failure_policy = FailurePolicy.FAIL_FAST
-        cached = reused.run(pool)
+        cached = RunSteps().submit(reused, pool).result()
         assert cached.status == StepStatus.PARTIAL
         assert cached.disposition == StepDisposition.CACHE_HIT
         assert cached.error == partial.error
@@ -743,7 +723,7 @@ def test_step_completed_preserves_partial_before_per_unit_fallback(
         retry = _execution(
             tmp_path, PredictMeasure, inputs, step_run_id="c" * 32, runner=runner
         )
-        result = retry.run(pool)
+        result = RunSteps().submit(retry, pool).result()
         assert result.status == StepStatus.PARTIAL
         assert result.disposition == StepDisposition.EXECUTED
         assert runner.packs == [(0, 1, 2), (1,)]
@@ -764,7 +744,7 @@ def test_whole_step_reuse_checks_failed_input_order_and_bypass(
     runner = _FailingRunner(first.runner.committer)
     first.runner = runner
     with ThreadPoolExecutor() as pool:
-        assert first.run(pool).status == StepStatus.PARTIAL
+        assert RunSteps().submit(first, pool).result().status == StepStatus.PARTIAL
         current_values = (
             [values[0], structure(9), values[2]]
             if change == "failed_input"
@@ -782,7 +762,7 @@ def test_whole_step_reuse_checks_failed_input_order_and_bypass(
         )
         current.cache_policy = CachePolicy.STEP_COMPLETED
         current.skip_cache = change == "skip_cache"
-        result = current.run(pool)
+        result = RunSteps().submit(current, pool).result()
         assert result.status == StepStatus.PARTIAL
         assert result.disposition == StepDisposition.EXECUTED
         assert runner.packs[-1] == ((0, 1, 2) if change == "skip_cache" else (1,))
@@ -815,7 +795,7 @@ def test_transport_failure_after_accepted_unit_is_infrastructure_failure(
     execution.runner = _CorruptTransportRunner(execution.runner.committer)
     execution.runner.failure_type = failure_type
     with ThreadPoolExecutor() as pool:
-        final = execution.run(pool)
+        final = RunSteps().submit(execution, pool).result()
     assert final.status == StepStatus.FAILED
     assert (final.total_count, final.succeeded_count, final.failed_count) == (2, 1, 1)
     assert "transport decode" in (final.error or "")
@@ -845,7 +825,7 @@ def test_authored_preprocess_failure_is_a_scientific_unit_failure(
         batch=BatchStrategy(units_per_worker=2),
     )
     with ThreadPoolExecutor() as pool:
-        final = execution.run(pool)
+        final = RunSteps().submit(execution, pool).result()
     assert final.status == StepStatus.PARTIAL
     assert "Call <root> [preprocess]" in (final.error or "")
     assert (final.total_count, final.succeeded_count, final.failed_count) == (2, 1, 1)
@@ -920,7 +900,9 @@ def test_handle_becoming_done_between_polls_is_collected(tmp_path: Path) -> None
     runner = _CompletedRunner(execution.runner)
     execution.runner = runner
     with ThreadPoolExecutor() as pool:
-        assert execution.run(pool).status == StepStatus.SUCCEEDED
+        assert (
+            RunSteps().submit(execution, pool).result().status == StepStatus.SUCCEEDED
+        )
     assert runner.handle is not None
     assert runner.handle.reads == 1
 
@@ -930,14 +912,14 @@ def test_cancel_pending_resolution_prevents_late_launch(
 ) -> None:
     execution = _execution(tmp_path, PredictMeasure, {"structure": [structure(0)]})
     entered, release = threading.Event(), threading.Event()
-    original = execution.resolve_plan
+    original = execution.runner.resolve
 
-    def wait_for_release() -> CompiledPlan:
+    def wait_for_release(*args, **kwargs) -> AssignmentSoftware:
         entered.set()
         assert release.wait(15)
-        return original()
+        return original(*args, **kwargs)
 
-    execution.resolve_plan = wait_for_release
+    execution.runner.resolve = wait_for_release
     cancellations: list[CancellationStatus] = []
     record_cancellation = execution.results.record_cancellation
 
@@ -949,7 +931,7 @@ def test_cancel_pending_resolution_prevents_late_launch(
 
     monkeypatch.setattr(execution.results, "record_cancellation", observe_cancellation)
     with ThreadPoolExecutor() as pool:
-        future = execution.submit(pool)
+        future = RunSteps().submit(execution, pool)
         try:
             assert entered.wait(5)
             assert execution.cancel().status == CancellationStatus.REQUESTED
@@ -974,7 +956,7 @@ def test_unknown_native_cancellation_retains_owner_and_rejects_late_seal(
     runner = _GatedRunner(execution.runner, blocked_index=0)
     execution.runner = runner
     with ThreadPoolExecutor() as pool:
-        future = execution.submit(pool)
+        future = RunSteps().submit(execution, pool)
         try:
             assert runner.entered.wait(15)
             assert execution.cancel().status == CancellationStatus.UNKNOWN
@@ -1021,7 +1003,7 @@ def test_partial_startup_preserves_handle_and_fences_all_admitted_units(
     runner = _PartialStartupRunner(execution.runner, blocked_index=0)
     execution.runner = runner
     with ThreadPoolExecutor() as pool:
-        future = execution.submit(pool)
+        future = RunSteps().submit(execution, pool)
         try:
             final = future.result(timeout=20)
             assert final.status == StepStatus.FAILED
@@ -1073,7 +1055,7 @@ def test_startup_error_retains_worker_without_unit_handles(
 
     execution.runner = StartupRunner(execution.runner.committer)
     with ThreadPoolExecutor() as pool:
-        final = execution.run(pool)
+        final = RunSteps().submit(execution, pool).result()
     assert final.status == StepStatus.FAILED
     assert not execution.handles
     assert execution.worker_owners == (owner,)
@@ -1090,7 +1072,7 @@ def test_pool_rejection_has_durable_pending_failure(tmp_path: Path) -> None:
     execution = _execution(tmp_path, PredictMeasure, {"structure": [structure(0)]})
     pool = ThreadPoolExecutor()
     pool.shutdown()
-    final = execution.submit(pool).result()
+    final = RunSteps().submit(execution, pool).result()
     assert final.status == StepStatus.FAILED
     assert "shutdown" in (final.error or "")
 
@@ -1099,7 +1081,7 @@ def test_pool_rejection_has_durable_pending_failure(tmp_path: Path) -> None:
 def test_resolution_failure_retains_probe_until_cleanup_settles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, closure: OwnershipState
 ) -> None:
-    monkeypatch.setattr(retained_executor, "CLEANUP_SECONDS", 0.01)
+    monkeypatch.setattr(_creator_step, "CLEANUP_SECONDS", 0.01)
     execution = _execution(tmp_path, PredictMeasure, {"structure": [structure(0)]})
     runner = execution.runner
     assert isinstance(runner, NativeRunner)
@@ -1122,7 +1104,7 @@ def test_resolution_failure_retains_probe_until_cleanup_settles(
 
     monkeypatch.setattr(runner, "resolve", fail_resolution)
     with ThreadPoolExecutor() as pool:
-        result = execution.run(pool)
+        result = RunSteps().submit(execution, pool).result()
     assert result.status == StepStatus.FAILED
     assert execution.worker_owners == (owner,)
     assert owner.requests
@@ -1145,19 +1127,19 @@ def test_resolution_failure_retains_probe_until_cleanup_settles(
 def test_expired_pending_cancel_remains_unknown_without_late_launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(retained_executor, "CLEANUP_SECONDS", 0.01)
+    monkeypatch.setattr(_creator_step, "CLEANUP_SECONDS", 0.01)
     execution = _execution(tmp_path, PredictMeasure, {"structure": [structure(0)]})
     entered, release = threading.Event(), threading.Event()
-    original = execution.resolve_plan
+    original = execution.runner.resolve
 
-    def wait_for_release() -> CompiledPlan:
+    def wait_for_release(*args, **kwargs) -> AssignmentSoftware:
         entered.set()
         assert release.wait(15)
-        return original()
+        return original(*args, **kwargs)
 
-    execution.resolve_plan = wait_for_release
+    execution.runner.resolve = wait_for_release
     with ThreadPoolExecutor() as pool:
-        future = execution.submit(pool)
+        future = RunSteps().submit(execution, pool)
         try:
             assert entered.wait(5)
             execution.cancel()
@@ -1177,7 +1159,7 @@ def test_partial_cache_failure_fences_unselected_units(
     first = _execution(tmp_path, PredictMeasure, {"structure": [structure(0)]})
     assert isinstance(first.runner, NativeRunner)
     with ThreadPoolExecutor() as pool:
-        first.run(pool)
+        RunSteps().submit(first, pool).result()
         execution = _execution(
             tmp_path,
             PredictMeasure,
@@ -1195,8 +1177,8 @@ def test_partial_cache_failure_fences_unselected_units(
             message = "synthetic cache read failure"
             raise RuntimeError(message)
 
-        monkeypatch.setattr(retained_executor, "_cache_hits", broken_cache)
-        final = execution.run(pool)
+        monkeypatch.setattr(_creator_step, "_cache_hits", broken_cache)
+        final = RunSteps().submit(execution, pool).result()
     assert final.status == StepStatus.FAILED
     assert (final.total_count, final.succeeded_count, final.failed_count) == (2, 1, 1)
     assert not execution.results.outputs(execution.record.step_run_id)
@@ -1241,7 +1223,9 @@ def test_foreign_startup_handle_cannot_change_journal_authority(tmp_path: Path) 
     assert isinstance(execution.runner, NativeRunner)
     execution.runner = _ForeignStartupRunner(execution.runner.committer)
     with ThreadPoolExecutor() as pool:
-        final = execution.run(pool)
+        future = RunSteps().submit(execution, pool)
+        final = future.result()
+    assert future.dispatched_attempts() == ()
     assert final.status == StepStatus.FAILED
     assert "foreign" in (final.error or "")
     assert len(execution.handles) == 1
@@ -1269,7 +1253,7 @@ def test_cancel_between_dispatch_completion_and_claim_wins(
 
     monkeypatch.setattr(committer, "accept", cancel_before_claim)
     with ThreadPoolExecutor() as pool:
-        final = execution.run(pool)
+        final = RunSteps().submit(execution, pool).result()
     assert final.status == StepStatus.CANCELLED
     assert final.cancellation_status == CancellationStatus.CONFIRMED
     assert not execution.results.outputs(execution.record.step_run_id)
@@ -1285,7 +1269,7 @@ def test_partial_admission_failure_fences_already_published_owner(
     execution = _execution(
         tmp_path, PredictMeasure, {"structure": [structure(0), structure(1)]}
     )
-    original = retained_executor._publish_assignment
+    original = _creator_step._publish_assignment
 
     def fail_second(
         prepared: PreparedAssignmentInputs,
@@ -1299,9 +1283,9 @@ def test_partial_admission_failure_fences_already_published_owner(
             raise RuntimeError(message)
         return original(prepared, plan, record, software, committer)
 
-    monkeypatch.setattr(retained_executor, "_publish_assignment", fail_second)
+    monkeypatch.setattr(_creator_step, "_publish_assignment", fail_second)
     with ThreadPoolExecutor() as pool:
-        final = execution.run(pool)
+        final = RunSteps().submit(execution, pool).result()
     assert final.status == StepStatus.FAILED
     assert final.total_count == 0
     owner = AssignmentIdentity(step_run_id=execution.record.step_run_id, unit_index=0)
@@ -1327,7 +1311,7 @@ def test_diagnostic_replay_dispatches_frozen_inputs_without_cache_reuse(
     first = _execution(tmp_path, Iterate, {"structure": [structure(0)]})
     assert isinstance(first.runner, NativeRunner)
     with ThreadPoolExecutor() as pool:
-        first.run(pool)
+        RunSteps().submit(first, pool).result()
         source = first.handles[0].result()
         original_state = first.tracker.current_state(first.record.step_run_id)
         original_states = first.tracker.load_current_states(
@@ -1348,16 +1332,16 @@ def test_diagnostic_replay_dispatches_frozen_inputs_without_cache_reuse(
         replay = prepare_retained_replay(
             first.tracker.committer,
             source.delivery.delivery_id,
-            registered_definitions=_registered(first.resolve_plan()),
+            registered_definitions=_registered(first.source.submission.compile()),
             runtime_replacements={},
         )
-        diagnostic = RetainedStepExecution.from_replay(
+        diagnostic = CreatorStep.from_replay(
             replay,
             committer=first.tracker.committer,
             runner=first.runner,
             dispatch=first.dispatch,
         )
-        final = diagnostic.run(pool)
+        final = RunSteps().submit(diagnostic, pool).result()
     assert final.status == StepStatus.SUCCEEDED
     assert final.disposition == StepDisposition.EXECUTED
     assert (
@@ -1387,7 +1371,7 @@ def test_software_resolution_failure_precedes_available_cache_hit(
     first = _execution(tmp_path, PredictMeasure, {"structure": [structure(0)]})
     assert isinstance(first.runner, NativeRunner)
     with ThreadPoolExecutor() as pool:
-        first.run(pool)
+        RunSteps().submit(first, pool).result()
         next_execution = _execution(
             tmp_path,
             PredictMeasure,
@@ -1414,7 +1398,7 @@ def test_software_resolution_failure_precedes_available_cache_hit(
                 raise ValueError(message)
 
         next_execution.runner = MissingSoftware(first.runner.committer)
-        final = next_execution.run(pool)
+        final = RunSteps().submit(next_execution, pool).result()
     assert final.status == StepStatus.FAILED
     assert final.error == "selected software is unavailable"
     assert final.total_count == 0
@@ -1474,7 +1458,7 @@ def test_real_closed_authored_failure_selects_source_without_optional_diagnostic
     execution = _execution(tmp_path, _FailingPreprocess, {"structure": [structure(1)]})
     execution.runner = _AdmittedFailureRunner(execution.tracker.committer)
     with ThreadPoolExecutor() as pool:
-        assert execution.run(pool).status == StepStatus.FAILED
+        assert RunSteps().submit(execution, pool).result().status == StepStatus.FAILED
     with pytest.raises(AssignmentExecutionError) as observed:
         execution.handles[0].result()
     delivery = observed.value.delivery
@@ -1486,7 +1470,7 @@ def test_real_closed_authored_failure_selects_source_without_optional_diagnostic
     source = read_execution_source(committer, delivery.delivery_id)
     assert isinstance(source, FailedScientificExecutionSource)
     assert source.unit.failed_delivery == delivery
-    assert source.admission.recipe == execution.resolve_plan().recipe
+    assert source.admission.recipe == execution.source.submission.compile().recipe
     assert not source.plan.selected_receipts
 
 
@@ -1535,7 +1519,7 @@ def test_failed_source_waits_for_exact_shared_worker_closure(
     runner = _IdentifiedFailureRunner(execution.tracker.committer)
     execution.runner = runner
     with ThreadPoolExecutor() as pool:
-        future = execution.submit(pool)
+        future = RunSteps().submit(execution, pool)
         deadline = time.monotonic() + 20
         while not execution._observed_failures and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -1572,7 +1556,7 @@ def test_unrelated_unknown_owner_does_not_erase_independent_closed_failed_source
     runner = _IdentifiedFailureRunner(execution.tracker.committer)
     execution.runner = runner
     with ThreadPoolExecutor() as pool:
-        future = execution.submit(pool)
+        future = RunSteps().submit(execution, pool)
         deadline = time.monotonic() + 20
         while len(execution._observed_failures) < 2 and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -1599,7 +1583,7 @@ def test_foreign_failed_delivery_cannot_be_selected_as_source(tmp_path: Path) ->
     runner.foreign = True
     execution.runner = runner
     with ThreadPoolExecutor() as pool:
-        future = execution.submit(pool)
+        future = RunSteps().submit(execution, pool)
         deadline = time.monotonic() + 20
         while not runner.owners and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -1622,7 +1606,7 @@ def test_final_failure_ownership_reread_persists_unknown_before_terminal(
     execution = _execution(tmp_path, PredictMeasure, {"structure": [structure(0)]})
     runner = _IdentifiedFailureRunner(execution.tracker.committer)
     execution.runner = runner
-    original = execution._dispatch
+    original = execution._dispatch_and_collect
 
     def dispatch(
         assignments: Sequence[AdmittedAssignment], software: AssignmentSoftware
@@ -1639,9 +1623,9 @@ def test_final_failure_ownership_reread_persists_unknown_before_terminal(
             runner.owners[0].state = OwnershipState.UNKNOWN
         return failures
 
-    monkeypatch.setattr(execution, "_dispatch", dispatch)
+    monkeypatch.setattr(execution, "_dispatch_and_collect", dispatch)
     with ThreadPoolExecutor() as pool:
-        future = execution.submit(pool)
+        future = RunSteps().submit(execution, pool)
         deadline = time.monotonic() + 20
         while not execution._observed_failures and time.monotonic() < deadline:
             time.sleep(0.01)

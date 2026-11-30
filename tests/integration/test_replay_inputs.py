@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fixtures.pipeline_store import pipeline_store
 
 from artisan.operations.curator import Merge
 from artisan.operations.examples import CsvPair, DataGenerator, FileGenerator
@@ -30,7 +31,7 @@ def test_replay_keeps_unequal_independent_curator_streams(tmp_path: Path) -> Non
     with _manager(tmp_path) as manager:
         generated = manager.run(DataGenerator, params={"count": 3, "seed": 38})
         assert generated.status is StepStatus.SUCCEEDED, generated.error
-        reader = RetainedReader(manager.committer)
+        reader = RetainedReader(pipeline_store(manager))
         generated_source = _scientific_source(manager, generated.step_run_id)
         ids = [
             item.artifact.artifact_id
@@ -42,7 +43,7 @@ def test_replay_keeps_unequal_independent_curator_streams(tmp_path: Path) -> Non
         sources = [
             item.source
             for item in read_retained_execution_membership(
-                manager.committer, pipeline_run_id=manager.config.pipeline_run_id
+                pipeline_store(manager), pipeline_run_id=manager.config.pipeline_run_id
             )
             if item.state.step_run_id == step.step_run_id
         ]
@@ -51,12 +52,12 @@ def test_replay_keeps_unequal_independent_curator_streams(tmp_path: Path) -> Non
         assert isinstance(source, CuratorExecutionSource)
     result = replay_execution(
         source.execution_record["execution_run_id"],
-        delta_root=manager.committer.delta_root,
+        delta_root=manager.config.delta_root,
         operation=Merge,
         working_root=tmp_path / "debug",
     )
     assert result.step_result.status is StepStatus.SUCCEEDED, result.step_result.error
-    diagnostic = read_execution_source(manager.committer, result.execution_run_id)
+    diagnostic = read_execution_source(pipeline_store(manager), result.execution_run_id)
     assert isinstance(diagnostic, CuratorExecutionSource)
     assert diagnostic.admission.inputs == source.admission.inputs
     assert {
@@ -82,19 +83,19 @@ def test_replay_keeps_paired_inputs_in_one_scientific_unit(tmp_path: Path) -> No
         source = _scientific_source(manager, step.step_run_id)
     result = replay_execution(
         source.plan.receipt.delivery.delivery_id,
-        delta_root=manager.committer.delta_root,
+        delta_root=manager.config.delta_root,
         operation=CsvPair,
         working_root=tmp_path / "debug",
     )
     assert result.step_result.status is StepStatus.SUCCEEDED, result.step_result.error
-    diagnostic = read_execution_source(manager.committer, result.execution_run_id)
+    diagnostic = read_execution_source(pipeline_store(manager), result.execution_run_id)
     assert isinstance(diagnostic, ScientificExecutionSource)
     assert diagnostic.admission.recipe == source.admission.recipe
     for role in ("left", "right"):
         assert _input_ids(diagnostic.admission.boundary, role) == _input_ids(
             source.admission.boundary, role
         )
-    reader = RetainedReader(manager.committer)
+    reader = RetainedReader(pipeline_store(manager))
     assert [
         item.artifact.artifact_id
         for item in reader.read(diagnostic.plan.receipt).output("pair")
@@ -145,10 +146,10 @@ def test_replay_preserves_cloud_files_binding_and_separate_staging(
     assert all(
         env["fs"].cat_file(path) == content for path, content in original.items()
     )
-    diagnostic = read_execution_source(manager.committer, result.execution_run_id)
+    diagnostic = read_execution_source(pipeline_store(manager), result.execution_run_id)
     assert isinstance(diagnostic, ScientificExecutionSource)
     assert env["fs"].isfile(diagnostic.plan.receipt.seal_uri)
-    reader = RetainedReader(manager.committer)
+    reader = RetainedReader(pipeline_store(manager))
     assert [
         item.artifact.artifact_id
         for item in reader.read(diagnostic.plan.receipt).output("files")

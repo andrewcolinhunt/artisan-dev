@@ -35,6 +35,7 @@ from artisan.storage.core.execution_source import (
     read_execution_source,
 )
 from artisan.storage.core.retained_reader import RetainedReader
+from artisan.storage.io.retained_store import open_configured_store
 from artisan.visualization.inspect import inspect_failures
 
 
@@ -79,6 +80,9 @@ def qualify(root: Path, runner: LocalRunner) -> dict[str, object]:
         working_root=str(root / "working"),
         default_step_runner=runner,
     ) as pipeline:
+        store = open_configured_store(
+            pipeline.config.delta_root, files_root=pipeline.config.files_root
+        )
         generated = pipeline.run(DataGenerator, params={"count": 1, "rows_per_file": 4})
         assert generated.status == StepStatus.SUCCEEDED, generated.error
         configs = pipeline.run(
@@ -98,23 +102,21 @@ def qualify(root: Path, runner: LocalRunner) -> dict[str, object]:
         selected = [
             item.source
             for item in read_retained_execution_membership(
-                pipeline.committer, pipeline_run_id=pipeline.config.pipeline_run_id
+                store, pipeline_run_id=pipeline.config.pipeline_run_id
             )
             if item.state.step_run_id == transformed.step_run_id
         ]
         assert len(selected) == 1
         source = selected[0]
         assert isinstance(source, ScientificExecutionSource)
-        source_outputs = read_current_step_outputs(
-            pipeline.committer, transformed.step_run_id
-        )
-        original_state = pipeline.tracker.current_state(transformed.step_run_id)
+        source_outputs = read_current_step_outputs(store, transformed.step_run_id)
+        original_state = pipeline.get_step(transformed.step_number)
         assert source.admission.attempt.software_cacheable
     assert pipeline.ownership_state() == OwnershipState.CLOSED
     original = read_delivery_diagnostics(
         source.plan.receipt.delivery,
-        delta_root=pipeline.committer.delta_root,
-        fs=pipeline.committer.fs,
+        delta_root=store.delta_root,
+        fs=store.fs,
         expected_seal_digest=source.plan.receipt.seal_digest,
     )
     assert original is not None
@@ -129,8 +131,8 @@ def qualify(root: Path, runner: LocalRunner) -> dict[str, object]:
     replay = replay_execution(
         source.plan.receipt.delivery.delivery_id,
         operation=DataTransformerScript,
-        delta_root=pipeline.committer.delta_root,
-        files_root=pipeline.committer.files_root,
+        delta_root=store.delta_root,
+        files_root=store.files_root,
         step_runner=runner,
         working_root=root / "replay-working",
         staging_root=str(root / "replay-staging"),
@@ -139,10 +141,10 @@ def qualify(root: Path, runner: LocalRunner) -> dict[str, object]:
     assert replay.diagnostic_status == "complete", replay.diagnostic_errors
     assert replay.execution_run_id
     assert replay.execution_run_id != source.plan.receipt.delivery.delivery_id
-    replayed = read_execution_source(pipeline.committer, replay.execution_run_id)
+    replayed = read_execution_source(store, replay.execution_run_id)
     assert isinstance(replayed, ScientificExecutionSource)
     _assert_replay_inputs(source.admission, replayed.admission)
-    reader = RetainedReader(pipeline.committer)
+    reader = RetainedReader(store)
     assert [
         item.artifact.artifact_id
         for item in reader.read(replayed.plan.receipt).output("dataset")
@@ -150,15 +152,12 @@ def qualify(root: Path, runner: LocalRunner) -> dict[str, object]:
         item.artifact.artifact_id
         for item in reader.read(source.plan.receipt).output("dataset")
     ]
-    assert pipeline.tracker.current_state(transformed.step_run_id) == original_state
-    assert (
-        read_current_step_outputs(pipeline.committer, transformed.step_run_id)
-        == source_outputs
-    )
+    assert pipeline.get_step(transformed.step_number) == original_state
+    assert read_current_step_outputs(store, transformed.step_run_id) == source_outputs
     observed = read_delivery_diagnostics(
         replayed.plan.receipt.delivery,
-        delta_root=pipeline.committer.delta_root,
-        fs=pipeline.committer.fs,
+        delta_root=store.delta_root,
+        fs=store.fs,
         expected_seal_digest=replayed.plan.receipt.seal_digest,
     )
     assert observed is not None
@@ -194,6 +193,9 @@ def qualify_failed_command(root: Path, runner: LocalRunner) -> dict[str, object]
         working_root=str(root / "working"),
         default_step_runner=runner,
     ) as pipeline:
+        store = open_configured_store(
+            pipeline.config.delta_root, files_root=pipeline.config.files_root
+        )
         ingested = pipeline.run(IngestCSV, inputs=[str(source_file)])
         assert ingested.status == StepStatus.SUCCEEDED, ingested.error
         configs = pipeline.run(
@@ -213,7 +215,7 @@ def qualify_failed_command(root: Path, runner: LocalRunner) -> dict[str, object]
         selected = [
             item.source
             for item in read_retained_execution_membership(
-                pipeline.committer, pipeline_run_id=pipeline.config.pipeline_run_id
+                store, pipeline_run_id=pipeline.config.pipeline_run_id
             )
             if item.state.step_run_id == failed.step_run_id
         ]
@@ -222,10 +224,10 @@ def qualify_failed_command(root: Path, runner: LocalRunner) -> dict[str, object]
         assert isinstance(source, FailedScientificExecutionSource)
         delivery = source.unit.failed_delivery
         assert delivery is not None
-        original_state = pipeline.tracker.current_state(failed.step_run_id)
+        original_state = pipeline.get_step(failed.step_number)
     assert pipeline.ownership_state() == OwnershipState.CLOSED
     diagnostic = read_delivery_diagnostics(
-        delivery, delta_root=pipeline.committer.delta_root, fs=pipeline.committer.fs
+        delivery, delta_root=store.delta_root, fs=store.fs
     )
     assert diagnostic is not None
     assert diagnostic.cleanup == "closed"
@@ -240,8 +242,8 @@ def qualify_failed_command(root: Path, runner: LocalRunner) -> dict[str, object]
     assert commands[0].outcome == "failed"
     assert commands[0].returncode not in (None, 0)
     failures = inspect_failures(
-        pipeline.committer.delta_root,
-        files_root=pipeline.committer.files_root,
+        store.delta_root,
+        files_root=store.files_root,
         pipeline_run_id=pipeline.config.pipeline_run_id,
     ).to_dicts()
     assert len(failures) == 1
@@ -256,8 +258,8 @@ def qualify_failed_command(root: Path, runner: LocalRunner) -> dict[str, object]
     replay = replay_execution(
         delivery.delivery_id,
         operation=DataTransformerScript,
-        delta_root=pipeline.committer.delta_root,
-        files_root=pipeline.committer.files_root,
+        delta_root=store.delta_root,
+        files_root=store.files_root,
         step_runner=runner,
         working_root=root / "replay-working",
         staging_root=str(root / "replay-staging"),
@@ -266,11 +268,11 @@ def qualify_failed_command(root: Path, runner: LocalRunner) -> dict[str, object]
     assert replay.diagnostic_status == "complete", replay.diagnostic_errors
     assert replay.execution_run_id
     assert replay.execution_run_id != delivery.delivery_id
-    replayed = read_execution_source(pipeline.committer, replay.execution_run_id)
+    replayed = read_execution_source(store, replay.execution_run_id)
     assert isinstance(replayed, FailedScientificExecutionSource)
     _assert_replay_inputs(source.admission, replayed.admission)
-    assert pipeline.tracker.current_state(failed.step_run_id) == original_state
-    assert read_current_step_outputs(pipeline.committer, failed.step_run_id) == ()
+    assert pipeline.get_step(failed.step_number) == original_state
+    assert read_current_step_outputs(store, failed.step_run_id) == ()
     return {
         "source_delivery": delivery.model_dump(mode="json"),
         "source_diagnostics": diagnostic.model_dump(mode="json"),

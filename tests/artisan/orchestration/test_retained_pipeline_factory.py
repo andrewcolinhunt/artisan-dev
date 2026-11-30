@@ -12,6 +12,7 @@ import polars as pl
 import pytest
 from fixtures.composition_operations import PredictMeasure, Transform, structure
 from fixtures.curator_cache import MeasureCSV
+from fixtures.pipeline_store import pipeline_store, pipeline_tracker, recorded_step
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.errors import (
@@ -75,10 +76,9 @@ def _resume(pipeline: PipelineManager, **overrides: Any) -> PipelineManager:
 
 
 def _skip(pipeline: PipelineManager) -> StepStartRecord:
-    assert (
-        pipeline.run(Transform, inputs={"structure": []}).status == StepStatus.SKIPPED
-    )
-    return pipeline.executions[-1].record
+    result = pipeline.run(Transform, inputs={"structure": []})
+    assert result.status == StepStatus.SKIPPED
+    return recorded_step(pipeline, result.step_run_id)
 
 
 def _append_skipped(
@@ -94,7 +94,7 @@ def test_create_resume_science_curator_and_downstream_refs_use_existing_controll
     tmp_path: Path,
 ) -> None:
     with _create(tmp_path, preserve_working=True, preserve_staging=True) as pipeline:
-        runner = NativePipelineRunner(pipeline.committer)
+        runner = NativePipelineRunner(pipeline_store(pipeline))
         source = pipeline.run(
             PredictMeasure, inputs={"structure": [structure(0)]}, step_runner=runner
         )
@@ -103,25 +103,31 @@ def test_create_resume_science_curator_and_downstream_refs_use_existing_controll
         ).result()
         assert source.status == selected.status == StepStatus.SUCCEEDED
         assert runner.curator_launches == 1
-        assert pipeline.dispatch.preserve_working
-        assert pipeline.dispatch.preserve_staging
-        original = read_current_step_outputs(pipeline.committer, source.step_run_id)
+        assert pipeline.config.preserve_working
+        assert pipeline.config.preserve_staging
+        original = read_current_step_outputs(
+            pipeline_store(pipeline), source.step_run_id
+        )
 
     with _resume(pipeline, name="display-name") as resumed:
         assert resumed.config.name == "display-name"
         assert type(resumed.runner) is LocalRunner
-        assert resumed._step_run_ids == {0: source.step_run_id, 1: selected.step_run_id}
+        assert [item.step_run_id for item in resumed] == [
+            source.step_run_id,
+            selected.step_run_id,
+        ]
         assert (
-            read_current_step_outputs(resumed.committer, source.step_run_id) == original
+            read_current_step_outputs(pipeline_store(resumed), source.step_run_id)
+            == original
         )
         result = resumed.run(
             MeasureCSV,
             inputs={"source": selected.output("merged")},
-            step_runner=NativePipelineRunner(resumed.committer),
+            step_runner=NativePipelineRunner(pipeline_store(resumed)),
         )
         assert result.status == StepStatus.SUCCEEDED
         assert result.step_number == 2
-        for state in resumed.tracker.load_current_states(
+        for state in pipeline_tracker(resumed).load_current_states(
             resumed.config.pipeline_run_id
         ):
             options = json.loads(state.compute_options_json)
@@ -176,7 +182,7 @@ def test_bare_local_reconstruction_never_prepares_or_resolves_software(
         _skip(pipeline)
     with _resume(pipeline, recover_staging=False) as resumed:
         assert type(resumed.runner) is LocalRunner
-        assert resumed._next_step == 1
+        assert resumed.current_step == 1
     with _resume(pipeline, default_step_runner="local", recover_staging=False):
         pass
 
@@ -285,10 +291,10 @@ def test_hidden_historical_defaults_reject_before_recovery(
         record = _skip(pipeline)
         options = {**json.loads(record.compute_options_json), **change}
         _append_skipped(
-            pipeline.tracker,
+            pipeline_tracker(pipeline),
             record.model_copy(update={"compute_options_json": json.dumps(options)}),
         )
-        _append_skipped(pipeline.tracker, record)
+        _append_skipped(pipeline_tracker(pipeline), record)
 
     def forbidden(*args: object, **kwargs: object) -> None:
         pytest.fail("Invalid historical defaults reached recovery or a new pool")
@@ -299,17 +305,16 @@ def test_hidden_historical_defaults_reject_before_recovery(
         _resume(pipeline)
 
 
-@pytest.mark.parametrize("entry", ["resume", "constructor"])
 def test_completed_defaults_require_exact_terminal_effect_before_reconstruction(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with _create(tmp_path) as pipeline:
-        pipeline.run(
+        result = pipeline.run(
             PredictMeasure,
             inputs={"structure": [structure(0)]},
-            step_runner=NativePipelineRunner(pipeline.committer),
+            step_runner=NativePipelineRunner(pipeline_store(pipeline)),
         )
-        record = pipeline.executions[0].record
+        record = recorded_step(pipeline, result.step_run_id)
     options = json.loads(record.compute_options_json)
     changed = json.dumps({**options, "pipeline_name": "forged-coherent-name"})
     path = f"{pipeline.config.delta_root}/orchestration/steps"
@@ -323,14 +328,7 @@ def test_completed_defaults_require_exact_terminal_effect_before_reconstruction(
     monkeypatch.setattr(module, "recover_pipeline_results", forbidden)
     monkeypatch.setattr(module, "ThreadPoolExecutor", forbidden)
     with pytest.raises(StoreIntegrityError):
-        if entry == "resume":
-            _resume(pipeline)
-        else:
-            PipelineManager(
-                pipeline.committer,
-                pipeline.dispatch,
-                pipeline_run_id=pipeline.config.pipeline_run_id,
-            )
+        _resume(pipeline)
 
 
 def test_authorized_application_bootstrap_precedes_schema_open_and_never_uses_stored_names(
@@ -356,7 +354,7 @@ def test_authorized_application_bootstrap_precedes_schema_open_and_never_uses_st
         options = json.loads(record.compute_options_json)
         assert options["application_modules"] == ["math", "json"]
         _append_skipped(
-            pipeline.tracker,
+            pipeline_tracker(pipeline),
             record.model_copy(
                 update={
                     "compute_options_json": json.dumps(
@@ -365,7 +363,7 @@ def test_authorized_application_bootstrap_precedes_schema_open_and_never_uses_st
                 }
             ),
         )
-        _append_skipped(pipeline.tracker, record)
+        _append_skipped(pipeline_tracker(pipeline), record)
     with pytest.raises(ApplicationRegistrationError, match="Authorize"):
         _resume(pipeline, application_modules=("json",))
     assert observed == [("math", "json"), ("math", "json")]
@@ -378,16 +376,16 @@ def test_hidden_unresolved_attempt_blocks_resume_and_keeps_other_runs_untouched(
     with _create(tmp_path) as pipeline:
         record = _skip(pipeline)
         pending = record.model_copy(update={"step_run_id": uuid4().hex})
-        pipeline.tracker.create_attempt(pending)
+        pipeline_tracker(pipeline).create_attempt(pending)
         if unknown:
             for status in (CancellationStatus.REQUESTED, CancellationStatus.UNKNOWN):
-                pipeline.tracker.record_cancellation(
+                pipeline_tracker(pipeline).record_cancellation(
                     pending.step_run_id,
                     StepStatus.PENDING,
                     CancellationAcknowledgement(status),
                 )
-        latest = _append_skipped(pipeline.tracker, record)
-        other = RetainedStepTracker(pipeline.committer, "unrelated-run")
+        latest = _append_skipped(pipeline_tracker(pipeline), record)
+        other = RetainedStepTracker(pipeline_store(pipeline), "unrelated-run")
         unrelated = record.model_copy(update={"step_run_id": uuid4().hex})
         other.create_attempt(unrelated)
     with pytest.raises(
@@ -395,10 +393,12 @@ def test_hidden_unresolved_attempt_blocks_resume_and_keeps_other_runs_untouched(
     ):
         _resume(pipeline)
     assert (
-        pipeline.tracker.current_state(pending.step_run_id).status == StepStatus.PENDING
+        pipeline_tracker(pipeline).current_state(pending.step_run_id).status
+        == StepStatus.PENDING
     )
     assert (
-        pipeline.tracker.current_state(latest.step_run_id).status == StepStatus.SKIPPED
+        pipeline_tracker(pipeline).current_state(latest.step_run_id).status
+        == StepStatus.SKIPPED
     )
     assert other.current_state(unrelated.step_run_id).status == StepStatus.PENDING
 
@@ -407,7 +407,7 @@ def test_metadata_only_resume_does_not_hydrate_payloads_and_uses_latest_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with _create(tmp_path) as first:
-        runner = NativePipelineRunner(first.committer)
+        runner = NativePipelineRunner(pipeline_store(first))
         first.run(
             PredictMeasure, inputs={"structure": [structure(0)]}, step_runner=runner
         )
@@ -435,22 +435,26 @@ def test_resume_recovers_only_selected_terminal_without_reexecuting_science(
             raise ControllerInterrupted()
 
     pipeline = _create(tmp_path)
-    runner = NativePipelineRunner(pipeline.committer)
+    runner = NativePipelineRunner(pipeline_store(pipeline))
     with monkeypatch.context() as patch:
         patch.setattr(RetainedStepResults, "_checkpoint", interrupt)
+        future = pipeline.submit(
+            PredictMeasure, inputs={"structure": [structure(0)]}, step_runner=runner
+        )
         with pytest.raises(ControllerInterrupted):
-            pipeline.run(
-                PredictMeasure, inputs={"structure": [structure(0)]}, step_runner=runner
-            )
+            future.result()
     pipeline.close()
-    source = pipeline.executions[0].record.step_run_id
-    assert pipeline.tracker.current_state(source).status == StepStatus.RUNNING
+    source = future.output("structure").source.step_run_id
+    assert pipeline_tracker(pipeline).current_state(source).status == StepStatus.RUNNING
     with pytest.raises(PersistenceIntegrityError):
         _resume(pipeline, recover_staging=False)
     with _resume(pipeline) as resumed:
-        assert resumed.tracker.current_state(source).status == StepStatus.SUCCEEDED
-        assert resumed._step_run_ids == {0: source}
-        assert read_current_step_outputs(resumed.committer, source)
+        assert (
+            pipeline_tracker(resumed).current_state(source).status
+            == StepStatus.SUCCEEDED
+        )
+        assert resumed[0].step_run_id == source
+        assert read_current_step_outputs(pipeline_store(resumed), source)
     assert runner.resolutions == 1
 
 
@@ -461,7 +465,7 @@ def test_empty_store_and_missing_registered_table_do_not_trigger_resume_initiali
         pass
     with pytest.raises(ValueError, match="No step attempts"):
         _resume(pipeline)
-    pipeline.committer.fs.rm(
+    pipeline_store(pipeline).fs.rm(
         f"{pipeline.config.delta_root}/orchestration/steps", recursive=True
     )
 

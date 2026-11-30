@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
+from fixtures.pipeline_store import pipeline_tracker, recorded_step
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.operations.examples import DataGenerator
@@ -52,16 +54,23 @@ def test_mapping_and_typed_patches_match_admission_and_reuse(
             working_root=str(tmp_path / "working"),
             default_step_runner=runner,
         ) as pipeline:
-            result = pipeline.run(
+            future = pipeline.submit(
                 DataGenerator, params={"count": 1}, **{keyword: patch}
             )
+            result = future.result()
             assert result.status == StepStatus.SUCCEEDED, result.error
-            admissions.append(pipeline.tracker.read_admission(result.step_run_id))
-            execution = pipeline.executions[-1]
-            configurations.append(getattr(execution, keyword).model_dump())
+            admissions.append(
+                pipeline_tracker(pipeline).read_admission(result.step_run_id)
+            )
+            options = json.loads(
+                recorded_step(pipeline, result.step_run_id).compute_options_json
+            )
+            configurations.append(
+                options["resources" if keyword == "runner_resources" else "execution"]
+            )
             if index:
                 assert result.disposition == StepDisposition.CACHE_HIT
-                assert execution.handles == ()
+                assert future.dispatched_attempts() == ()
     assert admissions[0].recipe == admissions[1].recipe
     assert admissions[0].software_digest == admissions[1].software_digest
     assert configurations[0] == configurations[1]

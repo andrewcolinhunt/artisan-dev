@@ -28,6 +28,7 @@ from artisan.orchestration.runner_api import (
     SealedDelivery,
 )
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
+from artisan.storage.io.retained_store import open_configured_store
 
 
 class RedeliveryRunner(ControlledRunner):
@@ -125,7 +126,7 @@ def redelivery(
         skip_cache=True,
     )
     assert result.status == StepStatus.SUCCEEDED, result.error
-    first = pipeline.executions[-1].handles
+    first = repeated.handles
     original = []
     for handle in first:
         receipt = handle.result()
@@ -133,19 +134,23 @@ def redelivery(
         original.append(receipt)
     second = [handle.result() for handle in repeated.redelivered]
     assert len(original) == len(second) == 2
+    config = pipeline.config
+    committer = open_configured_store(
+        config.delta_root, files_root=config.files_root, storage=config.storage
+    )
     before = metrics(pipeline, result.step_number)
     for selected, duplicate in zip(original, second, strict=True):
         assert selected.delivery.attempt == duplicate.delivery.attempt
         assert selected.delivery.delivery_id != duplicate.delivery.delivery_id
         assert selected.seal_uri != duplicate.seal_uri
         try:
-            pipeline.committer.accept(duplicate)
+            committer.accept(duplicate)
         except StoreIntegrityError:
             pass
         else:
             message = "A second delivery replaced the original accepted winner"
             raise AssertionError(message)
-        assert pipeline.committer.journal.require_winner(selected).receipt == selected
+        assert committer.journal.require_winner(selected).receipt == selected
     assert metrics(pipeline, result.step_number) == before
     return {
         "status": result.status.value,

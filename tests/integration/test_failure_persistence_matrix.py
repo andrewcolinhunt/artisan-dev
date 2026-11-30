@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from fixtures.pipeline_store import pipeline_store
 
 pytestmark = pytest.mark.integration
 
@@ -172,19 +173,20 @@ def test_unqualified_command_exit_does_not_claim_scientific_failure(
     from artisan.schemas.execution.worker_ownership import OwnershipState
 
     with _pipeline(pipeline_env, FailurePolicy.CONTINUE) as pipeline:
-        result = pipeline.run(failure_ops.FailCommand)
+        future = pipeline.submit(failure_ops.FailCommand)
+        result = future.result()
     assert result.status is StepStatus.FAILED
     assert "Command failed with exit code 1" in (result.error or "")
     assert pipeline.ownership_state() is OwnershipState.CLOSED
     assert (
         read_retained_execution_membership(
-            pipeline.committer, pipeline_run_id=pipeline.config.pipeline_run_id
+            pipeline_store(pipeline), pipeline_run_id=pipeline.config.pipeline_run_id
         )
         == ()
     )
     assert inspect_failures(pipeline_env["delta_root"]).is_empty()
-    handle = pipeline.executions[0].handles[0]
-    decision = pipeline.committer.journal.state(handle.attempt.assignment)
+    (attempt,) = future.dispatched_attempts()
+    decision = pipeline_store(pipeline).journal.state(attempt.assignment)
     assert decision is not None
     assert decision.cancelled
     assert decision.winner is None

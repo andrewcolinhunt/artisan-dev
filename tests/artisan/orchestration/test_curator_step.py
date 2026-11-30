@@ -16,11 +16,17 @@ from artisan.execution.assignment_transport import AssignmentDispatch
 from artisan.execution.curator_worker import AdmittedCurator
 from artisan.execution.recording.parquet_writer import StagingResult
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.orchestration.engine import retained_curator_executor
-from artisan.orchestration.engine.retained_curator import CuratorResults
-from artisan.orchestration.engine.retained_curator_executor import (
-    RetainedCuratorExecution,
+from artisan.orchestration import _curator_step
+from artisan.orchestration._curator_step import (
+    CuratorStep,
 )
+from artisan.orchestration._step_queue import RunSteps
+from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
+from artisan.orchestration.engine.pipeline_submission import (
+    SubmittedStep,
+    freeze_submission,
+)
+from artisan.orchestration.engine.retained_curator import CuratorResults
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.runners.assignment import AssignmentSoftware
 from artisan.orchestration.runners.curator import CuratorLaunchError
@@ -35,11 +41,11 @@ from artisan.schemas.orchestration.step_lifecycle import (
     StepDisposition,
     StepStatus,
 )
-from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.storage.io.curator_admission import read_curator_admission
 from artisan.storage.io.curator_plan import read_curator_plan
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_store import create_retained_store
 
 
 @dataclass
@@ -160,13 +166,13 @@ def _execution(
     runner: _Runner | None = None,
     number: int = 0,
     preserve_staging: bool = False,
-) -> RetainedCuratorExecution:
+) -> CuratorStep:
     storage = StorageConfig()
     committer = (
         runner.committer
         if runner is not None
-        else open_committer(
-            str(root / "store"), storage.filesystem(), storage, initialize=True
+        else create_retained_store(
+            str(root / "store"), str(root / "store" / "files"), fs=storage.filesystem()
         )
     )
     tracker = RetainedStepTracker(committer, "synthetic-pipeline")
@@ -183,10 +189,13 @@ def _execution(
         output_roles_json="[]",
         output_types_json="{}",
     )
-    execution = RetainedCuratorExecution(
+    return CuratorStep(
         record,
         operation=operation,
-        resolve_inputs=dict,
+        source=SubmittedStep(
+            freeze_submission(type(operation)),
+            normalize_pipeline_inputs(None, store_identity=committer.store_identity),
+        ),
         tracker=tracker,
         runner=runner or _Runner(committer),
         dispatch=AssignmentDispatch(
@@ -199,8 +208,6 @@ def _execution(
         ),
         runner_resources=RunnerResources(),
     )
-    execution.results.initialize()
-    return execution
 
 
 @pytest.mark.parametrize("empty", [False, True])
@@ -214,7 +221,7 @@ def test_closed_result_comes_from_seal_and_cache_keeps_original_producers(
     assert isinstance(runner, _Runner)
     runner.lie = True
     with ThreadPoolExecutor() as pool:
-        result = first.run(pool)
+        result = RunSteps().submit(first, pool).result()
         assert result.status == StepStatus.SUCCEEDED, result.error
         assert result.output_types == ({} if empty else {"found": "csv"})
         assert result.metadata == {"authored": {"selected": "original-source"}}
@@ -226,7 +233,7 @@ def test_closed_result_comes_from_seal_and_cache_keeps_original_producers(
             number=1,
             preserve_staging=preserve,
         )
-        cached = second.run(pool)
+        cached = RunSteps().submit(second, pool).result()
     assert cached.disposition == StepDisposition.CACHE_HIT, cached.error
     assert cached.output_types == result.output_types
     assert runner.count == 1
@@ -264,7 +271,7 @@ def test_sealed_science_failure_cannot_be_changed_by_transport(tmp_path: Path) -
     assert isinstance(execution.runner, _Runner)
     execution.runner.lie = True
     with ThreadPoolExecutor() as pool:
-        result = execution.run(pool)
+        result = RunSteps().submit(execution, pool).result()
     assert result.status == StepStatus.FAILED
     assert result.failed_count == 1
     assert "synthetic science failure" in result.error
@@ -278,10 +285,12 @@ def test_sealed_science_failure_cannot_be_changed_by_transport(tmp_path: Path) -
     assert not result.output_roles
 
 
-def test_pending_owner_exists_before_resolution_failure(tmp_path: Path) -> None:
+def test_pending_owner_exists_before_resolution_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     execution = _execution(tmp_path)
 
-    def fail() -> dict[str, list[str]]:
+    def fail(*args, **kwargs) -> dict[str, list[str]]:
         assert (
             execution.tracker.current_state(execution.record.step_run_id).status
             == StepStatus.PENDING
@@ -289,9 +298,9 @@ def test_pending_owner_exists_before_resolution_failure(tmp_path: Path) -> None:
         message = "synthetic input failure"
         raise ValueError(message)
 
-    execution.resolve_inputs = fail
+    monkeypatch.setattr(_curator_step, "resolve_curator_inputs", fail)
     with ThreadPoolExecutor() as pool:
-        result = execution.run(pool)
+        result = RunSteps().submit(execution, pool).result()
     assert result.status == StepStatus.FAILED
     assert result.error == "synthetic input failure"
     assert execution.handles == ()
@@ -299,18 +308,19 @@ def test_pending_owner_exists_before_resolution_failure(tmp_path: Path) -> None:
 
 def test_cancel_during_input_resolution_prevents_admission_and_launch(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     execution = _execution(tmp_path)
     entered, release = threading.Event(), threading.Event()
 
-    def resolve() -> dict[str, list[str]]:
+    def resolve(*args, **kwargs) -> dict[str, list[str]]:
         entered.set()
         assert release.wait(10)
         return {}
 
-    execution.resolve_inputs = resolve
+    monkeypatch.setattr(_curator_step, "resolve_curator_inputs", resolve)
     with ThreadPoolExecutor() as pool:
-        future = execution.submit(pool)
+        future = RunSteps().submit(execution, pool)
         try:
             assert entered.wait(10)
             assert execution.cancel().status == CancellationStatus.REQUESTED
@@ -329,7 +339,7 @@ def test_result_is_not_published_until_shared_worker_closes(tmp_path: Path) -> N
     assert isinstance(runner, _Runner)
     runner.owner.state = OwnershipState.PENDING
     with ThreadPoolExecutor() as pool:
-        future = execution.submit(pool)
+        future = RunSteps().submit(execution, pool)
         try:
             assert runner.launched.wait(10)
             assert (
@@ -352,7 +362,7 @@ def test_unknown_startup_retains_zero_handle_owner_and_never_claims_cancelled(
     runner.partial_start = True
     runner.owner.state = OwnershipState.UNKNOWN
     with ThreadPoolExecutor() as pool:
-        result = execution.run(pool)
+        result = RunSteps().submit(execution, pool).result()
     assert result.status == StepStatus.FAILED
     assert result.cancellation_status == CancellationStatus.UNKNOWN
     assert execution.worker_owners == (runner.owner,)
@@ -366,7 +376,7 @@ def test_unknown_startup_retains_zero_handle_owner_and_never_claims_cancelled(
 def test_resolution_failure_retains_probe_without_admitting_curator(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, closure: OwnershipState
 ) -> None:
-    monkeypatch.setattr(retained_curator_executor, "CLEANUP_SECONDS", 0.01)
+    monkeypatch.setattr(_curator_step, "CLEANUP_SECONDS", 0.01)
     execution = _execution(tmp_path)
     runner = execution.runner
     assert isinstance(runner, _Runner)
@@ -388,7 +398,7 @@ def test_resolution_failure_retains_probe_without_admitting_curator(
 
     monkeypatch.setattr(runner, "resolve_curator", fail_resolution)
     with ThreadPoolExecutor() as pool:
-        result = execution.run(pool)
+        result = RunSteps().submit(execution, pool).result()
     assert result.status == StepStatus.FAILED
     assert execution.worker_owners == (runner.owner,)
     assert runner.owner.closes > 0
@@ -411,7 +421,7 @@ def test_foreign_handle_is_retained_but_cannot_publish_outputs(tmp_path: Path) -
     assert isinstance(execution.runner, _Runner)
     execution.runner.foreign = True
     with ThreadPoolExecutor() as pool:
-        result = execution.run(pool)
+        result = RunSteps().submit(execution, pool).result()
     assert result.status == StepStatus.FAILED
     assert "another curator admission" in result.error
     assert len(execution.handles) == 1
@@ -437,7 +447,7 @@ def test_provider_ownership_poll_failure_finishes_with_unknown_owner(
 
     monkeypatch.setattr(execution.runner.owner, "ownership_state", fail)
     with ThreadPoolExecutor() as pool:
-        result = execution.run(pool)
+        result = RunSteps().submit(execution, pool).result()
     assert result.status == StepStatus.FAILED
     assert result.cancellation_status == CancellationStatus.UNKNOWN
     assert execution.ownership_state() == OwnershipState.UNKNOWN
@@ -459,25 +469,9 @@ def test_selected_plan_recovers_after_publication_failure_without_rerun(
 
     execution.results.checkpoint = checkpoint
     with ThreadPoolExecutor() as pool:
-        result = execution.run(pool)
+        result = RunSteps().submit(execution, pool).result()
     assert failed
     assert result.status == StepStatus.SUCCEEDED, result.error
     assert result.disposition == StepDisposition.EXECUTED
     assert isinstance(execution.runner, _Runner)
     assert execution.runner.count == 1
-
-
-def test_preflight_cannot_return_another_owners_skipped_result(tmp_path: Path) -> None:
-    execution = _execution(tmp_path)
-    execution.before_resolve = lambda: StepResult(
-        step_run_id="f" * 32,
-        step_number=0,
-        step_name="foreign",
-        status=StepStatus.SKIPPED,
-    )
-    with ThreadPoolExecutor() as pool:
-        result = execution.run(pool)
-    assert result.status == StepStatus.FAILED
-    assert "Pre-work skip differs" in (result.error or "")
-    assert result.step_run_id == execution.record.step_run_id
-    assert not execution.handles

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import ClassVar
 
 import polars as pl
+from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 from pydantic import BaseModel, Field
 
@@ -72,17 +73,21 @@ def _create(root: Path) -> PipelineManager:
 def test_run_writes_exact_pending_running_terminal_history(tmp_path: Path) -> None:
     with _create(tmp_path) as pipeline:
         result = pipeline.run(
-            RepeatableSource, step_runner=NativePipelineRunner(pipeline.committer)
+            RepeatableSource, step_runner=NativePipelineRunner(pipeline_store(pipeline))
         )
         assert result.status == StepStatus.SUCCEEDED, result.error
-        persisted = pipeline.tracker.current_state(result.step_run_id).to_step_result()
+        persisted = (
+            pipeline_tracker(pipeline)
+            .current_state(result.step_run_id)
+            .to_step_result()
+        )
         assert persisted.model_dump() == result.model_dump()
         reference = result.output("data")
-        assert reference.source.store == pipeline.committer.store_identity
+        assert reference.source.store == pipeline_store(pipeline).store_identity
         assert reference.source.step_run_id == result.step_run_id
         assert (
             len(
-                read_current_step_outputs(pipeline.committer, result.step_run_id)[
+                read_current_step_outputs(pipeline_store(pipeline), result.step_run_id)[
                     0
                 ].occurrences
             )
@@ -98,20 +103,23 @@ def test_run_cache_hit_has_new_identity_and_original_accepted_outputs(
 ) -> None:
     with _create(tmp_path) as original:
         source = original.run(
-            RepeatableSource, step_runner=NativePipelineRunner(original.committer)
+            RepeatableSource, step_runner=NativePipelineRunner(pipeline_store(original))
         )
-        accepted = read_current_step_outputs(original.committer, source.step_run_id)
+        accepted = read_current_step_outputs(
+            pipeline_store(original), source.step_run_id
+        )
     with _create(tmp_path) as current:
-        runner = NativePipelineRunner(current.committer)
+        runner = NativePipelineRunner(pipeline_store(current))
         result = current.run(RepeatableSource, step_runner=runner)
         assert result.status == StepStatus.SUCCEEDED, result.error
         assert result.disposition == StepDisposition.CACHE_HIT
         assert runner.curator_launches == 0
         assert result.step_run_id != source.step_run_id
         assert (
-            read_current_step_outputs(current.committer, result.step_run_id) == accepted
+            read_current_step_outputs(pipeline_store(current), result.step_run_id)
+            == accepted
         )
-        state = current.tracker.current_state(result.step_run_id)
+        state = pipeline_tracker(current).current_state(result.step_run_id)
         assert state.to_step_result().model_dump() == result.model_dump()
         assert result.output("data").source.step_run_id == result.step_run_id
         options = json.loads(state.compute_options_json)
@@ -123,15 +131,17 @@ def test_same_content_from_changed_producer_does_not_reuse_curator_membership(
     tmp_path: Path,
 ) -> None:
     with _create(tmp_path) as first:
-        runner = NativePipelineRunner(first.committer)
+        runner = NativePipelineRunner(pipeline_store(first))
         source = first.run(RepeatableSource, step_runner=runner)
         selected = first.run(
             Merge, inputs={"source": source.output("data")}, step_runner=runner
         )
         assert selected.status == StepStatus.SUCCEEDED, selected.error
-        accepted = read_current_step_outputs(first.committer, selected.step_run_id)
+        accepted = read_current_step_outputs(
+            pipeline_store(first), selected.step_run_id
+        )
     with _create(tmp_path) as second:
-        runner = NativePipelineRunner(second.committer)
+        runner = NativePipelineRunner(pipeline_store(second))
         changed = second.run(RepeatableSource, params={"seed": 99}, step_runner=runner)
         assert changed.disposition == StepDisposition.EXECUTED
         assert runner.curator_launches == 1
@@ -141,7 +151,7 @@ def test_same_content_from_changed_producer_does_not_reuse_curator_membership(
         assert reused.status == StepStatus.SUCCEEDED, reused.error
         assert reused.disposition == StepDisposition.EXECUTED
         assert runner.curator_launches == 2
-        current = read_current_step_outputs(second.committer, reused.step_run_id)
+        current = read_current_step_outputs(pipeline_store(second), reused.step_run_id)
         assert [item.artifact.artifact_id for item in current[0].occurrences] == [
             item.artifact.artifact_id for item in accepted[0].occurrences
         ]
@@ -154,7 +164,7 @@ def test_same_content_from_changed_producer_does_not_reuse_curator_membership(
         assert exact_retry.disposition == StepDisposition.CACHE_HIT, exact_retry.error
         assert runner.curator_launches == 2
         assert (
-            read_current_step_outputs(second.committer, exact_retry.step_run_id)
+            read_current_step_outputs(pipeline_store(second), exact_retry.step_run_id)
             == current
         )
 
@@ -168,7 +178,7 @@ def test_pipeline_run_ids_are_generated_and_distinct(tmp_path: Path) -> None:
 def test_finalize_collects_pending_future_and_closes_ownership(tmp_path: Path) -> None:
     with _create(tmp_path) as pipeline:
         future = pipeline.submit(
-            RepeatableSource, step_runner=NativePipelineRunner(pipeline.committer)
+            RepeatableSource, step_runner=NativePipelineRunner(pipeline_store(pipeline))
         )
         summary = pipeline.finalize()
         assert future.result().status == StepStatus.SUCCEEDED

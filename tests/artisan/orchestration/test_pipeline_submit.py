@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from fixtures.composition_operations import Transform, coordinate, structure
+from fixtures.pipeline_store import pipeline_store
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.orchestration import PipelineManager, StepFuture
@@ -27,7 +28,7 @@ def pipeline(
         staging_root=str(tmp_path / "staging"),
         working_root=str(tmp_path / "work"),
     ) as manager:
-        runner = NativePipelineRunner(manager.committer)
+        runner = NativePipelineRunner(pipeline_store(manager))
         try:
             yield manager, runner
         finally:
@@ -47,8 +48,9 @@ def test_pending_future_exposes_output_and_timeout_before_completion(
     assert not future.done
     assert future.status == StepStatus.PENDING
     reference = future.output("structure")
-    assert reference.source.step_run_id == manager.executions[0].record.step_run_id
-    assert reference.source.store == manager.committer.store_identity
+    assert reference == manager.output(Transform.name, "structure")
+    assert future.dispatched_attempts() == ()
+    assert reference.source.store == pipeline_store(manager).store_identity
     assert reference.role == "structure"
     with pytest.raises(TimeoutError):
         future.result(timeout=0.01)
@@ -58,6 +60,9 @@ def test_pending_future_exposes_output_and_timeout_before_completion(
     assert future.done
     assert future.status == result.status == StepStatus.SUCCEEDED
     assert future.result() == result
+    assert reference.source.step_run_id == result.step_run_id
+    (attempt,) = future.dispatched_attempts()
+    assert attempt.assignment.step_run_id == result.step_run_id
 
 
 def test_downstream_submit_waits_without_blocking_the_caller(
@@ -74,11 +79,11 @@ def test_downstream_submit_waits_without_blocking_the_caller(
     )
     assert not first.done
     assert not second.done
-    assert len(manager.executions) == 2
+    assert manager.current_step == 2
     runner.release.set()
     result = second.result()
     assert first.status == result.status == StepStatus.SUCCEEDED, result.error
-    outputs = read_current_step_outputs(manager.committer, result.step_run_id)
+    outputs = read_current_step_outputs(pipeline_store(manager), result.step_run_id)
     assert coordinate(outputs[0].occurrences[0].artifact) == 2
 
 
@@ -120,7 +125,7 @@ def test_submit_scientific_failure_returns_failed_result(
     assert result.status == StepStatus.FAILED
     assert result.error is not None
     assert "synthetic submission failure" in result.error
-    assert not read_current_step_outputs(manager.committer, result.step_run_id)
+    assert not read_current_step_outputs(pipeline_store(manager), result.step_run_id)
 
 
 def test_submitted_cache_hit_preserves_original_outputs_without_launch(
@@ -132,11 +137,12 @@ def test_submitted_cache_hit_preserves_original_outputs_without_launch(
     launches = len(runner.packs)
     future = manager.submit(Transform, inputs=inputs, step_runner=runner)
     reused = future.result()
+    assert future.dispatched_attempts() == ()
     assert reused.status == StepStatus.SUCCEEDED
     assert reused.disposition == StepDisposition.CACHE_HIT
     assert reused.step_run_id != original.step_run_id
     assert future.done
     assert len(runner.packs) == launches
     assert read_current_step_outputs(
-        manager.committer, reused.step_run_id
-    ) == read_current_step_outputs(manager.committer, original.step_run_id)
+        pipeline_store(manager), reused.step_run_id
+    ) == read_current_step_outputs(pipeline_store(manager), original.step_run_id)

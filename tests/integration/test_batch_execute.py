@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import pytest
+from fixtures.pipeline_store import pipeline_store
 
 from artisan.operations.examples import DataGenerator, DataTransformer
 from artisan.orchestration import PipelineManager
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
+from artisan.orchestration.runner_api import (
+    AdmittedAssignment,
+    AssignmentDispatch,
+    AssignmentHandle,
+    AssignmentSoftware,
+)
 from artisan.orchestration.runners import LocalRunner
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
@@ -35,7 +44,7 @@ def test_scientific_partitions_preserve_output_membership(
             [
                 item.artifact.artifact_id
                 for role in read_current_step_outputs(
-                    pipeline.committer, result.step_run_id
+                    pipeline_store(pipeline), result.step_run_id
                 )
                 for item in role.occurrences
             ]
@@ -47,7 +56,27 @@ def test_scientific_partitions_preserve_output_membership(
     assert pipeline.ownership_state() == OwnershipState.CLOSED
 
 
-def test_pipeline_with_batched_transform(pipeline_env: dict[str, str]) -> None:
+def test_pipeline_with_batched_transform(
+    pipeline_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    packs: list[tuple[AssignmentHandle, ...]] = []
+
+    runner = LocalRunner()
+    launch = LocalRunner.launch
+
+    def record_launch(
+        self: LocalRunner,
+        assignments: Sequence[AdmittedAssignment],
+        *,
+        software: AssignmentSoftware,
+        dispatch: AssignmentDispatch,
+    ) -> tuple[AssignmentHandle, ...]:
+        handles = launch(self, assignments, software=software, dispatch=dispatch)
+        if self is runner:
+            packs.append(handles)
+        return handles
+
+    monkeypatch.setattr(LocalRunner, "launch", record_launch)
     with PipelineManager.create(
         "packed-transform", **pipeline_env, default_step_runner=LocalRunner()
     ) as pipeline:
@@ -56,17 +85,24 @@ def test_pipeline_with_batched_transform(pipeline_env: dict[str, str]) -> None:
             DataTransformer,
             inputs={"dataset": source.output("datasets")},
             params={"scale_factor": 0.5, "variants": 1},
+            step_runner=runner,
             batch_strategy={"artifacts_per_unit": 1, "units_per_worker": 2},
         )
         assert transformed.status == StepStatus.SUCCEEDED, transformed.error
         assert transformed.total_count == transformed.succeeded_count == 4
-        outputs = read_current_step_outputs(pipeline.committer, transformed.step_run_id)
+        outputs = read_current_step_outputs(
+            pipeline_store(pipeline), transformed.step_run_id
+        )
         assert sum(len(role.occurrences) for role in outputs) == 4
-        execution = pipeline.executions[-1]
-        assert len(execution.handles) == 4
-        assert len(execution.worker_owners) == 2
+        assert [len(pack) for pack in packs] == [2, 2]
+        owners = {
+            id(handle.worker_owner): handle.worker_owner
+            for pack in packs
+            for handle in pack
+        }
+        assert len(owners) == 2
         assert all(
             owner.ownership_state() == OwnershipState.CLOSED
-            for owner in execution.worker_owners
+            for owner in owners.values()
         )
     assert pipeline.ownership_state() == OwnershipState.CLOSED

@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
@@ -44,6 +44,17 @@ from artisan.schemas.operation_config.runner_resources import (
     merge_runner_resources,
 )
 from artisan.schemas.operation_config.tool_spec import ToolSpec
+
+if TYPE_CHECKING:
+    from artisan.orchestration.engine.pipeline_inputs import FrozenPipelineInputs
+
+
+@dataclass(frozen=True)
+class SubmittedStep:
+    """Detached caller settings and input references for a queued attempt."""
+
+    submission: PipelineSubmission
+    inputs: FrozenPipelineInputs
 
 
 @dataclass(frozen=True)
