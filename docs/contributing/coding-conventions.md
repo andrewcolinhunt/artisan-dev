@@ -6,13 +6,17 @@ for environment setup and pull requests.
 
 ## Naming and organization
 
-Use `snake_case` for files, directories, functions, and variables; `PascalCase`
-for classes; and `UPPER_SNAKE_CASE` for constants. Name directories after their
-responsibility, such as `execution/context` or `storage/cache`.
+Name each module for the work it owns. Keep a rule and the code that
+implements it together, including the small types and helpers a reader needs
+to understand it. For example, a change to cache eligibility should have one
+obvious home even when several callers check it. Start packages flat and add
+a subpackage when several modules share a responsibility, as in `storage/cache`.
 
-Keep models that form one contract together; otherwise, prefer one primary
-class per file. Start with a flat package and add a sub-package when several
-files share a responsibility. Avoid abstractions for a single caller.
+Use `snake_case` for files, directories, functions, and variables,
+`PascalCase` for classes, and `UPPER_SNAKE_CASE` for constants. Use the
+same term for a concept in code, tests, and documentation. Name a function
+for the action it takes or the value it returns. A caller should be able to
+tell whether a function reads, writes, or deletes an artifact.
 
 Place domain operations in their own downstream package. Framework operations
 belong under `operations/curator`, generic demonstration operations under
@@ -23,6 +27,30 @@ The [architecture overview](../concepts/architecture-overview.md) explains the
 layer boundaries. Keep dependencies flowing toward lower layers. A schema
 should not import an orchestrator, and a domain operation should not depend on
 framework storage or dispatch internals.
+
+## Source organization and readability
+
+Arrange a file so someone opening it can find the function or class that
+performs its main task. Group methods by the behavior they implement. Put
+private helpers near the functions or methods that use them. Keep a shared
+rule with the code responsible for it, even when several workflows use it.
+
+Write the main path at a consistent level of detail. In a workflow, a reader
+should be able to match each documented step to the code that performs it.
+In a calculation, use intermediate names that explain the quantities in the
+formula. Keep straightforward steps together. Extract a helper when its name
+explains enough that the reader can continue at the call site without opening
+it. A helper with one caller can serve that purpose.
+
+Pass the result of one step to the next explicitly. If a reader needs to know
+that a callback filled in a field before another function can use it, return
+the value and pass it as an argument when possible. Show decisions where
+their consequences matter. For example, input resolution can report empty
+inputs. The workflow that skips later work should show that decision.
+
+When reviewing a refactor, start at an ordinary caller. Can you find the
+entry point, follow the normal behavior, and point to the code you would
+change if one rule changed?
 
 ## Public imports
 
@@ -47,8 +75,6 @@ because it exists. Keep internal helpers private.
 
 - Use type annotations on function signatures and Google-style docstrings for
   public behavior.
-- Keep functions focused. Split them when doing so makes the responsibility
-  clearer, rather than to meet a strict line count.
 - Use comments to explain decisions that the code does not make apparent.
 - Validate inputs early and raise specific exceptions with useful context.
 - Remove obsolete code when changing an interface; do not add compatibility
@@ -167,6 +193,10 @@ another copy of its signature or complete parameter list in a guide. See
 Tests mirror source structure under `tests/artisan/`; pipeline integration tests
 live under `tests/integration/`. Use `test_<function>_<scenario>` names and cover
 observable behavior, edge cases, and relevant errors.
+
+For a refactor, verify the behavior existing callers rely on through the same
+entry points. Cover results, errors, and meaningful side effects such as files
+written. Those checks should still apply when private helpers move or disappear.
 
 Markers distinguish pipeline integration from resource requirements. The
 [development task list](../getting-started/using-pixi.md#dev-environment) describes
