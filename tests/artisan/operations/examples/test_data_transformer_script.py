@@ -12,7 +12,7 @@ from typing import Any
 from fixtures.commands import execute_command
 from fixtures.csv import make_csv
 
-from artisan.execution.invocation import reassemble_results, split_prepared_inputs
+from artisan.execution.invocation import _collect_execute_results, split_prepared_inputs
 from artisan.operations.examples import DataTransformerScript
 from artisan.schemas import (
     ExecuteInput,
@@ -79,13 +79,11 @@ def _postprocess_input(**kwargs: Any) -> PostprocessInput:
 
 def _execute(op: DataTransformerScript, inputs: ExecuteInput) -> object:
     items = inputs.inputs["items"]
-    directories: list[str] = []
-    results: list[object] = []
+    completed = []
     for index in range(len(items)):
         directory = Path(inputs.execute_dir) / str(index)
         directory.mkdir()
-        directories.append(str(directory))
-        results.append(
+        completed.append((str(directory),
             execute_command(
                 op,
                 ExecuteInput(
@@ -93,8 +91,8 @@ def _execute(op: DataTransformerScript, inputs: ExecuteInput) -> object:
                     execute_dir=str(directory),
                 ),
             )
-        )
-    return reassemble_results(results, directories)[0]
+        ))
+    return _collect_execute_results(completed)[0]
 
 
 class TestDataTransformerScript:

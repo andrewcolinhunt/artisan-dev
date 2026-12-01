@@ -145,12 +145,11 @@ def replay_execution(
         )
         execution: CreatorStep | CuratorStep = CuratorStep(
             curator_replay_record(replay, runner_name=runner.name),
-            operation=replay.operation,
             source=replay,
             tracker=RetainedStepTracker(committer, f"replay-{uuid4().hex}"),
             runner=runner,
             dispatch=dispatch,
-            runner_resources=resources,
+            replay_resources=resources,
         )
     else:
         if configuration_replacements:

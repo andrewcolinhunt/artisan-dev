@@ -52,8 +52,8 @@ from artisan.storage.core.retained_reader import (
 
 
 @dataclass(frozen=True)
-class PreparedAssignmentInputs:
-    """A scientific partition; publishing admission and choosing software are separate."""
+class UnitInputs:
+    """Ordered occurrences and captured artifacts for one unit before authorization."""
 
     assignment: AssignmentIdentity
     boundary: BoundaryProjection
@@ -67,7 +67,7 @@ def prepare_step_inputs(
     step_run_id: str,
     reader: RetainedReader,
     constants: Sequence[ConstantInput] = (),
-) -> tuple[PreparedAssignmentInputs, ...]:
+) -> tuple[UnitInputs, ...]:
     """Capture finite inputs once without publishing, caching or dispatching work.
 
     Qualified producers preserve exact accepted-owner occurrence attribution. Unscoped
@@ -162,7 +162,7 @@ def _freeze_partition(
     associations: Mapping[AssociationQuery, tuple[AcceptedProducer, ...]],
     recipe: ExecutionRecipe,
     constants: tuple[tuple[InputSelection, ...], ...],
-) -> PreparedAssignmentInputs:
+) -> UnitInputs:
     graph = OccurrenceGraph(boundary_invocation=assignment.assignment_id)
     representatives: dict[SelectionKey, OccurrenceAddress] = {}
     positions: dict[OccurrenceAddress, SelectionKey] = {}
@@ -270,7 +270,7 @@ def _freeze_partition(
         {}, {}, frozen_context=context, input_attribution=tuple(attribution)
     )
     validate_constant_context(recipe, boundary)
-    return PreparedAssignmentInputs(
+    return UnitInputs(
         assignment,
         boundary,
         MappingProxyType(

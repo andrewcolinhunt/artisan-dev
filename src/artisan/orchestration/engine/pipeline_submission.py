@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 from pydantic import BaseModel
 
@@ -37,7 +37,11 @@ from artisan.composites.base.snapshots import (
 from artisan.execution.recording.commands import CommandRecorder
 from artisan.execution.recording.durable import configuration_recorder
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.schemas.enums import GroupByStrategy
+from artisan.orchestration.engine.pipeline_inputs import (
+    FrozenPipelineInputs,
+    complete_pipeline_inputs,
+)
+from artisan.schemas.enums import CachePolicy, FailurePolicy, GroupByStrategy
 from artisan.schemas.execution.batch_strategy import BatchStrategy
 from artisan.schemas.operation_config.runner_resources import (
     RunnerResources,
@@ -45,23 +49,16 @@ from artisan.schemas.operation_config.runner_resources import (
 )
 from artisan.schemas.operation_config.tool_spec import ToolSpec
 
-if TYPE_CHECKING:
-    from artisan.orchestration.engine.pipeline_inputs import FrozenPipelineInputs
-
 
 @dataclass(frozen=True)
-class SubmittedStep:
-    """Detached caller settings and input references for a queued attempt."""
-
-    submission: PipelineSubmission
-    inputs: FrozenPipelineInputs
-
-
-@dataclass(frozen=True)
-class PipelineSubmission:
-    """Detached caller choices; compile after ownership and defer software lookup."""
+class CapturedStepRequest:
+    """Operation choices, input selectors and execution policies captured at submission."""
 
     definition: Definition
+    inputs: FrozenPipelineInputs
+    skip_cache: bool
+    cache_policy: CachePolicy
+    failure_policy: FailurePolicy
     params_json: str = field(repr=False)
     group_by: GroupByStrategy | None
     batch_patch: BatchStrategy | None
@@ -121,19 +118,26 @@ class PipelineSubmission:
 def freeze_submission(
     definition: Definition,
     *,
+    inputs: FrozenPipelineInputs | None = None,
+    skip_cache: bool = False,
+    cache_policy: CachePolicy = CachePolicy.ALL_SUCCEEDED,
+    failure_policy: FailurePolicy = FailurePolicy.CONTINUE,
     params: Parameters = None,
     called_operations: Mapping[str, CalledOperation] | None = None,
     group_by: GroupByStrategy | None = None,
     batch_strategy: BatchStrategy | Mapping[str, object] | None = None,
     tool: ToolSpec | Mapping[str, object] | None = None,
     runner_resources: RunnerResources | Mapping[str, object] | None = None,
-) -> PipelineSubmission:
+) -> CapturedStepRequest:
     """Validate call shape and copy supplied values without compiling or provisioning."""
     candidate = cast(object, definition)
     if not isinstance(candidate, type) or not issubclass(
         candidate, (OperationDefinition, CompositeDefinition)
     ):
         msg = "Pipeline submission requires an operation or composite definition class"
+        raise TypeError(msg)
+    if not isinstance(cast(object, cache_policy), CachePolicy):
+        msg = "cache_policy must be a CachePolicy member or None"
         raise TypeError(msg)
     instance = instantiate_parameters(definition, params)
     batch_patch = _model_patch(batch_strategy, BatchStrategy)
@@ -173,8 +177,14 @@ def freeze_submission(
     ):
         msg = "Scientific parameters cannot contain credentials; use runtime injections"
         raise ValueError(msg)
-    return PipelineSubmission(
+    return CapturedStepRequest(
         definition=definition,
+        inputs=complete_pipeline_inputs(
+            inputs if inputs is not None else FrozenPipelineInputs(), definition.inputs
+        ),
+        skip_cache=skip_cache,
+        cache_policy=cache_policy,
+        failure_policy=failure_policy,
         params_json=params_json,
         group_by=group_by,
         batch_patch=batch_patch,

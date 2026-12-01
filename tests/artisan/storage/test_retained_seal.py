@@ -22,7 +22,7 @@ from artisan.schemas.execution.assignment import (
     SealedDelivery,
     SuccessfulDelivery,
 )
-from artisan.schemas.execution.retained_result import RetainedResultSeal
+from artisan.schemas.execution.retained_result import StagedResultManifest
 from artisan.schemas.provenance.projection import RoleOccurrences
 from artisan.storage.io.retained_seal import (
     capture_retained_delivery,
@@ -55,10 +55,10 @@ def test_retained_seal_roundtrips_after_scratch_disappears(
             if address in before
         )
         external = kind in {"file", "appendable"}
-        assert len(captured.seal.carriers) == (1 if external else 0)
-        assert len(captured.seal.external_bindings) == (2 if external else 0)
+        assert len(captured.manifest.carriers) == (1 if external else 0)
+        assert len(captured.manifest.external_bindings) == (2 if external else 0)
         if kind == "appendable":
-            carrier = captured.seal.carriers[0]
+            carrier = captured.manifest.carriers[0]
             assert all(
                 artifact.content_hash != carrier.digest
                 and artifact.size_bytes < carrier.size_bytes
@@ -72,7 +72,7 @@ def test_retained_seal_roundtrips_after_scratch_disappears(
     with pytest.raises(StoreIntegrityError, match="already sealed"):
         stage_retained_result(
             f"{root}/staging",
-            captured.seal.completion,
+            captured.manifest.completion,
             case.projection,
             case.artifacts,
             fs=fs,
@@ -90,7 +90,7 @@ def test_retained_seal_rejects_incomplete_or_tampered_inventory(
     )
     directory = posixpath.dirname(receipt.seal_uri)
     with fs.open(receipt.seal_uri, "rb") as stream:
-        seal = RetainedResultSeal.model_validate_json(stream.read())
+        seal = StagedResultManifest.model_validate_json(stream.read())
     path = f"{directory}/{seal.carriers[0].filename}"
     if mutation == "missing":
         fs.rm(path)
@@ -150,7 +150,7 @@ def test_separate_worker_death_preserves_only_a_complete_seal(
             receipt, case.boundary, expected_recipe=case.recipe, fs=fs
         ) as captured:
             assert captured.projection == case.projection
-            assert len(captured.seal.external_bindings) == 2
+            assert len(captured.manifest.external_bindings) == 2
 
 
 def test_capture_revalidates_trusted_boundary_content(

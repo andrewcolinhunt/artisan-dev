@@ -10,7 +10,7 @@ from collections.abc import Iterator, Sequence
 from concurrent.futures import CancelledError, Future
 from dataclasses import replace
 from functools import partial
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from artisan.composites.base.compiled import CompiledPlan
@@ -26,9 +26,9 @@ from artisan.execution.recording.retained_replay import (
     record_selected_failed_replay_diagnostic,
 )
 from artisan.orchestration.engine.pipeline_inputs import resolve_creator_inputs
-from artisan.orchestration.engine.pipeline_submission import SubmittedStep
+from artisan.orchestration.engine.pipeline_submission import CapturedStepRequest
 from artisan.orchestration.engine.retained_inputs import (
-    PreparedAssignmentInputs,
+    UnitInputs,
     prepare_step_inputs,
 )
 from artisan.orchestration.engine.retained_step_results import RetainedStepResults
@@ -46,7 +46,11 @@ from artisan.schemas.execution.assignment import AssignmentAttempt
 from artisan.schemas.execution.batch_strategy import BatchStrategy
 from artisan.schemas.execution.retained_replay import RetainedReplayDiagnostic
 from artisan.schemas.execution.step_admission import StepAdmission
-from artisan.schemas.execution.worker_ownership import OwnershipState, WorkerOwner
+from artisan.schemas.execution.worker_ownership import (
+    OwnershipState,
+    WorkerOwner,
+    launch_cleanup_unknown,
+)
 from artisan.schemas.operation_config.runner_resources import RunnerResources
 from artisan.schemas.orchestration.step_lifecycle import (
     TERMINAL_STEP_STATUSES,
@@ -86,7 +90,7 @@ class CreatorStep:
         try:
             self.check_cancelled()
             source = self.source
-            if isinstance(source, SubmittedStep):
+            if isinstance(source, CapturedStepRequest):
                 skipped = run.wait_to_start(self, source.inputs)
                 if skipped is not None:
                     return skipped
@@ -96,7 +100,7 @@ class CreatorStep:
                     committer=self.tracker.committer,
                     storage=self.dispatch.storage,
                     check_cancelled=partial(run.check_cancellation, self),
-                    input_specs=source.submission.definition.inputs,
+                    input_specs=source.definition.inputs,
                 )
                 if roles and not any(roles.values()):
                     return run.stop_for_empty_inputs(self)
@@ -113,9 +117,7 @@ class CreatorStep:
             else:
                 plan = source.plan
                 prepared = (
-                    PreparedAssignmentInputs(
-                        source.identity, source.boundary, source.artifacts
-                    ),
+                    UnitInputs(source.identity, source.boundary, source.artifacts),
                 )
             self.check_cancelled()
             _validate_partition_owners(prepared, self.record)
@@ -144,9 +146,11 @@ class CreatorStep:
             return self._cancel_unadmitted()
         except AssignmentLaunchError as error:
             self._retain_owners(error.handles, error.worker_owners)
-            self._closure_unknown |= (
-                error.cancellation.status == CancellationStatus.UNKNOWN
-            )
+            if launch_cleanup_unknown(
+                error.cancellation.status,
+                has_owner=bool(error.handles or error.worker_owners),
+            ):
+                self._closure_unknown = True
             if error.handles:
                 message = "Software resolution returned scientific assignment handles"
                 return self._finish_error(ValueError(message), started)
@@ -189,16 +193,11 @@ class CreatorStep:
         self,
         record: StepStartRecord,
         *,
-        source: SubmittedStep | RetainedReplayPreparation,
+        source: CapturedStepRequest | RetainedReplayPreparation,
         tracker: RetainedStepTracker,
         runner: AssignmentRunner,
         dispatch: AssignmentDispatch,
-        runner_resources: RunnerResources,
-        batch_strategy: BatchStrategy,
-        skip_cache: bool = False,
-        cache_policy: CachePolicy = CachePolicy.ALL_SUCCEEDED,
-        failure_policy: FailurePolicy = FailurePolicy.CONTINUE,
-        recorder: CommandRecorder | None = None,
+        replay_resources: RunnerResources | None = None,
     ) -> None:
         self.record = record
         self.source = source
@@ -207,9 +206,24 @@ class CreatorStep:
         self.reader = self.results.reader
         self.runner = runner
         self.dispatch = dispatch
-        self.runner_resources = runner_resources.model_copy(deep=True)
-        self.batch_strategy = batch_strategy.model_copy(deep=True)
-        replay = source if isinstance(source, RetainedReplayPreparation) else None
+        if isinstance(source, CapturedStepRequest):
+            self.runner_resources = source.resources
+            self.batch_strategy = source.batch_strategy
+            self.skip_cache = source.skip_cache
+            self.cache_policy = source.cache_policy
+            self.failure_policy = source.failure_policy
+            self.recorder = source.recorder
+            replay = None
+        else:
+            self.runner_resources = (
+                replay_resources or RunnerResources.model_validate({})
+            ).model_copy(deep=True)
+            self.batch_strategy = BatchStrategy.model_validate({})
+            self.skip_cache = True
+            self.cache_policy = CachePolicy.ALL_SUCCEEDED
+            self.failure_policy = FailurePolicy.CONTINUE
+            self.recorder = CommandRecorder()
+            replay = source
         self.replay_diagnostic = None
         if replay is not None and (
             record.step_run_id != replay.identity.step_run_id
@@ -217,18 +231,12 @@ class CreatorStep:
         ):
             msg = "Diagnostic execution requires its exact fresh replay owner"
             raise ValueError(msg)
-        self.skip_cache = skip_cache or replay is not None
-        if not isinstance(cast(object, cache_policy), CachePolicy):
-            msg = "cache_policy must be a CachePolicy member"
-            raise TypeError(msg)
-        self.cache_policy = cache_policy
-        self.failure_policy = failure_policy
-        self.recorder = recorder or CommandRecorder()
         self.recorder._learn_json(dispatch.storage)
         self.recorder.add_sensitive_data(dict(dispatch.runtime_env))
         self.lock = threading.RLock()
         self._stop = threading.Event()
         self._admissions: list[AdmissionReference] = []
+        self._launching: tuple[AssignmentAttempt, ...] = ()
         self._handles: list[AssignmentHandle] = []
         self._unit_decisions: dict[AssignmentAttempt, threading.RLock] = {}
         self._cancelled_units: dict[AssignmentAttempt, CancellationAcknowledgement] = {}
@@ -275,136 +283,13 @@ class CreatorStep:
             tracker=RetainedStepTracker(committer, f"replay-{uuid4().hex}"),
             runner=runner,
             dispatch=replace(dispatch, runtime_env=replay.runtime_env),
-            runner_resources=runner_resources or RunnerResources.model_validate({}),
-            batch_strategy=BatchStrategy.model_validate({}),
+            replay_resources=runner_resources,
         )
-
-    @property
-    def handles(self) -> tuple[AssignmentHandle, ...]:
-        """Keep transport owners reachable after partial startup or unknown closure."""
-        with self.lock:
-            return tuple(self._handles)
-
-    def dispatched_attempts(self) -> tuple[AssignmentAttempt, ...]:
-        with self.lock:
-            return tuple(self._unit_decisions)
-
-    def ownership_state(self) -> OwnershipState:
-        """Keep unresolved owners visible independently of the completed step future."""
-        with self.lock:
-            if self._closure_unknown:
-                return OwnershipState.UNKNOWN
-            if self.future is None or not self.future.done():
-                return OwnershipState.PENDING
-        return self._pack_ownership((*self.handles, *self.worker_owners))
-
-    @property
-    def worker_owners(self) -> tuple[WorkerOwner, ...]:
-        """Retain transport authority even when startup returned no unit handle."""
-        with self.lock:
-            return tuple(self._worker_owners)
-
-    def cancel(self) -> CancellationAcknowledgement:
-        """Fence current units before requesting provider cleanup; never retry."""
-        with self.lock:
-            if self.future is None:
-                msg = "Submit the step before requesting cancellation"
-                raise RuntimeError(msg)
-            if self.future.done():
-                if self.ownership_state() != OwnershipState.CLOSED:
-                    self._request_worker_closure(time.monotonic() + CLEANUP_SECONDS)
-                    return CancellationAcknowledgement(
-                        CancellationStatus.UNKNOWN,
-                        "Step result is complete but worker cleanup is unresolved",
-                    )
-                return CancellationAcknowledgement(
-                    CancellationStatus.REJECTED, "Step execution already completed"
-                )
-            self._user_cancelled = True
-            self._stop.set()
-            self._cancel_deadline = self._cancel_deadline or (
-                time.monotonic() + CLEANUP_SECONDS
-            )
-        state = self._record_cancellation(CancellationStatus.REQUESTED)
-        if state.status in TERMINAL_STEP_STATUSES:
-            if state.cancellation_status == CancellationStatus.UNKNOWN or (
-                self._pack_ownership((*self.handles, *self.worker_owners))
-                != OwnershipState.CLOSED
-            ):
-                self._request_worker_closure(self._cancel_deadline)
-                return CancellationAcknowledgement(
-                    CancellationStatus.UNKNOWN,
-                    "Terminal step still retains unresolved worker cleanup",
-                )
-            return CancellationAcknowledgement(
-                CancellationStatus.REJECTED,
-                "Step has already selected its terminal result",
-            )
-        outcome = self._cancel_live()
-        if time.monotonic() >= self._cancel_deadline:
-            self._closure_unknown = True
-            return CancellationAcknowledgement(
-                CancellationStatus.UNKNOWN,
-                "Controller work has not settled before the cleanup deadline",
-            )
-        return outcome
-
-    def cancel_unit(self, attempt: AssignmentAttempt) -> CancellationAcknowledgement:
-        """Fence one dispatched attempt and ask only its runner to stop it."""
-        handle = next((item for item in self.handles if item.attempt == attempt), None)
-        if handle is None:
-            return CancellationAcknowledgement(
-                CancellationStatus.REJECTED,
-                "This owner has no handle for the selected unit",
-            )
-        with self.lock:
-            decision = self._unit_decisions.get(attempt)
-        if decision is None:
-            return CancellationAcknowledgement(
-                CancellationStatus.REJECTED, "Unit was not dispatched by this step"
-            )
-        with decision:
-            prior = self._cancelled_units.get(attempt)
-            if prior and prior.status in {
-                CancellationStatus.UNKNOWN,
-                CancellationStatus.CONFIRMED,
-            }:
-                return prior
-            journal = self.tracker.committer.journal
-            state = journal.state(attempt.assignment)
-            if state is None or state.attempt != attempt or state.winner or state.reuse:
-                return CancellationAcknowledgement(
-                    CancellationStatus.REJECTED,
-                    "Unit was superseded or already accepted",
-                )
-            journal.cancel(attempt)
-            try:
-                outcome = handle.cancel()
-            except Exception:
-                outcome = CancellationAcknowledgement(
-                    CancellationStatus.UNKNOWN,
-                    "Runner did not acknowledge unit cancellation",
-                )
-            if outcome.status == CancellationStatus.REJECTED:
-                closed = (
-                    handle.done() and handle.ownership_state() == OwnershipState.CLOSED
-                )
-                outcome = CancellationAcknowledgement(
-                    CancellationStatus.CONFIRMED
-                    if closed
-                    else CancellationStatus.UNKNOWN,
-                    "Unit closed before result acceptance"
-                    if closed
-                    else "Unit was fenced but closure is unconfirmed",
-                )
-            self._cancelled_units[attempt] = outcome
-            self._closure_unknown |= outcome.status == CancellationStatus.UNKNOWN
-            return outcome
 
     def _publish_unit_admissions(
         self,
         plan: CompiledPlan,
-        prepared: Sequence[PreparedAssignmentInputs],
+        prepared: Sequence[UnitInputs],
         software: AssignmentSoftware,
     ) -> None:
         for unit in prepared:
@@ -524,28 +409,48 @@ class CreatorStep:
         pack: tuple[AdmittedAssignment, ...],
         software: AssignmentSoftware,
     ) -> tuple[AssignmentHandle, ...]:
-        expected = {unit.admission.attempt for unit in pack}
+        attempts = tuple(unit.admission.attempt for unit in pack)
+        expected = set(attempts)
+        with self.lock:
+            self.check_cancelled()
+            self._launching = attempts
         try:
             handles = self.runner.launch(
                 pack, software=software, dispatch=self.dispatch
             )
         except AssignmentLaunchError as error:
-            handles = error.handles
-            self._retain_owners(handles, error.worker_owners, expected=expected)
-            actual = [handle.attempt for handle in handles]
-            if len(actual) != len(set(actual)) or set(actual) - expected:
-                msg = "Runner startup error returned foreign or duplicate assignment ownership"
-                raise ValueError(msg) from error
-            self._closure_unknown |= (
-                error.cancellation.status == CancellationStatus.UNKNOWN
-            )
+            with self.lock:
+                self._retain_owners(
+                    error.handles, error.worker_owners, expected=expected
+                )
+                actual = tuple(handle.attempt for handle in error.handles)
+                if len(set(actual)) != len(actual) or set(actual) - expected:
+                    self._closure_unknown = True
+                    msg = "Runner startup error returned foreign or duplicate assignment ownership"
+                    raise ValueError(msg) from error
+                if launch_cleanup_unknown(
+                    error.cancellation.status,
+                    has_owner=bool(error.handles or error.worker_owners),
+                ):
+                    self._closure_unknown = True
+                else:
+                    self._launching = ()
             raise
-        self._retain_owners(handles, expected=expected)
-        if tuple(handle.attempt for handle in handles) != tuple(
-            unit.admission.attempt for unit in pack
-        ):
-            msg = "Runner returned changed or incomplete assignment ownership"
-            raise ValueError(msg)
+        except Exception:
+            # Providers must report any started work through AssignmentLaunchError.
+            with self.lock:
+                self._launching = ()
+            raise
+        with self.lock:
+            self._retain_owners(handles, expected=expected)
+            actual = tuple(handle.attempt for handle in handles)
+            if expected - set(actual):
+                self._closure_unknown = True
+            else:
+                self._launching = ()
+            if actual != attempts:
+                msg = "Runner returned changed or incomplete assignment ownership"
+                raise ValueError(msg)
         return handles
 
     def _retain_owners(
@@ -627,6 +532,129 @@ class CreatorStep:
                 fs=self.tracker.committer.fs,
             )
 
+    @property
+    def handles(self) -> tuple[AssignmentHandle, ...]:
+        """Keep transport owners reachable after partial startup or unknown closure."""
+        with self.lock:
+            return tuple(self._handles)
+
+    def dispatched_attempts(self) -> tuple[AssignmentAttempt, ...]:
+        with self.lock:
+            return tuple(self._unit_decisions)
+
+    def ownership_state(self) -> OwnershipState:
+        """Keep unresolved owners visible independently of the completed step future."""
+        with self.lock:
+            if self._closure_unknown:
+                return OwnershipState.UNKNOWN
+            if self._launching or self.future is None or not self.future.done():
+                return OwnershipState.PENDING
+        return self._pack_ownership((*self.handles, *self.worker_owners))
+
+    @property
+    def worker_owners(self) -> tuple[WorkerOwner, ...]:
+        """Retain transport authority even when startup returned no unit handle."""
+        with self.lock:
+            return tuple(self._worker_owners)
+
+    def cancel(self) -> CancellationAcknowledgement:
+        """Fence current units before requesting provider cleanup; never retry."""
+        with self.lock:
+            if self.future is None:
+                msg = "Submit the step before requesting cancellation"
+                raise RuntimeError(msg)
+            if self.future.done():
+                if self.ownership_state() != OwnershipState.CLOSED:
+                    self._request_worker_closure(time.monotonic() + CLEANUP_SECONDS)
+                    return CancellationAcknowledgement(
+                        CancellationStatus.UNKNOWN,
+                        "Step result is complete but worker cleanup is unresolved",
+                    )
+                return CancellationAcknowledgement(
+                    CancellationStatus.REJECTED, "Step execution already completed"
+                )
+            self._user_cancelled = True
+            self._stop.set()
+            self._cancel_deadline = self._cancel_deadline or (
+                time.monotonic() + CLEANUP_SECONDS
+            )
+        state = self._record_cancellation(CancellationStatus.REQUESTED)
+        if state.status in TERMINAL_STEP_STATUSES:
+            if state.cancellation_status == CancellationStatus.UNKNOWN or (
+                self._pack_ownership((*self.handles, *self.worker_owners))
+                != OwnershipState.CLOSED
+            ):
+                self._request_worker_closure(self._cancel_deadline)
+                return CancellationAcknowledgement(
+                    CancellationStatus.UNKNOWN,
+                    "Terminal step still retains unresolved worker cleanup",
+                )
+            return CancellationAcknowledgement(
+                CancellationStatus.REJECTED,
+                "Step has already selected its terminal result",
+            )
+        outcome = self._cancel_live()
+        if time.monotonic() >= self._cancel_deadline:
+            self._closure_unknown = True
+            return CancellationAcknowledgement(
+                CancellationStatus.UNKNOWN,
+                "Controller work has not settled before the cleanup deadline",
+            )
+        return outcome
+
+    def cancel_unit(self, attempt: AssignmentAttempt) -> CancellationAcknowledgement:
+        """Fence one dispatched attempt and ask only its runner to stop it."""
+        handle = next((item for item in self.handles if item.attempt == attempt), None)
+        if handle is None:
+            return CancellationAcknowledgement(
+                CancellationStatus.REJECTED,
+                "This owner has no handle for the selected unit",
+            )
+        with self.lock:
+            decision = self._unit_decisions.get(attempt)
+        if decision is None:
+            return CancellationAcknowledgement(
+                CancellationStatus.REJECTED, "Unit was not dispatched by this step"
+            )
+        with decision:
+            prior = self._cancelled_units.get(attempt)
+            if prior and prior.status in {
+                CancellationStatus.UNKNOWN,
+                CancellationStatus.CONFIRMED,
+            }:
+                return prior
+            journal = self.tracker.committer.journal
+            state = journal.state(attempt.assignment)
+            if state is None or state.attempt != attempt or state.winner or state.reuse:
+                return CancellationAcknowledgement(
+                    CancellationStatus.REJECTED,
+                    "Unit was superseded or already accepted",
+                )
+            journal.cancel(attempt)
+            try:
+                outcome = handle.cancel()
+            except Exception:
+                outcome = CancellationAcknowledgement(
+                    CancellationStatus.UNKNOWN,
+                    "Runner did not acknowledge unit cancellation",
+                )
+            if outcome.status == CancellationStatus.REJECTED:
+                closed = (
+                    handle.done() and handle.ownership_state() == OwnershipState.CLOSED
+                )
+                outcome = CancellationAcknowledgement(
+                    CancellationStatus.CONFIRMED
+                    if closed
+                    else CancellationStatus.UNKNOWN,
+                    "Unit closed before result acceptance"
+                    if closed
+                    else "Unit was fenced but closure is unconfirmed",
+                )
+            self._cancelled_units[attempt] = outcome
+            if outcome.status == CancellationStatus.UNKNOWN:
+                self._closure_unknown = True
+            return outcome
+
     def _cancel_live(self) -> CancellationAcknowledgement:
         with self.lock:
             references = tuple(self._admissions)
@@ -642,9 +670,8 @@ class CreatorStep:
                 outcomes.append(handle.cancel())
             except Exception:
                 self._closure_unknown = True
-        self._closure_unknown |= any(
-            item.status == CancellationStatus.UNKNOWN for item in outcomes
-        )
+        if any(item.status == CancellationStatus.UNKNOWN for item in outcomes):
+            self._closure_unknown = True
         self._request_worker_closure(self._cancel_deadline)
         expired = time.monotonic() >= self._cancel_deadline
         if self._closure_unknown or (expired and not self._handles_settled()):
@@ -714,17 +741,24 @@ class CreatorStep:
                 closed = self._pack_ownership(owners) == OwnershipState.CLOSED
             except Exception:
                 closed = False
-            self._closure_unknown |= not closed
+            if not closed:
+                self._closure_unknown = True
             selected[index] = (
                 failure if closed else StepUnitFailure(error=failure.error)
             )
         return selected
 
     def _handles_settled(self) -> bool:
+        with self.lock:
+            if self._launching:
+                return False
+            handles = tuple(self._handles)
+            owners = tuple(self._worker_owners)
         try:
-            ownership = self._pack_ownership((*self.handles, *self.worker_owners))
-            self._closure_unknown |= ownership == OwnershipState.UNKNOWN
-            return all(handle.done() for handle in self.handles) and (
+            ownership = self._pack_ownership((*handles, *owners))
+            if ownership == OwnershipState.UNKNOWN:
+                self._closure_unknown = True
+            return all(handle.done() for handle in handles) and (
                 ownership == OwnershipState.CLOSED
             )
         except Exception:
@@ -807,7 +841,7 @@ class CreatorStep:
 
 
 def _publish_assignment(
-    prepared: PreparedAssignmentInputs,
+    prepared: UnitInputs,
     plan: CompiledPlan,
     record: StepStartRecord,
     software: AssignmentSoftware,
@@ -843,7 +877,7 @@ def _publish_assignment(
 
 
 def _validate_partition_owners(
-    prepared: Sequence[PreparedAssignmentInputs], record: StepStartRecord
+    prepared: Sequence[UnitInputs], record: StepStartRecord
 ) -> None:
     if any(
         unit.assignment.step_run_id != record.step_run_id

@@ -17,7 +17,6 @@ from artisan.orchestration._creator_step import CreatorStep
 from artisan.orchestration._step_queue import RunSteps
 from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
 from artisan.orchestration.engine.pipeline_submission import (
-    SubmittedStep,
     freeze_submission,
 )
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
@@ -67,9 +66,16 @@ def _step(
     )
     return CreatorStep(
         record,
-        source=SubmittedStep(
-            freeze_submission(definition, params=params),
-            normalize_pipeline_inputs(inputs, store_identity=committer.store_identity),
+        source=freeze_submission(
+            definition,
+            params=params,
+            inputs=normalize_pipeline_inputs(
+                inputs, store_identity=committer.store_identity
+            ),
+            runner_resources=RunnerResources(cpus=1, memory_gb=4, gpus=0),
+            batch_strategy=BatchStrategy(
+                artifacts_per_unit=1, units_per_worker=2, max_workers=1
+            ),
         ),
         tracker=RetainedStepTracker(committer, "installed-controller-proof"),
         runner=runner,
@@ -83,10 +89,6 @@ def _step(
                 "PROBE_LITERAL": "a literal $value with spaces",
                 "PROBE_CREDENTIAL": "synthetic-selected",
             },
-        ),
-        runner_resources=RunnerResources(cpus=1, memory_gb=4, gpus=0),
-        batch_strategy=BatchStrategy(
-            artifacts_per_unit=1, units_per_worker=2, max_workers=1
         ),
     )
 

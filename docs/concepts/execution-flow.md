@@ -50,6 +50,16 @@ outputs. A transform wired with `generated.output("datasets")` reads that
 selection from the exact generator attempt. A reference made earlier through
 the generator’s future selects the same attempt and waits for that selection.
 
+### Where to follow a creator in the source
+
+| Start at | What to look for |
+| --- | --- |
+| `PipelineManager.submit` | The manager captures the caller's choices and upstream references in one `CapturedStepRequest`. The queue records a pending attempt before compiling the creator. |
+| `CreatorStep.execute` | Each `UnitInputs` contains the ordered input occurrences and their artifacts. The coordinator authorizes the units, checks for reuse and reserves worker launches. |
+| `invoke_operation` in `execution/invocation.py` | Follow the calls to preprocess and postprocess here. Between them, the native router calls the author's `execute_function`. The prepared router runs tool calls. Postprocess receives the ordered return values and files alongside the original input occurrences. |
+| `RetainedCommitter.accept` | The store verifies the worker's receipt and staged files before committing a unit. |
+| `RetainedStepResults.finish` and `outputs` | The store records the selected outcomes for this step attempt. A downstream reference reads the selected members of its role after publication completes. |
+
 ## Dispatch: preparing work
 
 ### Input resolution
@@ -280,9 +290,10 @@ See [Provenance System](provenance-system.md) for the declaration contract.
 
 Workers never write to shared Delta tables. A creator worker stages selected
 output content, occurrence membership, lineage, and required external files,
-then publishes its immutable `retained-result.json` seal last. Curator staging
-uses its sealed execution record. Neither kind of seal grants acceptance by
-itself: the controller verifies its exact admitted owner and complete inventory.
+then writes the `StagedResultManifest` to `retained-result.json` as its final
+write. The receipt identifies the delivery and gives the manifest location and
+digest. A curator stages a sealed execution record. For both kinds of worker,
+the controller verifies the admitted owner and file inventory before acceptance.
 
 This [staging-commit pattern](storage-and-delta-lake.md#the-staging-commit-pattern)
 isolates worker writes and preserves evidence for verification and recovery.
