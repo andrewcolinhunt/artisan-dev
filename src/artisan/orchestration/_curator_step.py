@@ -7,11 +7,10 @@ import time
 from collections.abc import Sequence
 from concurrent.futures import CancelledError, Future
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from artisan.execution.assignment_transport import AssignmentDispatch
 from artisan.execution.curator_worker import AdmittedCurator
-from artisan.execution.recording.commands import CommandRecorder
 from artisan.execution.recording.durable import configuration_recorder
 from artisan.execution.recording.parquet_writer import StagingResult
 from artisan.operations.base.operation_definition import OperationDefinition
@@ -21,7 +20,7 @@ from artisan.orchestration.curator_replay import (
 )
 from artisan.orchestration.engine.curator_inputs import prepare_curator_inputs
 from artisan.orchestration.engine.pipeline_inputs import resolve_curator_inputs
-from artisan.orchestration.engine.pipeline_submission import SubmittedStep
+from artisan.orchestration.engine.pipeline_submission import CapturedStepRequest
 from artisan.orchestration.engine.retained_curator import CuratorResults
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.runners.assignment import AssignmentSoftware
@@ -35,7 +34,11 @@ from artisan.schemas.execution.curator_admission import (
     CuratorAdmissionReference,
 )
 from artisan.schemas.execution.replay import ReplayDiagnostic
-from artisan.schemas.execution.worker_ownership import OwnershipState, WorkerOwner
+from artisan.schemas.execution.worker_ownership import (
+    OwnershipState,
+    WorkerOwner,
+    launch_cleanup_unknown,
+)
 from artisan.schemas.operation_config.runner_resources import RunnerResources
 from artisan.schemas.orchestration.step_lifecycle import (
     TERMINAL_STEP_STATUSES,
@@ -69,24 +72,27 @@ class CuratorStep:
         try:
             self.check_cancelled()
             source = self.source
-            if isinstance(source, SubmittedStep):
+            if isinstance(source, CapturedStepRequest):
                 skipped = run.wait_to_start(self, source.inputs)
                 if skipped is not None:
                     return skipped
+                operation = cast(OperationDefinition, source.instantiate())
                 inputs = resolve_curator_inputs(
                     source.inputs,
                     record=self.record,
                     committer=self.tracker.committer,
                     storage=self.dispatch.storage,
                     check_cancelled=partial(run.check_cancellation, self),
-                    input_specs=self.operation.inputs,
+                    input_specs=operation.inputs,
                 )
                 if inputs and not any(inputs.values()):
                     return run.stop_for_empty_inputs(self)
                 run.check_cancellation(self)
+            else:
+                operation = source.operation
             self.check_cancelled()
             software = self.runner.resolve_curator(
-                self.operation,
+                operation,
                 self.runner_resources,
                 application_modules=self.dispatch.application_modules,
             )
@@ -101,7 +107,7 @@ class CuratorStep:
                 )
             else:
                 admission = prepare_curator_inputs(
-                    self.operation,
+                    operation,
                     self.record,
                     inputs,
                     software_digest=software.software_digest,
@@ -117,7 +123,7 @@ class CuratorStep:
                 self.check_cancelled()
                 if hit is not None:
                     return self.results.reuse(hit)
-            handle = self._launch_curator(self._reference, software)
+            handle = self._launch_curator(operation, self._reference, software)
             staged = self._wait_for_staged_result(handle)
             self.check_cancelled()
             return self._publish_staged_result(admission, staged, started)
@@ -127,9 +133,11 @@ class CuratorStep:
         except CuratorLaunchError as error:
             if self._reference is None:
                 self._retain(error.handles, error.worker_owners)
-                self._closure_unknown |= (
-                    error.cancellation.status == CancellationStatus.UNKNOWN
-                )
+                if launch_cleanup_unknown(
+                    error.cancellation.status,
+                    has_owner=bool(error.handles or error.worker_owners),
+                ):
+                    self._closure_unknown = True
                 if error.handles:
                     message = "Software resolution returned scientific curator handles"
                     return self.finish_failure(ValueError(message))
@@ -141,17 +149,13 @@ class CuratorStep:
         self,
         record: StepStartRecord,
         *,
-        operation: OperationDefinition,
-        source: SubmittedStep | CuratorReplayPreparation,
+        source: CapturedStepRequest | CuratorReplayPreparation,
         tracker: RetainedStepTracker,
         runner: CuratorRunner,
         dispatch: AssignmentDispatch,
-        runner_resources: RunnerResources,
-        skip_cache: bool = False,
-        recorder: CommandRecorder | None = None,
+        replay_resources: RunnerResources | None = None,
     ) -> None:
         self.record = record
-        self.operation = operation
         self.source = source
         self.tracker = tracker
         self.results = CuratorResults(
@@ -160,25 +164,28 @@ class CuratorStep:
         self.reader = CuratorReader(tracker.committer)
         self.runner = runner
         self.dispatch = dispatch
-        self.runner_resources = runner_resources.model_copy(deep=True)
-        replay = source if isinstance(source, CuratorReplayPreparation) else None
-        if replay is not None and (
-            operation is not replay.operation
-            or dict(dispatch.runtime_env) != replay.runtime_env
-        ):
-            msg = (
-                "Curator replay must dispatch its restored operation and runtime values"
-            )
+        if isinstance(source, CapturedStepRequest):
+            self.runner_resources = source.resources
+            self.skip_cache = source.skip_cache
+            self.recorder = source.recorder
+            replay = None
+        else:
+            self.runner_resources = (
+                replay_resources or RunnerResources.model_validate({})
+            ).model_copy(deep=True)
+            self.skip_cache = True
+            self.recorder = configuration_recorder(source.operation)
+            self.recorder.add_sensitive_data(source.recorder.sensitive_values)
+            replay = source
+        if replay is not None and dict(dispatch.runtime_env) != replay.runtime_env:
+            msg = "Curator replay must dispatch its restored runtime values"
             raise ValueError(msg)
         self._replay_diagnostic = None
-        self.skip_cache = skip_cache or replay is not None
-        self.recorder = configuration_recorder(operation, recorder=recorder)
-        if replay is not None:
-            self.recorder.add_sensitive_data(replay.recorder.sensitive_values)
         self.recorder._learn_json(dispatch.storage)
         self.recorder.add_sensitive_data(dict(dispatch.runtime_env))
         self.lock = threading.RLock()
         self._stop = threading.Event()
+        self._launching: CuratorAdmissionReference | None = None
         self._reference = None
         self._handles: list[CuratorHandle] = []
         self._worker_owners: list[WorkerOwner] = []
@@ -186,6 +193,100 @@ class CuratorStep:
         self._cancel_deadline: float | None = None
         self._user_cancelled = False
         self._closure_unknown = False
+
+    def _launch_curator(
+        self,
+        operation: OperationDefinition,
+        reference: CuratorAdmissionReference,
+        software: AssignmentSoftware,
+    ) -> CuratorHandle:
+        call = AdmittedCurator(
+            operation,
+            reference,
+            self._replay_diagnostic,
+            sensitive_values=self.recorder.sensitive_values,
+        )
+        with self.lock:
+            self.check_cancelled()
+            self._launching = reference
+        try:
+            handle = self.runner.launch_curator(
+                call, software=software, dispatch=self.dispatch
+            )
+        except CuratorLaunchError as error:
+            with self.lock:
+                self._retain(error.handles, error.worker_owners)
+                if len(error.handles) > 1 or any(
+                    handle.admission != reference for handle in error.handles
+                ):
+                    self._closure_unknown = True
+                    msg = "Runner startup error returned foreign or duplicate curator ownership"
+                    raise ValueError(msg) from error
+                if launch_cleanup_unknown(
+                    error.cancellation.status,
+                    has_owner=bool(error.handles or error.worker_owners),
+                ):
+                    self._closure_unknown = True
+                else:
+                    self._launching = None
+            raise
+        except Exception:
+            with self.lock:
+                self._launching = None
+            raise
+        with self.lock:
+            self._retain((handle,))
+            if handle.admission != reference:
+                self._closure_unknown = True
+                msg = "Runner returned another curator admission"
+                raise ValueError(msg)
+            self._launching = None
+        return handle
+
+    def _retain(
+        self, handles: Sequence[CuratorHandle], owners: Sequence[WorkerOwner] = ()
+    ) -> None:
+        with self.lock:
+            self._handles.extend(handles)
+            for owner in (*owners, *(handle.worker_owner for handle in handles)):
+                if owner is not None and not any(
+                    owner is existing for existing in self._worker_owners
+                ):
+                    self._worker_owners.append(owner)
+
+    def _wait_for_staged_result(self, handle: CuratorHandle) -> StagingResult:
+        while True:
+            self.check_cancelled()
+            state = self._owners_state()
+            if state == OwnershipState.UNKNOWN:
+                self._closure_unknown = True
+                msg = "Curator worker cleanup could not be confirmed"
+                raise CommandOwnershipError(msg)
+            if handle.done() and state == OwnershipState.CLOSED:
+                return handle.result(timeout=0)
+            time.sleep(0.02)
+
+    def _publish_staged_result(
+        self, admission: CuratorAdmission, staged: StagingResult, started: float
+    ) -> StepResult:
+        outcome = staged.cancellation_acknowledgement
+        if outcome is not None and outcome.status != CancellationStatus.REJECTED:
+            if outcome.status == CancellationStatus.UNKNOWN:
+                self._closure_unknown = True
+            msg = "Curator worker reported cancellation before publication"
+            raise RuntimeError(msg)
+        if staged.execution_run_id is None:
+            raise RuntimeError(staged.error or "Curator returned no sealed execution")
+        result = read_staged_curator_result(
+            admission,
+            staged.execution_run_id,
+            staging_root=self.dispatch.staging_root,
+            committer=self.tracker.committer,
+            duration_seconds=time.monotonic() - started,
+        )
+        self.check_cancelled()
+        assert self._reference is not None
+        return self.results.finish(self._reference, staged.execution_run_id, result)
 
     @property
     def handles(self) -> tuple[CuratorHandle, ...]:
@@ -246,77 +347,6 @@ class CuratorStep:
         return CancellationAcknowledgement(
             CancellationStatus.REQUESTED, "Waiting for curator execution and cleanup"
         )
-
-    def _launch_curator(
-        self, reference: CuratorAdmissionReference, software: AssignmentSoftware
-    ) -> CuratorHandle:
-        self.check_cancelled()
-        try:
-            handle = self.runner.launch_curator(
-                AdmittedCurator(
-                    self.operation,
-                    reference,
-                    self._replay_diagnostic,
-                    sensitive_values=self.recorder.sensitive_values,
-                ),
-                software=software,
-                dispatch=self.dispatch,
-            )
-        except CuratorLaunchError as error:
-            self._retain(error.handles, error.worker_owners)
-            self._closure_unknown |= (
-                error.cancellation.status == CancellationStatus.UNKNOWN
-            )
-            raise
-        self._retain((handle,))
-        if handle.admission != reference:
-            msg = "Runner returned another curator admission"
-            raise ValueError(msg)
-        return handle
-
-    def _retain(
-        self, handles: Sequence[CuratorHandle], owners: Sequence[WorkerOwner] = ()
-    ) -> None:
-        with self.lock:
-            self._handles.extend(handles)
-            for owner in (*owners, *(handle.worker_owner for handle in handles)):
-                if owner is not None and not any(
-                    owner is existing for existing in self._worker_owners
-                ):
-                    self._worker_owners.append(owner)
-
-    def _wait_for_staged_result(self, handle: CuratorHandle) -> StagingResult:
-        while True:
-            self.check_cancelled()
-            state = self._owners_state()
-            if state == OwnershipState.UNKNOWN:
-                self._closure_unknown = True
-                msg = "Curator worker cleanup could not be confirmed"
-                raise CommandOwnershipError(msg)
-            if handle.done() and state == OwnershipState.CLOSED:
-                return handle.result(timeout=0)
-            time.sleep(0.02)
-
-    def _publish_staged_result(
-        self, admission: CuratorAdmission, staged: StagingResult, started: float
-    ) -> StepResult:
-        outcome = staged.cancellation_acknowledgement
-        if outcome is not None and outcome.status != CancellationStatus.REJECTED:
-            self._closure_unknown |= outcome.status == CancellationStatus.UNKNOWN
-            msg = "Curator worker reported cancellation before publication"
-            raise RuntimeError(msg)
-        if staged.execution_run_id is None:
-            raise RuntimeError(staged.error or "Curator returned no sealed execution")
-        result = read_staged_curator_result(
-            admission,
-            staged.execution_run_id,
-            staging_root=self.dispatch.staging_root,
-            committer=self.tracker.committer,
-            duration_seconds=time.monotonic() - started,
-        )
-        self.check_cancelled()
-        assert self._reference is not None
-        return self.results.finish(self._reference, staged.execution_run_id, result)
 
     def finish_failure(self, error: Exception) -> StepResult:
         self._stop.set()
@@ -379,10 +409,13 @@ class CuratorStep:
 
     def _owners_state(self) -> OwnershipState:
         try:
-            owners: tuple[CuratorHandle | WorkerOwner, ...] = (
-                *self.handles,
-                *self.worker_owners,
-            )
+            with self.lock:
+                if self._launching is not None:
+                    return OwnershipState.PENDING
+                owners: tuple[CuratorHandle | WorkerOwner, ...] = (
+                    *self._handles,
+                    *self._worker_owners,
+                )
             states = [item.ownership_state() for item in owners]
         except Exception:
             self._closure_unknown = True
@@ -396,7 +429,8 @@ class CuratorStep:
     def _owners_settled(self) -> bool:
         try:
             state = self._owners_state()
-            self._closure_unknown |= state == OwnershipState.UNKNOWN
+            if state == OwnershipState.UNKNOWN:
+                self._closure_unknown = True
             return state == OwnershipState.CLOSED and all(
                 item.done() for item in self.handles
             )
@@ -408,7 +442,8 @@ class CuratorStep:
         for handle in self.handles:
             try:
                 outcome = handle.cancel()
-                self._closure_unknown |= outcome.status == CancellationStatus.UNKNOWN
+                if outcome.status == CancellationStatus.UNKNOWN:
+                    self._closure_unknown = True
             except Exception:
                 self._closure_unknown = True
         for owner in self.worker_owners:

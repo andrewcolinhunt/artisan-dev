@@ -25,14 +25,12 @@ from artisan.composites.base.called_operations import CalledOperation
 from artisan.composites.base.compiler import Definition, Parameters
 from artisan.errors import PersistenceIntegrityError
 from artisan.execution.assignment_transport import AssignmentDispatch
-from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.orchestration._creator_step import CreatorStep
 from artisan.orchestration._curator_step import CuratorStep
 from artisan.orchestration._step_queue import RunSteps
 from artisan.orchestration.engine.pipeline_inputs import (
     FrozenPipelineInputs,
     PipelineInputs,
-    complete_pipeline_inputs,
     normalize_pipeline_inputs,
     validate_pipeline_input_contract,
 )
@@ -43,8 +41,7 @@ from artisan.orchestration.engine.pipeline_signals import (
     register_pipeline_signals,
 )
 from artisan.orchestration.engine.pipeline_submission import (
-    PipelineSubmission,
-    SubmittedStep,
+    CapturedStepRequest,
     freeze_submission,
 )
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
@@ -240,78 +237,54 @@ class PipelineManager:
             RuntimeError: If the pipeline is closed.
             CommandOwnershipError: If worker ownership is unresolved.
         """
-        submission = freeze_submission(
-            definition,
-            params=params,
-            called_operations=called_operations,
-            runner_resources=runner_resources,
-            batch_strategy=batch_strategy,
-            group_by=group_by,
-            tool=tool,
-        )
-        effective_cache_policy = (
-            self.cache_policy if cache_policy is None else cache_policy
-        )
-        if not isinstance(cast(object, effective_cache_policy), CachePolicy):
-            msg = "cache_policy must be a CachePolicy member or None"
-            raise TypeError(msg)
         runner = self.runner if step_runner is None else step_runner
-        submission.recorder._learn_json(self._dispatch.storage)
-        submission.recorder.add_sensitive_data(dict(self._dispatch.runtime_env))
         with self._log_context(), self._steps.lock:
             if self._closed:
                 msg = "Pipeline coordinator is closed"
                 raise RuntimeError(msg)
-            selected = normalize_pipeline_inputs(
-                inputs, store_identity=self._committer.store_identity
+            request = freeze_submission(
+                definition,
+                inputs=normalize_pipeline_inputs(
+                    inputs, store_identity=self._committer.store_identity
+                ),
+                params=params,
+                called_operations=called_operations,
+                runner_resources=runner_resources,
+                batch_strategy=batch_strategy,
+                group_by=group_by,
+                tool=tool,
+                skip_cache=self.skip_cache if skip_cache is None else skip_cache,
+                cache_policy=self.cache_policy
+                if cache_policy is None
+                else cache_policy,
+                failure_policy=failure_policy or self.failure_policy,
             )
-            selected = complete_pipeline_inputs(selected, submission.definition.inputs)
+            request.recorder._learn_json(self._dispatch.storage)
+            request.recorder.add_sensitive_data(dict(self._dispatch.runtime_env))
             validate_pipeline_input_contract(
-                selected,
-                submission.definition.inputs,
+                request.inputs,
+                request.definition.inputs,
                 runtime_defined_inputs=getattr(
-                    submission.definition, "runtime_defined_inputs", False
+                    request.definition, "runtime_defined_inputs", False
                 ),
             )
-            self._validate_external_sources(selected)
+            self._validate_external_sources(request.inputs)
             record = _start_record(
-                submission,
-                selected,
+                request,
                 self._next_step,
                 runner.name,
-                effective_cache_policy,
                 self._defaults,
                 self._dispatch.application_modules,
                 name,
             )
-            source = SubmittedStep(submission, selected)
-            bypass_cache = self.skip_cache if skip_cache is None else skip_cache
-            if submission.is_curator:
-                step: _StepAttempt = CuratorStep(
-                    record,
-                    source=source,
-                    operation=cast(OperationDefinition, submission.instantiate()),
-                    tracker=self._tracker,
-                    runner=runner,
-                    dispatch=self._dispatch,
-                    runner_resources=submission.resources,
-                    skip_cache=bypass_cache,
-                    recorder=submission.recorder,
-                )
-            else:
-                step = CreatorStep(
-                    record,
-                    source=source,
-                    tracker=self._tracker,
-                    runner=runner,
-                    dispatch=self._dispatch,
-                    runner_resources=submission.resources,
-                    batch_strategy=submission.batch_strategy,
-                    skip_cache=bypass_cache,
-                    cache_policy=effective_cache_policy,
-                    failure_policy=failure_policy or self.failure_policy,
-                    recorder=submission.recorder,
-                )
+            coordinator = CuratorStep if request.is_curator else CreatorStep
+            step = coordinator(
+                record,
+                source=request,
+                tracker=self._tracker,
+                runner=runner,
+                dispatch=self._dispatch,
+            )
             return self._queue_step(step)
 
     def _queue_step(self, execution: _StepAttempt) -> StepFuture:
@@ -1047,24 +1020,22 @@ def _restore_runner(
 
 
 def _start_record(
-    submission: PipelineSubmission,
-    inputs: FrozenPipelineInputs,
+    request: CapturedStepRequest,
     step_number: int,
     runner_name: str,
-    cache_policy: CachePolicy,
     defaults: _PipelineDefaults,
     application_modules: tuple[str, ...],
     name: str | None,
 ) -> StepStartRecord:
-    definition = submission.definition
-    recorder = submission.recorder
-    diagnostics = inputs.diagnostic_data()
+    definition = request.definition
+    recorder = request.recorder
+    diagnostics = request.inputs.diagnostic_data()
     recorder._learn_json(diagnostics)
-    recorder._learn_json(submission.resources)
-    recorder._learn_json(submission.batch_strategy)
-    if not submission.is_curator and recorder.sanitize_json(
-        json.loads(submission.params_json)
-    ) != json.loads(submission.params_json):
+    recorder._learn_json(request.resources)
+    recorder._learn_json(request.batch_strategy)
+    if not request.is_curator and recorder.sanitize_json(
+        json.loads(request.params_json)
+    ) != json.loads(request.params_json):
         msg = "Scientific parameters overlap private submission configuration"
         raise ValueError(msg)
     return StepStartRecord(
@@ -1073,9 +1044,9 @@ def _start_record(
         step_name=definition.name if name is None else name,
         operation_class=f"{definition.__module__}.{definition.__qualname__}",
         params_json=(
-            json.dumps(recorder.sanitize_json(json.loads(submission.params_json)))
-            if submission.is_curator
-            else submission.params_json
+            json.dumps(recorder.sanitize_json(json.loads(request.params_json)))
+            if request.is_curator
+            else request.params_json
         ),
         input_refs_json=json.dumps(recorder.sanitize_json(diagnostics)),
         compute_backend=runner_name,
@@ -1083,11 +1054,10 @@ def _start_record(
             {
                 **defaults.options(),
                 "application_modules": application_modules,
-                "dynamic_output_roles": submission.is_curator
-                and not definition.outputs,
-                "cache_policy": cache_policy.value,
-                "resources": recorder.sanitize_json(submission.resources),
-                "execution": recorder.sanitize_json(submission.batch_strategy),
+                "dynamic_output_roles": request.is_curator and not definition.outputs,
+                "cache_policy": request.cache_policy.value,
+                "resources": recorder.sanitize_json(request.resources),
+                "execution": recorder.sanitize_json(request.batch_strategy),
             }
         ),
         output_roles_json=json.dumps(sorted(definition.outputs)),

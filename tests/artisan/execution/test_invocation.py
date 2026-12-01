@@ -15,7 +15,7 @@ from artisan.execution.executor import Executor
 from artisan.execution.invocation import (
     ExecuteFailure,
     PostprocessFailure,
-    reassemble_results,
+    _collect_execute_results,
     split_prepared_inputs,
 )
 from artisan.operations.base import OperationDefinition, PerArtifact
@@ -361,12 +361,7 @@ def test_uncertain_command_cleanup_prevents_finalization(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from artisan.execution.invocation import (
-        InvocationPaths,
-        execute_invocation,
-        postprocess_invocation,
-        prepare_invocation,
-    )
+    from artisan.execution.invocation import InvocationPaths, invoke_operation
     from artisan.utils.command_supervisor import CommandOwnershipError
 
     def uncertain() -> None:
@@ -376,18 +371,17 @@ def test_uncertain_command_cleanup_prevents_finalization(
     def forbidden(*args: object) -> None:
         pytest.fail("Uncertain invocation reached artifact finalization")
 
-    prepared = prepare_invocation(
-        _GenerateFile(),
-        FrozenInputContext("uncertain", {}),
-        InvocationPaths.create(tmp_path / "invocation"),
-        batch_size=1,
-        materialization_references={},
-    )
-    results = execute_invocation(prepared, LocalExecuteRouter())
     monkeypatch.setattr("artisan.execution.invocation.close_command_scope", uncertain)
     monkeypatch.setattr("artisan.execution.invocation.finalize_artifacts", forbidden)
     with pytest.raises(CommandOwnershipError, match="could not be confirmed"):
-        postprocess_invocation(prepared, results)
+        invoke_operation(
+            _GenerateFile(),
+            FrozenInputContext("uncertain", {}),
+            paths=InvocationPaths.create(tmp_path / "invocation"),
+            execute_router=LocalExecuteRouter(),
+            batch_size=1,
+            materialization_references={},
+        )
 
 
 class _EmptyMetrics(OperationDefinition):
@@ -586,7 +580,7 @@ class TestReassembleResults:
     def test_all_none(self, tmp_path: Path) -> None:
         d0 = tmp_path / "artifact_0"
         d0.mkdir()
-        memory, _files = reassemble_results([None, None], [str(d0), str(d0)])
+        memory, _files = _collect_execute_results([(str(d0), None), (str(d0), None)])
         assert memory is None
 
     def test_dict_concatenates_lists(self, tmp_path: Path) -> None:
@@ -599,7 +593,9 @@ class TestReassembleResults:
             {"created_files": ["a.txt"]},
             {"created_files": ["b.txt"]},
         ]
-        memory, _ = reassemble_results(results, [str(d0), str(d1)])
+        memory, _ = _collect_execute_results(
+            zip([str(d0), str(d1)], results, strict=True)
+        )
         assert memory == {"created_files": ["a.txt", "b.txt"]}
 
     def test_collects_files_from_all_dirs(self, tmp_path: Path) -> None:
@@ -611,7 +607,7 @@ class TestReassembleResults:
         d1.mkdir()
         (d1 / "out_1.csv").write_text("data1")
 
-        _, files = reassemble_results([None, None], [str(d0), str(d1)])
+        _, files = _collect_execute_results([(str(d0), None), (str(d1), None)])
         basenames = sorted(Path(filename).name for filename in files)
         assert basenames == ["out_0.csv", "out_1.csv"]
 
@@ -619,7 +615,9 @@ class TestReassembleResults:
         d0 = tmp_path / "artifact_0"
         d0.mkdir()
         results = ["result_a", "result_b"]
-        memory, _ = reassemble_results(results, [str(d0), str(d0)])
+        memory, _ = _collect_execute_results(
+            zip([str(d0), str(d0)], results, strict=True)
+        )
         assert memory == ["result_a", "result_b"]
 
     def test_reassembly_preserves_duplicate_basenames_and_order(
@@ -636,7 +634,9 @@ class TestReassembleResults:
             directories.append(str(directory))
             expected.append(str(path))
 
-        memory, files = reassemble_results([None, None], directories)
+        memory, files = _collect_execute_results(
+            (directory, None) for directory in directories
+        )
 
         assert memory is None
         assert files == expected

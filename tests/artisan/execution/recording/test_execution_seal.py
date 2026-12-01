@@ -125,7 +125,7 @@ def test_scientific_seal_publishes_complete_kernel_result_last(
         DeliveryIdentity,
         SuccessfulDelivery,
     )
-    from artisan.schemas.execution.retained_result import RetainedResultSeal
+    from artisan.schemas.execution.retained_result import StagedResultManifest
     from artisan.storage.io import retained_seal
     from artisan.utils.command_supervisor import close_command_scope
     from artisan.utils.hashing import compute_content_digest
@@ -134,7 +134,7 @@ def test_scientific_seal_publishes_complete_kernel_result_last(
     original = retained_seal.publish_immutable_bytes
 
     def publish_then_fail(fs, uri, encoded):
-        seal = RetainedResultSeal.model_validate_json(encoded)
+        seal = StagedResultManifest.model_validate_json(encoded)
         directory = Path(uri).parent
         for item in (*seal.tables, *seal.carriers):
             assert (directory / item.filename).is_file()

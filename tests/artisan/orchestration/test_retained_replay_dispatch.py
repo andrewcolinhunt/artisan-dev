@@ -37,7 +37,6 @@ from artisan.orchestration._creator_step import CreatorStep
 from artisan.orchestration._step_queue import RunSteps
 from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
 from artisan.orchestration.engine.pipeline_submission import (
-    SubmittedStep,
     freeze_submission,
 )
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
@@ -59,7 +58,6 @@ from artisan.schemas import (
     OutputSpec,
 )
 from artisan.schemas.execution.assignment import DeliveryIdentity, SealedDelivery
-from artisan.schemas.execution.batch_strategy import BatchStrategy
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.operation_config.runner_resources import RunnerResources
@@ -251,19 +249,16 @@ def _failed_source(
     runner.expected_pending = record.step_run_id
     execution = CreatorStep(
         record,
-        source=SubmittedStep(
-            freeze_submission(
-                _RuntimeCheckedFile, batch_strategy={"artifacts_per_unit": 2}
-            ),
-            normalize_pipeline_inputs(
+        source=freeze_submission(
+            _RuntimeCheckedFile,
+            batch_strategy={"artifacts_per_unit": 2},
+            inputs=normalize_pipeline_inputs(
                 {"items": [artifact, artifact]}, store_identity=committer.store_identity
             ),
         ),
         tracker=RetainedStepTracker(committer, "diagnostic-tests"),
         runner=runner,
         dispatch=dispatch,
-        runner_resources=RunnerResources(),
-        batch_strategy=BatchStrategy(),
     )
     with ThreadPoolExecutor() as pool:
         assert RunSteps().submit(execution, pool).result().status == StepStatus.FAILED

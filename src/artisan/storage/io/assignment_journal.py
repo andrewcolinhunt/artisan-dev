@@ -476,11 +476,11 @@ def _validate_capture(
     receipt: SealedDelivery, captured: CapturedRetainedDelivery
 ) -> None:
     observed = compute_content_digest(
-        canonical_json_bytes(captured.seal.model_dump(mode="json"))
+        canonical_json_bytes(captured.manifest.model_dump(mode="json"))
     )
     if (
         captured.receipt != receipt
-        or captured.seal.completion.delivery != receipt.delivery
+        or captured.manifest.completion.delivery != receipt.delivery
         or observed != receipt.seal_digest
         or captured.projection.input_context_digest
         != receipt.delivery.attempt.input_context_digest

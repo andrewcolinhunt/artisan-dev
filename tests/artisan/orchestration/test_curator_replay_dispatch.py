@@ -35,7 +35,6 @@ from artisan.orchestration.curator_replay import (
 )
 from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
 from artisan.orchestration.engine.pipeline_submission import (
-    SubmittedStep,
     freeze_submission,
 )
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
@@ -214,17 +213,15 @@ def case(backend_fs: Backend, tmp_path: Path) -> Case:
     )
     execution = CuratorStep(
         record,
-        operation=ReplayCurator(),
-        source=SubmittedStep(
-            freeze_submission(ReplayCurator),
-            normalize_pipeline_inputs(
+        source=freeze_submission(
+            ReplayCurator,
+            inputs=normalize_pipeline_inputs(
                 {"source": inputs}, store_identity=committer.store_identity
             ),
         ),
         tracker=RetainedStepTracker(committer, "source-run"),
         runner=runner,
         dispatch=dispatch,
-        runner_resources=RunnerResources(),
     )
     with ThreadPoolExecutor(max_workers=1) as pool:
         result = RunSteps().submit(execution, pool).result()
@@ -255,12 +252,11 @@ def _prepare(
 def _execute(case: Case, replay: CuratorReplayPreparation) -> CuratorStep:
     execution = CuratorStep(
         curator_replay_record(replay, runner_name=case.runner.name),
-        operation=replay.operation,
         source=replay,
         tracker=RetainedStepTracker(case.committer, "diagnostic-run"),
         runner=case.runner,
         dispatch=replace(case.dispatch, runtime_env=replay.runtime_env),
-        runner_resources=RunnerResources(),
+        replay_resources=RunnerResources(),
     )
     with ThreadPoolExecutor(max_workers=1) as pool:
         RunSteps().submit(execution, pool).result()

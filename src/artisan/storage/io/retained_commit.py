@@ -21,8 +21,8 @@ from artisan.schemas.execution.admission import AdmissionReference, ManagedCarri
 from artisan.schemas.execution.assignment import AssignmentIdentity, SealedDelivery
 from artisan.schemas.execution.retained_result import (
     ExternalCarrier,
-    RetainedResultSeal,
     RetainedTableFile,
+    StagedResultManifest,
 )
 from artisan.schemas.orchestration.output_reference import StoreIdentity
 from artisan.schemas.provenance.projection import (
@@ -185,7 +185,7 @@ class RetainedCommitter:
             )
             self._require_plan_owner(plan, receipt, reference)
             self._checkpoint("plan", receipt, None)
-            for carrier in captured.seal.carriers:
+            for carrier in captured.manifest.carriers:
                 managed = ManagedCarrier(
                     digest=carrier.digest, size_bytes=carrier.size_bytes
                 )
@@ -567,14 +567,14 @@ class RetainedCommitter:
             encoded = stream.read()
         if compute_content_digest(encoded) != receipt.seal_digest:
             return
-        seal = RetainedResultSeal.model_validate_json(encoded)
-        if seal.completion.delivery != receipt.delivery:
+        manifest = StagedResultManifest.model_validate_json(encoded)
+        if manifest.completion.delivery != receipt.delivery:
             msg = "Cleanup seal belongs to another delivery"
             raise StoreIntegrityError(msg)
         directory = posixpath.dirname(receipt.seal_uri)
         inventory: tuple[RetainedTableFile | ExternalCarrier, ...] = (
-            *seal.tables,
-            *seal.carriers,
+            *manifest.tables,
+            *manifest.carriers,
         )
         for item in inventory:
             self._remove_unchanged(

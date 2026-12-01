@@ -19,7 +19,6 @@ from artisan.orchestration._curator_step import CuratorStep
 from artisan.orchestration._step_queue import RunSteps
 from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
 from artisan.orchestration.engine.pipeline_submission import (
-    SubmittedStep,
     freeze_submission,
 )
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
@@ -81,15 +80,17 @@ def _run_step(
     steps = RunSteps()
     execution = CuratorStep(
         _record(operation, number),
-        operation=operation,
-        source=SubmittedStep(
-            freeze_submission(type(operation)),
-            normalize_pipeline_inputs(inputs, store_identity=committer.store_identity),
+        source=freeze_submission(
+            type(operation),
+            params=getattr(operation, "params", None),
+            runner_resources=RunnerResources(gpus=0),
+            inputs=normalize_pipeline_inputs(
+                inputs, store_identity=committer.store_identity
+            ),
         ),
         tracker=RetainedStepTracker(committer, "qualification-pipeline"),
         runner=runner,
         dispatch=dispatch,
-        runner_resources=RunnerResources(gpus=0),
     )
     execution.results.initialize()
     result = steps.submit(execution, pool).result(timeout=90)

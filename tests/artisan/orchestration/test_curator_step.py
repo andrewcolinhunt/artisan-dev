@@ -23,13 +23,12 @@ from artisan.orchestration._curator_step import (
 from artisan.orchestration._step_queue import RunSteps
 from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
 from artisan.orchestration.engine.pipeline_submission import (
-    SubmittedStep,
     freeze_submission,
 )
 from artisan.orchestration.engine.retained_curator import CuratorResults
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.runners.assignment import AssignmentSoftware
-from artisan.orchestration.runners.curator import CuratorLaunchError
+from artisan.orchestration.runners.curator import CuratorHandle, CuratorLaunchError
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.curator_admission import CuratorAdmissionReference
 from artisan.schemas.execution.storage_config import StorageConfig
@@ -191,10 +190,12 @@ def _execution(
     )
     return CuratorStep(
         record,
-        operation=operation,
-        source=SubmittedStep(
-            freeze_submission(type(operation)),
-            normalize_pipeline_inputs(None, store_identity=committer.store_identity),
+        source=freeze_submission(
+            type(operation),
+            params=getattr(operation, "params", None),
+            inputs=normalize_pipeline_inputs(
+                None, store_identity=committer.store_identity
+            ),
         ),
         tracker=tracker,
         runner=runner or _Runner(committer),
@@ -206,7 +207,6 @@ def _execution(
             root / "workers",
             preserve_staging=preserve_staging,
         ),
-        runner_resources=RunnerResources(),
     )
 
 
@@ -330,6 +330,81 @@ def test_cancel_during_input_resolution_prevents_admission_and_launch(
     assert result.status == StepStatus.CANCELLED
     assert result.cancellation_status == CancellationStatus.CONFIRMED
     assert execution.handles == ()
+    assert execution.ownership_state() == OwnershipState.CLOSED
+
+
+@pytest.mark.parametrize("reply", ["foreign", "duplicate", "no_owner"])
+def test_incomplete_curator_launch_evidence_keeps_ownership_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reply: str,
+) -> None:
+    execution = _execution(tmp_path)
+    runner = execution.runner
+    assert isinstance(runner, _Runner)
+    runner.foreign = reply == "foreign"
+    launch = runner.launch_curator
+
+    def incomplete(
+        curator: AdmittedCurator,
+        *,
+        software: AssignmentSoftware,
+        dispatch: AssignmentDispatch,
+    ) -> CuratorHandle:
+        if reply == "no_owner":
+            message = "Cleanup pending"
+            raise CuratorLaunchError(
+                message,
+                handles=(),
+                cancellation=CancellationAcknowledgement(CancellationStatus.REQUESTED),
+            )
+        handle = launch(curator, software=software, dispatch=dispatch)
+        message = "Invalid handle membership"
+        raise CuratorLaunchError(
+            message,
+            handles=(handle, handle) if reply == "duplicate" else (handle,),
+            cancellation=CancellationAcknowledgement(CancellationStatus.CONFIRMED),
+        )
+
+    monkeypatch.setattr(runner, "launch_curator", incomplete)
+    with ThreadPoolExecutor() as pool:
+        result = RunSteps().submit(execution, pool).result(timeout=15)
+    assert result.status == StepStatus.FAILED
+    assert result.cancellation_status == CancellationStatus.UNKNOWN
+    assert execution.ownership_state() == OwnershipState.UNKNOWN
+
+
+def test_cancel_while_provider_is_returning_curator_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execution = _execution(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    launch = execution.runner.launch_curator
+
+    def delay_reply(
+        curator: AdmittedCurator,
+        *,
+        software: AssignmentSoftware,
+        dispatch: AssignmentDispatch,
+    ) -> CuratorHandle:
+        handle = launch(curator, software=software, dispatch=dispatch)
+        entered.set()
+        assert release.wait(15)
+        return handle
+
+    monkeypatch.setattr(execution.runner, "launch_curator", delay_reply)
+    with ThreadPoolExecutor() as pool:
+        future = RunSteps().submit(execution, pool)
+        try:
+            assert entered.wait(15)
+            assert not execution.handles
+            assert execution.cancel().status == CancellationStatus.REQUESTED
+            assert not execution._owners_settled()
+        finally:
+            release.set()
+        result = future.result(timeout=15)
+    assert result.status == StepStatus.CANCELLED
+    assert (result.succeeded_count, result.failed_count) == (0, 0)
     assert execution.ownership_state() == OwnershipState.CLOSED
 
 

@@ -9,7 +9,7 @@ from concurrent.futures import Executor, Future
 from artisan.orchestration._creator_step import CreatorStep
 from artisan.orchestration._curator_step import CuratorStep
 from artisan.orchestration.engine.pipeline_inputs import FrozenPipelineInputs
-from artisan.orchestration.engine.pipeline_submission import SubmittedStep
+from artisan.orchestration.engine.pipeline_submission import CapturedStepRequest
 from artisan.orchestration.step_future import StepFuture
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.orchestration.output_reference import StepSource
@@ -38,10 +38,10 @@ class RunSteps:
             try:
                 if (
                     isinstance(step, CreatorStep)
-                    and isinstance(step.source, SubmittedStep)
+                    and isinstance(step.source, CapturedStepRequest)
                     and step.source.inputs.raw_paths != ()
                 ):
-                    step.plan = step.source.submission.compile()
+                    step.plan = step.source.compile()
                 step.future = pool.submit(
                     contextvars.copy_context().run, step.execute, self
                 )

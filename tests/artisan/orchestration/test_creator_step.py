@@ -38,11 +38,10 @@ from artisan.orchestration._creator_step import CreatorStep
 from artisan.orchestration._step_queue import RunSteps
 from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
 from artisan.orchestration.engine.pipeline_submission import (
-    SubmittedStep,
     freeze_submission,
 )
 from artisan.orchestration.engine.retained_inputs import (
-    PreparedAssignmentInputs,
+    UnitInputs,
 )
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.retained_replay import Definition, prepare_retained_replay
@@ -120,9 +119,12 @@ def _execution(
     )
     return CreatorStep(
         record,
-        source=SubmittedStep(
-            freeze_submission(definition),
-            normalize_pipeline_inputs(inputs, store_identity=committer.store_identity),
+        source=freeze_submission(
+            definition,
+            batch_strategy=batch,
+            inputs=normalize_pipeline_inputs(
+                inputs, store_identity=committer.store_identity
+            ),
         ),
         tracker=tracker,
         runner=runner,
@@ -134,8 +136,6 @@ def _execution(
             root / "workers",
             preserve_staging=preserve_staging,
         ),
-        runner_resources=RunnerResources(),
-        batch_strategy=batch or BatchStrategy(),
     )
 
 
@@ -907,6 +907,69 @@ def test_handle_becoming_done_between_polls_is_collected(tmp_path: Path) -> None
     assert runner.handle.reads == 1
 
 
+def test_launch_error_without_cleanup_owner_keeps_ownership_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execution = _execution(tmp_path, PredictMeasure, {"structure": [structure(0)]})
+
+    def unacknowledged(
+        assignments: Sequence[AdmittedAssignment],
+        *,
+        software: AssignmentSoftware,
+        dispatch: AssignmentDispatch,
+    ) -> tuple[AssignmentHandle, ...]:
+        message = "Worker cleanup pending"
+        raise AssignmentLaunchError(
+            message,
+            handles=(),
+            cancellation=CancellationAcknowledgement(CancellationStatus.REQUESTED),
+        )
+
+    monkeypatch.setattr(execution.runner, "launch", unacknowledged)
+    with ThreadPoolExecutor() as pool:
+        result = RunSteps().submit(execution, pool).result(timeout=15)
+    assert result.status == StepStatus.FAILED
+    assert result.cancellation_status == CancellationStatus.UNKNOWN
+    assert execution.ownership_state() == OwnershipState.UNKNOWN
+
+
+def test_cancel_while_provider_is_returning_handles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execution = _execution(tmp_path, PredictMeasure, {"structure": [structure(0)]})
+    entered, release = threading.Event(), threading.Event()
+    launch = execution.runner.launch
+
+    def delay_reply(
+        assignments: Sequence[AdmittedAssignment],
+        *,
+        software: AssignmentSoftware,
+        dispatch: AssignmentDispatch,
+    ) -> tuple[AssignmentHandle, ...]:
+        handles = launch(assignments, software=software, dispatch=dispatch)
+        for handle in handles:
+            handle.result(timeout=15)
+        entered.set()
+        assert release.wait(15)
+        return handles
+
+    monkeypatch.setattr(execution.runner, "launch", delay_reply)
+    with ThreadPoolExecutor() as pool:
+        future = RunSteps().submit(execution, pool)
+        try:
+            assert entered.wait(15)
+            assert not execution.dispatched_attempts()
+            assert execution.cancel().status == CancellationStatus.REQUESTED
+            assert not execution._handles_settled()
+        finally:
+            release.set()
+        result = future.result(timeout=15)
+    assert result.status == StepStatus.CANCELLED
+    assert (result.succeeded_count, result.failed_count) == (0, 0)
+    assert execution.ownership_state() == OwnershipState.CLOSED
+    assert not execution.results.outputs(result.step_run_id)
+
+
 def test_cancel_pending_resolution_prevents_late_launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1272,7 +1335,7 @@ def test_partial_admission_failure_fences_already_published_owner(
     original = _creator_step._publish_assignment
 
     def fail_second(
-        prepared: PreparedAssignmentInputs,
+        prepared: UnitInputs,
         plan: CompiledPlan,
         record: StepStartRecord,
         software: AssignmentSoftware,
@@ -1332,7 +1395,7 @@ def test_diagnostic_replay_dispatches_frozen_inputs_without_cache_reuse(
         replay = prepare_retained_replay(
             first.tracker.committer,
             source.delivery.delivery_id,
-            registered_definitions=_registered(first.source.submission.compile()),
+            registered_definitions=_registered(first.source.compile()),
             runtime_replacements={},
         )
         diagnostic = CreatorStep.from_replay(
@@ -1470,7 +1533,7 @@ def test_real_closed_authored_failure_selects_source_without_optional_diagnostic
     source = read_execution_source(committer, delivery.delivery_id)
     assert isinstance(source, FailedScientificExecutionSource)
     assert source.unit.failed_delivery == delivery
-    assert source.admission.recipe == execution.source.submission.compile().recipe
+    assert source.admission.recipe == execution.source.compile().recipe
     assert not source.plan.selected_receipts
 
 
