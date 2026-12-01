@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 from artisan.execution.assignment_reply import AssignmentReply, AssignmentReplyContext
-from artisan.execution.assignment_transport import (
-    AdmittedAssignment,
-    AssignmentDispatch,
-)
+from artisan.execution.assignment_transport import AdmittedAssignment
 from artisan.execution.local_call import InertWorkerCall, LocalCallHandle
 from artisan.execution.unit_command_gate import PackedUnitGate
 from artisan.execution.worker_bootstrap import serialize_worker_call
@@ -23,47 +22,64 @@ if TYPE_CHECKING:
     from artisan.execution.local_assignment import PreparedLocalBindings
 
 
+@dataclass(frozen=True)
+class LocalAssignmentRequest:
+    """The selected worker call and the local settings for one creator unit."""
+
+    assignment: Assignment | AdmittedAssignment
+    bindings: PreparedLocalBindings
+    worker_call: partial[SealedDelivery] = field(repr=False)
+    runtime_env: Mapping[str, str] = field(repr=False)
+    preserve_working: bool = False
+
+    @classmethod
+    def for_live_assignment(
+        cls,
+        assignment: Assignment,
+        bindings: PreparedLocalBindings,
+        sealer: RetainedResultSealer,
+        runtime_env: Mapping[str, str] | None = None,
+    ) -> Self:
+        """Run a live assignment with its supplied inputs and result sealer."""
+        from artisan.execution.assignment import execute_assignment
+
+        if isinstance(assignment, AdmittedAssignment) or sealer is None:
+            msg = "Live assignments require a live input and an explicit result sealer"
+            raise ValueError(msg)
+        environment = dict(runtime_env or {})
+        return cls(
+            assignment=assignment,
+            bindings=bindings,
+            worker_call=partial(
+                execute_assignment,
+                assignment,
+                bindings,
+                sealer,
+                runtime_env=environment,
+            ),
+            runtime_env=environment,
+        )
+
+
 class LocalAssignmentHandle(LocalCallHandle[SealedDelivery]):
     """Bind one admitted creator attempt to its shared supervised call owner."""
 
     def __init__(
         self,
-        assignment: Assignment | AdmittedAssignment,
-        bindings: PreparedLocalBindings,
-        sealer: RetainedResultSealer | None,
+        request: LocalAssignmentRequest,
         *,
         working_root: Path,
-        runtime_env: Mapping[str, str],
-        admission_dispatch: AssignmentDispatch | None = None,
         dispatch: Callable[[LocalCallHandle[SealedDelivery], Path], SealedDelivery]
         | None = None,
         worker_owner: WorkerOwner | None = None,
         gate: PackedUnitGate | None = None,
     ) -> None:
-        if isinstance(assignment, AdmittedAssignment):
-            if (
-                admission_dispatch is None
-                or sealer is not None
-                or dict(runtime_env) != dict(admission_dispatch.runtime_env)
-            ):
-                msg = "Persisted local assignments require their exact storage dispatch and built-in sealer"
-                raise ValueError(msg)
-        elif admission_dispatch is not None or sealer is None:
-            msg = "Live assignments require an explicit result sealer"
-            raise ValueError(msg)
-        self._assignment = assignment
-        self._admission_dispatch = admission_dispatch
-        self._bindings = bindings
-        self._sealer = sealer
+        self._request = request
         super().__init__(
-            bindings.worker_profile,
+            request.bindings.worker_profile,
             working_root=working_root,
-            runtime_env=runtime_env,
-            preserve_working=(
-                admission_dispatch.preserve_working
-                if admission_dispatch is not None
-                else False
-            ),
+            runtime_env=request.runtime_env,
+            preserve_working=request.preserve_working,
             dispatch=dispatch,
             worker_owner=worker_owner,
             gate=gate,
@@ -72,12 +88,12 @@ class LocalAssignmentHandle(LocalCallHandle[SealedDelivery]):
     @property
     def attempt(self) -> AssignmentAttempt:
         """Expose the exact admitted unit for provider-neutral controller ownership."""
-        return self._assignment.attempt
+        return self._request.assignment.attempt
 
     def _preflight(self) -> None:
         from artisan.execution.assignment import verify_assignment
 
-        verify_assignment(self._assignment, self._bindings)
+        verify_assignment(self._request.assignment, self._request.bindings)
 
     def _decode_reply(self, encoded: bytes) -> SealedDelivery:
         return AssignmentReply.model_validate_json(encoded).result(
@@ -85,38 +101,19 @@ class LocalAssignmentHandle(LocalCallHandle[SealedDelivery]):
         )
 
     def _write_payload(self, directory: Path) -> None:
-        from artisan.execution.admitted_worker import execute_admitted_assignment
-        from artisan.execution.assignment import execute_assignment
-
-        function: Callable[..., SealedDelivery]
-        args: tuple[object, ...]
-        kwargs: dict[str, object]
-        if isinstance(self._assignment, AdmittedAssignment):
-            assert self._admission_dispatch is not None
-            function = execute_admitted_assignment
-            args = (self._assignment, self._bindings, self._admission_dispatch)
-            kwargs = {"working_root": directory / "worker"}
-        else:
-            assert self._sealer is not None
-            function = execute_assignment
-            args = (self._assignment, self._bindings, self._sealer)
-            kwargs = {
-                "working_root": directory / "worker",
-                "runtime_env": self._runtime_env,
-            }
+        request = self._request
         call = serialize_worker_call(
-            function,
-            compatibility=self._bindings.compatibility,
-            args=args,
-            kwargs=kwargs,
-            application_modules=self._bindings.application_modules,
+            request.worker_call,
+            compatibility=request.bindings.compatibility,
+            kwargs={"working_root": directory / "worker"},
+            application_modules=request.bindings.application_modules,
         )
         self._check_cancelled()
         context = AssignmentReplyContext(
             attempt=self.attempt,
             payload_sha256=call.header.payload_sha256,
             sensitive_values=(
-                *self._bindings.diagnostic_sensitive_values,
+                *request.bindings.diagnostic_sensitive_values,
                 *self._runtime_env.values(),
                 *self.owner_sensitive_values,
             ),
@@ -149,9 +146,8 @@ def launch_local_assignment(
         raise ValueError(msg)
     working_root.mkdir(parents=True, exist_ok=True)
     return LocalAssignmentHandle(
-        assignment,
-        bindings,
-        sealer,
+        LocalAssignmentRequest.for_live_assignment(
+            assignment, bindings, sealer, runtime_env
+        ),
         working_root=working_root,
-        runtime_env=runtime_env or {},
     )

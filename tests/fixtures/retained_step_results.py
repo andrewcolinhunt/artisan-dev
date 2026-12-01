@@ -36,7 +36,7 @@ def main() -> None:
     step_result_plan.publish_immutable_bytes = interrupt_plan
     RetainedStepResults(
         RetainedStepTracker(committer, "synthetic-pipeline"), checkpoint=checkpoint
-    ).finish(
+    ).publish_step_result(
         request["step_run_id"],
         failures={
             int(index): StepUnitFailure.model_validate(failure)

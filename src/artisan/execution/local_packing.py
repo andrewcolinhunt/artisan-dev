@@ -13,20 +13,13 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import CancelledError, Future
 from concurrent.futures import TimeoutError as FutureTimeout
-from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Protocol, cast
 
 from pydantic import BaseModel, ConfigDict
 
-from artisan.execution.assignment import Assignment, RetainedResultSealer
-from artisan.execution.assignment_transport import (
-    AdmittedAssignment,
-    AssignmentDispatch,
-)
 from artisan.execution.compute.prepared import freeze_runtime_injections
-from artisan.execution.local_assignment import PreparedLocalBindings
 from artisan.execution.local_call import (
     InertLocalCallHandle,
     InertWorkerCall,
@@ -35,7 +28,7 @@ from artisan.execution.local_call import (
     _write_private,
 )
 from artisan.execution.local_profile import LocalWorkerProfile
-from artisan.execution.local_worker import LocalAssignmentHandle
+from artisan.execution.local_worker import LocalAssignmentHandle, LocalAssignmentRequest
 from artisan.execution.unit_command_gate import (
     PackedUnitGate,
     PackGateServer,
@@ -55,17 +48,6 @@ from artisan.utils.command_supervisor import (
     validate_worker_attachment,
 )
 from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
-
-
-@dataclass(frozen=True)
-class LocalAssignmentRequest:
-    """One admitted unit and its selected runtime values, independent of packing."""
-
-    assignment: Assignment | AdmittedAssignment
-    bindings: PreparedLocalBindings
-    sealer: RetainedResultSealer | None
-    runtime_env: Mapping[str, str] = field(default_factory=dict)
-    admission_dispatch: AssignmentDispatch | None = None
 
 
 class _UnitEntry(BaseModel):
@@ -399,12 +381,8 @@ def launch_local_assignments(
                 tuple(
                     partial(
                         LocalAssignmentHandle,
-                        request.assignment,
-                        request.bindings,
-                        request.sealer,
+                        request,
                         working_root=working_root,
-                        runtime_env=request.runtime_env,
-                        admission_dispatch=request.admission_dispatch,
                     )
                     for request in group
                 ),

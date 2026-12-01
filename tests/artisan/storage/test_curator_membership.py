@@ -243,7 +243,7 @@ def test_frozen_membership_reads_scientific_reuse_exports(
     case = retained_case(tmp_path, kind="alias")
     results, admission, receipts = prepare_scientific(committer, case)
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     current, admitted, _ = prepare_scientific(committer, case, step_run_id="b" * 32)
     if reuse == "unit":
         committer.journal.reuse(
@@ -253,7 +253,7 @@ def test_frozen_membership_reads_scientific_reuse_exports(
                 verify_cache_source, reader=RetainedReader(committer)
             ),
         )
-        current.finish(admitted.step_run_id)
+        current.publish_step_result(admitted.step_run_id)
     else:
         hit = current.lookup(admitted.step_run_id, CachePolicy.STEP_COMPLETED)
         assert hit is not None

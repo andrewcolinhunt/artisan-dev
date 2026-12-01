@@ -81,7 +81,7 @@ def _source(
         committer, retained_case(tmp_path, kind="alias")
     )
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     return read_current_step_outputs(committer, admission.step_run_id)[0].occurrences
 
 
@@ -171,7 +171,7 @@ def test_exact_reference_expansion_preserves_duplicates_after_later_retry(
     newer, new_admission, _ = prepare_scientific(
         committer, retained_case(tmp_path, kind="alias"), step_run_id="b" * 32
     )
-    newer.finish(
+    newer.publish_step_result(
         new_admission.step_run_id, failures={0: StepUnitFailure(error="failed retry")}
     )
     resolved = resolve_creator_inputs(
@@ -195,7 +195,9 @@ def test_failed_selected_attempt_does_not_fall_back_to_old_success(
     failed, admission, _ = prepare_scientific(
         committer, retained_case(tmp_path, kind="alias"), step_run_id="b" * 32
     )
-    failed.finish(admission.step_run_id, failures={0: StepUnitFailure(error="failure")})
+    failed.publish_step_result(
+        admission.step_run_id, failures={0: StepUnitFailure(error="failure")}
+    )
     frozen = normalize_pipeline_inputs(
         [output_reference(admission.step_run_id, store=committer.store_identity)],
         store_identity=committer.store_identity,
@@ -427,7 +429,7 @@ def test_registered_external_creator_input_checks_the_entire_selected_carrier(
         committer, external_case(tmp_path / "source", appendable=True)
     )
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     accepted = read_current_step_outputs(committer, admission.step_run_id)[
         0
     ].occurrences[0]

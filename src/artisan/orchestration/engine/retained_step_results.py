@@ -236,7 +236,7 @@ class RetainedStepResults:
         self._verify_sources(plan, read, state)
         self._verify_terminal(plan, read, state)
 
-    def finish(
+    def publish_step_result(
         self,
         step_run_id: str,
         *,

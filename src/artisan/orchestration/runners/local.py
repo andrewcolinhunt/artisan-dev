@@ -5,12 +5,14 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import ClassVar, Literal, cast
 
 from artisan.composites.base.called_operations import CalledOperation
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.composites.base.compiler import Definition, Parameters, compile_definition
+from artisan.execution.admitted_worker import execute_admitted_assignment
 from artisan.execution.application_bootstrap import validate_worker_applications
 from artisan.execution.assignment import verify_assignment
 from artisan.execution.assignment_transport import (
@@ -18,7 +20,11 @@ from artisan.execution.assignment_transport import (
     AssignmentDispatch,
 )
 from artisan.execution.curator_definition import capture_curator_definition
-from artisan.execution.curator_worker import AdmittedCurator, LocalCuratorHandle
+from artisan.execution.curator_worker import (
+    AdmittedCurator,
+    LocalCuratorHandle,
+    execute_admitted_curator,
+)
 from artisan.execution.environments.command_witness import prepare_command_witness
 from artisan.execution.environments.container_runtime import (
     ApptainerRuntime,
@@ -50,11 +56,10 @@ from artisan.execution.local_assignment import (
 )
 from artisan.execution.local_call import LocalCallStartupError
 from artisan.execution.local_packing import (
-    LocalAssignmentRequest,
     LocalPackStartupError,
     launch_local_assignments,
 )
-from artisan.execution.local_worker import LocalAssignmentHandle
+from artisan.execution.local_worker import LocalAssignmentHandle, LocalAssignmentRequest
 from artisan.execution.runtime_compatibility import verify_runtime_compatibility
 from artisan.execution.worker_requirements import (
     observed_controller_sources,
@@ -272,7 +277,9 @@ class LocalRunner:
             qualified_modules=software.application_modules,
         )
         try:
-            return LocalCuratorHandle(curator, software, dispatch)
+            return LocalCuratorHandle(
+                curator, software, dispatch, worker_entry=execute_admitted_curator
+            )
         except LocalCallStartupError as error:
             handle = cast(LocalCuratorHandle, error.handle)
             msg = "Local curator startup failed"
@@ -376,6 +383,11 @@ class LocalRunner:
         if not isinstance(software, PreparedLocalBindings):
             msg = "Local dispatch requires resolved local software"
             raise ValueError(msg)
+        if not all(isinstance(unit, AdmittedAssignment) for unit in assignments):
+            msg = (
+                "Local pipeline dispatch requires a persisted admission for every unit"
+            )
+            raise ValueError(msg)
         for assignment in assignments:
             verify_assignment(assignment, software)
         verify_runtime_compatibility(software.compatibility)
@@ -387,7 +399,13 @@ class LocalRunner:
             return ()
         requests = tuple(
             LocalAssignmentRequest(
-                assignment, software, None, dispatch.runtime_env, dispatch
+                assignment=assignment,
+                bindings=software,
+                worker_call=partial(
+                    execute_admitted_assignment, assignment, software, dispatch
+                ),
+                runtime_env=dispatch.runtime_env,
+                preserve_working=dispatch.preserve_working,
             )
             for assignment in assignments
         )

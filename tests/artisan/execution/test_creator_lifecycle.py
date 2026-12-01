@@ -141,7 +141,7 @@ def test_human_names_and_equal_names_keep_explicit_parents(
 ) -> None:
     artifacts = _inputs()
     with Executor(working_root=tmp_path / "work") as executor:
-        result = executor.invoke(
+        result = executor.invoke_creator_partition(
             operation_class(),
             FrozenInputContext("named", {"source": artifacts}),
             batch_size=2,
@@ -166,7 +166,7 @@ def test_human_names_and_equal_names_keep_explicit_parents(
 def test_split_and_whole_invocations_have_identical_outputs(tmp_path: Path) -> None:
     with Executor(working_root=tmp_path / "work") as executor:
         results = [
-            executor.invoke(
+            executor.invoke_creator_partition(
                 operation(),
                 FrozenInputContext(str(index), {"source": _inputs()}),
                 batch_size=2,
@@ -191,7 +191,7 @@ def test_returned_failure_keeps_cause_and_prevents_postprocess(
         Executor(working_root=tmp_path / "work") as executor,
         pytest.raises(ExecuteFailure, match="1/2 artifact executions failed") as caught,
     ):
-        executor.invoke(
+        executor.invoke_creator_partition(
             _SuffixOp(),
             FrozenInputContext("failed", {"source": _inputs()}),
             batch_size=2,

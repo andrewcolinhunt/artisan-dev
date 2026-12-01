@@ -96,7 +96,7 @@ def test_ordered_repeated_unit_reuse_resolves_each_original_once_per_call(
     original, admission, receipts = prepare_scientific(committer, case, count=2)
     for receipt in receipts:
         committer.accept(receipt)
-    original.finish(admission.step_run_id)
+    original.publish_step_result(admission.step_run_id)
     current, admitted, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=3
     )
@@ -109,7 +109,7 @@ def test_ordered_repeated_unit_reuse_resolves_each_original_once_per_call(
                 verify_cache_source, reader=RetainedReader(committer)
             ),
         )
-    current.finish(admitted.step_run_id)
+    current.publish_step_result(admitted.step_run_id)
     calls: list[str] = []
     resolve = query._read_execution_source
 
@@ -143,7 +143,7 @@ def test_whole_partial_reuse_keeps_original_failure_and_omits_infrastructure_slo
     original, admission, receipts = prepare_scientific(committer, case, count=3)
     committer.accept(receipts[0])
     failed = DeliveryIdentity.new(admission.assignments[1].attempt)
-    original.finish(
+    original.publish_step_result(
         admission.step_run_id,
         failures={
             1: StepUnitFailure(error="authored failure", failed_delivery=failed),
@@ -232,7 +232,7 @@ def test_latest_attempt_masks_earlier_execution_without_inventing_work(
     case = retained_case(tmp_path, kind="alias")
     original, admission, receipts = prepare_scientific(committer, case)
     committer.accept(receipts[0])
-    original.finish(admission.step_run_id)
+    original.publish_step_result(admission.step_run_id)
     current, admitted, _ = prepare_scientific(
         committer,
         case,
@@ -241,7 +241,7 @@ def test_latest_attempt_masks_earlier_execution_without_inventing_work(
         admit=latest not in {"pending", "cancelled"},
     )
     if latest == "failed":
-        current.finish(
+        current.publish_step_result(
             admitted.step_run_id, failures={0: StepUnitFailure(error="startup failed")}
         )
     elif latest in {"cancelled", "unknown"}:
@@ -287,7 +287,7 @@ def test_incomplete_selection_is_not_exposed_or_recovered(
 
     results.checkpoint = interrupt
     with pytest.raises(InterruptedError):
-        results.finish(admission.step_run_id)
+        results.publish_step_result(admission.step_run_id)
     before = committer._controls()
     assert _query(committer) == ()
     assert committer._controls().equals(before)
@@ -304,7 +304,7 @@ def test_failed_outer_step_still_lists_its_actual_successful_execution(
         committer, retained_case(tmp_path, kind="alias"), count=2
     )
     committer.accept(receipts[0])
-    results.finish(
+    results.publish_step_result(
         admission.step_run_id,
         failures={1: StepUnitFailure(error="unowned failure")},
         failure_policy=FailurePolicy.FAIL_FAST,
@@ -323,7 +323,7 @@ def test_metadata_membership_never_reads_carriers_or_optional_diagnostics(
         committer, external_case(tmp_path / "scratch")
     )
     plan = committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     committer.fs.rm(f"{committer.files_root}/{plan.carriers[0].relative_path}")
     diagnostic = f"{committer.delta_root}/_artisan/replay/{receipts[0].delivery.delivery_id}/configuration.json"
     committer.fs.makedirs(diagnostic.rsplit("/", 1)[0], exist_ok=True)
@@ -349,7 +349,7 @@ def test_fresh_read_rejects_changed_required_metadata_after_success(
         committer, retained_case(tmp_path, kind="alias")
     )
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     assert len(_query(committer)) == 1
     if target == "admission":
         path = (
@@ -386,7 +386,7 @@ def test_run_scope_and_one_captured_latest_attempt_selection(
         committer, retained_case(tmp_path, kind="alias")
     )
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     assert (
         query.read_retained_execution_membership(committer, pipeline_run_id="other")
         == ()
@@ -444,7 +444,7 @@ def test_lifecycle_and_sources_share_one_fresh_global_proof(
             committer, retained_case(tmp_path, kind="alias")
         )
         committer.accept(receipts[0])
-        results.finish(admission.step_run_id)
+        results.publish_step_result(admission.step_run_id)
     else:
         operation = DynamicCurator()
         curator, admitted, reference = admit_curator(

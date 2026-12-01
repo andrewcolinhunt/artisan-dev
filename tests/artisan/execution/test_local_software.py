@@ -240,7 +240,7 @@ def test_managed_native_parent_calls_command_with_its_selected_settings(
     )
     router = bindings.adapter(operation, (), runtime_env=qualified_software.runtime_env)
     with Executor(working_root=tmp_path / "parent") as executor:
-        result = executor.invoke(
+        result = executor.invoke_creator_partition(
             operation,
             FrozenInputContext("parent", {}),
             execute_router=router,

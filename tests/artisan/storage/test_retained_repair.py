@@ -204,7 +204,7 @@ def test_partial_and_whole_step_fences_are_resolved_by_exact_terminal_plans(
     case = retained_case(tmp_path, kind="alias")
     results, admission, receipts = prepare_scientific(committer, case, count=2)
     committer.accept(receipts[0])
-    results.finish(
+    results.publish_step_result(
         admission.step_run_id, failures={1: StepUnitFailure(error="tool failed")}
     )
     current, selected, _ = prepare_scientific(
@@ -387,7 +387,7 @@ def test_complete_plan_metadata_must_match_its_exact_terminal_and_sealed_rows(
             committer, retained_case(tmp_path, kind="alias")
         )
         committer.accept(receipts[0])
-        results.finish(step_run_id)
+        results.publish_step_result(step_run_id)
         original = read_step_result_plan(
             committer.delta_root, step_run_id, committer.fs
         )

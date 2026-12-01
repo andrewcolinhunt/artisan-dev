@@ -169,7 +169,7 @@ def _finish(
         committer, case, step_run_id=step_run_id
     )
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
 
 
 def _assessment() -> AssessmentSpec:
@@ -251,7 +251,7 @@ def test_latest_unusable_attempt_masks_history_but_exact_selection_survives(
         admit=status not in {"pending", "cancelled"},
     )
     if status == "failed":
-        current.finish(
+        current.publish_step_result(
             admission.step_run_id, failures={0: StepUnitFailure(error="tool failed")}
         )
     elif status == "cancelled":
@@ -298,7 +298,7 @@ def test_cached_population_preserves_exact_source_and_partial_state(
     case = _case()
     results, admission, receipts = prepare_scientific(committer, case, count=2)
     committer.accept(receipts[0])
-    results.finish(
+    results.publish_step_result(
         admission.step_run_id, failures={1: StepUnitFailure(error="failed slot")}
     )
     current, admitted, _ = prepare_scientific(
@@ -316,7 +316,7 @@ def test_cached_population_preserves_exact_source_and_partial_state(
                 verify_cache_source, reader=RetainedReader(committer)
             ),
         )
-        current.finish(admitted.step_run_id)
+        current.publish_step_result(admitted.step_run_id)
     observed = read_retained_metric_observations(committer, _selection(), [["score"]])
     assert observed.selection.step_run_id == "b" * 32
     assert observed.selection.execution_status == (
@@ -462,7 +462,7 @@ def test_curator_metric_reuse_keeps_current_membership_and_original_origin(
     case = _case() if metric else retained_case(tmp_path, kind="alias")
     results, admission, receipts = prepare_scientific(committer, case)
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     inputs = {
         "selected": RetainedReader(committer)
         .read(receipts[0])
@@ -549,7 +549,7 @@ def test_selected_inline_metrics_do_not_hydrate_required_external_support(
     case = _case(external=tmp_path / "support.bin")
     results, admission, receipts = prepare_scientific(committer, case)
     plan = committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     assert len(plan.carriers) == 1
     committer.fs.rm(uri_join(committer.files_root, plan.carriers[0].relative_path))
     observed = read_retained_metric_observations(committer, _selection(), [["score"]])

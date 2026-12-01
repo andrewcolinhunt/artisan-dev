@@ -171,7 +171,7 @@ def test_invocation_preserves_phases_ordered_equal_content_and_exact_lineage(
     context = FrozenInputContext("copy", {"source": [source, source]})
     operation_class.phases.clear()
     with Executor(working_root=tmp_path / "session") as executor:
-        result = executor.invoke(
+        result = executor.invoke_creator_partition(
             operation_class(),
             context,
             batch_size=2,
@@ -218,7 +218,7 @@ def test_session_keeps_file_intermediate_without_store_or_recording(
         "artisan.execution.context.builder.build_execution_context", forbidden
     )
     with Executor(working_root=tmp_path / "session") as executor:
-        first = executor.invoke(
+        first = executor.invoke_creator_partition(
             _GenerateFile(),
             FrozenInputContext("generate", {}),
             batch_size=1,
@@ -229,7 +229,7 @@ def test_session_keeps_file_intermediate_without_store_or_recording(
         path = Path(file.path)
         assert path.exists()
         assert file.origin_step_number is None
-        second = executor.invoke(
+        second = executor.invoke_creator_partition(
             _MeasureFile(),
             FrozenInputContext("measure", {"source": [file]}),
             batch_size=1,
@@ -275,7 +275,7 @@ def test_execute_failure_keeps_cause_and_never_postprocesses(
         with pytest.raises(
             ExecuteFailure, match="scientific execute failed"
         ) as captured:
-            executor.invoke(
+            executor.invoke_creator_partition(
                 _CopyMetrics(),
                 FrozenInputContext("failure", {"source": [source]}),
                 batch_size=1,
@@ -299,7 +299,7 @@ def test_unsuccessful_postprocess_does_not_finalize(
         Executor(working_root=tmp_path / "session") as executor,
         pytest.raises(PostprocessFailure, match="not valid"),
     ):
-        executor.invoke(
+        executor.invoke_creator_partition(
             _GenerateFile(),
             FrozenInputContext("failure", {}),
             batch_size=1,
@@ -338,7 +338,7 @@ def test_invocation_requires_captured_context_before_operation_code(
     with Executor(working_root=tmp_path / "session") as executor:
         if not captured:
             with pytest.raises(ValueError, match="not captured"):
-                executor.invoke(
+                executor.invoke_creator_partition(
                     _AssociatedMetrics(),
                     context,
                     batch_size=1,
@@ -347,7 +347,7 @@ def test_invocation_requires_captured_context_before_operation_code(
                 )
             assert _AssociatedMetrics.phases == []
         else:
-            result = executor.invoke(
+            result = executor.invoke_creator_partition(
                 _AssociatedMetrics(),
                 context,
                 batch_size=1,
@@ -405,7 +405,7 @@ class _EmptyMetrics(OperationDefinition):
 
 def test_invocation_preserves_explicit_empty_optional_output(tmp_path: Path) -> None:
     with Executor(working_root=tmp_path / "session") as executor:
-        result = executor.invoke(
+        result = executor.invoke_creator_partition(
             _EmptyMetrics(),
             FrozenInputContext("empty", {}),
             batch_size=1,
@@ -440,7 +440,7 @@ def test_pipeline_owns_drafts_before_finalization_and_preserves_existing_origins
     tmp_path: Path, step_number: int | None, origins: list[int | None]
 ) -> None:
     with Executor(working_root=tmp_path / "session") as executor:
-        result = executor.invoke(
+        result = executor.invoke_creator_partition(
             _OriginMetrics(),
             FrozenInputContext("origin", {}),
             batch_size=1,
@@ -519,7 +519,7 @@ def test_equal_config_occurrences_materialize_each_captured_dependency_view(
         },
     )
     with Executor(working_root=tmp_path / "session") as executor:
-        result = executor.invoke(
+        result = executor.invoke_creator_partition(
             _ReadConfigReferences(),
             context,
             batch_size=2,

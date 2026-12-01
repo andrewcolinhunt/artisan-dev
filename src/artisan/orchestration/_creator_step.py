@@ -171,7 +171,7 @@ class CreatorStep:
             observed = self._dispatch_and_collect(pending, software)
             failures = self._terminal_failures(observed)
             self._settle_cancellation()
-            result = self.results.finish(
+            result = self.results.publish_step_result(
                 self.record.step_run_id,
                 failures=failures,
                 duration_seconds=time.monotonic() - started,
@@ -720,7 +720,7 @@ class CreatorStep:
                 if self._user_cancelled
                 else self.fail_before_admission(error)
             )
-        return self.results.finish(
+        return self.results.publish_step_result(
             state.step_run_id,
             failures=failures,
             duration_seconds=time.monotonic() - started,

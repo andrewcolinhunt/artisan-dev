@@ -124,7 +124,8 @@ class StepFuture:
             timeout: Maximum seconds to wait. None means wait forever.
 
         Returns:
-            The terminal StepResult.
+            The terminal summary bound to its store and step attempt. For each
+            available role, ``output(role)`` selects the output published by that attempt.
 
         Raises:
             TimeoutError: If timeout expires before completion.
