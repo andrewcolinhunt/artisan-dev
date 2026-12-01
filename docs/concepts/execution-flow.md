@@ -58,7 +58,7 @@ the generator’s future selects the same attempt and waits for that selection.
 | `CreatorStep.execute` | Each `UnitInputs` contains the ordered input occurrences and their artifacts. The coordinator authorizes the units, checks for reuse and reserves worker launches. |
 | `invoke_operation` in `execution/invocation.py` | Follow the calls to preprocess and postprocess here. Between them, the native router calls the author's `execute_function`. The prepared router runs tool calls. Postprocess receives the ordered return values and files alongside the original input occurrences. |
 | `RetainedCommitter.accept` | The store verifies the worker's receipt and staged files before committing a unit. |
-| `RetainedStepResults.finish` and `outputs` | The store records the selected outcomes for this step attempt. A downstream reference reads the selected members of its role after publication completes. |
+| `RetainedStepResults.publish_step_result` and `outputs` | The store records the selected outcomes for this step attempt. A downstream reference reads the selected members of its role after publication completes. |
 
 ## Dispatch: preparing work
 

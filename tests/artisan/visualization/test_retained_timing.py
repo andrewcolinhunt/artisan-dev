@@ -53,7 +53,7 @@ def committer(tmp_path: Path) -> RetainedCommitter:
 def _accepted(committer: RetainedCommitter, scratch: Path) -> SealedDelivery:
     results, admission, receipts = prepare_scientific(committer, external_case(scratch))
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     return receipts[0]
 
 
@@ -195,7 +195,7 @@ def test_cache_selection_never_adds_historical_worker_duration(
     case = retained_case(tmp_path, kind="alias")
     results, admission, receipts = prepare_scientific(committer, case, count=2)
     committer.accept(receipts[0])
-    results.finish(
+    results.publish_step_result(
         admission.step_run_id, failures={1: StepUnitFailure(error="failed sibling")}
     )
     _publish(committer, _diagnostic(receipts[0]))
@@ -215,7 +215,7 @@ def test_cache_selection_never_adds_historical_worker_duration(
                 verify_cache_source, reader=RetainedReader(committer)
             ),
         )
-        current.finish(admitted.step_run_id)
+        current.publish_step_result(admitted.step_run_id)
     timing = read_retained_timings(committer)
     assert timing.execution_timings(7).is_empty()
     assert timing.command_timings(7).is_empty()
@@ -242,7 +242,7 @@ def test_failed_outer_step_excludes_its_successful_unit_observation(
         committer, retained_case(tmp_path, kind="alias"), count=2
     )
     committer.accept(receipts[0])
-    results.finish(
+    results.publish_step_result(
         admission.step_run_id,
         failures={1: StepUnitFailure(error="failed sibling")},
         failure_policy=FailurePolicy.FAIL_FAST,

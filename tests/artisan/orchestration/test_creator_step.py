@@ -593,20 +593,20 @@ def test_terminal_unknown_before_future_completion_still_retains_cleanup(
     execution.runner = runner
     persisted, release = threading.Event(), threading.Event()
     original_accept = execution.tracker.committer.accept
-    original_finish = execution.results.finish
+    original_publish = execution.results.publish_step_result
 
     def accept(receipt: SealedDelivery, *, preserve_staging: bool = False) -> None:
         original_accept(receipt, preserve_staging=preserve_staging)
         runner.owner.state = OwnershipState.UNKNOWN
 
     def finish(step_run_id: str, **kwargs: Any) -> StepResult:
-        result = original_finish(step_run_id, **kwargs)
+        result = original_publish(step_run_id, **kwargs)
         persisted.set()
         assert release.wait(15)
         return result
 
     monkeypatch.setattr(execution.tracker.committer, "accept", accept)
-    monkeypatch.setattr(execution.results, "finish", finish)
+    monkeypatch.setattr(execution.results, "publish_step_result", finish)
     with ThreadPoolExecutor() as pool:
         future = RunSteps().submit(execution, pool)
         try:

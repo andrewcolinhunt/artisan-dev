@@ -150,7 +150,7 @@ def _accepted(committer: RetainedCommitter, tmp_path: Path) -> SealedDelivery:
         committer, external_case(tmp_path)
     )
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     return receipts[0]
 
 
@@ -235,7 +235,7 @@ def test_whole_partial_failures_keep_required_identity_and_error_without_infrast
     source, admitted, receipts = prepare_scientific(committer, case, count=3)
     committer.accept(receipts[0])
     failed = DeliveryIdentity.new(admitted.assignments[1].attempt)
-    source.finish(
+    source.publish_step_result(
         admitted.step_run_id,
         failures={
             1: StepUnitFailure(
@@ -359,7 +359,7 @@ def test_failed_source_rejects_contradictory_optional_outcomes_without_losing_au
         committer, retained_case(tmp_path, kind="alias")
     )
     delivery = DeliveryIdentity.new(admitted.assignments[0].attempt)
-    results.finish(
+    results.publish_step_result(
         admitted.step_run_id,
         failures={
             0: StepUnitFailure(error="required failure", failed_delivery=delivery)

@@ -12,8 +12,8 @@ from fsspec.implementations.local import LocalFileSystem
 
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.execution.composition import (
+    CreatorPartitionInvoker,
     ExecuteAdapter,
-    OperationInvoker,
     execute_local_plan,
     validate_local_inputs,
 )
@@ -64,7 +64,7 @@ def local_inputs(
 def execute_local_call(
     plan: CompiledPlan,
     inputs: Mapping[str, Sequence[Artifact]],
-    invoke: OperationInvoker,
+    invoke_creator_partition: CreatorPartitionInvoker,
     root: Path | None,
     *,
     identity: str,
@@ -115,7 +115,7 @@ def execute_local_call(
     execution = execute_local_plan(
         plan,
         inputs,
-        invoke,
+        invoke_creator_partition,
         invocation_id=identity,
         execute_adapter=adapter,
         context_artifacts=captured,

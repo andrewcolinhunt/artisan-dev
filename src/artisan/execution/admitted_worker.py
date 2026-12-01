@@ -43,7 +43,10 @@ def execute_admitted_assignment(
     *,
     working_root: Path | None = None,
 ) -> SealedDelivery:
-    """Verify inputs and seal outputs, retaining scratch if worker closure is unknown."""
+    """Verify the unit inputs, run it, and return a receipt for controller acceptance.
+
+    Keep its working directory if worker closure is unknown.
+    """
     working_root = resolve_worker_directory(
         working_root, preserve_working=dispatch.preserve_working
     )

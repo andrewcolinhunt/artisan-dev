@@ -12,10 +12,12 @@ from fixtures.composition_operations import Transform
 
 from artisan.composites.base.compiler import compile_definition
 from artisan.composites.examples import GenerateAndScore
+from artisan.execution.admitted_worker import execute_admitted_assignment
 from artisan.execution.assignment_transport import (
     AdmittedAssignment,
     AssignmentDispatch,
 )
+from artisan.execution.curator_worker import execute_admitted_curator
 from artisan.execution.environments.requirements import ToolEnvironmentSelection
 from artisan.execution.local_packing import LocalPackStartupError
 from artisan.operations.curator.merge import Merge
@@ -352,7 +354,10 @@ def test_launch_submits_one_exact_pack_and_retains_startup_evidence(
     requests = launch.call_args.args[0]
     assert tuple(request.assignment for request in requests) == assignments
     assert all(
-        request.admission_dispatch is dispatch and request.sealer is None
+        request.worker_call.func is execute_admitted_assignment
+        and request.worker_call.args == (request.assignment, software, dispatch)
+        and request.runtime_env is dispatch.runtime_env
+        and request.preserve_working == dispatch.preserve_working
         for request in requests
     )
 
@@ -408,6 +413,8 @@ def test_launch_uses_resolved_application_selection_without_reopening_sources(
     else:
         assert execute() == ((handle,) if kind == "creator" else handle)
         launch.assert_called_once()
+        if kind == "curator":
+            assert launch.call_args.kwargs["worker_entry"] is execute_admitted_curator
 
 
 @pytest.mark.parametrize("closure", ["closed", "unknown"])

@@ -74,7 +74,7 @@ def test_artifact_query_shares_lifecycle_and_membership_proof(
     case = retained_case(tmp_path, kind="alias")
     results, admission, receipts = prepare_scientific(committer, case)
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     prove = committer._control_proof
     calls = 0
 
@@ -97,7 +97,7 @@ def test_artifact_query_rejects_removed_selected_terminal(
         committer, retained_case(tmp_path, kind="alias")
     )
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     assert _query(committer)
     path = uri_join(committer.delta_root, TablePath.STEPS.value)
     pl.read_delta(path).filter(pl.col("status") != "succeeded").write_delta(
@@ -114,7 +114,7 @@ def test_inspection_deduplicates_only_current_step_and_preserves_unit_reuse(
     results, admission, receipts = prepare_scientific(committer, case, count=2)
     for receipt in receipts:
         committer.accept(receipt)
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     artifact = next(iter(case.boundary.values()))
     assert _query(committer) == [(7, artifact.artifact_id, 1)]
     assert (
@@ -127,7 +127,7 @@ def test_inspection_deduplicates_only_current_step_and_preserves_unit_reuse(
         receipts[0],
         verify_source=partial(verify_cache_source, reader=RetainedReader(committer)),
     )
-    current.finish(admitted.step_run_id)
+    current.publish_step_result(admitted.step_run_id)
     assert _query(committer) == [(7, artifact.artifact_id, 1)]
     assert (
         len(read_current_step_outputs(committer, admitted.step_run_id)[0].occurrences)
@@ -148,7 +148,7 @@ def test_partial_whole_step_reuse_lists_only_original_successful_units(
     case = retained_case(tmp_path, kind="alias")
     results, admission, receipts = prepare_scientific(committer, case, count=2)
     committer.accept(receipts[0])
-    result = results.finish(
+    result = results.publish_step_result(
         admission.step_run_id, failures={1: StepUnitFailure(error="tool failed")}
     )
     assert result.status == StepStatus.PARTIAL
@@ -198,7 +198,7 @@ def test_latest_unusable_attempt_masks_previous_success(
     case = retained_case(tmp_path, kind="alias")
     results, admission, receipts = prepare_scientific(committer, case)
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     current, admitted, _ = prepare_scientific(
         committer,
         case,
@@ -207,7 +207,7 @@ def test_latest_unusable_attempt_masks_previous_success(
         admit=latest not in {"pending", "cancelled"},
     )
     if latest == "failed":
-        current.finish(
+        current.publish_step_result(
             admitted.step_run_id, failures={0: StepUnitFailure(error="tool failed")}
         )
     elif latest == "cancelled":
@@ -246,7 +246,7 @@ def test_incomplete_selection_is_not_recovered_or_exposed(
 
     results.checkpoint = interrupt
     with pytest.raises(InterruptedError):
-        results.finish(admission.step_run_id)
+        results.publish_step_result(admission.step_run_id)
     before = committer._controls()
     assert _query(committer) == []
     assert committer._controls().equals(before)
@@ -262,7 +262,7 @@ def test_support_only_content_is_not_listed(
     case = retained_case(tmp_path)
     results, admission, receipts = prepare_scientific(committer, case)
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     assert len(case.projection.support) == 2
     selected = query_retained_artifacts(committer, pipeline_run_id="synthetic-pipeline")
     assert [item.artifact_type for item in selected] == ["config"]
@@ -309,7 +309,7 @@ def test_metric_exports_preserve_direct_associations_and_scientific_duplicate_or
     )
     results, admission, receipts = prepare_scientific(committer, case)
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     selected = query_retained_artifacts(
         committer, pipeline_run_id="synthetic-pipeline", artifact_type="metric"
     )
@@ -344,7 +344,7 @@ def _unavailable_payload(
     case = external_case(scratch)
     results, admission, receipts = prepare_scientific(committer, case)
     plan = committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     expected = _query(committer)
     carrier = uri_join(committer.files_root, plan.carriers[0].relative_path)
     if changed == "missing":
@@ -379,7 +379,7 @@ def test_metadata_rejects_changed_exact_evidence(
         committer, retained_case(tmp_path, kind="alias")
     )
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     assert _query(committer)
     if changed == "terminal":
         table, expression = (

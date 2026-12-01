@@ -11,7 +11,7 @@ from uuid import uuid4
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.composites.base.compiler import Definition, Parameters, compile_definition
 from artisan.execution.composition import (
-    OperationInvoker,
+    CreatorPartitionInvoker,
 )
 from artisan.execution.inputs.local_context import (
     boundary_queries,
@@ -53,7 +53,7 @@ class ExecutorRuntime:
         definition: Definition,
         inputs: Mapping[str, Sequence[Artifact]],
         params: Parameters,
-        invoke: OperationInvoker,
+        invoke_creator_partition: CreatorPartitionInvoker,
         root: Path | None,
         *,
         external_files: Mapping[str, PreparedExternalFiles] | None = None,
@@ -66,7 +66,7 @@ class ExecutorRuntime:
         result = execute_local_call(
             plan,
             inputs,
-            invoke,
+            invoke_creator_partition,
             root,
             identity=identity,
             context=context,

@@ -56,7 +56,7 @@ def test_terminal_reads_share_proof_until_the_next_write(
     for receipt in receipts:
         committer.accept(receipt)
     if complete:
-        results.finish(admission.step_run_id)
+        results.publish_step_result(admission.step_run_id)
     original = committer._control_proof
     proofs = []
 
@@ -70,7 +70,7 @@ def test_terminal_reads_share_proof_until_the_next_write(
         result = (
             results.recover(admission.step_run_id)
             if complete
-            else results.finish(admission.step_run_id)
+            else results.publish_step_result(admission.step_run_id)
         )
     assert result.status == StepStatus.SUCCEEDED
     assert len(proofs) == (1 if complete else 6)
@@ -95,7 +95,7 @@ def test_publication_rechecks_whole_carriers_after_each_write(
 
     results.checkpoint = change_carrier
     with pytest.raises(StoreIntegrityError, match="carrier"):
-        results.finish(admission.step_run_id)
+        results.publish_step_result(admission.step_run_id)
     controls = pl.read_delta(
         uri_join(committer.delta_root, TablePath.LOGICAL_COMMITS.value),
         storage_options=committer.storage_options,
@@ -135,7 +135,7 @@ def test_complete_control_requires_a_fresh_terminal_read(
     with monkeypatch.context() as scope:
         scope.setattr(retained_step_results, "complete_control", change_after_complete)
         with pytest.raises(StoreIntegrityError):
-            results.finish(admission.step_run_id)
+            results.publish_step_result(admission.step_run_id)
     assert len(saved) == 1
     saved[0].write_delta(
         steps_path, mode="overwrite", storage_options=committer.storage_options
@@ -190,7 +190,7 @@ def test_terminal_write_cannot_hide_changed_source_authority(
 
     results.checkpoint = corrupt
     with pytest.raises(StoreIntegrityError):
-        results.finish(admission.step_run_id)
+        results.publish_step_result(admission.step_run_id)
     controls = pl.read_delta(
         uri_join(committer.delta_root, TablePath.LOGICAL_COMMITS.value),
         storage_options=committer.storage_options,
@@ -207,7 +207,7 @@ def test_complete_recovery_does_not_retain_positive_carrier_proof(
     committer = _committer(raw_backend_fs)
     results, admission, receipts = _prepare(committer, tmp_path, count=1, kind="file")
     accepted = committer.accept(receipts[0])
-    expected = results.finish(admission.step_run_id)
+    expected = results.publish_step_result(admission.step_run_id)
     assert results.recover(admission.step_run_id) == expected
     path = uri_join(committer.files_root, accepted.carriers[0].relative_path)
     original = committer.fs.cat_file(path)

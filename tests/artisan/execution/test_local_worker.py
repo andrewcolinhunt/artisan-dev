@@ -10,7 +10,7 @@ import pytest
 
 from artisan.execution.assignment import Assignment
 from artisan.execution.local_assignment import PreparedLocalBindings
-from artisan.execution.local_worker import LocalAssignmentHandle
+from artisan.execution.local_worker import LocalAssignmentHandle, LocalAssignmentRequest
 from artisan.schemas.execution.worker_ownership import OwnershipState, WorkerOwner
 from artisan.schemas.orchestration.step_lifecycle import CancellationStatus
 from artisan.utils.command_supervisor import (
@@ -42,11 +42,10 @@ def test_failed_future_preserves_actual_cleanup_outcome(
     working_root = tmp_path / "worker"
     working_root.mkdir()
     handle = LocalAssignmentHandle(
-        Mock(spec=Assignment),
-        Mock(spec=PreparedLocalBindings),
-        Mock(),
+        LocalAssignmentRequest.for_live_assignment(
+            Mock(spec=Assignment), Mock(spec=PreparedLocalBindings), Mock()
+        ),
         working_root=working_root,
-        runtime_env={},
     )
     expected = CommandOwnershipError if closure == "unknown" else RuntimeError
     with pytest.raises(expected):
@@ -79,11 +78,10 @@ def test_completed_unit_retains_shared_transport_ownership(
     transport_owner = Mock(spec=WorkerOwner)
     transport_owner.ownership_state.side_effect = lambda: state
     handle = LocalAssignmentHandle(
-        Mock(spec=Assignment),
-        Mock(spec=PreparedLocalBindings),
-        Mock(),
+        LocalAssignmentRequest.for_live_assignment(
+            Mock(spec=Assignment), Mock(spec=PreparedLocalBindings), Mock()
+        ),
         working_root=tmp_path,
-        runtime_env={},
         worker_owner=transport_owner,
     )
     assert handle.result(timeout=5) is receipt
@@ -112,11 +110,10 @@ def test_scratch_cleanup_failure_remains_unknown(
             Mock(side_effect=OSError("Synthetic cleanup failure")),
         )
         handle = LocalAssignmentHandle(
-            Mock(spec=Assignment),
-            Mock(spec=PreparedLocalBindings),
-            Mock(),
+            LocalAssignmentRequest.for_live_assignment(
+                Mock(spec=Assignment), Mock(spec=PreparedLocalBindings), Mock()
+            ),
             working_root=tmp_path,
-            runtime_env={},
         )
         with pytest.raises(CommandOwnershipError, match="scratch cleanup"):
             handle.result(timeout=5)

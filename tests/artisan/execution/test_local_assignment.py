@@ -509,7 +509,10 @@ def test_thread_start_failure_closes_created_owner(
     tmp_path: Path, bindings: PreparedLocalBindings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from artisan.execution.local_call import LocalCallStartupError
-    from artisan.execution.local_worker import LocalAssignmentHandle
+    from artisan.execution.local_worker import (
+        LocalAssignmentHandle,
+        LocalAssignmentRequest,
+    )
     from artisan.schemas.execution.worker_ownership import OwnershipState
     from artisan.utils.command_supervisor import CommandSupervisor
 
@@ -523,11 +526,10 @@ def test_thread_start_failure_closes_created_owner(
     monkeypatch.setattr(threading.Thread, "start", fail_start)
     with pytest.raises(LocalCallStartupError) as caught:
         LocalAssignmentHandle(
-            _assignment(bindings),
-            bindings,
-            _receipt,
+            LocalAssignmentRequest.for_live_assignment(
+                _assignment(bindings), bindings, _receipt
+            ),
             working_root=tmp_path,
-            runtime_env={},
         )
     assert caught.value.handle.ownership_state() == OwnershipState.CLOSED
     assert caught.value.cleanup_outcome.state == "closed"
@@ -627,9 +629,9 @@ def test_incompatible_packed_workers_reject_before_owner_creation(
     tmp_path: Path, bindings: PreparedLocalBindings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from artisan.execution.local_packing import (
-        LocalAssignmentRequest,
         launch_local_assignments,
     )
+    from artisan.execution.local_worker import LocalAssignmentRequest
 
     changed = replace(
         bindings,
@@ -642,7 +644,9 @@ def test_incompatible_packed_workers_reject_before_owner_creation(
     with pytest.raises(ValueError, match="one worker"):
         launch_local_assignments(
             [
-                LocalAssignmentRequest(_assignment(binding), binding, _receipt)
+                LocalAssignmentRequest.for_live_assignment(
+                    _assignment(binding), binding, _receipt
+                )
                 for binding in (bindings, changed)
             ],
             working_root=tmp_path,
@@ -662,11 +666,13 @@ def test_pack_startup_failure_retains_handles_and_stops_started_work(
     import time
 
     from artisan.execution.local_packing import (
-        LocalAssignmentRequest,
         LocalPackStartupError,
         launch_local_assignments,
     )
-    from artisan.execution.local_worker import LocalAssignmentHandle
+    from artisan.execution.local_worker import (
+        LocalAssignmentHandle,
+        LocalAssignmentRequest,
+    )
 
     monkeypatch.setattr(PreparedLocalBindings, "verify", lambda *_: None)
     monkeypatch.setattr(LocalAssignmentHandle, "_write_payload", lambda *_: None)
@@ -701,7 +707,9 @@ def test_pack_startup_failure_retains_handles_and_stops_started_work(
         original_start(thread)
 
     monkeypatch.setattr(threading.Thread, "start", start)
-    request = LocalAssignmentRequest(_assignment(bindings), bindings, _receipt)
+    request = LocalAssignmentRequest.for_live_assignment(
+        _assignment(bindings), bindings, _receipt
+    )
     working_root = tmp_path / "workers"
     with pytest.raises(LocalPackStartupError) as caught:
         launch_local_assignments(
@@ -1058,7 +1066,9 @@ def test_observed_credentials_reach_reply_redaction_before_json(
         AssignmentReplyContext,
     )
     from artisan.execution.environments.observed_worker import ObservedWorker
-    from artisan.execution.local_worker import LocalAssignmentHandle
+    from artisan.execution.local_worker import (
+        LocalAssignmentHandle,
+    )
     from artisan.execution.worker_bootstrap import PreparedProcessCall
     from artisan.schemas.execution.worker_transport import WorkerTransportHeader
 
