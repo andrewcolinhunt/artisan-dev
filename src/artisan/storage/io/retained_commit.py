@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import posixpath
 import threading
@@ -75,6 +76,8 @@ from artisan.storage.io.table_effect import apply_table_effect
 from artisan.utils.hashing import compute_content_digest, compute_stream_digest
 from artisan.utils.path import uri_join
 
+logger = logging.getLogger(__name__)
+
 
 def _identity_root(root: str, fs: AbstractFileSystem) -> str:
     """Resolve local aliases without rewriting remote object-key prefixes."""
@@ -132,7 +135,11 @@ class RetainedCommitter:
     def accept(
         self, receipt: SealedDelivery, *, preserve_staging: bool = False
     ) -> RetainedCommitPlan:
-        """Capture the admitted contract, claim one delivery and complete its effects."""
+        """Capture the admitted contract, claim one delivery and complete its effects.
+
+        Filesystem errors during post-completion staging cleanup are logged and can
+        be retried with the same receipt.
+        """
         with self._lock:
             return self._accept(receipt, preserve_staging=preserve_staging)
 
@@ -550,14 +557,22 @@ class RetainedCommitter:
         directory = retained_plan_directory(
             self.delta_root, plan.receipt.delivery.attempt.assignment
         )
-        for table in plan.tables:
-            for file in table.files:
-                self._remove_unchanged(
-                    uri_join(directory, file.relative_path),
-                    file.digest,
-                    file.size_bytes,
-                )
-        self._cleanup_delivery(plan.receipt)
+        try:
+            for table in plan.tables:
+                for file in table.files:
+                    self._remove_unchanged(
+                        uri_join(directory, file.relative_path),
+                        file.digest,
+                        file.size_bytes,
+                    )
+            self._cleanup_delivery(plan.receipt)
+        except OSError as exc:
+            logger.warning(
+                "Retained staging cleanup failed for delivery %s (%s)",
+                plan.receipt.delivery.delivery_id,
+                type(exc).__name__,
+            )
+            return
         self._checkpoint("cleanup", plan.receipt, None)
 
     def _cleanup_delivery(self, receipt: SealedDelivery) -> None:
