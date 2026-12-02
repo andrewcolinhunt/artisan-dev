@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from artisan.errors import StoreIntegrityError
-from artisan.orchestration.engine.step_tracker import StepTracker
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.curator_admission import CuratorAdmission
 from artisan.schemas.orchestration.step_lifecycle import CancellationStatus, StepStatus
@@ -16,6 +15,7 @@ from artisan.storage.cache.curator_lookup import (
     validate_curator_reuse_source,
 )
 from artisan.storage.core.curator_reader import CuratorReader
+from artisan.storage.core.step_history import decode_step_state, read_step_attempt
 from artisan.storage.io.curator_admission import read_curator_admission
 from artisan.storage.io.curator_control import verify_curator_controls
 from artisan.storage.io.curator_effects import (
@@ -213,13 +213,15 @@ def _validate_terminal(
     admission: CuratorAdmission,
     expected: StepResult,
 ) -> None:
-    state = coordinator.tracker.current_state(admission.record.step_run_id)
+    with coordinator.committer._read_snapshot() as read:
+        history = read_step_attempt(read, admission.record.step_run_id)
+    state = history.state
     _require_running(
         admission, state.status, state.step_spec_id, state.cancellation_status
     )
     table = staged.tables[TablePath.STEPS.value]
     terminal = table.get_row(table.keys[0])
-    coordinator._validate_terminal_history(terminal)
-    if StepTracker._validated_snapshot(terminal).to_step_result() != expected:
+    coordinator._validate_terminal_history(terminal, rows=history.rows)
+    if decode_step_state(terminal).to_step_result() != expected:
         msg = "Curator reuse terminal changed the source result or current admission"
         raise StoreIntegrityError(msg)

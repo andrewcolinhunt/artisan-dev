@@ -54,6 +54,7 @@ from artisan.storage.cache.retained_lookup import lookup_assignment
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_view import CuratorView
 from artisan.storage.core.retained_reader import RetainedReader
+from artisan.storage.core.step_history import read_step_attempt
 from artisan.storage.io.admission import publish_admission
 from artisan.storage.io.curator_admission import read_curator_admission
 from artisan.storage.io.curator_plan import read_curator_plan
@@ -169,7 +170,8 @@ def test_reuse_recovers_exact_source_after_controller_process_death(
         coordinator.staging.staging_dir,
     )
     if boundary == "table:orchestration/steps":
-        rows = recovery.tracker._rows_for_attempt(hit.admission.step_run_id)
+        with reopened._read_snapshot() as read:
+            rows = read_step_attempt(read, hit.admission.step_run_id).rows
         terminal = rows.sort("state_sequence").row(-1, named=True)
         conflicting = rows.with_columns(
             pl.when(pl.col("state_sequence") == terminal["state_sequence"])
@@ -177,10 +179,8 @@ def test_reuse_recovers_exact_source_after_controller_process_death(
             .otherwise(pl.col("step_name"))
             .alias("step_name")
         )
-        with monkeypatch.context() as patch:
-            patch.setattr(recovery.tracker, "_rows_for_attempt", lambda _: conflicting)
-            with pytest.raises(StoreIntegrityError, match="different evidence"):
-                recovery._validate_terminal_history(terminal)
+        with pytest.raises(StoreIntegrityError, match="different evidence"):
+            recovery._validate_terminal_history(terminal, rows=conflicting)
     recovered = recovery.recover(hit.admission.step_run_id)
     assert recovered.disposition == StepDisposition.CACHE_HIT
     plan = read_curator_plan(

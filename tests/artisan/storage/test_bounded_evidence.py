@@ -55,6 +55,25 @@ def test_canonical_key_matches_legacy_with_typed_special_values(tmp_path, value)
     assert table.keys == ((None,), ("a",), ("z",))
 
 
+def test_canonical_key_matches_recorded_table_effect(tmp_path):
+    rows = [
+        _row("z", value=float("nan")),
+        _row(None, value=float("inf")),
+        _row("a", value=-0.0),
+    ]
+    table, _paths = _table(tmp_path, rows, paths=2)
+
+    expected = "2d9922070c7bf7a2f735eb200976be8e"
+    commit_id = 'commit:"snowman \u2603"'
+    assert table.canonical_key(commit_id) == expected
+    assert (
+        canonical_table_plan_key(
+            commit_id, TABLE_PATH, pl.DataFrame(rows, schema=SCHEMA)
+        )
+        == expected
+    )
+
+
 @pytest.mark.parametrize("values", [(0.0, -0.0), (float("nan"), float("nan"))])
 def test_global_duplicate_uses_typed_equality_and_first_representative(
     tmp_path, values

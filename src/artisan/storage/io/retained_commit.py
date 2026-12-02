@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import posixpath
 import threading
@@ -41,7 +42,6 @@ from artisan.storage.io.curator_control import verify_curator_controls
 from artisan.storage.io.curator_plan import (
     CuratorCommitPlan,
     CuratorPlan,
-    read_curator_plan,
 )
 from artisan.storage.io.curator_reuse_plan import CuratorReusePlan
 from artisan.storage.io.delta_files import DeltaSnapshot, append_table_files
@@ -68,12 +68,14 @@ from artisan.storage.io.retained_seal import capture_retained_delivery
 from artisan.storage.io.step_result_plan import (
     StepResultPlan,
     WholeStepReuse,
-    read_step_result_plan,
     verify_step_decisions,
 )
 from artisan.storage.io.table_effect import apply_table_effect
+from artisan.storage.io.terminal_plan import read_terminal_plan
 from artisan.utils.hashing import compute_content_digest, compute_stream_digest
 from artisan.utils.path import uri_join
+
+logger = logging.getLogger(__name__)
 
 
 def _identity_root(root: str, fs: AbstractFileSystem) -> str:
@@ -132,7 +134,11 @@ class RetainedCommitter:
     def accept(
         self, receipt: SealedDelivery, *, preserve_staging: bool = False
     ) -> RetainedCommitPlan:
-        """Capture the admitted contract, claim one delivery and complete its effects."""
+        """Capture the admitted contract, claim one delivery and complete its effects.
+
+        Filesystem errors during post-completion staging cleanup are logged and can
+        be retried with the same receipt.
+        """
         with self._lock:
             return self._accept(receipt, preserve_staging=preserve_staging)
 
@@ -432,27 +438,14 @@ class RetainedCommitter:
                 raise StoreIntegrityError(msg)
             return registration
         if row["commit_kind"] == "step_result":
-            step_plan = read_step_result_plan(
-                self.delta_root, row["step_run_id"], self.fs
-            )
-            curator_plan = read_curator_plan(
-                self.delta_root, row["step_run_id"], self.fs
-            )
-            if curator_plan is not None:
-                if (
-                    step_plan is not None
-                    or row["logical_commit_id"] != curator_plan.logical_commit_id
-                ):
-                    msg = "Step control has conflicting curator and scientific plans"
-                    raise StoreIntegrityError(msg)
-                return curator_plan
+            terminal = read_terminal_plan(self.delta_root, row["step_run_id"], self.fs)
             if (
-                step_plan is None
-                or row["logical_commit_id"] != step_plan.logical_commit_id
+                terminal is None
+                or row["logical_commit_id"] != terminal.logical_commit_id
             ):
                 msg = "Step control has no immutable matching result plan"
                 raise StoreIntegrityError(msg)
-            return step_plan
+            return terminal
         if (
             row["commit_kind"] != "retained_result"
             or row["recovery_batch_id"] is not None
@@ -461,23 +454,11 @@ class RetainedCommitter:
             msg = "Logical commit control is outside the retained domain"
             raise StoreIntegrityError(msg)
         assignment_id = row["logical_commit_id"].removeprefix("retained_result:")
-        if len(assignment_id) != 32 or any(
-            char not in "0123456789abcdef" for char in assignment_id
-        ):
-            msg = "Retained control has an invalid assignment identity"
-            raise StoreIntegrityError(msg)
-        path = uri_join(
-            self.delta_root, "_artisan", "retained-commits", assignment_id, "plan.json"
-        )
-        with self.fs.open(path, "rb", cache_type="none") as stream:
-            candidate = RetainedCommitPlan.model_validate_json(stream.read())
-        plan = read_retained_plan(
-            self.delta_root, candidate.receipt.delivery.attempt.assignment, self.fs
-        )
-        if plan != candidate or plan.logical_commit_id != row["logical_commit_id"]:
+        retained = read_retained_plan(self.delta_root, assignment_id, self.fs)
+        if retained is None or retained.logical_commit_id != row["logical_commit_id"]:
             msg = "Retained control names another immutable plan"
             raise StoreIntegrityError(msg)
-        return plan
+        return retained
 
     def _verify_complete(
         self, plan: RetainedCommitPlan, controls: pl.DataFrame
@@ -550,14 +531,22 @@ class RetainedCommitter:
         directory = retained_plan_directory(
             self.delta_root, plan.receipt.delivery.attempt.assignment
         )
-        for table in plan.tables:
-            for file in table.files:
-                self._remove_unchanged(
-                    uri_join(directory, file.relative_path),
-                    file.digest,
-                    file.size_bytes,
-                )
-        self._cleanup_delivery(plan.receipt)
+        try:
+            for table in plan.tables:
+                for file in table.files:
+                    self._remove_unchanged(
+                        uri_join(directory, file.relative_path),
+                        file.digest,
+                        file.size_bytes,
+                    )
+            self._cleanup_delivery(plan.receipt)
+        except OSError as exc:
+            logger.warning(
+                "Retained staging cleanup failed for delivery %s (%s)",
+                plan.receipt.delivery.delivery_id,
+                type(exc).__name__,
+            )
+            return
         self._checkpoint("cleanup", plan.receipt, None)
 
     def _cleanup_delivery(self, receipt: SealedDelivery) -> None:

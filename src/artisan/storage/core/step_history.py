@@ -1,0 +1,389 @@
+"""Decode step lifecycle evidence under one storage read proof."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from dataclasses import dataclass
+from itertools import pairwise
+from typing import TYPE_CHECKING, Any
+
+import polars as pl
+from deltalake.exceptions import TableNotFoundError
+
+from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
+from artisan.schemas.enums import TablePath
+from artisan.schemas.orchestration.step_lifecycle import (
+    TERMINAL_STEP_STATUSES,
+    CancellationStatus,
+    StepDisposition,
+    StepStatus,
+    validate_cancellation_transition,
+    validate_step_transition,
+)
+from artisan.schemas.orchestration.step_state import StepState
+from artisan.storage.core.committed_scan import filter_committed_rows
+from artisan.storage.core.curator_result import (
+    dynamic_output_roles,
+    validate_dynamic_result,
+)
+from artisan.storage.core.table_schemas import get_physical_schema
+
+if TYPE_CHECKING:
+    from artisan.storage.io.retained_commit import RetainedCommitter
+    from artisan.storage.io.retained_read import RetainedReadSnapshot
+
+
+@dataclass(frozen=True)
+class StepAttemptHistory:
+    """A validated current state and its physical rows, including staged rows."""
+
+    rows: pl.DataFrame
+    state: StepState
+
+
+def read_step_history(
+    read: RetainedReadSnapshot,
+    *,
+    curator_evidence: Callable[[str], dict[str, pl.DataFrame]] | None = None,
+) -> tuple[pl.DataFrame, list[StepState]]:
+    """Read every exact attempt at one captured steps version and control proof."""
+    rows = _read_physical_rows(read)
+    _verify_completed_terminals(read)
+    return rows, [
+        _decode_live_attempt(group, read, curator_evidence=curator_evidence)
+        for group in rows.partition_by("step_run_id", maintain_order=True)
+    ]
+
+
+def find_step_attempt(
+    read: RetainedReadSnapshot, step_run_id: str
+) -> StepAttemptHistory | None:
+    """Read one exact attempt if present, retaining its staged physical rows."""
+    rows = _read_physical_rows(read, step_run_id=step_run_id)
+    _verify_completed_terminals(read, step_run_id=step_run_id)
+    if rows.is_empty():
+        return None
+    return StepAttemptHistory(rows, _decode_live_attempt(rows, read))
+
+
+def read_step_attempt(
+    read: RetainedReadSnapshot, step_run_id: str
+) -> StepAttemptHistory:
+    """Require an exact attempt at the caller's captured storage proof."""
+    attempt = find_step_attempt(read, step_run_id)
+    if attempt is None:
+        msg = f"Unknown step attempt {step_run_id}"
+        raise PersistenceIntegrityError(msg)
+    return attempt
+
+
+def current_step_state(committer: RetainedCommitter, step_run_id: str) -> StepState:
+    """Read the exact attempt's current state under a fresh proof."""
+    with committer._read_snapshot() as read:
+        return read_step_attempt(read, step_run_id).state
+
+
+def select_current_steps(
+    states: list[StepState], pipeline_run_id: str | None = None
+) -> list[StepState]:
+    """Select current positions from already validated lifecycle snapshots."""
+    if not states:
+        return []
+    run_id = (
+        pipeline_run_id
+        or max(states, key=lambda state: state.timestamp).pipeline_run_id
+    )
+    run_states = [state for state in states if state.pipeline_run_id == run_id]
+    return sorted(
+        latest_steps_by_position(run_states), key=lambda state: state.step_number
+    )
+
+
+def latest_steps_by_position(states: list[StepState]) -> list[StepState]:
+    """Select the latest attempt at each logical step number."""
+    latest: dict[int, StepState] = {}
+    for state in states:
+        previous = latest.get(state.step_number)
+        if previous is None or state.timestamp > previous.timestamp:
+            latest[state.step_number] = state
+    return list(latest.values())
+
+
+def _read_physical_rows(
+    read: RetainedReadSnapshot, *, step_run_id: str | None = None
+) -> pl.DataFrame:
+    try:
+        physical = read.snapshot(TablePath.STEPS.value)
+    except TableNotFoundError:
+        return pl.DataFrame(schema=get_physical_schema(TablePath.STEPS))
+    frames = []
+    for frame in physical.iter_frames():
+        _validate_physical_rows(frame)
+        selected = (
+            frame
+            if step_run_id is None
+            else frame.filter(pl.col("step_run_id") == step_run_id)
+        )
+        if not selected.is_empty():
+            frames.append(selected)
+    return pl.concat(frames) if frames else pl.DataFrame(schema=physical.schema)
+
+
+def _decode_live_attempt(
+    rows: pl.DataFrame,
+    read: RetainedReadSnapshot,
+    *,
+    curator_evidence: Callable[[str], dict[str, pl.DataFrame]] | None = None,
+) -> StepState:
+    attempt = rows["step_run_id"][0]
+    physical = _ordered_rows(rows)
+    if [row["state_sequence"] for row in physical] != list(range(len(physical))):
+        msg = f"Step attempt {attempt} has a sequence gap"
+        raise PersistenceIntegrityError(msg)
+    authoritative = filter_committed_rows(rows, TablePath.STEPS.value, read.controls)
+    if authoritative.is_empty():
+        msg = f"Step attempt {attempt} has no authoritative state"
+        raise PersistenceIntegrityError(msg)
+    snapshots = _ordered_rows(authoritative)
+    state = decode_step_history(snapshots)
+    if dynamic_output_roles(state.compute_options_json) and state.status in {
+        StepStatus.SUCCEEDED,
+        StepStatus.PARTIAL,
+    }:
+        if curator_evidence is None:
+            from artisan.storage.core.curator_evidence import (
+                read_curator_result_evidence,
+            )
+
+            evidence = read_curator_result_evidence(read.committer, attempt, _read=read)
+        else:
+            evidence = curator_evidence(attempt)
+        validate_dynamic_result(snapshots[-1], evidence)
+    return state
+
+
+def _ordered_rows(rows: pl.DataFrame) -> list[dict[str, Any]]:
+    unique = rows.unique(maintain_order=True).sort("state_sequence")
+    sequences = unique["state_sequence"]
+    if sequences.n_unique() != unique.height:
+        duplicate = sequences.filter(sequences.is_duplicated())[0]
+        msg = f"Step attempt {rows['step_run_id'][0]} has conflicting snapshots at sequence {duplicate}"
+        raise PersistenceIntegrityError(msg)
+    return unique.to_dicts()
+
+
+def decode_step_history(rows: list[dict[str, Any]]) -> StepState:
+    """Validate authoritative ordered rows and return the final state."""
+    validate_step_history(rows)
+    for row in rows[:-1]:
+        decode_step_state(row)
+    return decode_step_state(rows[-1])
+
+
+def _verify_completed_terminals(
+    read: RetainedReadSnapshot, *, step_run_id: str | None = None
+) -> None:
+    """Bind all selected terminals, including an entirely missing history row."""
+    from artisan.storage.io.curator_plan import CuratorCommitPlan
+    from artisan.storage.io.curator_reuse_plan import CuratorReusePlan
+    from artisan.storage.io.retained_metadata import (
+        read_curator_source_metadata,
+        read_terminal_metadata,
+    )
+    from artisan.storage.io.step_result_plan import StepResultPlan
+
+    controls = read.controls
+    if step_run_id is not None:
+        controls = controls.filter(
+            pl.col("logical_commit_id") == f"step_result:{step_run_id}"
+        )
+    owners = controls.filter(
+        (pl.col("commit_kind") == "step_result") & (pl.col("state") == "complete")
+    )["logical_commit_id"]
+    for owner in owners:
+        plan = read.completed_control_plan(owner)
+        if not isinstance(plan, (StepResultPlan, CuratorCommitPlan, CuratorReusePlan)):
+            msg = "Completed step has an incompatible terminal selection"
+            raise StoreIntegrityError(msg)
+        terminal = read_terminal_metadata(read, plan)
+        if (
+            isinstance(plan, CuratorCommitPlan)
+            and plan.table(TablePath.EXECUTIONS.value) is None
+            and terminal.status in {StepStatus.FAILED, StepStatus.CANCELLED}
+        ):
+            continue
+        if isinstance(plan, (CuratorCommitPlan, CuratorReusePlan)):
+            read_curator_source_metadata(read, plan, terminal)
+
+
+def _validate_physical_rows(rows: pl.DataFrame) -> None:
+    """Validate the physical lifecycle contract before selecting an attempt."""
+    if dict(rows.schema) != get_physical_schema(TablePath.STEPS):
+        msg = "Steps table has an unexpected physical schema"
+        raise PersistenceIntegrityError(msg)
+    if "state_sequence" not in rows.columns or rows["state_sequence"].null_count():
+        msg = "Steps table contains lifecycle rows without state_sequence"
+        raise PersistenceIntegrityError(msg)
+    if not rows.filter(pl.col("status") == "completed").is_empty():
+        msg = "Steps table contains unsupported legacy status 'completed'"
+        raise PersistenceIntegrityError(msg)
+    try:
+        for value in rows["status"].unique().to_list():
+            StepStatus(value)
+    except (TypeError, ValueError) as exc:
+        msg = f"Steps table contains an unknown lifecycle status: {exc}"
+        raise PersistenceIntegrityError(msg) from exc
+
+
+def decode_step_state(row: dict[str, Any]) -> StepState:
+    """Deserialize one row and enforce its status-specific facts."""
+    try:
+        state = _row_to_state(row)
+        if state.status in TERMINAL_STEP_STATUSES:
+            state.to_step_result()
+        else:
+            validate_nonterminal_row(row)
+    except PersistenceIntegrityError:
+        raise
+    except (TypeError, ValueError) as exc:
+        msg = (
+            f"Step attempt {row.get('step_run_id')} has an invalid "
+            f"{row.get('status')} snapshot: {exc}"
+        )
+        raise PersistenceIntegrityError(msg) from exc
+    return state
+
+
+def validate_step_history(rows: list[dict[str, Any]]) -> None:
+    """Validate owner stability and every lifecycle/ack edge."""
+    first = rows[0]
+    dynamic = dynamic_output_roles(first["compute_options_json"])
+    if dynamic and (
+        json.loads(first["output_roles_json"]) != []
+        or json.loads(first["output_types_json"]) != {}
+    ):
+        msg = "Dynamic output marker contradicts declared outputs"
+        raise PersistenceIntegrityError(msg)
+    if StepStatus(first["status"]) != StepStatus.PENDING:
+        msg = "Step lifecycle must start at pending"
+        raise PersistenceIntegrityError(msg)
+    owner_fields = (
+        "pipeline_run_id",
+        "replay_of_execution_run_id",
+        "step_number",
+        "step_name",
+        "operation_class",
+        "params_json",
+        "input_refs_json",
+        "compute_backend",
+        "compute_options_json",
+    )
+    for previous, current in pairwise(rows):
+        if any(previous[field] != current[field] for field in owner_fields):
+            msg = f"Step attempt {first['step_run_id']} changed owner metadata"
+            raise PersistenceIntegrityError(msg)
+        try:
+            current_status = StepStatus(current["status"])
+            if (
+                current_status
+                in {
+                    StepStatus.PENDING,
+                    StepStatus.RUNNING,
+                    StepStatus.SUCCEEDED,
+                    StepStatus.PARTIAL,
+                }
+                and not (
+                    dynamic
+                    and current_status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
+                )
+                and (
+                    json.loads(current["output_roles_json"])
+                    != json.loads(first["output_roles_json"])
+                    or json.loads(current["output_types_json"])
+                    != json.loads(first["output_types_json"])
+                )
+            ):
+                msg = f"Step attempt {first['step_run_id']} changed output contract"
+                raise PersistenceIntegrityError(msg)
+        except (TypeError, json.JSONDecodeError) as exc:
+            msg = f"Step attempt {first['step_run_id']} has invalid output metadata"
+            raise PersistenceIntegrityError(msg) from exc
+        try:
+            old_status = StepStatus(previous["status"])
+            new_status = StepStatus(current["status"])
+            old_cancellation = _parse_cancellation(previous["cancellation_status"])
+            new_cancellation = _parse_cancellation(current["cancellation_status"])
+            status_changed = old_status != new_status
+            cancellation_changed = old_cancellation != new_cancellation
+            if status_changed and cancellation_changed:
+                msg = (
+                    "One lifecycle snapshot cannot change status and "
+                    "cancellation evidence together"
+                )
+                raise ValueError(msg)
+            if status_changed:
+                validate_step_transition(old_status, new_status)
+            elif cancellation_changed:
+                validate_cancellation_transition(
+                    old_cancellation,
+                    new_cancellation,  # type: ignore[arg-type]
+                )
+            else:
+                msg = "Lifecycle snapshots must change status or cancellation evidence"
+                raise ValueError(msg)
+        except ValueError as exc:
+            raise PersistenceIntegrityError(str(exc)) from exc
+        previous_spec = previous["step_spec_id"]
+        if previous_spec is not None and current["step_spec_id"] != previous_spec:
+            msg = f"Step attempt {first['step_run_id']} changed its step spec ID"
+            raise PersistenceIntegrityError(msg)
+
+
+def validate_nonterminal_row(row: dict[str, Any]) -> None:
+    """Validate that a nonterminal snapshot carries no terminal facts."""
+    for field in ("total_count", "succeeded_count", "failed_count", "disposition"):
+        if row[field] is not None:
+            msg = f"nonterminal snapshot cannot carry {field}"
+            raise PersistenceIntegrityError(msg)
+
+
+def _row_to_state(row: dict[str, Any]) -> StepState:
+    """Deserialize one physical lifecycle row."""
+    metadata = json.loads(row["metadata"]) if row.get("metadata") else {}
+    return StepState(
+        pipeline_run_id=row["pipeline_run_id"],
+        step_run_id=row["step_run_id"],
+        replay_of_execution_run_id=row["replay_of_execution_run_id"],
+        step_number=row["step_number"],
+        step_name=row["step_name"],
+        step_spec_id=row["step_spec_id"],
+        status=StepStatus(row["status"]),
+        state_sequence=row["state_sequence"],
+        disposition=_parse_disposition(row.get("disposition")),
+        cancellation_status=_parse_cancellation(row.get("cancellation_status")),
+        operation_class=row["operation_class"],
+        params_json=row["params_json"],
+        input_refs_json=row["input_refs_json"],
+        compute_backend=row["compute_backend"],
+        compute_options_json=row["compute_options_json"],
+        total_count=row["total_count"],
+        succeeded_count=row["succeeded_count"],
+        failed_count=row["failed_count"],
+        timestamp=row["timestamp"],
+        duration_seconds=row["duration_seconds"],
+        error=row["error"],
+        metadata=metadata,
+        output_roles=frozenset(json.loads(row["output_roles_json"])),
+        output_types=json.loads(row["output_types_json"]),
+    )
+
+
+def _parse_disposition(value: object) -> StepDisposition | None:
+    """Parse a nullable persisted disposition."""
+    return StepDisposition(value) if isinstance(value, str) else None
+
+
+def _parse_cancellation(value: object) -> CancellationStatus | None:
+    """Parse a nullable persisted cancellation acknowledgement."""
+    return CancellationStatus(value) if isinstance(value, str) else None

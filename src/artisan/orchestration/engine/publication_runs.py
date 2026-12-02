@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,8 +18,7 @@ from artisan.orchestration.engine.retained_execution_query import (
     ExecutionMembership,
     _step_members,
 )
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
-from artisan.orchestration.engine.step_tracker import StepTracker
+from artisan.orchestration.engine.retained_run_status import _summarize_runs
 from artisan.orchestration.run_status import RunStatus, _iso, _step_status
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_lifecycle import (
@@ -59,6 +59,11 @@ from artisan.storage.core.execution_source import (
     _read_execution_source,
 )
 from artisan.storage.core.retained_reader import RetainedReader
+from artisan.storage.core.step_history import (
+    decode_step_history,
+    read_step_history,
+    select_current_steps,
+)
 from artisan.storage.core.table_schemas import STEPS_SCHEMA
 from artisan.storage.io.curator_control import CandidatePlan
 from artisan.storage.io.curator_plan import CuratorCommitPlan
@@ -86,7 +91,7 @@ class _CapturedRuns:
 
 
 def export_retained_runs(
-    reader: RetainedReader, destination: Path, *, redact: tuple[str, ...] = ()
+    reader: RetainedReader, destination: Path, *, redact: Sequence[str] = ()
 ) -> PublicationExport:
     """Copy a quiescent source with historical run selections, never control authority."""
     policy = PublicationPolicy.create(redact)
@@ -127,8 +132,7 @@ def _capture_runs(
     committer: RetainedCommitter, policy: PublicationPolicy
 ) -> _CapturedRuns:
     with committer._read_snapshot() as read:
-        tracker = RetainedStepTracker(committer, "")
-        rows, attempts = tracker._read_lifecycle(read)
+        rows, attempts = read_step_history(read)
         if read.controls.filter(pl.col("state") != "complete").height or any(
             state.status not in TERMINAL_STEP_STATUSES
             or state.cancellation_status
@@ -413,16 +417,14 @@ def _validate_run_rows(
         if group["state_sequence"].to_list() != list(range(group.height)):
             msg = "Inspection lifecycle has a sequence gap"
             raise StoreIntegrityError(msg)
-        snapshots = group.to_dicts()
-        StepTracker._validate_history(snapshots)
-        states = [StepTracker._validated_snapshot(row) for row in snapshots]
+        state = decode_step_history(group.to_dicts())
         if (
-            states[-1].status not in TERMINAL_STEP_STATUSES
-            or states[-1].cancellation_status == CancellationStatus.UNKNOWN
+            state.status not in TERMINAL_STEP_STATUSES
+            or state.cancellation_status == CancellationStatus.UNKNOWN
         ):
             msg = "Inspection lifecycle is not quiescent"
             raise StoreIntegrityError(msg)
-        attempts.append(states[-1])
+        attempts.append(state)
     _validate_terminals(runs, attempts)
     return attempts
 
@@ -484,7 +486,7 @@ def _validate_terminals(runs: InspectedRuns, attempts: list[StepState]) -> None:
 def list_publication_runs(publication: PublicationExport) -> pl.DataFrame:
     """Read the existing history shape without live controls or artifact hydration."""
     read = _read_runs(publication)
-    return StepTracker._summarize_runs(read.rows, read.attempts)
+    return _summarize_runs(read.rows, read.attempts)
 
 
 def publication_run_status(
@@ -495,7 +497,7 @@ def publication_run_status(
         msg = "Run inspection requires an explicit pipeline run"
         raise ValueError(msg)
     read = _read_runs(publication)
-    states = StepTracker._select_current_states(read.attempts, pipeline_run_id)
+    states = select_current_steps(read.attempts, pipeline_run_id)
     if not states:
         return RunStatus(
             pipeline_run_id=pipeline_run_id,
@@ -513,7 +515,7 @@ def publication_run_status(
         }
         counts[state.step_number] = Counter(kind for _, kind in unique)
     row = (
-        StepTracker._summarize_runs(read.rows, read.attempts)
+        _summarize_runs(read.rows, read.attempts)
         .filter(pl.col("pipeline_run_id") == pipeline_run_id)
         .row(0, named=True)
     )
@@ -580,7 +582,7 @@ def query_publication_artifacts(
         msg = "Artifact inspection requires an explicit pipeline run"
         raise ValueError(msg)
     read = _read_runs(publication)
-    states = StepTracker._select_current_states(read.attempts, pipeline_run_id)
+    states = select_current_steps(read.attempts, pipeline_run_id)
     selected = {
         (state.step_number, item.artifact_id): item.artifact_type
         for state in states

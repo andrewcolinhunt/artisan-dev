@@ -3,23 +3,25 @@
 from __future__ import annotations
 
 import shutil
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
+import polars as pl
 import pytest
 from botocore.exceptions import EndpointConnectionError
 from fixtures.retained_acceptance import open_committer
+from fixtures.retained_inspection import commit_inspection_attempt
 from fixtures.retained_results import retained_case
 from fsspec import AbstractFileSystem
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.composites.base.compiler import compile_definition
-from artisan.errors import StoreIntegrityError
+from artisan.errors import ArtifactIntegrityError, StoreIntegrityError
 from artisan.execution.admission_localization import localize_admission
 from artisan.execution.admitted_worker import execute_admitted_assignment
 from artisan.execution.assignment import Assignment
@@ -37,10 +39,13 @@ from artisan.operations.base import OperationDefinition
 from artisan.schemas import (
     Artifact,
     ArtifactResult,
+    ArtifactTypeDef,
+    ArtifactTypes,
     FileRefArtifact,
     InputSpec,
     OutputSpec,
 )
+from artisan.schemas.artifact.external import copy_verified_file, verify_complete_file
 from artisan.schemas.execution.assignment import AssignmentAttempt, AssignmentIdentity
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.storage_config import StorageConfig
@@ -49,12 +54,14 @@ from artisan.schemas.specs.input_models import (
     PostprocessInput,
     PreprocessInput,
 )
+from artisan.storage import ArtifactStore
 from artisan.storage.io.admission import (
     CapturedAdmission,
     capture_admission,
     publish_admission,
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_store import create_retained_store
 from artisan.utils.command_supervisor import CommandOwnershipError
 from artisan.utils.hashing import compute_content_digest
 from artisan.utils.log_paths import failure_log_relative_path
@@ -144,6 +151,71 @@ class _DirectSoftware:
         return lambda _operation, _path: LocalExecuteRouter()
 
 
+class _ExtensionArtifact(Artifact):
+    artifact_type: str = "test_extension_carrier"
+    payload_uri: str | None = None
+    content_digest: str | None = None
+    size_bytes: int | None = None
+    POLARS_SCHEMA: ClassVar[dict[str, type[pl.DataType]]] = {
+        "artifact_id": pl.String,
+        "origin_step_number": pl.Int32,
+        "content_digest": pl.String,
+        "size_bytes": pl.Int64,
+        "metadata": pl.String,
+    }
+    EXTERNALLY_BACKED: ClassVar[bool] = True
+    LOCATOR_FIELDS: ClassVar[frozenset[str]] = frozenset({"payload_uri"})
+
+    def _identity_payload(self) -> bytes | None:
+        if self.content_digest is None or self.size_bytes is None:
+            return None
+        return f"{self.content_digest}:{self.size_bytes}".encode()
+
+    def verify_external_content(self, *, fs: Any = None) -> None:
+        super().verify_external_content(fs=fs)
+        if self.payload_uri is None:
+            msg = "Extension artifact has no source location"
+            raise ValueError(msg)
+        verify_complete_file(
+            artifact_id=self.artifact_id,
+            artifact_type=self.artifact_type,
+            uri=self.payload_uri,
+            expected_digest=self.content_digest,
+            expected_size=self.size_bytes,
+            fs=fs,
+        )
+
+    def _materialize_content(self, directory: str, *, fs: Any = None) -> str:
+        assert self.payload_uri is not None
+        path = str(Path(directory) / "extension.bin")
+        copy_verified_file(
+            artifact_id=self.artifact_id,
+            artifact_type=self.artifact_type,
+            uri=self.payload_uri,
+            destination=path,
+            expected_digest=self.content_digest,
+            expected_size=self.size_bytes,
+            fs=fs,
+        )
+        self.materialized_path = path
+        return path
+
+
+@pytest.fixture
+def extension_artifact(monkeypatch: pytest.MonkeyPatch) -> type[_ExtensionArtifact]:
+    monkeypatch.setattr(ArtifactTypeDef, "_registry", dict(ArtifactTypeDef._registry))
+    monkeypatch.setattr(ArtifactTypes, "_registry", dict(ArtifactTypes._registry))
+    monkeypatch.setattr(ArtifactTypes, "TEST_EXTENSION_CARRIER", "", raising=False)
+
+    class _ExtensionType(ArtifactTypeDef):
+        key = "test_extension_carrier"
+        table_path = "artifacts/test_extension_carriers"
+        model = _ExtensionArtifact
+        required_references = None
+
+    return _ExtensionArtifact
+
+
 def _admitted(
     backend_fs: Backend, tmp_path: Path, kind: str
 ) -> tuple[AdmittedAssignment, AssignmentDispatch, RetainedCommitter, bytes]:
@@ -155,6 +227,21 @@ def _admitted(
         artifact for artifact in case.artifacts.values() if artifact.EXTERNALLY_BACKED
     ]
     content = _path(artifacts[0]).read_bytes()
+    admitted = _admit_carriers(committer, artifacts)
+    shutil.rmtree(scratch)
+    dispatch = AssignmentDispatch(
+        committer.delta_root,
+        committer.files_root,
+        f"{root}/staging",
+        storage,
+        tmp_path / "worker",
+    )
+    return admitted, dispatch, committer, content
+
+
+def _admit_carriers(
+    committer: RetainedCommitter, artifacts: Sequence[Artifact]
+) -> AdmittedAssignment:
     plan = compile_definition(_CopyCarrier)
     identity = AssignmentIdentity(step_run_id="a" * 32, unit_index=0)
     graph = OccurrenceGraph(boundary_invocation=identity.assignment_id)
@@ -180,18 +267,96 @@ def _admitted(
         step_number=7,
         delta_root=committer.delta_root,
         files_root=committer.files_root,
-        fs=fs,
+        fs=committer.fs,
     )
     committer.journal.admit(attempt, admission_digest=reference.record_digest)
-    shutil.rmtree(scratch)
-    dispatch = AssignmentDispatch(
-        committer.delta_root,
-        committer.files_root,
-        f"{root}/staging",
-        storage,
-        tmp_path / "worker",
+    return AdmittedAssignment(plan, reference)
+
+
+def test_registered_extension_carrier_preserves_identity_through_localization(
+    tmp_path: Path, extension_artifact: type[_ExtensionArtifact]
+) -> None:
+    fs = LocalFileSystem()
+    root = tmp_path / "destination"
+    committer = create_retained_store(str(root), str(tmp_path / "files"), fs=fs)
+    content = b"extension payload"
+    source = tmp_path / "extension.bin"
+    source.write_bytes(content)
+    draft = extension_artifact(
+        payload_uri=str(source),
+        content_digest=compute_content_digest(content),
+        size_bytes=len(content),
+        origin_step_number=0,
     )
-    return AdmittedAssignment(plan, reference), dispatch, committer, content
+    draft.finalize()
+    commit_inspection_attempt(root, committer=committer, outputs={"files": [draft]})
+    assert draft.payload_uri == str(source)
+    source.unlink()
+
+    store = ArtifactStore(str(root), fs=fs, files_root=committer.files_root)
+    destination_id = draft.artifact_id
+    assert destination_id is not None
+    loaded = store.get_artifact(destination_id)
+    assert isinstance(loaded, extension_artifact)
+    destination_row = loaded.to_row()
+    assert destination_row == draft.to_row()
+    managed_uri = loaded.payload_uri
+    assert managed_uri is not None
+    assert Path(managed_uri).is_relative_to(committer.files_root)
+    assert Path(managed_uri).read_bytes() == content
+    unbound = extension_artifact.from_row(destination_row)
+    assert unbound.payload_uri is None
+    with pytest.raises(ValueError, match="no source location"):
+        _admit_carriers(committer, [unbound])
+
+    admitted = _admit_carriers(committer, [loaded])
+    worker_dir = tmp_path / "worker"
+    with capture_admission(
+        admitted.admission,
+        delta_root=committer.delta_root,
+        files_root=committer.files_root,
+        fs=fs,
+        verify_producer=committer._verify_producer,
+    ) as captured:
+        (address,) = captured.record.boundary.input_roles()["items"]
+        bound = captured.artifacts[address]
+        assignment = localize_admission(
+            admitted,
+            captured,
+            files_root=committer.files_root,
+            directory=worker_dir,
+            fs=fs,
+        )
+        (localized,) = assignment.inputs["items"]
+        assert isinstance(localized, extension_artifact)
+        assert localized.artifact_id == bound.artifact_id == destination_id
+        assert localized.to_row() == bound.to_row() == destination_row
+        assert localized.payload_uri is not None
+        assert Path(localized.payload_uri).is_relative_to(worker_dir)
+        assert Path(localized.payload_uri).read_bytes() == content
+        assert isinstance(bound, extension_artifact)
+        assert bound.payload_uri == loaded.payload_uri == managed_uri
+
+    Path(managed_uri).write_bytes(b"changed payload!!")
+    with pytest.raises(ArtifactIntegrityError, match="integrity|carrier|digest"):
+        store.get_artifact(destination_id)
+
+    source.write_bytes(content)
+    locations = pl.DataFrame(
+        {
+            "artifact_id": [destination_id, destination_id],
+            "uri": [str(source), managed_uri],
+        }
+    )
+    rows = pl.DataFrame([destination_row], schema=extension_artifact.POLARS_SCHEMA)
+    with pytest.raises(ArtifactIntegrityError, match="failed integrity"):
+        store._hydrate_rows(draft.artifact_type, rows, locations)
+
+    Path(managed_uri).unlink()
+    fallback = store._hydrate_rows(draft.artifact_type, rows, locations)[destination_id]
+    assert isinstance(fallback, extension_artifact)
+    assert fallback.payload_uri == str(source)
+    assert fallback.to_row() == destination_row
 
 
 @pytest.mark.parametrize("kind", ["file", "appendable"])

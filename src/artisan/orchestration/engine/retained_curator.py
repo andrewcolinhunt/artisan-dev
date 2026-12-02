@@ -14,7 +14,6 @@ from artisan.orchestration.engine.curator_reuse import (
     reuse_curator_result,
 )
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
-from artisan.orchestration.engine.step_tracker import StepTracker
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.curator_admission import (
     CuratorAdmission,
@@ -31,12 +30,17 @@ from artisan.schemas.orchestration.step_state import StepState
 from artisan.schemas.provenance.curator_projection import CuratorProjection
 from artisan.storage.cache.curator_dependencies import validate_curator_cache_proof
 from artisan.storage.cache.curator_lookup import CuratorCacheHit
-from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.committed_scan import verify_snapshot_effect
 from artisan.storage.core.curator_result import validate_dynamic_result
 from artisan.storage.core.curator_view import CuratorView
+from artisan.storage.core.step_history import (
+    find_step_attempt,
+    read_step_attempt,
+    validate_step_history,
+)
 from artisan.storage.core.table_schemas import get_schema
 from artisan.storage.io.bounded_evidence import DiskTable
+from artisan.storage.io.curator_acceptance import _validate_curator_artifacts
 from artisan.storage.io.curator_admission import (
     publish_curator_admission,
     read_curator_admission,
@@ -104,9 +108,13 @@ class CuratorResults:
         """Bind exact source visibility before an ordinary curator may execute."""
         admission = CuratorAdmission.model_validate(admission)
         with self.committer._lock, self.tracker._lock:
-            if self.tracker._rows_for_attempt(admission.record.step_run_id).is_empty():
+            with self.committer._read_snapshot() as read:
+                history = find_step_attempt(read, admission.record.step_run_id)
+            state = (
                 self.tracker.create_attempt(admission.record)
-            state = self.tracker.current_state(admission.record.step_run_id)
+                if history is None
+                else history.state
+            )
             reference = CuratorAdmissionReference(
                 step_run_id=admission.record.step_run_id,
                 admission_digest=admission.digest,
@@ -177,7 +185,8 @@ class CuratorResults:
                 reference, delta_root=self.committer.delta_root, fs=self.committer.fs
             )
             with self.committer._read_snapshot() as read:
-                rows, state = self.tracker._read_state(reference.step_run_id, read)
+                history = read_step_attempt(read, reference.step_run_id)
+                state = history.state
                 if (
                     state.status != StepStatus.RUNNING
                     or state.step_spec_id != reference.admission_digest
@@ -197,8 +206,7 @@ class CuratorResults:
                     result.status,
                     step_spec_id=reference.admission_digest,
                     result=result,
-                    rows=rows,
-                    controls=read.controls,
+                    history=history,
                 )
             self.staging.stage_orchestrator_dataframe(
                 terminal,
@@ -263,7 +271,8 @@ class CuratorResults:
                 reference, delta_root=self.committer.delta_root, fs=self.committer.fs
             )
             with self.committer._read_snapshot() as read:
-                rows, state = self.tracker._read_state(reference.step_run_id, read)
+                history = read_step_attempt(read, reference.step_run_id)
+                state = history.state
                 if (
                     state.status != StepStatus.RUNNING
                     or state.step_spec_id != reference.admission_digest
@@ -289,8 +298,7 @@ class CuratorResults:
                     result.status,
                     step_spec_id=admission.digest,
                     result=result,
-                    rows=rows,
-                    controls=read.controls,
+                    history=history,
                 )
             with prepare_curator_terminal(admission, terminal, self.staging) as staged:
                 with self.committer._read_snapshot() as read:
@@ -449,14 +457,15 @@ class CuratorResults:
         terminal = staged.tables[TablePath.STEPS.value].get_row(
             staged.tables[TablePath.STEPS.value].keys[0]
         )
-        rows, current = self.tracker._read_state(admission.record.step_run_id, read)
+        history = read_step_attempt(read, admission.record.step_run_id)
+        current = history.state
         if (
             current.status != StepStatus.RUNNING
             or current.step_spec_id != admission.digest
         ):
             msg = "Curator pending result no longer matches its running admission"
             raise StoreIntegrityError(msg)
-        self._validate_terminal_history(terminal, rows=rows)
+        self._validate_terminal_history(terminal, rows=history.rows)
         if TablePath.EXECUTIONS.value not in staged.tables:
             cancelled = current.cancellation_status == CancellationStatus.CONFIRMED
             if (
@@ -475,13 +484,6 @@ class CuratorResults:
                 )
                 raise StoreIntegrityError(msg)
             return
-        store = ArtifactStore(
-            self.committer.delta_root,
-            fs=self.committer.fs,
-            storage_options=self.committer.storage_options,
-            files_root=self.committer.files_root,
-            _view=view,
-        )
         memberships = _frame(staged, TablePath.EXECUTION_EDGES)
         references = {
             group["execution_run_id"][0]: set(group["artifact_id"])
@@ -533,9 +535,11 @@ class CuratorResults:
             raise StoreIntegrityError(msg)
         for execution_id in executions["execution_run_id"]:
             references.setdefault(execution_id, set())
-        types = store.validate_staged_artifacts(
-            artifact_tables if artifact_tables is not None else staged.tables,
-            references,
+        types = _validate_curator_artifacts(
+            read,
+            admitted_controls=view.controls,
+            tables=artifact_tables if artifact_tables is not None else staged.tables,
+            references=references,
             per_execution_artifact_ids=staged.per_execution_artifact_ids,
         )
         frames = {
@@ -553,15 +557,10 @@ class CuratorResults:
         validate_dynamic_result(terminal, frames)
 
     def _validate_terminal_history(
-        self, terminal: dict[str, Any], *, rows: pl.DataFrame | None = None
+        self, terminal: dict[str, Any], *, rows: pl.DataFrame
     ) -> None:
         """Validate exact retry when terminal bytes precede completed ownership."""
-        history = (
-            rows
-            if rows is not None
-            else self.tracker._rows_for_attempt(terminal["step_run_id"])
-        )
-        snapshots = history.unique().sort("state_sequence").to_dicts()
+        snapshots = rows.unique().sort("state_sequence").to_dicts()
         existing = [
             row
             for row in snapshots
@@ -575,7 +574,7 @@ class CuratorResults:
                 raise StoreIntegrityError(msg)
         else:
             snapshots.append(terminal)
-        StepTracker._validate_history(snapshots)
+        validate_step_history(snapshots)
 
     def _publish_carriers(self, carriers: CuratorCarrierEvidence) -> None:
         publish_curator_carriers(
@@ -624,7 +623,7 @@ class CuratorResults:
     ) -> StepResult:
         """Verify payloads and exact lifecycle before leaving the completion read."""
         self._verify_complete(plan, read)
-        _, state = self.tracker._read_state(plan.step_run_id, read)
+        state = read_step_attempt(read, plan.step_run_id).state
         return state.to_step_result()
 
     def _verify_complete(self, plan: CuratorPlan, read: RetainedReadSnapshot) -> None:

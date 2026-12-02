@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import posixpath
-from datetime import datetime
-from enum import Enum
 from typing import Any
 
 import polars as pl
@@ -18,7 +16,10 @@ from artisan.storage.core.table_schemas import (
     get_physical_schema_for_path,
     is_global_artifact_table,
 )
-from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
+from artisan.storage.io.table_effect_encoding import (
+    encode_table_row,
+    table_effect_digest,
+)
 
 
 class PlannedFile(BaseModel):
@@ -115,16 +116,13 @@ def canonical_table_plan_key(
     """Hash a table's canonical ownerless planned rows."""
     natural_key = get_natural_key(table_path)
     effect = _planned_effect_rows(table_path, frame, natural_key)
-    rows = _canonical_rows(comparable_effect_rows(table_path, effect), natural_key)
-    return compute_content_digest(
-        canonical_json_bytes(
-            {
-                "logical_commit_id": logical_commit_id,
-                "table_path": table_path,
-                "rows": rows,
-            }
-        )
+    comparable = comparable_effect_rows(table_path, effect)
+    ordered = (
+        comparable.sort(list(natural_key)) if comparable.height > 1 else comparable
     )
+    columns = ordered.columns
+    rows = ((encode_table_row(row, columns),) for row in ordered.iter_rows(named=True))
+    return table_effect_digest(logical_commit_id, table_path, rows)
 
 
 def staging_table_paths() -> dict[str, str]:
@@ -171,27 +169,6 @@ def _planned_effect_rows(
         msg = f"Conflicting natural keys in staged table {table_path}"
         raise StoreIntegrityError(msg)
     return unique
-
-
-def _canonical_rows(
-    frame: pl.DataFrame,
-    natural_key: tuple[str, ...],
-) -> list[dict[str, Any]]:
-    ordered = frame.sort(list(natural_key)) if frame.height > 1 else frame
-    return [
-        {column: _json_value(row[column]) for column in frame.columns}
-        for row in ordered.iter_rows(named=True)
-    ]
-
-
-def _json_value(value: Any) -> Any:
-    if isinstance(value, bytes):
-        return {"$binary": value.hex()}
-    if isinstance(value, datetime):
-        return value.isoformat()
-    if isinstance(value, Enum):
-        return value.value
-    return value
 
 
 def _is_content_digest(value: object) -> bool:

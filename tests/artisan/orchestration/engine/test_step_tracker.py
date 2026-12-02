@@ -23,6 +23,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
 )
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
+from artisan.storage.core.step_history import read_step_attempt, validate_step_history
 from artisan.storage.io.retained_store import create_retained_store
 from artisan.storage.io.step_result_plan import StepUnitFailure
 
@@ -119,23 +120,21 @@ def test_terminal_candidate_reuses_explicit_history_without_reopening(
     tracker = _tracker(tmp_path)
     tracker.create_attempt(_record())
     tracker.transition("a" * 32, StepStatus.PENDING, StepStatus.RUNNING)
-    rows = tracker._rows_for_attempt("a" * 32)
-    controls = tracker._read_controls()
+    with tracker.committer._read_snapshot() as read:
+        history = read_step_attempt(read, "a" * 32)
 
     def unexpected_read(*args: object, **kwargs: object) -> None:
         msg = "Explicit finite evidence must not reopen lifecycle I/O"
         raise AssertionError(msg)
 
-    monkeypatch.setattr(tracker, "_rows_for_attempt", unexpected_read)
-    monkeypatch.setattr(tracker, "_read_controls", unexpected_read)
+    monkeypatch.setattr(tracker.committer, "_read_snapshot", unexpected_read)
     terminal = tracker._terminal_candidate(
         "a" * 32,
         StepStatus.RUNNING,
         StepStatus.SUCCEEDED,
         step_spec_id="f" * 32,
         result=_result(),
-        rows=rows,
-        controls=controls,
+        history=history,
     )
     assert terminal["state_sequence"].to_list() == [2]
     assert terminal["status"].to_list() == ["succeeded"]
@@ -146,8 +145,7 @@ def test_terminal_candidate_reuses_explicit_history_without_reopening(
             StepStatus.SUCCEEDED,
             step_spec_id="f" * 32,
             result=_result(step_run_id="b" * 32),
-            rows=rows,
-            controls=controls,
+            history=history,
         )
 
 
@@ -331,9 +329,10 @@ def test_unmarked_empty_declaration_retains_static_history_contract(tmp_path) ->
         step_spec_id="b" * 32,
         result=_result(),
     )
-    history = tracker._rows_for_attempt("a" * 32).sort("state_sequence")
+    with tracker.committer._read_snapshot() as read:
+        history = read_step_attempt(read, "a" * 32).rows.sort("state_sequence")
     with pytest.raises(PersistenceIntegrityError, match="changed output contract"):
-        tracker._validate_history([*history.to_dicts(), candidate.row(0, named=True)])
+        validate_step_history([*history.to_dicts(), candidate.row(0, named=True)])
 
 
 @pytest.mark.parametrize(

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from deltalake import DeltaTable
 from fixtures.retained_acceptance import admit_case, admit_prepared_case, open_committer
 from fixtures.retained_results import RetainedCase, _derive, boundary_artifact
 
@@ -23,7 +24,9 @@ from artisan.schemas.provenance.projection import (
     BoundaryInputAttribution,
 )
 from artisan.schemas.specs.output_spec import OutputSpec
+from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_PATH
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
+from artisan.storage.io import retained_commit
 from artisan.storage.io.retained_effects import (
     read_retained_plan,
     retained_plan_directory,
@@ -58,6 +61,90 @@ def test_retained_commit_survives_worker_and_staging_removal(
         assert locations.height == 2
         for path in locations["uri"]:
             assert fs.exists(path)
+
+
+@pytest.mark.parametrize("already_complete", [False, True])
+def test_retained_cleanup_failure_preserves_verified_result_and_retry(
+    raw_backend_fs,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    already_complete: bool,
+) -> None:
+    fs, storage, root = raw_backend_fs
+    committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
+    case, receipt = admit_case(committer, tmp_path / "worker")
+    assignment = receipt.delivery.attempt.assignment
+    if already_complete:
+        original = committer.accept(receipt, preserve_staging=True)
+        assert fs.exists(receipt.seal_uri)
+
+    remove = fs.rm
+
+    def fail_seal_removal(path: str) -> None:
+        if path == receipt.seal_uri:
+            msg = f"denied {path}"
+            raise PermissionError(msg)
+        remove(path)
+
+    with (
+        monkeypatch.context() as patch,
+        caplog.at_level("WARNING", logger=retained_commit.__name__),
+    ):
+        patch.setattr(retained_commit.logger, "handlers", [caplog.handler])
+        patch.setattr(fs, "rm", fail_seal_removal)
+        plan = committer.accept(receipt)
+
+    if already_complete:
+        assert plan == original
+    assert fs.exists(receipt.seal_uri)
+    assert "PermissionError" in caplog.text
+    assert receipt.delivery.delivery_id in caplog.text
+    assert receipt.seal_uri not in caplog.text
+
+    paths = (
+        ASSIGNMENT_DECISIONS_PATH,
+        TablePath.LOGICAL_COMMITS.value,
+        *(table.table_path for table in plan.tables),
+    )
+
+    def versions() -> tuple[int, ...]:
+        return tuple(
+            DeltaTable(
+                f"{committer.delta_root}/{path}",
+                storage_options=committer.storage_options,
+            ).version()
+            for path in paths
+        )
+
+    before = versions()
+    reopened = open_committer(committer.delta_root, fs, storage)
+    assert reopened.accepted_projection(receipt) == case.projection
+    assert reopened.recover(assignment) == plan
+    assert not fs.exists(receipt.seal_uri)
+    assert versions() == before
+
+
+def test_retained_cleanup_rejects_seal_for_another_delivery(
+    raw_backend_fs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fs, storage, root = raw_backend_fs
+    committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
+    _, receipt = admit_case(committer, tmp_path / "worker")
+    committer.accept(receipt, preserve_staging=True)
+    with fs.open(receipt.seal_uri, "rb") as stream:
+        manifest = json.load(stream)
+    other = DeliveryIdentity.new(receipt.delivery.attempt)
+    manifest["completion"]["delivery"] = other.model_dump(mode="json")
+    with fs.open(receipt.seal_uri, "wb") as stream:
+        stream.write(canonical_json_bytes(manifest))
+
+    monkeypatch.setattr(
+        retained_commit, "compute_content_digest", lambda _: receipt.seal_digest
+    )
+    with pytest.raises(StoreIntegrityError, match="Cleanup seal belongs to another"):
+        committer.accept(receipt)
+    assert fs.exists(receipt.seal_uri)
 
 
 @pytest.mark.parametrize("claim_first", [False, True])

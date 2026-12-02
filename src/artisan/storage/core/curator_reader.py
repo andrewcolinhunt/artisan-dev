@@ -20,6 +20,7 @@ from artisan.schemas.provenance.projection import (
     AcceptedCuratorOccurrence,
     AcceptedProducer,
 )
+from artisan.storage.cache.curator_identity import reusable_curator_cache_key
 from artisan.storage.cache.curator_reuse_proof import curator_source_matches
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
@@ -35,6 +36,7 @@ from artisan.storage.io.curator_plan import (
 from artisan.storage.io.curator_reuse_plan import CuratorReusePlan, curator_reuse_result
 from artisan.storage.io.input_registration_plan import InputRegistrationPlan
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_metadata import read_terminal_metadata
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.utils.hashing import compute_stream_digest
@@ -227,6 +229,7 @@ class CuratorReader:
             source_admission,
             source.cache_proof,
             CuratorView(self.committer, admission.view, _read=read),
+            cache_key=reusable_curator_cache_key(admission),
         ):
             msg = "Curator reuse no longer matches its exact admitted source proof"
             raise StoreIntegrityError(msg)
@@ -290,7 +293,7 @@ class CuratorReader:
         """Bind only the readable URI selected by ordinary artifact hydration."""
         selected = pl.DataFrame(
             [
-                (artifact_id, getattr(artifact, next(iter(artifact.LOCATOR_FIELDS))))
+                (artifact_id, artifact._managed_location)
                 for artifact_id, artifact in content.items()
                 if artifact.EXTERNALLY_BACKED
             ],
@@ -340,11 +343,7 @@ class CuratorReader:
                 raise StoreIntegrityError(msg)
 
     def _terminal(self, plan: CuratorPlan, read: RetainedReadSnapshot) -> StepResult:
-        from artisan.orchestration.engine.step_tracker import StepTracker
-
-        return StepTracker._validated_snapshot(
-            read.effect_row(plan, TablePath.STEPS.value)
-        ).to_step_result()
+        return read_terminal_metadata(read, plan)
 
     def associated(
         self, reference: AcceptedCuratorOccurrence, artifact_type: str

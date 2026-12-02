@@ -9,10 +9,13 @@ import polars as pl
 
 from artisan.errors import StoreIntegrityError
 from artisan.orchestration.engine.retained_artifact_query import _references_for_states
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
+from artisan.storage.core.step_history import (
+    read_step_history,
+    select_current_steps,
+)
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_read import RetainedReadSnapshot
 
@@ -42,7 +45,7 @@ def select_attempts(
 ) -> list[StepState]:
     """Select exact history or current attempts, validating explicit coordinates."""
     if step_run_id is None:
-        selected = RetainedStepTracker._select_current_states(attempts, pipeline_run_id)
+        selected = select_current_steps(attempts, pipeline_run_id)
     else:
         selected = [state for state in attempts if state.step_run_id == step_run_id]
         if not selected:
@@ -115,8 +118,7 @@ def artifact_membership(
             "origin_step_number",
             pl.col("origin_step_number").alias("current_step_number"),
         )
-    tracker = RetainedStepTracker(snapshot.committer, "")
-    _, attempts = tracker._read_lifecycle(snapshot)
+    _, attempts = read_step_history(snapshot)
     states = select_attempts(
         attempts,
         pipeline_run_id=pipeline_run_id,

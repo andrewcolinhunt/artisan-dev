@@ -196,11 +196,7 @@ def hydrate_artifact_content(
                             "Retained external artifact is missing its carrier binding"
                         )
                         raise StoreIntegrityError(msg)
-                    setattr(
-                        artifact,
-                        next(iter(artifact.LOCATOR_FIELDS)),
-                        carriers[bindings[artifact_id]],
-                    )
+                    artifact._bind_managed_location(carriers[bindings[artifact_id]])
                     artifact.verify_external_content(fs=artifact_fs)
                     external.add(artifact_id)
                 content[artifact_id] = artifact

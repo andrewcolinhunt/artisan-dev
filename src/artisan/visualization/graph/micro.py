@@ -19,12 +19,15 @@ import polars as pl
 from fsspec import AbstractFileSystem
 
 from artisan.orchestration.engine.retained_execution_query import _execution_membership
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
 from artisan.storage.core.execution_source import (
     CuratorExecutionSource,
     FailedScientificExecutionSource,
+)
+from artisan.storage.core.step_history import (
+    read_step_history,
+    select_current_steps,
 )
 from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.storage.io.retained_store import open_configured_store
@@ -40,10 +43,9 @@ from artisan.visualization.graph._styles import (
 def _execution_rows(
     snapshot: RetainedReadSnapshot, pipeline_run_id: str | None
 ) -> pl.DataFrame:
-    tracker = RetainedStepTracker(snapshot.committer, "")
-    _, attempts = tracker._read_lifecycle(snapshot)
+    _, attempts = read_step_history(snapshot)
     states = (
-        tracker._select_current_states(attempts, pipeline_run_id)
+        select_current_steps(attempts, pipeline_run_id)
         if pipeline_run_id is not None
         else [state for state in attempts if state.replay_of_execution_run_id is None]
     )

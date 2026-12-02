@@ -30,14 +30,14 @@ def export_publication(
         source: Open supported store. Its registered schemas and configured
             filesystem must remain available; the source must be quiescent.
         destination: New or empty local directory outside the source roots.
-        redact: Explicit substrings to omit from supported operational fields.
+        redact: Sequence of nonempty substrings to omit from supported operational fields.
 
     Returns:
         An inspection bundle with verified carrier copies and an open_store method.
 
     Raises:
-        ValueError: Source or destination is unsuitable, or redaction would change
-            protected scientific evidence.
+        ValueError: Source or destination is unsuitable, redaction input is invalid,
+            or redaction would change protected scientific evidence.
         StoreIntegrityError: Required evidence is inconsistent or changes during
             export. A failed export removes only its own incomplete bundle.
     """
@@ -48,5 +48,5 @@ def export_publication(
         msg = "Publication export requires an ordinary live store read scope"
         raise ValueError(msg)
     return export_retained_runs(
-        RetainedReader(scope.committer), Path(destination), redact=tuple(redact)
+        RetainedReader(scope.committer), Path(destination), redact=redact
     )

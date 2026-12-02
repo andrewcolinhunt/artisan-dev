@@ -6,6 +6,7 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from fixtures.candidate_outputs import prepare_scientific
 from fixtures.retained_acceptance import open_committer
 from fixtures.retained_readers import Backend, admit_read_case
 from fixtures.retained_results import (
@@ -169,3 +170,31 @@ def test_curator_view_rejects_changed_complete_owner(
     )
     with pytest.raises(StoreIntegrityError, match="differs from its completed plan"):
         CuratorView(committer, changed)
+
+
+def test_curator_step_names_keep_captured_absence_without_hiding_terminal_controls(
+    raw_backend_fs: Backend, tmp_path: Path
+) -> None:
+    fs, storage, root = raw_backend_fs
+    committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
+    before = capture_curator_view(committer)
+    assert before.table(TablePath.STEPS.value) is None
+
+    results, admitted, receipts = prepare_scientific(
+        committer, retained_case(tmp_path, kind="alias")
+    )
+    committer.accept(receipts[0])
+    results.publish_step_result(admitted.step_run_id)
+    after = capture_curator_view(committer)
+
+    assert CuratorView(committer, before).step_names(None) == {}
+    assert CuratorView(committer, after).step_names(None) == {7: "produce"}
+    missing = after.model_copy(
+        update={
+            "tables": tuple(
+                row for row in after.tables if row.table_path != TablePath.STEPS.value
+            )
+        }
+    )
+    with pytest.raises(StoreIntegrityError, match="exact captured table version"):
+        CuratorView(committer, missing).step_names(None)

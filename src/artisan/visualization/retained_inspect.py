@@ -19,7 +19,6 @@ from artisan.orchestration.engine.retained_execution_query import (
     ExecutionMembership,
     _execution_membership,
 )
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.execution.command_record import CommandRecording
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.storage.core.execution_source import (
@@ -28,6 +27,10 @@ from artisan.storage.core.execution_source import (
     FailedScientificExecutionSource,
     ScientificExecutionSource,
     read_execution_source,
+)
+from artisan.storage.core.step_history import (
+    read_step_history,
+    select_current_steps,
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.utils.log_paths import failure_log_relative_path
@@ -48,10 +51,9 @@ def retained_failures(
         msg = "Failure inspection needs an explicit nonempty run identity or None"
         raise ValueError(msg)
     with committer._read_snapshot() as snapshot:
-        tracker = RetainedStepTracker(committer, "")
-        _, attempts = tracker._read_lifecycle(snapshot)
+        _, attempts = read_step_history(snapshot)
         states = (
-            tracker._select_current_states(attempts, pipeline_run_id)
+            select_current_steps(attempts, pipeline_run_id)
             if pipeline_run_id is not None
             else [
                 state for state in attempts if state.replay_of_execution_run_id is None

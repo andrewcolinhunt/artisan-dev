@@ -21,7 +21,10 @@ from artisan.schemas.execution.curator_cache import (
     CuratorCarrierRead,
     CuratorViewFingerprint,
 )
-from artisan.storage.cache.curator_identity import curator_cache_key
+from artisan.storage.cache.curator_identity import (
+    curator_cache_key,
+    curator_proof_binds_admission,
+)
 from artisan.storage.core.curator_view import CuratorView
 from artisan.storage.io.curator_external_reads import verify_curator_carrier_read
 from artisan.utils.hashing import compute_stream_digest
@@ -212,12 +215,8 @@ def validate_curator_cache_proof(
     ):
         msg = "Prehydrated external associations lack qualified read evidence"
         raise StoreIntegrityError(msg)
-    if (
-        view.snapshot != admission.view
-        or proof.snapshot_digest != admission.view.digest
-        or proof.definition_digest != admission.definition_digest
-        or proof.software_digest != admission.software_digest
-        or proof.cache_key != curator_cache_key(admission)
+    if view.snapshot != admission.view or not curator_proof_binds_admission(
+        proof, admission
     ):
         msg = "Curator cache proof differs from its admitted science or snapshot"
         raise StoreIntegrityError(msg)

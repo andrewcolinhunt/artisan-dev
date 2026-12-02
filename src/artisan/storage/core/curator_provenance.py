@@ -32,7 +32,11 @@ def capture_retained_projections(view: CuratorView) -> RetainedProjections:
     for row in view.controls.filter(
         pl.col("commit_kind") == "retained_result"
     ).iter_rows(named=True):
-        plan = view.committer._control_plan(row)
+        plan = (
+            view.committer._control_plan(row)
+            if view._read is None
+            else view._read.completed_control_plan(row["logical_commit_id"])
+        )
         if not isinstance(plan, RetainedCommitPlan):
             msg = "Retained curator view has another logical plan domain"
             raise StoreIntegrityError(msg)

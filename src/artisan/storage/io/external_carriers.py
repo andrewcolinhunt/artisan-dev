@@ -31,8 +31,7 @@ def stage_external_carriers(
     for artifact_id, artifact in content:
         if not artifact.EXTERNALLY_BACKED:
             continue
-        locator = next(iter(artifact.LOCATOR_FIELDS))
-        source = getattr(artifact, locator)
+        source = artifact._managed_location
         if not isinstance(source, str) or not source:
             msg = "Externally backed artifact has no source location"
             raise StoreIntegrityError(msg)
@@ -49,7 +48,7 @@ def stage_external_carriers(
             sources[source] = path, carrier
         path, carrier = sources[source]
         verification = artifact.model_copy(deep=True)
-        setattr(verification, locator, str(path))
+        verification._bind_managed_location(str(path))
         verification.to_row()
         verification.verify_external_content()
         binding = ExternalBinding(artifact_id=artifact_id, filename=carrier.filename)

@@ -38,7 +38,6 @@ from artisan.operations.base.per_artifact import PerArtifact
 from artisan.orchestration import PipelineManager
 from artisan.orchestration.engine.retained_artifact_query import _step_exports
 from artisan.orchestration.engine.retained_execution_query import _execution_membership
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas import ArtifactResult
 from artisan.schemas.artifact.csv import CSVArtifact
 from artisan.schemas.enums import FailurePolicy, TablePath
@@ -60,6 +59,7 @@ from artisan.schemas.specs.input_spec import InputSpec
 from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 from artisan.storage.core.execution_source import CuratorExecutionSource
+from artisan.storage.core.step_history import read_step_history, select_current_steps
 from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.storage.io.retained_store import open_configured_store
 
@@ -255,9 +255,8 @@ def _step_read(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
     )
     with committer._read_snapshot() as read:
-        tracker = RetainedStepTracker(committer, "")
-        _, attempts = tracker._read_lifecycle(read)
-        states = tracker._select_current_states(attempts)
+        _, attempts = read_step_history(read)
+        states = select_current_steps(attempts)
         yield read, [state for state in states if state.step_number == step_number]
 
 
