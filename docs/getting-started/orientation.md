@@ -49,25 +49,15 @@ remains a separate step. See
 
 ### Provenance
 
-Suppose one execution calculates metrics for both transformed CSVs.
+Suppose one execution calculates metrics for two transformed CSVs.
 **Execution provenance** tells you which operation ran, the parameters it
-used, and which artifacts it read and produced. **Artifact provenance** lets
-you trace an individual result back to the input it came from.
+used, and the artifacts it read and produced. **Artifact provenance** records
+the parents that the operation declares for each result.
 
-```mermaid
-flowchart LR
-    A["Transformed CSV A"] -->|input to| E(["Calculate metrics"])
-    B["Transformed CSV B"] -->|input to| E
-    E -->|produced| MA["Metrics for A"]
-    E -->|produced| MB["Metrics for B"]
-    A -. source of .-> MA
-    B -. source of .-> MB
-```
+![One calculation reads CSV A and CSV B and produces Results 1 and 2. CSV A is the sole parent of Result 1, and CSV B is the sole parent of Result 2.](metric-provenance.svg)
 
-One execution measured both datasets. The dotted lines show which CSV supplied
-each set of metrics. The median in *Metrics for B* came from CSV B.
-See [Provenance System](../concepts/provenance-system.md) for how Artisan
-records these relationships.
+If you want to check the median in Result 2, its parent link takes you
+directly to CSV B. See [Provenance System](../concepts/provenance-system.md).
 
 ### Storage
 
