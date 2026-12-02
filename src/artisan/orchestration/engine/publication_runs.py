@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -86,7 +87,7 @@ class _CapturedRuns:
 
 
 def export_retained_runs(
-    reader: RetainedReader, destination: Path, *, redact: tuple[str, ...] = ()
+    reader: RetainedReader, destination: Path, *, redact: Sequence[str] = ()
 ) -> PublicationExport:
     """Copy a quiescent source with historical run selections, never control authority."""
     policy = PublicationPolicy.create(redact)
