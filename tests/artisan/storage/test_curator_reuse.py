@@ -401,7 +401,6 @@ def test_reuse_preserves_source_sets_frozen_queries_and_required_support(
             step_number=admission.record.step_number,
             step_run_id=reference.step_run_id,
             execution_spec_id=admission.digest,
-            replay_snapshot=ReplaySnapshot.unavailable("curator-reuse-fixture"),
         ),
         WorkerConfig(
             delta_root=committer.delta_root,
@@ -409,6 +408,7 @@ def test_reuse_preserves_source_sets_frozen_queries_and_required_support(
             files_root=committer.files_root,
             storage=storage,
         ),
+        replay_snapshot=ReplaySnapshot.unavailable("curator-reuse-fixture"),
         curator_view=view,
         read_recorder=CuratorReadRecorder(view, admission),
     )

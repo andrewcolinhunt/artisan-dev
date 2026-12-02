@@ -335,7 +335,6 @@ def test_entry_rejects_changed_contract_before_author_or_process_scope(
                 step_number=admission.record.step_number,
                 step_run_id=reference.step_run_id,
                 execution_spec_id=admission.digest,
-                replay_snapshot=ReplaySnapshot.unavailable("contract-fixture"),
             ),
             WorkerConfig(
                 delta_root=committer.delta_root,
@@ -343,6 +342,7 @@ def test_entry_rejects_changed_contract_before_author_or_process_scope(
                 files_root=committer.files_root,
                 storage=storage,
             ),
+            replay_snapshot=ReplaySnapshot.unavailable("contract-fixture"),
             curator_view=view,
             read_recorder=CuratorReadRecorder(view, admission),
         )
@@ -415,7 +415,6 @@ def test_contract_is_checked_once_before_mutable_stream_consumption(
             step_number=admission.record.step_number,
             step_run_id=reference.step_run_id,
             execution_spec_id=admission.digest,
-            replay_snapshot=ReplaySnapshot.unavailable("mutable-stream-fixture"),
         ),
         WorkerConfig(
             delta_root=committer.delta_root,
@@ -423,6 +422,7 @@ def test_contract_is_checked_once_before_mutable_stream_consumption(
             files_root=committer.files_root,
             storage=storage,
         ),
+        replay_snapshot=ReplaySnapshot.unavailable("mutable-stream-fixture"),
         curator_view=view,
         read_recorder=recorder,
     )

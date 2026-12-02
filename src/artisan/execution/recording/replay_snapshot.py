@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from pydantic import BaseModel, SecretBytes, SecretStr
@@ -11,7 +12,11 @@ from pydantic import BaseModel, SecretBytes, SecretStr
 from artisan.errors import ArtisanError, ErrorCode
 from artisan.execution.recording.commands import CommandRecorder
 from artisan.registry.resolve import operation_identity
-from artisan.schemas.execution.replay import ReplayReplacement, ReplaySnapshot
+from artisan.schemas.execution.replay import (
+    ReplayAssociation,
+    ReplayReplacement,
+    ReplaySnapshot,
+)
 from artisan.utils.configuration_secrets import (
     credential_name,
     credential_url,
@@ -19,7 +24,6 @@ from artisan.utils.configuration_secrets import (
 from artisan.utils.json import child_pointer, set_pointer
 
 if TYPE_CHECKING:
-    from artisan.execution.models.execution_unit import ExecutionUnit
     from artisan.operations.base.operation_definition import OperationDefinition
     from artisan.schemas.execution.worker_config import WorkerConfig
 
@@ -155,14 +159,15 @@ class ReplayRecordingFields(TypedDict):
     replay_of_execution_run_id: str | None
 
 
-def replay_recording_fields(unit: ExecutionUnit) -> ReplayRecordingFields:
+def replay_recording_fields(
+    snapshot: ReplaySnapshot | None,
+    associated_inputs: Sequence[ReplayAssociation],
+) -> ReplayRecordingFields:
     """Freeze captured evidence and confirm its agreement with worker inputs."""
-    snapshot = unit.replay_snapshot or ReplaySnapshot.unavailable(
-        "required_admission_unavailable"
-    )
+    snapshot = snapshot or ReplaySnapshot.unavailable("required_admission_unavailable")
     snapshot = ReplaySnapshot.model_validate_json(snapshot.model_dump_json())
     if snapshot.associated_complete and sorted(
-        unit.associated_inputs, key=lambda item: (item.primary_id, item.artifact_type)
+        associated_inputs, key=lambda item: (item.primary_id, item.artifact_type)
     ) != sorted(
         snapshot.associated, key=lambda item: (item.primary_id, item.artifact_type)
     ):

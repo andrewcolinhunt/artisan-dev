@@ -202,6 +202,7 @@ def run_curator_flow(
     *,
     curator_view: CuratorView | None = None,
     read_recorder: CuratorReadRecorder | None = None,
+    replay_snapshot: ReplaySnapshot | None = None,
 ) -> StagingResult:
     """Execute a curator and stage its result with command and replay evidence.
 
@@ -210,6 +211,7 @@ def run_curator_flow(
         worker_config: Resolved worker identity, runtime paths and storage.
         curator_view: Verified fixed store view supplied by admitted worker entry.
         read_recorder: Qualified observation of authored reads in that same view.
+        replay_snapshot: Optional replay evidence captured from the exact admission.
 
     Returns:
         Staged success or failure, or an unstaged failure if setup prevents
@@ -232,7 +234,7 @@ def run_curator_flow(
         commands.add_environment(
             {str(i): value for i, value in enumerate(unit.replay_sensitive_values)}
         )
-        replay = replay_recording_fields(unit)
+        replay = replay_recording_fields(replay_snapshot, unit.associated_inputs)
         return _run_curator_flow(
             unit,
             worker_config,

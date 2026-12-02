@@ -126,13 +126,13 @@ def test_actual_curator_scopes_stream_reads_and_closes_failed_iterator(
             step_number=admission.record.step_number,
             step_run_id=admission.record.step_run_id,
             execution_spec_id=admission.digest,
-            replay_snapshot=ReplaySnapshot.unavailable("stream-observation-fixture"),
         ),
         WorkerConfig(
             delta_root=committer.delta_root,
             staging_root=coordinator.staging.staging_dir,
             files_root=committer.files_root,
         ),
+        replay_snapshot=ReplaySnapshot.unavailable("stream-observation-fixture"),
         curator_view=view,
         read_recorder=recorder,
     )

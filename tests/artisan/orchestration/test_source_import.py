@@ -174,7 +174,6 @@ def test_import_seals_independent_destination_bytes_before_source_deletion(
             step_number=8,
             step_run_id=reference.step_run_id,
             execution_spec_id=admission.digest,
-            replay_snapshot=ReplaySnapshot.unavailable("synthetic-import"),
         ),
         WorkerConfig(
             delta_root=destination.delta_root,
@@ -183,6 +182,7 @@ def test_import_seals_independent_destination_bytes_before_source_deletion(
             working_root=str(tmp_path / "worker"),
             storage=destination_storage,
         ),
+        replay_snapshot=ReplaySnapshot.unavailable("synthetic-import"),
         curator_view=CuratorView(destination, admission.view),
     )
     assert staged.success, staged.error
