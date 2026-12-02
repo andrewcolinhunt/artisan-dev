@@ -16,6 +16,7 @@ from artisan.composites.base.compiler import compile_definition
 from artisan.execution.environments.observed_worker import (
     ObservedCommandEnvironment,
     ObservedWorker,
+    observe_current_worker,
     qualify_observed_worker,
 )
 from artisan.execution.local_assignment import (
@@ -56,6 +57,29 @@ def worker() -> ObservedWorker:
         compatibility,
         {"PATH": "/observed/bin", "ACTIVATED": "literal $value"},
     )
+
+
+@pytest.mark.parametrize(
+    ("system", "machine"), [("Darwin", "x86_64"), ("Windows", "ARM64")]
+)
+def test_unsupported_platform_rejected_at_observation_and_verification(
+    worker: ObservedWorker, monkeypatch: pytest.MonkeyPatch, system: str, machine: str
+) -> None:
+    monkeypatch.setattr(f"{MODULE}.platform.system", lambda: system)
+    monkeypatch.setattr(f"{MODULE}.platform.machine", lambda: machine)
+    with pytest.raises(ValueError, match="Linux or Apple Silicon macOS"):
+        observe_current_worker(TRANSPORT_PACKAGES)
+    with pytest.raises(ValueError, match="Linux or Apple Silicon macOS"):
+        worker.verify()
+
+
+def test_apple_silicon_observed_worker_verifies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(f"{MODULE}.platform.system", lambda: "Darwin")
+    monkeypatch.setattr(f"{MODULE}.platform.machine", lambda: "arm64")
+    worker = observe_current_worker(TRANSPORT_PACKAGES)
+    worker.verify()
 
 
 def test_qualification_uses_current_python_and_detects_worker_mismatch(

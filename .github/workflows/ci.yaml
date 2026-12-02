@@ -268,15 +268,22 @@ jobs:
             --basetemp="$PROOF_RESULTS/production-traces" \
             2>&1 | tee "$PROOF_RESULTS/production-pytest.log"
 
-      - name: Verify Linux worker cancellation
-        if: matrix.system == 'Linux'
+      - name: Verify worker cancellation and abrupt worker death
         timeout-minutes: 10
         run: |
           ~/.pixi/bin/pixi run --locked -e dev python -m pytest \
             tests/integration/test_cancellation.py \
+            tests/artisan/execution/test_inert_packing.py::test_worker_death_during_lazy_command_cleans_up_owned_processes \
             -q -ra --junitxml="$PROOF_RESULTS/worker-cancellation-junit.xml" \
             --basetemp="$PROOF_RESULTS/worker-cancellation-traces" \
             2>&1 | tee "$PROOF_RESULTS/worker-cancellation-pytest.log"
+
+      - name: Run the first pipeline tutorial on Apple Silicon
+        if: matrix.platform == 'osx-arm64'
+        run: >-
+          ~/.pixi/bin/pixi run --locked -e dev pytest --nbval-lax --nbval-current-env
+          docs/tutorials/01-getting-started/01-first-pipeline.ipynb
+          --junitxml="$PROOF_RESULTS/tutorial-junit.xml"
 
       - name: Verify native GPU request rejection
         if: matrix.platform == 'linux-64'

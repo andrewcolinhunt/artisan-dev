@@ -72,8 +72,9 @@ storage model, including its limits.
 
 ## Quick start
 
-**Prerequisites:** [Pixi 0.83.0](https://pixi.sh) and Linux (x86_64 or aarch64)
-for execution. Pixi supplies Python 3.12 and the other dependencies.
+**Prerequisites:** [Pixi 0.83.0](https://pixi.sh) and either Linux (x86_64 or
+aarch64) or Apple Silicon macOS for this native Python pipeline. Pixi supplies
+Python 3.12 and the other dependencies.
 
 ```bash
 # Install Pixi (if needed)
