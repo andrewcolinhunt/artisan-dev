@@ -9,7 +9,7 @@ signature and docstring for arguments, defaults, return values, and exceptions.
 | --- | --- | --- |
 | Run a pipeline or inspect its run history | `artisan.orchestration` | `PipelineManager`, `PipelineConfig`, `StepResult`, `list_runs` |
 | Reuse a saved step in the same store | `artisan.orchestration` | `PipelineManager.get_step`, `StepResult.output`, `StepFuture.output` |
-| Cancel a pipeline or a dispatched unit | `artisan.orchestration` | `PipelineManager.cancel`, `PipelineManager.cancel_unit` |
+| Cancel a pipeline or a dispatched unit | `artisan.orchestration` | `StepFuture.dispatched_attempts`, `PipelineManager.cancel_unit`, `PipelineManager.cancel` |
 | Declare artifact parents | `artisan.schemas` | `ArtifactResult.add_artifact`, `LineageMapping`, `OutputSpec` |
 | Match filenames inside an operation | `artisan.operations.lineage` | `match_outputs_to_inputs_by_stem` |
 | Define an operation | `artisan.operations.base` | `OperationDefinition`, `PerArtifact` |
@@ -47,6 +47,16 @@ not prove cleanup: require `handle.worker_owner.ownership_state()` to be
 `OwnershipState.CLOSED` separately. An audit of one provider call must also
 verify its single SDK call ID, SDK call graph, and exact `ModalSoftware` identity;
 the snapshot alone does not establish those matches.
+
+## Migrating pipeline access
+
+Construct a manager with `PipelineManager.create()` or `resume()`. Direct
+construction with a tracker, committer or dispatch object has been removed.
+Use a step’s future or result to inspect its status, `get_step()` to look up a
+saved result, and `ArtifactStore` or the inspection API to read stored data.
+The manager no longer provides `executions`, `tracker`, `committer`, or
+`dispatch` attributes. To cancel a dispatched unit, obtain its identity from
+the submitting future and pass it to that manager’s `cancel_unit()`.
 
 ## Inspect the installed version
 

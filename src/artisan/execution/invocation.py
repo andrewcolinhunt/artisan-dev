@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import CancelledError
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
 
@@ -92,19 +92,6 @@ class ExecuteFailure(Exception):
         self.tool_output = tool_output
 
 
-@dataclass
-class PreparedInvocation:
-    """Scientific state between preprocessing and result finalization."""
-
-    operation: OperationDefinition
-    context: FrozenInputContext
-    paths: InvocationPaths
-    step_number: int | None
-    timings: dict[str, float] = field(default_factory=dict)
-    execute_inputs: list[ExecuteInput] = field(default_factory=list)
-    execute_dirs: list[str | None] = field(default_factory=list)
-
-
 def invoke_operation(
     operation: OperationDefinition,
     context: FrozenInputContext,
@@ -118,42 +105,67 @@ def invoke_operation(
     timings: dict[str, float] | None = None,
 ) -> ArtifactResult:
     """Run the shared scientific phases within caller-supplied paths and scope."""
+    timings = {} if timings is None else timings
     with execute_router.context():
-        prepared = prepare_invocation(
-            operation,
-            context,
+        check_command_scope()
+        if operation._kind() != "creator":
+            msg = "Scientific invocation supports creator operations only"
+            raise ValueError(msg)
+        if batch_size < 1:
+            msg = "An admitted invocation must have a positive batch size"
+            raise ValueError(msg)
+        _validate_operation_outputs(type(operation))
+        _validate_captured_context(operation, context)
+        setup_elapsed = timings.get("setup", 0.0)
+        with phase_timer("setup", timings):
+            _materialize_inputs(
+                operation, context, paths.materialized, materialization_references, fs
+            )
+        timings["setup"] += setup_elapsed
+
+        with phase_timer("preprocess", timings), scientific_phase("preprocess"):
+            values = operation.preprocess(
+                PreprocessInput(preprocess_dir=paths.preprocess, _context=context)
+            )
+        check_command_scope()
+        calls = _prepare_execute_calls(
+            values,
             paths,
-            batch_size=batch_size,
-            materialization_references=materialization_references,
-            step_number=step_number,
-            fs=fs,
-            timings=timings,
+            batch_size,
+            per_artifact=operation.per_artifact_dispatch,
+            metadata={
+                "external_integrity": _external_integrity_metadata(context.artifacts)
+            },
         )
-        results = execute_invocation(prepared, execute_router)
-        return postprocess_invocation(prepared, results, fs=fs)
+        with phase_timer("execute", timings):
+            completed_calls = _execute_calls(operation, calls, execute_router, paths)
+        check_command_scope()
+        with phase_timer("postprocess", timings):
+            memory_outputs, file_outputs = _collect_execute_results(completed_calls)
+            with scientific_phase("postprocess"):
+                result = operation.postprocess(
+                    PostprocessInput(
+                        file_outputs=file_outputs,
+                        memory_outputs=memory_outputs,
+                        _context=context,
+                        step_number=step_number,
+                        postprocess_dir=paths.postprocess,
+                        files_dir=paths.files,
+                    )
+                )
+                if not result.success:
+                    raise PostprocessFailure(result.error or "Postprocess failed")
+            close_command_scope()
+            return _finalize_outputs(operation, result, context, step_number, fs)
 
 
-def prepare_invocation(
+def _materialize_inputs(
     operation: OperationDefinition,
     context: FrozenInputContext,
-    paths: InvocationPaths,
-    *,
-    batch_size: int,
-    step_number: int | None = None,
+    directory: str | None,
     materialization_references: Mapping[str, Mapping[str, Artifact]],
-    fs: AbstractFileSystem | None = None,
-    timings: dict[str, float] | None = None,
-) -> PreparedInvocation:
-    """Materialize captured inputs and preprocess once for an admitted partition."""
-    check_command_scope()
-    if operation._kind() != "creator":
-        msg = "Scientific invocation supports creator operations only"
-        raise ValueError(msg)
-    if batch_size < 1:
-        msg = "An admitted invocation must have a positive batch size"
-        raise ValueError(msg)
-    _validate_operation_outputs(type(operation))
-    _validate_captured_context(operation, context)
+    fs: AbstractFileSystem | None,
+) -> None:
     references = dict(materialization_references)
     for (role, index), captured in context.references.items():
         config_id = context.artifacts[role][index].artifact_id
@@ -161,58 +173,51 @@ def prepare_invocation(
         references[config_id] = captured
     artifacts = {role: list(values) for role, values in context.artifacts.items()}
     needs_files = requires_materialization(artifacts, operation.inputs, references)
-    if paths.materialized is None and needs_files:
+    if directory is None and needs_files:
         msg = "Operation materialization requires work_dir"
         raise ValueError(msg)
     if any(artifact.is_draft for values in artifacts.values() for artifact in values):
         msg = "Invocation inputs must be finalized artifacts"
         raise ValueError(msg)
-    prepared = PreparedInvocation(
-        operation, context, paths, step_number, timings if timings is not None else {}
-    )
-    setup_elapsed = prepared.timings.get("setup", 0.0)
-    with phase_timer("setup", prepared.timings):
-        if paths.materialized is not None:
-            materialize_captured_inputs(
-                artifacts,
-                operation.inputs,
-                paths.materialized,
-                references,
-                fs=fs,
-            )
-            typed_references = materialize_captured_references(
-                artifacts,
-                operation.inputs,
-                paths.materialized,
-                references,
-                fs=fs,
-            )
-            for (role, index), captured in context.references.items():
-                config_id = context.artifacts[role][index].artifact_id
-                assert config_id is not None
-                for artifact_id, artifact in captured.items():
-                    if not artifact.EXTERNAL_REFERENCE:
-                        artifact.materialized_path = typed_references[config_id][
-                            artifact_id
-                        ].materialized_path
-    prepared.timings["setup"] += setup_elapsed
-    with phase_timer("preprocess", prepared.timings), scientific_phase("preprocess"):
-        values = operation.preprocess(
-            PreprocessInput(
-                preprocess_dir=paths.preprocess,
-                input_artifacts=artifacts,
-                _context=context,
-            )
+    if directory is not None:
+        materialize_captured_inputs(
+            artifacts,
+            operation.inputs,
+            directory,
+            references,
+            fs=fs,
         )
-    check_command_scope()
-    metadata = {"external_integrity": _external_integrity_metadata(artifacts)}
-    if not operation.per_artifact_dispatch:
+        typed_references = materialize_captured_references(
+            artifacts,
+            operation.inputs,
+            directory,
+            references,
+            fs=fs,
+        )
+        for (role, index), captured in context.references.items():
+            config_id = context.artifacts[role][index].artifact_id
+            assert config_id is not None
+            for artifact_id, artifact in captured.items():
+                if not artifact.EXTERNAL_REFERENCE:
+                    artifact.materialized_path = typed_references[config_id][
+                        artifact_id
+                    ].materialized_path
+
+
+def _prepare_execute_calls(
+    values: dict[str, Any],
+    paths: InvocationPaths,
+    batch_size: int,
+    *,
+    per_artifact: bool,
+    metadata: dict[str, Any],
+) -> list[ExecuteInput]:
+    if not per_artifact:
         values = {
             key: list(value) if isinstance(value, PerArtifact) else value
             for key, value in values.items()
         }
-        prepared.execute_dirs.append(paths.execute)
-        prepared.execute_inputs.append(
+        return [
             ExecuteInput(
                 inputs=values,
                 execute_dir=paths.execute,
@@ -220,8 +225,8 @@ def prepare_invocation(
                 metadata=metadata,
                 files_dir=paths.files,
             )
-        )
-        return prepared
+        ]
+    calls = []
     for index in range(batch_size):
         execute_dir = (
             os.path.join(paths.execute, f"artifact_{index}")
@@ -235,8 +240,7 @@ def prepare_invocation(
         )
         if files_dir is not None:
             os.makedirs(files_dir, exist_ok=True)
-        prepared.execute_dirs.append(execute_dir)
-        prepared.execute_inputs.append(
+        calls.append(
             ExecuteInput(
                 inputs=split_prepared_inputs(values, index, batch_size),
                 execute_dir=execute_dir,
@@ -245,7 +249,120 @@ def prepare_invocation(
                 files_dir=files_dir,
             )
         )
-    return prepared
+    return calls
+
+
+def _execute_calls(
+    operation: OperationDefinition,
+    calls: list[ExecuteInput],
+    execute_router: ExecuteRouter,
+    paths: InvocationPaths,
+) -> list[tuple[str | None, Any]]:
+    """Run the calls in order and propagate cancellation or uncertain cleanup first."""
+    try:
+        raw_results = execute_router.route_execute(
+            operation,
+            calls,
+            paths.sandbox,
+        )
+    except (AssignmentExecutionError, CommandOwnershipError, CancelledError):
+        raise
+    except Exception as exc:
+        commands_closed = close_command_scope(exc)
+        error = sanitize_diagnostic(format_error(exc))
+        if hasattr(exc, "stdout") and exc.stdout:
+            tail = "\n".join(exc.stdout.splitlines()[-30:])
+            error += f"\n--- tool stdout (last 30 lines) ---\n{tail}"
+        tool_output = _read_tool_output(paths.log) if commands_closed else None
+        raise ExecuteFailure(error, tool_output=tool_output) from exc
+    for result in raw_results:
+        if isinstance(result, CommandOwnershipError):
+            raise result
+    failures = [r for r in raw_results if isinstance(r, Exception)]
+    if failures:
+        for failure in failures:
+            if isinstance(failure, CancelledError):
+                raise failure
+        if all(isinstance(failure, AssignmentExecutionError) for failure in failures):
+            raise failures[0]
+        commands_closed = close_command_scope(failures[0])
+        msg = (
+            f"{len(failures)}/{len(raw_results)} artifact executions "
+            f"failed; first: {format_error(failures[0])}"
+        )
+        raise ExecuteFailure(
+            msg,
+            tool_output=(_read_tool_output(paths.log) if commands_closed else None),
+        ) from failures[0]
+    return [
+        (call.execute_dir, result)
+        for call, result in zip(calls, raw_results, strict=True)
+    ]
+
+
+def _collect_execute_results(
+    completed_calls: Iterable[tuple[str | None, Any]],
+) -> tuple[Any, list[str]]:
+    """Collect each call's files and return values in dispatch order."""
+    file_outputs: list[str] = []
+    per_artifact_results = []
+    for directory, result in completed_calls:
+        per_artifact_results.append(result)
+        if directory is not None:
+            file_outputs.extend(output_snapshot(directory))
+
+    if not per_artifact_results or all(r is None for r in per_artifact_results):
+        return None, file_outputs
+
+    if all(isinstance(r, dict) for r in per_artifact_results):
+        merged: dict[str, Any] = {}
+        for key in per_artifact_results[0]:
+            values = [r[key] for r in per_artifact_results if key in r]
+            if all(isinstance(v, list) for v in values):
+                merged[key] = [item for v in values for item in v]
+            else:
+                merged[key] = values
+        return merged, file_outputs
+
+    return per_artifact_results, file_outputs
+
+
+def _finalize_outputs(
+    operation: OperationDefinition,
+    result: ArtifactResult,
+    context: FrozenInputContext,
+    step_number: int | None,
+    fs: AbstractFileSystem | None,
+) -> ArtifactResult:
+    with scientific_phase("output_validation"):
+        validate_artifacts_match_specs(result.artifacts, operation.outputs)
+        validate_lineage_integrity(
+            result.lineage,
+            {
+                role: [
+                    context.ref(role, index=index).artifact_id
+                    for index in range(len(values))
+                ]
+                for role, values in context.artifacts.items()
+            },
+            result.artifacts,
+            operation.outputs,
+            invocation_id=context.invocation_id,
+        )
+        validate_lineage_completeness(
+            result.artifacts, operation.outputs, result.lineage
+        )
+        if step_number is not None:
+            for values in result.artifacts.values():
+                for artifact in values:
+                    if artifact.is_draft:
+                        artifact.origin_step_number = step_number
+        finalized = finalize_artifacts(result.artifacts)
+    for values in finalized.values():
+        for artifact in values:
+            if artifact.EXTERNALLY_BACKED:
+                artifact.verify_external_content(fs=fs)
+    return result.model_copy(update={"artifacts": finalized})
 
 
 def _validate_captured_context(
@@ -267,119 +384,8 @@ def _validate_captured_context(
                 raise ValueError(msg)
 
 
-def execute_invocation(
-    prepared: PreparedInvocation,
-    execute_router: ExecuteRouter,
-) -> list[Any]:
-    """Execute ordered slots through an injected adapter and reject failures."""
-    with phase_timer("execute", prepared.timings):
-        try:
-            raw_results = execute_router.route_execute(
-                prepared.operation,
-                prepared.execute_inputs,
-                prepared.paths.sandbox,
-            )
-        except (AssignmentExecutionError, CommandOwnershipError, CancelledError):
-            raise
-        except Exception as exc:
-            commands_closed = close_command_scope(exc)
-            error = sanitize_diagnostic(format_error(exc))
-            if hasattr(exc, "stdout") and exc.stdout:
-                tail = "\n".join(exc.stdout.splitlines()[-30:])
-                error += f"\n--- tool stdout (last 30 lines) ---\n{tail}"
-            tool_output = (
-                _read_tool_output(prepared.paths.log) if commands_closed else None
-            )
-            raise ExecuteFailure(error, tool_output=tool_output) from exc
-        for result in raw_results:
-            if isinstance(result, CommandOwnershipError):
-                raise result
-        failures = [r for r in raw_results if isinstance(r, Exception)]
-        if failures:
-            for failure in failures:
-                if isinstance(failure, CancelledError):
-                    raise failure
-            if all(
-                isinstance(failure, AssignmentExecutionError) for failure in failures
-            ):
-                raise failures[0]
-            commands_closed = close_command_scope(failures[0])
-            msg = (
-                f"{len(failures)}/{len(raw_results)} artifact executions "
-                f"failed; first: {format_error(failures[0])}"
-            )
-            raise ExecuteFailure(
-                msg,
-                tool_output=(
-                    _read_tool_output(prepared.paths.log) if commands_closed else None
-                ),
-            ) from failures[0]
-    return raw_results
-
-
-def postprocess_invocation(
-    prepared: PreparedInvocation,
-    raw_results: list[Any],
-    *,
-    fs: AbstractFileSystem | None = None,
-) -> ArtifactResult:
-    """Postprocess once, close commands, validate lineage and finalize outputs."""
-    check_command_scope()
-    with phase_timer("postprocess", prepared.timings):
-        memory_outputs, file_outputs = reassemble_results(
-            raw_results, prepared.execute_dirs
-        )
-        artifacts = {
-            role: list(values) for role, values in prepared.context.artifacts.items()
-        }
-        with scientific_phase("postprocess"):
-            result = prepared.operation.postprocess(
-                PostprocessInput(
-                    file_outputs=file_outputs,
-                    memory_outputs=memory_outputs,
-                    input_artifacts=artifacts,
-                    step_number=prepared.step_number,
-                    postprocess_dir=prepared.paths.postprocess,
-                    files_dir=prepared.paths.files,
-                    _context=prepared.context,
-                )
-            )
-            if not result.success:
-                raise PostprocessFailure(result.error or "Postprocess failed")
-        close_command_scope()
-        with scientific_phase("output_validation"):
-            validate_artifacts_match_specs(result.artifacts, prepared.operation.outputs)
-            validate_lineage_integrity(
-                result.lineage,
-                {
-                    role: [
-                        prepared.context.ref(role, index=index).artifact_id
-                        for index in range(len(values))
-                    ]
-                    for role, values in artifacts.items()
-                },
-                result.artifacts,
-                prepared.operation.outputs,
-                invocation_id=prepared.context.invocation_id,
-            )
-            validate_lineage_completeness(
-                result.artifacts, prepared.operation.outputs, result.lineage
-            )
-            if prepared.step_number is not None:
-                for values in result.artifacts.values():
-                    for artifact in values:
-                        if artifact.is_draft:
-                            artifact.origin_step_number = prepared.step_number
-            finalized = finalize_artifacts(result.artifacts)
-        for values in finalized.values():
-            for artifact in values:
-                if artifact.EXTERNALLY_BACKED:
-                    artifact.verify_external_content(fs=fs)
-        return result.model_copy(update={"artifacts": finalized})
-
-
 def _external_integrity_metadata(
-    artifacts: dict[str, list[Artifact]],
+    artifacts: Mapping[str, Sequence[Artifact]],
 ) -> dict[str, dict[str, object]]:
     """Return digest contracts for directly transported external URIs."""
     contracts: dict[str, dict[str, object]] = {}
@@ -439,47 +445,6 @@ def split_prepared_inputs(
         else:
             result[key] = value
     return result
-
-
-def reassemble_results(
-    per_artifact_results: list[Any],
-    artifact_execute_dirs: list[str | None],
-) -> tuple[Any, list[str]]:
-    """Merge per-artifact execute results for batched postprocess.
-
-    Reassembles memory_outputs and file_outputs so postprocess sees
-    the same data shapes as when execute processes all artifacts at
-    once. Operations retain their own explicit source references in those
-    results or transported files.
-
-    Args:
-        per_artifact_results: One successful result per artifact.
-            Execution failures must be handled before reassembly.
-        artifact_execute_dirs: Per-artifact execute sub-directory
-            paths, in dispatch order.
-
-    Returns:
-        Tuple of (merged_memory_outputs, file_outputs).
-    """
-    file_outputs: list[str] = []
-    for directory in artifact_execute_dirs:
-        if directory is not None:
-            file_outputs.extend(output_snapshot(directory))
-
-    if not per_artifact_results or all(r is None for r in per_artifact_results):
-        return None, file_outputs
-
-    if all(isinstance(r, dict) for r in per_artifact_results):
-        merged: dict[str, Any] = {}
-        for key in per_artifact_results[0]:
-            values = [r[key] for r in per_artifact_results if key in r]
-            if all(isinstance(v, list) for v in values):
-                merged[key] = [item for v in values for item in v]
-            else:
-                merged[key] = values
-        return merged, file_outputs
-
-    return per_artifact_results, file_outputs
 
 
 def _validate_operation_outputs(operation_class: type) -> None:

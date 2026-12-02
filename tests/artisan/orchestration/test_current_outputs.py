@@ -42,7 +42,7 @@ def test_scientific_direct_and_reuse_preserve_order_and_duplicate_occurrences(
     results, admission, receipts = prepare_scientific(committer, case, count=2)
     for receipt in receipts:
         committer.accept(receipt)
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     direct = read_current_step_outputs(committer, admission.step_run_id)
     assert [item.reference.delivery_id for item in direct[0].occurrences] == [
         receipt.delivery.delivery_id for receipt in receipts for _ in range(2)
@@ -53,7 +53,7 @@ def test_scientific_direct_and_reuse_preserve_order_and_duplicate_occurrences(
         receipts[0],
         verify_source=partial(verify_cache_source, reader=RetainedReader(committer)),
     )
-    reused.finish(current.step_run_id)
+    reused.publish_step_result(current.step_run_id)
     selected = read_source_run_outputs(
         committer, pipeline_run_id="synthetic-pipeline", step_number=7
     )
@@ -99,7 +99,7 @@ def test_latest_attempt_never_falls_back_to_old_success(
     case = retained_case(tmp_path, kind="alias")
     results, old, receipts = prepare_scientific(committer, case)
     committer.accept(receipts[0])
-    results.finish(old.step_run_id)
+    results.publish_step_result(old.step_run_id)
     results, current, _ = prepare_scientific(
         committer,
         case,
@@ -108,7 +108,7 @@ def test_latest_attempt_never_falls_back_to_old_success(
         admit=latest != "pending",
     )
     if latest == "failed":
-        results.finish(
+        results.publish_step_result(
             current.step_run_id, failures={0: StepUnitFailure(error="science failed")}
         )
     if latest in {"running", "pending"}:
@@ -131,7 +131,7 @@ def test_successful_empty_membership_is_distinct_from_unknown_step(
         committer, retained_case(tmp_path, kind="empty")
     )
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     outputs = read_current_step_outputs(committer, admission.step_run_id)
     assert [(role.role, role.occurrences) for role in outputs] == [("optional", ())]
     with pytest.raises(PersistenceIntegrityError, match="Unknown step"):
@@ -154,7 +154,7 @@ def test_incomplete_terminal_plan_is_not_recovered_by_read(
 
     results.checkpoint = interrupt
     with pytest.raises(InterruptedError):
-        results.finish(admission.step_run_id)
+        results.publish_step_result(admission.step_run_id)
     with pytest.raises(StoreIntegrityError, match="not terminal"):
         read_current_step_outputs(committer, admission.step_run_id)
     assert (

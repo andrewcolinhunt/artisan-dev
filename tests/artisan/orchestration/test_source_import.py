@@ -83,7 +83,7 @@ def _source(
         source, external_case(tmp_path, appendable=appendable)
     )
     source.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     return source
 
 
@@ -234,7 +234,7 @@ def test_import_deduplicates_sorted_typed_content_and_records_current_contributo
     )
     for receipt in receipts:
         source.accept(receipt)
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     reused, current, _ = prepare_scientific(
         source, retained_case(tmp_path, kind="alias"), step_run_id="c" * 32
     )
@@ -243,7 +243,7 @@ def test_import_deduplicates_sorted_typed_content_and_records_current_contributo
         receipts[0],
         verify_source=partial(verify_cache_source, reader=RetainedReader(source)),
     )
-    reused.finish(current.step_run_id)
+    reused.publish_step_result(current.step_run_id)
     operation = DynamicCurator()
     coordinator, admitted, reference = admit_curator(
         source, operation, {}, step_run_id="b" * 32, **STAMPS
@@ -529,7 +529,7 @@ def test_configured_import_missing_semantic_referent_rejects_destination_publica
     case = retained_case(tmp_path / "original", kind="file")
     results, admitted, receipts = prepare_scientific(source, case)
     source.accept(receipts[0])
-    results.finish(admitted.step_run_id)
+    results.publish_step_result(admitted.step_run_id)
     original = (
         read_current_step_outputs(source, admitted.step_run_id)[0]
         .occurrences[0]

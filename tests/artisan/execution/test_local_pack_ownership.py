@@ -14,12 +14,11 @@ import pytest
 from artisan.execution.assignment import Assignment
 from artisan.execution.local_assignment import PreparedLocalBindings
 from artisan.execution.local_packing import (
-    LocalAssignmentRequest,
     LocalPackStartupError,
     launch_local_assignments,
 )
 from artisan.execution.local_profile import LocalWorkerProfile
-from artisan.execution.local_worker import LocalAssignmentHandle
+from artisan.execution.local_worker import LocalAssignmentHandle, LocalAssignmentRequest
 from artisan.execution.unit_command_gate import PackedUnitGate
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.orchestration.step_lifecycle import (
@@ -45,7 +44,9 @@ def assignment_request(monkeypatch: pytest.MonkeyPatch) -> LocalAssignmentReques
         "artisan.execution.assignment.verify_assignment", lambda *_: None
     )
     monkeypatch.setattr(LocalAssignmentHandle, "_write_payload", lambda *_: None)
-    return LocalAssignmentRequest(Mock(spec=Assignment), bindings, Mock())
+    return LocalAssignmentRequest.for_live_assignment(
+        Mock(spec=Assignment), bindings, Mock()
+    )
 
 
 def _owner(root: Path, closure: Literal["closed", "unknown"] = "closed") -> Mock:

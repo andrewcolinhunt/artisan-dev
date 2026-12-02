@@ -7,6 +7,7 @@ and verifies pipeline resume after a failed run.
 from __future__ import annotations
 
 import pytest
+from fixtures.pipeline_store import pipeline_tracker
 
 pytestmark = pytest.mark.integration
 
@@ -177,7 +178,7 @@ def test_resume_from_failed_pipeline(pipeline_env: dict[str, str]):
     )
 
     assert p2.current_step == 2
-    original = p1.tracker.current_state(step1.step_run_id)
+    original = pipeline_tracker(p1).current_state(step1.step_run_id)
 
     step1b = p2.run(
         DataTransformer,
@@ -200,5 +201,5 @@ def test_resume_from_failed_pipeline(pipeline_env: dict[str, str]):
 
     result = p2.finalize()
     assert result["overall_success"] is False
-    assert p2.tracker.current_state(step1.step_run_id) == original
+    assert pipeline_tracker(p2).current_state(step1.step_run_id) == original
     assert p2[1].status == StepStatus.FAILED

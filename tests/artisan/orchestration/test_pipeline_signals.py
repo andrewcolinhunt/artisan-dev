@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 from fixtures.composition_operations import Transform, structure
+from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.orchestration.engine import pipeline_signals as signals
@@ -361,7 +362,7 @@ def _pipeline(tmp_path: Path) -> PipelineManager:
         str(tmp_path / "staging"),
         working_root=str(tmp_path / "work"),
     )
-    pipeline.runner = NativePipelineRunner(pipeline.committer)
+    pipeline.runner = NativePipelineRunner(pipeline_store(pipeline))
     return pipeline
 
 
@@ -392,14 +393,16 @@ def test_signal_expiry_does_not_synthesize_a_terminal_or_lose_owners(
     assert pipeline.ownership_state() == OwnershipState.UNKNOWN
     assert pipeline._summary is None
     assert (
-        pipeline.tracker.current_state(pipeline.executions[0].record.step_run_id).status
+        pipeline_tracker(pipeline)
+        .current_state(future.output("structure").source.step_run_id)
+        .status
         == StepStatus.PENDING
     )
     runner.release.set()
     future.result(5)
     with pytest.raises(CommandOwnershipError):
         pipeline.close()
-    assert len(pipeline.executions) == 1
+    assert pipeline.current_step == 1
 
 
 def test_normal_finalize_keeps_unlimited_science_wait_and_signal_eligibility(

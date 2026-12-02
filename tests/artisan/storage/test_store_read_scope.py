@@ -317,7 +317,7 @@ def test_fresh_provenance_names_require_verified_current_terminal(
         committer, retained_case(tmp_path, kind="alias")
     )
     committer.accept(receipts[0])
-    results.finish(admitted.step_run_id)
+    results.publish_step_result(admitted.step_run_id)
     store = _store(committer)
     assert store.provenance.load_step_name_map()
     path = uri_join(committer.delta_root, TablePath.STEPS.value)

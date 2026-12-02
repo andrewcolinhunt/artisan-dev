@@ -12,6 +12,7 @@ from fixtures.composition_operations import (
     coordinate,
     structure,
 )
+from fixtures.pipeline_store import pipeline_store, pipeline_tracker, recorded_step
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.composites.base.compiler import Definition
@@ -34,7 +35,7 @@ def _pipeline(root: Path, name: str) -> PipelineManager:
         str(root / "staging"),
         working_root=str(root / "work"),
     )
-    pipeline.runner = NativePipelineRunner(pipeline.committer)
+    pipeline.runner = NativePipelineRunner(pipeline_store(pipeline))
     return pipeline
 
 
@@ -43,7 +44,9 @@ def _coordinates(pipeline: PipelineManager, result: StepResult) -> list[int]:
     assert result.step_run_id is not None
     return [
         coordinate(item.artifact)
-        for role in read_current_step_outputs(pipeline.committer, result.step_run_id)
+        for role in read_current_step_outputs(
+            pipeline_store(pipeline), result.step_run_id
+        )
         if role.role == "structure"
         for item in role.occurrences
     ]
@@ -108,10 +111,10 @@ def test_later_failed_attempt_does_not_retarget_an_existing_reference(
     ):
         original = producer.run(Transform, inputs={"structure": [structure(10)]})
         reference = producer.output(Transform.name, "structure")
-        replacement = producer.executions[0].record.model_copy(
+        replacement = recorded_step(producer, original.step_run_id).model_copy(
             update={"step_run_id": uuid4().hex}
         )
-        producer.tracker.create_attempt(replacement)
+        pipeline_tracker(producer).create_attempt(replacement)
         with pytest.raises(ValueError, match="terminal|ready"):
             consumer.get_step(0, pipeline_run_id=producer.config.pipeline_run_id)
         failed = StepResult(
@@ -121,10 +124,10 @@ def test_later_failed_attempt_does_not_retarget_an_existing_reference(
             status=StepStatus.FAILED,
             error="failed retry",
         )
-        producer.tracker.transition(
+        pipeline_tracker(producer).transition(
             replacement.step_run_id, StepStatus.PENDING, StepStatus.RUNNING
         )
-        producer.tracker.transition(
+        pipeline_tracker(producer).transition(
             replacement.step_run_id,
             StepStatus.RUNNING,
             StepStatus.FAILED,
@@ -157,7 +160,9 @@ def test_foreign_pending_source_rejects_before_submission_then_can_be_reused(
             with pytest.raises(ValueError, match="pending|ready|terminal"):
                 consumer.submit(Transform, inputs={"structure": reference})
             assert consumer.current_step == 0
-            assert not consumer.executions
+            assert not pipeline_tracker(consumer).load_current_states(
+                consumer.config.pipeline_run_id
+            )
         finally:
             runner.release.set()
         assert future.result(10).status is StepStatus.SUCCEEDED
@@ -174,7 +179,9 @@ def test_different_store_rejects_reference_before_submission(tmp_path: Path) -> 
         with pytest.raises(ValueError, match="store"):
             consumer.submit(Transform, inputs={"structure": source.output("structure")})
         assert consumer.current_step == 0
-        assert not consumer.executions
+        assert not pipeline_tracker(consumer).load_current_states(
+            consumer.config.pipeline_run_id
+        )
 
 
 def test_unknown_foreign_cleanup_cannot_become_empty_inputs(tmp_path: Path) -> None:
@@ -182,22 +189,22 @@ def test_unknown_foreign_cleanup_cannot_become_empty_inputs(tmp_path: Path) -> N
         _pipeline(tmp_path, "producer") as producer,
         _pipeline(tmp_path, "consumer") as consumer,
     ):
-        producer.run(Transform, inputs={"structure": [structure(10)]})
-        record = producer.executions[0].record.model_copy(
+        original = producer.run(Transform, inputs={"structure": [structure(10)]})
+        record = recorded_step(producer, original.step_run_id).model_copy(
             update={"step_run_id": uuid4().hex, "step_number": 1}
         )
-        producer.tracker.create_attempt(record)
+        pipeline_tracker(producer).create_attempt(record)
         reference = producer.output(Transform.name, "structure", step_number=1)
-        producer.tracker.transition(
+        pipeline_tracker(producer).transition(
             record.step_run_id, StepStatus.PENDING, StepStatus.RUNNING
         )
         for status in (CancellationStatus.REQUESTED, CancellationStatus.UNKNOWN):
-            producer.tracker.record_cancellation(
+            pipeline_tracker(producer).record_cancellation(
                 record.step_run_id,
                 StepStatus.RUNNING,
                 CancellationAcknowledgement(status),
             )
-        producer.tracker.transition(
+        pipeline_tracker(producer).transition(
             record.step_run_id,
             StepStatus.RUNNING,
             StepStatus.FAILED,
@@ -232,6 +239,6 @@ def test_local_store_alias_can_reuse_a_reference(tmp_path: Path) -> None:
         source = producer.run(Transform, inputs={"structure": [structure(10)]})
         reference = source.output("structure")
     with _pipeline(alias, "consumer") as consumer:
-        assert consumer.committer.store_identity == reference.source.store
+        assert pipeline_store(consumer).store_identity == reference.source.store
         result = consumer.run(Transform, inputs={"structure": reference})
         assert _coordinates(consumer, result) == [12]

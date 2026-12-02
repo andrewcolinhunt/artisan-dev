@@ -126,7 +126,11 @@ def test_nested_native_calls_reject_before_allocating_an_independent_owner(
     inert: InertWorkerCall, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
     from artisan.execution.assignment_transport import AssignmentDispatch
-    from artisan.execution.curator_worker import AdmittedCurator, LocalCuratorHandle
+    from artisan.execution.curator_worker import (
+        AdmittedCurator,
+        LocalCuratorHandle,
+        execute_admitted_curator,
+    )
     from artisan.execution.local_assignment import PreparedLocalBindings
     from artisan.operations.curator.merge import Merge
     from artisan.schemas.execution.storage_config import StorageConfig
@@ -162,4 +166,5 @@ def test_nested_native_calls_reject_before_allocating_an_independent_owner(
                 curator,
                 Mock(spec=PreparedLocalBindings),
                 dispatch,
+                worker_entry=execute_admitted_curator,
             )

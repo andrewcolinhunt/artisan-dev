@@ -11,6 +11,7 @@ from typing import Any, ClassVar
 
 import polars as pl
 import pytest
+from fixtures.pipeline_store import pipeline_store
 from pydantic import BaseModel, Field
 
 pytestmark = pytest.mark.integration
@@ -530,7 +531,7 @@ def test_missing_declaration_never_falls_back_to_names(
     members = [
         item
         for item in read_retained_execution_membership(
-            pipeline.committer, pipeline_run_id=pipeline.config.pipeline_run_id
+            pipeline_store(pipeline), pipeline_run_id=pipeline.config.pipeline_run_id
         )
         if item.state.step_run_id == step.step_run_id
     ]

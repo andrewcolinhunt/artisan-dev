@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -145,7 +146,10 @@ def execute_admitted_curator(
     *,
     working_root: Path | None = None,
 ) -> StagingResult:
-    """Verify authority before authored code, then stage one complete stream."""
+    """Verify the admission and run the curator on its complete input streams.
+
+    On success, the controller uses the returned execution ID to read the sealed output.
+    """
     working_root = resolve_worker_directory(
         working_root, preserve_working=dispatch.preserve_working
     )
@@ -232,7 +236,10 @@ class LocalCuratorHandle(LocalCallHandle[StagingResult]):
         curator: AdmittedCurator,
         software: PreparedLocalBindings,
         dispatch: AssignmentDispatch,
+        *,
+        worker_entry: Callable[..., StagingResult],
     ) -> None:
+        self._worker_entry = worker_entry
         self._curator = curator
         self._software = software
         self._storage_dispatch = dispatch
@@ -255,7 +262,7 @@ class LocalCuratorHandle(LocalCallHandle[StagingResult]):
         from artisan.execution.curator_reply import CuratorReplyContext
 
         call = serialize_worker_call(
-            execute_admitted_curator,
+            self._worker_entry,
             compatibility=self._software.compatibility,
             args=(self._curator, self._software, self._storage_dispatch),
             kwargs={"working_root": directory / "worker"},

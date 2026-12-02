@@ -169,7 +169,7 @@ def test_scientific_reuse_counts_unique_current_exports_and_formats_duration(
     count = 2 if mode == "whole_partial" else 1
     results, admission, receipts = prepare_scientific(committer, case, count=count)
     committer.accept(receipts[0])
-    results.finish(
+    results.publish_step_result(
         admission.step_run_id,
         failures={1: StepUnitFailure(error="tool failed")} if count == 2 else {},
         duration_seconds=1.26,
@@ -186,7 +186,7 @@ def test_scientific_reuse_counts_unique_current_exports_and_formats_duration(
                     verify_cache_source, reader=RetainedReader(committer)
                 ),
             )
-            current.finish(selected.step_run_id, duration_seconds=2.34)
+            current.publish_step_result(selected.step_run_id, duration_seconds=2.34)
         else:
             hit = current.lookup(selected.step_run_id, CachePolicy.STEP_COMPLETED)
             assert hit is not None
@@ -239,7 +239,7 @@ def test_missing_carrier_does_not_hide_metadata_status(
         committer, external_case(tmp_path)
     )
     plan = committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     expected = retained_run_status(committer, "synthetic-pipeline")
     committer.fs.rm(uri_join(committer.files_root, plan.carriers[0].relative_path))
     assert retained_run_status(committer, "synthetic-pipeline") == expected
@@ -259,7 +259,7 @@ def test_selected_incomplete_plan_remains_running_without_recovery(
 
     results.checkpoint = interrupt
     with pytest.raises(InterruptedError):
-        results.finish(admission.step_run_id)
+        results.publish_step_result(admission.step_run_id)
     before = committer._controls()
     result = retained_run_status(committer, "synthetic-pipeline")
     assert result.last_status == result.steps[0].status == StepStatus.RUNNING
@@ -275,7 +275,7 @@ def test_status_counts_reject_tampered_metadata_and_shared_formatter_keeps_rules
         committer, retained_case(tmp_path, kind="alias")
     )
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     state = results.tracker.current_state(admission.step_run_id)
     assert _step_status(state, {"metric": 2, "csv": 1}).produced == "1 csv, 2 metric"
     filtered = state.model_copy(
@@ -301,7 +301,7 @@ def test_pending_insertion_does_not_splice_lifecycle_counts_and_rollup(
         committer, retained_case(tmp_path, kind="alias")
     )
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     snapshot = RetainedReadSnapshot.snapshot
     inserted = False
 

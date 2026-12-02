@@ -159,8 +159,8 @@ def _carrier_bindings(
     captured: CapturedRetainedDelivery, admission: CapturedAdmission
 ) -> dict[str, ManagedCarrier]:
     bindings = dict(admission.carriers)
-    carriers = {item.filename: item for item in captured.seal.carriers}
-    for binding in captured.seal.external_bindings:
+    carriers = {item.filename: item for item in captured.manifest.carriers}
+    for binding in captured.manifest.external_bindings:
         carrier = carriers[binding.filename]
         managed = ManagedCarrier(digest=carrier.digest, size_bytes=carrier.size_bytes)
         if binding.artifact_id in bindings and bindings[binding.artifact_id] != managed:

@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 from fixtures.memory import peak_rss_bytes
+from fixtures.pipeline_store import pipeline_store
 from pydantic import BaseModel, Field
 
 from artisan.operations.curator import IngestCSV
@@ -105,7 +106,7 @@ def _probe(configuration):
         sum(
             len(group.occurrences)
             for group in read_current_step_outputs(
-                pipeline.committer, result.step_run_id
+                pipeline_store(pipeline), result.step_run_id
             )
         )
         == count

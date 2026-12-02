@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from fixtures.composition_operations import PredictMeasure, Transform
 from fixtures.output_references import SYNTHETIC_STORE, output_reference
+from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.composites import CompositeContext, CompositeDefinition
@@ -47,8 +48,9 @@ def test_invalid_cache_policy_allocates_no_work(
         with pytest.raises(TypeError, match="cache_policy"):
             getattr(pipeline, method)(target, cache_policy=policy)
         assert pipeline.current_step == 0
-        assert not pipeline.executions
-        assert not pipeline.tracker.load_current_states(pipeline.config.pipeline_run_id)
+        assert not pipeline_tracker(pipeline).load_current_states(
+            pipeline.config.pipeline_run_id
+        )
         assert not composed
 
 
@@ -76,8 +78,9 @@ def test_invalid_or_removed_submission_options_create_no_attempt(
         with pytest.raises((TypeError, ValueError)):
             pipeline.submit(Transform, **arguments)
         assert pipeline.current_step == 0
-        assert not pipeline.executions
-        assert not pipeline.tracker.load_current_states(pipeline.config.pipeline_run_id)
+        assert not pipeline_tracker(pipeline).load_current_states(
+            pipeline.config.pipeline_run_id
+        )
 
 
 def test_valid_scientific_and_operational_patches_remain_separate() -> None:
@@ -112,13 +115,14 @@ def test_missing_or_unknown_input_roles_fail_before_software_resolution(
     tmp_path: Path, inputs: dict[str, list[str]]
 ) -> None:
     with _pipeline(tmp_path) as pipeline:
-        runner = NativePipelineRunner(pipeline.committer)
+        runner = NativePipelineRunner(pipeline_store(pipeline))
         with pytest.raises(ValueError, match="missing required or undeclared roles"):
             pipeline.run(Transform, inputs=inputs, step_runner=runner)
         assert runner.resolutions == 0
         assert pipeline.current_step == 0
-        assert not pipeline.executions
-        assert not pipeline.tracker.load_current_states(pipeline.config.pipeline_run_id)
+        assert not pipeline_tracker(pipeline).load_current_states(
+            pipeline.config.pipeline_run_id
+        )
 
 
 @pytest.mark.parametrize("artifact_type", ["csv", "any"])

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -110,9 +111,7 @@ def test_pipeline_body_and_cleanup_failures_remain_separate(
     )
     monkeypatch.setattr(driver, "StorageConfig", lambda **_kwargs: storage)
     pipeline = Mock()
-    pipeline.dispatch = SimpleNamespace(runtime_env={}, storage=storage)
     pipeline.config.pipeline_run_id = "test-diagnostic-run"
-    pipeline.run.side_effect = ValueError("body selected-password")
     pipeline.cancel.side_effect = OSError("cancel selected-password")
     pipeline.close.side_effect = CommandOwnershipError("close selected-password")
     pipeline.ownership_state.return_value = OwnershipState.UNKNOWN
@@ -121,8 +120,25 @@ def test_pipeline_body_and_cleanup_failures_remain_separate(
     handle.ownership_state.return_value = OwnershipState.UNKNOWN
     handle.worker_owner.observations = ()
     handle.worker_owner.diagnostic_write_error = None
-    pipeline.executions = (SimpleNamespace(handles=(handle,)),)
-    monkeypatch.setattr(driver.PipelineManager, "create", Mock(return_value=pipeline))
+    runner = Mock()
+    runner.launch_curator.return_value = handle
+    dispatch = SimpleNamespace(
+        runtime_env={"SYNTHETIC_ENV": "injected-runner-secret"}, storage=storage
+    )
+
+    def create(*, default_step_runner: driver.ObservedRunner, **kwargs: Any) -> Mock:
+        def run(*args: Any, **kwargs: Any) -> None:
+            default_step_runner.launch_curator(
+                Mock(), software=Mock(), dispatch=dispatch
+            )
+            msg = "body selected-password injected-runner-secret"
+            raise ValueError(msg)
+
+        pipeline.run.side_effect = run
+        return pipeline
+
+    monkeypatch.setattr(driver.PipelineManager, "create", create)
+    monkeypatch.setattr(driver, "open_configured_store", Mock())
     report = {}
     scratch = tmp_path / "working"
     scratch.mkdir()
@@ -135,7 +151,7 @@ def test_pipeline_body_and_cleanup_failures_remain_separate(
                     "MINIO_ROOT_USER": "selected-key",
                     "MINIO_ROOT_PASSWORD": "selected-password",
                 },
-                Mock(),
+                runner,
                 scratch,
                 report,
                 progress,
@@ -147,6 +163,8 @@ def test_pipeline_body_and_cleanup_failures_remain_separate(
         assert report["unresolved_scratch_retained"] is True
         assert "selected-password" not in json.dumps(report)
         assert "selected-password" not in progress.path.read_text()
+        assert "injected-runner-secret" not in json.dumps(report)
+        assert "injected-runner-secret" not in progress.path.read_text()
         assert scratch.exists()
         fs.rm.assert_not_called()
     finally:

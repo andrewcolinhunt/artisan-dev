@@ -52,7 +52,7 @@ def _publish(tmp_path: Path, case: RetainedCase) -> PublicationExport:
     )
     results, admitted, receipts = prepare_scientific(committer, case)
     committer.accept(receipts[0])
-    results.finish(admitted.step_run_id)
+    results.publish_step_result(admitted.step_run_id)
     publication = export_publication(
         ArtifactStore(committer.delta_root, files_root=committer.files_root),
         tmp_path / "bundle",

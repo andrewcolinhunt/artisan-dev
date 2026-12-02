@@ -15,7 +15,7 @@ from artisan.execution.executor import Executor
 from artisan.execution.invocation import (
     ExecuteFailure,
     PostprocessFailure,
-    reassemble_results,
+    _collect_execute_results,
     split_prepared_inputs,
 )
 from artisan.operations.base import OperationDefinition, PerArtifact
@@ -171,7 +171,7 @@ def test_invocation_preserves_phases_ordered_equal_content_and_exact_lineage(
     context = FrozenInputContext("copy", {"source": [source, source]})
     operation_class.phases.clear()
     with Executor(working_root=tmp_path / "session") as executor:
-        result = executor.invoke(
+        result = executor.invoke_creator_partition(
             operation_class(),
             context,
             batch_size=2,
@@ -218,7 +218,7 @@ def test_session_keeps_file_intermediate_without_store_or_recording(
         "artisan.execution.context.builder.build_execution_context", forbidden
     )
     with Executor(working_root=tmp_path / "session") as executor:
-        first = executor.invoke(
+        first = executor.invoke_creator_partition(
             _GenerateFile(),
             FrozenInputContext("generate", {}),
             batch_size=1,
@@ -229,7 +229,7 @@ def test_session_keeps_file_intermediate_without_store_or_recording(
         path = Path(file.path)
         assert path.exists()
         assert file.origin_step_number is None
-        second = executor.invoke(
+        second = executor.invoke_creator_partition(
             _MeasureFile(),
             FrozenInputContext("measure", {"source": [file]}),
             batch_size=1,
@@ -275,7 +275,7 @@ def test_execute_failure_keeps_cause_and_never_postprocesses(
         with pytest.raises(
             ExecuteFailure, match="scientific execute failed"
         ) as captured:
-            executor.invoke(
+            executor.invoke_creator_partition(
                 _CopyMetrics(),
                 FrozenInputContext("failure", {"source": [source]}),
                 batch_size=1,
@@ -299,7 +299,7 @@ def test_unsuccessful_postprocess_does_not_finalize(
         Executor(working_root=tmp_path / "session") as executor,
         pytest.raises(PostprocessFailure, match="not valid"),
     ):
-        executor.invoke(
+        executor.invoke_creator_partition(
             _GenerateFile(),
             FrozenInputContext("failure", {}),
             batch_size=1,
@@ -338,7 +338,7 @@ def test_invocation_requires_captured_context_before_operation_code(
     with Executor(working_root=tmp_path / "session") as executor:
         if not captured:
             with pytest.raises(ValueError, match="not captured"):
-                executor.invoke(
+                executor.invoke_creator_partition(
                     _AssociatedMetrics(),
                     context,
                     batch_size=1,
@@ -347,7 +347,7 @@ def test_invocation_requires_captured_context_before_operation_code(
                 )
             assert _AssociatedMetrics.phases == []
         else:
-            result = executor.invoke(
+            result = executor.invoke_creator_partition(
                 _AssociatedMetrics(),
                 context,
                 batch_size=1,
@@ -361,12 +361,7 @@ def test_uncertain_command_cleanup_prevents_finalization(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from artisan.execution.invocation import (
-        InvocationPaths,
-        execute_invocation,
-        postprocess_invocation,
-        prepare_invocation,
-    )
+    from artisan.execution.invocation import InvocationPaths, invoke_operation
     from artisan.utils.command_supervisor import CommandOwnershipError
 
     def uncertain() -> None:
@@ -376,18 +371,17 @@ def test_uncertain_command_cleanup_prevents_finalization(
     def forbidden(*args: object) -> None:
         pytest.fail("Uncertain invocation reached artifact finalization")
 
-    prepared = prepare_invocation(
-        _GenerateFile(),
-        FrozenInputContext("uncertain", {}),
-        InvocationPaths.create(tmp_path / "invocation"),
-        batch_size=1,
-        materialization_references={},
-    )
-    results = execute_invocation(prepared, LocalExecuteRouter())
     monkeypatch.setattr("artisan.execution.invocation.close_command_scope", uncertain)
     monkeypatch.setattr("artisan.execution.invocation.finalize_artifacts", forbidden)
     with pytest.raises(CommandOwnershipError, match="could not be confirmed"):
-        postprocess_invocation(prepared, results)
+        invoke_operation(
+            _GenerateFile(),
+            FrozenInputContext("uncertain", {}),
+            paths=InvocationPaths.create(tmp_path / "invocation"),
+            execute_router=LocalExecuteRouter(),
+            batch_size=1,
+            materialization_references={},
+        )
 
 
 class _EmptyMetrics(OperationDefinition):
@@ -411,7 +405,7 @@ class _EmptyMetrics(OperationDefinition):
 
 def test_invocation_preserves_explicit_empty_optional_output(tmp_path: Path) -> None:
     with Executor(working_root=tmp_path / "session") as executor:
-        result = executor.invoke(
+        result = executor.invoke_creator_partition(
             _EmptyMetrics(),
             FrozenInputContext("empty", {}),
             batch_size=1,
@@ -446,7 +440,7 @@ def test_pipeline_owns_drafts_before_finalization_and_preserves_existing_origins
     tmp_path: Path, step_number: int | None, origins: list[int | None]
 ) -> None:
     with Executor(working_root=tmp_path / "session") as executor:
-        result = executor.invoke(
+        result = executor.invoke_creator_partition(
             _OriginMetrics(),
             FrozenInputContext("origin", {}),
             batch_size=1,
@@ -525,7 +519,7 @@ def test_equal_config_occurrences_materialize_each_captured_dependency_view(
         },
     )
     with Executor(working_root=tmp_path / "session") as executor:
-        result = executor.invoke(
+        result = executor.invoke_creator_partition(
             _ReadConfigReferences(),
             context,
             batch_size=2,
@@ -586,7 +580,7 @@ class TestReassembleResults:
     def test_all_none(self, tmp_path: Path) -> None:
         d0 = tmp_path / "artifact_0"
         d0.mkdir()
-        memory, _files = reassemble_results([None, None], [str(d0), str(d0)])
+        memory, _files = _collect_execute_results([(str(d0), None), (str(d0), None)])
         assert memory is None
 
     def test_dict_concatenates_lists(self, tmp_path: Path) -> None:
@@ -599,7 +593,9 @@ class TestReassembleResults:
             {"created_files": ["a.txt"]},
             {"created_files": ["b.txt"]},
         ]
-        memory, _ = reassemble_results(results, [str(d0), str(d1)])
+        memory, _ = _collect_execute_results(
+            zip([str(d0), str(d1)], results, strict=True)
+        )
         assert memory == {"created_files": ["a.txt", "b.txt"]}
 
     def test_collects_files_from_all_dirs(self, tmp_path: Path) -> None:
@@ -611,7 +607,7 @@ class TestReassembleResults:
         d1.mkdir()
         (d1 / "out_1.csv").write_text("data1")
 
-        _, files = reassemble_results([None, None], [str(d0), str(d1)])
+        _, files = _collect_execute_results([(str(d0), None), (str(d1), None)])
         basenames = sorted(Path(filename).name for filename in files)
         assert basenames == ["out_0.csv", "out_1.csv"]
 
@@ -619,7 +615,9 @@ class TestReassembleResults:
         d0 = tmp_path / "artifact_0"
         d0.mkdir()
         results = ["result_a", "result_b"]
-        memory, _ = reassemble_results(results, [str(d0), str(d0)])
+        memory, _ = _collect_execute_results(
+            zip([str(d0), str(d0)], results, strict=True)
+        )
         assert memory == ["result_a", "result_b"]
 
     def test_reassembly_preserves_duplicate_basenames_and_order(
@@ -636,7 +634,9 @@ class TestReassembleResults:
             directories.append(str(directory))
             expected.append(str(path))
 
-        memory, files = reassemble_results([None, None], directories)
+        memory, files = _collect_execute_results(
+            (directory, None) for directory in directories
+        )
 
         assert memory is None
         assert files == expected

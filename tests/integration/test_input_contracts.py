@@ -11,6 +11,7 @@ from fixtures.input_contract_operations import (
     metric,
     named_metric,
 )
+from fixtures.pipeline_store import pipeline_store
 
 from artisan.orchestration import replay_execution
 from artisan.orchestration.engine.retained_execution_query import (
@@ -49,7 +50,8 @@ def test_shared_input_and_optional_parents_survive_retained_cache_and_replay(
         sources = [
             item.source
             for item in read_retained_execution_membership(
-                pipeline.committer, pipeline_run_id=pipeline.config.pipeline_run_id
+                pipeline_store(pipeline),
+                pipeline_run_id=pipeline.config.pipeline_run_id,
             )
             if item.state.step_run_id == result.step_run_id
         ]
@@ -57,7 +59,7 @@ def test_shared_input_and_optional_parents_survive_retained_cache_and_replay(
         assert all(isinstance(source, ScientificExecutionSource) for source in sources)
         original = sources[0]
         assert isinstance(original, ScientificExecutionSource)
-        reader = RetainedReader(pipeline.committer)
+        reader = RetainedReader(pipeline_store(pipeline))
         for source in sources:
             assert isinstance(source, ScientificExecutionSource)
             assert source.admission.recipe.schema_version == 2
@@ -80,16 +82,18 @@ def test_shared_input_and_optional_parents_survive_retained_cache_and_replay(
         assert changed.disposition != StepDisposition.CACHE_HIT
     diagnostic = replay_execution(
         original.plan.receipt.delivery.delivery_id,
-        delta_root=pipeline.committer.delta_root,
+        delta_root=pipeline.config.delta_root,
         operation=SharedOffset,
-        step_runner=_SerialNativePipelineRunner(pipeline.committer),
+        step_runner=_SerialNativePipelineRunner(pipeline_store(pipeline)),
         working_root=tmp_path / "replay-work",
         staging_root=str(tmp_path / "replay-staging"),
     )
     assert diagnostic.step_result.status == StepStatus.SUCCEEDED, (
         diagnostic.step_result.error
     )
-    selected = read_execution_source(pipeline.committer, diagnostic.execution_run_id)
+    selected = read_execution_source(
+        pipeline_store(pipeline), diagnostic.execution_run_id
+    )
     assert isinstance(selected, ScientificExecutionSource)
     assert selected.admission.recipe == original.admission.recipe
     assert len(selected.admission.boundary.input_roles()["offset"]) == 1
@@ -152,16 +156,16 @@ def test_invalid_output_keeps_shared_unit_atomic_and_failed_source_replayable(
         )
         assert result.status == StepStatus.FAILED
         assert result.failed_count == 1
-        assert RetainedReader(pipeline.committer).completed_plans() == ()
+        assert RetainedReader(pipeline_store(pipeline)).completed_plans() == ()
         members = read_retained_execution_membership(
-            pipeline.committer, pipeline_run_id=pipeline.config.pipeline_run_id
+            pipeline_store(pipeline), pipeline_run_id=pipeline.config.pipeline_run_id
         )
         assert len(members) == 1
         source = members[0].source
         assert isinstance(source, FailedScientificExecutionSource)
         assert source.unit.failed_delivery is not None
         prepared = prepare_retained_replay(
-            pipeline.committer,
+            pipeline_store(pipeline),
             source.unit.failed_delivery.delivery_id,
             registered_definitions={
                 (
@@ -179,6 +183,7 @@ def test_cancellation_before_selection_cannot_publish_part_of_a_shared_batch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from artisan.schemas.execution.assignment import SealedDelivery
+    from artisan.storage.io.retained_commit import RetainedCommitter
     from artisan.storage.io.retained_plan import RetainedCommitPlan
 
     with create_native_pipeline(
@@ -187,17 +192,20 @@ def test_cancellation_before_selection_cannot_publish_part_of_a_shared_batch(
         staging_root=tmp_path / "staging",
         working_root=tmp_path / "work",
     ) as pipeline:
-        accepted = pipeline.committer.accept
+        accepted = RetainedCommitter.accept
         receipts: list[SealedDelivery] = []
 
         def cancel(
-            receipt: SealedDelivery, *, preserve_staging: bool = False
+            owner: RetainedCommitter,
+            receipt: SealedDelivery,
+            *,
+            preserve_staging: bool = False,
         ) -> RetainedCommitPlan:
             receipts.append(receipt)
             pipeline.cancel()
-            return accepted(receipt, preserve_staging=preserve_staging)
+            return accepted(owner, receipt, preserve_staging=preserve_staging)
 
-        monkeypatch.setattr(pipeline.committer, "accept", cancel)
+        monkeypatch.setattr(RetainedCommitter, "accept", cancel)
         result = pipeline.run(
             SharedOffset,
             inputs={
@@ -208,14 +216,16 @@ def test_cancellation_before_selection_cannot_publish_part_of_a_shared_batch(
         )
         assert result.status == StepStatus.CANCELLED
         assert len(receipts) == 1
-        assert RetainedReader(pipeline.committer).completed_plans() == ()
-        decision = pipeline.committer.journal.state(
+        assert RetainedReader(pipeline_store(pipeline)).completed_plans() == ()
+        decision = pipeline_store(pipeline).journal.state(
             receipts[0].delivery.attempt.assignment
         )
         assert decision is not None
         assert decision.cancelled
         assert decision.winner is None
         assert (
-            read_execution_source(pipeline.committer, receipts[0].delivery.delivery_id)
+            read_execution_source(
+                pipeline_store(pipeline), receipts[0].delivery.delivery_id
+            )
             is None
         )

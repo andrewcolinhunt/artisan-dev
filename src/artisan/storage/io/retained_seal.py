@@ -20,7 +20,7 @@ from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.execution.assignment import SealedDelivery, SuccessfulDelivery
 from artisan.schemas.execution.retained_result import (
-    RetainedResultSeal,
+    StagedResultManifest,
 )
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import BoundaryProjection
@@ -58,7 +58,7 @@ RETAINED_SEAL_FILENAME = "retained-result.json"
 class CapturedRetainedDelivery:
     """Verified private files and artifacts, valid only within the capture scope."""
 
-    seal: RetainedResultSeal
+    manifest: StagedResultManifest
     receipt: SealedDelivery
     projection: BoundaryProjection
     artifacts: Mapping[OccurrenceAddress, Artifact]
@@ -129,14 +129,14 @@ def stage_retained_result(
                     fs,
                 )
             )
-        seal = RetainedResultSeal(
+        manifest = StagedResultManifest(
             completion=completion,
             projection_digest=_projection_digest(projection),
             tables=tuple(sorted(tables, key=lambda item: item.filename)),
             carriers=carriers,
             external_bindings=bindings,
         )
-        encoded = canonical_json_bytes(seal.model_dump(mode="json"))
+        encoded = canonical_json_bytes(manifest.model_dump(mode="json"))
         publish_immutable_bytes(fs, seal_uri, encoded)
     return SealedDelivery(
         delivery=delivery,
@@ -171,38 +171,38 @@ def capture_retained_delivery(
     if compute_content_digest(encoded) != receipt.seal_digest:
         msg = "Retained seal digest changed"
         raise StoreIntegrityError(msg)
-    seal = RetainedResultSeal.model_validate_json(encoded)
-    if canonical_json_bytes(seal.model_dump(mode="json")) != encoded:
+    manifest = StagedResultManifest.model_validate_json(encoded)
+    if canonical_json_bytes(manifest.model_dump(mode="json")) != encoded:
         msg = "Retained seal encoding is not canonical"
         raise StoreIntegrityError(msg)
-    if seal.completion.delivery != receipt.delivery:
+    if manifest.completion.delivery != receipt.delivery:
         msg = "Retained seal has different delivery ownership"
         raise StoreIntegrityError(msg)
-    _validate_inventory(directory, seal, fs)
+    _validate_inventory(directory, manifest, fs)
     with TemporaryDirectory(prefix="artisan-retained-capture-") as scratch:
-        tables = _capture_tables(directory, seal, Path(scratch), fs)
+        tables = _capture_tables(directory, manifest, Path(scratch), fs)
         carriers = capture_external_carriers(
-            directory, seal.carriers, Path(scratch), fs
+            directory, manifest.carriers, Path(scratch), fs
         )
         metadata = {
             table.name: _collect(tables[table.table_path])
             for table in PROJECTION_TABLES
         }
         projection = decode_projection(metadata, delivery=receipt.delivery)
-        if _projection_digest(projection) != seal.projection_digest:
+        if _projection_digest(projection) != manifest.projection_digest:
             msg = "Retained projection digest changed"
             raise StoreIntegrityError(msg)
         content = hydrate_artifact_content(
             tables,
             carriers,
-            {item.artifact_id: item.filename for item in seal.external_bindings},
+            {item.artifact_id: item.filename for item in manifest.external_bindings},
         )
         artifacts = validate_retained_membership(
             projection, content, boundary_artifacts, artifact_fs=artifact_fs or fs
         )
         _validate_outputs(expected_recipe, projection, artifacts)
         yield CapturedRetainedDelivery(
-            seal,
+            manifest,
             receipt,
             projection,
             MappingProxyType(artifacts),
@@ -212,11 +212,11 @@ def capture_retained_delivery(
 
 
 def _validate_inventory(
-    directory: str, seal: RetainedResultSeal, fs: AbstractFileSystem
+    directory: str, manifest: StagedResultManifest, fs: AbstractFileSystem
 ) -> None:
     expected = (
-        {item.filename for item in seal.tables}
-        | {item.filename for item in seal.carriers}
+        {item.filename for item in manifest.tables}
+        | {item.filename for item in manifest.carriers}
         | {RETAINED_SEAL_FILENAME}
     )
     actual = {
@@ -229,14 +229,17 @@ def _validate_inventory(
         msg = "Retained seal has missing or unexpected staging objects"
         raise StoreIntegrityError(msg)
     required = {table.table_path: table.filename for table in PROJECTION_TABLES}
-    by_path = {item.table_path: item.filename for item in seal.tables}
+    by_path = {item.table_path: item.filename for item in manifest.tables}
     if any(by_path.get(path) != filename for path, filename in required.items()):
         msg = "Retained seal omits registered projection tables"
         raise StoreIntegrityError(msg)
 
 
 def _capture_tables(
-    directory: str, seal: RetainedResultSeal, scratch: Path, fs: AbstractFileSystem
+    directory: str,
+    manifest: StagedResultManifest,
+    scratch: Path,
+    fs: AbstractFileSystem,
 ) -> dict[str, CapturedParquet]:
     registered = {
         table.table_path: (table.filename, dict(table.schema))
@@ -253,7 +256,7 @@ def _capture_tables(
     )
     tables = {}
     projection_paths = {table.table_path for table in PROJECTION_TABLES}
-    for item in seal.tables:
+    for item in manifest.tables:
         expected = registered.get(item.table_path)
         if expected is None or item.filename != expected[0]:
             msg = "Retained seal names an unregistered table or filename"

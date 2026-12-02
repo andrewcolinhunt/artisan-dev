@@ -1,4 +1,4 @@
-"""Public submission retains one controller under its exact manager ownership."""
+"""Public run and submit share the same managed submission API."""
 
 from __future__ import annotations
 
@@ -6,9 +6,11 @@ from pathlib import Path
 
 import pytest
 from fixtures.composition_operations import Transform, structure
+from fixtures.pipeline_store import pipeline_store
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.orchestration import PipelineManager
+from artisan.orchestration.runner_api import AssignmentDispatch
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 
 
@@ -21,11 +23,11 @@ def _pipeline(root: Path) -> PipelineManager:
     )
 
 
-def test_definition_keyword_and_positional_submit_share_one_controller(
+def test_definition_keyword_and_positional_submit_share_public_submission(
     tmp_path: Path,
 ) -> None:
     with _pipeline(tmp_path) as pipeline:
-        runner = NativePipelineRunner(pipeline.committer)
+        runner = NativePipelineRunner(pipeline_store(pipeline))
         first = pipeline.run(
             definition=Transform,
             inputs={"structure": [structure(0)]},
@@ -39,27 +41,32 @@ def test_definition_keyword_and_positional_submit_share_one_controller(
             name="second",
         ).result()
         assert first.status == second.status == StepStatus.SUCCEEDED
-        assert len(pipeline.executions) == len(pipeline) == 2
+        assert len(pipeline) == 2
         assert pipeline.output("second", "structure") == second.output("structure")
 
 
-def test_submission_helper_rejects_duplicate_or_foreign_controller(
-    tmp_path: Path,
-) -> None:
-    with (
-        _pipeline(tmp_path / "first") as first,
-        _pipeline(tmp_path / "second") as second,
-    ):
-        first.run(
-            Transform,
-            inputs={"structure": [structure(0)]},
-            step_runner=NativePipelineRunner(first.committer),
+def test_manager_keeps_step_and_store_components_private(tmp_path: Path) -> None:
+    with _pipeline(tmp_path) as pipeline:
+        for name in ("executions", "tracker", "committer", "dispatch"):
+            assert not hasattr(pipeline, name)
+
+
+def test_manager_rejects_direct_construction(tmp_path: Path) -> None:
+    with pytest.raises(TypeError, match=r"Use PipelineManager.create"):
+        PipelineManager()
+    with _pipeline(tmp_path) as pipeline:
+        config = pipeline.config
+        assert config.files_root is not None
+        dispatch = AssignmentDispatch(
+            config.delta_root,
+            config.files_root,
+            config.staging_root,
+            config.storage,
+            Path(config.working_root),
         )
-        execution = first.executions[0]
-        with pytest.raises(ValueError, match="already has"):
-            first._submit_execution(execution)
-        with pytest.raises(ValueError, match="another pipeline owner"):
-            second._submit_execution(execution)
-        assert len(first.executions) == 1
-        assert not second.executions
-        assert second.current_step == 0
+        with pytest.raises(TypeError):
+            PipelineManager(
+                pipeline_store(pipeline),
+                dispatch,
+                pipeline_run_id=config.pipeline_run_id,
+            )

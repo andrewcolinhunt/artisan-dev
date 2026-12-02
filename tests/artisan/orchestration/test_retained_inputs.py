@@ -24,7 +24,7 @@ from artisan.execution.recording.retained_replay import (
 from artisan.operations.curator.declare_lineage import DeclareLineage
 from artisan.operations.curator.merge import Merge
 from artisan.orchestration.engine.retained_inputs import (
-    PreparedAssignmentInputs,
+    UnitInputs,
     prepare_step_inputs,
 )
 from artisan.orchestration.retained_replay import prepare_retained_replay
@@ -452,7 +452,7 @@ def test_exact_producer_aliases_share_reference_context_but_keep_consuming_slots
     assert unit.boundary.input_attribution[2].producer == other.reference
 
 
-def _boundary_graph(unit: PreparedAssignmentInputs) -> OccurrenceGraph:
+def _boundary_graph(unit: UnitInputs) -> OccurrenceGraph:
     graph = OccurrenceGraph(boundary_invocation=unit.assignment.assignment_id)
     for role, addresses in unit.boundary.input_roles().items():
         for address in addresses:

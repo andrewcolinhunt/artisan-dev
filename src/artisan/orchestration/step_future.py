@@ -11,6 +11,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 
 from artisan.schemas.artifact.types import ArtifactTypes
+from artisan.schemas.execution.assignment import AssignmentAttempt
 from artisan.schemas.orchestration.output_reference import OutputReference, StepSource
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
@@ -34,6 +35,7 @@ class StepFuture:
         status_reader: Callable[[], StepStatus],
         *,
         source: StepSource,
+        attempts_reader: Callable[[], tuple[AssignmentAttempt, ...]] = tuple,
     ) -> None:
         """Initialize with step metadata and an underlying future.
 
@@ -44,6 +46,7 @@ class StepFuture:
             output_types: Mapping of role name to artifact type (or None).
             future: Underlying concurrent future driving execution.
             status_reader: Manager-owned reader updated after durable snapshots.
+            attempts_reader: Snapshot of creator units launched by the runner.
             source: Exact pending attempt and its authoritative store.
         """
         self.step_number = step_number
@@ -53,6 +56,7 @@ class StepFuture:
         self._future = future
         self._status_reader = status_reader
         self._source = source
+        self._attempts_reader = attempts_reader
 
     @property
     def output_roles(self) -> frozenset[str]:
@@ -104,6 +108,15 @@ class StepFuture:
         """Return the latest durably persisted lifecycle status."""
         return self._status_reader()
 
+    def dispatched_attempts(self) -> tuple[AssignmentAttempt, ...]:
+        """Return the identities of creator units dispatched so far, in launch order.
+
+        Before launch, on a whole-step cache hit, or for a curator, the tuple is
+        empty. Pass an identity to the submitting manager's cancel_unit method.
+        A unit may finish between taking this snapshot and requesting cancellation.
+        """
+        return self._attempts_reader()
+
     def result(self, timeout: float | None = None) -> StepResult:
         """Block until done and return the StepResult.
 
@@ -111,7 +124,8 @@ class StepFuture:
             timeout: Maximum seconds to wait. None means wait forever.
 
         Returns:
-            The terminal StepResult.
+            The terminal summary bound to its store and step attempt. For each
+            available role, ``output(role)`` selects the output published by that attempt.
 
         Raises:
             TimeoutError: If timeout expires before completion.

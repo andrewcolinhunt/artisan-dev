@@ -49,7 +49,7 @@ type OccurrenceStreams = dict[str, tuple[OccurrenceAddress, ...]]
 type ExecuteAdapter = Callable[[OperationDefinition, tuple[str, ...]], ExecuteRouter]
 
 
-class OperationInvoker(Protocol):
+class CreatorPartitionInvoker(Protocol):
     """Run a creator partition with paths and ownership supplied by its caller."""
 
     def __call__(
@@ -106,7 +106,7 @@ def execute_compiled_plan(
         msg = "All-empty boundary inputs contain no admitted work"
         raise ValueError(msg)
     runtime = _PlanRuntime(
-        executor.invoke,
+        executor.invoke_creator_partition,
         invocation_id,
         execute_adapter,
         frozen_context or FrozenBoundaryContext(),
@@ -156,7 +156,7 @@ def _validate_local_policy(plan: CompiledPlan) -> None:
 def execute_local_plan(
     plan: CompiledPlan,
     inputs: Mapping[str, Sequence[Artifact]],
-    invoke: OperationInvoker,
+    invoke_creator_partition: CreatorPartitionInvoker,
     *,
     invocation_id: str,
     execute_adapter: ExecuteAdapter,
@@ -166,7 +166,12 @@ def execute_local_plan(
 ) -> PlanExecution:
     """Partition a local call while retaining one exact visible boundary."""
     runtime = _PlanRuntime(
-        invoke, invocation_id, execute_adapter, frozen_context, step_number, None
+        invoke_creator_partition,
+        invocation_id,
+        execute_adapter,
+        frozen_context,
+        step_number,
+        None,
     )
     boundary = runtime.admit(inputs, context_artifacts, None)
     runtime.validate_constants(plan, None)
@@ -287,14 +292,14 @@ class _PlanRuntime:
 
     def __init__(
         self,
-        invoke: OperationInvoker,
+        invoke_creator_partition: CreatorPartitionInvoker,
         invocation_id: str,
         execute_adapter: ExecuteAdapter,
         context: FrozenBoundaryContext,
         step_number: int | None,
         fs: AbstractFileSystem | None,
     ) -> None:
-        self.invoke = invoke
+        self.invoke_creator_partition = invoke_creator_partition
         self.invocation_id = invocation_id
         self.execute_adapter = execute_adapter
         self.context = context
@@ -410,7 +415,7 @@ class _PlanRuntime:
             context, references = self._input_context(identity, partition, plan.recipe)
             router = self.execute_adapter(operation, path)
             try:
-                result = self.invoke(
+                result = self.invoke_creator_partition(
                     operation,
                     context,
                     batch_size=partition_work_size(partition, policy),

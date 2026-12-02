@@ -24,13 +24,18 @@ from artisan.execution.curator_worker import (
     execute_admitted_curator,
 )
 from artisan.operations.base import OperationDefinition
+from artisan.orchestration._curator_step import (
+    CuratorStep,
+)
+from artisan.orchestration._step_queue import RunSteps
 from artisan.orchestration.curator_replay import (
     CuratorReplayPreparation,
     curator_replay_record,
     prepare_curator_replay,
 )
-from artisan.orchestration.engine.retained_curator_executor import (
-    RetainedCuratorExecution,
+from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
+from artisan.orchestration.engine.pipeline_submission import (
+    freeze_submission,
 )
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas import (
@@ -206,17 +211,20 @@ def case(backend_fs: Backend, tmp_path: Path) -> Case:
         output_roles_json='["metrics"]',
         output_types_json='{"metrics": "metric"}',
     )
-    execution = RetainedCuratorExecution(
+    execution = CuratorStep(
         record,
-        operation=ReplayCurator(),
-        resolve_inputs=lambda: {"source": inputs},
+        source=freeze_submission(
+            ReplayCurator,
+            inputs=normalize_pipeline_inputs(
+                {"source": inputs}, store_identity=committer.store_identity
+            ),
+        ),
         tracker=RetainedStepTracker(committer, "source-run"),
         runner=runner,
         dispatch=dispatch,
-        runner_resources=RunnerResources(),
     )
     with ThreadPoolExecutor(max_workers=1) as pool:
-        result = execution.run(pool)
+        result = RunSteps().submit(execution, pool).result()
     assert result.status == StepStatus.SUCCEEDED, result.error
     staged = execution.handles[0].result()
     assert staged.execution_run_id is not None
@@ -241,19 +249,17 @@ def _prepare(
     )
 
 
-def _execute(case: Case, replay: CuratorReplayPreparation) -> RetainedCuratorExecution:
-    execution = RetainedCuratorExecution(
+def _execute(case: Case, replay: CuratorReplayPreparation) -> CuratorStep:
+    execution = CuratorStep(
         curator_replay_record(replay, runner_name=case.runner.name),
-        operation=replay.operation,
-        resolve_inputs=None,
-        replay=replay,
+        source=replay,
         tracker=RetainedStepTracker(case.committer, "diagnostic-run"),
         runner=case.runner,
         dispatch=replace(case.dispatch, runtime_env=replay.runtime_env),
-        runner_resources=RunnerResources(),
+        replay_resources=RunnerResources(),
     )
     with ThreadPoolExecutor(max_workers=1) as pool:
-        execution.run(pool)
+        RunSteps().submit(execution, pool).result()
     return execution
 
 
@@ -266,7 +272,7 @@ def test_replay_freezes_explicit_inputs_but_uses_current_store_and_new_ownership
     )
     replay = _prepare(case)
     monkeypatch.setattr(
-        "artisan.orchestration.engine.retained_curator_executor.lookup_curator",
+        "artisan.orchestration._curator_step.lookup_curator",
         lambda *args, **kwargs: pytest.fail("Diagnostic replay must bypass cache"),
     )
     execution = _execute(case, replay)

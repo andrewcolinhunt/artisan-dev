@@ -351,7 +351,7 @@ def test_selected_results_preserve_status_counts_and_terminal_idempotency(
     ]
     for receipt in receipts[:succeeded]:
         committer.accept(receipt)
-    result = results.finish(
+    result = results.publish_step_result(
         admission.step_run_id,
         failures={i: StepUnitFailure(error="unit failed") for i in range(succeeded, 2)},
     )
@@ -378,12 +378,12 @@ def test_cache_policy_selects_newest_eligible_completed_result(tmp_path: Path) -
     first, admission, receipts = prepare_scientific(committer, case, count=2)
     for receipt in receipts:
         committer.accept(receipt)
-    first.finish(admission.step_run_id)
+    first.publish_step_result(admission.step_run_id)
     second, admission, receipts = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=2
     )
     committer.accept(receipts[0])
-    second.finish(
+    second.publish_step_result(
         admission.step_run_id, failures={1: StepUnitFailure(error="unit failed")}
     )
     current, admission, _ = prepare_scientific(
