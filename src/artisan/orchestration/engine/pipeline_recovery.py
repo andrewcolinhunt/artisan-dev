@@ -13,14 +13,14 @@ from artisan.schemas.execution.step_admission import ADMISSION_DIGEST, StepAdmis
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.core.step_history import read_step_history
 from artisan.storage.io.admission import read_admission_record
-from artisan.storage.io.curator_plan import read_curator_plan
 from artisan.storage.io.input_registration import recover_input_registration
 from artisan.storage.io.input_registration_plan import read_input_registration
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.step_result_plan import (
-    read_step_result_plan,
+    StepResultPlan,
     validate_unit_admission,
 )
+from artisan.storage.io.terminal_plan import read_terminal_plan
 
 
 def recover_pipeline_results(
@@ -78,11 +78,7 @@ def _recover_attempt(
     preserve_staging: bool,
 ) -> None:
     step_run_id = state.step_run_id
-    scientific = read_step_result_plan(committer.delta_root, step_run_id, committer.fs)
-    curator = read_curator_plan(committer.delta_root, step_run_id, committer.fs)
-    if scientific is not None and curator is not None:
-        message = "Step has conflicting scientific and curator result plans"
-        raise StoreIntegrityError(message)
+    terminal = read_terminal_plan(committer.delta_root, step_run_id, committer.fs)
     registration = read_input_registration(
         committer.delta_root, step_run_id, committer.fs
     )
@@ -98,9 +94,9 @@ def _recover_attempt(
         _recover_winners(
             committer, tracker.read_admission(step_run_id), preserve_staging
         )
-    if scientific is not None:
+    if isinstance(terminal, StepResultPlan):
         RetainedStepResults(tracker).recover(step_run_id)
-    elif curator is not None:
+    elif terminal is not None:
         CuratorResults(
             tracker, staging_root, preserve_staging=preserve_staging
         ).recover(step_run_id)
