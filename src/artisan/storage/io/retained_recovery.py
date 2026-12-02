@@ -10,6 +10,7 @@ from artisan.orchestration.engine.retained_step_results import RetainedStepResul
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.orchestration.step_state import StepState
+from artisan.storage.core.step_history import read_step_history
 from artisan.storage.io.admission import read_admission_record
 from artisan.storage.io.assignment_journal import AssignmentState
 from artisan.storage.io.curator_control import CandidatePlan
@@ -78,13 +79,9 @@ def apply_retained_repair(
 def _capture_selections(
     committer: RetainedCommitter,
 ) -> tuple[tuple[_Selection, ...], dict[str, StepState]]:
-    states = {
-        state.step_run_id: state
-        for state in RetainedStepTracker(
-            committer, "offline-recovery"
-        ).load_all_current_states()
-    }
     with committer._read_snapshot() as snapshot:
+        _, history = read_step_history(snapshot)
+        states = {state.step_run_id: state for state in history}
         findings: list[RepairItem] = []
         plans = _plans(committer, snapshot, findings)
         if findings:

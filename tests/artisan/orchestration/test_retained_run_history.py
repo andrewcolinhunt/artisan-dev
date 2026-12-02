@@ -313,21 +313,6 @@ def test_completed_terminal_requires_exact_effect_before_history_or_names(
         resolve_retained_step_number(committer, "synthetic-pipeline", "irrelevant")
 
 
-def test_lifecycle_read_rejects_a_snapshot_from_another_store(
-    committer: RetainedCommitter, tmp_path: Path
-) -> None:
-    other = create_retained_store(
-        str(tmp_path / "other-store"),
-        str(tmp_path / "other-files"),
-        fs=StorageConfig().filesystem(),
-    )
-    with (
-        other._read_snapshot() as snapshot,
-        pytest.raises(StoreIntegrityError, match="another store"),
-    ):
-        RetainedStepTracker(committer, "run")._read_lifecycle(snapshot)
-
-
 def test_public_inspection_refreshes_retry_membership_and_keeps_protected_origins(
     committer: RetainedCommitter,
     tmp_path: Path,

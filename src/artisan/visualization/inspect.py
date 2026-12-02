@@ -143,16 +143,18 @@ def inspect_pipeline(
     from artisan.orchestration.engine.retained_artifact_query import (
         _references_for_states,
     )
-    from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
     from artisan.orchestration.run_status import _step_status
+    from artisan.storage.core.step_history import (
+        read_step_history,
+        select_current_steps,
+    )
 
     committer = open_configured_store(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
     )
     with committer._read_snapshot() as snapshot:
-        tracker = RetainedStepTracker(committer, "")
-        _, attempts = tracker._read_lifecycle(snapshot)
-        states = tracker._select_current_states(attempts, pipeline_run_id)
+        _, attempts = read_step_history(snapshot)
+        states = select_current_steps(attempts, pipeline_run_id)
         counts: dict[int, Counter[str]] = {}
         if states:
             for reference in _references_for_states(
@@ -337,20 +339,23 @@ def diagnose_run(
     from artisan.orchestration.engine.retained_execution_query import (
         _execution_membership,
     )
-    from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
+    from artisan.orchestration.engine.retained_run_status import _summarize_runs
+    from artisan.storage.core.step_history import (
+        read_step_history,
+        select_current_steps,
+    )
     from artisan.visualization.retained_inspect import _failure_rows
 
     committer = open_configured_store(
         delta_root, files_root=files_root, storage=storage
     )
     with read_view(committer) as (snapshot, view):
-        tracker = RetainedStepTracker(committer, pipeline_run_id)
-        lifecycle, attempts = tracker._read_lifecycle(snapshot)
-        states = tracker._select_current_states(attempts, pipeline_run_id)
+        lifecycle, attempts = read_step_history(snapshot)
+        states = select_current_steps(attempts, pipeline_run_id)
         failed_steps = _failure_rows(
             committer, _execution_membership(snapshot, states)
         ).to_dicts()
-        runs = tracker._summarize_runs(lifecycle, attempts).to_dicts()
+        runs = _summarize_runs(lifecycle, attempts).to_dicts()
         edges, scope = _failure_upstream_edges(committer, view, failed_steps)
     return _diagnosis(pipeline_run_id, failed_steps, runs, edges, scope)
 

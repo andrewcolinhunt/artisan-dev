@@ -11,6 +11,7 @@ from artisan.orchestration.engine.retained_step_tracker import (
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.step_admission import ADMISSION_DIGEST, StepAdmission
 from artisan.schemas.orchestration.step_state import StepState
+from artisan.storage.core.step_history import read_step_history
 from artisan.storage.io.admission import read_admission_record
 from artisan.storage.io.curator_plan import read_curator_plan
 from artisan.storage.io.input_registration import recover_input_registration
@@ -50,22 +51,22 @@ def recover_pipeline_results(
         raise ValueError(message)
     tracker = RetainedStepTracker(committer, pipeline_run_id)
     with committer._lock:
-        states = _run_attempts(tracker, pipeline_run_id)
+        states = _run_attempts(committer, pipeline_run_id)
         if not states:
             message = "No step attempts found for the selected pipeline run"
             raise ValueError(message)
         for state in states:
             _recover_attempt(committer, tracker, state, staging_root, preserve_staging)
-        return _run_attempts(tracker, pipeline_run_id)
+        return _run_attempts(committer, pipeline_run_id)
 
 
 def _run_attempts(
-    tracker: RetainedStepTracker, pipeline_run_id: str
+    committer: RetainedCommitter, pipeline_run_id: str
 ) -> tuple[StepState, ...]:
+    with committer._read_snapshot() as read:
+        _, attempts = read_step_history(read)
     return tuple(
-        state
-        for state in tracker.load_all_current_states()
-        if state.pipeline_run_id == pipeline_run_id
+        state for state in attempts if state.pipeline_run_id == pipeline_run_id
     )
 
 

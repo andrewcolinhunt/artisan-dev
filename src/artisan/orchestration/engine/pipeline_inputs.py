@@ -12,7 +12,6 @@ from artisan.orchestration.engine.current_outputs import (
     CurrentStepOutputs,
     read_current_step_outputs,
 )
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.types import ArtifactTypes
 from artisan.schemas.execution.storage_config import StorageConfig
@@ -28,6 +27,7 @@ from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 from artisan.storage.core.registered_content import RegisteredContent
 from artisan.storage.core.retained_reader import AcceptedArtifact
+from artisan.storage.core.step_history import current_step_state
 from artisan.storage.io.curator_external_reads import (
     curator_carrier_read,
     verify_curator_carrier_read,
@@ -264,8 +264,7 @@ def _resolve(
     input_specs: Mapping[str, InputSpec] | None,
 ) -> dict[str, tuple[ResolvedMember, ...]]:
     check_cancelled()
-    tracker = RetainedStepTracker(committer, "")
-    state = tracker.current_state(record.step_run_id)
+    state = current_step_state(committer, record.step_run_id)
     if state.status != StepStatus.PENDING or any(
         getattr(state, field) != getattr(record, field)
         for field in ("step_number", "step_name", "operation_class")
@@ -294,7 +293,7 @@ def _resolve(
             if isinstance(member, OutputReference):
                 attempt = member.source.step_run_id
                 if attempt not in outputs:
-                    source = tracker.current_state(attempt)
+                    source = current_step_state(committer, attempt)
                     outputs[attempt] = CurrentStepOutputs(
                         source, read_current_step_outputs(committer, attempt)
                     )

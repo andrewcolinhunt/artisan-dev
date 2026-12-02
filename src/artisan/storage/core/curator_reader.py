@@ -35,6 +35,7 @@ from artisan.storage.io.curator_plan import (
 from artisan.storage.io.curator_reuse_plan import CuratorReusePlan, curator_reuse_result
 from artisan.storage.io.input_registration_plan import InputRegistrationPlan
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_metadata import read_terminal_metadata
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.utils.hashing import compute_stream_digest
@@ -340,11 +341,7 @@ class CuratorReader:
                 raise StoreIntegrityError(msg)
 
     def _terminal(self, plan: CuratorPlan, read: RetainedReadSnapshot) -> StepResult:
-        from artisan.orchestration.engine.step_tracker import StepTracker
-
-        return StepTracker._validated_snapshot(
-            read.effect_row(plan, TablePath.STEPS.value)
-        ).to_step_result()
+        return read_terminal_metadata(read, plan)
 
     def associated(
         self, reference: AcceptedCuratorOccurrence, artifact_type: str

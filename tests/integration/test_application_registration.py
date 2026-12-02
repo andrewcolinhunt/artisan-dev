@@ -116,6 +116,7 @@ def test_cached_attempt_records_current_application_selection(tmp_path: Path) ->
         from fixtures.pipeline_store import pipeline_tracker
         from artisan.orchestration import StepDisposition
         from artisan.operations.examples import DataGenerator
+        from artisan.storage.core.step_history import read_step_history
         root = Path(sys.argv[1])
         kwargs = dict(delta_root=str(root / "delta"), staging_root=str(root / "staging"), working_root=str(root / "work"))
         with create_native_pipeline(name="source", **kwargs) as manager:
@@ -130,7 +131,7 @@ def test_cached_attempt_records_current_application_selection(tmp_path: Path) ->
             assert second.disposition == StepDisposition.CACHE_HIT, second
             tracker = pipeline_tracker(manager)
             with tracker.committer._read_snapshot() as read:
-                rows, states = tracker._read_lifecycle(read)
+                rows, states = read_step_history(read)
             selected = rows.filter(pl.col("step_run_id") == second.step_run_id)
             assert all(json.loads(value)["application_modules"] == ["json"] for value in selected["compute_options_json"])
             original = rows.filter(pl.col("step_run_id") == first.step_run_id)

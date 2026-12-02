@@ -12,13 +12,13 @@ from artisan.errors import (
     PersistenceIntegrityError,
     StoreIntegrityError,
 )
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_lifecycle import CancellationStatus, StepStatus
 from artisan.storage.core.committed_scan import (
     audit_table_owners,
     verify_snapshot_effect,
 )
+from artisan.storage.core.step_history import read_step_history
 from artisan.storage.core.table_schemas import FRAMEWORK_SCHEMAS
 from artisan.storage.io.assignment_journal import AssignmentState
 from artisan.storage.io.curator_carrier_effects import verify_curator_carriers
@@ -105,7 +105,7 @@ def inspect_retained_store(
                     for admission in plan.decision_admissions
                 }
                 items.extend(_assignment_items(states, plans, resolved))
-                items.extend(_lifecycle_items(committer, plans))
+                items.extend(_lifecycle_items(snapshot, plans))
         except _EVIDENCE_ERRORS as error:
             items.append(_corrupt("retained-store", error))
         items.extend(_orphan_seals(committer, staging_root, selected_seals))
@@ -279,10 +279,10 @@ def _assignment_items(
 
 
 def _lifecycle_items(
-    committer: RetainedCommitter, plans: dict[str, CandidatePlan]
+    snapshot: RetainedReadSnapshot, plans: dict[str, CandidatePlan]
 ) -> Iterator[RepairItem]:
-    tracker = RetainedStepTracker(committer, "offline-inspection")
-    for state in tracker.load_all_current_states():
+    _, states = read_step_history(snapshot)
+    for state in states:
         if state.cancellation_status == CancellationStatus.UNKNOWN:
             yield RepairItem(
                 evidence_id=f"step:{state.step_run_id}",

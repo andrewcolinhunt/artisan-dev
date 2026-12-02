@@ -10,10 +10,13 @@ from artisan.orchestration.engine.retained_artifact_query import (
     _references,
     _step_exports,
 )
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_state import StepState
+from artisan.storage.core.step_history import (
+    read_step_history,
+    select_current_steps,
+)
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.visualization.comparison import (
@@ -111,13 +114,12 @@ def _read_populations(
         msg = "Invalid observation selection or projection"
         raise OutcomeSelectionError(msg) from error
     with committer._read_snapshot() as snapshot:
-        tracker = RetainedStepTracker(committer, "")
-        _, attempts = tracker._read_lifecycle(snapshot)
+        _, attempts = read_step_history(snapshot)
         resolved = [
             _resolve_selection(
                 attempts
                 if item.step_run_id is not None
-                else tracker._select_current_states(attempts, item.pipeline_run_id),
+                else select_current_steps(attempts, item.pipeline_run_id),
                 item,
             )
             for item in selections

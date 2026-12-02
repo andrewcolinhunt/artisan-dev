@@ -13,6 +13,7 @@ from fsspec import AbstractFileSystem
 from artisan.errors import StoreIntegrityError
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 from artisan.storage.core.query_view import QueryScope
+from artisan.storage.core.step_history import read_step_history, select_current_steps
 from artisan.storage.core.store_format import assert_retained_store
 from artisan.storage.io.retained_commit import RetainedCommitter
 
@@ -76,16 +77,11 @@ class _RetainedQueryView(CuratorView):
     """Use the current query's complete lifecycle proof for ordinary names."""
 
     def step_names(self, pipeline_run_id: str | None) -> dict[int, str]:
-        from artisan.orchestration.engine.retained_step_tracker import (
-            RetainedStepTracker,
-        )
-
         assert self._read is not None
-        tracker = RetainedStepTracker(self.committer, "")
-        _, attempts = tracker._read_lifecycle(self._read)
+        _, attempts = read_step_history(self._read)
         return {
             state.step_number: state.step_name
-            for state in tracker._select_current_states(attempts, pipeline_run_id)
+            for state in select_current_steps(attempts, pipeline_run_id)
         }
 
 
