@@ -25,7 +25,13 @@ class DockerCommandProbe:
         }
 
     def wrap_command(self, command: list[str], cwd: str | None = None) -> list[str]:
-        argv = ["docker", "run", "--rm", "--pull=never", "--network=none"]
+        argv, _ = self.prepare_container_argv(command, cwd)
+        return argv
+
+    def prepare_container_argv(
+        self, command: list[str], cwd: str | None = None
+    ) -> tuple[list[str], list[str]]:
+        argv = ["--pull=never", "--network=none"]
         mounts = list(self.binds)
         if cwd is not None:
             argv.extend(["--workdir", cwd])
@@ -34,7 +40,5 @@ class DockerCommandProbe:
             argv.extend(["--mount", f"type=bind,source={source},target={target}"])
         for key, value in self.env.items():
             argv.extend(["--env", f"{key}={value}"])
-        return [*argv, self.image, *command]
-
-    def _managed_container_command(self, wrapped: list[str]) -> list[str]:
-        return ["docker", "create", *wrapped[3:]]
+        payload = [*argv, self.image, *command]
+        return ["docker", "run", "--rm", *payload], ["docker", "create", *payload]

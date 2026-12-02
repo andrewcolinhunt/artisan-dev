@@ -119,7 +119,7 @@ def test_docker_external_roots_are_readonly_with_private_static_preflight(
         external_files=(prepared,),
     )
     command = ["python", "-c", "print('tool')"]
-    argv = environment.wrap_command(command, str(execute))
+    argv, create = environment.prepare_container_argv(command, str(execute))
     assert (
         f"type=bind,source={prepared.root},target={prepared.root},readonly,bind-propagation=rprivate,bind-recursive=readonly"
         in argv
@@ -132,7 +132,7 @@ def test_docker_external_roots_are_readonly_with_private_static_preflight(
         str(oci.native.prefix / "bin/python"),
         *command[1:],
     ]
-    assert environment._managed_container_command(argv) == [
+    assert create == [
         "docker",
         "create",
         *argv[3:],

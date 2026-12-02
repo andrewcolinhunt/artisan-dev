@@ -319,6 +319,13 @@ class _ConfiguredCallHandoff(Protocol):
     def write_call_handoff(self) -> dict[str, Any]: ...
 
 
+@runtime_checkable
+class _ContainerCommandEnvironment(Protocol):
+    def prepare_container_argv(
+        self, command: list[str], cwd: str | None
+    ) -> tuple[list[str], list[str] | None]: ...
+
+
 @dataclass(frozen=True)
 class _PreparedCommandLaunch:
     argv: list[str]
@@ -336,9 +343,10 @@ def _prepare_command_launch(
         if isinstance(environment, _ConfiguredCallHandoff)
         else None
     )
-    argv = environment.wrap_command(cmd, cwd)
-    managed_container = getattr(environment, "_managed_container_command", None)
-    docker_create = managed_container(argv) if managed_container is not None else None
+    if isinstance(environment, _ContainerCommandEnvironment):
+        argv, docker_create = environment.prepare_container_argv(cmd, cwd)
+    else:
+        argv, docker_create = environment.wrap_command(cmd, cwd), None
     env = environment.prepare_env()
     return _PreparedCommandLaunch(
         argv=argv,
