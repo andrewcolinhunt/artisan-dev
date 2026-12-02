@@ -164,7 +164,7 @@ pipeline.finalize()
 ```
 
 Replace the URI with a small CSV that exists on your selected endpoint. For
-repository qualification, see the [S3 test task](../getting-started/using-pixi.md#dev-environment).
+repository qualification, see the [S3 test task](../contributing/contributor-tasks.md#dev-environment).
 
 ---
 

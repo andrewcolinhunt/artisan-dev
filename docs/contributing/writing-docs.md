@@ -141,7 +141,7 @@ For code changes in local tutorials, run:
 pixi run -e dev test-notebook
 ```
 
-See [development tasks](../getting-started/using-pixi.md#dev-environment) for the
+See [development tasks](contributor-tasks.md#dev-environment) for the
 separate resource requirements of local, S3, and Modal tests. Run the relevant
 cloud checks when a changed example depends on a live service.
 
