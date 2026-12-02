@@ -18,6 +18,7 @@ from __future__ import annotations
 from pathlib import PurePosixPath
 from typing import Any, ClassVar, cast
 
+from artisan._registration import register, registration_view
 from artisan.errors import ApplicationRegistrationError
 from artisan.schemas.artifact.types import ArtifactTypes
 from artisan.schemas.enums import TablePath
@@ -130,26 +131,35 @@ class ArtifactTypeDef:
         if cls.table_path in reserved_paths:
             msg = f"Artifact table path {cls.table_path!r} is framework-reserved"
             raise ValueError(msg)
-        for existing in ArtifactTypeDef._registry.values():
-            if existing is not cls and existing.table_path == cls.table_path:
+        register(cls.__module__, lambda: ArtifactTypeDef._register_class(cls))
+
+    @staticmethod
+    def _register_class(definition: type[ArtifactTypeDef]) -> bool:
+        definitions = registration_view(ArtifactTypeDef._registry)
+        for existing in definitions.values():
+            if (
+                existing is not definition
+                and existing.table_path == definition.table_path
+            ):
                 msg = (
-                    f"Duplicate artifact table path {cls.table_path!r}: "
-                    f"{cls.__name__} conflicts with {existing.__name__}"
+                    f"Duplicate artifact table path {definition.table_path!r}: "
+                    f"{definition.__name__} conflicts with {existing.__name__}"
                 )
                 raise ValueError(msg)
 
-        if key in ArtifactTypeDef._registry:
-            existing = ArtifactTypeDef._registry[key]
-            if existing is not cls:
+        if definition.key in definitions:
+            existing = definitions[definition.key]
+            if existing is not definition:
                 msg = (
-                    f"Duplicate artifact type key {key!r}: "
-                    f"{cls.__name__} conflicts with {existing.__name__}"
+                    f"Duplicate artifact type key {definition.key!r}: "
+                    f"{definition.__name__} conflicts with {existing.__name__}"
                 )
                 raise ValueError(msg)
-            return
+            return False
 
-        ArtifactTypes.register(key)
-        ArtifactTypeDef._registry[key] = cls
+        ArtifactTypes._register_key(definition.key)
+        definitions[definition.key] = definition
+        return True
 
     @classmethod
     def parquet_filename(cls) -> str:
@@ -212,18 +222,16 @@ class ArtifactTypeDef:
         Raises:
             ApplicationRegistrationError: If key is not registered.
         """
-        if key not in ArtifactTypeDef._registry:
-            msg = (
-                f"Unknown artifact type: {key!r}. "
-                f"Registered: {list(ArtifactTypeDef._registry.keys())}"
-            )
+        definitions = registration_view(ArtifactTypeDef._registry)
+        if key not in definitions:
+            msg = f"Unknown artifact type: {key!r}. Registered: {list(definitions)}"
             raise ApplicationRegistrationError(msg)
-        return ArtifactTypeDef._registry[key]
+        return definitions[key]
 
     @staticmethod
     def get_all() -> dict[str, type[ArtifactTypeDef]]:
         """Return all registered type definitions keyed by type string."""
-        return dict(ArtifactTypeDef._registry)
+        return dict(registration_view(ArtifactTypeDef._registry))
 
     @staticmethod
     def get_model(key: str) -> type:

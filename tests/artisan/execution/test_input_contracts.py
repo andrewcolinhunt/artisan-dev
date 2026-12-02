@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+import json
 
 import pytest
 from fixtures.input_contract_operations import (
@@ -14,9 +14,8 @@ from fixtures.input_contract_operations import (
 )
 
 from artisan.composites.base.compiler import compile_definition
-from artisan.execution.composition import execute_local_plan, validate_local_inputs
-from artisan.execution.compute.local import LocalExecuteRouter
-from artisan.execution.executor import Executor
+from artisan.execution import run_operation
+from artisan.execution.composition import validate_local_inputs
 from artisan.execution.inputs.occurrence_grouping import (
     InputSelection,
     partition_occurrence_inputs,
@@ -25,7 +24,6 @@ from artisan.execution.inputs.partitioning import partition_local_inputs
 from artisan.schemas.composites.plan import InvocationPolicy
 from artisan.schemas.enums import GroupByStrategy
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
-from artisan.schemas.provenance.projection import FrozenBoundaryContext
 
 
 @pytest.mark.parametrize(
@@ -66,7 +64,7 @@ def test_shared_dependency_does_not_create_biological_work() -> None:
     "operation", [SharedOffset, SplitSharedOffset, NestedSharedOffset]
 )
 def test_local_execution_preserves_singleton_and_optional_exact_edges(
-    tmp_path: Path, operation: type
+    operation: type,
 ) -> None:
     inputs = {"source": [metric(value) for value in range(3)]}
     if operation is not NestedSharedOffset:
@@ -75,21 +73,14 @@ def test_local_execution_preserves_singleton_and_optional_exact_edges(
             **inputs,
             "context": [metric(20 + value) for value in range(3)],
         }
-    plan = compile_definition(operation)
-    with Executor(working_root=tmp_path) as executor:
-        executed = execute_local_plan(
-            plan,
-            inputs,
-            executor.invoke_creator_partition,
-            invocation_id="local",
-            execute_adapter=lambda _op, _path: LocalExecuteRouter(),
-            context_artifacts={},
-            frozen_context=FrozenBoundaryContext(),
-        )
-    assert [
-        artifact.values["value"] for artifact in executed.result.artifacts["metrics"]
-    ] == [10, 11, 12]
-    projection = executed.projection
+    result = run_operation(operation, inputs=inputs)
+    assert [artifact.values["value"] for artifact in result.artifacts["metrics"]] == [
+        10,
+        11,
+        12,
+    ]
+    assert result.support is not None
+    projection = result.support.projection
     outputs = projection.export_roles()["metrics"]
     for output in outputs:
         parents = [edge.source for edge in projection.parents if edge.target == output]
@@ -109,6 +100,40 @@ def test_local_execution_preserves_singleton_and_optional_exact_edges(
             )
             for output in outputs
         ] == [1, 0, 1]
+
+
+def test_local_execution_preserves_boundary_and_nested_partition_identities() -> None:
+    source = metric(3)
+    result = run_operation(NestedSharedOffset, inputs={"source": [source] * 5})
+
+    assert result.support is not None
+    projection = result.support.projection
+    visible_inputs = projection.input_roles()["source"]
+    boundary_id = visible_inputs[0].invocation_id
+    assert [(address.invocation_id, address.index) for address in visible_inputs] == [
+        (boundary_id, index) for index in range(5)
+    ]
+    assert [
+        (lineage.source_invocation, lineage.source_input_index)
+        for lineage in result.lineage["metrics"]
+    ] == [(boundary_id, index) for index in range(5)]
+
+    child = compile_definition(NestedSharedOffset).recipe.calls[1].name
+    outputs = projection.export_roles()["metrics"]
+    assert [(output.invocation_id, output.index) for output in outputs] == [
+        (
+            f"{boundary_id}/root/{root}/"
+            + json.dumps([[child], partition], separators=(",", ":")),
+            index,
+        )
+        for root, partition, index in [
+            (0, 0, 0),
+            (0, 0, 1),
+            (0, 1, 0),
+            (1, 0, 0),
+            (1, 0, 1),
+        ]
+    ]
 
 
 def test_standalone_validation_rejects_bad_shared_selection_before_runtime() -> None:

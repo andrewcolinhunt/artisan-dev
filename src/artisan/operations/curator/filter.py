@@ -28,6 +28,324 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class Criterion(BaseModel):
+    """Compare a metric field, optionally from a selected pipeline step.
+
+    Attributes:
+        metric: Metric field name, using dots for nested fields.
+        operator: Comparison applied to each selected value.
+        value: Numeric, string, or Boolean comparison value.
+        step: Step name; ambiguous names also require ``step_number``.
+        step_number: Step number to select. Missing values fail the criterion.
+    """
+
+    metric: str
+    operator: Literal["gt", "ge", "lt", "le", "eq", "ne"]
+    value: float | int | str | bool
+    step: str | None = None
+    step_number: int | None = None
+
+
+class Filter(OperationDefinition):
+    """Filter artifacts by evaluating structured criteria against matched metrics.
+
+    Discovers descendant metrics via forward provenance walk from passthrough
+    artifacts. Criteria are always metric field names — step name/number on
+    Criterion disambiguates when field names collide across metric sources.
+    """
+
+    name = "filter"
+    version: ClassVar[str] = "2"
+    description = (
+        "Filter artifacts by evaluating structured criteria against matched metrics"
+    )
+
+    class InputRole(StrEnum):
+        passthrough = auto()
+
+    inputs: ClassVar[dict[str, InputSpec]] = {
+        InputRole.passthrough: InputSpec(
+            artifact_type=ArtifactTypes.ANY,
+            required=True,
+            description="Artifacts to filter (any type)",
+        ),
+    }
+
+    class OutputRole(StrEnum):
+        passthrough = auto()
+
+    outputs: ClassVar[dict[str, OutputSpec]] = {
+        OutputRole.passthrough: OutputSpec(
+            artifact_type=ArtifactTypes.ANY,
+            required=False,
+            description="Artifacts that passed all filter criteria",
+        )
+    }
+
+    hydrate_inputs: ClassVar[bool] = False
+
+    class Params(BaseModel):
+        """Filter operation parameters.
+
+        Attributes:
+            criteria (list[Criterion]): AND'd filter criteria to evaluate.
+            passthrough_failures (bool): If True, pass all artifacts
+                through regardless of criteria (diagnostics still computed).
+            chunk_size (int): Number of passthrough artifacts per
+                hydration/evaluation chunk.
+        """
+
+        criteria: list[Criterion] = []
+        passthrough_failures: bool = False
+        chunk_size: int = Field(default=100_000, gt=0)
+
+    params: Params = Params()
+
+    def execute_curator(
+        self,
+        inputs: Mapping[str, pl.DataFrame],
+        step_number: int,
+        artifact_store: ArtifactStore,
+    ) -> PassthroughResult:
+        """Evaluate filter criteria and return passing artifact IDs.
+
+        Args:
+            inputs: Role names to DataFrames with ``artifact_id``.
+            step_number: Current filter step number; upper bound for the
+                forward provenance walk that discovers descendant metrics.
+            artifact_store: Store for lineage matching and metric hydration.
+
+        Returns:
+            PassthroughResult with artifact IDs that passed all criteria.
+
+        Raises:
+            ValueError: If ``passthrough`` role is missing, or a criterion's
+                metric field collides across multiple steps without
+                disambiguation.
+        """
+        if "passthrough" not in inputs:
+            msg = f"Filter requires a 'passthrough' input role. Got: {list(inputs.keys())}"
+            raise ValueError(msg)
+
+        passthrough_df = inputs["passthrough"]
+
+        if passthrough_df.is_empty():
+            return PassthroughResult(success=True, passthrough={"passthrough": []})
+
+        if not self.params.criteria:
+            passthrough_ids = passthrough_df["artifact_id"].to_list()
+            diag = _assemble_diagnostics(
+                total_input=len(passthrough_ids),
+                total_evaluated=len(passthrough_ids),
+                total_metrics_discovered=0,
+                total_passed=len(passthrough_ids),
+                metric_sources=[],
+                criteria=[],
+                funnel=_build_funnel([], [len(passthrough_ids)]),
+            )
+            if self.params.passthrough_failures:
+                diag["passthrough_failures"] = True
+            return PassthroughResult(
+                success=True,
+                passthrough={"passthrough": passthrough_ids},
+                metadata={"diagnostics": diag},
+            )
+
+        step_names = artifact_store.provenance.load_step_name_map()
+        selections = self._select_metrics(
+            passthrough_df, artifact_store, step_number, step_names
+        )
+        metric_ids = {
+            metric_id
+            for selection in selections.values()
+            for metric_id in selection.pairs["metric_id"].to_list()
+        }
+        metric_sources = _build_metric_sources(metric_ids, artifact_store, step_names)
+        accumulator = _DiagnosticsAccumulator(self.params.criteria)
+        passed_ids: list[str] = []
+        resolved_steps: list[int | None] = [None] * len(self.params.criteria)
+        observed_steps: dict[str, set[int]] = {}
+
+        for chunk_start in range(0, passthrough_df.height, self.params.chunk_size):
+            chunk = passthrough_df.slice(chunk_start, self.params.chunk_size)
+            wide, bound, chunk_steps = _build_criterion_frame(
+                chunk,
+                self.params.criteria,
+                selections,
+                artifact_store,
+                step_names=step_names,
+                observed_steps=observed_steps,
+            )
+            resolved_steps = [
+                current if current is not None else previous
+                for previous, current in zip(resolved_steps, chunk_steps, strict=True)
+            ]
+            evaluation = _evaluate_chunk(wide, bound)
+            accumulator.update(wide, bound, evaluation)
+            if not self.params.passthrough_failures:
+                passed_ids.extend(evaluation.passed_ids)
+
+        total_passed = accumulator.total_passed
+        diagnostics = accumulator.finalize(
+            criteria=self.params.criteria,
+            resolved_steps=resolved_steps,
+            metric_sources=metric_sources,
+            total_input=passthrough_df.height,
+            total_passed=total_passed,
+            total_metrics_discovered=len(metric_ids),
+        )
+
+        if self.params.passthrough_failures:
+            diagnostics["passthrough_failures"] = True
+            n_failed = accumulator.total_evaluated - total_passed
+            n_non_evaluable = passthrough_df.height - accumulator.total_evaluated
+            if n_failed or n_non_evaluable:
+                logger.warning(
+                    "Filter (passthrough_failures mode): %d/%d failed criteria, "
+                    "%d non-evaluable — all %d artifacts passed through",
+                    n_failed,
+                    accumulator.total_evaluated,
+                    n_non_evaluable,
+                    passthrough_df.height,
+                )
+
+        return PassthroughResult(
+            success=True,
+            passthrough={
+                "passthrough": (
+                    passthrough_df["artifact_id"].to_list()
+                    if self.params.passthrough_failures
+                    else passed_ids
+                )
+            },
+            metadata={"diagnostics": diagnostics},
+        )
+
+    def _select_metrics(
+        self,
+        passthrough: pl.DataFrame,
+        artifact_store: ArtifactStore,
+        step_number: int,
+        step_names: dict[int, str],
+    ) -> dict[tuple[str | None, int | None], _MetricSelection]:
+        """Discover each distinct selector without merging its metric sources."""
+        selections = {}
+        for criterion in self.params.criteria:
+            selector = (criterion.step, criterion.step_number)
+            if selector in selections:
+                continue
+            if selector == (None, None):
+                pairs = self._discover_descendant_metrics(
+                    passthrough, artifact_store, step_number
+                )
+                resolved_step = None
+            else:
+                resolved_step = _resolve_metric_step(*selector, step_names)
+                pairs = (
+                    self._discover_step_metrics(
+                        passthrough, artifact_store, resolved_step
+                    )
+                    if resolved_step is not None
+                    else _empty_metric_pairs()
+                )
+            selections[selector] = _MetricSelection(pairs, resolved_step)
+        return selections
+
+    def _discover_descendant_metrics(
+        self,
+        passthrough_df: pl.DataFrame,
+        artifact_store: ArtifactStore,
+        step_number: int,
+    ) -> pl.DataFrame:
+        """Forward walk from passthrough to find descendant metrics.
+
+        Args:
+            passthrough_df: DataFrame with passthrough artifact_id column.
+            artifact_store: Store for edge/step loading.
+            step_number: Current filter step number (upper bound for edge
+                loading — descendant metrics are at higher steps than the
+                passthrough artifacts).
+
+        Returns:
+            DataFrame with columns [passthrough_id, metric_id].
+        """
+        empty = _empty_metric_pairs()
+
+        from artisan.provenance.traversal import walk_forward
+
+        step_range = artifact_store.provenance.get_step_range(
+            passthrough_df["artifact_id"].to_list()
+        )
+        if step_range is None:
+            return empty
+
+        step_min, _ = step_range
+        edges = artifact_store.provenance.load_edges_df(
+            step_min, step_number, include_target_type=True
+        )
+
+        if edges.is_empty():
+            return empty
+
+        walk_result = walk_forward(
+            sources=passthrough_df,
+            edges=edges,
+            target_type="metric",
+        )
+
+        if walk_result.is_empty():
+            return empty
+
+        return walk_result.select(
+            pl.col("source_id").alias("passthrough_id"),
+            pl.col("target_id").alias("metric_id"),
+        )
+
+    def _discover_step_metrics(
+        self,
+        passthrough_df: pl.DataFrame,
+        artifact_store: ArtifactStore,
+        step_number: int,
+    ) -> pl.DataFrame:
+        """Walk backward from the selected step's metrics to passthrough artifacts."""
+        from artisan.provenance.traversal import walk_backward
+
+        empty = _empty_metric_pairs()
+        metric_ids = artifact_store.provenance.load_artifact_ids_by_type(
+            "metric", step_numbers=[step_number]
+        )
+
+        if not metric_ids:
+            return empty
+
+        metrics_df = pl.DataFrame({"artifact_id": sorted(metric_ids)})
+
+        all_ids = (
+            passthrough_df["artifact_id"].to_list()
+            + metrics_df["artifact_id"].to_list()
+        )
+        step_range = artifact_store.provenance.get_step_range(all_ids)
+        if step_range is None:
+            return empty
+
+        step_min, step_max = step_range
+        edges = artifact_store.provenance.load_edges_df(step_min, step_max)
+
+        walk_result = walk_backward(
+            candidates=metrics_df,
+            targets=passthrough_df,
+            edges=edges,
+        )
+
+        if walk_result.is_empty():
+            return empty
+
+        return walk_result.select(
+            pl.col("target_id").alias("passthrough_id"),
+            pl.col("candidate_id").alias("metric_id"),
+        )
+
+
 def _criterion_to_expr(c: Criterion) -> pl.Expr:
     """Convert a Criterion to a Polars boolean expression.
 
@@ -77,24 +395,6 @@ def _flatten_struct_columns(frame: pl.DataFrame) -> pl.DataFrame:
                 changed = True
                 break
     return result
-
-
-class Criterion(BaseModel):
-    """Compare a metric field, optionally from a selected pipeline step.
-
-    Attributes:
-        metric: Metric field name, using dots for nested fields.
-        operator: Comparison applied to each selected value.
-        value: Numeric, string, or Boolean comparison value.
-        step: Step name; ambiguous names also require ``step_number``.
-        step_number: Step number to select. Missing values fail the criterion.
-    """
-
-    metric: str
-    operator: Literal["gt", "ge", "lt", "le", "eq", "ne"]
-    value: float | int | str | bool
-    step: str | None = None
-    step_number: int | None = None
 
 
 @dataclass(frozen=True)
@@ -285,26 +585,31 @@ def _build_criterion_frame(
     return frame, bound, resolved
 
 
-def _compute_funnel_counts(
-    wide: pl.DataFrame, criteria: list[Criterion], total: int
-) -> list[int]:
-    """Compute cumulative AND pass counts for the funnel from a wide frame.
+@dataclass(frozen=True)
+class _ChunkEvaluation:
+    passed_ids: list[str]
+    pass_counts: list[int]
+    funnel_counts: list[int]
 
-    Args:
-        wide: Wide DataFrame with one row per artifact and metric columns.
-        criteria: Criteria applied cumulatively (AND).
-        total: Count for the "All evaluated" stage (index 0).
 
-    Returns:
-        Counts where index 0 is ``total`` and index ``i + 1`` is the number of
-        rows passing the first ``i + 1`` criteria.
-    """
-    counts = [total]
-    mask = pl.lit(True)
-    for crit in criteria:
-        mask = mask & _criterion_to_expr(crit).fill_null(False)
-        counts.append(wide.filter(mask).height)
-    return counts
+def _evaluate_chunk(wide: pl.DataFrame, criteria: list[Criterion]) -> _ChunkEvaluation:
+    comparisons = wide.select(
+        _criterion_to_expr(criterion).fill_null(False) for criterion in criteria
+    )
+    pass_counts = []
+    funnel_counts = [wide.height]
+    cumulative: pl.Series | None = None
+    for comparison in comparisons.iter_columns():
+        count = cast(int, comparison.sum())
+        pass_counts.append(count)
+        cumulative = comparison if cumulative is None else cumulative & comparison
+        funnel_counts.append(cast(int, cumulative.sum()))
+    assert cumulative is not None
+    return _ChunkEvaluation(
+        wide["passthrough_id"].filter(cumulative).to_list(),
+        pass_counts,
+        funnel_counts,
+    )
 
 
 def _build_funnel(criteria: list[Criterion], counts: list[int]) -> list[dict[str, Any]]:
@@ -383,7 +688,6 @@ class _DiagnosticsAccumulator:
 
     def __init__(self, criteria: list[Criterion]) -> None:
         self.total_evaluated: int = 0
-        self.total_normally_passed: int = 0
 
         self._pass_counts: list[int] = [0] * len(criteria)
         self._mins: list[float] = [float("inf")] * len(criteria)
@@ -393,24 +697,22 @@ class _DiagnosticsAccumulator:
 
         self._funnel_counts: list[int] = [0] * (len(criteria) + 1)
 
+    @property
+    def total_passed(self) -> int:
+        return self._funnel_counts[-1]
+
     def update(
         self,
         wide_chunk: pl.DataFrame,
-        bool_exprs: list[pl.Expr],
         bound_criteria: list[Criterion],
+        evaluation: _ChunkEvaluation,
     ) -> None:
         """Ingest one chunk and update running statistics and funnel counts."""
         self.total_evaluated += wide_chunk.height
 
-        passed_count = wide_chunk.filter(pl.all_horizontal(bool_exprs)).height
-        self.total_normally_passed += passed_count
-
-        for i, crit in enumerate(bound_criteria):
-            col_name = crit.metric
-            expr = _criterion_to_expr(crit).fill_null(False)
-            self._pass_counts[i] += wide_chunk.select(expr.sum()).item()
-
-            numeric = _numeric_values(wide_chunk[col_name])
+        for i, criterion in enumerate(bound_criteria):
+            self._pass_counts[i] += evaluation.pass_counts[i]
+            numeric = _numeric_values(wide_chunk[criterion.metric])
             if numeric.len() > 0:
                 col_min = cast(float, numeric.min())
                 col_max = cast(float, numeric.max())
@@ -419,8 +721,7 @@ class _DiagnosticsAccumulator:
                 self._sums[i] += float(numeric.sum())
                 self._non_null_counts[i] += numeric.len()
 
-        counts = _compute_funnel_counts(wide_chunk, bound_criteria, wide_chunk.height)
-        for i, count in enumerate(counts):
+        for i, count in enumerate(evaluation.funnel_counts):
             self._funnel_counts[i] += count
 
     def finalize(
@@ -463,305 +764,4 @@ class _DiagnosticsAccumulator:
             metric_sources=metric_sources,
             criteria=criteria_diagnostics,
             funnel=_build_funnel(criteria, self._funnel_counts),
-        )
-
-
-class Filter(OperationDefinition):
-    """Filter artifacts by evaluating structured criteria against matched metrics.
-
-    Discovers descendant metrics via forward provenance walk from passthrough
-    artifacts. Criteria are always metric field names — step name/number on
-    Criterion disambiguates when field names collide across metric sources.
-    """
-
-    name = "filter"
-    version: ClassVar[str] = "2"
-    description = (
-        "Filter artifacts by evaluating structured criteria against matched metrics"
-    )
-
-    class InputRole(StrEnum):
-        passthrough = auto()
-
-    inputs: ClassVar[dict[str, InputSpec]] = {
-        InputRole.passthrough: InputSpec(
-            artifact_type=ArtifactTypes.ANY,
-            required=True,
-            description="Artifacts to filter (any type)",
-        ),
-    }
-
-    class OutputRole(StrEnum):
-        passthrough = auto()
-
-    outputs: ClassVar[dict[str, OutputSpec]] = {
-        OutputRole.passthrough: OutputSpec(
-            artifact_type=ArtifactTypes.ANY,
-            required=False,
-            description="Artifacts that passed all filter criteria",
-        )
-    }
-
-    hydrate_inputs: ClassVar[bool] = False
-
-    class Params(BaseModel):
-        """Filter operation parameters.
-
-        Attributes:
-            criteria (list[Criterion]): AND'd filter criteria to evaluate.
-            passthrough_failures (bool): If True, pass all artifacts
-                through regardless of criteria (diagnostics still computed).
-            chunk_size (int): Number of passthrough artifacts per
-                hydration/evaluation chunk.
-        """
-
-        criteria: list[Criterion] = []
-        passthrough_failures: bool = False
-        chunk_size: int = Field(default=100_000, gt=0)
-
-    params: Params = Params()
-
-    def execute_curator(
-        self,
-        inputs: Mapping[str, pl.DataFrame],
-        step_number: int,
-        artifact_store: ArtifactStore,
-    ) -> PassthroughResult:
-        """Evaluate filter criteria and return passing artifact IDs.
-
-        Args:
-            inputs: Role names to DataFrames with ``artifact_id``.
-            step_number: Current filter step number; upper bound for the
-                forward provenance walk that discovers descendant metrics.
-            artifact_store: Store for lineage matching and metric hydration.
-
-        Returns:
-            PassthroughResult with artifact IDs that passed all criteria.
-
-        Raises:
-            ValueError: If ``passthrough`` role is missing, or a criterion's
-                metric field collides across multiple steps without
-                disambiguation.
-        """
-        if "passthrough" not in inputs:
-            msg = f"Filter requires a 'passthrough' input role. Got: {list(inputs.keys())}"
-            raise ValueError(msg)
-
-        passthrough_df = inputs["passthrough"]
-
-        if passthrough_df.is_empty():
-            return PassthroughResult(success=True, passthrough={"passthrough": []})
-
-        if not self.params.criteria:
-            passthrough_ids = passthrough_df["artifact_id"].to_list()
-            diag = _assemble_diagnostics(
-                total_input=len(passthrough_ids),
-                total_evaluated=len(passthrough_ids),
-                total_metrics_discovered=0,
-                total_passed=len(passthrough_ids),
-                metric_sources=[],
-                criteria=[],
-                funnel=_build_funnel([], [len(passthrough_ids)]),
-            )
-            if self.params.passthrough_failures:
-                diag["passthrough_failures"] = True
-            return PassthroughResult(
-                success=True,
-                passthrough={"passthrough": passthrough_ids},
-                metadata={"diagnostics": diag},
-            )
-
-        step_names = artifact_store.provenance.load_step_name_map()
-        selections = self._select_metrics(
-            passthrough_df, artifact_store, step_number, step_names
-        )
-        metric_ids = {
-            metric_id
-            for selection in selections.values()
-            for metric_id in selection.pairs["metric_id"].to_list()
-        }
-        metric_sources = _build_metric_sources(metric_ids, artifact_store, step_names)
-        accumulator = _DiagnosticsAccumulator(self.params.criteria)
-        all_passed_ids: list[str] = []
-        resolved_steps: list[int | None] = [None] * len(self.params.criteria)
-        observed_steps: dict[str, set[int]] = {}
-
-        for chunk_start in range(0, passthrough_df.height, self.params.chunk_size):
-            chunk = passthrough_df.slice(chunk_start, self.params.chunk_size)
-            wide, bound, chunk_steps = _build_criterion_frame(
-                chunk,
-                self.params.criteria,
-                selections,
-                artifact_store,
-                step_names=step_names,
-                observed_steps=observed_steps,
-            )
-            resolved_steps = [
-                current if current is not None else previous
-                for previous, current in zip(resolved_steps, chunk_steps, strict=True)
-            ]
-            bool_exprs = [_criterion_to_expr(c).fill_null(False) for c in bound]
-            passed = wide.filter(pl.all_horizontal(bool_exprs))
-            all_passed_ids.extend(
-                chunk["artifact_id"].to_list()
-                if self.params.passthrough_failures
-                else passed["passthrough_id"].to_list()
-            )
-            accumulator.update(wide, bool_exprs, bound)
-
-        diagnostics = accumulator.finalize(
-            criteria=self.params.criteria,
-            resolved_steps=resolved_steps,
-            metric_sources=metric_sources,
-            total_input=passthrough_df.height,
-            total_passed=(
-                len(all_passed_ids)
-                if not self.params.passthrough_failures
-                else accumulator.total_normally_passed
-            ),
-            total_metrics_discovered=len(metric_ids),
-        )
-
-        if self.params.passthrough_failures:
-            diagnostics["passthrough_failures"] = True
-            n_failed = accumulator.total_evaluated - accumulator.total_normally_passed
-            n_non_evaluable = passthrough_df.height - accumulator.total_evaluated
-            if n_failed or n_non_evaluable:
-                logger.warning(
-                    "Filter (passthrough_failures mode): %d/%d failed criteria, "
-                    "%d non-evaluable — all %d artifacts passed through",
-                    n_failed,
-                    accumulator.total_evaluated,
-                    n_non_evaluable,
-                    passthrough_df.height,
-                )
-
-        return PassthroughResult(
-            success=True,
-            passthrough={"passthrough": all_passed_ids},
-            metadata={"diagnostics": diagnostics},
-        )
-
-    def _select_metrics(
-        self,
-        passthrough: pl.DataFrame,
-        artifact_store: ArtifactStore,
-        step_number: int,
-        step_names: dict[int, str],
-    ) -> dict[tuple[str | None, int | None], _MetricSelection]:
-        """Discover each distinct selector without merging its metric sources."""
-        selections = {}
-        for criterion in self.params.criteria:
-            selector = (criterion.step, criterion.step_number)
-            if selector in selections:
-                continue
-            if selector == (None, None):
-                pairs = self._discover_descendant_metrics(
-                    passthrough, artifact_store, step_number
-                )
-                resolved_step = None
-            else:
-                resolved_step = _resolve_metric_step(*selector, step_names)
-                pairs = (
-                    self._discover_step_metrics(
-                        passthrough, artifact_store, resolved_step
-                    )
-                    if resolved_step is not None
-                    else _empty_metric_pairs()
-                )
-            selections[selector] = _MetricSelection(pairs, resolved_step)
-        return selections
-
-    def _discover_descendant_metrics(
-        self,
-        passthrough_df: pl.DataFrame,
-        artifact_store: ArtifactStore,
-        step_number: int,
-    ) -> pl.DataFrame:
-        """Forward walk from passthrough to find descendant metrics.
-
-        Args:
-            passthrough_df: DataFrame with passthrough artifact_id column.
-            artifact_store: Store for edge/step loading.
-            step_number: Current filter step number (upper bound for edge
-                loading — descendant metrics are at higher steps than the
-                passthrough artifacts).
-
-        Returns:
-            DataFrame with columns [passthrough_id, metric_id].
-        """
-        empty = _empty_metric_pairs()
-
-        from artisan.provenance.traversal import walk_forward
-
-        step_range = artifact_store.provenance.get_step_range(
-            passthrough_df["artifact_id"].to_list()
-        )
-        if step_range is None:
-            return empty
-
-        step_min, _ = step_range
-        edges = artifact_store.provenance.load_edges_df(
-            step_min, step_number, include_target_type=True
-        )
-
-        if edges.is_empty():
-            return empty
-
-        walk_result = walk_forward(
-            sources=passthrough_df,
-            edges=edges,
-            target_type="metric",
-        )
-
-        if walk_result.is_empty():
-            return empty
-
-        return walk_result.select(
-            pl.col("source_id").alias("passthrough_id"),
-            pl.col("target_id").alias("metric_id"),
-        )
-
-    def _discover_step_metrics(
-        self,
-        passthrough_df: pl.DataFrame,
-        artifact_store: ArtifactStore,
-        step_number: int,
-    ) -> pl.DataFrame:
-        """Walk backward from the selected step's metrics to passthrough artifacts."""
-        from artisan.provenance.traversal import walk_backward
-
-        empty = _empty_metric_pairs()
-        metric_ids = artifact_store.provenance.load_artifact_ids_by_type(
-            "metric", step_numbers=[step_number]
-        )
-
-        if not metric_ids:
-            return empty
-
-        metrics_df = pl.DataFrame({"artifact_id": sorted(metric_ids)})
-
-        all_ids = (
-            passthrough_df["artifact_id"].to_list()
-            + metrics_df["artifact_id"].to_list()
-        )
-        step_range = artifact_store.provenance.get_step_range(all_ids)
-        if step_range is None:
-            return empty
-
-        step_min, step_max = step_range
-        edges = artifact_store.provenance.load_edges_df(step_min, step_max)
-
-        walk_result = walk_backward(
-            candidates=metrics_df,
-            targets=passthrough_df,
-            edges=edges,
-        )
-
-        if walk_result.is_empty():
-            return empty
-
-        return walk_result.select(
-            pl.col("target_id").alias("passthrough_id"),
-            pl.col("candidate_id").alias("metric_id"),
         )

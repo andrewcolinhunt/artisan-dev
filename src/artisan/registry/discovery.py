@@ -14,9 +14,16 @@ from __future__ import annotations
 
 import importlib
 import os
+import sys
 from collections.abc import Sequence
 from typing import Literal
 
+from artisan._registration import (
+    concurrent_registration_modules,
+    pending_registrations,
+    register,
+    registration_view,
+)
 from artisan.errors import ApplicationRegistrationError
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.registry.models import (
@@ -33,6 +40,7 @@ from artisan.utils.application_modules import (
 _BUILTIN_MODULES = ("artisan.operations.curator",)
 _ENV_VAR = "ARTISAN_LOAD_MODULES"
 _failed_imports: dict[str, str] = {}
+_rolled_back_modules: set[str] = set()
 _import_collisions: dict[str, list[tuple[str, str, str]]] = {}
 
 
@@ -57,12 +65,12 @@ def discover(
         module, ``DiscoveryError`` per failed import (not raised), and
         ``NameCollision`` per duplicate-name registration attempt.
     """
-    collisions_before = len(OperationDefinition._name_collisions)
+    collisions: list[NameCollision] = []
     sources: list[DiscoverySource] = []
     errors: list[DiscoveryError] = []
 
     for module_path in _BUILTIN_MODULES:
-        source = _import_and_attribute(module_path, "builtin", errors)
+        source = _import_and_attribute(module_path, "builtin", errors, collisions)
         if source is not None:
             sources.append(source)
 
@@ -72,22 +80,15 @@ def discover(
         else list(dict.fromkeys(extra_modules or []))
     )
     for module_path in modules:
-        source = _import_and_attribute(module_path, "manual", errors)
+        source = _import_and_attribute(module_path, "manual", errors, collisions)
         if source is not None:
             sources.append(source)
 
-    new_collisions = [
-        NameCollision(name=name, first_module=first, second_module=second)
-        for name, first, second in OperationDefinition._name_collisions[
-            collisions_before:
-        ]
-    ]
-
     return DiscoveryReport(
-        operations_count=len(OperationDefinition._registry),
+        operations_count=len(OperationDefinition.get_all()),
         sources=sources,
         errors=errors,
-        name_collisions=new_collisions,
+        name_collisions=collisions,
     )
 
 
@@ -109,6 +110,7 @@ def _import_and_attribute(
     module_path: str,
     kind: Literal["builtin", "manual"],
     errors: list[DiscoveryError],
+    collisions: list[NameCollision],
 ) -> DiscoverySource | None:
     """Import one module, capturing failures and attributing new registrations.
 
@@ -116,30 +118,49 @@ def _import_and_attribute(
     before this import and whose ``__module__`` is ``module_path`` (or a
     submodule) is credited to this source.
     """
-    registry_before = dict(OperationDefinition._registry)
-    collisions_before = list(OperationDefinition._name_collisions)
-    try:
-        importlib.import_module(module_path)
-    except Exception as exc:
-        _failed_imports[module_path] = type(exc).__name__
-        OperationDefinition._registry.clear()
-        OperationDefinition._registry.update(registry_before)
-        OperationDefinition._name_collisions[:] = collisions_before
-        errors.append(
-            DiscoveryError(
-                module=module_path,
-                error_type=type(exc).__name__,
-                error_message=str(exc),
+    with pending_registrations() as pending:
+        try:
+            importlib.import_module(module_path)
+            committed = pending.commit()
+        except BaseException as exc:
+            _rolled_back_modules.update(
+                name for name in pending.modules if name in sys.modules
             )
-        )
-        return None
+            if not isinstance(exc, Exception):
+                raise
+            _failed_imports[module_path] = type(exc).__name__
+            errors.append(
+                DiscoveryError(
+                    module=module_path,
+                    error_type=type(exc).__name__,
+                    error_message=str(exc),
+                )
+            )
+            return None
 
-    new_collisions = OperationDefinition._name_collisions[len(collisions_before) :]
+    operation_collisions = OperationDefinition._name_collisions
+    new_collisions = committed.view(operation_collisions)[
+        len(committed.before(operation_collisions)) :
+    ]
     if new_collisions:
-        _import_collisions.setdefault(module_path, []).extend(new_collisions)
+
+        def record_collisions() -> bool:
+            attribution = registration_view(_import_collisions)
+            attribution[module_path] = [
+                *attribution.get(module_path, ()),
+                *new_collisions,
+            ]
+            return True
+
+        register(None, record_collisions)
+        collisions.extend(
+            NameCollision(name=name, first_module=first, second_module=second)
+            for name, first, second in new_collisions
+        )
+    registry_before = committed.before(OperationDefinition._registry)
     new_registrations = [
         name
-        for name, cls in OperationDefinition._registry.items()
+        for name, cls in committed.view(OperationDefinition._registry).items()
         if name not in registry_before
         and (
             cls.__module__ == module_path
@@ -162,30 +183,55 @@ def bootstrap_applications(modules: Sequence[str], *, purpose: str = "runtime") 
 
     Raises:
         ApplicationRegistrationError: An import fails, a relevant registration
-            collides, or a previous failed import requires a fresh interpreter.
+            collides, or an overlapping import is unfinished or needs a restart.
     """
     resolved = validate_application_modules(modules)
     selected = (*_BUILTIN_MODULES, *resolved)
-    for failed in _failed_imports:
+    _check_startup_state(selected, purpose)
+    report = discover(list(resolved), include_environment=False)
+    if report.errors:
+        failure = report.errors[0]
+        msg = f"Application {failure.module} failed to load for {purpose} ({failure.error_type}); restart the interpreter"
+        raise ApplicationRegistrationError(msg) from None
+    _check_startup_state(selected, purpose)
+    if any(
+        module_is_within(imported, name) or module_is_within(name, imported)
+        for imported in registration_view(_import_collisions)
+        for name in selected
+    ):
+        msg = f"Conflicting operation registrations in authorized applications prevent {purpose}"
+        raise ApplicationRegistrationError(msg)
+    for _, _, rejected_module in registration_view(
+        OperationDefinition._name_collisions
+    ):
+        if any(module_is_within(rejected_module, name) for name in selected):
+            msg = f"Conflicting operation registrations in authorized applications prevent {purpose}"
+            raise ApplicationRegistrationError(msg)
+
+
+def _check_startup_state(selected: Sequence[str], purpose: str) -> None:
+    pending = concurrent_registration_modules()
+    for name in selected:
+        if any(
+            module_is_within(module, name) or module_is_within(name, module)
+            for module in pending
+        ):
+            msg = f"Application {name} still has pending registrations for {purpose}"
+            error = ApplicationRegistrationError(msg)
+            error.envelope.recovery_hint = "RETRY_LATER"
+            error.envelope.hint = "Retry after the other application import finishes."
+            raise error
+    for failed in _failed_imports.copy():
         if any(
             module_is_within(failed, name) or module_is_within(name, failed)
             for name in selected
         ):
             msg = f"Application {failed} previously failed during import; restart the interpreter before {purpose}"
             raise ApplicationRegistrationError(msg)
-    report = discover(list(resolved), include_environment=False)
-    if report.errors:
-        failure = report.errors[0]
-        msg = f"Application {failure.module} failed to load for {purpose} ({failure.error_type}); restart the interpreter"
-        raise ApplicationRegistrationError(msg) from None
-    if any(
-        module_is_within(imported, name) or module_is_within(name, imported)
-        for imported in _import_collisions
-        for name in selected
-    ):
-        msg = f"Conflicting operation registrations in authorized applications prevent {purpose}"
-        raise ApplicationRegistrationError(msg)
-    for _, _, rejected_module in OperationDefinition._name_collisions:
-        if any(module_is_within(rejected_module, name) for name in selected):
-            msg = f"Conflicting operation registrations in authorized applications prevent {purpose}"
+    for affected in sorted(_rolled_back_modules.copy()):
+        if any(
+            module_is_within(affected, name) or module_is_within(name, affected)
+            for name in selected
+        ):
+            msg = f"Application {affected} had registrations rolled back; restart the interpreter before {purpose}"
             raise ApplicationRegistrationError(msg)

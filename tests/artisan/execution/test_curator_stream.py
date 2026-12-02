@@ -86,14 +86,6 @@ def execute(tmp_path, monkeypatch):
         operation=StreamTestOp(),
     )
     monkeypatch.setattr(curator_stream, "command_snapshot", CommandRecording.empty)
-    monkeypatch.setattr(
-        curator_stream,
-        "replay_recording_fields",
-        lambda: {
-            "replay_snapshot": ReplaySnapshot.unavailable("stream_unit_test"),
-            "replay_of_execution_run_id": None,
-        },
-    )
     original = StreamRecorder.__init__
     monkeypatch.setattr(
         StreamRecorder,
@@ -112,6 +104,10 @@ def execute(tmp_path, monkeypatch):
             {},
             None,
             None,
+            replay={
+                "replay_snapshot": ReplaySnapshot.unavailable("stream_unit_test"),
+                "replay_of_execution_run_id": None,
+            },
         )
 
     run.context = context
@@ -460,8 +456,6 @@ def test_unexpected_outer_stream_error_never_calls_eager_failure_fallback(
 ):
     from artisan.execution.executors import curator
     from artisan.execution.models.execution_unit import ExecutionUnit
-    from artisan.execution.recording.commands import capture_commands
-    from artisan.execution.recording.replay_snapshot import capture_replay
 
     monkeypatch.setattr(
         StreamTestOp,
@@ -478,8 +472,7 @@ def test_unexpected_outer_stream_error_never_calls_eager_failure_fallback(
     monkeypatch.setattr(curator, "record_execution_failure", fallback)
     unit = ExecutionUnit(operation=StreamTestOp(), inputs={}, step_number=1)
     runtime = _runtime(tmp_path)
-    with capture_commands(unit.operation), capture_replay(unit):
-        result = curator._run_curator_flow(unit, runtime)
+    result = curator.run_curator_flow(unit, runtime)
     assert not result.success
     assert result.execution_run_id is None
     fallback.assert_not_called()
@@ -569,6 +562,55 @@ def test_invalid_terminal_metadata_is_rejected_before_pulling(execute):
     result = execute(items(), metadata={"custom": object()})
     assert not result.success
     assert pulled == []
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("recording_fails", [False, True])
+def test_curator_rejects_reserved_metadata_and_preserves_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    streamed: bool,
+    recording_fails: bool,
+) -> None:
+    from artisan.execution.executors import curator
+    from artisan.execution.models.execution_unit import ExecutionUnit
+
+    def items() -> Iterator[ArtifactEmission]:
+        pytest.fail("Reserved metadata must be rejected before advancing the stream")
+        yield _emission()
+
+    metadata = {"timings": {"claimed": 0}}
+    result = (
+        ArtifactStreamResult(items=items(), metadata=metadata)
+        if streamed
+        else ArtifactResult(metadata=metadata)
+    )
+    monkeypatch.setattr(StreamTestOp, "execute_curator", lambda self, **kwargs: result)
+    recording_error = Mock(side_effect=OSError("diagnostic write failed"))
+    if recording_fails:
+        monkeypatch.setattr(
+            curator_stream if streamed else curator,
+            "record_execution_failure",
+            recording_error,
+        )
+    staged = curator.run_curator_flow(
+        ExecutionUnit(operation=StreamTestOp(), inputs={}, step_number=1),
+        _runtime(tmp_path),
+    )
+    assert not staged.success
+    assert staged.error is not None
+    assert "Curator metadata uses reserved framework keys" in staged.error
+    if recording_fails:
+        recording_error.assert_called_once()
+        assert "diagnostic write failed" in staged.error
+        assert staged.execution_run_id is None
+    else:
+        assert staged.staging_path is not None
+        row = pl.read_parquet(Path(staged.staging_path) / "executions.parquet").row(
+            0, named=True
+        )
+        assert not row["success"]
+        assert "Curator metadata uses reserved framework keys" in row["error"]
 
 
 def test_iteration_and_close_errors_are_both_preserved(execute):

@@ -79,6 +79,15 @@ class PlanExecution:
     retained_artifacts: Mapping[OccurrenceAddress, Artifact]
 
 
+@dataclass(frozen=True)
+class _AdmittedBoundary:
+    invocation_id: str
+    inputs: OccurrenceStreams
+    graph: OccurrenceGraph
+    context: FrozenBoundaryContext
+    input_attribution: tuple[BoundaryInputAttribution, ...] | None
+
+
 def execute_compiled_plan(
     plan: CompiledPlan,
     inputs: Mapping[str, Sequence[Artifact]],
@@ -105,25 +114,27 @@ def execute_compiled_plan(
     if inputs and not any(inputs.values()):
         msg = "All-empty boundary inputs contain no admitted work"
         raise ValueError(msg)
-    runtime = _PlanRuntime(
-        executor.invoke_creator_partition,
-        invocation_id,
-        execute_adapter,
-        frozen_context or FrozenBoundaryContext(),
-        step_number,
-        fs,
+    admitted = _admit_boundary(
+        inputs,
+        context_artifacts or {},
+        invocation_id=invocation_id,
+        context=frozen_context or FrozenBoundaryContext(),
+        input_attribution=input_attribution,
     )
-    boundary = runtime.admit(inputs, context_artifacts or {}, input_attribution)
-    runtime.validate_constants(plan, input_attribution)
-    if expected_input_context_digest is not None:
-        admitted = runtime.graph.project(
-            {}, {}, frozen_context=runtime.context, input_attribution=input_attribution
-        )
-        if admitted.input_context_digest != expected_input_context_digest:
-            msg = "Invocation inputs differ from the admitted boundary context"
-            raise ValueError(msg)
-    exports = runtime.execute(plan, boundary, path=(), admitted=True)
-    return _finish_plan(runtime, plan, boundary, exports, input_attribution)
+    projection = _validate_admitted_inputs(plan, admitted)
+    if (
+        expected_input_context_digest is not None
+        and projection.input_context_digest != expected_input_context_digest
+    ):
+        msg = "Invocation inputs differ from the admitted boundary context"
+        raise ValueError(msg)
+    runtime = _PlanRuntime(
+        executor.invoke_creator_partition, admitted, execute_adapter, step_number, fs
+    )
+    exports = runtime.execute(
+        plan, admitted.inputs, invocation_id=invocation_id, path=(), admitted=True
+    )
+    return _finish_plan(admitted, plan, exports)
 
 
 def validate_local_inputs(
@@ -155,33 +166,29 @@ def _validate_local_policy(plan: CompiledPlan) -> None:
 
 def execute_local_plan(
     plan: CompiledPlan,
-    inputs: Mapping[str, Sequence[Artifact]],
+    admitted: _AdmittedBoundary,
     invoke_creator_partition: CreatorPartitionInvoker,
     *,
-    invocation_id: str,
     execute_adapter: ExecuteAdapter,
-    context_artifacts: Mapping[OccurrenceAddress, Artifact],
-    frozen_context: FrozenBoundaryContext,
     step_number: int | None = None,
 ) -> PlanExecution:
     """Partition a local call while retaining one exact visible boundary."""
+    _validate_admitted_inputs(plan, admitted)
     runtime = _PlanRuntime(
-        invoke_creator_partition,
-        invocation_id,
-        execute_adapter,
-        frozen_context,
-        step_number,
-        None,
+        invoke_creator_partition, admitted, execute_adapter, step_number, None
     )
-    boundary = runtime.admit(inputs, context_artifacts, None)
-    runtime.validate_constants(plan, None)
     specs = _output_specs(plan.recipe)
     exports: dict[str, list[OccurrenceAddress]] = {role: [] for role in specs}
     for index, partition in enumerate(
-        partition_local_inputs(boundary, plan.recipe.policy)
+        partition_local_inputs(admitted.inputs, plan.recipe.policy)
     ):
-        runtime.invocation_id = f"{invocation_id}/root/{index}"
-        produced = runtime.execute(plan, partition, path=(), admitted=True)
+        produced = runtime.execute(
+            plan,
+            partition,
+            invocation_id=f"{admitted.invocation_id}/root/{index}",
+            path=(),
+            admitted=True,
+        )
         validate_artifacts_match_specs(
             {
                 role: [runtime.graph.nodes[key].artifact for key in values]
@@ -191,30 +198,63 @@ def execute_local_plan(
         )
         for role, values in produced.items():
             exports[role].extend(values)
-    runtime.invocation_id = invocation_id
-    return _finish_plan(runtime, plan, boundary, exports, None)
+    return _finish_plan(admitted, plan, exports)
+
+
+def _admit_boundary(
+    inputs: Mapping[str, Sequence[Artifact]],
+    captured: Mapping[OccurrenceAddress, Artifact],
+    *,
+    invocation_id: str,
+    context: FrozenBoundaryContext,
+    input_attribution: tuple[BoundaryInputAttribution, ...] | None = None,
+) -> _AdmittedBoundary:
+    graph = OccurrenceGraph(boundary_invocation=invocation_id)
+    boundary = {}
+    for role, values in inputs.items():
+        graph.declare_input_role(role)
+        boundary[role] = tuple(graph.add_input(role, artifact) for artifact in values)
+    roots = {address for values in boundary.values() for address in values}
+    if set(captured) != context.occurrence_addresses() - roots:
+        msg = "Context artifact inventory must exactly match frozen boundary membership"
+        raise ValueError(msg)
+    for address, artifact in captured.items():
+        graph.add_context_input(address, artifact)
+    graph.validate_boundary_context(context, input_attribution=input_attribution)
+    return _AdmittedBoundary(invocation_id, boundary, graph, context, input_attribution)
+
+
+def _validate_admitted_inputs(
+    plan: CompiledPlan, admitted: _AdmittedBoundary
+) -> BoundaryProjection:
+    projection = admitted.graph.project(
+        {},
+        {},
+        frozen_context=admitted.context,
+        input_attribution=admitted.input_attribution,
+    )
+    validate_constant_context(plan.recipe, projection)
+    return projection
 
 
 def _finish_plan(
-    runtime: _PlanRuntime,
+    admitted: _AdmittedBoundary,
     plan: CompiledPlan,
-    boundary: OccurrenceStreams,
     exports: Mapping[str, Sequence[OccurrenceAddress]],
-    input_attribution: tuple[BoundaryInputAttribution, ...] | None,
 ) -> PlanExecution:
     specs = _output_specs(plan.recipe)
     with scientific_phase("output_projection"):
-        projection = runtime.graph.project(
+        projection = admitted.graph.project(
             exports,
             specs,
-            frozen_context=runtime.context,
-            input_attribution=input_attribution,
+            frozen_context=admitted.context,
+            input_attribution=admitted.input_attribution,
         )
-        result = runtime.graph.visible_result(
-            runtime.invocation_id, boundary, exports, specs
+        result = admitted.graph.visible_result(
+            admitted.invocation_id, admitted.inputs, exports, specs
         )
     inventory = {
-        item.address: runtime.graph.nodes[item.address].artifact
+        item.address: admitted.graph.nodes[item.address].artifact
         for item in projection.occurrences
     }
     result.support = ArtifactResultSupport(projection, inventory)
@@ -293,57 +333,33 @@ class _PlanRuntime:
     def __init__(
         self,
         invoke_creator_partition: CreatorPartitionInvoker,
-        invocation_id: str,
+        admitted: _AdmittedBoundary,
         execute_adapter: ExecuteAdapter,
-        context: FrozenBoundaryContext,
         step_number: int | None,
         fs: AbstractFileSystem | None,
     ) -> None:
         self.invoke_creator_partition = invoke_creator_partition
-        self.invocation_id = invocation_id
         self.execute_adapter = execute_adapter
-        self.context = context
         self.step_number = step_number
         self.fs = fs
-        self.graph = OccurrenceGraph(boundary_invocation=invocation_id)
-        self.external: set[OccurrenceAddress] = set()
-
-    def admit(
-        self,
-        inputs: Mapping[str, Sequence[Artifact]],
-        captured: Mapping[OccurrenceAddress, Artifact],
-        attribution: tuple[BoundaryInputAttribution, ...] | None,
-    ) -> OccurrenceStreams:
-        for role in inputs:
-            self.graph.declare_input_role(role)
-        boundary = {
-            role: tuple(self.graph.add_input(role, artifact) for artifact in values)
-            for role, values in inputs.items()
-        }
-        roots = {address for values in boundary.values() for address in values}
-        required = self.context.occurrence_addresses() - roots
-        if set(captured) != required:
-            msg = "Context artifact inventory must exactly match frozen boundary membership"
-            raise ValueError(msg)
-        for address, artifact in captured.items():
-            self.graph.add_context_input(address, artifact)
-        self.external = roots | set(captured)
-        self.graph.validate_boundary_context(
-            self.context, input_attribution=attribution
-        )
-        return boundary
+        self.graph = admitted.graph
+        self.context = admitted.context
+        self.external = frozenset(admitted.graph.nodes)
 
     def execute(
         self,
         plan: CompiledPlan,
         inputs: OccurrenceStreams,
         *,
+        invocation_id: str,
         path: tuple[str, ...],
         admitted: bool = False,
     ) -> OccurrenceStreams:
         self._validate_inputs(plan.recipe, inputs)
         if plan.recipe.definition.kind == "creator":
-            return self._creator(plan, inputs, path, admitted=admitted)
+            return self._creator(
+                plan, inputs, path, invocation_id=invocation_id, admitted=admitted
+            )
         calls: dict[str, OccurrenceStreams] = {}
         for compiled, recorded in zip(plan.calls, plan.recipe.calls, strict=True):
             child_path = (*path, compiled.name)
@@ -358,20 +374,10 @@ class _PlanRuntime:
             calls[compiled.name] = self.execute(
                 compiled.plan,
                 child_inputs,
+                invocation_id=invocation_id,
                 path=child_path,
             )
         return _resolve_bindings(plan.recipe.exports, inputs, calls, export=True)
-
-    def validate_constants(
-        self,
-        plan: CompiledPlan,
-        attribution: tuple[BoundaryInputAttribution, ...] | None,
-    ) -> None:
-        """Reject incomplete or altered constant bindings before authored execution."""
-        boundary = self.graph.project(
-            {}, {}, frozen_context=self.context, input_attribution=attribution
-        )
-        validate_constant_context(plan.recipe, boundary)
 
     def _validate_inputs(
         self, recipe: ExecutionRecipe, inputs: OccurrenceStreams
@@ -393,6 +399,7 @@ class _PlanRuntime:
         inputs: OccurrenceStreams,
         path: tuple[str, ...],
         *,
+        invocation_id: str,
         admitted: bool,
     ) -> OccurrenceStreams:
         policy = plan.recipe.policy
@@ -408,9 +415,7 @@ class _PlanRuntime:
                 msg = "Creator recipe has a non-creator code binding"
                 raise TypeError(msg)
             identity = (
-                self.invocation_id
-                + "/"
-                + json.dumps([path, index], separators=(",", ":"))
+                invocation_id + "/" + json.dumps([path, index], separators=(",", ":"))
             )
             context, references = self._input_context(identity, partition, plan.recipe)
             router = self.execute_adapter(operation, path)

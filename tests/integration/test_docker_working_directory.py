@@ -29,13 +29,23 @@ def test_docker_working_directory(docker_image: str, tmp_path: Path) -> None:
     cwd.mkdir()
     assert declaration["Config"]["WorkingDir"] != str(cwd)
     environment = DockerCommandProbe(image=declaration["Id"])
+    command = ["sh", "-c", "pwd > relative-result.txt"]
     with patch.object(
-        external_tools, "_run_managed", wraps=external_tools._run_managed
+        external_tools, "ManagedCommand", wraps=external_tools.ManagedCommand
     ) as launch:
-        run_command(
-            environment, ["sh", "-c", "pwd > relative-result.txt"], cwd=str(cwd)
-        )
-    admission = launch.call_args.kwargs["docker_create"]
-    assert admission[:2] == ["docker", "create"]
-    assert "--pull=never" in admission
+        result = run_command(environment, command, cwd=str(cwd))
+    launch.assert_called_once()
+    assert launch.call_args.kwargs["docker_create"] == [
+        "docker",
+        "create",
+        "--pull=never",
+        "--network=none",
+        "--workdir",
+        str(cwd),
+        "--mount",
+        f"type=bind,source={cwd},target={cwd}",
+        declaration["Id"],
+        *command,
+    ]
+    assert result.returncode == 0
     assert (cwd / "relative-result.txt").read_text().strip() == str(cwd)

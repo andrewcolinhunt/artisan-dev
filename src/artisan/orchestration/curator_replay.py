@@ -23,7 +23,6 @@ from artisan.execution.recording.durable import configuration_recorder
 from artisan.execution.recording.replay_snapshot import (
     operation_behavior,
     same_configuration_structure,
-    set_pointer,
 )
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.registry.resolve import operation_identity
@@ -42,6 +41,7 @@ from artisan.storage.core.execution_source import (
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.utils.hashing import serialize_params
+from artisan.utils.json import set_pointer
 
 
 @dataclass(frozen=True)

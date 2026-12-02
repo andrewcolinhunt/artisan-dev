@@ -171,7 +171,6 @@ def execute_admitted_curator(
         execution_spec_id=admission.digest,
         step_number=admission.record.step_number,
         step_run_id=admission.record.step_run_id,
-        replay_of_execution_run_id=admission.record.replay_of_execution_run_id,
         replay_sensitive_values=(
             *curator.sensitive_values,
             *dispatch.runtime_env.values(),
@@ -191,7 +190,7 @@ def execute_admitted_curator(
         compute_backend_name=admission.record.compute_backend,
         application_modules=dispatch.application_modules,
     )
-    unit.replay_snapshot = capture_curator_replay(
+    replay_snapshot = capture_curator_replay(
         curator.operation,
         admission,
         worker_config,
@@ -202,7 +201,7 @@ def execute_admitted_curator(
         recorder = configuration_recorder(curator.operation)
         recorder._learn_json(dispatch.storage)
         recorder.add_sensitive_data(unit.replay_sensitive_values)
-        unit.replay_snapshot = unit.replay_snapshot.model_copy(
+        replay_snapshot = replay_snapshot.model_copy(
             update={
                 "diagnostic": curator.diagnostic.model_copy(
                     update={
@@ -218,6 +217,7 @@ def execute_admitted_curator(
             worker_config,
             curator_view=view,
             read_recorder=CuratorReadRecorder(view, admission),
+            replay_snapshot=replay_snapshot,
         )
     if (
         result.cancellation_acknowledgement is not None

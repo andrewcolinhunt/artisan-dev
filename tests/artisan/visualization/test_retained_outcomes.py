@@ -482,13 +482,13 @@ def test_curator_metric_reuse_keeps_current_membership_and_original_origin(
             step_number=8,
             step_run_id=reference.step_run_id,
             execution_spec_id=admitted.digest,
-            replay_snapshot=ReplaySnapshot.unavailable("fixture"),
         ),
         WorkerConfig(
             delta_root=committer.delta_root,
             files_root=committer.files_root,
             staging_root=curator.staging.staging_dir,
         ),
+        replay_snapshot=ReplaySnapshot.unavailable("fixture"),
         curator_view=view,
         read_recorder=CuratorReadRecorder(view, admitted),
     )

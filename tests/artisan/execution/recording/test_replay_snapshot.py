@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from enum import StrEnum
 from pathlib import Path
 from typing import ClassVar
@@ -15,12 +16,9 @@ from pydantic import BaseModel, Field, SecretStr
 from artisan.execution.models.execution_unit import ExecutionUnit
 from artisan.execution.recording.curator_replay import capture_curator_replay
 from artisan.execution.recording.replay_snapshot import (
-    ReplayBuilder,
     _configuration,
-    capture_replay,
-    current_replay_builder,
+    replay_recording_fields,
 )
-from artisan.schemas.artifact.metric import MetricArtifact
 from artisan.schemas.execution.curator_admission import (
     CuratorAdmission,
     CuratorInputAssociation,
@@ -32,6 +30,7 @@ from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_config import WorkerConfig
 from artisan.schemas.specs.input_spec import InputSpec
 from artisan.storage import ArtifactStore
+from artisan.storage._publication_policy import PublicationPolicy
 
 
 class AssociatedCurator(DynamicCurator):
@@ -68,7 +67,7 @@ class PrivateCurator(DynamicCurator):
 
 
 @pytest.fixture
-def unit(tmp_path: Path) -> ExecutionUnit:
+def captured_unit(tmp_path: Path) -> tuple[ExecutionUnit, ReplaySnapshot]:
     storage = StorageConfig()
     committer = open_committer(
         str(tmp_path / "snapshot-store"), storage.filesystem(), storage, initialize=True
@@ -101,43 +100,41 @@ def unit(tmp_path: Path) -> ExecutionUnit:
         delta_root=committer.delta_root, staging_root=str(tmp_path / "staging")
     )
     snapshot = capture_curator_replay(operation, admission, runtime, {})
-    return ExecutionUnit(
+    unit = ExecutionUnit(
         operation=operation,
         inputs={"data": [item.artifact_id for item in admission.inputs[0].members]},
         execution_spec_id=admission.digest,
-        replay_snapshot=snapshot,
         associated_inputs=snapshot.associated,
     )
+    return unit, snapshot
 
 
 def test_capture_preserves_supplied_admission_and_repeated_positions(
-    unit: ExecutionUnit,
+    captured_unit: tuple[ExecutionUnit, ReplaySnapshot],
 ) -> None:
-    with capture_replay(unit) as builder:
-        snapshot = builder.snapshot
-        assert snapshot.source.execution_spec_id == unit.execution_spec_id
-        assert [item.artifact_id for item in snapshot.inputs["data"]] == unit.inputs[
-            "data"
-        ]
-        assert [item.position for item in snapshot.inputs["data"]] == [0, 1, 2]
-        assert [item.artifact_ids for item in snapshot.associated] == [[], []]
-        assert snapshot.group_ids is None
-        assert current_replay_builder() is builder
-    assert current_replay_builder() is None
+    unit, captured_snapshot = captured_unit
+    recording = replay_recording_fields(captured_snapshot, unit.associated_inputs)
+    snapshot = recording["replay_snapshot"]
+    assert snapshot is not captured_snapshot
+    assert snapshot.source is not None
+    assert snapshot.source.execution_spec_id == unit.execution_spec_id
+    assert [item.artifact_id for item in snapshot.inputs["data"]] == unit.inputs["data"]
+    assert [item.position for item in snapshot.inputs["data"]] == [0, 1, 2]
+    assert [item.artifact_ids for item in snapshot.associated] == [[], []]
+    assert snapshot.group_ids is None
+    assert recording["replay_of_execution_run_id"] is None
 
 
 def test_runtime_associations_cannot_replace_captured_empty_membership(
-    unit: ExecutionUnit,
+    captured_unit: tuple[ExecutionUnit, ReplaySnapshot],
 ) -> None:
+    unit, snapshot = captured_unit
     unit.associated_inputs = [
         item.model_copy(update={"artifact_ids": ["e" * 32]})
         for item in unit.associated_inputs
     ]
-    with (
-        pytest.raises(ValueError, match="Runtime associations differ"),
-        capture_replay(unit),
-    ):
-        pytest.fail("changed membership entered capture")
+    with pytest.raises(ValueError, match="Runtime associations differ"):
+        replay_recording_fields(snapshot, unit.associated_inputs)
 
 
 def test_missing_admission_evidence_never_opens_an_ambient_store(
@@ -147,33 +144,32 @@ def test_missing_admission_evidence_never_opens_an_ambient_store(
         pytest.fail("capture discovered an ambient store")
 
     monkeypatch.setattr(ArtifactStore, "__init__", forbidden)
-    with capture_replay(ExecutionUnit(operation=DynamicCurator())) as builder:
-        assert builder.snapshot == ReplaySnapshot.unavailable(
-            "required_admission_unavailable"
-        )
+    recording = replay_recording_fields(None, [])
+    assert recording == {
+        "replay_snapshot": ReplaySnapshot.unavailable("required_admission_unavailable"),
+        "replay_of_execution_run_id": None,
+    }
 
 
 def test_capture_rejects_association_changes_inside_supplied_snapshot(
-    unit: ExecutionUnit,
+    captured_unit: tuple[ExecutionUnit, ReplaySnapshot],
 ) -> None:
-    payload = unit.replay_snapshot.model_dump(mode="json")
+    _, snapshot = captured_unit
+    payload = snapshot.model_dump(mode="json")
     payload["associated"][0]["artifact_ids"] = ["e" * 32]
     with pytest.raises(ValueError, match="frozen cache inputs"):
         ReplaySnapshot.model_validate(payload)
 
 
-def test_association_owner_order_does_not_change_membership() -> None:
-    artifact = MetricArtifact.draft({"value": 1}, "metric.json", 0).finalize()
-    captured = {("a" * 32, "metric"): [], ("b" * 32, "metric"): [artifact]}
-    builder = ReplayBuilder(ReplaySnapshot.unavailable("fixture"))
-    builder.record_associated(captured)
-    snapshot = builder.snapshot
-    prior_order = snapshot.model_copy(
-        update={"associated": list(reversed(snapshot.associated))}
+def test_association_owner_order_does_not_change_membership(
+    captured_unit: tuple[ExecutionUnit, ReplaySnapshot],
+) -> None:
+    unit, snapshot = captured_unit
+    first = replay_recording_fields(snapshot, unit.associated_inputs)
+    assert (
+        replay_recording_fields(snapshot, tuple(reversed(unit.associated_inputs)))
+        == first
     )
-    replay = ReplayBuilder(prior_order)
-    replay.record_associated(captured)
-    assert replay.snapshot.associated == snapshot.associated
 
 
 def test_private_slots_precede_pydantic_masking_and_preserve_defaults() -> None:
@@ -215,3 +211,47 @@ def test_private_mapping_key_cannot_become_unrestorable_configuration() -> None:
     with pytest.raises(ValueError, match="Sensitive configuration key") as caught:
         _configuration(operation, ("runtime-value",))
     assert "runtime-value" not in str(caught.value)
+
+
+def test_exported_replacement_pointers_preserve_escaped_keys_and_list_slots(
+    captured_unit: tuple[ExecutionUnit, ReplaySnapshot],
+) -> None:
+    _, snapshot = captured_unit
+    payload = snapshot.model_dump(mode="json")
+    payload["operation"]["configuration"] = {
+        "path/~items": ["omit-example-value", "ordinary"],
+        "": None,
+    }
+    published = PublicationPolicy.create(["omit-example-value"]).replay(
+        json.dumps(payload)
+    )
+    snapshot = ReplaySnapshot.model_validate_json(published)
+    assert snapshot.required_replacements[0].pointer == "/path~1~0items/0"
+    assert snapshot.operation is not None
+    assert snapshot.operation.configuration == {
+        "path/~items": [None, "ordinary"],
+        "": None,
+    }
+
+    payload = snapshot.model_dump(mode="json")
+    for pointer in ("/", "/path~1~0items/00", "/path~1~0items/\u0660"):
+        payload["required_replacements"] = [{"pointer": pointer}]
+        restored = ReplaySnapshot.model_validate(payload)
+        assert restored.required_replacements[0].pointer == pointer
+    for pointer in (
+        "path~1~0items/0",
+        "/path~1~2items/0",
+        "/path~1~0items/-1",
+        "/path~1~0items/+0",
+        "/path~1~0items/²",
+        "/path~1~0items/1",
+        "/path~1~0items/2",
+        "/path~1~0items/0/name",
+        "/missing",
+    ):
+        payload["required_replacements"] = [{"pointer": pointer}]
+        with pytest.raises(
+            ValueError,
+            match="Invalid replay replacement ownership|redacted configuration value",
+        ):
+            ReplaySnapshot.model_validate(payload)

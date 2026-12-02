@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING
 
 from fsspec import AbstractFileSystem
 
@@ -13,9 +12,6 @@ from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.execution_config import ExecutionConfigArtifact
 from artisan.schemas.composites.plan import InputContract
 from artisan.schemas.specs.input_spec import InputSpec
-
-if TYPE_CHECKING:
-    from artisan.storage.core.artifact_store import ArtifactStore
 
 
 def requires_materialization(
@@ -42,34 +38,6 @@ def requires_materialization(
                     for member in _captured_references(artifact, references).values()
                 )
     return required
-
-
-def materialize_inputs(
-    artifacts: dict[str, list[Artifact]],
-    input_specs: dict[str, InputSpec],
-    directory: str,
-    artifact_store: ArtifactStore,
-) -> dict[str, list[Artifact]]:
-    """Capture store dependencies, then materialize the supplied input artifacts."""
-    selected_specs = {
-        role: spec for role, spec in input_specs.items() if spec.materialize
-    }
-    references = capture_input_references(
-        {
-            role: values
-            for role, values in artifacts.items()
-            if input_specs.get(role, InputSpec()).materialize
-        },
-        selected_specs,
-        artifact_store,
-    )
-    return materialize_captured_inputs(
-        artifacts,
-        input_specs,
-        directory,
-        references,
-        fs=artifact_store._fs,
-    )
 
 
 def materialize_captured_inputs(
@@ -143,100 +111,6 @@ def materialize_captured_inputs(
                         artifact.artifact_id
                     ]
     return artifacts
-
-
-def resolve_config_references(
-    config: ExecutionConfigArtifact,
-    artifact_store: ArtifactStore,
-    loaded: dict[str, Artifact],
-    *,
-    typed: bool = False,
-) -> dict[str, Artifact]:
-    """Load direct references once through normal store integrity verification.
-
-    Typed delivery validates reference IDs and excludes config-to-config graphs.
-    The caller owns the per-preparation cache; nothing is persisted here.
-    """
-    references = config.get_artifact_references()
-    if typed and any(not is_hex_id(ref_id) for ref_id in references):
-        msg = "Config references must be 32-character hexadecimal artifact IDs"
-        raise ValueError(msg)
-    result: dict[str, Artifact] = {}
-    for ref_id in references:
-        if ref_id not in loaded:
-            artifact = artifact_store.get_artifact(ref_id, hydrate=True)
-            if artifact is None:
-                msg = f"Referenced artifact {ref_id!r} could not be loaded"
-                raise ValueError(msg)
-            loaded[ref_id] = artifact
-        artifact = loaded[ref_id]
-        if typed and isinstance(artifact, ExecutionConfigArtifact):
-            msg = "Typed config references cannot target another config"
-            raise ValueError(msg)
-        result[ref_id] = artifact
-    return result
-
-
-def capture_input_references(
-    artifacts: dict[str, list[Artifact]],
-    input_specs: dict[str, InputSpec],
-    artifact_store: ArtifactStore,
-) -> dict[str, dict[str, Artifact]]:
-    """Hydrate config dependencies before entering a store-free invocation."""
-    loaded = {
-        artifact.artifact_id: artifact
-        for values in artifacts.values()
-        for artifact in values
-        if artifact.artifact_id is not None and artifact.is_hydrated
-    }
-    result: dict[str, dict[str, Artifact]] = {}
-    for role, values in artifacts.items():
-        spec = input_specs.get(role, InputSpec())
-        for config in values:
-            if not spec.resolve_references and not (
-                spec.materialize and isinstance(config, ExecutionConfigArtifact)
-            ):
-                continue
-            if (
-                not isinstance(config, ExecutionConfigArtifact)
-                or not config.is_hydrated
-                or config.artifact_id is None
-            ):
-                if not spec.resolve_references:
-                    continue
-                msg = "Reference resolution requires a hydrated, finalized config"
-                raise ValueError(msg)
-            result[config.artifact_id] = resolve_config_references(
-                config,
-                artifact_store,
-                loaded,
-                typed=spec.resolve_references,
-            )
-    return result
-
-
-def resolve_input_references(
-    artifacts: dict[str, list[Artifact]],
-    input_specs: dict[str, InputSpec],
-    directory: str,
-    artifact_store: ArtifactStore,
-) -> dict[str, dict[str, Artifact]]:
-    """Capture and materialize the legacy typed configuration dependencies."""
-    selected = {
-        role: spec for role, spec in input_specs.items() if spec.resolve_references
-    }
-    references = capture_input_references(
-        {role: values for role, values in artifacts.items() if role in selected},
-        selected,
-        artifact_store,
-    )
-    return materialize_captured_references(
-        artifacts,
-        input_specs,
-        directory,
-        references,
-        fs=artifact_store._fs,
-    )
 
 
 def _captured_references(

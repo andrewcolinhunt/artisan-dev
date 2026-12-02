@@ -6,8 +6,58 @@ import hashlib
 import os
 from pathlib import Path
 
-from artisan.execution.environments.source import source_entry
+from artisan.execution.environments.source import (
+    EnvironmentInputs,
+    capture_environment_source,
+    read_environment_inputs,
+    source_entry,
+)
+from artisan.schemas.execution.prepared_environment import EnvironmentSource
+from artisan.schemas.operation_config.environment import Environment
 from artisan.utils.hashing import canonical_json_bytes
+
+
+def source_matches(inputs: EnvironmentInputs, expected: EnvironmentSource) -> bool:
+    """Compare one validated descriptor without running a build backend."""
+    try:
+        return _current_source(inputs, expected) == expected
+    except (ValueError, FileNotFoundError):
+        return False
+
+
+def verify_current_source(
+    declaration: Environment, expected: EnvironmentSource, selected_platform: str
+) -> None:
+    """Require the authored source to retain its prepared bytes and membership."""
+    inputs = read_environment_inputs(declaration, platform=selected_platform)
+    if _current_source(inputs, expected) != expected:
+        msg = "Environment source changed during preparation"
+        raise ValueError(msg)
+
+
+def _current_source(
+    inputs: EnvironmentInputs, expected: EnvironmentSource
+) -> EnvironmentSource:
+    packages = tuple(
+        package.model_copy(
+            update={
+                "membership_sha256": source_membership(
+                    package_root(inputs, package.root), package.scan_roots
+                )
+            }
+        )
+        for package in expected.packages
+    )
+    return capture_environment_source(inputs, packages).source
+
+
+def package_root(inputs: EnvironmentInputs, name: str) -> Path:
+    """Resolve the filesystem root of a bounded local source package."""
+    root = inputs.root if name == "." else source_entry(inputs.root, name)
+    if not isinstance(root, Path):
+        msg = "Local source builds require filesystem packages; use a published wheel for packaged resources"
+        raise ValueError(msg)
+    return root
 
 
 def source_membership(root: Path, scan_roots: tuple[str, ...]) -> str:

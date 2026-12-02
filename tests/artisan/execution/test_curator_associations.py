@@ -139,7 +139,6 @@ def test_preloaded_metrics_change_cache_identity_without_authored_queries(
         step_number=admission.record.step_number,
         step_run_id=admission.record.step_run_id,
         execution_spec_id=admission.digest,
-        replay_snapshot=ReplaySnapshot.unavailable("association-fixture"),
     )
     runtime = WorkerConfig(
         delta_root=committer.delta_root,
@@ -158,7 +157,13 @@ def test_preloaded_metrics_change_cache_identity_without_authored_queries(
                 curator_view=view,
                 read_recorder=recorder,
             )
-    staged = run_curator_flow(unit, runtime, curator_view=view, read_recorder=recorder)
+    staged = run_curator_flow(
+        unit,
+        runtime,
+        curator_view=view,
+        read_recorder=recorder,
+        replay_snapshot=ReplaySnapshot.unavailable("association-fixture"),
+    )
     assert staged.success, staged.error
     assert staged.staging_path is not None
     with capture_worker_files(staged.staging_path, committer.fs) as captured:

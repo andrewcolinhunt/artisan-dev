@@ -91,7 +91,6 @@ def stage_observed(
             step_number=admission.record.step_number,
             step_run_id=admission.record.step_run_id,
             execution_spec_id=admission.digest,
-            replay_snapshot=ReplaySnapshot.unavailable("synthetic-curator-replay"),
         ),
         WorkerConfig(
             delta_root=committer.delta_root,
@@ -99,6 +98,7 @@ def stage_observed(
             files_root=committer.files_root,
             storage=storage or StorageConfig(),
         ),
+        replay_snapshot=ReplaySnapshot.unavailable("synthetic-curator-replay"),
         curator_view=view,
         read_recorder=recorder,
     )

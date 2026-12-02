@@ -40,7 +40,7 @@ def _cache_inputs(
         ("CsvHead", "2"),
         ("Wait", "2"),
         ("WaitTool", "2"),
-        ("StreamingEcho", "2"),
+        ("StreamingEcho", "3"),
         ("MetricCalculator", "1"),
         ("DataTransformerConfig", "1"),
     ],
