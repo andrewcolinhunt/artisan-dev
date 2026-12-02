@@ -487,11 +487,7 @@ class RetainedStepResults:
             plan = selected_terminal_plan(read, step_run_id)
             if isinstance(plan, StepResultPlan):
                 return read_scientific_outputs(plan, read, state)
-            if plan is None and state.status in {
-                StepStatus.FAILED,
-                StepStatus.CANCELLED,
-                StepStatus.SKIPPED,
-            }:
+            if plan is None and state.status == StepStatus.SKIPPED:
                 return ()
             msg = "Step has no completed result membership"
             raise StoreIntegrityError(msg)
