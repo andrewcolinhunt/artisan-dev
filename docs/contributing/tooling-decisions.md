@@ -35,7 +35,8 @@ A lifecycle runner submits work, collects ordered results, and handles
 cancellation for a step. Local execution launches owned worker processes and does
 not require an orchestration service.
 
-External providers implement the same runner contract. Scheduler configuration,
+Artisan includes the Modal runner in `artisan.modal`. External providers
+implement the same runner contract. Scheduler configuration,
 remote job ownership, and provider-specific logs stay in those packages.
 The optional `artisan-submitit` provider supplies SLURM execution through
 [Submitit](https://github.com/facebookincubator/submitit).

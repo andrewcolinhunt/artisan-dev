@@ -205,7 +205,7 @@ contains their exact commands. Invoke a task with `pixi run -e ENV TASK`.
 | `test-s3` | S3 tests; needs Docker/MinIO or `ARTISAN_S3_ENDPOINT` |
 | `test-notebook` | CI-runnable tutorial notebooks; excludes Modal notebooks |
 | `test-notebook-modal` | Optional Modal tutorials; requires a locked worker project, Modal credentials, and writable S3-compatible storage |
-| `test-seq` | Sequential tests for debugging; requires local Docker, excludes notebooks and Modal, includes S3 |
+| `test-seq` | Sequential tests for debugging; requires local Docker, excludes notebooks and Modal, and runs S3 tests when storage is available |
 | `test-modal` | Optional live Modal tests; needs cloud credentials and each test's prerequisites |
 | `fmt` | Format and lint the codebase |
 | `build-dist` | Build distribution packages |
@@ -218,9 +218,10 @@ each notebook's cells together and schedules Python tests individually. Notebook
 kernels use the active Pixi environment. The individual suite tasks remain
 available for focused checks.
 
-These tasks use the detected physical CPU count up to 16 workers. Each task sets
+The `test`, `test-unit`, `test-integration`, `test-s3`, and `test-notebook` tasks
+use the detected physical CPU count up to 16 workers. They set
 `POLARS_MAX_THREADS=4`, `OMP_NUM_THREADS=1`, and `OPENBLAS_NUM_THREADS=1` to limit
-native-library threads per process. These settings apply only to those tasks.
+native-library threads per process.
 
 Override the worker count with `pixi run -e dev test -n 8`, or use an individual
 suite command such as `pixi run -e dev test-unit -n 8`.

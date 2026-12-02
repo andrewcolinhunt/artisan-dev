@@ -56,9 +56,9 @@ Missing registration is a configuration error, not evidence of corrupt data. See
 ## Where the run id comes from
 
 `PipelineManager.create(...)` generates a fresh run ID that includes the pipeline
-name. `resume()` selects an existing run. A directly constructed
-`PipelineConfig` leaves `pipeline_run_id` blank unless you supply it; use a fresh
-ID when creating a new run through that path.
+name. `resume()` selects an existing run. Both methods build the manager's
+configuration, which you can read as `pipeline.config`. Pass the defaults you
+want for new steps when resuming, including any custom cache or failure policy.
 
 For local storage, `files_root` defaults to a sibling `files` directory beside
 `delta_root`. Cloud configurations need an explicit external-file root. Filesystem

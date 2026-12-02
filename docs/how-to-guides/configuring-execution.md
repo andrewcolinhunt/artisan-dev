@@ -26,6 +26,7 @@ with TemporaryDirectory() as directory:
         staging_root=str(root / "staging"),
     ) as pipeline:
         source = pipeline.run(DataGenerator, params={"count": 4, "seed": 7})
+        assert source.status is StepStatus.SUCCEEDED, source.error
         transformed = pipeline.run(
             DataTransformer,
             inputs={"dataset": source.output("datasets")},
@@ -84,10 +85,10 @@ with `pipeline.run(..., step_runner=runner)`. Only `"local"` is a built-in runne
 name; provider instances carry their own configuration.
 
 A runner controls the whole worker lifecycle, including preprocess and
-postprocess. Modal and Slurm providers use the same submitted operation or
-composite contract. Install and configure the matching provider package before
-using its runner. Prepare worker and tool software explicitly through the runner;
-ordinary submission does not install environments or deploy services.
+postprocess. Modal and Slurm use the same submitted operation or composite
+contract. Install the `modal` extra to use `artisan.modal`, or install the
+separate `artisan-submitit` provider for Slurm. Prepare worker and tool software
+explicitly through the runner. See [Run Remote Workers](running-remote-workers.md).
 
 ### Allocate resources at the right layer
 
@@ -177,11 +178,13 @@ for requests that target a specific unit in a worker.
 
 ## Set failure policy
 
-`FailurePolicy.CONTINUE` allows independent units to finish and keeps their
-successful results. `FailurePolicy.FAIL_FAST` stops further work after a failure,
-while retaining failure evidence and already accepted sibling results. Check the
-returned `StepResult.status`; ordinary operation failure is recorded as a failed
-result rather than becoming a caller exception solely because of this policy.
+`FailurePolicy.CONTINUE` allows independent units to finish. With confirmed
+worker cleanup, a mix of successes and failures gives a partial step whose
+successful outputs can feed later steps. `FailurePolicy.FAIL_FAST` stops further
+work after an observed failure. The failed step exposes no downstream outputs.
+The store keeps failure evidence and any unit results it already accepted.
+Check the returned `StepResult.status` for the outcome.
+See [failure policies](../concepts/error-handling.md#you-control-the-response).
 
 ## Set cache policy
 

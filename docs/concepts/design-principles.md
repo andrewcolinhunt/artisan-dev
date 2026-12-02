@@ -74,7 +74,7 @@ See [Operations Model](operations-model.md) and
 (scale-is-transparent)=
 ## Runners share the execution contract
 
-The built-in local runner and external providers dispatch execution units and
+The local runner, Modal runner, and external providers dispatch execution units and
 return ordered results through the same public runner contract. Operation
 phases, lineage validation, and logical commits remain framework responsibilities.
 
@@ -141,8 +141,8 @@ checks the actual parent IDs and output indices, which are not yet known when
 the class is defined.
 
 An accepted attempt that fails records the available error and phase context.
-Whether the pipeline continues depends on its failure policy. Cleanup reports
-uncertainty when Artisan cannot prove termination; it does not convert a
-cancellation request into evidence that a remote process has stopped.
+The failure policy determines whether successful sibling units supply outputs
+when another unit fails. If Artisan cannot confirm that the worker and its
+commands stopped, it records the cleanup outcome as `unknown`.
 
 See [Error Handling](error-handling.md).
