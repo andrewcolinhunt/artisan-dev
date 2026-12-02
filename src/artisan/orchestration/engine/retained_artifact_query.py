@@ -7,13 +7,16 @@ from collections.abc import Iterator
 import polars as pl
 
 from artisan.errors import StoreIntegrityError
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.schemas.provenance.projection import ProjectedOccurrence
 from artisan.storage.core.artifact_query import ArtifactRef, _parse_metadata
 from artisan.storage.core.committed_scan import verify_snapshot_effect
+from artisan.storage.core.step_history import (
+    read_step_history,
+    select_current_steps,
+)
 from artisan.storage.io.curator_plan import (
     CuratorCommitPlan,
 )
@@ -43,9 +46,8 @@ def query_retained_artifacts(
         msg = "Artifact inspection requires an explicit pipeline run"
         raise ValueError(msg)
     with committer._read_snapshot() as snapshot:
-        tracker = RetainedStepTracker(committer, pipeline_run_id)
-        _, attempts = tracker._read_lifecycle(snapshot)
-        states = tracker._select_current_states(attempts, pipeline_run_id)
+        _, attempts = read_step_history(snapshot)
+        states = select_current_steps(attempts, pipeline_run_id)
         return _references_for_states(
             snapshot,
             states,

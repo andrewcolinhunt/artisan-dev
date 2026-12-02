@@ -8,7 +8,6 @@ from dataclasses import dataclass
 import polars as pl
 
 from artisan.errors import StoreIntegrityError
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_state import StepState
@@ -18,6 +17,10 @@ from artisan.storage.core.execution_source import (
     FailedScientificExecutionSource,
     ScientificExecutionSource,
     _read_execution_source,
+)
+from artisan.storage.core.step_history import (
+    read_step_history,
+    select_current_steps,
 )
 from artisan.storage.io.curator_plan import CuratorCommitPlan
 from artisan.storage.io.curator_reuse_plan import CuratorReusePlan
@@ -58,9 +61,8 @@ def read_retained_execution_membership(
         msg = "Execution inspection requires an explicit pipeline run"
         raise ValueError(msg)
     with committer._read_snapshot() as snapshot:
-        tracker = RetainedStepTracker(committer, pipeline_run_id)
-        _, attempts = tracker._read_lifecycle(snapshot)
-        states = tracker._select_current_states(attempts, pipeline_run_id)
+        _, attempts = read_step_history(snapshot)
+        states = select_current_steps(attempts, pipeline_run_id)
         return _execution_membership(snapshot, states)
 
 

@@ -5,9 +5,9 @@ from __future__ import annotations
 from typing import Any
 
 from artisan.errors import StoreIntegrityError
-from artisan.orchestration.engine.step_tracker import StepTracker
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_result import StepResult
+from artisan.storage.core.step_history import decode_step_state
 from artisan.storage.io.curator_admission import read_curator_admission
 from artisan.storage.io.curator_carrier_effects import sealed_curator_carriers
 from artisan.storage.io.curator_plan import (
@@ -27,7 +27,7 @@ def read_terminal_metadata(
 ) -> StepResult:
     """Bind the exact physical lifecycle result to its scientific selection plan."""
     row = _effect_row(snapshot, plan, TablePath.STEPS)
-    result = StepTracker._validated_snapshot(row).to_step_result()
+    result = decode_step_state(row).to_step_result()
     if isinstance(plan, StepResultPlan) and result != plan.result:
         msg = "Scientific terminal metadata differs from its selection plan"
         raise StoreIntegrityError(msg)

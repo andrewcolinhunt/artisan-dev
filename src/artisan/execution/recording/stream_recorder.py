@@ -122,7 +122,7 @@ class StreamRecorder:
     def _add_location(self, artifact: Artifact) -> None:
         if not artifact.EXTERNALLY_BACKED or artifact.artifact_id is None:
             return
-        uri = getattr(artifact, next(iter(artifact.LOCATOR_FIELDS)))
+        uri = artifact._managed_location
         if uri is None:
             return
         validate_persistable_uri(uri)

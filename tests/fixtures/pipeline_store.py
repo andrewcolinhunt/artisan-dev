@@ -7,6 +7,7 @@ import polars as pl
 from artisan.orchestration import PipelineManager
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
+from artisan.storage.core.step_history import read_step_attempt
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import open_configured_store
 
@@ -23,6 +24,7 @@ def pipeline_tracker(manager: PipelineManager) -> RetainedStepTracker:
 
 
 def recorded_step(manager: PipelineManager, step_run_id: str) -> StepStartRecord:
-    rows = pipeline_tracker(manager)._rows_for_attempt(step_run_id)
+    with pipeline_store(manager)._read_snapshot() as read:
+        rows = read_step_attempt(read, step_run_id).rows
     pending = rows.filter(pl.col("state_sequence") == 0).row(0, named=True)
     return StepStartRecord.model_validate(pending)

@@ -11,9 +11,14 @@ from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.retained_reader import AcceptedRole
-from artisan.storage.io.curator_plan import read_curator_plan
+from artisan.storage.core.step_history import (
+    current_step_state,
+    read_step_history,
+    select_current_steps,
+)
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.step_result_plan import read_step_result_plan
+from artisan.storage.io.step_result_plan import StepResultPlan
+from artisan.storage.io.terminal_plan import read_terminal_plan
 
 
 @dataclass(frozen=True)
@@ -29,17 +34,13 @@ def read_current_step_outputs(
 ) -> tuple[AcceptedRole, ...]:
     """Read one terminal attempt without recovering or substituting another one."""
     tracker = RetainedStepTracker(committer, "")
-    state = tracker.current_state(step_run_id)
+    state = current_step_state(committer, step_run_id)
+    plan = read_terminal_plan(committer.delta_root, step_run_id, committer.fs)
     _require_terminal(state)
-    scientific = read_step_result_plan(committer.delta_root, step_run_id, committer.fs)
-    curator = read_curator_plan(committer.delta_root, step_run_id, committer.fs)
-    if scientific is not None and curator is not None:
-        msg = "Step has conflicting scientific and curator result plans"
-        raise StoreIntegrityError(msg)
-    if scientific is not None:
+    if isinstance(plan, StepResultPlan):
         return RetainedStepResults(tracker).outputs(step_run_id)
-    if curator is not None:
-        result = CuratorReader(committer).read_result(step_run_id, curator.plan_digest)
+    if plan is not None:
+        result = CuratorReader(committer).read_result(step_run_id, plan.plan_digest)
         return (
             result.outputs
             if result.result.status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
@@ -62,9 +63,9 @@ def read_source_run_outputs(
     if not pipeline_run_id.strip() or step_number < 0:
         msg = "Source selection needs an explicit run and nonnegative step number"
         raise ValueError(msg)
-    states = RetainedStepTracker(committer, pipeline_run_id).load_current_states(
-        pipeline_run_id
-    )
+    with committer._read_snapshot() as read:
+        _, attempts = read_step_history(read)
+    states = select_current_steps(attempts, pipeline_run_id)
     if not any(state.step_number == step_number for state in states):
         msg = "Requested source run has no step at the selected boundary"
         raise ValueError(msg)

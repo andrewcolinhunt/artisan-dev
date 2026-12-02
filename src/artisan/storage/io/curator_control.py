@@ -16,7 +16,12 @@ from artisan.schemas.provenance.projection import (
     BoundaryProjection,
     ProjectedOccurrence,
 )
-from artisan.storage.cache.curator_identity import curator_cache_key
+from artisan.storage.cache.curator_identity import (
+    curator_cache_eligible,
+    curator_proof_binds_admission,
+    reusable_curator_cache_key,
+    reusable_curator_proof,
+)
 from artisan.storage.core.committed_scan import verify_plan_effect
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.io.curator_admission import read_curator_admission
@@ -269,22 +274,10 @@ def _verify_reuse(
         source.admission, delta_root=committer.delta_root, fs=committer.fs
     )
     proof = source.cache_proof
-    key = curator_cache_key(current)
     if (
-        not current.cacheable
-        or not current.software_cacheable
-        or not admitted.software_cacheable
-        or not admitted.cacheable
-        or current.record.replay_of_execution_run_id is not None
-        or admitted.record.replay_of_execution_run_id is not None
-        or key is None
-        or key != curator_cache_key(admitted)
-        or proof is None
-        or proof.ineligible_reasons
-        or proof.cache_key != key
-        or proof.definition_digest != admitted.definition_digest
-        or proof.software_digest != admitted.software_digest
-        or proof.snapshot_digest != admitted.view.digest
+        not reusable_curator_proof(proof, reusable_curator_cache_key(current))
+        or not curator_cache_eligible(admitted)
+        or not curator_proof_binds_admission(proof, admitted)
     ):
         msg = "Curator reuse source differs from its qualified current admission"
         raise StoreIntegrityError(msg)

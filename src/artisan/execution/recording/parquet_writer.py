@@ -268,8 +268,7 @@ def _stage_artifact_locations(
         for artifact in _artifact_occurrences(artifacts):
             if not artifact.EXTERNALLY_BACKED or artifact.artifact_id is None:
                 continue
-            locator = next(iter(artifact.LOCATOR_FIELDS))
-            uri = getattr(artifact, locator)
+            uri = artifact._managed_location
             if uri is None:
                 continue
             validate_persistable_uri(uri)

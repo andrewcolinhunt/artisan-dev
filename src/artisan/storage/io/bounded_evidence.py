@@ -4,15 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from datetime import datetime
-from enum import Enum
 from pathlib import Path
 from typing import Any, BinaryIO
 from uuid import uuid4
 
 import polars as pl
 import pyarrow.parquet as pq
-import xxhash
 
 from artisan.errors import StoreIntegrityError
 from artisan.storage.core.table_schemas import (
@@ -20,9 +17,12 @@ from artisan.storage.core.table_schemas import (
     is_global_artifact_table,
 )
 from artisan.storage.io.bounded_io import iter_parquet_frames, parquet_schema
+from artisan.storage.io.table_effect_encoding import (
+    encode_table_row,
+    table_effect_digest,
+)
 from artisan.utils.hashing import (
     STREAM_CHUNK_BYTES,
-    canonical_json_bytes,
     compute_content_digest,
 )
 
@@ -131,8 +131,8 @@ class DiskTable:
         row_index: int,
     ) -> None:
         key = tuple(row[name] for name in self.natural_key)
-        encoded = _canonical_row(row, self._comparable_columns)
-        full_digest = compute_content_digest(_canonical_row(row, list(self.schema)))
+        encoded = encode_table_row(row, self._comparable_columns)
+        full_digest = compute_content_digest(encode_table_row(row, list(self.schema)))
         if key in self._rows:
             self._validate_duplicate(
                 key, row, encoded, full_digest, spool, frame.slice(row_index, 1)
@@ -234,9 +234,9 @@ class DiskTable:
     ) -> bool:
         """Compare exactly, retaining Polars equality when JSON encodings differ."""
         reference = self._rows[key]
-        encoded = _canonical_row(row, self._comparable_columns)
+        encoded = encode_table_row(row, self._comparable_columns)
         digest_columns = self._comparable_columns if comparable else list(self.schema)
-        digest = compute_content_digest(_canonical_row(row, digest_columns))
+        digest = compute_content_digest(encode_table_row(row, digest_columns))
         same_origin = comparable or reference.origin == row.get("origin_step_number")
         if digest == self.row_digest(key, comparable=comparable) and same_origin:
             with open(self._spool_path, "rb") as spool:
@@ -262,44 +262,23 @@ class DiskTable:
         self, logical_commit_id: str, table_path: str | None = None
     ) -> str:
         """Hash exactly the legacy canonical table wrapper and sorted row bytes."""
-        hasher = xxhash.xxh3_128()
-        hasher.update(
-            b'{"logical_commit_id":' + canonical_json_bytes(logical_commit_id)
-        )
-        hasher.update(b',"rows":[')
         with open(self._spool_path, "rb") as spool:
-            for index, key in enumerate(self.keys):
-                if index:
-                    hasher.update(b",")
-                reference = self._rows[key]
-                spool.seek(reference.offset)
-                remaining = reference.length
-                while remaining:
-                    chunk = spool.read(min(remaining, STREAM_CHUNK_BYTES))
-                    if not chunk:
-                        msg = "Truncated canonical evidence spool"
-                        raise StoreIntegrityError(msg)
-                    hasher.update(chunk)
-                    remaining -= len(chunk)
-        hasher.update(
-            b'],"table_path":' + canonical_json_bytes(table_path or self.table_path)
-        )
-        hasher.update(b"}")
-        return hasher.hexdigest()
+            rows = (_spooled_row(spool, self._rows[key]) for key in self.keys)
+            return table_effect_digest(
+                logical_commit_id, table_path or self.table_path, rows
+            )
 
 
-def _canonical_row(row: dict[str, Any], columns: list[str]) -> bytes:
-    return canonical_json_bytes({name: _json_value(row[name]) for name in columns})
-
-
-def _json_value(value: Any) -> Any:
-    if isinstance(value, bytes):
-        return {"$binary": value.hex()}
-    if isinstance(value, datetime):
-        return value.isoformat()
-    if isinstance(value, Enum):
-        return value.value
-    return value
+def _spooled_row(spool: BinaryIO, reference: _RowReference) -> Iterator[bytes]:
+    spool.seek(reference.offset)
+    remaining = reference.length
+    while remaining:
+        chunk = spool.read(min(remaining, STREAM_CHUNK_BYTES))
+        if not chunk:
+            msg = "Truncated canonical evidence spool"
+            raise StoreIntegrityError(msg)
+        yield chunk
+        remaining -= len(chunk)
 
 
 def _segment_matches(

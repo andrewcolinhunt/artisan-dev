@@ -17,7 +17,10 @@ import graphviz
 import polars as pl
 from fsspec import AbstractFileSystem
 
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
+from artisan.storage.core.step_history import (
+    read_step_history,
+    select_current_steps,
+)
 from artisan.storage.io.retained_store import open_configured_store
 from artisan.visualization.graph._styles import (
     EXECUTION_STYLE,
@@ -43,9 +46,8 @@ def _load_usable_steps(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
     )
     with committer._read_snapshot() as snapshot:
-        tracker = RetainedStepTracker(committer, "")
-        _, attempts = tracker._read_lifecycle(snapshot)
-        states = tracker._select_current_states(attempts, pipeline_run_id)
+        _, attempts = read_step_history(snapshot)
+        states = select_current_steps(attempts, pipeline_run_id)
     rows = [
         {
             "step_run_id": state.step_run_id,

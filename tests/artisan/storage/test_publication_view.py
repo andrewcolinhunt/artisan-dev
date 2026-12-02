@@ -250,7 +250,7 @@ def test_concurrent_queries_do_not_share_capture_lifetimes(
     assert scope.view is None
 
 
-def test_filesystem_and_write_preparation_cannot_escape_inspection(
+def test_inspection_store_cannot_mutate_files_or_reopen_live_storage(
     published: tuple[PublicationExport, RetainedCase], tmp_path: Path
 ) -> None:
     publication, _ = published
@@ -263,8 +263,7 @@ def test_filesystem_and_write_preparation_cannot_escape_inspection(
         store.filesystem.open(str(publication.directory / "new"), "wb")
     with pytest.raises(PermissionError, match="read-only"):
         store.filesystem.rm(str(publication.directory / "inspection.json"))
-    with pytest.raises(ValueError, match="staged writes"):
-        store.validate_staged_artifacts({}, {}, per_execution_artifact_ids={})
+    assert not hasattr(store, "validate_staged_artifacts")
     with pytest.raises(IncompatibleStoreError):
         ArtifactStore(str(publication.directory), fs=store.filesystem)
     carrier = publication.metadata().carriers[0]

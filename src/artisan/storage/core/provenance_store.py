@@ -11,15 +11,12 @@ from typing import TYPE_CHECKING, Any
 import polars as pl
 from fsspec import AbstractFileSystem
 
-from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import TablePath
 from artisan.storage.core.store_read_scope import (
-    RetainedStoreReadScope,
+    active_query_view,
+    bind_store_reads,
+    scan_query_view,
     with_read_scope,
-)
-from artisan.storage.io.retained_store import (
-    open_retained_store,
-    resolve_store_files_root,
 )
 
 if TYPE_CHECKING:
@@ -59,42 +56,23 @@ class ProvenanceStore:
         self.base_path = base_path
         self._fs = fs
         self._storage_options = storage_options or {}
-        if _view is not None and _read_scope is not None:
-            msg = "A store cannot combine fixed and fresh retained visibility"
-            raise ValueError(msg)
-        source = _view if _view is not None else _read_scope
-        if source is None:
-            files_root = resolve_store_files_root(
-                base_path, files_root, protocols=fs.protocol
-            )
-            _read_scope = RetainedStoreReadScope(
-                open_retained_store(
-                    base_path, files_root, fs=fs, storage_options=storage_options
-                )
-            )
-            source = _read_scope
-        if files_root is not None and files_root != source.files_root:
-            msg = "Provenance store has another managed files root"
-            raise StoreIntegrityError(msg)
-        source.validate_binding(self.base_path, self._fs, self._storage_options)
-        self.files_root = source.files_root
+        self._read_scope, self.files_root = bind_store_reads(
+            base_path,
+            fs,
+            self._storage_options,
+            files_root=files_root,
+            view=_view,
+            scope=_read_scope,
+            reader="provenance",
+        )
         self._fixed_view = _view
-        self._read_scope = _read_scope
 
     @property
     def _view(self) -> QueryView | None:
-        return (
-            self._read_scope.view if self._read_scope is not None else self._fixed_view
-        )
+        return active_query_view(self._fixed_view, self._read_scope)
 
     def _scan(self, table: str | TablePath, *, direct: bool = False) -> pl.LazyFrame:
-        view = self._view
-        if view is None:
-            msg = "Table reads require an active query scope"
-            raise RuntimeError(msg)
-        if direct and table == TablePath.ARTIFACT_EDGES:
-            return view.artifact_edges(direct=True)
-        return view.scan(table)
+        return scan_query_view(self._view, table, direct=direct)
 
     def _build_adjacency(
         self, key_index: int, value_index: int

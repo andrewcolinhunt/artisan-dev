@@ -10,18 +10,19 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import polars as pl
 import pytest
 from fixtures.composition_operations import Transform, coordinate, structure
 from fixtures.curator_cache import DynamicCurator
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker, recorded_step
 from fixtures.retained_pipeline import NativePipelineRunner
 
-from artisan.errors import PersistenceIntegrityError
+from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
 from artisan.orchestration import pipeline_manager as module
 from artisan.orchestration.engine.retained_step_results import RetainedStepResults
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.pipeline_manager import PipelineManager
 from artisan.orchestration.runners.curator import CuratorLaunchError
+from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.orchestration.step_lifecycle import (
     CancellationAcknowledgement,
@@ -32,6 +33,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.specs.input_models import PreprocessInput
 from artisan.utils.command_supervisor import CommandOwnershipError
+from artisan.utils.path import uri_join
 
 
 def _pipeline(tmp_path: Path, name: str = "example") -> PipelineManager:
@@ -376,14 +378,14 @@ def test_each_facade_read_uses_one_finite_lifecycle_snapshot(
     pipeline = _pipeline(tmp_path)
     pipeline.run(Transform, inputs={"structure": [structure(0)]})
     pipeline.run(DynamicCurator)
-    original = RetainedStepTracker._read_lifecycle
+    original = module.read_step_history
     calls = []
 
     def read(*args: object, **kwargs: object) -> object:
         calls.append(None)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(RetainedStepTracker, "_read_lifecycle", read)
+    monkeypatch.setattr(module, "read_step_history", read)
     assert len(tuple(iter(pipeline))) == 2
     assert len(calls) == 1
     pipeline.output(DynamicCurator.name, "found")
@@ -487,3 +489,45 @@ def test_forgotten_pipeline_releases_sink_without_claiming_worker_cleanup(
     assert reference() is None
     assert handler not in log_capture.handlers
     assert handler.stream is None
+
+
+def test_future_status_and_get_step_share_terminal_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class InterruptedPublication(BaseException):
+        pass
+
+    def interrupt_before_completion(
+        results: RetainedStepResults, checkpoint: str
+    ) -> None:
+        if checkpoint == "terminal":
+            raise InterruptedPublication
+
+    pipeline = _pipeline(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(RetainedStepResults, "_checkpoint", interrupt_before_completion)
+        future = pipeline.submit(Transform, inputs={"structure": [structure(0)]})
+        with pytest.raises(InterruptedPublication):
+            future.result(timeout=30)
+
+    assert future.status == StepStatus.RUNNING
+    with pytest.raises(ValueError, match="not ready"):
+        pipeline.get_step(future.step_number)
+
+    tracker = pipeline_tracker(pipeline)
+    step_run_id = future.output("structure").source.step_run_id
+    expected = RetainedStepResults(tracker).recover(step_run_id)
+    assert (
+        future.status == pipeline.get_step(future.step_number).status == expected.status
+    )
+    assert pipeline.finalize()["overall_success"]
+
+    steps = uri_join(tracker.committer.delta_root, TablePath.STEPS.value)
+    rows = pl.read_delta(steps)
+    rows.filter(pl.col("logical_commit_id").is_null()).write_delta(
+        steps, mode="overwrite"
+    )
+    with pytest.raises(StoreIntegrityError, match="missing"):
+        _ = future.status
+    with pytest.raises(StoreIntegrityError, match="missing"):
+        pipeline.get_step(future.step_number)

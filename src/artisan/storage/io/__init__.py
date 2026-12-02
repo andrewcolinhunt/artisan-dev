@@ -1,7 +1,4 @@
-"""Storage I/O orchestration for staging and Delta commits (internal).
+"""Internal storage I/O for staging and Delta commits.
 
-Import symbols directly from their submodules:
-
-- ``artisan.storage.io.commit``
-- ``artisan.storage.io.staging``
+See ``artisan.storage.io.retained_commit`` for retained-result acceptance.
 """

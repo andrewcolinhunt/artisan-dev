@@ -13,9 +13,11 @@ from fixtures.retained_readers import admit_read_case
 from fixtures.retained_results import retained_case
 
 from artisan.errors import StoreIntegrityError
+from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.engine.pipeline_recovery import recover_pipeline_results
 from artisan.orchestration.engine.retained_step_results import RetainedStepResults
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
+from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import (
     DeliveryIdentity,
     SealedDelivery,
@@ -31,7 +33,11 @@ from artisan.schemas.orchestration.step_lifecycle import (
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.io.admission import publish_admission
-from artisan.storage.io.curator_plan import CuratorCommitPlan, read_curator_plan
+from artisan.storage.io.curator_plan import (
+    CuratorCommitPlan,
+    publish_curator_plan,
+    read_curator_plan,
+)
 from artisan.storage.io.input_registration import register_raw_inputs
 from artisan.storage.io.input_registration_plan import read_input_registration
 from artisan.storage.io.retained_commit import RetainedCommitter
@@ -361,3 +367,68 @@ def test_recovery_requires_an_existing_explicit_run(
             pipeline_run_id=run,
             staging_root=f"{committer.delta_root}/staging",
         )
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_competing_terminal_plans_reject_before_recovery_writes(
+    committer: RetainedCommitter, tmp_path: Path, complete: bool
+) -> None:
+    step_run_id = "a" * 32
+    results, receipts = _scientific_step(committer, tmp_path)
+    committer.accept(receipts[0])
+
+    def interrupt(event: str) -> None:
+        if event == "plan":
+            raise InterruptedError(event)
+
+    if complete:
+        results.publish_step_result(step_run_id)
+    else:
+        results.checkpoint = interrupt
+        with pytest.raises(InterruptedError, match="plan"):
+            results.publish_step_result(step_run_id)
+        raw = tmp_path / "raw.csv"
+        raw.write_text("value\n1\n")
+        with pytest.raises(InterruptedError, match="plan"):
+            register_raw_inputs(
+                committer,
+                [str(raw)],
+                step_run_id=step_run_id,
+                step_number=7,
+                operation_name="produce",
+                storage=StorageConfig(),
+                checkpoint=interrupt,
+            )
+        assert read_input_registration(committer.delta_root, step_run_id, committer.fs)
+
+    storage = StorageConfig()
+    other = open_committer(
+        str(tmp_path / "curator-store"), storage.filesystem(), storage, initialize=True
+    )
+    operation = DynamicCurator()
+    curator, admission, reference = admit_curator(
+        other, operation, {}, step_run_id=step_run_id, software_digest="c" * 64
+    )
+    staged, result, _ = stage_observed(curator, admission, operation)
+    curator.checkpoint = interrupt
+    with pytest.raises(InterruptedError, match="plan"):
+        curator.finish(reference, staged.execution_run_id, result)
+    competing = read_curator_plan(other.delta_root, step_run_id, other.fs)
+    assert isinstance(competing, CuratorCommitPlan)
+    publish_curator_plan(competing, delta_root=committer.delta_root, fs=committer.fs)
+
+    tables = (TablePath.LOGICAL_COMMITS, TablePath.STEPS)
+    versions = [committer._snapshot(table.value).delta.version() for table in tables]
+    with pytest.raises(StoreIntegrityError, match="conflicting scientific and curator"):
+        _recover(committer)
+    assert [
+        committer._snapshot(table.value).delta.version() for table in tables
+    ] == versions
+
+    with pytest.raises(StoreIntegrityError, match="conflicting scientific and curator"):
+        read_current_step_outputs(committer, step_run_id)
+    if complete:
+        with pytest.raises(
+            StoreIntegrityError, match="conflicting scientific and curator"
+        ):
+            results.tracker.current_state(step_run_id)

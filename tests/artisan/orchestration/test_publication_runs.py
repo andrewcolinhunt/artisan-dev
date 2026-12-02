@@ -53,6 +53,7 @@ from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import create_retained_store
 from artisan.storage.io.step_result_plan import StepUnitFailure
+from artisan.storage.publication import export_publication
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
 
 
@@ -514,9 +515,29 @@ def test_run_publication_rejects_hidden_pending_attempt_and_cleans_mutated_copy(
     assert not target.exists()
 
 
+def test_export_publication_rejects_string_redaction_before_capture(
+    committer: RetainedCommitter,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = ArtifactStore(committer.delta_root, files_root=committer.files_root)
+    target = tmp_path / "bundle"
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("invalid redaction reached source capture or destination creation")
+
+    monkeypatch.setattr(inspection, "_capture_runs", forbidden)
+    monkeypatch.setattr(inspection, "_owned_destination", forbidden)
+    with pytest.raises(ValueError, match="nonempty strings"):
+        export_publication(source, target, redact="private-token")
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("redact", [["private-token"], ("private-token",)])
 def test_raw_locator_and_error_redaction_preserve_source_ids_and_mark_observations(
     committer: RetainedCommitter,
     tmp_path: Path,
+    redact: list[str] | tuple[str, ...],
 ) -> None:
     _lifecycle_only(
         committer,
@@ -525,8 +546,10 @@ def test_raw_locator_and_error_redaction_preserve_source_ids_and_mark_observatio
             {"raw_paths": ["/private-token/input", "/private-token/input"]}
         ),
     )
-    publication = inspection.export_retained_runs(
-        RetainedReader(committer), tmp_path / "bundle", redact=("private-token",)
+    publication = export_publication(
+        ArtifactStore(committer.delta_root, files_root=committer.files_root),
+        tmp_path / "bundle",
+        redact=redact,
     )
     runs = publication.metadata().runs
     assert runs is not None

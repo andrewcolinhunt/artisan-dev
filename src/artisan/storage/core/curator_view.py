@@ -20,6 +20,7 @@ from artisan.storage.core.committed_scan import _visibility_expression
 from artisan.storage.core.curator_membership import (
     ACCEPTED_STEP_VIEW,
     accepted_step_frame,
+    current_states,
     owning_pipeline_run,
 )
 from artisan.storage.core.curator_provenance import (
@@ -170,8 +171,6 @@ class CuratorView:
 
     def step_names(self, pipeline_run_id: str | None) -> dict[int, str]:
         """Read current names only from the captured lifecycle table version."""
-        from artisan.orchestration.engine.step_tracker import StepTracker
-
         if pipeline_run_id is None and self._admission is not None:
             rows = (
                 self.scan(ACCEPTED_STEP_VIEW)
@@ -181,24 +180,10 @@ class CuratorView:
                 .collect()
             )
             return dict(rows.iter_rows())
-        rows = self.scan(TablePath.STEPS).collect()
-        if rows.is_empty():
-            return {}
-        if pipeline_run_id is None:
-            pipeline_run_id = rows.sort("timestamp")["pipeline_run_id"][-1]
-        selected = rows.filter(pl.col("pipeline_run_id") == pipeline_run_id)
-        states = []
-        for group in selected.partition_by("step_run_id", maintain_order=True):
-            history = group.unique().sort("state_sequence")
-            if history["state_sequence"].n_unique() != history.height:
-                msg = "Frozen curator lifecycle contains conflicting snapshots"
-                raise StoreIntegrityError(msg)
-            snapshots = history.to_dicts()
-            StepTracker._validate_history(snapshots)
-            states.append(StepTracker._validated_snapshot(snapshots[-1]))
+        self._observe(TablePath.STEPS.value)
         return {
             state.step_number: state.step_name
-            for state in StepTracker._latest_by_position(states)
+            for state in current_states(self, pipeline_run_id)
         }
 
     def scan(self, table: str | TablePath) -> pl.LazyFrame:

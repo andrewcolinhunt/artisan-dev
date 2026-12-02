@@ -6,7 +6,7 @@ import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import ClassVar, Literal
+from typing import ClassVar, Literal, cast
 
 from artisan.composites.base.called_operations import environment_key
 from artisan.composites.base.compiled import CompiledPlan
@@ -683,7 +683,7 @@ def container_input_files(artifacts: Sequence[Artifact]) -> tuple[Path, ...]:
     files = set()
     for artifact in artifacts:
         if artifact.EXTERNALLY_BACKED:
-            locator = getattr(artifact, next(iter(artifact.LOCATOR_FIELDS)))
+            locator = cast(str, artifact._managed_location)
             path = Path(locator)
             if not path.is_absolute() or not path.is_file() or path.resolve() != path:
                 msg = "Container input carriers require admitted local regular files"

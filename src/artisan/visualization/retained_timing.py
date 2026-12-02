@@ -10,11 +10,14 @@ from artisan.orchestration.engine.retained_execution_query import (
     ExecutionMembership,
     _execution_membership,
 )
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.storage.core.execution_source import (
     CuratorExecutionSource,
     FailedScientificExecutionSource,
+)
+from artisan.storage.core.step_history import (
+    read_step_history,
+    select_current_steps,
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.visualization.retained_inspect import (
@@ -34,11 +37,10 @@ def read_retained_timings(
     measurements unavailable. Internal invocations remain nested observations.
     """
     with committer._read_snapshot() as snapshot:
-        tracker = RetainedStepTracker(committer, "")
-        _, attempts = tracker._read_lifecycle(snapshot)
+        _, attempts = read_step_history(snapshot)
         states = [
             state
-            for state in tracker._select_current_states(attempts, pipeline_run_id)
+            for state in select_current_steps(attempts, pipeline_run_id)
             if state.status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
         ]
         if not states:
