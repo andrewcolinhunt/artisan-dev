@@ -54,7 +54,7 @@ class CompiledPlan:
                 self.recipe.params_json, extra="forbid", by_name=True
             )
             instance = self.definition.model_validate({"params": validated})
-        current = self.root_selection.snapshot(instance).model_dump()
+        current = self.root_selection.apply_and_snapshot(instance).model_dump()
         current["cacheable"] = (
             current["cacheable"]
             and all(call.plan.recipe.cacheable for call in self.calls)

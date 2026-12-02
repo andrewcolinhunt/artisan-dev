@@ -125,7 +125,7 @@ class RetainedReadSnapshot:
             self._effect_rows[key] = rows[0]
         return dict(self._effect_rows[key])
 
-    def plan(self, receipt: SealedDelivery) -> RetainedCommitPlan:
+    def verified_plan(self, receipt: SealedDelivery) -> RetainedCommitPlan:
         """Require the exact proven receipt and verify every effect and carrier."""
         receipt = SealedDelivery.model_validate(receipt)
         owner = f"retained_result:{receipt.delivery.attempt.assignment.assignment_id}"
@@ -169,7 +169,7 @@ class RetainedReadSnapshot:
 
     def projection(self, receipt: SealedDelivery) -> BoundaryProjection:
         """Decode exact occurrences from the same versions whose effects passed."""
-        self.plan(receipt)
+        self.verified_plan(receipt)
         return self.projection_metadata(receipt)
 
     def projection_metadata(self, receipt: SealedDelivery) -> BoundaryProjection:
