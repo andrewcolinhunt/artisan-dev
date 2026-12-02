@@ -71,13 +71,14 @@ Ask the agent to use `pipeline-operate` with a specific run or question, such as
 key." Supply the store or remote connection so the agent can select the intended
 evidence.
 
-For local work, run these commands through your project's environment:
+To see which guides and inspection commands are available, run these commands
+in your terminal from the project directory.
 
 ```bash
-pixi run --locked artisan guide list --json
-pixi run --locked artisan guide show pipeline-operate
-pixi run --locked artisan inspect list --json
-pixi run --locked artisan inspect describe assess_outcomes --json
+pixi run artisan guide list --json
+pixi run artisan guide show pipeline-operate
+pixi run artisan inspect list --json
+pixi run artisan inspect describe assess_outcomes --json
 ```
 
 The guide reports the package version, text source, and digest. In an editable
@@ -85,14 +86,16 @@ checkout, guide edits can change the digest without changing the package
 version. Check the installed request and response schemas for supported calls
 and arguments.
 
-Read another installed topic when the task needs it:
+You can read individual topics in the same terminal.
 
 ```bash
-pixi run --locked artisan guide show pipeline-operate --topic assessment-and-comparison
-pixi run --locked artisan guide show pipeline-operate --topic evidence-exports
+pixi run artisan guide show pipeline-operate --topic assessment-and-comparison
+pixi run artisan guide show pipeline-operate --topic evidence-exports
 ```
 
 Add `--json` to receive the guide text and its metadata as one JSON object.
+For the lockfile policy used by CI and agents, see
+[Reviewing lockfile changes](using-pixi.md#reviewing-lockfile-changes).
 These guide and schema commands need no store access. See
 [Inspecting Evidence](../how-to-guides/inspecting-evidence.md) to query a store,
 or [Exporting Evidence](../how-to-guides/exporting-evidence.md) to save a
@@ -134,23 +137,11 @@ Example requests:
 
 ---
 
-## Tips for effective use
-
-- State the expected inputs and outputs in your request.
-- Use skills to scaffold code, then check it against your requirements and
-  existing project patterns.
-- Ask the agent to run the checks in `AGENTS.md` and report which passed or could
-  not run. Review the code and results before committing.
-
----
-
 ## Personal instructions
 
 Keep shared conventions in `AGENTS.md` and personal preferences in your agent's
 local settings. Keep personal files out of version control; add an ignore rule
 when needed.
-
-For Claude Code, `CLAUDE.local.md` is already gitignored in this repository.
 
 ---
 

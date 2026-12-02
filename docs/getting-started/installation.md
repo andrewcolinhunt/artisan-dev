@@ -1,7 +1,7 @@
 # Installation
 
 Install Artisan from a checkout using the repository's Pixi environment.
-The same environment supplies Python, Graphviz, and the notebook kernel.
+Upgrading an existing checkout or store? Read [Before upgrading](#before-upgrading) first.
 
 ---
 
@@ -10,42 +10,6 @@ The same environment supplies Python, Graphviz, and the notebook kernel.
 - **Execution platform:** Linux (x86_64 or aarch64)
 - [Pixi](https://pixi.sh) **0.83.0**, which installs Python 3.12 and the other
   dependencies
-
----
-
-## Before upgrading
-
-Start **fresh Delta and staging roots for the retained store domain**. Earlier stores and
-their staging cannot be migrated or read by this release; keep each older root
-with its matching Artisan version to inspect or export its contents before
-re-ingesting into a new store. Do not edit its manifest to force an upgrade or
-attach old staging to the new Delta root. See
-[the store format contract](../concepts/storage-and-delta-lake.md#the-store-format-is-explicit).
-
-Update downstream operations, pipelines, runner providers, and inspection
-clients using the [breaking changes in the changelog](../../CHANGELOG.md).
-The [public API index](../reference/python-api.md) links to supported imports and
-current examples; removed APIs have no compatibility aliases.
-
-Upgrade Modal clients and worker code together and
-[explicitly prepare the matched worker deployment](../how-to-guides/running-remote-workers.md).
-For SLURM, use a compatible `artisan-submitit` provider and qualify it separately
-on your cluster. Core Artisan qualification does not qualify external runner
-packages; see [step runner configuration](../how-to-guides/configuring-execution.md#choose-a-step-runner).
-
-For an existing source checkout, install Pixi 0.83.0 and synchronize each
-environment you use. From the repository root, remove the old generated version
-file if it remains, then reinstall the development environment:
-
-```bash
-rm -f src/artisan/_version.py
-pixi install -e dev
-```
-
-Use `pixi install` for the default environment or `pixi install -e docs` for
-documentation. Package versions now come from the installed metadata for the
-static version in `pyproject.toml`. Replace uses of `artisan.__version_tuple__`
-with `artisan.__version__`.
 
 ---
 
@@ -171,6 +135,43 @@ disable it to check whether the same issue explains your delay.
 
 See [Using Coding Agents](using-coding-agents.md) to load Artisan's project
 instructions and skills for authoring code and inspecting runs.
+
+---
+
+(before-upgrading)=
+## Before upgrading
+
+Start **fresh Delta and staging roots for the retained store domain**. Earlier stores and
+their staging cannot be migrated or read by this release; keep each older root
+with its matching Artisan version to inspect or export its contents before
+re-ingesting into a new store. Do not edit its manifest to force an upgrade or
+attach old staging to the new Delta root. See
+[the store format contract](../concepts/storage-and-delta-lake.md#the-store-format-is-explicit).
+
+Update downstream operations, pipelines, runner providers, and inspection
+clients using the [breaking changes in the changelog](../../CHANGELOG.md).
+The [public API index](../reference/python-api.md) links to supported imports and
+current examples; removed APIs have no compatibility aliases.
+
+Upgrade Modal clients and worker code together and
+[explicitly prepare the matched worker deployment](../how-to-guides/running-remote-workers.md).
+For SLURM, use a compatible `artisan-submitit` provider and qualify it separately
+on your cluster. Core Artisan qualification does not qualify external runner
+packages; see [step runner configuration](../how-to-guides/configuring-execution.md#choose-a-step-runner).
+
+For an existing source checkout, install Pixi 0.83.0 and synchronize each
+environment you use. From the repository root, remove the old generated version
+file if it remains, then reinstall the development environment:
+
+```bash
+rm -f src/artisan/_version.py
+pixi install -e dev
+```
+
+Use `pixi install` for the default environment or `pixi install -e docs` for
+documentation. Package versions now come from the installed metadata for the
+static version in `pyproject.toml`. Replace uses of `artisan.__version_tuple__`
+with `artisan.__version__`.
 
 ---
 
