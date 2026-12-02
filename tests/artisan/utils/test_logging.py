@@ -13,9 +13,9 @@ import pytest
 
 from artisan.utils.logging import (
     _NOISY_LOGGERS,
-    _configure_default_logging,
+    RunLogSession,
     _ConsoleHandler,
-    _RunLogSession,
+    configure_default_logging,
     configure_logging,
 )
 
@@ -113,8 +113,8 @@ def test_configure_logging_custom_loggers():
 def test_session_paths_are_unique_encoded_and_time_sortable(tmp_path: Path) -> None:
     with patch("artisan.utils.logging.datetime") as clock:
         clock.now.return_value = datetime(2026, 9, 19, tzinfo=UTC)
-        first = _RunLogSession(str(tmp_path), "../../run")
-        second = _RunLogSession(str(tmp_path), "../../run")
+        first = RunLogSession(str(tmp_path), "../../run")
+        second = RunLogSession(str(tmp_path), "../../run")
     try:
         assert first.path != second.path
         assert Path(first.path).is_absolute()
@@ -129,8 +129,8 @@ def test_session_paths_are_unique_encoded_and_time_sortable(tmp_path: Path) -> N
 def test_sessions_capture_only_bound_context_and_reset_on_error(tmp_path: Path) -> None:
     configure_logging()
     log = logging.getLogger("artisan.test")
-    first = _RunLogSession(str(tmp_path), "run")
-    second = _RunLogSession(str(tmp_path), "run")
+    first = RunLogSession(str(tmp_path), "run")
+    second = RunLogSession(str(tmp_path), "run")
     try:
         with first.bind():
             log.info("first-before")
@@ -158,19 +158,19 @@ def test_automatic_logging_preserves_explicit_level_without_handlers(
     level: int,
 ) -> None:
     logging.getLogger("artisan").setLevel(level)
-    _configure_default_logging()
+    configure_default_logging()
     assert logging.getLogger("artisan").level == level
     assert len(logging.getLogger("artisan").handlers) == 1
 
 
 def test_automatic_logging_defaults_unconfigured_logger_to_info() -> None:
-    _configure_default_logging()
+    configure_default_logging()
     assert logging.getLogger("artisan").level == logging.INFO
 
 
 def test_later_debug_configuration_reaches_existing_session(tmp_path: Path) -> None:
-    _configure_default_logging()
-    session = _RunLogSession(str(tmp_path), "run")
+    configure_default_logging()
+    session = RunLogSession(str(tmp_path), "run")
     try:
         with session.bind():
             logging.getLogger("artisan.test").debug("hidden")
@@ -185,8 +185,8 @@ def test_later_debug_configuration_reaches_existing_session(tmp_path: Path) -> N
 
 def test_rotation_and_stale_emit_cannot_touch_other_session(tmp_path: Path) -> None:
     configure_logging()
-    first = _RunLogSession(str(tmp_path), "same-run")
-    second = _RunLogSession(str(tmp_path), "same-run")
+    first = RunLogSession(str(tmp_path), "same-run")
+    second = RunLogSession(str(tmp_path), "same-run")
     first._handler.maxBytes = 100
     with first.bind():
         for index in range(10):
@@ -208,7 +208,7 @@ def test_session_io_errors_are_best_effort_and_warn_once(
     tmp_path: Path, capsys, failing_method: str
 ) -> None:
     configure_logging()
-    session = _RunLogSession(str(tmp_path), "run")
+    session = RunLogSession(str(tmp_path), "run")
     stream = session._handler.stream
 
     class BrokenStream:
@@ -254,7 +254,7 @@ def test_session_setup_error_closes_partially_initialized_handler(
         lambda *args: (_ for _ in ()).throw(OSError("formatter failed")),
     )
     with pytest.raises(OSError, match="formatter failed"):
-        _RunLogSession(str(tmp_path), "broken")
+        RunLogSession(str(tmp_path), "broken")
     assert len(handlers) == 1
     assert handlers[0].stream is None
     assert handlers[0] not in logging.getLogger("artisan").handlers
@@ -271,6 +271,6 @@ def test_session_attach_error_closes_open_sink(tmp_path, monkeypatch):
 
     monkeypatch.setattr(logger, "addHandler", fail)
     with pytest.raises(OSError, match="attach failed"):
-        _RunLogSession(str(tmp_path), "broken")
+        RunLogSession(str(tmp_path), "broken")
     assert handlers[0].stream is None
     assert handlers[0] not in logger.handlers
