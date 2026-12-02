@@ -24,6 +24,7 @@ from artisan.utils.configuration_secrets import (
     credential_name,
     credential_url,
 )
+from artisan.utils.json import child_pointer, set_pointer
 
 if TYPE_CHECKING:
     from artisan.execution.models.execution_unit import ExecutionUnit
@@ -75,20 +76,6 @@ def runtime_roots(worker_config: WorkerConfig) -> dict[str, str | None]:
     }
 
 
-def _pointer(parent: str, key: str | int) -> str:
-    return parent + "/" + str(key).replace("~", "~0").replace("/", "~1")
-
-
-def set_pointer(payload: dict[str, Any], pointer: str, value: Any) -> None:
-    """Replace one existing JSON value, including a complete credential URL."""
-    keys = [key.replace("~1", "/").replace("~0", "~") for key in pointer.split("/")[1:]]
-    target: Any = payload
-    for key in keys[:-1]:
-        target = target[int(key)] if isinstance(target, list) else target[key]
-    key = keys[-1]
-    target[int(key) if isinstance(target, list) else key] = value
-
-
 def same_configuration_structure(current: Any, recorded: Any) -> bool:
     """Reject new nested defaults and removed fields during reconstruction."""
     if isinstance(current, dict) and isinstance(recorded, dict):
@@ -128,13 +115,13 @@ def _configuration(
             values[path] = raw.decode() if isinstance(raw, bytes) else raw
         elif isinstance(value, BaseModel):
             for name in type(value).model_fields:
-                visit(getattr(value, name), _pointer(path, name), name)
+                visit(getattr(value, name), child_pointer(path, name), name)
         elif isinstance(value, dict):
             for name, item in value.items():
-                visit(item, _pointer(path, name), str(name))
+                visit(item, child_pointer(path, name), str(name))
         elif isinstance(value, (list, tuple)):
             for index, item in enumerate(value):
-                visit(item, _pointer(path, index))
+                visit(item, child_pointer(path, index))
 
     visit(operation, "")
     payload = operation.model_dump(mode="json", round_trip=True)
@@ -161,10 +148,10 @@ def _configuration(
                 if redactor.sanitize(str(key)) != str(key):
                     msg = "Sensitive configuration key cannot be restored safely"
                     raise ValueError(msg)
-                redact_references(item, _pointer(path, key))
+                redact_references(item, child_pointer(path, key))
         elif isinstance(value, list):
             for index, item in enumerate(value):
-                redact_references(item, _pointer(path, index))
+                redact_references(item, child_pointer(path, index))
 
     redact_references(payload, "")
     for slot in slots:

@@ -16,6 +16,7 @@ from pydantic import (
 from artisan.schemas.execution.assignment import SoftwareDigest
 from artisan.utils.application_modules import validate_application_modules
 from artisan.utils.hashing import CacheInputIdentity
+from artisan.utils.json import pointer_value
 
 
 class ReplayModel(BaseModel):
@@ -246,19 +247,8 @@ class ReplaySnapshot(ReplayModel):
     def _validate_replacement(self, pointer: str) -> None:
         """Require each replacement to own an existing redacted whole value."""
         assert self.operation is not None
-        value: Any = self.operation.configuration
         try:
-            for escaped in pointer.split("/")[1:]:
-                if "~" in escaped.replace("~0", "").replace("~1", ""):
-                    raise ValueError
-                key = escaped.replace("~1", "/").replace("~0", "~")
-                if isinstance(value, list):
-                    if not key.isdecimal():
-                        raise ValueError
-                    value = value[int(key)]
-                else:
-                    value = value[key]
-            if value is not None:
+            if pointer_value(self.operation.configuration, pointer) is not None:
                 raise ValueError
         except (KeyError, IndexError, TypeError, ValueError):
             msg = "Replacement pointer does not identify a redacted configuration value"

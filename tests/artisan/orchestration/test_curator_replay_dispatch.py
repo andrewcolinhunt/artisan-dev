@@ -63,6 +63,12 @@ from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import create_retained_store
 
+_CONFIGURATION_REPLACEMENTS = {
+    "/params/password": "replacement-private-value",
+    "/params/label": "replacement-label-private",
+    "/params/nested/path~1~0items/0": "replacement-nested-private",
+}
+
 
 class ReplayCurator(OperationDefinition):
     name = "current_store_replay_curator"
@@ -79,11 +85,13 @@ class ReplayCurator(OperationDefinition):
         Attributes:
             password: Private value required to reconstruct configuration.
             label: Ordinary field matching a private source runtime value.
+            nested: Repeated runtime value inside a mapping and list.
             fail: Return a failed scientific result.
         """
 
         password: str = "original-private-value"
         label: str = "source-runtime-private"
+        nested: dict[str, list[str]] = {"path/~items": ["source-runtime-private"]}
         fail: bool = False
 
     params: Params = Params()
@@ -204,7 +212,14 @@ def case(backend_fs: Backend, tmp_path: Path) -> Case:
         step_number=8,
         step_name="replayable-curator",
         operation_class=f"{ReplayCurator.__module__}.{ReplayCurator.__qualname__}",
-        params_json='{"password": null, "label": null, "fail": false}',
+        params_json=json.dumps(
+            {
+                "password": None,
+                "label": None,
+                "nested": {"path/~items": [None]},
+                "fail": False,
+            }
+        ),
         input_refs_json="{}",
         compute_backend=runner.name,
         compute_options_json='{"dynamic_output_roles": false}',
@@ -240,10 +255,7 @@ def _prepare(
         case.committer,
         case.execution_id,
         operation_class=ReplayCurator,
-        configuration_replacements={
-            "/params/password": "replacement-private-value",
-            "/params/label": "replacement-label-private",
-        },
+        configuration_replacements=_CONFIGURATION_REPLACEMENTS,
         runtime_replacements={"SYNTHETIC_RUNTIME": "replacement-runtime-private"},
         allow_code_change=allow_code_change,
     )
@@ -271,6 +283,9 @@ def test_replay_freezes_explicit_inputs_but_uses_current_store_and_new_ownership
         lambda *args, **kwargs: pytest.fail("Stored names must not import code"),
     )
     replay = _prepare(case)
+    assert replay.operation.params.nested == {
+        "path/~items": ["replacement-nested-private"]
+    }
     monkeypatch.setattr(
         "artisan.orchestration._curator_step.lookup_curator",
         lambda *args, **kwargs: pytest.fail("Diagnostic replay must bypass cache"),
@@ -309,7 +324,10 @@ def test_replay_freezes_explicit_inputs_but_uses_current_store_and_new_ownership
     assert "replacement-private-value" not in snapshot.model_dump_json()
     assert "replacement-label-private" not in snapshot.model_dump_json()
     assert "replacement-runtime-private" not in snapshot.model_dump_json()
-    assert "/params/label" in {item.pointer for item in snapshot.required_replacements}
+    assert "replacement-nested-private" not in snapshot.model_dump_json()
+    assert {item.pointer for item in snapshot.required_replacements} == set(
+        _CONFIGURATION_REPLACEMENTS
+    )
     assert "replacement-label-private" not in json.dumps(
         dict(selected.execution_record), default=str
     )
@@ -319,19 +337,23 @@ def test_replay_freezes_explicit_inputs_but_uses_current_store_and_new_ownership
     )
 
 
-@pytest.mark.parametrize("missing", ["configuration", "runtime"])
+@pytest.mark.parametrize("missing", ["configuration", "runtime", "exact_spelling"])
 def test_replay_requires_exact_private_replacements_without_admission(
     case: Case, missing: str
 ) -> None:
     before = set(case.committer.fs.find(case.committer.delta_root))
+    replacements = dict(_CONFIGURATION_REPLACEMENTS)
+    if missing == "configuration":
+        replacements.pop("/params/password")
+    elif missing == "exact_spelling":
+        value = replacements.pop("/params/nested/path~1~0items/0")
+        replacements["/params/nested/path~1~0items/00"] = value
     with pytest.raises(ArtisanError) as error:
         prepare_curator_replay(
             case.committer,
             case.execution_id,
             operation_class=ReplayCurator,
-            configuration_replacements={}
-            if missing == "configuration"
-            else {"/params/password": "secret"},
+            configuration_replacements=replacements,
             runtime_replacements={}
             if missing == "runtime"
             else {"SYNTHETIC_RUNTIME": "secret"},
@@ -476,10 +498,7 @@ def test_public_replay_uses_curator_controller_and_fresh_diagnostic_owner(
         storage=case.dispatch.storage,
         operation=ReplayCurator,
         step_runner=cast(PipelineRunner, case.runner),
-        configuration_replacements={
-            "/params/password": "replacement-private-value",
-            "/params/label": "replacement-label-private",
-        },
+        configuration_replacements=_CONFIGURATION_REPLACEMENTS,
         runtime_replacements={"SYNTHETIC_RUNTIME": "replacement-runtime-private"},
         working_root=tmp_path / "diagnostics",
         staging_root=case.dispatch.staging_root,

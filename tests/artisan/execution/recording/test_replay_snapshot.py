@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from enum import StrEnum
 from pathlib import Path
 from typing import ClassVar
@@ -32,6 +33,7 @@ from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_config import WorkerConfig
 from artisan.schemas.specs.input_spec import InputSpec
 from artisan.storage import ArtifactStore
+from artisan.storage._publication_policy import PublicationPolicy
 
 
 class AssociatedCurator(DynamicCurator):
@@ -215,3 +217,48 @@ def test_private_mapping_key_cannot_become_unrestorable_configuration() -> None:
     with pytest.raises(ValueError, match="Sensitive configuration key") as caught:
         _configuration(operation, ("runtime-value",))
     assert "runtime-value" not in str(caught.value)
+
+
+def test_exported_replacement_pointers_preserve_escaped_keys_and_list_slots(
+    unit: ExecutionUnit,
+) -> None:
+    snapshot = unit.replay_snapshot
+    assert snapshot is not None
+    payload = snapshot.model_dump(mode="json")
+    payload["operation"]["configuration"] = {
+        "path/~items": ["omit-example-value", "ordinary"],
+        "": None,
+    }
+    published = PublicationPolicy.create(["omit-example-value"]).replay(
+        json.dumps(payload)
+    )
+    snapshot = ReplaySnapshot.model_validate_json(published)
+    assert snapshot.required_replacements[0].pointer == "/path~1~0items/0"
+    assert snapshot.operation is not None
+    assert snapshot.operation.configuration == {
+        "path/~items": [None, "ordinary"],
+        "": None,
+    }
+
+    payload = snapshot.model_dump(mode="json")
+    for pointer in ("/", "/path~1~0items/00", "/path~1~0items/\u0660"):
+        payload["required_replacements"] = [{"pointer": pointer}]
+        restored = ReplaySnapshot.model_validate(payload)
+        assert restored.required_replacements[0].pointer == pointer
+    for pointer in (
+        "path~1~0items/0",
+        "/path~1~2items/0",
+        "/path~1~0items/-1",
+        "/path~1~0items/+0",
+        "/path~1~0items/²",
+        "/path~1~0items/1",
+        "/path~1~0items/2",
+        "/path~1~0items/0/name",
+        "/missing",
+    ):
+        payload["required_replacements"] = [{"pointer": pointer}]
+        with pytest.raises(
+            ValueError,
+            match="Invalid replay replacement ownership|redacted configuration value",
+        ):
+            ReplaySnapshot.model_validate(payload)
