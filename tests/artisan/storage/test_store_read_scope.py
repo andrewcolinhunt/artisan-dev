@@ -309,6 +309,34 @@ def test_read_scope_rejects_conflicting_store_binding(
         )
 
 
+def test_provenance_reuses_artifact_store_scope_and_checks_its_binding(
+    committer: RetainedCommitter,
+) -> None:
+    scope = RetainedStoreReadScope(committer)
+    store = ArtifactStore(
+        committer.delta_root,
+        fs=committer.fs,
+        files_root=committer.files_root,
+        _read_scope=scope,
+    )
+    assert store.provenance._read_scope is scope
+    assert store.provenance.load_backward_map() == {}
+
+    direct = ProvenanceStore(committer.delta_root, fs=committer.fs, _read_scope=scope)
+    assert direct.files_root == committer.files_root
+    with pytest.raises(StoreIntegrityError, match="another store binding"):
+        ProvenanceStore(
+            committer.delta_root + "-other", fs=committer.fs, _read_scope=scope
+        )
+    with pytest.raises(StoreIntegrityError, match="another managed files root"):
+        ProvenanceStore(
+            committer.delta_root + "-other",
+            fs=committer.fs,
+            files_root=committer.files_root + "-other",
+            _read_scope=scope,
+        )
+
+
 @pytest.mark.parametrize("changed", ["timestamp", "removed"])
 def test_fresh_provenance_names_require_verified_current_terminal(
     committer: RetainedCommitter, tmp_path: Path, changed: str
