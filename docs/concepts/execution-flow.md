@@ -23,8 +23,10 @@ downstream steps.
 └────────────────────┘      └────────────────────┘      └──────────────────────┘
 ```
 
-A unit can be accepted while its siblings are still running. The step’s
-published result determines which outputs downstream steps can use. See
+The diagram follows a creator. A curator worker calls `execute_curator`
+with the admitted input roles and store view. A creator unit can be accepted
+while its siblings are still running. The step’s published result determines
+which outputs downstream steps can use. See
 [Architecture Overview](architecture-overview.md#the-orchestrator-worker-split).
 
 ## Follow one generator step
@@ -56,7 +58,7 @@ the generator’s future selects the same attempt and waits for that selection.
 | --- | --- |
 | `PipelineManager.submit` | The manager captures the caller's choices and upstream references in one `CapturedStepRequest`. The queue records a pending attempt before compiling the creator. |
 | `CreatorStep.execute` | Each `UnitInputs` contains the ordered input occurrences and their artifacts. The coordinator authorizes the units, checks for reuse and reserves worker launches. |
-| `invoke_operation` in `execution/invocation.py` | Follow the calls to preprocess and postprocess here. Between them, the native router calls the author's `execute_function`. The prepared router runs tool calls. Postprocess receives the ordered return values and files alongside the original input occurrences. |
+| `invoke_operation` in `execution/invocation.py` | Follow preprocess, routing and postprocess. The router calls `execute_function` in the worker or runs a managed command. Postprocess receives collected execute files and return values alongside the original input occurrences. |
 | `RetainedCommitter.accept` | The store verifies the worker's receipt and staged files before committing a unit. |
 | `RetainedStepResults.publish_step_result` and `outputs` | The store records the selected outcomes for this step attempt. A downstream reference reads the selected members of its role after publication completes. |
 
@@ -383,7 +385,7 @@ An error's phase determines where Artisan records it:
 | Postprocess/lineage (worker) | Caught, failure staged | Same as execute failure |
 | Dispatch infrastructure | Caught in step executor | Failed step + single `error` diagnostic |
 | Commit (orchestrator) | Attempt becomes `failed` | Error plus any physical records already written |
-| Curator worker exits without a result | Attempt becomes `failed` | Step-level infrastructure diagnostics |
+| Curator worker fails before sealing a result | Attempt becomes `failed` | Step-level diagnostic. Available worker logs or incomplete staging may remain. |
 
 **Recording failures.** Before an execution is sealed, failure-recording errors
 are combined with the original error in the returned diagnostic. An error after

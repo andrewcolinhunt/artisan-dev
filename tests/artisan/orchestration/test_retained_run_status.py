@@ -141,23 +141,23 @@ def test_live_unknown_and_rollup_follow_authoritative_timestamps(
     assert terminal.started_at == first_time
 
 
-def test_names_follow_current_attempts_and_preserve_first_match_and_run_scope(
+def test_names_follow_highest_current_position_within_the_run(
     committer: RetainedCommitter,
 ) -> None:
     tracker = RetainedStepTracker(committer, "run")
-    _pending(tracker, owner="a", number=1, name="same")
-    _pending(tracker, owner="b", number=3, name="same")
-    assert resolve_retained_step_number(committer, "run", "same") == 1
-    _pending(tracker, owner="c", number=1, name="renamed")
+    _pending(tracker, owner="a", number=3, name="same")
+    _pending(tracker, owner="b", number=1, name="same")
     assert resolve_retained_step_number(committer, "run", "same") == 3
-    assert resolve_retained_step_number(committer, "run", "renamed") == 1
-    _pending(
-        RetainedStepTracker(committer, "other"), owner="d", number=1, name="other-name"
-    )
+    _pending(tracker, owner="c", number=3, name="renamed")
+    assert resolve_retained_step_number(committer, "run", "renamed") == 3
+    other = RetainedStepTracker(committer, "other")
+    _pending(other, owner="d", number=8, name="same")
+    _pending(other, owner="e", number=9, name="other-name")
+    assert resolve_retained_step_number(committer, "run", "same") == 1
     assert resolve_retained_step_number(committer, "run", "other-name") is None
     assert [step.name for step in retained_run_status(committer, "run").steps] == [
-        "renamed",
         "same",
+        "renamed",
     ]
 
 

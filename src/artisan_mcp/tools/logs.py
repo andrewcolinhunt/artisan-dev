@@ -28,7 +28,7 @@ def register(mcp: FastMCP) -> None:
     ) -> ToolResult:
         """Tail the failure logs of a failed step to read its error output.
 
-        This reads the failure log files for the first current attempt with
+        This reads the failure log files at the highest current position with
         the supplied step name. It returns up to tail_lines lines from that
         attempt's failed executions, with a truncated flag. The
         request is capped at 1,000 lines and 256 KiB. A step that did not fail

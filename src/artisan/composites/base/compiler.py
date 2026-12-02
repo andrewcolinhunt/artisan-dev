@@ -143,7 +143,7 @@ def _compile_instance(
     *,
     captured: ExecutionRecipe | None = None,
 ) -> CompiledPlan:
-    recipe = selection.snapshot(instance)
+    recipe = selection.apply_and_snapshot(instance)
     if isinstance(instance, OperationDefinition):
         _validate_creator_policy(instance, nested=bool(stack))
         return CompiledPlan(

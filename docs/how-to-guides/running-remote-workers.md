@@ -83,6 +83,12 @@ different tool environments without submitting another remote worker for each
 child. `batch_strategy.units_per_worker` groups compatible units into an ordered
 worker assignment. Each unit retains its own persistence and cache result.
 
+The Modal runner can deliver a completed unit while later units in the pack
+are still running. The controller can accept that unit's verified result then.
+Publishing the step's outputs also requires worker closure. If closure
+remains unresolved, the step fails and exposes no outputs. Previously accepted
+results retain their acceptance records.
+
 Use separate pipeline steps when an intermediate result needs an independent
 checkpoint. Use a composite when children should share an execution boundary
 and only selected outputs should be retained.

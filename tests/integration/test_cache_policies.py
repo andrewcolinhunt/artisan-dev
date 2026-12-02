@@ -20,7 +20,7 @@ from artisan.composites import CompositeContext, CompositeDefinition
 from artisan.operations.examples import DataGenerator, DataTransformer
 from artisan.orchestration import PipelineManager
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
-from artisan.schemas import InputSpec, OutputSpec
+from artisan.schemas import CSVArtifact, InputSpec, OutputSpec
 from artisan.schemas.enums import CachePolicy
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
@@ -120,7 +120,15 @@ def test_step_override_controls_whole_step_and_unit_reuse(
         else:
             assert result.disposition == StepDisposition.EXECUTED
             assert len(units) == 1
-            assert units[0] == 1
+            (datasets,) = read_current_step_outputs(
+                pipeline_store(current), generated.step_run_id
+            )
+            dataset = datasets.occurrences[units[0]].artifact
+            assert isinstance(dataset, CSVArtifact)
+            assert (dataset.original_name, dataset.extension) == (
+                "dataset_00001",
+                ".csv",
+            )
         downstream = current.run(
             DataTransformer,
             inputs={"dataset": result.output("dataset")},

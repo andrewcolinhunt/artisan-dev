@@ -42,7 +42,9 @@ The field applies to `execute_command()` and the child process used by
 `execute_as_tool=True`. Preprocess and postprocess run in the Artisan worker.
 A native `execute_function()` also runs in that worker and cannot switch Python
 through this field. Python-as-tool operations need Artisan and the operation's
-package installed in their tool environment.
+package installed in their tool environment. For a prepared native Pixi
+target, the first command argument must resolve to an executable inside that
+target's prefix. Use the executable name supplied by the environment.
 
 ## Prepare, then run
 

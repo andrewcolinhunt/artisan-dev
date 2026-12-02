@@ -76,6 +76,7 @@ from artisan.storage.core.step_history import (
     latest_steps_by_position,
     read_step_history,
     select_current_steps,
+    select_named_step,
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import create_retained_store, open_retained_store
@@ -729,7 +730,7 @@ class PipelineManager:
         completion.
 
         Args:
-            name: Step display name. Repeated names select the latest position.
+            name: Step display name. Repeated names select the highest current position.
             role: Declared output role to select.
             step_number: Optional logical position to disambiguate repeated names.
 
@@ -740,16 +741,10 @@ class PipelineManager:
             ValueError: If the named step or output role is unavailable.
         """
         rows, states = self._snapshot()
-        matching = [
-            state
-            for state in states
-            if state.step_name == name
-            and (step_number is None or state.step_number == step_number)
-        ]
-        if not matching:
+        selected = select_named_step(states, name, step_number=step_number)
+        if selected is None:
             msg = f"No current step named {name!r} with step_number={step_number!r}"
             raise ValueError(msg)
-        selected = matching[-1]
         if not dynamic_output_roles(selected.compute_options_json):
             initial = rows.filter(
                 (pl.col("step_run_id") == selected.step_run_id)

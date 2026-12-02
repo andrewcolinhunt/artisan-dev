@@ -405,10 +405,12 @@ def execute_function(self, inputs: ExecuteInput) -> dict[str, Any]:
 Override `postprocess` when the operation produces artifacts; the default returns
 `ArtifactResult(success=True)` with none.
 
-`postprocess` receives `PostprocessInput` with two sources of data:
-
-- `inputs.file_outputs` — all files found in `execute_dir` after execute ran
-- `inputs.memory_outputs` — whatever `execute` returned
+`postprocess` receives the files found in each execute directory and the
+collected returns from native Python calls. Collection also applies when
+execute runs once. For example, a return of `{"score": 7}` becomes
+`inputs.memory_outputs == {"score": [7]}`. Returning `{"score": [7]}`
+gives the same result because Artisan concatenates list values. Managed
+commands supply files and leave `inputs.memory_outputs` as `None`.
 
 Build drafts under the declared output roles, as in `ScaleData`.
 For complete external files, follow [Retain command-generated files](#retain-command-files).

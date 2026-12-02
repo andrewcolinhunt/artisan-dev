@@ -140,7 +140,7 @@ def resolve_step_number(
         fs: Filesystem for existence checks. Local if None.
 
     Returns:
-        The step number, or None when no such step exists in a supported store.
+        The highest current position with this name, or None when no step matches.
 
     Raises:
         IncompatibleStoreError: If the store manifest or schema is unsupported.

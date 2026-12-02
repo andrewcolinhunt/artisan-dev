@@ -84,6 +84,8 @@ The command validates the request and destination before reading the store and
 computing a complete report. It prints one receipt object on success. Use
 `--request -` to read the request from standard input. For a comparison, use
 `compare_runs` with a request containing `baseline`, `candidate` and `spec`.
+To export a previously inspected comparison, include the resolved
+`step_run_id` for each side.
 Add the application's trusted
 `--load-module` options when its store requires custom definitions.
 To read a remote source store or one with a custom files root, supply the same
