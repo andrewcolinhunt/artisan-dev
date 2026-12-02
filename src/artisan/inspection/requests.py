@@ -118,14 +118,14 @@ class QueryArtifactsRequest(PagedRequest):
 
 
 class StepResultRequest(QueryArtifactsRequest):
-    """Select the first matching step's accepted artifact references."""
+    """Select accepted artifact references at the highest current position with this name."""
 
     pipeline_run_id: str
     step_name: str
 
 
 class StepLogsRequest(Request):
-    """Request an explicitly bounded failure-log excerpt."""
+    """Request a bounded failure-log excerpt at the highest current position with this name."""
 
     pipeline_run_id: str
     step_name: str

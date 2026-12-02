@@ -13,6 +13,7 @@ from fixtures.composition_operations import (
     structure,
 )
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker, recorded_step
+from fixtures.retained_inspection import commit_inspection_attempt
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.composites.base.compiler import Definition
@@ -242,3 +243,57 @@ def test_local_store_alias_can_reuse_a_reference(tmp_path: Path) -> None:
         assert pipeline_store(consumer).store_identity == reference.source.store
         result = consumer.run(Transform, inputs={"structure": reference})
         assert _coordinates(consumer, result) == [12]
+
+
+def test_output_selects_highest_named_position_and_keeps_explicit_references(
+    tmp_path: Path,
+) -> None:
+    with _pipeline(tmp_path, "named-source") as pipeline:
+        pipeline._next_step = 5
+        high = pipeline.run(
+            Transform, inputs={"structure": [structure(50)]}, name="repeat"
+        )
+        pipeline._next_step = 2
+        low = pipeline.run(
+            Transform, inputs={"structure": [structure(20)]}, name="repeat"
+        )
+        assert pipeline.output("repeat", "structure") == high.output("structure")
+        assert pipeline.output("repeat", "structure", step_number=2) == low.output(
+            "structure"
+        )
+
+        pipeline._next_step = 6
+        consumer = pipeline.run(
+            Transform, inputs={"structure": pipeline.output("repeat", "structure")}
+        )
+        assert _coordinates(pipeline, consumer) == [52]
+
+        for status in ("pending", "failed"):
+            selected, _ = commit_inspection_attempt(
+                pipeline.config.delta_root,
+                committer=pipeline_store(pipeline),
+                run_id=pipeline.config.pipeline_run_id,
+                number=5,
+                name="repeat",
+                status=status,
+                outputs={"replacement": []},
+                output_types={"replacement": "csv"},
+            )
+            assert (
+                pipeline.output("repeat", "replacement").source.step_run_id == selected
+            )
+            with pytest.raises(ValueError, match="Output role"):
+                pipeline.output("repeat", "structure")
+
+        commit_inspection_attempt(
+            pipeline.config.delta_root,
+            committer=pipeline_store(pipeline),
+            run_id=pipeline.config.pipeline_run_id,
+            number=5,
+            name="renamed",
+            status="skipped",
+        )
+        assert pipeline.output("repeat", "structure") == low.output("structure")
+        with pytest.raises(ValueError, match="No current step"):
+            pipeline.output("repeat", "structure", step_number=5)
+        assert _coordinates(pipeline, high) == [51]

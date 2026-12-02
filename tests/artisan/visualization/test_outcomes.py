@@ -20,6 +20,7 @@ from artisan.errors import (
     OutcomeSelectionError,
     StoreIntegrityError,
 )
+from artisan.inspection import inspect_evidence
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas import CSVArtifact, MetricArtifact
 from artisan.schemas.orchestration.step_lifecycle import (
@@ -239,20 +240,71 @@ def test_current_retry_does_not_fall_back_to_success(tmp_path) -> None:
     assert historical.selection.step_run_id == old.step_run_id
 
 
-def test_repeated_names_need_position_but_history_uses_its_own_state(tmp_path) -> None:
+def test_repeated_names_select_highest_current_position_or_explicit_attempt(
+    tmp_path: Path,
+) -> None:
     root = tmp_path / "store"
-    old = append_metric_attempt(root, [_metric({"score": 1})])
-    append_metric_attempt(root, [], step_number=1)
-    ambiguous = OutcomeSelection(
-        pipeline_run_id="run", step_name="score", role="metrics"
+    root_path = str(root)
+    high = append_metric_attempt(root, [_metric({"score": 0.5})], step_number=5)
+    low = append_metric_attempt(root, [_metric({"score": 1})], step_number=2)
+    named = OutcomeSelection(pipeline_run_id="run", step_name="score", role="metrics")
+    positioned = named.model_copy(update={"step_number": 2})
+
+    observed = read_metric_observations(root_path, named, [["score"]])
+    assert observed.selection.step_run_id == high.step_run_id
+    assert observed.observations[0].measurements[0].value == 0.5
+    assessed = assess_outcomes(root_path, named, _spec())
+    assert assessed.selection.step_run_id == high.step_run_id
+    assert assessed.assessment_status == "fail"
+    inspection = inspect_evidence(
+        "assess_outcomes",
+        {**named.model_dump(mode="json"), "spec": _spec().model_dump(mode="json")},
+        delta_root=root_path,
+    ).model_dump()
+    assert inspection["selection"]["step_run_id"] == high.step_run_id
+    assert inspection["assessment_status"] == "fail"
+    explicit = assess_outcomes(root_path, positioned, _spec())
+    assert explicit.selection.step_run_id == low.step_run_id
+    assert explicit.assessment_status == "pass"
+
+    for status in ("pending", "failed"):
+        latest = append_metric_attempt(root, [], step_number=5, status=status)
+        current = assess_outcomes(root_path, named, _spec())
+        assert current.selection.step_run_id == latest.step_run_id
+        assert current.selection.execution_status.value == status
+        assert current.population_status == "unavailable"
+        assert current.observation_count is None
+        assert current.observations == []
+
+    append_metric_attempt(
+        root, [], step_number=5, step_name="renamed", status="pending"
     )
-    with pytest.raises(OutcomeSelectionError, match="ambiguous"):
-        assess_outcomes(str(root), ambiguous, _spec())
-    append_metric_attempt(root, [], step_name="renamed", status="failed")
-    assert assess_outcomes(str(root), old, _spec()).selection.step_name == "score"
-    mismatch = old.model_copy(update={"step_number": 1})
-    with pytest.raises(OutcomeSelectionError, match="No attempt"):
-        assess_outcomes(str(root), mismatch, _spec())
+    assert (
+        assess_outcomes(root_path, named, _spec()).selection.step_run_id
+        == low.step_run_id
+    )
+    historical = assess_outcomes(root_path, high, _spec())
+    assert historical.selection.step_run_id == high.step_run_id
+    assert historical.observations[0].checks[0].value == 0.5
+    for selector in (
+        {"step_number": 2},
+        {"pipeline_run_id": "another"},
+        {"step_name": "renamed"},
+    ):
+        mismatch = high.model_copy(update=selector)
+        with pytest.raises(OutcomeSelectionError, match="No attempt"):
+            assess_outcomes(root_path, mismatch, _spec())
+
+
+def test_named_metric_selection_does_not_search_older_positions_for_a_role(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "store"
+    low = append_metric_attempt(root, [_metric({"score": 1})], step_number=2)
+    append_metric_attempt(root, [_metric({"score": 2})], step_number=5, role="other")
+    named = low.model_copy(update={"step_number": None, "step_run_id": None})
+    with pytest.raises(OutcomeSelectionError, match="no such output role"):
+        read_metric_observations(str(root), named, [["score"]])
 
 
 def test_cached_membership_keeps_current_and_origin_distinct(tmp_path) -> None:
