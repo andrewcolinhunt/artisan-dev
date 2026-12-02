@@ -22,8 +22,11 @@ from artisan.storage.io.terminal_plan import selected_terminal_plan
 
 
 @dataclass(frozen=True)
-class CurrentStepOutputs:
-    """One frozen current attempt and its ordered accepted output occurrences."""
+class StepAttemptOutputs:
+    """An exact bound attempt and its ordered accepted output occurrences.
+
+    A later retry may supersede this attempt at its logical step position.
+    """
 
     state: StepState
     outputs: tuple[AcceptedRole, ...]
@@ -32,17 +35,17 @@ class CurrentStepOutputs:
 def read_current_step_outputs(
     committer: RetainedCommitter, step_run_id: str
 ) -> tuple[AcceptedRole, ...]:
-    """Read one terminal attempt without recovering or substituting another one."""
+    """Read ordered outputs bound to the supplied exact terminal attempt."""
     with committer._read_snapshot() as read:
         return read_exact_step_outputs(read, step_run_id).outputs
 
 
 def read_exact_step_outputs(
     read: RetainedReadSnapshot, step_run_id: str
-) -> CurrentStepOutputs:
+) -> StepAttemptOutputs:
     """Read the exact producer and its ordered membership under the caller's proof."""
     state = read_step_attempt(read, step_run_id).state
-    return CurrentStepOutputs(state, _read_terminal_outputs(read, state))
+    return StepAttemptOutputs(state, _read_terminal_outputs(read, state))
 
 
 def _read_terminal_outputs(
@@ -73,7 +76,7 @@ def read_source_run_outputs(
     pipeline_run_id: str,
     step_number: int,
     include_prior_steps: bool = False,
-) -> tuple[CurrentStepOutputs, ...]:
+) -> tuple[StepAttemptOutputs, ...]:
     """Freeze latest attempts at an explicit run boundary, then read exact plans."""
     if not pipeline_run_id.strip() or step_number < 0:
         msg = "Source selection needs an explicit run and nonnegative step number"
@@ -93,7 +96,7 @@ def read_source_run_outputs(
         for state in selected:
             _require_terminal(state)
         return tuple(
-            CurrentStepOutputs(state, _read_terminal_outputs(read, state))
+            StepAttemptOutputs(state, _read_terminal_outputs(read, state))
             for state in selected
         )
 

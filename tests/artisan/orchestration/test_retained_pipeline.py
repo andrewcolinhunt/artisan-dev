@@ -37,7 +37,7 @@ from artisan.operations.examples.wait_tool import WaitTool
 from artisan.orchestration import _creator_step as creator_module
 from artisan.orchestration import _curator_step as curator_module
 from artisan.orchestration.engine.current_outputs import (
-    CurrentStepOutputs,
+    StepAttemptOutputs,
     read_current_step_outputs,
     read_exact_step_outputs,
 )
@@ -559,7 +559,7 @@ def test_optional_empty_output_does_not_stop_until_exact_consumer_resolution(
         assert pipeline.run(DynamicCurator).status == StepStatus.SUCCEEDED
         calls = []
 
-        def resolve(read: RetainedReadSnapshot, step_run_id: str) -> CurrentStepOutputs:
+        def resolve(read: RetainedReadSnapshot, step_run_id: str) -> StepAttemptOutputs:
             calls.append(step_run_id)
             return read_exact_step_outputs(read, step_run_id)
 

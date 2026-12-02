@@ -9,7 +9,7 @@ from typing import cast
 from artisan.errors import StoreIntegrityError
 from artisan.execution.inputs._validation import is_hex_id
 from artisan.orchestration.engine.current_outputs import (
-    CurrentStepOutputs,
+    StepAttemptOutputs,
     read_exact_step_outputs,
 )
 from artisan.schemas.artifact.base import Artifact
@@ -305,7 +305,7 @@ def _resolve_roles(
     input_specs: Mapping[str, InputSpec] | None,
 ) -> dict[str, tuple[ResolvedMember, ...]]:
     roles: dict[str, tuple[ResolvedMember, ...]] = {}
-    outputs: dict[str, CurrentStepOutputs] = {}
+    outputs: dict[str, StepAttemptOutputs] = {}
     for group in groups:
         members: list[ResolvedMember] = []
         for member in group.members:
@@ -328,7 +328,7 @@ def _resolve_roles(
 
 def _output_members(
     reference: OutputReference,
-    selected: CurrentStepOutputs,
+    selected: StepAttemptOutputs,
     input_spec: InputSpec | None = None,
 ) -> tuple[AcceptedArtifact, ...]:
     for group in selected.outputs:
