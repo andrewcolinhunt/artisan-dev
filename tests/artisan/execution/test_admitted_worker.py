@@ -342,11 +342,11 @@ def test_registered_extension_carrier_preserves_identity_through_localization(
         store.get_artifact(destination_id)
 
     source.write_bytes(content)
-    locations = pl.concat(
-        [
-            store.prepare_artifact_location_entry(destination_id, str(source)),
-            store.prepare_artifact_location_entry(destination_id, managed_uri),
-        ]
+    locations = pl.DataFrame(
+        {
+            "artifact_id": [destination_id, destination_id],
+            "uri": [str(source), managed_uri],
+        }
     )
     rows = pl.DataFrame([destination_row], schema=extension_artifact.POLARS_SCHEMA)
     with pytest.raises(ArtifactIntegrityError, match="failed integrity"):

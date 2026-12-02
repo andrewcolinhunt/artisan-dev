@@ -744,37 +744,3 @@ class ArtifactStore:
                     names[row["artifact_id"]] = name
 
         return names
-
-    def prepare_artifact_index_entry(
-        self, artifact_id: str, artifact_type: str, step_number: int
-    ) -> pl.DataFrame:
-        """Build a single-row DataFrame for the artifact_index.
-
-        Args:
-            artifact_id: Content-addressed artifact identifier.
-            artifact_type: Artifact type string (e.g. ``"csv"``).
-            step_number: Pipeline step that produced this artifact.
-
-        Returns:
-            Single-row DataFrame matching the artifact_index schema,
-            ready for ``StagingManager.stage_orchestrator_dataframe``.
-        """
-
-        data = {
-            "artifact_id": [artifact_id],
-            "artifact_type": [artifact_type],
-            "origin_step_number": [step_number],
-            "metadata": ["{}"],
-        }
-        return pl.DataFrame(data, schema=get_schema(TablePath.ARTIFACT_INDEX))
-
-    def prepare_artifact_location_entry(
-        self,
-        artifact_id: str,
-        uri: str,
-    ) -> pl.DataFrame:
-        """Build one ownerless global artifact-location row."""
-        return pl.DataFrame(
-            {"artifact_id": [artifact_id], "uri": [uri]},
-            schema=get_schema(TablePath.ARTIFACT_LOCATIONS),
-        )

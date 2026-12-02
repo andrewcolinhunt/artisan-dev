@@ -25,24 +25,11 @@ def _store(committer: RetainedCommitter) -> ArtifactStore:
     )
 
 
-def test_prepare_entries_and_explicit_binding(
-    backend_committer: RetainedCommitter,
-) -> None:
+def test_explicit_binding(backend_committer: RetainedCommitter) -> None:
     store = _store(backend_committer)
     assert store.base_path == backend_committer.delta_root
     assert store.files_root == backend_committer.files_root
     assert store.filesystem is backend_committer.fs
-    row = store.prepare_artifact_index_entry("a" * 32, "metric", 1)
-    assert row.to_dicts() == [
-        {
-            "artifact_id": "a" * 32,
-            "artifact_type": "metric",
-            "origin_step_number": 1,
-            "metadata": "{}",
-        }
-    ]
-    location = store.prepare_artifact_location_entry("a" * 32, "memory://payload")
-    assert location.to_dicts() == [{"artifact_id": "a" * 32, "uri": "memory://payload"}]
 
 
 def test_hydrates_typed_inline_artifacts_and_id_only_models(
