@@ -367,6 +367,29 @@ class CommandSupervisor:
             self._failed |= self._snapshot.get("state") not in {"closed", "unknown"}
             self.connection.close()
 
+    def _observe_deadline(self, observed_at: float) -> None:
+        if (
+            self.deadline is not None
+            and observed_at >= self.deadline
+            and self._snapshot.get("state") != "closed"
+        ):
+            self._terminal_unknown = True
+
+    def _report_state(self) -> Literal["pending", "closed", "unknown"]:
+        state = self._snapshot.get("state")
+        if state == "pending":
+            return "pending"
+        if state == "closed" and not (
+            self._cancelled and self._snapshot.get("external")
+        ):
+            return "closed"
+        return "unknown"
+
+    def _consume_report(self, report: dict[str, Any]) -> None:
+        self._observe_deadline(time.monotonic())
+        self._snapshot = report
+        self._terminal_unknown |= self._report_state() == "unknown"
+
     def _read_available(self) -> None:
         """Drain bounded reports without discarding proof buffered before EOF."""
         try:
@@ -375,13 +398,7 @@ class CommandSupervisor:
                     break
                 response = self.channel.read()
                 if response is not None:
-                    if (
-                        self.deadline is not None
-                        and time.monotonic() >= self.deadline
-                        and self._snapshot.get("state") != "closed"
-                    ):
-                        self._terminal_unknown = True
-                    self._snapshot = response
+                    self._consume_report(response)
         except (OSError, EOFError, ValueError):
             if self._snapshot.get("state") not in {"closed", "unknown"}:
                 self._failed = True
@@ -407,27 +424,13 @@ class CommandSupervisor:
     def poll(self) -> OwnershipOutcome:
         """Read bounded current evidence without waiting for process termination."""
         with self._lock:
-            if (
-                self.deadline is not None
-                and time.monotonic() >= self.deadline
-                and self._snapshot.get("state") != "closed"
-            ):
-                self._terminal_unknown = True
+            self._observe_deadline(time.monotonic())
             if not self._finishing:
                 self._send("status")
             self._read_available()
-            state = self._snapshot.get("state", "unknown")
-            if self._failed or (
-                self.deadline is not None
-                and time.monotonic() >= self.deadline
-                and state != "closed"
-            ):
-                state = "unknown"
-            if state == "closed" and self._cancelled and self._snapshot.get("external"):
-                state = "unknown"
-            if state not in {"pending", "closed", "unknown"}:
-                state = "unknown"
-            self._terminal_unknown |= state == "unknown"
+            self._observe_deadline(time.monotonic())
+            state = self._report_state()
+            self._terminal_unknown |= self._failed or state == "unknown"
             if self._terminal_unknown:
                 state = "unknown"
             return OwnershipOutcome(
@@ -621,7 +624,8 @@ class _Invocation:
                     response = self.connection.request(
                         "check", expires_at=self.deadline
                     )
-                self.uncertain |= response.get("state") != "closed"
+                scope_closed = response.get("state") == "closed"
+                self.uncertain |= not scope_closed
                 if not self.uncertain:
                     self.closed = True
                     self.connection.notify("completed", expires_at=self.deadline)
@@ -1001,11 +1005,9 @@ class ManagedCommand:
                             on_line(line + "\n")
                     if not data:
                         selector.unregister(key.fd)
-                if (
-                    self.state == "closed"
-                    and selector.get_map()
-                    and not selector.select(0)
-                ):
+                exit_observed = self.state == "closed"
+                output_pending = bool(selector.get_map())
+                if exit_observed and output_pending and not selector.select(0):
                     # After proven group closure, buffered output remains readable
                     # through EOF. EAGAIN instead proves an out-of-scope writer.
                     raise CommandOwnershipError(_UNKNOWN)

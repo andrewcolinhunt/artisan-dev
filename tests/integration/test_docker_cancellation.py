@@ -61,7 +61,7 @@ class DockerWork:
         )
 
     def launch(self) -> ManagedCommand:
-        wrapped = self.environment.wrap_command(["sh", "-c", _TREE])
+        wrapped, create = self.environment.prepare_container_argv(["sh", "-c", _TREE])
         self.command = ManagedCommand(
             self.owner.attachment,
             wrapped,
@@ -69,7 +69,7 @@ class DockerWork:
             None,
             merged=False,
             external=True,
-            docker_create=self.environment._managed_container_command(wrapped),
+            docker_create=create,
         )
         deadline = time.monotonic() + 10
         marker = self.root / "identity"
@@ -232,7 +232,9 @@ def test_docker_removed_identity_rejects_delayed_start(
     identity = None
     try:
         environment = DockerCommandProbe(image=docker_image)
-        wrapped = environment.wrap_command(["sh", "-c", "echo should-not-start"])
+        wrapped, create = environment.prepare_container_argv(
+            ["sh", "-c", "echo should-not-start"]
+        )
         env = _docker_environment()
         env["PATH"] = f"{wrapper}{os.pathsep}{env['PATH']}"
         command = ManagedCommand(
@@ -242,7 +244,7 @@ def test_docker_removed_identity_rejects_delayed_start(
             None,
             merged=False,
             external=True,
-            docker_create=environment._managed_container_command(wrapped),
+            docker_create=create,
         )
         deadline = time.monotonic() + 10
         while not waiting_file.exists() and time.monotonic() < deadline:

@@ -78,7 +78,7 @@ def _worker(
         runtime,
         sandbox,
         {"PROBE_LITERAL": LITERAL, "PROBE_CREDENTIAL": "synthetic-selected"},
-        witness=WitnessInvocation(witness, sandbox / "command-status"),
+        witness=WitnessInvocation(witness, sandbox / "command-runtime" / "exits"),
     )
     os.environ.update(
         PYTHONPATH="/worker-only/python", LD_LIBRARY_PATH="/worker-only/libraries"

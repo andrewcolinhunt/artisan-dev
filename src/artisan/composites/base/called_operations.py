@@ -7,12 +7,13 @@ import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, cast
+from typing import cast
 
 from pydantic import BaseModel
 from pydantic_core import to_jsonable_python
 
 from artisan.composites.base.snapshots import (
+    _creator_execution_contract,
     input_contracts,
     output_contracts,
     parameter_class,
@@ -22,10 +23,8 @@ from artisan.schemas.composites.plan import (
     CalledOperationContract,
     ConstantArtifact,
     DefinitionIdentity,
-    ExecutionContract,
     InvocationPolicy,
     RoleBinding,
-    ToolContract,
 )
 from artisan.schemas.enums import GroupByStrategy
 from artisan.schemas.execution.batch_strategy import BatchStrategy
@@ -89,14 +88,12 @@ def _capture(key: str, item: object) -> CapturedCalledOperation:
         raise ValueError(msg)
     tool = cast(ToolSpec | None, _default(definition, "tool"))
     environment = cast(Environment | None, _default(definition, "environment"))
-    mode: Literal["native", "command", "python_adapter"] = (
-        "python_adapter"
-        if definition.execute_as_tool
-        else "command"
-        if definition.declares_command_execute()
-        else "native"
+    execution = _creator_execution_contract(
+        execute_as_tool=definition.execute_as_tool,
+        is_command=definition.declares_command_execute,
+        tool=tool,
     )
-    if mode == "native" and environment is not None:
+    if execution.mode == "native" and environment is not None:
         msg = "Native operations use their caller's Python environment"
         raise ValueError(msg)
     fixed, defaults, schema = _parameters(definition, item.params)
@@ -111,10 +108,7 @@ def _capture(key: str, item: object) -> CapturedCalledOperation:
             module=definition.__module__,
             qualname=definition.__qualname__,
         ),
-        execution=ExecutionContract(
-            mode=mode,
-            tool=None if tool is None else ToolContract(**tool.model_dump()),
-        ),
+        execution=execution,
         inputs=input_contracts(definition),
         outputs=output_contracts(definition),
         policy=InvocationPolicy(

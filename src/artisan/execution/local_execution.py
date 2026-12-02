@@ -14,6 +14,7 @@ from artisan.composites.base.compiled import CompiledPlan
 from artisan.execution.composition import (
     CreatorPartitionInvoker,
     ExecuteAdapter,
+    _admit_boundary,
     execute_local_plan,
     validate_local_inputs,
 )
@@ -88,20 +89,10 @@ def execute_local_call(
     _validate_local_carriers(inventory)
     selected = select_external_files(inventory, external_files or {})
     bind_external_files(inventory, selected)
-    boundary = {
-        OccurrenceAddress(invocation_id=identity, role=role, index=index): artifact
-        for role, values in inputs.items()
-        for index, artifact in enumerate(values)
-    }
-    graph = OccurrenceGraph(boundary_invocation=identity)
-    for role, values in inputs.items():
-        graph.declare_input_role(role)
-        for artifact in values:
-            graph.add_input(role, artifact)
-    for address, artifact in captured.items():
-        graph.add_context_input(address, artifact)
-    graph.validate_boundary_context(context)
-    references = _materialization_references(context, {**boundary, **captured})
+    admitted = _admit_boundary(
+        inputs, captured, invocation_id=identity, context=context
+    )
+    references = _materialization_references(context, admitted.graph)
     if root is None and _requires_files(plan, inputs, references):
         msg = "Operation commands or materialization require work_dir"
         raise ValueError(msg)
@@ -114,12 +105,9 @@ def execute_local_call(
     )
     execution = execute_local_plan(
         plan,
-        inputs,
+        admitted,
         invoke_creator_partition,
-        invocation_id=identity,
         execute_adapter=adapter,
-        context_artifacts=captured,
-        frozen_context=context,
         step_number=step_number,
     )
     return execution.result
@@ -229,15 +217,16 @@ def _clone_external_artifacts(
 
 def _materialization_references(
     context: FrozenBoundaryContext,
-    inventory: Mapping[OccurrenceAddress, Artifact],
+    graph: OccurrenceGraph,
 ) -> dict[str, dict[str, Artifact]]:
+    nodes = graph.nodes
     references = {}
     for capture in context.references:
-        source = inventory[capture.source]
+        source = nodes[capture.source].artifact
         assert source.artifact_id is not None
         members = {}
         for address in capture.members:
-            artifact = inventory[address]
+            artifact = nodes[address].artifact
             assert artifact.artifact_id is not None
             members[artifact.artifact_id] = artifact
         references[source.artifact_id] = members

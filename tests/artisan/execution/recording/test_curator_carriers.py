@@ -121,13 +121,13 @@ def test_stream_captures_temporary_files_before_iterator_advance(
             step_number=admission.record.step_number,
             step_run_id=admission.record.step_run_id,
             execution_spec_id=admission.digest,
-            replay_snapshot=ReplaySnapshot.unavailable("carrier-fixture"),
         ),
         WorkerConfig(
             delta_root=committer.delta_root,
             files_root=committer.files_root,
             staging_root=coordinator.staging.staging_dir,
         ),
+        replay_snapshot=ReplaySnapshot.unavailable("carrier-fixture"),
         curator_view=CuratorView(committer, admission.view),
     )
     assert staged.success is not fail, staged.error

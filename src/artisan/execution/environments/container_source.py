@@ -9,17 +9,17 @@ import tarfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from artisan.execution.environments.native import (
-    _build_wheels,
-    _capture_build_source,
-    _verify_current_source,
+from artisan.execution.environments import _wheel_builder
+from artisan.execution.environments.pixi import (
     native_platform,
+    pixi_executable,
+    pixi_version,
 )
-from artisan.execution.environments.pixi import pixi_executable, pixi_version
 from artisan.execution.environments.source import (
     CapturedEnvironment,
     read_environment_inputs,
 )
+from artisan.execution.environments.source_membership import verify_current_source
 from artisan.schemas.execution.prepared_environment import (
     NATIVE_BINDING_FILENAME,
     NATIVE_PENDING_FILENAME,
@@ -51,21 +51,19 @@ def capture_container_inputs(
     pixi_version()
     selected_platform = native_platform()
     inputs = read_environment_inputs(declaration, platform=selected_platform)
-    build_source = _capture_build_source(
+    build_source = _wheel_builder.capture_build_source(
         inputs, cache_root=cache_root, selected_platform=selected_platform
     )
     captured = build_source.captured
     workspace = context / "workspace"
     captured.write(workspace)
-    wheels, paths = _build_wheels(
-        captured, workspace, build_source.selections, build_source.builder
-    )
+    wheels, paths = _wheel_builder.build_wheels(build_source, workspace)
     pixi = Path(pixi_executable())
     shutil.copyfile(pixi, context / "pixi")
     (context / "pixi").chmod(0o755)
     with pixi.open("rb") as stream:
         pixi_digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    _verify_current_source(declaration, captured.source, selected_platform)
+    verify_current_source(declaration, captured.source, selected_platform)
     return ContainerBuildInputs(
         captured, wheels, paths, build_source.builder, pixi_digest
     )
@@ -75,7 +73,7 @@ def verify_container_source(
     declaration: Environment, expected: EnvironmentSource, platform: str | None = None
 ) -> None:
     """Check canonical source bytes and membership without building or installing."""
-    _verify_current_source(declaration, expected, platform or native_platform())
+    verify_current_source(declaration, expected, platform or native_platform())
 
 
 def write_container_payload(

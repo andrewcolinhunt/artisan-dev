@@ -91,7 +91,6 @@ def _run(
             step_number=admission.record.step_number,
             step_run_id=admission.record.step_run_id,
             execution_spec_id=admission.digest,
-            replay_snapshot=ReplaySnapshot.unavailable("synthetic-file-ingestion"),
         ),
         WorkerConfig(
             delta_root=committer.delta_root,
@@ -99,6 +98,7 @@ def _run(
             staging_root=coordinator.staging.staging_dir,
             storage=storage,
         ),
+        replay_snapshot=ReplaySnapshot.unavailable("synthetic-file-ingestion"),
         curator_view=view,
         read_recorder=recorder,
     )

@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import sys
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
-from uuid import uuid4
 
 from pydantic import BaseModel
 
@@ -34,6 +33,7 @@ from artisan.execution.runtime_compatibility import verify_runtime_compatibility
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.execution.called_operations import ConfiguredCallScope
 from artisan.utils.command_supervisor import configured_call_context
+from artisan.utils.external_tools import _ContainerCommandEnvironment
 
 _current: ContextVar[ConfiguredCallScope | None] = ContextVar(
     "configured_calls", default=None
@@ -45,29 +45,43 @@ class ConfiguredCommandEnvironment:
     """Add an inert handoff to an existing managed command environment."""
 
     environment: CommandEnvironment
-    payload: dict[str, Any]
+    scope: ConfiguredCallScope
     scratch: Path
-    _configured_calls: dict[str, Any] = field(default_factory=dict, init=False)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.environment, name)
 
-    def wrap_command(self, command: list[str], cwd: str | None = None) -> list[str]:
+    def write_call_handoff(self) -> dict[str, Any]:
+        """Write this launch's private scope and return its supervisor reference."""
         root = self.scratch
         root.mkdir(parents=True, exist_ok=True)
-        path = root / f"configured-calls-{uuid4().hex}.json"
-        data = json.dumps(self.payload, sort_keys=True, separators=(",", ":")).encode()
-        with path.open("xb") as stream:
-            os.fchmod(stream.fileno(), 0o600)
+        data = json.dumps(
+            self.scope.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
+        ).encode()
+        with NamedTemporaryFile(
+            dir=root,
+            prefix="configured-calls-",
+            suffix=".json",
+            delete=False,
+        ) as stream:
             stream.write(data)
-        self._configured_calls.update(
-            {
-                "path": str(path.absolute()),
-                "sha256": hashlib.sha256(data).hexdigest(),
-                "size": len(data),
-            }
-        )
+            path = Path(stream.name).absolute()
+        return {
+            "path": str(path),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "size": len(data),
+        }
+
+    def wrap_command(self, command: list[str], cwd: str | None = None) -> list[str]:
         return self.environment.wrap_command(command, cwd)
+
+    def prepare_container_argv(
+        self, command: list[str], cwd: str | None
+    ) -> tuple[list[str], list[str] | None]:
+        """Preserve exact Docker ownership through the configured wrapper."""
+        if isinstance(self.environment, _ContainerCommandEnvironment):
+            return self.environment.prepare_container_argv(command, cwd)
+        return self.wrap_command(command, cwd), None
 
     def prepare_env(self) -> dict[str, str]:
         return self.environment.prepare_env()
@@ -177,5 +191,5 @@ def configured_router(scope: ConfiguredCallScope, key: str) -> PreparedExecuteRo
         runtime_env=scope.runtime_env,
         witness=scope.witness,
         gpu=scope.gpu,
-        call_context=child.model_dump(mode="json"),
+        command_scope=child,
     )

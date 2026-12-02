@@ -16,7 +16,7 @@ import sys
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from artisan.errors import ArtisanError, ErrorCode
 from artisan.utils.command_supervisor import (
@@ -287,28 +287,18 @@ def run_command(
         observer = command_observer.get() or scope_command_observer()
         if observer is not None:
             observer.prepare(environment, cmd, sensitive_values)
-        wrapped = environment.wrap_command(cmd, cwd)
-        managed_container = getattr(environment, "_managed_container_command", None)
-        docker_create = (
-            managed_container(wrapped) if managed_container is not None else None
-        )
-        env = environment.prepare_env()
+        launch = _prepare_command_launch(environment, cmd, cwd)
         observation = _CommandObservation(
-            environment, cmd, wrapped, cwd, sensitive_values
+            environment, cmd, launch.argv, cwd, sensitive_values
         )
         result = _run_managed(
             attachment,
-            wrapped,
+            launch,
             cwd,
             log_path,
             log_mode,
-            dict(os.environ if env is None else env),
             observation,
             streaming=stream_output,
-            external=getattr(environment, "cancellation_scope", "external")
-            != "process_group",
-            docker_create=docker_create,
-            call_context=getattr(environment, "_configured_calls", None),
         )
         if result.returncode != 0:
             attempt = observation.attempt
@@ -324,19 +314,59 @@ def run_command(
         return result
 
 
+@runtime_checkable
+class _ConfiguredCallHandoff(Protocol):
+    def write_call_handoff(self) -> dict[str, Any]: ...
+
+
+@runtime_checkable
+class _ContainerCommandEnvironment(Protocol):
+    def prepare_container_argv(
+        self, command: list[str], cwd: str | None
+    ) -> tuple[list[str], list[str] | None]: ...
+
+
+@dataclass(frozen=True)
+class _PreparedCommandLaunch:
+    argv: list[str]
+    env: dict[str, str]
+    external: bool
+    docker_create: list[str] | None
+    call_context: dict[str, Any] | None
+
+
+def _prepare_command_launch(
+    environment: Any, cmd: list[str], cwd: str | None
+) -> _PreparedCommandLaunch:
+    call_context = (
+        environment.write_call_handoff()
+        if isinstance(environment, _ConfiguredCallHandoff)
+        else None
+    )
+    if isinstance(environment, _ContainerCommandEnvironment):
+        argv, docker_create = environment.prepare_container_argv(cmd, cwd)
+    else:
+        argv, docker_create = environment.wrap_command(cmd, cwd), None
+    env = environment.prepare_env()
+    return _PreparedCommandLaunch(
+        argv=argv,
+        env=dict(os.environ if env is None else env),
+        external=getattr(environment, "cancellation_scope", "external")
+        != "process_group",
+        docker_create=docker_create,
+        call_context=call_context,
+    )
+
+
 def _run_managed(
     attachment: dict[str, str],
-    argv: list[str],
+    launch: _PreparedCommandLaunch,
     cwd: str | None,
     log_path: str | None,
     log_mode: Literal["w", "a"],
-    env: dict[str, str],
     observation: _CommandObservation,
     *,
     streaming: bool,
-    external: bool,
-    docker_create: list[str] | None = None,
-    call_context: dict[str, Any] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Drain worker-owned pipes while the dedicated owner retains command identity."""
     from contextlib import nullcontext
@@ -347,13 +377,13 @@ def _run_managed(
         try:
             command = ManagedCommand(
                 attachment,
-                argv,
-                env,
+                launch.argv,
+                launch.env,
                 cwd,
                 merged=streaming,
-                external=external,
-                docker_create=docker_create,
-                call_context=call_context,
+                external=launch.external,
+                docker_create=launch.docker_create,
+                call_context=launch.call_context,
             )
             attempt.launch_seconds = command.launch_seconds
         except BaseException:
@@ -387,4 +417,4 @@ def _run_managed(
     if log_path and not streaming:
         with open(log_path, log_mode) as handle:
             handle.write(stdout)
-    return subprocess.CompletedProcess(argv, command.returncode, stdout, stderr)
+    return subprocess.CompletedProcess(launch.argv, command.returncode, stdout, stderr)

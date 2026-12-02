@@ -31,10 +31,9 @@ from artisan.execution.recording.recorder import (
     execution_is_sealed,
     record_execution_failure,
 )
-from artisan.execution.recording.replay_snapshot import replay_recording_fields
+from artisan.execution.recording.replay_snapshot import ReplayRecordingFields
 from artisan.execution.recording.stream_recorder import StreamRecorder
-from artisan.schemas.execution.curator_cache import CURATOR_CACHE_PROOF_KEY
-from artisan.schemas.execution.curator_carriers import CURATOR_CARRIER_INVENTORY_KEY
+from artisan.execution.utils import validate_curator_metadata
 from artisan.schemas.execution.curator_result import (
     ArtifactEmission,
     ArtifactResult,
@@ -47,21 +46,10 @@ from artisan.utils.json import artisan_json_default
 from artisan.utils.traceback import format_error
 
 logger = logging.getLogger(__name__)
-_RESERVED_METADATA = {
-    "timings",
-    "skip_reason",
-    "status",
-    "cancelled",
-    "skipped",
-    CURATOR_CACHE_PROOF_KEY,
-    CURATOR_CARRIER_INVENTORY_KEY,
-}
 
 
 def _snapshot_metadata(result: ArtifactStreamResult) -> dict[str, Any]:
-    if _RESERVED_METADATA.intersection(result.metadata):
-        msg = "Curator metadata uses reserved framework keys"
-        raise ValueError(msg)
+    validate_curator_metadata(result.metadata)
     return cast(
         dict[str, Any],
         json.loads(
@@ -147,6 +135,7 @@ def handle_artifact_stream(
     user_overrides: dict[str, Any] | None,
     failure_logs_root: str | None,
     *,
+    replay: ReplayRecordingFields,
     read_recorder: CuratorReadRecorder | None = None,
 ) -> StagingResult:
     """Consume and seal one complete stream, containing every failure fallback."""
@@ -193,7 +182,7 @@ def handle_artifact_stream(
         timings["record"] = round(time.perf_counter() - record_start, 4)
         timings["total"] = round(time.perf_counter() - total_start, 4)
         _write_execution_record(
-            **replay_recording_fields(),
+            **replay,
             command_recording=command_snapshot(),
             execution_run_id=context.execution_run_id,
             execution_spec_id=context.execution_spec_id,
@@ -242,7 +231,7 @@ def handle_artifact_stream(
                 error += f" | Stream staging close failed: {format_error(cleanup)}"
             try:
                 failure = record_execution_failure(
-                    **replay_recording_fields(),
+                    **replay,
                     command_recording=command_snapshot(),
                     execution_context=context,
                     error=error,

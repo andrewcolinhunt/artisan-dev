@@ -399,28 +399,68 @@ class PreparedLocalBindings:
         step_number: int | None = None,
     ) -> PreparedExecuteRouter:
         """Route one operation and carry configured calls into its actual process."""
-        router = self._adapter(
-            operation,
-            path,
-            runtime_env=runtime_env,
-            input_files=input_files,
-            external_files=external_files,
-        )
-        if self.called_operations:
-            target = next(
-                (item.target for item in self.tools if item.call_path == path),
-                self.worker,
-            )
-            if not isinstance(target, (PreparedNativeEnvironment, ObservedWorker)):
+        target: (
+            PreparedNativeEnvironment
+            | PreparedOCIEnvironment
+            | PreparedSIFEnvironment
+            | ObservedWorker
+        ) = self.worker
+        if operation.is_command_op():
+            matches = [item.target for item in self.tools if item.call_path == path]
+            if not matches:
+                msg = "Command has no admitted prepared target"
+                raise ValueError(msg)
+            target = matches[0]
+        if not isinstance(target, (PreparedNativeEnvironment, ObservedWorker)):
+            if self.called_operations:
                 msg = "Configured calls require native command targets"
                 raise ValueError(msg)
-            router.native_call_context = self._call_scope(
+            runtime = self.container_runtime
+            assert runtime is not None
+            return PreparedExecuteRouter(
+                None,
+                pixi=self.pixi,
+                system_env=self.system_env,
+                runtime_env=runtime_env,
+                sensitive_values=self.diagnostic_sensitive_values,
+                gpu=self.native_gpu,
+                command_environment=lambda sandbox,
+                witness: PreparedContainerCommandEnvironment(
+                    target,
+                    runtime,
+                    sandbox,
+                    runtime_env,
+                    input_files,
+                    witness,
+                    external_files,
+                ),
+                witness=self.command_witness,
+            )
+        local = (
+            LocalSoftware(self.cache_root, self.pixi, self.system_env, runtime_env)
+            if self.cache_root is not None
+            else None
+        )
+        native_scope = command_scope = None
+        if self.called_operations:
+            native_scope = self._call_scope(
                 self.worker, runtime_env, step_number=step_number
-            ).model_dump(mode="json")
-            router.call_context = self._call_scope(
+            )
+            command_scope = self._call_scope(
                 target, runtime_env, step_number=step_number
-            ).model_dump(mode="json")
-        return router
+            )
+        return native_router(
+            target,
+            pixi=self.pixi,
+            system_env=self.system_env,
+            runtime_env=runtime_env,
+            witness=self.command_witness,
+            sensitive_values=self.diagnostic_sensitive_values,
+            gpu=self.native_gpu,
+            local_software=local,
+            native_scope=native_scope,
+            command_scope=command_scope,
+        )
 
     def _call_scope(
         self,
@@ -443,66 +483,6 @@ class PreparedLocalBindings:
             gpu=self.native_gpu,
             runtime_env=dict(runtime_env),
             step_number=step_number,
-        )
-
-    def _adapter(
-        self,
-        operation: OperationDefinition,
-        path: tuple[str, ...],
-        *,
-        runtime_env: Mapping[str, str],
-        input_files: tuple[Path, ...] = (),
-        external_files: tuple[PreparedExternalFiles, ...] = (),
-    ) -> PreparedExecuteRouter:
-        """Select the admitted call binding without rereading environment defaults."""
-        target: (
-            PreparedNativeEnvironment
-            | PreparedOCIEnvironment
-            | PreparedSIFEnvironment
-            | ObservedWorker
-        ) = self.worker
-        if operation.is_command_op():
-            matches = [item.target for item in self.tools if item.call_path == path]
-            if not matches:
-                msg = "Command has no admitted prepared target"
-                raise ValueError(msg)
-            target = matches[0]
-        local = (
-            LocalSoftware(self.cache_root, self.pixi, self.system_env, runtime_env)
-            if self.cache_root is not None
-            else None
-        )
-        if not isinstance(target, (PreparedNativeEnvironment, ObservedWorker)):
-            runtime = self.container_runtime
-            assert runtime is not None
-            return PreparedExecuteRouter(
-                None,
-                pixi=self.pixi,
-                system_env=self.system_env,
-                runtime_env=runtime_env,
-                sensitive_values=self.diagnostic_sensitive_values,
-                gpu=self.native_gpu,
-                command_environment=lambda sandbox,
-                witness: PreparedContainerCommandEnvironment(
-                    target,
-                    runtime,
-                    sandbox,
-                    runtime_env,
-                    input_files,
-                    witness,
-                    external_files,
-                ),
-                witness=self.command_witness,
-            )
-        return native_router(
-            target,
-            pixi=self.pixi,
-            system_env=self.system_env,
-            runtime_env=runtime_env,
-            witness=self.command_witness,
-            sensitive_values=self.diagnostic_sensitive_values,
-            gpu=self.native_gpu,
-            local_software=local,
         )
 
 

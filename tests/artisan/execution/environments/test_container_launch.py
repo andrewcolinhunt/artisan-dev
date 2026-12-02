@@ -80,7 +80,9 @@ def test_docker_launch_preserves_literal_values_and_exact_container_owner(
     )
     monkeypatch.setenv("PYTHONPATH", "/worker-only")
     monkeypatch.setenv("LD_LIBRARY_PATH", "/worker-only/lib")
-    argv = environment.wrap_command(["python", "-c", "pass"], str(execute))
+    argv, create = environment.prepare_container_argv(
+        ["python", "-c", "pass"], str(execute)
+    )
     host_env = environment.prepare_env()
     assert "--pull=never" in argv
     assert oci.image_id in argv
@@ -99,7 +101,8 @@ def test_docker_launch_preserves_literal_values_and_exact_container_owner(
     assert f"type=bind,source={carrier},target={carrier},readonly" in argv
     assert f"type=bind,source={sandbox.parent},target={sandbox.parent},readonly" in argv
     assert f"type=bind,source={execute},target={execute}" in argv
-    assert environment._managed_container_command(argv) == [
+    assert argv[:3] == [str(docker.executable), "run", "--rm"]
+    assert create == [
         "docker",
         "create",
         *argv[3:],
@@ -120,11 +123,13 @@ def test_apptainer_launch_has_explicit_extraction_clean_environment_and_no_engin
         environment = PreparedContainerCommandEnvironment(
             sif, runtime, sandbox, witness=_witness(sandbox)
         )
-        argv = environment.wrap_command(["python", "-c", "pass"], str(execute))
+        argv, create = environment.prepare_container_argv(
+            ["python", "-c", "pass"], str(execute)
+        )
         assert {"--unsquash", "--containall", "--cleanenv", "--no-eval"} <= set(argv)
         assert str(sif.sif) in argv
         assert argv[argv.index("--prefix") + 1] == str(sif.oci.native.prefix)
-        assert environment._managed_container_command(argv) is None
+        assert create is None
         assert environment.cancellation_scope == "process_group"
         assert str(runtime.executable.parent) not in environment.prepare_env()["PATH"]
     with pytest.raises(ValueError, match="ordinary filesystem"):

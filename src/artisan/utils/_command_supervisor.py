@@ -165,6 +165,17 @@ def group_absent(pgid: int) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class _Settlement:
+    physical_pending: bool
+    acknowledgement_pending: bool
+    uncertain: bool
+
+    @property
+    def pending(self) -> bool:
+        return self.physical_pending or self.acknowledgement_pending
+
+
 @dataclass
 class Command:
     """One reserved leader and its foreground group, owned by one event loop."""
@@ -192,19 +203,29 @@ class Command:
     tool_returncode: int | None = None
     call_context: dict[str, Any] | None = None
 
-    def settle_collection(self, *, waive: bool = False) -> str:
+    def settlement(self, observed_at: float, *, waive: bool = False) -> _Settlement:
         if self.collection == "pending" and (
             self.state == "unknown"
             or (
                 self.state == "closed"
                 and self.deadline is not None
-                and time.monotonic() >= self.deadline
+                and observed_at >= self.deadline
             )
         ):
             self.collection = "unknown"
         if waive and self.collection == "pending":
             self.collection = "waived"
-        return self.collection
+        return _Settlement(
+            physical_pending=self.state not in TERMINAL,
+            acknowledgement_pending=(
+                self.state != "launch_failed" and self.collection == "pending"
+            ),
+            uncertain=(
+                self.state == "unknown"
+                or self.external_uncertain
+                or self.collection == "unknown"
+            ),
+        )
 
     @property
     def pid(self) -> int:
@@ -540,19 +561,23 @@ class Scope:
     deadline: float | None = None
     client_channel: Channel | None = None
 
-    def settle_completion(self, *, waive: bool = False) -> str:
+    def settlement(self, observed_at: float, *, waive: bool = False) -> _Settlement:
         if self.completion == "pending" and (
             self.uncertain
             or (
                 self.closed
                 and self.deadline is not None
-                and time.monotonic() >= self.deadline
+                and observed_at >= self.deadline
             )
         ):
             self.completion = "unknown"
         if waive and self.completion == "pending":
             self.completion = "waived"
-        return self.completion
+        return _Settlement(
+            physical_pending=False,
+            acknowledgement_pending=self.completion == "pending",
+            uncertain=self.uncertain or self.completion == "unknown",
+        )
 
 
 class Supervisor:
@@ -689,10 +714,15 @@ class Supervisor:
                     self.scopes[identity].uncertain = True
 
     def scope_snapshot(
-        self, identity: str, *, ancestors: bool = True
+        self,
+        identity: str,
+        *,
+        ancestors: bool = True,
+        observed_at: float | None = None,
     ) -> dict[str, Any]:
+        observed_at = time.monotonic() if observed_at is None else observed_at
         scope = self.scopes[identity]
-        members = [
+        commands = [
             command
             for command in self.commands.values()
             if self._descends(command.scope, identity)
@@ -700,56 +730,30 @@ class Supervisor:
         children = [
             child
             for child in self.scopes.values()
-            if self._descends(child.identity, identity)
+            if child.identity != identity and self._descends(child.identity, identity)
         ]
-        uncertain = any(
-            child.uncertain or child.settle_completion() == "unknown"
-            for child in children
-        ) or any(
-            c.state == "unknown"
-            or c.external_uncertain
-            or c.settle_collection() == "unknown"
-            for c in members
-        )
-        physical_pending = any(c.state not in TERMINAL for c in members)
-        pending = any(
-            c.state not in TERMINAL
-            or (c.state != "launch_failed" and c.settle_collection() == "pending")
-            for c in members
-        )
-        pending |= any(
-            child.identity != identity and child.settle_completion() == "pending"
-            for child in children
-        )
+        ancestor_scopes: list[Scope] = []
         if ancestors:
             parent = scope.parent
             while parent is not None:
                 ancestor = self.scopes[parent]
-                direct = [
-                    c
-                    for c in self.commands.values()
-                    if c.scope == parent and ancestor.bootstrap
-                ]
-                uncertain |= (
-                    ancestor.uncertain
-                    or ancestor.settle_completion() == "unknown"
-                    or any(
-                        c.state == "unknown"
-                        or c.external_uncertain
-                        or c.settle_collection() == "unknown"
-                        for c in direct
+                ancestor_scopes.append(ancestor)
+                if ancestor.bootstrap:
+                    commands.extend(
+                        c for c in self.commands.values() if c.scope == parent
                     )
-                )
-                physical_pending |= any(c.state not in TERMINAL for c in direct)
-                pending |= any(
-                    c.state not in TERMINAL
-                    or (
-                        c.state != "launch_failed"
-                        and c.settle_collection() == "pending"
-                    )
-                    for c in direct
-                )
                 parent = ancestor.parent
+
+        command_facts = [command.settlement(observed_at) for command in commands]
+        child_facts = [child.settlement(observed_at) for child in children]
+        scope_facts = [
+            item.settlement(observed_at) for item in [scope, *ancestor_scopes]
+        ]
+        uncertain = any(
+            facts.uncertain for facts in [*command_facts, *child_facts, *scope_facts]
+        )
+        physical_pending = any(facts.physical_pending for facts in command_facts)
+        pending = any(facts.pending for facts in [*command_facts, *child_facts])
         state = (
             "pending"
             if pending or not scope.closed
@@ -769,35 +773,27 @@ class Supervisor:
         }
 
     def command_snapshot(self, command: Command) -> dict[str, Any]:
+        observed_at = time.monotonic()
         snapshot = command.snapshot()
+        scope = self.scope_snapshot(command.scope, observed_at=observed_at)
         descendants = [
-            c for c in self.commands.values() if self._nested(c, command.request_id)
+            child.settlement(observed_at)
+            for child in self.commands.values()
+            if self._nested(child, command.request_id)
         ]
         attached = [
-            scope
-            for scope in self.scopes.values()
-            if scope.parent_command == command.request_id
+            item.settlement(observed_at)
+            for item in self.scopes.values()
+            if item.parent_command == command.request_id
             or (
-                scope.parent_command in self.commands
-                and self._nested(
-                    self.commands[scope.parent_command], command.request_id
-                )
+                item.parent_command in self.commands
+                and self._nested(self.commands[item.parent_command], command.request_id)
             )
         ]
-        if self.scope_snapshot(command.scope)["uncertain"] or any(
-            c.state == "unknown"
-            or c.external_uncertain
-            or c.settle_collection() == "unknown"
-            for c in descendants
-        ):
+        if scope["uncertain"] or any(facts.uncertain for facts in descendants):
             snapshot["state"] = "unknown"
-        elif snapshot["state"] in TERMINAL and (
-            any(
-                c.state not in TERMINAL
-                or (c.state != "launch_failed" and c.settle_collection() == "pending")
-                for c in descendants
-            )
-            or any(scope.settle_completion() == "pending" for scope in attached)
+        elif snapshot["state"] in TERMINAL and any(
+            facts.pending for facts in [*descendants, *attached]
         ):
             snapshot["state"] = "stopping"
         snapshot["deadline"] = min(
@@ -871,13 +867,15 @@ class Supervisor:
                 },
             )
         elif kind == "completed":
+            observed_at = time.monotonic()
             if (
                 scope.client_channel is not channel
-                or self.scope_snapshot(scope.identity)["state"] != "closed"
+                or self.scope_snapshot(scope.identity, observed_at=observed_at)["state"]
+                != "closed"
             ):
                 msg = "Invalid invocation completion assertion"
                 raise ValueError(msg)
-            if scope.settle_completion() == "pending":
+            if scope.completion == "pending":
                 scope.completion = "completed"
         elif kind == "uncertain":
             parent = message.get("parent")
@@ -921,7 +919,7 @@ class Supervisor:
                 if target.client_channel is not channel or target.state != "closed":
                     msg = "Invalid command collection assertion"
                     raise ValueError(msg)
-                if target.settle_collection() == "pending":
+                if target.settlement(time.monotonic()).acknowledgement_pending:
                     target.collection = "collected"
                 return
             if kind == "stop":
@@ -942,10 +940,11 @@ class Supervisor:
         kind = message.get("type")
         if kind in {"cancel", "shutdown", "worker_lost"}:
             if kind != "shutdown" or message.get("cancelled"):
+                observed_at = time.monotonic()
                 for command in self.commands.values():
-                    command.settle_collection(waive=True)
+                    command.settlement(observed_at, waive=True)
                 for scope in self.scopes.values():
-                    scope.settle_completion(waive=True)
+                    scope.settlement(observed_at, waive=True)
             self.close_scope(
                 "root",
                 self._deadline(message),
@@ -1088,7 +1087,6 @@ class Supervisor:
                 previous = command.state
                 command.tick(reserved)
                 self.external |= command.external
-                command.settle_collection()
                 if previous in {"starting", "running"} and command.state not in {
                     "starting",
                     "running",
@@ -1099,27 +1097,30 @@ class Supervisor:
                         immediate=True,
                         interrupted=False,
                     )
-            settled = all(
-                c.state in TERMINAL
-                and (c.state == "launch_failed" or c.settle_collection() != "pending")
-                for c in self.commands.values()
-            )
-            settled &= all(
-                scope.settle_completion() != "pending" for scope in self.scopes.values()
-            )
+            observed_at = time.monotonic()
+            command_facts = [
+                command.settlement(observed_at) for command in self.commands.values()
+            ]
+            scope_facts = [
+                scope.settlement(observed_at) for scope in self.scopes.values()
+            ]
+            settled = not any(facts.pending for facts in [*command_facts, *scope_facts])
             settled &= all(
                 child.tree is None or child.reaped
                 for command in self.commands.values()
                 for child in command.owned_commands()
             )
             flushed = not any(channel.outgoing for channel in self.channels.values())
-            expired = self.deadline is not None and time.monotonic() >= self.deadline
+            expired = self.deadline is not None and observed_at >= self.deadline
             if self.shutting_down and settled:
                 if not self.final_reported:
                     for channel in list(self.channels.values()):
                         if channel.parent:
                             self.reply(
-                                channel, self.scope_snapshot("root", ancestors=False)
+                                channel,
+                                self.scope_snapshot(
+                                    "root", ancestors=False, observed_at=observed_at
+                                ),
                             )
                     self.final_reported = True
                 elif flushed or expired:

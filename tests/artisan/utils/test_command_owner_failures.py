@@ -290,6 +290,7 @@ def test_expired_owner_outcome_never_upgrades_from_late_closed_report(
         ("partial-report", "unknown"),
         ("expired-deadline", "unknown"),
         ("prior-unknown", "unknown"),
+        ("buffered-unknown", "unknown"),
         ("external", "unknown"),
     ],
 )
@@ -321,6 +322,8 @@ def test_late_cancel_uses_buffered_owner_evidence_after_peer_exit(
             frame = b""
         elif scenario == "partial-report":
             frame = frame[:6]
+        if scenario == "buffered-unknown":
+            frame = encode({"state": "unknown", "external": False}) + frame
         peer.sendall(frame)
         peer.close()
 

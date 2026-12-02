@@ -126,7 +126,7 @@ def _assert_other_target_proceeds(root: Path) -> None:
 
 
 def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> None:
-    from artisan.execution.environments import command_witness, native
+    from artisan.execution.environments import _wheel_builder, command_witness, native
     from artisan.schemas.execution.command_witness import PreparedCommandWitness
     from artisan.schemas.execution.prepared_environment import (
         EnvironmentSource,
@@ -137,7 +137,7 @@ def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> No
 
     announced = False
     original_workspace = native._workspace
-    original_manifest = native._builder_manifest
+    original_manifest = _wheel_builder._builder_manifest
     original_recipe = command_witness._recipe_digest
     original_verify = command_witness.verify_command_witness
 
@@ -204,7 +204,7 @@ def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> No
             patch.object(native, "pixi_version"),
             patch.object(native, "native_platform", return_value="linux-64"),
             patch.object(native, "_validate_manifest"),
-            patch.object(native, "_install_locked", side_effect=install),
+            patch.object(native, "install_locked", side_effect=install),
         ):
             stack.enter_context(replacement)
         if kind == "native":
@@ -218,10 +218,15 @@ def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> No
             )
         elif kind == "builder":
             stack.enter_context(
-                patch.object(native, "_builder_manifest", side_effect=manifest)
+                patch.object(_wheel_builder, "_builder_manifest", side_effect=manifest)
             )
-            stack.enter_context(patch.object(native, "_pixi", side_effect=lock))
-            target = native._prepare_builder(root / "cache", "linux-64")
+            stack.enter_context(
+                patch.object(_wheel_builder, "run_pixi", side_effect=lock)
+            )
+            stack.enter_context(
+                patch.object(_wheel_builder, "install_locked", side_effect=install)
+            )
+            target = _wheel_builder.prepare_wheel_builder(root / "cache", "linux-64")
         else:
             stack.enter_context(
                 patch.object(command_witness, "_architecture", return_value="x86_64")

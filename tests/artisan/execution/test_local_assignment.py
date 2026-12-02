@@ -1334,7 +1334,7 @@ def test_shared_native_router_preserves_prepared_launch_options(
     from artisan.execution.compute.native_routing import native_router
 
     software = LocalSoftware(tmp_path / "cache", bindings.pixi, bindings.system_env, {})
-    context = {"selected": "callback"}
+    context = bindings._call_scope(bindings.worker, {}, step_number=4)
     router = native_router(
         bindings.worker,
         pixi=bindings.pixi,
@@ -1344,12 +1344,14 @@ def test_shared_native_router_preserves_prepared_launch_options(
         gpu=bindings.native_gpu,
         sensitive_values=("synthetic-private",),
         local_software=software,
-        call_context=context,
+        command_scope=context,
+        native_scope=context,
     )
     assert router.target is bindings.worker
     assert router.runtime_env == {"SERVICE_TOKEN": "synthetic-selected"}
     assert router.witness is bindings.command_witness
     assert router.gpu is bindings.native_gpu
     assert router.local_software is software
-    assert router.call_context is context
+    assert router.command_scope is context
+    assert router.native_scope is context
     assert router.sensitive_values == ("synthetic-private",)

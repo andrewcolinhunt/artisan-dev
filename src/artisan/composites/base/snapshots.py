@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Literal, cast
 
 from pydantic import BaseModel, JsonValue, SecretStr
@@ -21,6 +21,7 @@ from artisan.schemas.composites.plan import (
     OutputRoleContract,
     ToolContract,
 )
+from artisan.schemas.operation_config.tool_spec import ToolSpec
 
 type Definition = type[OperationDefinition] | type[CompositeDefinition]
 type Instance = OperationDefinition | CompositeDefinition
@@ -230,14 +231,22 @@ def execution_contract(instance: Instance) -> ExecutionContract:
     """Freeze only the execution adapter and command prefix."""
     if isinstance(instance, CompositeDefinition):
         return ExecutionContract(mode="composite")
-    mode: Literal["native", "command", "python_adapter"] = (
-        "python_adapter"
-        if instance.execute_as_tool
-        else "command"
-        if instance.is_command_op()
-        else "native"
+    return _creator_execution_contract(
+        execute_as_tool=instance.execute_as_tool,
+        is_command=instance.is_command_op,
+        tool=instance.tool,
     )
-    tool = instance.tool
+
+
+def _creator_execution_contract(
+    *,
+    execute_as_tool: bool,
+    is_command: Callable[[], bool],
+    tool: ToolSpec | None,
+) -> ExecutionContract:
+    mode: Literal["native", "command", "python_adapter"] = (
+        "python_adapter" if execute_as_tool else "command" if is_command() else "native"
+    )
     return ExecutionContract(
         mode=mode,
         tool=None if tool is None else ToolContract(**tool.model_dump()),

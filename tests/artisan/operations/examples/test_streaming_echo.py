@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 from fixtures.commands import execute_command
 
+from artisan.composites.base.compiler import compile_definition
+from artisan.execution.recording.commands import capture_commands
 from artisan.operations.examples import StreamingEcho
 from artisan.schemas import ExecuteInput, PostprocessInput
 
@@ -59,3 +61,27 @@ def test_real_bash_streams_and_writes_marker(tmp_path: Path) -> None:
     assert "streaming_echo line 1 / 1" in log_path.read_text()
     with (execute_dir / "streaming_echo_marker.csv").open() as stream:
         assert list(csv.DictReader(stream)) == [{"lines": "1"}]
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="sh not on PATH")
+def test_compiled_tool_override_runs_selected_shell(tmp_path: Path) -> None:
+    plan = compile_definition(
+        StreamingEcho,
+        params={"seconds": 1},
+        tool={"executable": "sh", "subcommand": "-e"},
+    )
+    operation = plan.instantiate()
+    assert isinstance(operation, StreamingEcho)
+    assert operation.tool.parts() == ["sh", "-e"]
+    log_path = tmp_path / "tool_output.log"
+    with capture_commands(operation) as recorder:
+        execute_command(
+            operation,
+            ExecuteInput(execute_dir=str(tmp_path), log_path=str(log_path)),
+        )
+    (record,) = recorder.snapshot().commands
+    assert record.requested_argv == record.argv
+    assert record.argv[:3] == ["sh", "-e", "-c"]
+    assert record.argv[-2:] == ["streaming-echo", "1"]
+    assert "streaming_echo line 1 / 1" in log_path.read_text()
+    assert (tmp_path / "streaming_echo_marker.csv").read_bytes() == b"lines\n1\n"

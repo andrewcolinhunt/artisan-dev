@@ -16,14 +16,12 @@ import pytest
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.execution.executors.curator_stream import handle_artifact_stream
-from artisan.execution.models.execution_unit import ExecutionUnit
 from artisan.execution.recording.commands import capture_commands
 from artisan.execution.recording.parquet_writer import _write_execution_record
 from artisan.execution.recording.recorder import (
     record_execution_success,
     record_passthrough,
 )
-from artisan.execution.recording.replay_snapshot import capture_replay
 from artisan.operations.base import OperationDefinition
 from artisan.schemas import (
     ArtifactEmission,
@@ -112,12 +110,7 @@ def test_all_curator_results_seal_proof_without_exposing_or_redacting_it(
     elif kind == "passthrough":
         staged = record_passthrough(passthrough={}, lineage_edges=[], **common)
     else:
-        unit = ExecutionUnit(
-            operation=context.operation,
-            step_number=context.step_number,
-            replay_snapshot=ReplaySnapshot.unavailable("recorder_fixture"),
-        )
-        with capture_commands(context.operation), capture_replay(unit):
+        with capture_commands(context.operation):
             staged = handle_artifact_stream(
                 ArtifactStreamResult(
                     items=iter(
@@ -139,6 +132,10 @@ def test_all_curator_results_seal_proof_without_exposing_or_redacting_it(
                 {},
                 overrides,
                 None,
+                replay={
+                    "replay_snapshot": ReplaySnapshot.unavailable("recorder_fixture"),
+                    "replay_of_execution_run_id": None,
+                },
             )
     assert staged.success, staged.error
     assert staged.staging_path is not None

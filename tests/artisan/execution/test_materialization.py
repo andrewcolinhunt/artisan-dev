@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import ANY, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 from fsspec.implementations.local import LocalFileSystem
@@ -11,8 +11,8 @@ from fsspec.implementations.memory import MemoryFileSystem
 
 from artisan.errors import ArtifactIntegrityError
 from artisan.execution.inputs.materialization import (
-    materialize_inputs,
-    resolve_input_references,
+    materialize_captured_inputs,
+    materialize_captured_references,
 )
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.csv import CSVArtifact
@@ -43,14 +43,13 @@ def test_same_basename_file_refs_materialize_without_overwriting(
         )
     destination = tmp_path / "inputs"
     destination.mkdir()
-    store = MagicMock()
-    store._fs = LocalFileSystem()
 
-    result = materialize_inputs(
+    result = materialize_captured_inputs(
         {"files": artifacts},
         {"files": InputSpec(artifact_type="file_ref")},
         str(destination),
-        store,
+        {},
+        fs=LocalFileSystem(),
     )
 
     assert result == {"files": artifacts}
@@ -79,14 +78,14 @@ def test_typed_references_preserve_occurrences_and_config_scoped_dependencies(
         {"source": {"$artifact": first.artifact_id}}, "second.json", 1
     ).finalize()
     lookup = {first.artifact_id: first, second.artifact_id: second}
-    store = MagicMock()
-    store.get_artifact.side_effect = lambda artifact_id, **_: lookup[artifact_id]
-
-    references = resolve_input_references(
-        {"config": [config, other]}, {"config": _typed_spec()}, str(tmp_path), store
+    captured = {
+        config.artifact_id: lookup,
+        other.artifact_id: {first.artifact_id: first},
+    }
+    references = materialize_captured_references(
+        {"config": [config, other]}, {"config": _typed_spec()}, str(tmp_path), captured
     )
 
-    assert store.get_artifact.call_count == 2
     assert references[config.artifact_id] == lookup
     assert references[other.artifact_id] == {first.artifact_id: first}
     assert config.values == payload
@@ -96,80 +95,6 @@ def test_typed_references_preserve_occurrences_and_config_scoped_dependencies(
     assert Path(second.materialized_path).read_bytes() == second.content
     assert Path(first.materialized_path).parent.name == first.artifact_id
     assert Path(second.materialized_path).parent.name == second.artifact_id
-
-
-@pytest.mark.parametrize("reference", [None, 17, {}, [], "invalid"])
-def test_typed_references_reject_invalid_ids_before_store_lookup(
-    tmp_path: Path, reference: object
-) -> None:
-    before = set(tmp_path.iterdir())
-    config = ExecutionConfigArtifact.draft(
-        {"source": {"$artifact": reference}}, "config.json", 0
-    ).finalize()
-    store = MagicMock()
-    with pytest.raises(ValueError, match="hexadecimal artifact IDs"):
-        resolve_input_references(
-            {"config": [config]}, {"config": _typed_spec()}, str(tmp_path), store
-        )
-    store.get_artifact.assert_not_called()
-    assert set(tmp_path.iterdir()) == before
-
-
-def test_typed_references_reject_config_targets(tmp_path: Path) -> None:
-    before = set(tmp_path.iterdir())
-    target = ExecutionConfigArtifact.draft({}, "target.json", 0).finalize()
-    config = ExecutionConfigArtifact.draft(
-        {"source": {"$artifact": target.artifact_id}}, "config.json", 1
-    ).finalize()
-    store = MagicMock()
-    store.get_artifact.return_value = target
-    with pytest.raises(ValueError, match="cannot target another config"):
-        resolve_input_references(
-            {"config": [config]}, {"config": _typed_spec()}, str(tmp_path), store
-        )
-    assert set(tmp_path.iterdir()) == before
-
-
-@pytest.mark.parametrize("corrupt", [False, True])
-def test_typed_references_fail_before_writing_partial_inputs(
-    tmp_path: Path, corrupt: bool
-) -> None:
-    before = set(tmp_path.iterdir())
-    valid = CSVArtifact.draft(b"value\n1\n", "valid.csv", 0).finalize()
-    config = ExecutionConfigArtifact.draft(
-        [{"$artifact": valid.artifact_id}, {"$artifact": "a" * 32}],
-        "config.json",
-        1,
-    ).finalize()
-    store = MagicMock()
-    store.get_artifact.side_effect = [
-        valid,
-        ArtifactIntegrityError("Invalid referenced content") if corrupt else None,
-    ]
-    with pytest.raises((ValueError, ArtifactIntegrityError)):
-        resolve_input_references(
-            {"config": [config]}, {"config": _typed_spec()}, str(tmp_path), store
-        )
-    assert set(tmp_path.iterdir()) == before
-
-
-def test_typed_references_default_does_not_load_or_materialize(tmp_path: Path) -> None:
-    before = set(tmp_path.iterdir())
-    config = ExecutionConfigArtifact.draft(
-        {"source": {"$artifact": "a" * 32}}, "config.json", 0
-    ).finalize()
-    store = MagicMock()
-    assert (
-        resolve_input_references(
-            {"config": [config]},
-            {"config": InputSpec(artifact_type="config", materialize=False)},
-            str(tmp_path),
-            store,
-        )
-        == {}
-    )
-    store.get_artifact.assert_not_called()
-    assert set(tmp_path.iterdir()) == before
 
 
 class TestMaterializeAsForwarded:
@@ -186,14 +111,12 @@ class TestMaterializeAsForwarded:
 
         specs = {"data": InputSpec(materialize=True, materialize_as=".csv")}
         artifacts = {"data": [artifact]}
-        mock_store = MagicMock()
+        fs = LocalFileSystem()
 
         directory = str(tmp_path)
-        result = materialize_inputs(artifacts, specs, directory, mock_store)
+        result = materialize_captured_inputs(artifacts, specs, directory, {}, fs=fs)
 
-        artifact.materialize_to.assert_called_once_with(
-            directory, format=".csv", fs=ANY
-        )
+        artifact.materialize_to.assert_called_once_with(directory, format=".csv", fs=fs)
         assert result == artifacts
 
     def test_no_materialize_as_passes_none(self, tmp_path: Path):
@@ -207,18 +130,16 @@ class TestMaterializeAsForwarded:
 
         specs = {"metric": InputSpec(materialize=True)}
         artifacts = {"metric": [artifact]}
-        mock_store = MagicMock()
+        fs = LocalFileSystem()
 
         directory = str(tmp_path)
-        result = materialize_inputs(artifacts, specs, directory, mock_store)
+        result = materialize_captured_inputs(artifacts, specs, directory, {}, fs=fs)
 
-        artifact.materialize_to.assert_called_once_with(directory, format=None, fs=ANY)
+        artifact.materialize_to.assert_called_once_with(directory, format=None, fs=fs)
         assert result == artifacts
 
     def test_config_referenced_artifacts_get_none_format(self, tmp_path: Path):
         """Artifacts resolved from config references get format=None."""
-        from artisan.schemas.artifact.execution_config import ExecutionConfigArtifact
-
         config = ExecutionConfigArtifact.draft(
             content={"input": {"$artifact": "c" * 32}},
             original_name="config.json",
@@ -232,86 +153,51 @@ class TestMaterializeAsForwarded:
         ref_artifact.EXTERNAL_REFERENCE = False
         ref_artifact.materialize_to.return_value = str(tmp_path / "ref.dat")
 
-        mock_store = MagicMock()
-        mock_store.get_artifact.return_value = ref_artifact
-
+        fs = LocalFileSystem()
         specs = {"config": InputSpec(materialize=True)}
         artifacts = {"config": [config]}
+        captured = {config.artifact_id: {ref_artifact.artifact_id: ref_artifact}}
 
         directory = str(tmp_path)
-        result = materialize_inputs(artifacts, specs, directory, mock_store)
+        result = materialize_captured_inputs(
+            artifacts, specs, directory, captured, fs=fs
+        )
 
         ref_artifact.materialize_to.assert_called_once_with(
-            directory, format=None, fs=ANY
+            directory, format=None, fs=fs
         )
         assert result is artifacts
         assert config.materialized_path is not None
 
-    def test_missing_config_reference_fails_before_materialization(
-        self, tmp_path: Path
-    ) -> None:
-        """A missing fixed reference fails before any input is written."""
-        from artisan.schemas.artifact.execution_config import ExecutionConfigArtifact
-
-        config = ExecutionConfigArtifact.draft(
-            content={"input": {"$artifact": "c" * 32}},
-            original_name="config.json",
-            step_number=1,
-        ).finalize()
-        ordinary = MagicMock(spec=Artifact)
-        ordinary.is_hydrated = True
-        ordinary.artifact_id = "a" * 32
-        ordinary.EXTERNALLY_BACKED = False
-        store = MagicMock()
-        store.get_artifact.return_value = None
-
-        with pytest.raises(ValueError, match="Referenced artifact"):
-            materialize_inputs(
-                {"data": [ordinary], "config": [config]},
-                {
-                    "data": InputSpec(materialize=True),
-                    "config": InputSpec(materialize=True),
-                },
-                str(tmp_path),
-                store,
-            )
-
-        ordinary.materialize_to.assert_not_called()
-
 
 def test_non_materialized_config_keeps_references(tmp_path: Path) -> None:
-    from artisan.schemas.artifact.execution_config import ExecutionConfigArtifact
-
     config = ExecutionConfigArtifact.draft(
         {"input": {"$artifact": "a" * 32}}, "config.json", 1
     ).finalize()
-    store = MagicMock()
     before = set(tmp_path.iterdir())
-    result = materialize_inputs(
+    result = materialize_captured_inputs(
         {"config": [config]},
         {"config": InputSpec(materialize=False)},
         str(tmp_path),
-        store,
+        {},
     )
     assert result == {"config": [config]}
     assert config.materialized_path is None
-    store.get_artifact.assert_not_called()
     assert set(tmp_path.iterdir()) == before
 
 
 def test_local_config_substitutes_materialized_reference(tmp_path: Path) -> None:
     import json
 
-    from artisan.schemas.artifact.execution_config import ExecutionConfigArtifact
-
     artifact = CSVArtifact.draft(b"value\n1\n", "input.csv", 0).finalize()
     config = ExecutionConfigArtifact.draft(
         {"input": {"$artifact": artifact.artifact_id}}, "config.json", 1
     ).finalize()
-    store = MagicMock()
-    store.get_artifact.return_value = artifact
-    result = materialize_inputs(
-        {"config": [config]}, {"config": InputSpec()}, str(tmp_path), store
+    result = materialize_captured_inputs(
+        {"config": [config]},
+        {"config": InputSpec()},
+        str(tmp_path),
+        {config.artifact_id: {artifact.artifact_id: artifact}},
     )
     assert result == {"config": [config]}
     assert json.loads(Path(config.materialized_path).read_text()) == {
@@ -328,48 +214,18 @@ def test_embedded_artifact_materializes_without_origin_metadata(
     artifact.finalize()
     shell = CSVArtifact(artifact_id="a" * 32)
     assert artifact.origin_step_number is None
-    result = materialize_inputs(
-        {"data": [artifact, shell]}, {"data": InputSpec()}, str(tmp_path), MagicMock()
+    result = materialize_captured_inputs(
+        {"data": [artifact, shell]}, {"data": InputSpec()}, str(tmp_path), {}
     )
     assert result == {"data": [artifact, shell]}
     assert Path(artifact.materialized_path).read_bytes() == b"value\n1\n"
     assert shell.materialized_path is None
 
 
-def test_captured_references_materialize_without_store_access(tmp_path: Path) -> None:
-    from artisan.execution.inputs.materialization import (
-        capture_input_references,
-        materialize_captured_inputs,
-        materialize_captured_references,
-    )
-
-    artifact = CSVArtifact.draft(b"value\n1\n", "input.csv", 1).finalize()
-    config = ExecutionConfigArtifact.draft(
-        {"input": {"$artifact": artifact.artifact_id}}, "config.json", 1
-    ).finalize()
-    artifacts = {"config": [config]}
-    specs = {"config": _typed_spec()}
-    store = MagicMock()
-    store.get_artifact.return_value = artifact
-    captured = capture_input_references(artifacts, specs, store)
-    store.get_artifact.side_effect = AssertionError("store access after capture")
-
-    materialize_captured_inputs(artifacts, specs, str(tmp_path), captured)
-    references = materialize_captured_references(
-        artifacts, specs, str(tmp_path), captured
-    )
-
-    assert references == {config.artifact_id: {artifact.artifact_id: artifact}}
-    assert Path(artifact.materialized_path).read_bytes() == artifact.content
-    assert store.get_artifact.call_count == 1
-
-
 @pytest.mark.parametrize("captured_empty", [False, True])
 def test_captured_empty_config_is_distinct_from_missing_context(
     tmp_path: Path, captured_empty: bool
 ) -> None:
-    from artisan.execution.inputs.materialization import materialize_captured_inputs
-
     config = ExecutionConfigArtifact.draft({}, "empty.json", 1).finalize()
     references = {config.artifact_id: {}} if captured_empty else {}
     before = set(tmp_path.iterdir())
@@ -387,8 +243,6 @@ def test_captured_empty_config_is_distinct_from_missing_context(
 
 
 def test_captured_dependency_membership_fails_before_writing(tmp_path: Path) -> None:
-    from artisan.execution.inputs.materialization import materialize_captured_inputs
-
     before = set(tmp_path.iterdir())
     artifact = CSVArtifact.draft(b"value\n1\n", "input.csv", 1).finalize()
     config = ExecutionConfigArtifact.draft(
@@ -407,8 +261,6 @@ def test_captured_dependency_membership_fails_before_writing(tmp_path: Path) -> 
 def test_equal_content_distinct_inputs_share_bytes_but_both_receive_paths(
     tmp_path: Path,
 ) -> None:
-    from artisan.execution.inputs.materialization import materialize_captured_inputs
-
     first = CSVArtifact.draft(b"value\n1\n", "input.csv").finalize()
     second = CSVArtifact.draft(b"value\n1\n", "input.csv").finalize()
     assert first is not second
@@ -436,13 +288,12 @@ def test_external_inputs_are_verified_and_materialized_with_selected_filesystem(
     artifact = FileRefArtifact.draft(
         source, compute_content_digest(payload), len(payload), 0
     ).finalize()
-    store = MagicMock()
-    store._fs = fs
-    result = materialize_inputs(
+    result = materialize_captured_inputs(
         {"source": [artifact]},
         {"source": InputSpec(artifact_type="file_ref")},
         str(tmp_path / "materialized"),
-        store,
+        {},
+        fs=fs,
     )
     assert result == {"source": [artifact]}
     assert artifact.materialized_path is not None
@@ -451,9 +302,10 @@ def test_external_inputs_are_verified_and_materialized_with_selected_filesystem(
     with fs.open(source, "wb") as stream:
         stream.write(b"changed carrier bytes")
     with pytest.raises(ArtifactIntegrityError):
-        materialize_inputs(
+        materialize_captured_inputs(
             {"source": [artifact]},
             {"source": InputSpec(artifact_type="file_ref")},
             str(tmp_path / "second-materialization"),
-            store,
+            {},
+            fs=fs,
         )
