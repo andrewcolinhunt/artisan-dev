@@ -10,6 +10,7 @@ from artisan.errors import StoreIntegrityError
 from artisan.orchestration.engine.retained_step_tracker import (
     RetainedStepTracker,
     _validate_identity,
+    read_step_admission_for,
 )
 from artisan.schemas.enums import CachePolicy, FailurePolicy, TablePath
 from artisan.schemas.execution.admission import AdmissionReference
@@ -69,6 +70,82 @@ from artisan.storage.io.terminal_plan import selected_terminal_plan
 from artisan.utils.path import uri_join
 
 
+def read_scientific_outputs(
+    plan: StepResultPlan, read: RetainedReadSnapshot, state: StepState
+) -> tuple[AcceptedRole, ...]:
+    """Verify and hydrate completed membership inside the caller's proof."""
+    control = control_for(plan, read.controls)
+    if control is None or control["state"] != "complete":
+        msg = "Step result membership is not complete"
+        raise StoreIntegrityError(msg)
+    _verify_plan_admission(plan, read, state)
+    _verify_terminal(plan, read, state)
+    reader = RetainedReader(read.committer)
+    source = _completed_output_source(plan, read, reader)
+    selected = reader._read_many(source.selected_receipts, read)
+    if plan.result.status not in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:
+        return ()
+    return (
+        tuple(
+            AcceptedRole(
+                output.role,
+                tuple(
+                    artifact
+                    for result in selected
+                    for group in result.outputs
+                    if group.role == output.role
+                    for artifact in group.occurrences
+                ),
+            )
+            for output in plan.admission.recipe.outputs
+        )
+        if selected
+        else ()
+    )
+
+
+def _completed_output_source(
+    plan: StepResultPlan, read: RetainedReadSnapshot, reader: RetainedReader
+) -> StepResultPlan:
+    if not isinstance(plan.selection, WholeStepReuse):
+        return plan
+    source = read.completed_control_plan(
+        f"step_result:{plan.selection.source_step_run_id}"
+    )
+    if not isinstance(source, StepResultPlan) or (
+        source.plan_digest != plan.selection.source_plan_digest
+    ):
+        msg = "Whole-step reuse must name its exact original completion"
+        raise StoreIntegrityError(msg)
+    state = read_step_attempt(read, source.step_run_id).state
+    _verify_plan_admission(source, read, state)
+    _verify_terminal(source, read, state)
+    verify_step_inputs(
+        plan.decision_admissions,
+        source.decision_admissions,
+        reader,
+        _read=read,
+    )
+    return source
+
+
+def _verify_plan_admission(
+    plan: StepResultPlan, read: RetainedReadSnapshot, state: StepState
+) -> None:
+    if read_step_admission_for(read.committer, state) != plan.admission:
+        msg = "Step result changed its finite admitted work"
+        raise StoreIntegrityError(msg)
+
+
+def _verify_terminal(
+    plan: StepResultPlan, read: RetainedReadSnapshot, state: StepState
+) -> None:
+    read.verify_effect(plan, TablePath.STEPS.value)
+    if state.to_step_result() != plan.result:
+        msg = "Visible step summary differs from its terminal plan"
+        raise StoreIntegrityError(msg)
+
+
 class RetainedStepResults:
     """One controller publishes terminal membership after unit acceptance or reuse.
 
@@ -108,8 +185,8 @@ class RetainedStepResults:
         """Prefer the newest eligible whole completion to independent unit hits."""
         with self.committer._read_snapshot() as read:
             _, attempts = read_step_history(read)
-            admission = self.tracker._admission_for(
-                read_step_attempt(read, step_run_id).state
+            admission = read_step_admission_for(
+                self.committer, read_step_attempt(read, step_run_id).state
             )
         states = sorted(
             attempts,
@@ -242,7 +319,7 @@ class RetainedStepResults:
             raise StoreIntegrityError(msg)
         state = read_step_attempt(read, plan.step_run_id).state
         self._verify_sources(plan, read, state)
-        self._verify_terminal(plan, read, state)
+        _verify_terminal(plan, read, state)
 
     def publish_step_result(
         self,
@@ -259,7 +336,7 @@ class RetainedStepResults:
                 return self.recover(step_run_id)
             with self.committer._read_snapshot() as read:
                 state = read_step_attempt(read, step_run_id).state
-                admission = self.tracker._admission_for(state)
+                admission = read_step_admission_for(self.committer, state)
             if not admission.assignments:
                 return state.to_step_result()
             if state.status != StepStatus.RUNNING:
@@ -314,7 +391,7 @@ class RetainedStepResults:
             with self.committer._read_snapshot() as read:
                 history = read_step_attempt(read, step_run_id)
                 current = history.state
-                if self.tracker._admission_for(current) != admission:
+                if read_step_admission_for(self.committer, current) != admission:
                     msg = "Step admission changed during unit resolution"
                     raise StoreIntegrityError(msg)
                 for receipt in dict.fromkeys(
@@ -359,7 +436,7 @@ class RetainedStepResults:
                     controls = read.controls
                     control = control_for(plan, controls)
                     if control is not None and control["state"] == "complete":
-                        self._verify_terminal(plan, read, state)
+                        _verify_terminal(plan, read, state)
                         return plan.result
                     if control is not None and control["state"] != "planned":
                         msg = "Step result plan is not eligible for recovery"
@@ -399,7 +476,7 @@ class RetainedStepResults:
             )
             with self.committer._read_snapshot() as read:
                 state = read_step_attempt(read, step_run_id).state
-                self._verify_terminal(plan, read, state)
+                _verify_terminal(plan, read, state)
             self._checkpoint("complete")
             return plan.result
 
@@ -409,7 +486,7 @@ class RetainedStepResults:
             state = read_step_attempt(read, step_run_id).state
             plan = selected_terminal_plan(read, step_run_id)
             if isinstance(plan, StepResultPlan):
-                return self._read_outputs(plan, read, state)
+                return read_scientific_outputs(plan, read, state)
             if plan is None and state.status in {
                 StepStatus.FAILED,
                 StepStatus.CANCELLED,
@@ -418,63 +495,6 @@ class RetainedStepResults:
                 return ()
             msg = "Step has no completed result membership"
             raise StoreIntegrityError(msg)
-
-    def _read_outputs(
-        self, plan: StepResultPlan, read: RetainedReadSnapshot, state: StepState
-    ) -> tuple[AcceptedRole, ...]:
-        """Verify and hydrate completed membership inside the caller's proof."""
-        read.require_committer(self.committer)
-        control = control_for(plan, read.controls)
-        if control is None or control["state"] != "complete":
-            msg = "Step result membership is not complete"
-            raise StoreIntegrityError(msg)
-        self._verify_plan_admission(plan, state)
-        self._verify_terminal(plan, read, state)
-        source = self._completed_output_source(plan, read)
-        selected = self.reader._read_many(source.selected_receipts, read)
-        if plan.result.status not in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:
-            return ()
-        return (
-            tuple(
-                AcceptedRole(
-                    output.role,
-                    tuple(
-                        artifact
-                        for result in selected
-                        for group in result.outputs
-                        if group.role == output.role
-                        for artifact in group.occurrences
-                    ),
-                )
-                for output in plan.admission.recipe.outputs
-            )
-            if selected
-            else ()
-        )
-
-    def _completed_output_source(
-        self, plan: StepResultPlan, read: RetainedReadSnapshot
-    ) -> StepResultPlan:
-        if not isinstance(plan.selection, WholeStepReuse):
-            return plan
-        source = read.completed_control_plan(
-            f"step_result:{plan.selection.source_step_run_id}"
-        )
-        if not isinstance(source, StepResultPlan) or (
-            source.plan_digest != plan.selection.source_plan_digest
-        ):
-            msg = "Whole-step reuse must name its exact original completion"
-            raise StoreIntegrityError(msg)
-        state = read_step_attempt(read, source.step_run_id).state
-        self._verify_plan_admission(source, state)
-        self._verify_terminal(source, read, state)
-        verify_step_inputs(
-            plan.decision_admissions,
-            source.decision_admissions,
-            self.reader,
-            _read=read,
-        )
-        return source
 
     def _resolve(
         self, admission: StepAdmission, failures: Mapping[int, StepUnitFailure]
@@ -534,7 +554,7 @@ class RetainedStepResults:
         self, plan: StepResultPlan, read: RetainedReadSnapshot, state: StepState
     ) -> None:
         read.require_committer(self.committer)
-        self._verify_plan_admission(plan, state)
+        _verify_plan_admission(plan, read, state)
         states = self.committer.journal.states(
             tuple(item.attempt.assignment for item in plan.decision_admissions)
         )
@@ -555,11 +575,6 @@ class RetainedStepResults:
         else:
             for receipt in dict.fromkeys(plan.selected_receipts):
                 self.reader._read(receipt, read)
-
-    def _verify_plan_admission(self, plan: StepResultPlan, state: StepState) -> None:
-        if self.tracker._admission_for(state) != plan.admission:
-            msg = "Step result changed its finite admitted work"
-            raise StoreIntegrityError(msg)
 
     def _validate_terminal(
         self,
@@ -593,14 +608,6 @@ class RetainedStepResults:
             raise StoreIntegrityError(msg)
         if saved.state_sequence != current.state_sequence + 1:
             msg = "Terminal snapshot has a stale lifecycle sequence"
-            raise StoreIntegrityError(msg)
-
-    def _verify_terminal(
-        self, plan: StepResultPlan, read: RetainedReadSnapshot, state: StepState
-    ) -> None:
-        read.verify_effect(plan, TablePath.STEPS.value)
-        if state.to_step_result() != plan.result:
-            msg = "Visible step summary differs from its terminal plan"
             raise StoreIntegrityError(msg)
 
     def _read_plan(self, step_run_id: str) -> StepResultPlan | None:

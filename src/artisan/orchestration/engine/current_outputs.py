@@ -5,8 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from artisan.errors import StoreIntegrityError
-from artisan.orchestration.engine.retained_step_results import RetainedStepResults
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
+from artisan.orchestration.engine.retained_step_results import read_scientific_outputs
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.core.curator_reader import CuratorReader
@@ -52,8 +51,7 @@ def _read_terminal_outputs(
     plan = selected_terminal_plan(read, state.step_run_id)
     _require_terminal(state)
     if isinstance(plan, StepResultPlan):
-        tracker = RetainedStepTracker(read.committer, state.pipeline_run_id)
-        return RetainedStepResults(tracker)._read_outputs(plan, read, state)
+        return read_scientific_outputs(plan, read, state)
     if plan is not None:
         result = CuratorReader(read.committer)._read_result(
             state.step_run_id, plan.plan_digest, read
