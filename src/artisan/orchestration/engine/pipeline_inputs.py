@@ -10,7 +10,7 @@ from artisan.errors import StoreIntegrityError
 from artisan.execution.inputs._validation import is_hex_id
 from artisan.orchestration.engine.current_outputs import (
     CurrentStepOutputs,
-    read_current_step_outputs,
+    read_exact_step_outputs,
 )
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.types import ArtifactTypes
@@ -21,19 +21,21 @@ from artisan.schemas.orchestration.output_reference import (
 )
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
+from artisan.schemas.orchestration.step_state import StepState
 from artisan.schemas.specs.input_defaults import capture_input_defaults
 from artisan.schemas.specs.input_spec import InputSpec
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 from artisan.storage.core.registered_content import RegisteredContent
 from artisan.storage.core.retained_reader import AcceptedArtifact
-from artisan.storage.core.step_history import current_step_state
+from artisan.storage.core.step_history import current_step_state, read_step_attempt
 from artisan.storage.io.curator_external_reads import (
     curator_carrier_read,
     verify_curator_carrier_read,
 )
 from artisan.storage.io.input_registration import register_raw_inputs
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_read import RetainedReadSnapshot
 
 type InputMember = OutputReference | str | Artifact | AcceptedArtifact
 type PipelineInputs = (
@@ -264,15 +266,9 @@ def _resolve(
     input_specs: Mapping[str, InputSpec] | None,
 ) -> dict[str, tuple[ResolvedMember, ...]]:
     check_cancelled()
-    state = current_step_state(committer, record.step_run_id)
-    if state.status != StepStatus.PENDING or any(
-        getattr(state, field) != getattr(record, field)
-        for field in ("step_number", "step_name", "operation_class")
-    ):
-        msg = "Input resolution requires its exact durable pending step"
-        raise StoreIntegrityError(msg)
     roles: dict[str, tuple[ResolvedMember, ...]] = {}
     if inputs.raw_paths is not None:
+        _require_pending(current_step_state(committer, record.step_run_id), record)
         if not inputs.raw_paths:
             return {"file": ()}
         plan = register_raw_inputs(
@@ -286,17 +282,37 @@ def _resolve(
         )
         check_cancelled()
         roles["file"] = tuple(item.artifact_id for item in plan.inputs)
+        if not inputs.roles:
+            return roles
+    with committer._read_snapshot() as read:
+        _require_pending(read_step_attempt(read, record.step_run_id).state, record)
+        roles.update(_resolve_roles(inputs.roles, read, input_specs))
+    return roles
+
+
+def _require_pending(state: StepState, record: StepStartRecord) -> None:
+    if state.status != StepStatus.PENDING or any(
+        getattr(state, field) != getattr(record, field)
+        for field in ("step_number", "step_name", "operation_class")
+    ):
+        msg = "Input resolution requires its exact durable pending step"
+        raise StoreIntegrityError(msg)
+
+
+def _resolve_roles(
+    groups: tuple[FrozenInputRole, ...],
+    read: RetainedReadSnapshot,
+    input_specs: Mapping[str, InputSpec] | None,
+) -> dict[str, tuple[ResolvedMember, ...]]:
+    roles: dict[str, tuple[ResolvedMember, ...]] = {}
     outputs: dict[str, CurrentStepOutputs] = {}
-    for group in inputs.roles:
+    for group in groups:
         members: list[ResolvedMember] = []
         for member in group.members:
             if isinstance(member, OutputReference):
                 attempt = member.source.step_run_id
                 if attempt not in outputs:
-                    source = current_step_state(committer, attempt)
-                    outputs[attempt] = CurrentStepOutputs(
-                        source, read_current_step_outputs(committer, attempt)
-                    )
+                    outputs[attempt] = read_exact_step_outputs(read, attempt)
                 members.extend(
                     _output_members(
                         member,

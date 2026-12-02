@@ -64,6 +64,10 @@ class RetainedReadSnapshot:
         """Return this read's already verified planned and completed owners."""
         return tuple(self._plans.values())
 
+    def selected_control_plan(self, owner: str) -> CandidatePlan | None:
+        """Find the captured plan for a logical owner at any control state."""
+        return self._plans.get(owner)
+
     def snapshot(self, table_path: str, *, version: int | None = None) -> DeltaSnapshot:
         """Open each physical table once at one Delta version for this call."""
         key = table_path, version
@@ -153,7 +157,7 @@ class RetainedReadSnapshot:
 
     def completed_control_plan(self, owner: str) -> CandidatePlan:
         """Return validated completion metadata, without proving content availability."""
-        plan = self._plans.get(owner)
+        plan = self.selected_control_plan(owner)
         if plan is None:
             msg = "Accepted metadata has no matching immutable control plan"
             raise StoreIntegrityError(msg)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from functools import partial
 from pathlib import Path
 
+import polars as pl
 import pytest
 from fixtures.candidate_outputs import prepare_scientific
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
@@ -13,17 +14,21 @@ from fixtures.retained_curators import admit_curator
 from fixtures.retained_results import retained_case
 
 from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
+from artisan.orchestration.engine import current_outputs
 from artisan.orchestration.engine.current_outputs import (
     read_current_step_outputs,
     read_source_run_outputs,
 )
+from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
+from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.cache.curator_lookup import lookup_curator
 from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.storage.io.step_result_plan import StepUnitFailure
 
 
@@ -161,3 +166,44 @@ def test_incomplete_terminal_plan_is_not_recovered_by_read(
         results.tracker.current_state(admission.step_run_id).status
         == StepStatus.RUNNING
     )
+
+
+def test_source_run_selection_and_hydration_share_captured_steps_version(
+    committer: RetainedCommitter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results, admission, receipts = prepare_scientific(
+        committer, retained_case(tmp_path, kind="alias"), count=2
+    )
+    for receipt in receipts:
+        committer.accept(receipt)
+    results.publish_step_result(admission.step_run_id)
+    expected = read_current_step_outputs(committer, admission.step_run_id)
+    read_history = current_outputs.read_step_history
+    changed = False
+
+    def remove_terminal_after_capture(
+        read: RetainedReadSnapshot,
+    ) -> tuple[pl.DataFrame, list[StepState]]:
+        nonlocal changed
+        rows, states = read_history(read)
+        if not changed:
+            changed = True
+            path = read.snapshot(TablePath.STEPS.value).path
+            rows.filter(pl.col("logical_commit_id").is_null()).write_delta(
+                path, mode="overwrite"
+            )
+        return rows, states
+
+    monkeypatch.setattr(
+        current_outputs, "read_step_history", remove_terminal_after_capture
+    )
+    (selected,) = read_source_run_outputs(
+        committer, pipeline_run_id="synthetic-pipeline", step_number=7
+    )
+    assert changed
+    assert selected.state.step_run_id == admission.step_run_id
+    assert selected.outputs == expected
+    with pytest.raises(StoreIntegrityError, match="missing"):
+        read_source_run_outputs(
+            committer, pipeline_run_id="synthetic-pipeline", step_number=7
+        )
