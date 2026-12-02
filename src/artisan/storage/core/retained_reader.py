@@ -124,8 +124,8 @@ class RetainedReader:
     def _read(
         self, receipt: SealedDelivery, snapshot: RetainedReadSnapshot
     ) -> AcceptedResult:
-        projection = snapshot.projection(receipt)
-        plan = snapshot.plan(receipt)
+        plan = snapshot.verified_plan(receipt)
+        projection = snapshot.projection_metadata(receipt)
         content = self._content(plan, snapshot)
         artifacts = {}
         for item in projection.occurrences:
@@ -167,8 +167,8 @@ class RetainedReader:
         self, receipt: SealedDelivery, snapshot: RetainedReadSnapshot
     ) -> Iterator[CapturedAdmission]:
         snapshot.require_committer(self.committer)
-        snapshot.projection(receipt)
-        plan = snapshot.plan(receipt)
+        plan = snapshot.verified_plan(receipt)
+        snapshot.projection_metadata(receipt)
         with capture_admission(
             plan.admission,
             delta_root=self.committer.delta_root,
@@ -193,7 +193,7 @@ class RetainedReader:
             results = [self._read(item.receipt, snapshot) for item in selections]
             contracts = [
                 read_admission_record(
-                    snapshot.plan(item.receipt).admission,
+                    snapshot.verified_plan(item.receipt).admission,
                     delta_root=self.committer.delta_root,
                     fs=self.committer.fs,
                 ).recipe.outputs

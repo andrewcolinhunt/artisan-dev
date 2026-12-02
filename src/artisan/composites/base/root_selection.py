@@ -34,7 +34,7 @@ class RootSelection:
     policy: InvocationPolicy | None = None
     tool: ToolContract | None = None
 
-    def snapshot(self, instance: Instance) -> DefinitionContract:
+    def apply_and_snapshot(self, instance: Instance) -> DefinitionContract:
         """Apply permitted choices to a fresh instance and capture its contract."""
         if self.policy is not None:
             declared = invocation_policy(instance)
