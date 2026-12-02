@@ -6,16 +6,22 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
-from typing import Concatenate, Protocol
+from typing import Concatenate, Literal, Protocol
 
+import polars as pl
 from fsspec import AbstractFileSystem
 
-from artisan.errors import StoreIntegrityError
+from artisan.errors import ArtifactIntegrityError, StoreIntegrityError
+from artisan.schemas.enums import TablePath
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
-from artisan.storage.core.query_view import QueryScope
+from artisan.storage.core.query_view import QueryScope, QueryView
 from artisan.storage.core.step_history import read_step_history, select_current_steps
 from artisan.storage.core.store_format import assert_retained_store
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_store import (
+    open_retained_store,
+    resolve_store_files_root,
+)
 
 
 class RetainedStoreReadScope:
@@ -83,6 +89,62 @@ class _RetainedQueryView(CuratorView):
             state.step_number: state.step_name
             for state in select_current_steps(attempts, pipeline_run_id)
         }
+
+
+def bind_store_reads(
+    root: str,
+    fs: AbstractFileSystem,
+    storage_options: dict[str, str],
+    *,
+    files_root: str | None,
+    view: QueryView | None,
+    scope: QueryScope | None,
+    reader: Literal["artifact", "provenance"],
+) -> tuple[QueryScope | None, str | None]:
+    """Bind a reader to supplied visibility or create its ordinary read scope."""
+    if view is not None and scope is not None:
+        msg = "A store cannot combine fixed and fresh retained visibility"
+        raise ValueError(msg)
+    source = view if view is not None else scope
+    if source is None:
+        files_root = resolve_store_files_root(root, files_root, protocols=fs.protocol)
+        scope = RetainedStoreReadScope(
+            open_retained_store(
+                root, files_root, fs=fs, storage_options=storage_options
+            )
+        )
+        source = scope
+    if (
+        reader == "provenance"
+        and files_root is not None
+        and files_root != source.files_root
+    ):
+        msg = "Provenance store has another managed files root"
+        raise StoreIntegrityError(msg)
+    source.validate_binding(root, fs, storage_options)
+    if reader == "artifact" and files_root != source.files_root:
+        msg = "Artifact store has another managed files root"
+        raise ArtifactIntegrityError(msg)
+    return scope, source.files_root
+
+
+def active_query_view(
+    fixed_view: QueryView | None, scope: QueryScope | None
+) -> QueryView | None:
+    """Resolve the fixed or currently active view for this caller."""
+    return fixed_view if scope is None else scope.view
+
+
+def scan_query_view(
+    view: QueryView | None, table: str | TablePath, *, direct: bool
+) -> pl.LazyFrame:
+    """Route table and direct provenance reads through active visibility."""
+    if view is None:
+        msg = "Table reads require an active query scope"
+        raise RuntimeError(msg)
+    if direct and table == TablePath.ARTIFACT_EDGES:
+        return view.artifact_edges(direct=True)
+    return view.scan(table)
 
 
 class _ScopedStore(Protocol):
