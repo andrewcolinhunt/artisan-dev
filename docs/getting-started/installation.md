@@ -7,9 +7,12 @@ Upgrading an existing checkout or store? Read [Before upgrading](#before-upgradi
 
 ## Prerequisites
 
-- **Execution platform:** Linux (x86_64 or aarch64)
 - [Pixi](https://pixi.sh) **0.83.0**, which installs Python 3.12 and the other
   dependencies
+- **Local workers:** Linux x86-64 or ARM64 for native Python operations.
+  Preparing and running managed command operations requires Linux x86-64.
+- **Apple Silicon macOS:** The lockfile also supports installation for storage,
+  inspection, and controlling prepared Linux workers on Modal.
 
 ---
 
@@ -77,10 +80,11 @@ records package versions for each supported platform. See
 
 ## Optional cluster runners
 
-Artisan's local worker runner requires no orchestration server. For SLURM,
+Artisan's local worker runner requires no orchestration server. For Slurm,
 install the separate `artisan-submitit` package and follow its cluster setup
 instructions. It submits one job per worker pack or one step inside an existing
 allocation; scientific units within each pack run sequentially.
+For Modal, see [Run Remote Workers](../how-to-guides/running-remote-workers.md).
 
 ---
 
@@ -155,7 +159,7 @@ current examples; removed APIs have no compatibility aliases.
 
 Upgrade Modal clients and worker code together and
 [explicitly prepare the matched worker deployment](../how-to-guides/running-remote-workers.md).
-For SLURM, use a compatible `artisan-submitit` provider and qualify it separately
+For Slurm, use a compatible `artisan-submitit` provider and qualify it separately
 on your cluster. Core Artisan qualification does not qualify external runner
 packages; see [step runner configuration](../how-to-guides/configuring-execution.md#choose-a-step-runner).
 

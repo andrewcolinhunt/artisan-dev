@@ -45,8 +45,10 @@ Within a run, a name-only step result or log read selects the current attempt
 at the highest logical step number that matches the name, even when that
 attempt has no outputs or failure logs. For another current position, query
 accepted artifact references and match `current_step_number`. Assessment and
-comparison selectors accept `step_number` to require a position. State when
-the available log reader cannot select the requested occurrence.
+comparison selectors accept `step_number` to require a position. Python's
+`inspect_step`, `inspect_csv` and `inspect_metrics` accept `step_run_id` for
+historical artifact reads. State when the available log reader cannot select
+the requested occurrence.
 
 Keep returned exact `step_run_id` values for assessment/comparison follow-ups.
 Never invent an attempt ID. Historical selections and current attempts answer

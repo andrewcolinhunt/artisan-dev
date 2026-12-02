@@ -63,11 +63,9 @@ project:
           children:
             - file: tutorials/06-storage/01-storage-and-logging.ipynb
             - file: tutorials/06-storage/02-external-file-storage.ipynb
-        - title: Compute Backends
+        - title: Compute Routing
           children:
             - file: tutorials/07-compute-backends/01-compute-routing.ipynb
-            - file: tutorials/07-compute-backends/04-modal-execution.ipynb
-            - file: tutorials/07-compute-backends/05-modal-r2-outputs.ipynb
         - title: Analysis
           children:
             - file: tutorials/08-analysis/01-provenance-graphs.ipynb
@@ -78,6 +76,10 @@ project:
             - file: tutorials/09-writing-operations/01-writing-an-operation.ipynb
             - file: tutorials/09-writing-operations/02-writing-a-composite.ipynb
             - file: tutorials/09-writing-operations/03-co-produced-outputs.ipynb
+        - title: Cloud tutorials (optional)
+          children:
+            - file: tutorials/07-compute-backends/04-modal-execution.ipynb
+            - file: tutorials/07-compute-backends/05-modal-r2-outputs.ipynb
 
     # ── Concepts ──
     - title: Concepts
@@ -119,12 +121,12 @@ project:
             - file: how-to-guides/execute-environments.md
             - file: how-to-guides/external-artifact-access.md
             - file: how-to-guides/running-remote-workers.md
-            - file: how-to-guides/debugging-executions.md
             - file: how-to-guides/configuring-s3.md
             - file: how-to-guides/op-container-images.md
         - title: Results
           children:
             - file: how-to-guides/inspecting-evidence.md
+            - file: how-to-guides/debugging-executions.md
             - file: how-to-guides/exporting-evidence.md
             - file: how-to-guides/exporting-publication-stores.md
             - file: how-to-guides/connecting-mcp.md
@@ -138,12 +140,12 @@ project:
         - file: reference/python-api.md
         - file: reference/comparison-to-alternatives.md
         - file: reference/glossary.md
-        - file: reference/composite-definition.md
 
     # ── Contributing ──
     - title: Contributing
       children:
         - file: contributing/index.md
+        - file: contributing/contributor-tasks.md
         - file: contributing/writing-docs.md
         - file: contributing/coding-conventions.md
         - file: contributing/tooling-decisions.md

@@ -91,14 +91,14 @@ its rows only after completion. See
 ### Step runners
 
 A runner places a worker and retains ownership of its transport and processes.
-Core supplies `LocalRunner`; external packages implement software resolution and
-worker launch using the contracts exported by `artisan.orchestration.runner_api`.
+Artisan supplies `LocalRunner` and an optional Modal runner. External providers
+use the contracts exported by `artisan.orchestration.runner_api`.
 
 | Runner | Worker placement |
 | --- | --- |
 | Local | Owned processes on the controller's host |
-| Modal provider | Prepared worker image on Modal |
-| Slurm provider | Scheduled cluster allocation |
+| `artisan.modal.ModalRunner` | Prepared worker image on Modal |
+| `artisan-submitit` | Scheduled Slurm allocation |
 
 Each execution unit has its own result handle. A worker may run several compatible
 units sequentially, and its owner remains active until shared resources close.
@@ -114,7 +114,9 @@ the target never started or that its work stopped. See
 
 ## How a step executes
 
-Each pipeline step follows three phases: **dispatch**, **execute**, and **commit**.
+For a creator step, the controller dispatches work, workers execute it, and the
+controller verifies and commits each accepted unit. It publishes the step's
+output selection once the unit outcomes are known.
 
 ```
          Orchestrator                 Worker                    Orchestrator
@@ -132,7 +134,7 @@ Each pipeline step follows three phases: **dispatch**, **execute**, and **commit
 ```
 
 Dispatch validates stored inputs before cache lookup or worker execution.
-Commit verifies staged results and marks the logical commit complete last.
+The controller verifies staged results and marks each logical commit complete last.
 Each Delta table write is atomic; Artisan's completion filter coordinates
 visibility across tables. Raw Delta reads bypass that filter.
 See [Execution Flow](execution-flow.md) for each phase.
@@ -207,11 +209,12 @@ for a complete example.
 
 ## Synchronous and asynchronous execution
 
-`pipeline.run()` waits for a terminal `StepResult`. `pipeline.submit()` returns
-a `StepFuture` after synchronous preparation, which can include waiting for
-predecessors, verifying inputs, and checking caches. It is not an immediate
-queueing operation. A future's output reference wires dependent work, and
-`result()` waits for completion.
+`pipeline.run()` waits for a terminal `StepResult`. `pipeline.submit()` captures
+the parameters and input references, records a pending attempt, and returns a
+`StepFuture`. You can wire its declared outputs into the next submission while
+the first step is still running. The queued step waits for its predecessors in
+this run, verifies inputs, and checks the cache. Call `result()` to wait for
+completion.
 
 The current manager uses a single-worker step executor: separate steps execute
 serially, while a creator step can dispatch its batches to parallel workers.

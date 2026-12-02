@@ -31,6 +31,10 @@ User-facing changes are recorded here using
 
 ### Changed
 
+- The Modal runner now ships with Artisan. Install `dexterity-artisan[modal]`
+  and import `ModalRunner` from `artisan.modal`. Update the controller and
+  prepare a matching worker deployment before running remote steps. See
+  [Run Remote Workers](docs/how-to-guides/running-remote-workers.md).
 - When several current steps share a name, pipeline wiring, named artifact
   inspection, failure logs and metric requests select the highest step number
   in the run. A pending or failed attempt at that position still takes

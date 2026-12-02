@@ -3,8 +3,9 @@
 Store Delta Lake tables, staged results, and external files on S3 or an
 S3-compatible service such as MinIO.
 
-**Prerequisites:** [Configuring Execution](configuring-execution.md),
-the `dexterity-artisan[s3]` install extra (`pip install 'dexterity-artisan[s3]'`).
+The repository's Pixi environment includes S3 dependencies. For a pip
+installation, use `pip install 'dexterity-artisan[s3]'`.
+See [Configure Execution](configuring-execution.md) for pipeline setup.
 
 **Related:** [Pipeline Configuration](../concepts/pipeline-configuration.md)
 explains how storage and execution settings fit together.
@@ -55,6 +56,8 @@ use your service's HTTPS endpoint for a remote store:
 
 ```python
 import os
+
+from artisan.schemas import StorageConfig
 
 storage = StorageConfig(
     protocol="s3",
@@ -161,7 +164,7 @@ pipeline.finalize()
 ```
 
 Replace the URI with a small CSV that exists on your selected endpoint. For
-repository qualification, see the [S3 test task](../getting-started/using-pixi.md#dev-environment).
+repository qualification, see the [S3 test task](../contributing/contributor-tasks.md#dev-environment).
 
 ---
 

@@ -256,8 +256,11 @@ global registry at class definition time. The registry maps operation names to
 their classes, enabling lookup by name via `OperationDefinition.get("name")`.
 Operation names must be unique across the applications loaded into a process.
 Trusted application loading rejects registration conflicts or failed imports
-before execution. Use the same application modules for workers, inspection,
-repair, and replay; see [application loading](../how-to-guides/configuring-execution.md#load-application-definitions-in-every-process).
+before execution. If an application import fails during discovery, Artisan
+discards its pending registrations. Correct the import failure and restart the
+interpreter before retrying startup. Use the same application modules for
+workers, inspection, repair, and replay. See
+[application loading](../how-to-guides/configuring-execution.md#load-application-definitions-in-every-process).
 
 ---
 

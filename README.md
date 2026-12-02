@@ -57,9 +57,10 @@ evaluation to stored data, or extend an existing workflow. Artisan can reuse
 cached results when qualified worker software, declared inputs, and settings
 match a previous computation.
 
-Artisan runs locally with worker processes. Optional runner providers place the
-same operation or composite lifecycle on Modal and Slurm. Tool dependencies are
-declared independently in locked Pixi projects.
+Artisan runs locally with worker processes. The bundled Modal runner and the
+separate `artisan-submitit` provider for Slurm place the same operation or
+composite lifecycle on remote workers. Tool dependencies are declared
+independently in locked Pixi projects.
 
 See the [orientation](docs/getting-started/orientation.md) for the execution and
 storage model, including its limits.
@@ -203,7 +204,7 @@ pixi run -e dev test-unit
 
 `test` includes local notebooks and requires Docker for container checks. S3
 tests use MinIO in Docker or a configured S3 endpoint. Modal checks are separate.
-See the [development task list](docs/getting-started/using-pixi.md#dev-environment)
+See the [development task list](docs/contributing/contributor-tasks.md#dev-environment)
 for focused suites and their resource requirements.
 
 ### Formatting and linting

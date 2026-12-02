@@ -37,10 +37,12 @@ of an older run. A run-scoped query at step 2 shows those three datasets. Their
 `origin_step_number` remains 0. When an artifact has no recorded pipeline
 origin, the query still shows its current step and returns `null` for the origin.
 
-`inspect_pipeline` defaults to the latest run. In contrast, omitting
-`pipeline_run_id` from `inspect_step`, `inspect_metrics`, or `inspect_csv`
-queries artifacts across runs, and a step filter means their first origin step.
-Pass the run ID explicitly when comparing a step's status with its outputs.
+`inspect_pipeline` defaults to the run with the most recently updated step
+attempt. This can differ from the most recently started run shown first by
+`list_runs`. Omitting `pipeline_run_id` and `step_run_id` from `inspect_step`,
+`inspect_metrics`, or `inspect_csv` queries artifacts across runs, and a step
+filter means their first origin step. Pass the run ID explicitly when comparing
+a step's status with its outputs.
 
 Run-scoped queries select the newest attempt at each step. A failed, cancelled,
 skipped, or unfinished retry has no accepted outputs; an earlier success is not
@@ -133,8 +135,9 @@ dashed arrows mark backward or passthrough connections.
 
 ### Step through a single-run store
 
-The notebook stepper and automatic frame exporter do not accept a run ID. They
-use origin steps across the store, so use them for a store containing one run:
+Use the notebook stepper or automatic frame exporter in a store containing one
+run. Artisan captures the graph data once for all the frames and uses origin
+steps across the store. Display those frames in Jupyter with the stepper.
 
 ```python
 from artisan.visualization import display_provenance_stepper
@@ -249,13 +252,14 @@ from artisan.visualization import PipelineTimings
 
 timings = PipelineTimings.from_delta(delta_root, pipeline_run_id=run_id)
 timings.step_timings()
-timings.execution_stats(step_number=1)
+timings.execution_timings(step_number=1)
 timings.plot_steps()
 ```
 
 Run-scoped execution timing includes work actually performed for that run.
 Cached outputs remain visible in results and provenance, but their historical
-execution duration is not charged to the current run.
+execution duration is excluded. Creator execution rows report outer unit
+durations and any recorded phase durations under `invocations`.
 
 ## Check unexpected results
 

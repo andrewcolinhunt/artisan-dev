@@ -67,9 +67,9 @@ from filenames or command arguments.
 ## Artisan's native orchestration boundary
 
 Artisan is independent of Prefect. `PipelineManager` owns step sequencing,
-input resolution, cache lookup, and persistence. Its native local runner uses
-worker processes; optional packages use the provider contracts exported by
-`artisan.orchestration.runner_api` for other infrastructure.
+input resolution, cache lookup, and persistence. Its local runner uses worker
+processes. Artisan also includes a Modal runner, available with the `modal`
+extra. External runners use the contracts in `artisan.orchestration.runner_api`.
 
 The separate `artisan-submitit` package submits one SLURM job per worker pack,
 or one step inside an existing allocation. Users pass configured runner instances

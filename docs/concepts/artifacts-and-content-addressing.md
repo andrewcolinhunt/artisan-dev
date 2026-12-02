@@ -115,8 +115,8 @@ how to use them:
   to the worker that materialized the config.
 - With `materialize=False` and `resolve_references=True`, preprocessing receives
   the unchanged config plus a read-only mapping of hydrated, materialized direct
-  dependencies. The mapping remains available in postprocess. References to
-  other configs are rejected in this mode.
+  dependencies. The mapping remains available in postprocess. A referenced
+  config is materialized with its reference markers intact.
 
 For a command that runs in a separate tool environment, prepare files with
 paths the command can access. Artisan preserves paths embedded inside file

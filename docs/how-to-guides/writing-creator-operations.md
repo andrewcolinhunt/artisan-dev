@@ -176,6 +176,7 @@ complete input contract and available materialization options.
 Set `materialize=False` for inputs you read directly through `artifact.content`,
 such as metrics or configs.
 
+(fixed-artifact-defaults)=
 ### Fixed artifact defaults
 
 Set `InputSpec.default` to finalized artifacts when an input has a fixed default.
@@ -267,8 +268,8 @@ optional in both. Use distinct role names when only one should be optional.
 | Derived from both | `{"inputs": ["reference"], "outputs": ["candidate"]}` | Output jointly uses an input reference and a newly produced candidate |
 | Generative | `{"inputs": []}` | Output has no parents |
 
-`None` is only valid for passthrough outputs. Artifact-producing curators
-follow the same explicit contract as creators. `{}` (empty dict) always raises
+Passthrough and composite outputs use `derives_from=None`. Artifact-producing
+curators follow the same explicit contract as creators. `{}` (empty dict) raises
 `ValidationError`. You can combine `"inputs"` and `"outputs"`; each listed
 role is required independently in its namespace unless its name is in
 `optional_parent_roles`. In `add_artifact`, use input IDs or exact input
@@ -584,9 +585,10 @@ Inside `preprocess` or `postprocess`, call
 direct dependencies, keyed by artifact ID. Each dependency is hydrated and has
 a local `materialized_path`; repeated references share the same object. Config
 markers stay unchanged, and dependencies remain available through postprocessing.
-Malformed IDs, missing or corrupt artifacts, and references to other configs fail
-before preprocessing. The input spec must set `materialize=False` and retain
-`hydrate=True` (the default); invalid combinations fail when the spec is created.
+Malformed IDs and missing or corrupt artifacts fail before preprocessing. A
+referenced config retains its own markers when materialized. The input spec must
+set `materialize=False` and retain `hydrate=True` (the default). Invalid
+combinations fail when the spec is created.
 
 For command execution, use these dependencies to prepare files under
 `inputs.preprocess_dir`, then return those files as declared execute inputs.
@@ -745,7 +747,7 @@ for the directory's lifetime and configuration contract.
 Plain function creators can also write directly to `ExecuteInput.files_dir`;
 they can use this postprocess pattern when selecting files after execution.
 
-This variant continues the `CopyCsv` example above. It keeps the same command
+Add this variant to the `CopyCsv` module above. It keeps the same command
 and explicit filename-matching contract, but returns file references. Each copy
 gets its own staging subdirectory so repeated basenames cannot overwrite one
 another. The original display name and extension remain separate from that path.
@@ -811,18 +813,20 @@ execution unit to succeed, including postprocessing and verification. This does
 not publish partial state from interrupted commands. Failed uploads can leave
 unreferenced objects; their cleanup is outside this workflow.
 
-Run the variant in a fresh temporary store, then hydrate new references after
-the pipeline closes. This continuation requires the `CopyCsv` and `RetainCsvFiles`
-definitions above installed in an importable application package and the local
-`cp` command. Prepare that command through the selected runner before submitting:
+Install the `CopyCsv` and `RetainCsvFiles` definitions in an application module
+such as `example_ops.creators`. Run the variant with the local `cp` command in a
+fresh temporary store, then hydrate the new references after the pipeline closes.
+Prepare the operation through the selected runner before submitting:
 
 ```python
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from artisan.operations.examples import DataGenerator
 from artisan.orchestration import PipelineManager
 from artisan.orchestration.runners import LocalRunner
 from artisan.storage import ArtifactStore
+from example_ops.creators import RetainCsvFiles
 
 runner = LocalRunner()
 runner.prepare(RetainCsvFiles)
@@ -1278,29 +1282,32 @@ with Executor() as executor:
     )
 ```
 
-For a persisted integration test, first put `ScaleData` in an installed,
-importable application package. Run it in a pipeline using that definition:
+For a persisted integration test, install `ScaleData` in an application module
+such as `example_ops.creators`. Run it with a temporary store:
 
 ```python
-from artisan.orchestration import PipelineManager
-from artisan.orchestration import StepStatus
-from artisan.operations.examples import DataGenerator
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-pipeline = PipelineManager.create(
-    name="test",
-    delta_root="test/delta",
-    staging_root="test/staging",
-)
-output = pipeline.output
-pipeline.run(definition=DataGenerator, name="source", params={"count": 3})
-step = pipeline.run(
-    definition=ScaleData,
-    inputs={"dataset": output("source", "datasets")},
-    batch_strategy={"artifacts_per_unit": 3},
-)
-assert step.status is StepStatus.SUCCEEDED
-assert step.succeeded_count == 1  # Three inputs in one accepted execution unit.
-pipeline.finalize()
+from artisan.operations.examples import DataGenerator
+from artisan.orchestration import PipelineManager, StepStatus
+from example_ops.creators import ScaleData
+
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    with PipelineManager.create(
+        name="test_scale_data",
+        delta_root=str(root / "delta"),
+        staging_root=str(root / "staging"),
+    ) as pipeline:
+        generated = pipeline.run(DataGenerator, params={"count": 3, "seed": 42})
+        step = pipeline.run(
+            ScaleData,
+            inputs={"dataset": generated.output("datasets")},
+            batch_strategy={"artifacts_per_unit": 3},
+        )
+        assert step.status is StepStatus.SUCCEEDED, step.error
+        assert step.succeeded_count == 1  # Three inputs in one accepted execution unit.
 ```
 
 ---

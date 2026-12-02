@@ -81,10 +81,10 @@ not unregistered paths. For cross-store ingestion, use the supported source
 storage/files-root settings; do not infer remote credentials or alter identifiers
 behind semantic references.
 
-An absent boundary differs from an explicitly empty input list. Empty required
-work can skip and stop later pipeline work; validate roles/types before relying on
-that behavior. An optional empty output is a valid result until a consumer selects
-it. Preserve ordered duplicates unless the selected curator deliberately deduplicates.
+Omit an input role to use its declared fixed artifacts, if any. Supply an empty
+list to select no artifacts for that role. An empty input boundary can skip the
+step and stop later pipeline work. Preserve ordered duplicates unless the
+selected curator deliberately deduplicates.
 
 ## Apply execution controls at the boundary
 
@@ -115,8 +115,9 @@ Use `create` for a new run, including rerunning a script against existing conten
 Use `resume` with an explicit run ID when appending to a particular run. Resume
 restores verified current results and rejects unresolved historical ownership;
 selected recovery does not invent success or abandon unknown work. Supply a
-configured external/default runner again when the recorded configuration requires
-it. Recorded names alone do not authorize constructing providers or importing apps.
+matching instance again if the original run used a configured default runner,
+including a configured local runner. Set cache and failure policy for new
+submissions when resuming.
 
 Pass trusted installed initializer modules through `application_modules` for
 application types. They are needed in fresh workers and relevant inspection,

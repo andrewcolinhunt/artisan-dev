@@ -61,7 +61,7 @@ sets `clean=False`. The caching examples show when to keep a previous run.
 ## Writing operations
 
 - [Writing an Operation](09-writing-operations/01-writing-an-operation.ipynb) (~20 min) — Build a creator and verify its output at two batch sizes
-- [Writing a Composite](09-writing-operations/02-writing-a-composite.ipynb) (~20 min) — Design and verify a reusable filtered output
+- [Writing a Composite](09-writing-operations/02-writing-a-composite.ipynb) (~20 min) — Export transformed datasets and metrics and verify their lineage
 - [Co-Produced Outputs](09-writing-operations/03-co-produced-outputs.ipynb) (~15 min) — Produce datasets and metrics with output-to-output lineage
 
 ## Cloud tutorials (optional)
