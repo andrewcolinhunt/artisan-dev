@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 from artisan.execution.exceptions import ArtifactValidationError
+from artisan.execution.executors.curator_metadata import validate_curator_metadata
 from artisan.execution.lineage.builder import build_edges
 from artisan.execution.lineage.enrich import (
     build_artifact_edges_from_types,
@@ -33,8 +34,6 @@ from artisan.execution.recording.recorder import (
 )
 from artisan.execution.recording.replay_snapshot import replay_recording_fields
 from artisan.execution.recording.stream_recorder import StreamRecorder
-from artisan.schemas.execution.curator_cache import CURATOR_CACHE_PROOF_KEY
-from artisan.schemas.execution.curator_carriers import CURATOR_CARRIER_INVENTORY_KEY
 from artisan.schemas.execution.curator_result import (
     ArtifactEmission,
     ArtifactResult,
@@ -47,21 +46,10 @@ from artisan.utils.json import artisan_json_default
 from artisan.utils.traceback import format_error
 
 logger = logging.getLogger(__name__)
-_RESERVED_METADATA = {
-    "timings",
-    "skip_reason",
-    "status",
-    "cancelled",
-    "skipped",
-    CURATOR_CACHE_PROOF_KEY,
-    CURATOR_CARRIER_INVENTORY_KEY,
-}
 
 
 def _snapshot_metadata(result: ArtifactStreamResult) -> dict[str, Any]:
-    if _RESERVED_METADATA.intersection(result.metadata):
-        msg = "Curator metadata uses reserved framework keys"
-        raise ValueError(msg)
+    validate_curator_metadata(result.metadata)
     return cast(
         dict[str, Any],
         json.loads(
