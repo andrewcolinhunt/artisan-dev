@@ -1,14 +1,9 @@
-"""Read operations and write preparation for artifact Delta tables.
-
-Artifacts are content-addressed; duplicate writes are no-ops.  All
-actual writes go through the staging/commit path (see ``staging.py``
-and ``commit.py``). This module provides query methods and DataFrame
-preparation for the artifact_index.
-"""
+"""Read content-addressed artifacts from Delta tables."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
+from functools import partial
 from typing import TYPE_CHECKING, cast
 
 import polars as pl
@@ -16,32 +11,27 @@ from fsspec import AbstractFileSystem
 
 from artisan.errors import ArtifactIntegrityError
 from artisan.schemas.artifact.base import Artifact
-from artisan.schemas.artifact.external import sanitized_uri, validate_persistable_uri
 from artisan.schemas.artifact.file_ref import FileRefArtifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
-from artisan.storage.core.committed_scan import filter_committed_rows
+from artisan.storage.core.artifact_hydration import hydrate_artifact_row
 from artisan.storage.core.curator_view import CuratorView
 from artisan.storage.core.provenance_store import ProvenanceStore
 from artisan.storage.core.store_read_scope import (
     RetainedStoreReadScope,
     with_read_scope,
 )
-from artisan.storage.core.table_schemas import get_physical_schema_for_path, get_schema
-from artisan.storage.io.bounded_evidence import DiskTable
-from artisan.storage.io.delta_files import DeltaSnapshot
 from artisan.storage.io.retained_store import (
     open_retained_store,
     resolve_store_files_root,
 )
-from artisan.utils.path import uri_join
 
 if TYPE_CHECKING:
     from artisan.storage.core.query_view import QueryScope, QueryView
 
 
 class ArtifactStore:
-    """Query and prepare artifacts stored in Delta Lake tables.
+    """Query artifacts stored in Delta Lake tables.
 
     Attributes:
         base_path: Root URI/path for Delta Lake tables.
@@ -119,12 +109,6 @@ class ArtifactStore:
         if direct and table == TablePath.ARTIFACT_EDGES:
             return view.artifact_edges(direct=True)
         return view.scan(table)
-
-    def _read_controls(self) -> pl.DataFrame:
-        if isinstance(self._view, CuratorView):
-            return self._view.controls.clone()
-        msg = "Commit controls require an active retained store view"
-        raise ValueError(msg)
 
     @property
     def provenance(self) -> ProvenanceStore:
@@ -205,9 +189,13 @@ class ArtifactStore:
 
         row = result.row(0, named=True)
         model_cls = ArtifactTypeDef.get_model(artifact_type)
-        artifact = cast("Artifact", model_cls.from_row(row))  # type: ignore[attr-defined]
-        self._attach_verified_location(artifact)
-        return artifact
+        return hydrate_artifact_row(
+            model_cls,
+            row,
+            location_uris=self._location_uris,
+            fs=self._fs,
+            files_root=self.files_root,
+        )
 
     @with_read_scope
     def get_artifacts_by_type(
@@ -255,10 +243,16 @@ class ArtifactStore:
         """Hydrate committed or staged rows through the same integrity boundary."""
         model_cls = ArtifactTypeDef.get_model(artifact_type)
         artifacts: dict[str, Artifact] = {}
+        location_uris = partial(self._location_uris, candidate_locations=locations)
         for row in rows.iter_rows(named=True):
-            artifact = cast("Artifact", model_cls.from_row(row))  # type: ignore[attr-defined]
+            artifact = hydrate_artifact_row(
+                model_cls,
+                row,
+                location_uris=location_uris,
+                fs=self._fs,
+                files_root=self.files_root,
+            )
             assert artifact.artifact_id is not None
-            self._attach_verified_location(artifact, locations)
             artifacts[artifact.artifact_id] = artifact
 
         return artifacts
@@ -281,197 +275,6 @@ class ArtifactStore:
             row["artifact_id"]: FileRefArtifact.from_row(row)
             for row in rows.iter_rows(named=True)
         }
-
-    def validate_staged_artifacts(
-        self,
-        tables: dict[str, DiskTable],
-        references: dict[str, set[str]],
-        *,
-        per_execution_artifact_ids: dict[str, set[str]],
-        committed_snapshots: dict[str, DeltaSnapshot] | None = None,
-    ) -> dict[str, str]:
-        """Check worker eligibility before hydrating each selected artifact alone."""
-        if (
-            self._fixed_view is not None
-            and not isinstance(self._fixed_view, CuratorView)
-        ) or (
-            self._read_scope is not None
-            and not isinstance(self._read_scope, RetainedStoreReadScope)
-        ):
-            msg = "Inspection views cannot validate staged writes"
-            raise ValueError(msg)
-        controls = self._read_controls()
-        referenced_ids = set().union(*references.values())
-        for table in tables.values():
-            if "artifact_id" in table.schema:
-                for frame in table.iter_frames(columns=["artifact_id"]):
-                    referenced_ids.update(frame["artifact_id"].to_list())
-        index_rows = self._validation_rows(
-            TablePath.ARTIFACT_INDEX.value,
-            ["artifact_id", "artifact_type"],
-            referenced_ids,
-            controls,
-            committed_snapshots,
-        )
-        types: dict[str, str] = {}
-        committed_ids: set[str] = set()
-        for frame in index_rows:
-            committed_ids.update(frame["artifact_id"].to_list())
-            self._update_validation_types(types, frame)
-        for execution_id, artifact_ids in references.items():
-            missing = (
-                artifact_ids - committed_ids - per_execution_artifact_ids[execution_id]
-            )
-            if missing:
-                msg = f"Missing staged artifact references for {execution_id}: {sorted(missing)!r}"
-                raise ArtifactIntegrityError(msg)
-        index = tables.get(TablePath.ARTIFACT_INDEX.value)
-        if index is not None:
-            for frame in index.iter_frames(columns=["artifact_id", "artifact_type"]):
-                self._update_validation_types(types, frame)
-        missing = referenced_ids - types.keys()
-        if missing:
-            msg = f"Missing staged artifact references: {sorted(missing)!r}"
-            raise ArtifactIntegrityError(msg)
-        locations = self._validation_locations(
-            tables, referenced_ids, controls, committed_snapshots
-        )
-        for artifact_type in sorted(set(types.values())):
-            definition = ArtifactTypeDef.get(artifact_type)
-            ids = {key for key, kind in types.items() if kind == artifact_type}
-            self._validate_content_rows(
-                definition.table_path,
-                artifact_type,
-                ids,
-                tables,
-                locations,
-                controls,
-                committed_snapshots,
-            )
-        for definition in ArtifactTypeDef.get_all().values():
-            candidate = tables.get(definition.table_path)
-            if candidate is not None and any(
-                types.get(key[0]) != definition.key for key in candidate.keys
-            ):
-                msg = "Staged content disagrees with its artifact index"
-                raise ArtifactIntegrityError(msg)
-        return types
-
-    @staticmethod
-    def _update_validation_types(types: dict[str, str], frame: pl.DataFrame) -> None:
-        for artifact_id, artifact_type in frame.select(
-            "artifact_id", "artifact_type"
-        ).iter_rows():
-            if not isinstance(artifact_type, str) or not artifact_type:
-                msg = "Invalid staged artifact type"
-                raise ArtifactIntegrityError(msg)
-            ArtifactTypeDef.get(artifact_type)
-            if types.setdefault(artifact_id, artifact_type) != artifact_type:
-                msg = f"Conflicting staged artifact type for {artifact_id}"
-                raise ArtifactIntegrityError(msg)
-
-    def _validation_snapshot(
-        self, table: str, snapshots: dict[str, DeltaSnapshot] | None
-    ) -> DeltaSnapshot:
-        if snapshots is not None:
-            if table not in snapshots:
-                msg = (
-                    f"Missing audited table {table!r}: its physical data was unreadable"
-                )
-                raise ArtifactIntegrityError(msg)
-            return snapshots[table]
-        return DeltaSnapshot(
-            uri_join(self.base_path, table),
-            get_physical_schema_for_path(table),
-            fs=self._fs,
-            storage_options=self._storage_options,
-        )
-
-    def _validation_rows(
-        self,
-        table: str,
-        columns: list[str],
-        ids: set[str],
-        controls: pl.DataFrame,
-        snapshots: dict[str, DeltaSnapshot] | None,
-    ) -> Iterator[pl.DataFrame]:
-        """Locate visible IDs through metadata before decoding matching payloads."""
-        snapshot = self._validation_snapshot(table, snapshots)
-        selected: dict[str, set[int]] = {}
-        for path, positions, frame in snapshot.iter_located(
-            ["artifact_id", "logical_commit_id"]
-        ):
-            visible = filter_committed_rows(frame, table, controls)
-            owners = set(visible["logical_commit_id"].to_list())
-            keep = {
-                position
-                for position, row in zip(
-                    positions, frame.iter_rows(named=True), strict=True
-                )
-                if row["artifact_id"] in ids and row["logical_commit_id"] in owners
-            }
-            if keep:
-                selected.setdefault(path, set()).update(keep)
-        yield from snapshot.iter_frames(columns=columns, rows_by_file=selected)
-
-    def _validation_locations(
-        self,
-        tables: dict[str, DiskTable],
-        ids: set[str],
-        controls: pl.DataFrame,
-        snapshots: dict[str, DeltaSnapshot] | None,
-    ) -> pl.DataFrame:
-        path = TablePath.ARTIFACT_LOCATIONS.value
-        frames = list(
-            self._validation_rows(
-                path, ["artifact_id", "uri"], ids, controls, snapshots
-            )
-        )
-        if path in tables:
-            frames.extend(tables[path].iter_frames())
-        return (
-            pl.concat(frames).unique()
-            if frames
-            else pl.DataFrame(schema=get_schema(TablePath.ARTIFACT_LOCATIONS))
-        )
-
-    def _validate_content_rows(
-        self,
-        table_path: str,
-        artifact_type: str,
-        ids: set[str],
-        tables: dict[str, DiskTable],
-        locations: pl.DataFrame,
-        controls: pl.DataFrame,
-        snapshots: dict[str, DeltaSnapshot] | None,
-    ) -> None:
-        definition = ArtifactTypeDef.get(artifact_type)
-        seen: set[str] = set()
-        sources = [
-            self._validation_rows(
-                table_path, list(definition.polars_schema()), ids, controls, snapshots
-            )
-        ]
-        if table_path in tables:
-            sources.append(
-                tables[table_path].iter_frames(
-                    keys={(key,) for key in ids} & set(tables[table_path].keys)
-                )
-            )
-        for frames in sources:
-            for frame in frames:
-                for index in range(frame.height):
-                    row = frame.slice(index, 1)
-                    artifact_id = row.item(0, "artifact_id")
-                    self._hydrate_rows(
-                        artifact_type,
-                        row,
-                        locations.filter(pl.col("artifact_id") == artifact_id),
-                    )
-                    seen.add(artifact_id)
-        if ids != seen:
-            msg = f"Missing staged content for {sorted(ids - seen)!r}"
-            raise ArtifactIntegrityError(msg)
 
     @with_read_scope
     def artifact_exists(self, artifact_id: str) -> bool:
@@ -532,58 +335,22 @@ class ArtifactStore:
                 raise ArtifactIntegrityError(msg)
         return type_map
 
-    def _attach_verified_location(
-        self, artifact: Artifact, candidate_locations: pl.DataFrame | None = None
-    ) -> None:
-        """Select and verify a deterministic location for an external artifact."""
-        if not artifact.EXTERNALLY_BACKED:
-            return
+    def _location_uris(
+        self, artifact_id: str, candidate_locations: pl.DataFrame | None = None
+    ) -> list[str]:
         if isinstance(self._view, CuratorView):
             self._view.exclude_cache("untracked_external_content")
-        assert artifact.artifact_id is not None
-        if candidate_locations is not None:
-            rows = candidate_locations.filter(
-                pl.col("artifact_id") == artifact.artifact_id
-            ).select("uri")
-        else:
-            rows = (
-                self._scan(TablePath.ARTIFACT_LOCATIONS)
-                .filter(pl.col("artifact_id") == artifact.artifact_id)
-                .select("uri")
-                .collect()
-            )
-        locations = sorted(
-            set(rows["uri"].to_list()),
-            key=lambda uri: (not self._is_managed_location(uri), uri),
+        rows = (
+            self._scan(TablePath.ARTIFACT_LOCATIONS)
+            if candidate_locations is None
+            else candidate_locations.lazy()
         )
-        attempted: list[str] = []
-        for uri in locations:
-            attempted.append(sanitized_uri(uri))
-            try:
-                validate_persistable_uri(uri)
-            except ValueError as exc:
-                msg = f"Persisted artifact location is invalid: {sanitized_uri(uri)!r}"
-                raise ArtifactIntegrityError(msg) from exc
-            artifact._bind_managed_location(uri)
-            try:
-                artifact.verify_external_content(fs=self._fs)
-            except ArtifactIntegrityError:
-                raise
-            except Exception:
-                continue
-            return
-        msg = (
-            f"External {artifact.artifact_type} artifact {artifact.artifact_id} "
-            f"has no readable verified location; attempted {attempted!r}"
+        return (
+            rows.filter(pl.col("artifact_id") == artifact_id)
+            .select("uri")
+            .collect()["uri"]
+            .to_list()
         )
-        raise ArtifactIntegrityError(msg)
-
-    def _is_managed_location(self, uri: str) -> bool:
-        """Return whether a URI is under the configured managed files root."""
-        if self.files_root is None:
-            return False
-        root = self.files_root.rstrip("/")
-        return uri == root or uri.startswith(f"{root}/")
 
     @with_read_scope
     def capture_associated(

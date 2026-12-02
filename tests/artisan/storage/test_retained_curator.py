@@ -20,7 +20,11 @@ from fixtures.retained_results import RetainedCase, _derive, boundary_artifact
 from fsspec import AbstractFileSystem
 from pydantic import PrivateAttr
 
-from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
+from artisan.errors import (
+    ArtifactIntegrityError,
+    PersistenceIntegrityError,
+    StoreIntegrityError,
+)
 from artisan.execution.lineage.graph import OccurrenceGraph
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.operations.curator.filter import Criterion, Filter
@@ -970,6 +974,53 @@ def test_curator_admission_rejects_source_accepted_after_frozen_view(
     )
     with pytest.raises(StoreIntegrityError, match="admitted completed view"):
         publish_curator_admission(changed, committer)
+
+
+@pytest.mark.parametrize("admitted_owner", [False, True])
+def test_curator_acceptance_checks_current_rows_for_admitted_owners(
+    raw_backend_fs: Backend, tmp_path: Path, admitted_owner: bool
+) -> None:
+    fs, storage, root = raw_backend_fs
+    committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
+    _, receipt = admit_case(committer, tmp_path, kind="alias")
+    accepted = committer.accept(receipt)
+    original = RetainedReader(committer).read(receipt).output("data")[0]
+    operation = Merge()
+    coordinator, admission, reference = admit_curator(
+        committer, operation, {"first": (original,)}, step_run_id="b" * 32
+    )
+    staged, terminal = stage_curator(coordinator, admission, operation)
+    assert staged.execution_run_id is not None
+
+    index = TablePath.ARTIFACT_INDEX
+    owner = accepted.logical_commit_id if admitted_owner else f"step_result:{'c' * 32}"
+    row = {
+        "artifact_id": original.artifact.artifact_id,
+        "artifact_type": "metric",
+        "origin_step_number": original.artifact.origin_step_number,
+        "metadata": "{}",
+        "logical_commit_id": owner,
+    }
+    append_table_files(
+        committer._snapshot(index.value),
+        [pl.DataFrame([row], schema=get_physical_schema(index))],
+        step_number=original.artifact.origin_step_number,
+        statistics_columns=["logical_commit_id"],
+    )
+
+    if admitted_owner:
+        with pytest.raises(
+            ArtifactIntegrityError, match="Conflicting staged artifact type"
+        ):
+            coordinator.finish(reference, staged.execution_run_id, terminal)
+        assert (
+            read_curator_plan(committer.delta_root, reference.step_run_id, fs) is None
+        )
+    else:
+        assert (
+            coordinator.finish(reference, staged.execution_run_id, terminal).status
+            == StepStatus.SUCCEEDED
+        )
 
 
 def test_curator_reader_rejects_unplanned_owned_rows(
