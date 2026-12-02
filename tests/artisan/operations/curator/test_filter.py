@@ -1304,6 +1304,36 @@ def _build_multi_artifact_store(
     return store, pt_ids, m_ids
 
 
+def test_filter_evaluates_each_comparison_once_per_chunk() -> None:
+    store, primary_ids, _ = _build_multi_artifact_store(5, lambda index: index)
+    operation = Filter(
+        params=Filter.Params(
+            criteria=[
+                Criterion(metric="score", operator="ge", value=1),
+                Criterion(metric="score", operator="lt", value=4),
+            ],
+            chunk_size=2,
+        )
+    )
+    with patch(
+        "artisan.operations.curator.filter._criterion_to_expr", wraps=_criterion_to_expr
+    ) as comparison:
+        result = operation.execute_curator({"passthrough": _df(primary_ids)}, 1, store)
+    assert [call.args[0].metric for call in comparison.call_args_list] == [
+        "__criterion_0",
+        "__criterion_1",
+    ] * 3
+    assert [len(call.args[0]) for call in store.load_metrics_df.call_args_list] == [
+        2,
+        2,
+        1,
+    ]
+    assert result.passthrough["passthrough"] == primary_ids[1:4]
+    diagnostics = result.metadata["diagnostics"]
+    assert [item["pass_count"] for item in diagnostics["criteria"]] == [4, 4]
+    assert [stage["count"] for stage in diagnostics["funnel"]] == [5, 4, 3]
+
+
 class TestFilterChunkedEvaluation:
     """Tests for chunked hydration + evaluation."""
 
