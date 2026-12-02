@@ -23,6 +23,7 @@ from artisan.execution.external_access import freeze_external_files
 from artisan.execution.inputs.local_context import capture_local_context
 from artisan.execution.invocation import InvocationPaths, invoke_operation
 from artisan.execution.local_execution import execute_local_call, local_inputs
+from artisan.execution.recording.commands import operation_command_scope
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.external_descriptor import PreparedExternalFiles
@@ -158,7 +159,7 @@ def _invoke_creator_partition(
         if has_command_scope() or operation.is_command_op()
         else nullcontext()
     )
-    with scope:
+    with operation_command_scope(operation), scope:
         paths = (
             InvocationPaths.create(root / uuid4().hex)
             if root is not None

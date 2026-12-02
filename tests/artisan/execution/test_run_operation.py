@@ -729,9 +729,52 @@ def test_run_operation_native_authored_command_manages_its_own_process() -> None
     assert not command_supervisor.has_command_scope()
 
 
+def test_nested_phase_commands_have_separate_diagnostic_invocations() -> None:
+    def command(label: str) -> None:
+        run_command(
+            IdentityCommandEnvironment(), [sys.executable, "-c", f"print({label!r})"]
+        )
+
+    class Child(_Generate):
+        name = "direct_child_phase_commands"
+
+        def preprocess(self, inputs: PreprocessInput) -> dict[str, Any]:
+            command("child preprocess")
+            return super().preprocess(inputs)
+
+        def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
+            command("child execute")
+            return super().execute_function(inputs)
+
+        def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
+            command("child postprocess")
+            return super().postprocess(inputs)
+
+    class Parent(_Generate):
+        name = "direct_parent_phase_commands"
+
+        def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
+            command("parent before")
+            run_operation(Child)
+            command("parent after")
+            return super().execute_function(inputs)
+
+    with command_supervisor.managed_invocation(), capture_commands() as recorder:
+        assert run_operation(Parent).success
+    commands = {
+        record.requested_argv[-1]: record for record in recorder.snapshot().commands
+    }
+    before = commands["print('parent before')"]
+    after = commands["print('parent after')"]
+    assert before.invocation == after.invocation
+    assert (before.sequence, after.sequence) == (0, 1)
+    assert len({record.invocation for record in commands.values()}) == 4
+
+
 @pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("joined_thread", [False, True])
 def test_run_operation_caught_child_cleanup_failure_prevents_success(
-    monkeypatch: pytest.MonkeyPatch, managed: bool
+    monkeypatch: pytest.MonkeyPatch, managed: bool, joined_thread: bool
 ) -> None:
     from contextlib import nullcontext
 
@@ -772,10 +815,14 @@ def test_run_operation_caught_child_cleanup_failure_prevents_success(
         name = "direct_unconfirmed_cleanup_child"
 
         def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
-            run_command(
-                IdentityCommandEnvironment(),
-                [sys.executable, "-c", "raise SystemExit(5)"],
-            )
+            command = [sys.executable, "-c", "raise SystemExit(5)"]
+            if joined_thread:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pool.submit(
+                        run_command, IdentityCommandEnvironment(), command
+                    ).result()
+            else:
+                run_command(IdentityCommandEnvironment(), command)
             pytest.fail("Command unexpectedly succeeded")
 
     class Parent(_Generate):
