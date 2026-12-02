@@ -18,7 +18,12 @@ import sys
 from collections.abc import Sequence
 from typing import Literal
 
-from artisan._registration import pending_registrations, register, registration_view
+from artisan._registration import (
+    concurrent_registration_modules,
+    pending_registrations,
+    register,
+    registration_view,
+)
 from artisan.errors import ApplicationRegistrationError
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.registry.models import (
@@ -178,17 +183,17 @@ def bootstrap_applications(modules: Sequence[str], *, purpose: str = "runtime") 
 
     Raises:
         ApplicationRegistrationError: An import fails, a relevant registration
-            collides, or a previous failed import requires a fresh interpreter.
+            collides, or an overlapping import is unfinished or needs a restart.
     """
     resolved = validate_application_modules(modules)
     selected = (*_BUILTIN_MODULES, *resolved)
-    _check_previous_failures(selected, purpose)
+    _check_startup_state(selected, purpose)
     report = discover(list(resolved), include_environment=False)
     if report.errors:
         failure = report.errors[0]
         msg = f"Application {failure.module} failed to load for {purpose} ({failure.error_type}); restart the interpreter"
         raise ApplicationRegistrationError(msg) from None
-    _check_previous_failures(selected, purpose)
+    _check_startup_state(selected, purpose)
     if any(
         module_is_within(imported, name) or module_is_within(name, imported)
         for imported in registration_view(_import_collisions)
@@ -204,7 +209,18 @@ def bootstrap_applications(modules: Sequence[str], *, purpose: str = "runtime") 
             raise ApplicationRegistrationError(msg)
 
 
-def _check_previous_failures(selected: Sequence[str], purpose: str) -> None:
+def _check_startup_state(selected: Sequence[str], purpose: str) -> None:
+    pending = concurrent_registration_modules()
+    for name in selected:
+        if any(
+            module_is_within(module, name) or module_is_within(name, module)
+            for module in pending
+        ):
+            msg = f"Application {name} still has pending registrations for {purpose}"
+            error = ApplicationRegistrationError(msg)
+            error.envelope.recovery_hint = "RETRY_LATER"
+            error.envelope.hint = "Retry after the other application import finishes."
+            raise error
     for failed in _failed_imports.copy():
         if any(
             module_is_within(failed, name) or module_is_within(name, failed)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from threading import RLock, local
+from threading import RLock, get_ident, local
 from typing import Any, cast
 
 type _Registry = dict[Any, Any] | list[Any]
@@ -12,6 +12,7 @@ type _Registration = tuple[str | None, Callable[[], bool]]
 
 _current = local()
 _commit_lock = RLock()
+_pending_by_thread: dict[int, set[str]] = {}
 
 
 class PendingRegistrations:
@@ -41,9 +42,11 @@ class PendingRegistrations:
     def before[State: _Registry](self, registry: State) -> State:
         return self._copies(registry)[0]
 
-    def register(self, module: str | None, write: Callable[[], bool]) -> None:
-        if write():
-            self._registrations.append((module, write))
+    def register(self, module: str | None, write: Callable[[], bool]) -> bool:
+        if not write():
+            return False
+        self._registrations.append((module, write))
+        return True
 
     def commit(self) -> PendingRegistrations:
         # Revalidate against current state: unrelated threads can register
@@ -79,11 +82,24 @@ def registration_view[State: _Registry](registry: State) -> State:
 
 def register(module: str | None, write: Callable[[], bool]) -> None:
     batch: PendingRegistrations | None = getattr(_current, "batch", None)
-    if batch is not None:
-        batch.register(module, write)
-    else:
+    if batch is None:
         with _commit_lock:
             write()
+    elif batch.register(module, write) and module is not None:
+        with _commit_lock:
+            _pending_by_thread.setdefault(get_ident(), set()).add(module)
+
+
+def concurrent_registration_modules() -> set[str]:
+    """Return modules with registrations staged by other threads."""
+    caller = get_ident()
+    with _commit_lock:
+        return {
+            module
+            for owner, modules in _pending_by_thread.items()
+            if owner != caller
+            for module in modules
+        }
 
 
 @contextmanager
@@ -95,3 +111,6 @@ def pending_registrations() -> Iterator[PendingRegistrations]:
         yield batch
     finally:
         _current.batch = parent
+        if parent is None:
+            with _commit_lock:
+                _pending_by_thread.pop(get_ident(), None)
