@@ -10,6 +10,7 @@ from typing import Any, cast
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.command_record import CommandRecording
 from artisan.schemas.execution.replay import ReplaySnapshot
+from artisan.utils.json import child_pointer
 
 
 @dataclass(frozen=True)
@@ -154,7 +155,7 @@ class PublicationPolicy:
         entries = value.items() if isinstance(value, dict) else enumerate(value)
         for key, item in entries:
             self.protected(key, "replay configuration key")
-            child = pointer + "/" + str(key).replace("~", "~0").replace("/", "~1")
+            child = child_pointer(pointer, key)
             if isinstance(item, str) and self.matches(item):
                 if isinstance(value, dict):
                     value[cast(str, key)] = None
