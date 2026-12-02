@@ -1137,8 +1137,19 @@ uses the command path for a Python body and requires its existing file-based
 contract. Managed commands preserve cancellation and cleanup; they do not create
 pipeline steps. See [environment preparation](execute-environments.md) for setup.
 
-Calls are sequential. Calling this helper from a normal managed operation is
-supported; recursive helper calls and concurrent calls in one process are not.
+An operation can call `run_operation` from any of its Python phases and use
+the result before continuing. The child runs on the calling thread and has its
+own input occurrences, artifact locators, and command scope when needed.
+Overlapping calls from other threads in the same process raise an error.
+
+Pass each child's inputs and captured context explicitly. For a file-backed
+child, choose a `work_dir` outside directories the parent scans for its own
+outputs. The parent decides which child results to keep and declares its
+own output lineage using its own input references.
+
+A parent can catch a child error and continue when command cleanup is confirmed.
+If cleanup cannot be confirmed, further calls in the chain fail and the parent
+cannot return a successful result.
 
 ### Select calls through run configuration
 
@@ -1146,6 +1157,11 @@ Use `CalledOperation` to bind a callback key to a creator class and fixed
 parameters before submitting the parent step. Supply the same selection to
 runner preparation and submission. The parent calls `run_operation` with the
 key and the exact creator class bound to it.
+
+In-process children inherit the admitted selection and current interpreter.
+Include the keys for every configured descendant in the parent's selection.
+When calling the same operations in a standalone program, pass explicit
+parameters and omit `selection_key`.
 
 ```python
 from pathlib import Path
