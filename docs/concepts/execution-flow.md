@@ -268,7 +268,7 @@ source. A composite may call tools with different declarations while keeping one
 worker. Normal invocation reuses prepared targets and never installs dependencies
 or deploys a provider. See [environment preparation](../how-to-guides/execute-environments.md).
 
-On Linux, a local worker pack has a supervisor for its shared worker process.
+A local worker pack has a supervisor for its shared worker process.
 Each unit starts its own command supervisor on its first managed command. Units
 that run entirely in the worker's Python interpreter need no command supervisor.
 Configured native calls run in the caller's interpreter, whether the caller is
@@ -447,8 +447,14 @@ On Linux, an independent supervisor owns native commands before they
 start. Cleanup requests a graceful stop, then forces termination within a shared
 bounded deadline. Registered nested commands remain covered even after their
 parent worker exits. Built-in Docker additionally requires removal of the exact
-owned container. Arbitrarily detached work and external daemons are outside this
-contract; see [managed command limits](../how-to-guides/configuring-execution.md#keep-managed-commands-in-the-foreground).
+owned container. Detached work and external daemons are outside the ownership
+contract.
+
+On Apple Silicon macOS, `confirmed` cancellation and `closed` ownership cover
+the worker and the foreground process groups Artisan supervises. A descendant
+that leaves those groups can still be running after finalization. See
+[managed command limits](../how-to-guides/configuring-execution.md#keep-managed-commands-in-the-foreground)
+for the ownership contract on all platforms.
 
 Remote cancellation must target the owned call or scheduler job and establish
 worker and command closure. A provider accepting the cancellation request does
