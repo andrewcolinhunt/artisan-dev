@@ -14,6 +14,7 @@ from typing import (
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from artisan._registration import register, registration_view
 from artisan.operations.base._role_docs import (
     append_role_docs,
     get_registered,
@@ -89,7 +90,12 @@ class CompositeDefinition(BaseModel):
         validate_role_enums(cls)
         append_role_docs(cls)
 
-        CompositeDefinition._registry[cls.name] = cls
+        register(cls.__module__, lambda: CompositeDefinition._register_class(cls))
+
+    @staticmethod
+    def _register_class(cls: type[CompositeDefinition]) -> bool:
+        registration_view(CompositeDefinition._registry)[cls.name] = cls
+        return True
 
     @classmethod
     def get(cls, name: str) -> type[CompositeDefinition]:
@@ -105,11 +111,11 @@ class CompositeDefinition(BaseModel):
             KeyError: If name is not registered.
         """
         result: type[CompositeDefinition] = get_registered(
-            name, cls._registry, "composite"
+            name, registration_view(cls._registry), "composite"
         )
         return result
 
     @classmethod
     def get_all(cls) -> dict[str, type[CompositeDefinition]]:
         """Return a copy of the composite registry."""
-        return dict(cls._registry)
+        return dict(registration_view(cls._registry))

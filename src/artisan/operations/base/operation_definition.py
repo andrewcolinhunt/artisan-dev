@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 from pydantic import BaseModel, ConfigDict
 
+from artisan._registration import register, registration_view
 from artisan.errors import ArtisanError, ErrorCode
 from artisan.operations.base._param_docs import (
     _extract_arg_descriptions,
@@ -524,13 +525,18 @@ class OperationDefinition(BaseModel):
         cls._validate_params_documented()
 
         if cls.name:
-            existing = OperationDefinition._registry.get(cls.name)
-            if existing is None:
-                OperationDefinition._registry[cls.name] = cls
-            elif existing is not cls:
-                OperationDefinition._name_collisions.append(
-                    (cls.name, existing.__module__, cls.__module__)
-                )
+            register(cls.__module__, lambda: OperationDefinition._register_class(cls))
+
+    @staticmethod
+    def _register_class(cls: type[OperationDefinition]) -> bool:
+        operations = registration_view(OperationDefinition._registry)
+        existing = operations.get(cls.name)
+        if existing is None:
+            operations[cls.name] = cls
+        elif existing is not cls:
+            collisions = registration_view(OperationDefinition._name_collisions)
+            collisions.append((cls.name, existing.__module__, cls.__module__))
+        return existing is not cls
 
     @classmethod
     def _validate_registry_metadata(cls) -> None:
@@ -861,14 +867,14 @@ class OperationDefinition(BaseModel):
             KeyError: If name is not registered.
         """
         result: type[OperationDefinition] = get_registered(
-            name, cls._registry, "operation"
+            name, registration_view(cls._registry), "operation"
         )
         return result
 
     @classmethod
     def get_all(cls) -> dict[str, type[OperationDefinition]]:
         """Return a copy of the operation registry."""
-        return dict(cls._registry)
+        return dict(registration_view(cls._registry))
 
 
 def _inputs_json(op_name: str, inputs: dict[str, Any]) -> str:

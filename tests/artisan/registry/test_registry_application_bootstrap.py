@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import subprocess
 import sys
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
@@ -119,8 +121,6 @@ def test_missing_package_is_a_configuration_error() -> None:
 )
 def test_transitive_collisions_keep_import_attribution_in_fresh_process(tmp_path, mode):
     import os
-    import subprocess
-    import textwrap
 
     package = tmp_path / "review_facade"
     package.mkdir()
@@ -132,7 +132,7 @@ def test_transitive_collisions_keep_import_attribution_in_fresh_process(tmp_path
         "class ConflictingGenerator(DataGenerator):\n"
         "    name = DataGenerator.name\n"
     )
-    script = textwrap.dedent("""
+    script = dedent("""
         import sys
         from artisan.errors import ApplicationRegistrationError
         from artisan.registry import bootstrap_applications, discover
@@ -160,3 +160,57 @@ def test_transitive_collisions_keep_import_attribution_in_fresh_process(tmp_path
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_bootstrap_rejects_cached_dependency_with_rolled_back_registrations(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "failed_plugin.py").write_text(
+        "import cached_dependency\n"
+        "import cached_unrelated\n"
+        "raise RuntimeError('unsafe-secret-value')\n"
+    )
+    package = tmp_path / "cached_dependency"
+    package.mkdir()
+    (package / "__init__.py").write_text("from . import types\n")
+    (package / "types.py").write_text(
+        "from artisan.schemas import ArtifactTypes\n"
+        "ArtifactTypes.register('dependency_artifact')\n"
+    )
+    (tmp_path / "cached_unrelated.py").write_text(
+        "from artisan.schemas import ArtifactTypes\nArtifactTypes.register('csv')\n"
+    )
+    script = dedent("""
+        import sys
+
+        from artisan.errors import ApplicationRegistrationError
+        from artisan.registry import bootstrap_applications, discover
+        from artisan.schemas import ArtifactTypes
+
+        sys.path.insert(0, sys.argv[1])
+        report = discover(["failed_plugin"], include_environment=False)
+        assert [e.error_type for e in report.errors] == ["RuntimeError"]
+        assert "cached_dependency.types" in sys.modules
+        assert "cached_unrelated" in sys.modules
+        assert not hasattr(ArtifactTypes, "DEPENDENCY_ARTIFACT")
+        bootstrap_applications(("cached_unrelated",))
+
+        for module in ("cached_dependency", "cached_dependency.types"):
+            try:
+                bootstrap_applications((module,), purpose="worker startup")
+            except ApplicationRegistrationError as exc:
+                assert "cached_dependency.types had registrations rolled back" in str(exc)
+                assert "restart the interpreter before worker startup" in str(exc)
+                assert "unsafe-secret-value" not in str(exc.to_dict())
+                assert exc.__cause__ is None
+            else:
+                raise AssertionError(f"Rolled-back dependency accepted: {module}")
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
