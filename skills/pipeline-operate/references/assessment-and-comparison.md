@@ -20,10 +20,12 @@ keys; it is not an expression or an array index. Preserve numeric types and
 use the supported reader's raw values instead of rounded display tables.
 Units and evaluator labels are caller declarations, not verified provenance.
 
-Select the current step by name, adding its step number when the name repeats.
-Add `step_run_id` to select a historical attempt. Retain the resolved attempt
-ID for detail pages. Summaries assess the full selected population; a detail
-page contains only part of its supporting evidence.
+A name alone selects the current attempt at the highest matching logical step
+number. Add `step_number` to require a position. Add `step_run_id` to select an
+exact attempt, which must match the run, name and any supplied step number.
+Retain the resolved attempt ID for detail pages. Summaries assess the full
+selected population. A detail page contains only part of its supporting
+evidence.
 
 Read coverage as well as verdict. Missing measurements, invalid values and
 evaluation errors cannot silently become zero, failure or success. An

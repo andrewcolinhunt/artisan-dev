@@ -56,8 +56,8 @@ configuration when needed. Prefer a context manager, or call `finalize()` after
 the last submission. Do not delete scratch while ownership remains unresolved.
 
 Wire named roles with `StepResult.output(role)` or `StepFuture.output(role)`.
-`pipeline.output(name, role, step_number=...)` is useful for an existing named step;
-select a position explicitly when repeated names would be ambiguous. References
+`pipeline.output(name, role)` selects the current attempt at the highest
+matching logical step number. Pass `step_number` to require a position. References
 carry their store and exact upstream attempt from creation; they do not follow
 later retries or get reinterpreted using the receiving run's step numbers.
 

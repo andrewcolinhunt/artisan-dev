@@ -136,8 +136,10 @@ another URI preserves identity.
 File references expose their current local path or object-store URI as `path`;
 appendable records use `external_path`. The location table may hold several URIs
 for one artifact, allowing a relocated or replicated copy to remain usable
-without rewriting the artifact row. A missing, malformed, or mismatched location
-fails instead of returning unverified bytes.
+without rewriting the artifact row. During hydration from a live store, Artisan
+tries URIs under the configured `files_root` first. If a file is missing or
+unreadable, it can try another registered URI. An invalid URI or a content
+mismatch raises an integrity error.
 
 Where an operation writes a file determines how Artisan manages its location.
 Function creators can write generated files directly to `ExecuteInput.files_dir`.

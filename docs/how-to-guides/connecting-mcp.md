@@ -184,6 +184,9 @@ Use selectors to avoid transporting unrelated or oversized values:
   `metadata_keys=["case"]` to include that exact top-level key. Selected values
   are returned whole; missing keys are not synthesized. Check `omitted_fields`
   to distinguish omitted metadata from present empty values.
+- Step results and failure-log excerpts use the shared
+  [name-only selection rule](inspecting-evidence.md#select-a-named-step)
+  for repeated step names.
 - For an operation, use `section="summary"` to orient yourself, then select
   `inputs`, `outputs`, `params`, `examples`, or `tags`. The `params` section
   preserves the complete schema, including definitions needed by references.

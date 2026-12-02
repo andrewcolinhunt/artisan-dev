@@ -31,6 +31,11 @@ User-facing changes are recorded here using
 
 ### Changed
 
+- When several current steps share a name, pipeline wiring, named artifact
+  inspection, failure logs and metric requests select the highest step number
+  in the run. A pending or failed attempt at that position still takes
+  precedence. Use an explicit position or attempt ID to select another step
+  in interfaces that accept those selectors.
 - **Breaking: consistent execution names.** Pipeline `run` and `submit` use
   `definition=` for either an operation or composite; positional calls remain
   valid. `artisan.execution.Executor` replaces `ExecutionSession`, and the
@@ -99,6 +104,21 @@ User-facing changes are recorded here using
 
 ### Fixed
 
+- A curator that fails before it can record its execution returns its setup
+  error to the caller. A curator that reports a staged execution still has
+  its stored result verified.
+- If the final Modal response is lost, a unit handle can still return its
+  verified, published reply within the cleanup deadline. The pack continues
+  to report unknown worker ownership.
+- Filesystem errors during creator staging cleanup after a verified commit log
+  a warning. The accepted result remains available.
+- Publication export rejects invalid redaction input before reading source run
+  history.
+- Failed application imports discard the operation, composite, and artifact type
+  registrations made during discovery. Strict startup rejects overlapping imports
+  with pending registrations and can be retried after the import finishes.
+- `StreamingEcho` uses its configured shell. Its default remains Bash, and
+  the operation version is now 3.
 - Filter criteria detect ambiguous metric fields even when their names start
   with an underscore. Step-qualified criteria select metrics by their recorded
   origin step number.
@@ -112,6 +132,9 @@ User-facing changes are recorded here using
 
 ### Removed
 
+- Removed the `ArtifactStore` methods `prepare_artifact_index_entry`,
+  `prepare_artifact_location_entry`, and `validate_staged_artifacts`.
+  The staging and acceptance paths construct and validate these records.
 - Removed `AnchoredNameGrouping`. For exact-name input pairing, see
   [name-based pairing](docs/tutorials/02-pipeline-design/05-name-based-pairing.ipynb).
 - Removed the notebook `InteractiveFilter` and its selection operation. For new

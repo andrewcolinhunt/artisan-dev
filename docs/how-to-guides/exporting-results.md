@@ -58,8 +58,11 @@ directly when you need their original payloads.
 ## Assess recorded metrics without display rounding
 
 Use `assess_outcomes` when a threshold decision needs the original numbers and
-exact artifact references. Select one run, step and output role. Supply the
-step number if that run uses the same name at several positions.
+exact artifact references. Select one run, step name and output role. Within
+that run, a name alone selects the current attempt at the highest matching
+logical step number. Add `step_number` to require that position. To inspect an
+exact attempt, pass its `step_run_id`. The run ID, name and any supplied step
+number must match that attempt.
 
 The following continues the selected-store example above. Replace the step,
 role and criterion with those declared by your application:
@@ -111,23 +114,23 @@ retain their origin. A partial execution can pass assessment without establishin
 that the whole workflow succeeded.
 
 The report returns the resolved attempt ID. Supply that `step_run_id` in
-`OutcomeSelection` to inspect the same historical attempt later. A fresh
-selection without it uses the current attempt, including a failed retry with
-no available population. Recorded cancellation uncertainty remains uncertainty;
-unavailable outputs do not prove that external work stopped.
+`OutcomeSelection` to inspect the same attempt later. Current selection can
+resolve to a failed retry with no available population. Check the recorded
+cancellation status for separate evidence about workload closure.
 
 Save the normalized criteria and report together. Their fingerprints detect
 changes but cannot restore deleted source records or supply an atomic store
-snapshot. For a read-only observation export without a criterion, use the
-public `read_metric_observations` reader with explicit metric paths and metadata
-keys. It preserves JSON integers and unrounded decoded floats; clients handling
+snapshot. To read observations without applying a criterion, pass the same
+`OutcomeSelection` to `read_metric_observations` with explicit metric paths
+and metadata keys. It preserves JSON integers and unrounded decoded floats; clients handling
 large integers must parse them without losing precision.
 
 ## Compare the same declared cases
 
-Select both runs and declare how their cases match. Continuing the assessment
-example, supply a second run ID. Each metric artifact must have a `case` metadata
-key identifying its subject:
+Select both runs and declare how their cases match. Each side uses
+`OutcomeSelection`, so you can select by name, require a position or specify an
+exact attempt. Continuing the assessment example, supply a second run ID. Each
+metric artifact must have a `case` metadata key identifying its subject:
 
 ```python
 from artisan.visualization import (
