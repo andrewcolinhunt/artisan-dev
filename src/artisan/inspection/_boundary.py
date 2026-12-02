@@ -51,7 +51,14 @@ def validate_response(value: Any, success_type: Any) -> BaseModel:
 
 def invalid_input(field: str, message: str = "Invalid inspection request") -> Never:
     """Raise fixed guidance for a request field without echoing its value."""
-    raise ArtisanError(
+    raise invalid_input_error(field, message)
+
+
+def invalid_input_error(
+    field: str, message: str = "Invalid inspection request"
+) -> ArtisanError:
+    """Construct fixed guidance without echoing the request value."""
+    return ArtisanError(
         ErrorCode.PARAM_TYPE_MISMATCH,
         message,
         error_type="validation",

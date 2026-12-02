@@ -51,12 +51,14 @@ def capture[T](payload_fn: Callable[[], T]) -> Captured[T]:
         raise RuntimeError(message) from exc
 
 
-def _payload(outcome: Captured[Any], success_type: Any) -> tuple[dict[str, Any], bool]:
+def _payload(
+    outcome: Captured[Any], project: Callable[[Any], dict[str, Any]]
+) -> tuple[dict[str, Any], bool]:
     try:
         if outcome.error is not None:
             return error_payload(outcome.error), True
         try:
-            return json_ready(validate_response(outcome.value, success_type)), False
+            return project(outcome.value), False
         except ArtisanError as exc:
             return error_payload(exc), True
     except (ValidationError, ValueError, TypeError) as exc:
@@ -69,12 +71,24 @@ def evidence_payload(
     payload_fn: Callable[[], Any], success_type: Any
 ) -> dict[str, Any]:
     """Render bounded JSON for transport resources and prompts."""
-    return _payload(capture(payload_fn), success_type)[0]
+    return _project_response(payload_fn, success_type)[0]
 
 
 def render_tool(payload_fn: Callable[[], Any], success_type: Any) -> ToolResult:
     """Build matching structured/text content with native error signaling."""
-    payload, failed = _payload(capture(payload_fn), success_type)
+    return _render_wire(*_project_response(payload_fn, success_type))
+
+
+def _project_response(
+    payload_fn: Callable[[], Any], success_type: Any
+) -> tuple[dict[str, Any], bool]:
+    return _payload(
+        capture(payload_fn),
+        lambda value: json_ready(validate_response(value, success_type)),
+    )
+
+
+def _render_wire(payload: dict[str, Any], failed: bool) -> ToolResult:
     result = _tool_result(payload, failed)
     wire = CallToolResult.model_validate(
         {
@@ -110,18 +124,14 @@ def inspection_tool(
     capability: str, arguments: dict[str, Any], *, ctx: Context | None = None
 ) -> ToolResult:
     """Delegate named MCP tools to the same core request and response definitions."""
-    from artisan.inspection.api import inspect_evidence, validate_request
-    from artisan.inspection.catalog import definition
-
-    item = definition(capability)
+    from artisan.inspection.api import _dispatch_inspection, _prepare_inspection
 
     def payload() -> Any:
-        values = json_ready(arguments)
-        validate_request(capability, values)
+        prepared = _prepare_inspection(capability, json_ready(arguments))
         state = ctx.lifespan_context if ctx is not None else {}
-        root = require_delta_root(state) if item.requires_store else None
-        return inspect_evidence(
-            capability, values, delta_root=root, discovery=state.get("discovery")
+        root = require_delta_root(state) if prepared.definition.requires_store else None
+        return _dispatch_inspection(
+            prepared, delta_root=root, discovery=state.get("discovery")
         )
 
-    return render_tool(payload, item.response_type)
+    return _render_wire(*_payload(capture(payload), json_ready))
