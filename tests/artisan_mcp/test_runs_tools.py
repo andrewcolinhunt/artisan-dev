@@ -232,24 +232,28 @@ class TestGetStepLogs:
 def test_get_step_logs_withholds_outside_root_contents(
     make_app, invoke, seeded_run, tmp_path, monkeypatch, escape: str
 ) -> None:
-    import importlib
+    from unittest.mock import Mock
 
     import polars as pl
 
-    module = importlib.import_module("artisan.visualization.inspect")
+    from artisan.inspection import logs
+    from artisan.visualization import retained_inspect
+
+    warning = Mock()
+    monkeypatch.setattr(logs.logger, "warning", warning)
     outside = tmp_path / "outside-secret.log"
     outside.write_text("outside secret contents")
     if escape == "traversal":
-        relative = "../../outside-secret.log"
+        monkeypatch.setattr(
+            retained_inspect,
+            "retained_step_failures",
+            lambda *args, **kwargs: pl.DataFrame(
+                {"step": [2], "log": ["../../outside-secret.log"]}
+            ),
+        )
     else:
-        link = tmp_path / "logs" / "failures" / "escape.log"
-        link.symlink_to(outside)
-        relative = "escape.log"
-    monkeypatch.setattr(
-        module,
-        "inspect_failures",
-        lambda *args, **kwargs: pl.DataFrame({"step": [2], "log": [relative]}),
-    )
+        seeded_run.log_path.unlink()
+        seeded_run.log_path.symlink_to(outside)
     result = invoke(
         make_app(delta_root=seeded_run.delta_root),
         "artisan_get_step_logs",
@@ -260,20 +264,22 @@ def test_get_step_logs_withholds_outside_root_contents(
     )
     assert result["lines"] == []
     assert "outside secret" not in str(result)
+    warning.assert_called_once_with(
+        "Ignoring failure-log path outside the configured log root"
+    )
 
 
 def test_get_step_logs_caps_files_in_source_recency_order(
     make_app, invoke, seeded_run, tmp_path, monkeypatch
 ) -> None:
-    import importlib
     from datetime import UTC, datetime, timedelta
 
     import polars as pl
 
     from artisan.inspection.logs import MAX_LOG_FILES
     from artisan.utils.log_paths import failure_log_relative_path
+    from artisan.visualization import retained_inspect
 
-    module = importlib.import_module("artisan.visualization.inspect")
     start = datetime(2026, 9, 19, tzinfo=UTC)
     rows = []
     for index in range(MAX_LOG_FILES + 3):
@@ -294,7 +300,9 @@ def test_get_step_logs_caps_files_in_source_recency_order(
     ordered = pl.DataFrame(list(reversed(rows))).sort(
         "timestamp_start", "execution_run_id", "step"
     )
-    monkeypatch.setattr(module, "inspect_failures", lambda *args, **kwargs: ordered)
+    monkeypatch.setattr(
+        retained_inspect, "retained_step_failures", lambda *args, **kwargs: ordered
+    )
     result = invoke(
         make_app(delta_root=seeded_run.delta_root),
         "artisan_get_step_logs",
@@ -305,19 +313,18 @@ def test_get_step_logs_caps_files_in_source_recency_order(
         },
     )
     assert result["lines"] == [row["execution_run_id"] for row in rows[-MAX_LOG_FILES:]]
+    assert result["truncation_reasons"] == ["files"]
     assert result["truncated"] is True
 
 
 def test_get_step_logs_caps_aggregate_bytes(
     make_app, invoke, seeded_run, tmp_path, monkeypatch
 ) -> None:
-    import importlib
-
     import polars as pl
 
     from artisan.inspection.logs import MAX_LOG_BYTES
+    from artisan.visualization import retained_inspect
 
-    module = importlib.import_module("artisan.visualization.inspect")
     paths = []
     for index in range(4):
         relative = f"part-{index}.log"
@@ -326,8 +333,8 @@ def test_get_step_logs_caps_aggregate_bytes(
         )
         paths.append(relative)
     monkeypatch.setattr(
-        module,
-        "inspect_failures",
+        retained_inspect,
+        "retained_step_failures",
         lambda *args, **kwargs: pl.DataFrame({"step": [2] * 4, "log": paths}),
     )
     result = invoke(
