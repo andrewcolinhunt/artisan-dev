@@ -31,12 +31,12 @@ from artisan.schemas.orchestration.step_state import StepState
 from artisan.schemas.provenance.curator_projection import CuratorProjection
 from artisan.storage.cache.curator_dependencies import validate_curator_cache_proof
 from artisan.storage.cache.curator_lookup import CuratorCacheHit
-from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.committed_scan import verify_snapshot_effect
 from artisan.storage.core.curator_result import validate_dynamic_result
 from artisan.storage.core.curator_view import CuratorView
 from artisan.storage.core.table_schemas import get_schema
 from artisan.storage.io.bounded_evidence import DiskTable
+from artisan.storage.io.curator_acceptance import _validate_curator_artifacts
 from artisan.storage.io.curator_admission import (
     publish_curator_admission,
     read_curator_admission,
@@ -475,13 +475,6 @@ class CuratorResults:
                 )
                 raise StoreIntegrityError(msg)
             return
-        store = ArtifactStore(
-            self.committer.delta_root,
-            fs=self.committer.fs,
-            storage_options=self.committer.storage_options,
-            files_root=self.committer.files_root,
-            _view=view,
-        )
         memberships = _frame(staged, TablePath.EXECUTION_EDGES)
         references = {
             group["execution_run_id"][0]: set(group["artifact_id"])
@@ -533,9 +526,11 @@ class CuratorResults:
             raise StoreIntegrityError(msg)
         for execution_id in executions["execution_run_id"]:
             references.setdefault(execution_id, set())
-        types = store.validate_staged_artifacts(
-            artifact_tables if artifact_tables is not None else staged.tables,
-            references,
+        types = _validate_curator_artifacts(
+            read,
+            admitted_controls=view.controls,
+            tables=artifact_tables if artifact_tables is not None else staged.tables,
+            references=references,
             per_execution_artifact_ids=staged.per_execution_artifact_ids,
         )
         frames = {
