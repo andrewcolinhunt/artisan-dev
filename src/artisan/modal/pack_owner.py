@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import CancelledError, Future, TimeoutError
+from dataclasses import dataclass, field
 from typing import Protocol
 from uuid import uuid4
 
@@ -44,6 +45,24 @@ class ModalFunction(Protocol):
     def spawn(self, encoded: bytes) -> ModalFunctionCall: ...
 
 
+@dataclass
+class _Unit:
+    future: Future[bytes] = field(default_factory=Future)
+    progress: UnitProgress | None = None
+    cancel_deadline: float | None = None
+    cancel_expired: bool = False
+
+    def cancellation_status(self) -> CancellationStatus:
+        if self.cancel_expired or self.progress is None:
+            return CancellationStatus.UNKNOWN
+        outcome = self.progress.outcome
+        if outcome is not None and outcome.ownership != OwnershipState.CLOSED:
+            return CancellationStatus.UNKNOWN
+        if self.progress.skipped or (outcome is not None and outcome.cancelled):
+            return CancellationStatus.CONFIRMED
+        return CancellationStatus.REJECTED
+
+
 class ModalPackOwner:
     """Retain every unit and the SDK input until all transport owners close.
 
@@ -71,10 +90,7 @@ class ModalPackOwner:
         self._call_id: str | None = None
         self._diagnostic_write_error: str | None = None
         self._lock = threading.RLock()
-        self._futures: tuple[Future[bytes], ...] = tuple(Future() for _ in range(count))
-        self._progress: dict[int, UnitProgress] = {}
-        self._cancel_deadlines: dict[int, float] = {}
-        self._cancel_unknown: set[int] = set()
+        self._units = tuple(_Unit() for _ in range(count))
         self._sent: set[int | None] = set()
         self._deadline: float | None = None
         self._unknown = False
@@ -107,7 +123,7 @@ class ModalPackOwner:
         try:
             self._observe("prepare")
             request = self._prepare()
-            if len(request.calls) != len(self._futures):
+            if len(request.calls) != len(self._units):
                 msg = "Prepared pack differs from its retained handle count"
                 raise ValueError(msg)
             channel = PackChannel(request)
@@ -227,33 +243,36 @@ class ModalPackOwner:
 
     def _receive(self, progress: UnitProgress) -> None:
         with self._lock:
-            previous = self._progress.get(progress.index)
+            unit = self._units[progress.index]
+            previous = unit.progress
             if previous is not None:
                 if previous != progress:
                     msg = "Modal unit progress changed after publication"
                     raise ValueError(msg)
                 return
-            if progress.outcome is not None and any(
-                item.outcome is not None
-                and item.outcome.entry_id == progress.outcome.entry_id
-                for item in self._progress.values()
+            outcome = progress.outcome
+            if outcome is not None and any(
+                other.progress is not None
+                and other.progress.outcome is not None
+                and other.progress.outcome.entry_id == outcome.entry_id
+                for other in self._units
             ):
                 msg = "Modal units reused an actual core entry"
                 raise ValueError(msg)
-            self._progress[progress.index] = progress
-            future = self._futures[progress.index]
+            unit.progress = progress
+            future = unit.future
             if future.done():
                 return
-            outcome = progress.outcome
-            deadline = self._cancel_deadlines.get(progress.index)
-            if deadline is not None and time.monotonic() >= deadline:
-                self._cancel_unknown.add(progress.index)
-            if progress.index in self._cancel_unknown or (
-                outcome is not None and outcome.ownership != OwnershipState.CLOSED
+            if (
+                unit.cancel_deadline is not None
+                and time.monotonic() >= unit.cancel_deadline
             ):
+                unit.cancel_expired = True
+            status = unit.cancellation_status()
+            if status == CancellationStatus.UNKNOWN:
                 self._unknown = True
                 future.set_exception(CommandOwnershipError(_UNKNOWN))
-            elif progress.skipped or (outcome is not None and outcome.cancelled):
+            elif status == CancellationStatus.CONFIRMED:
                 future.set_exception(CancelledError())
             elif outcome is not None and outcome.reply is not None:
                 future.set_result(outcome.reply)
@@ -265,7 +284,11 @@ class ModalPackOwner:
     def _flush_cancellation(self) -> None:
         assert self._channel is not None
         with self._lock:
-            deadlines = dict[int | None, float](self._cancel_deadlines.items())
+            deadlines: dict[int | None, float] = {
+                index: unit.cancel_deadline
+                for index, unit in enumerate(self._units)
+                if unit.cancel_deadline is not None
+            }
             if self._deadline is not None or self._unknown:
                 deadlines[None] = (
                     self._deadline if self._deadline is not None else time.monotonic()
@@ -283,7 +306,7 @@ class ModalPackOwner:
                 entry = self._channel.entry()
                 if entry is not None:
                     self._bind_entry(entry)
-                    for index in range(len(self._futures)):
+                    for index in range(len(self._units)):
                         progress = self._channel.progress(entry, index)
                         if progress is not None:
                             self._receive(progress)
@@ -302,19 +325,19 @@ class ModalPackOwner:
 
     def _fail_remaining(self, error: BaseException) -> None:
         with self._lock:
-            for future in self._futures:
-                if not future.done():
-                    future.set_exception(error)
+            for unit in self._units:
+                if not unit.future.done():
+                    unit.future.set_exception(error)
 
     def result(self, index: int, timeout: float | None = None) -> bytes:
-        return self._futures[index].result(timeout)
+        return self._units[index].future.result(timeout)
 
     def done(self, index: int) -> bool:
-        return self._futures[index].done()
+        return self._units[index].future.done()
 
     def outcome(self, index: int) -> UnitProgress | None:
         with self._lock:
-            return self._progress.get(index)
+            return self._units[index].progress
 
     def ownership_state(self) -> OwnershipState:
         with self._lock:
@@ -323,50 +346,32 @@ class ModalPackOwner:
             return self._state if self._finished.is_set() else OwnershipState.PENDING
 
     def cancel(self, index: int) -> CancellationAcknowledgement:
+        unit = self._units[index]
         with self._lock:
-            if self._futures[index].done():
-                progress = self._progress.get(index)
-                if (
-                    index in self._cancel_unknown
-                    or progress is None
-                    or (
-                        progress.outcome is not None
-                        and progress.outcome.ownership != OwnershipState.CLOSED
-                    )
-                ):
+            future = unit.future
+            if future.done():
+                if unit.cancellation_status() == CancellationStatus.UNKNOWN:
                     return CancellationAcknowledgement(
                         CancellationStatus.UNKNOWN, _UNKNOWN
                     )
                 return CancellationAcknowledgement(CancellationStatus.REJECTED)
-            deadline = self._cancel_deadlines.setdefault(
-                index, time.monotonic() + _CLEANUP_SECONDS
-            )
+            if unit.cancel_deadline is None:
+                unit.cancel_deadline = time.monotonic() + _CLEANUP_SECONDS
+            deadline = unit.cancel_deadline
         self._wake.set()
         try:
-            self._futures[index].result(max(0, deadline - time.monotonic()))
+            future.result(max(0, deadline - time.monotonic()))
         except TimeoutError:
             with self._lock:
-                self._cancel_unknown.add(index)
+                unit.cancel_expired = True
             self._mark_unknown()
             return CancellationAcknowledgement(CancellationStatus.UNKNOWN, _UNKNOWN)
         except BaseException:
             pass
         with self._lock:
-            progress = self._progress.get(index)
-            if (
-                progress is None
-                or index in self._cancel_unknown
-                or (
-                    progress.outcome is not None
-                    and progress.outcome.ownership != OwnershipState.CLOSED
-                )
-            ):
-                return CancellationAcknowledgement(CancellationStatus.UNKNOWN, _UNKNOWN)
-            cancelled = progress.skipped or (
-                progress.outcome is not None and progress.outcome.cancelled
-            )
+            status = unit.cancellation_status()
         return CancellationAcknowledgement(
-            CancellationStatus.CONFIRMED if cancelled else CancellationStatus.REJECTED
+            status, _UNKNOWN if status == CancellationStatus.UNKNOWN else None
         )
 
     def request_close(self, deadline: float) -> None:

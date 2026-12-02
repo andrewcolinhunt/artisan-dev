@@ -142,6 +142,7 @@ def test_queued_cancel_confirms_without_touching_active_sibling(
         assert owner.cancel(1).status == CancellationStatus.CONFIRMED
         with pytest.raises(CancelledError):
             owner.result(1, 0)
+        assert owner.cancel(1).status == CancellationStatus.REJECTED
         assert not function.cancelled.is_set()
         assert not owner.done(0)
     finally:
@@ -151,6 +152,38 @@ def test_queued_cancel_confirms_without_touching_active_sibling(
     finish(owner, function)
     assert seen == [pack_request.calls[0].payload, pack_request.calls[2].payload]
     assert owner.ownership_state() == OwnershipState.CLOSED
+
+
+@pytest.mark.usefixtures("control_fs")
+def test_late_unit_reply_cannot_clear_timed_out_cancellation(
+    pack_request: ModalPack, pack_runtime: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    def execute(call: ModalCall, _control: InertCallControl) -> InertCallResult:
+        if call == pack_request.calls[1]:
+            entered.set()
+            assert release.wait(3)
+        return outcome()
+
+    monkeypatch.setattr(pack_runtime, "execute_call", execute)
+    monkeypatch.setattr(pack_owner, "_CLEANUP_SECONDS", 0.2)
+    function = Function()
+    owner = ModalPackOwner(function, lambda: pack_request, count=3)
+    owner.start()
+    try:
+        assert entered.wait(2)
+        assert owner.result(0, 2) == b'{"kind":"typed"}'
+        assert owner.cancel(1).status == CancellationStatus.UNKNOWN
+    finally:
+        release.set()
+    finish(owner, function)
+    assert owner.outcome(1) is not None
+    assert owner.cancel(1).status == CancellationStatus.UNKNOWN
+    with pytest.raises(CommandOwnershipError):
+        owner.result(1, 0)
+    assert owner.result(0, 0) == b'{"kind":"typed"}'
+    assert owner.ownership_state() == OwnershipState.UNKNOWN
 
 
 @pytest.mark.usefixtures("control_fs")
