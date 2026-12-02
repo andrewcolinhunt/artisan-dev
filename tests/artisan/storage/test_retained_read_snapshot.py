@@ -16,6 +16,7 @@ from artisan.schemas.execution.assignment import AssignmentIdentity
 from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_SCHEMA
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.delta_files import DeltaSnapshot, append_table_files
+from artisan.storage.io.retained_effects import retained_plan_directory
 from artisan.storage.io.retained_read import RetainedControlProof
 from artisan.utils.path import uri_join
 
@@ -35,6 +36,19 @@ def test_batch_reads_open_each_effect_table_once_and_keep_duplicate_order(
     reader = RetainedReader(committer)
     expected = tuple(reader.read(receipt) for receipt in receipts)
     opened: Counter[str] = Counter()
+    plans_opened: Counter[str] = Counter()
+    plans = {
+        fs._strip_protocol(
+            uri_join(
+                retained_plan_directory(
+                    committer.delta_root, receipt.delivery.attempt.assignment
+                ),
+                "plan.json",
+            )
+        )
+        for receipt in receipts
+    }
+    open_file = fs.open
     snapshot = committer._snapshot
     control_proof = committer._control_proof
     proofs = 0
@@ -48,18 +62,28 @@ def test_batch_reads_open_each_effect_table_once_and_keep_duplicate_order(
         opened[table_path] += 1
         return snapshot(table_path)
 
+    def count_plan(path, *args, **kwargs):
+        normalized = fs._strip_protocol(str(path))
+        if normalized in plans:
+            plans_opened[normalized] += 1
+        return open_file(path, *args, **kwargs)
+
     monkeypatch.setattr(committer, "_snapshot", count_snapshot)
     monkeypatch.setattr(committer, "_control_proof", count_proof)
+    monkeypatch.setattr(fs, "open", count_plan)
     selected = reader.read_many((*receipts, receipts[0]))
     assert selected == (*expected, expected[0])
     assert opened
     assert set(opened.values()) == {1}
     assert proofs == 1
+    assert plans_opened == Counter(dict.fromkeys(plans, 1))
     opened.clear()
+    plans_opened.clear()
     assert reader.read_many(receipts) == expected
     assert opened
     assert set(opened.values()) == {1}
     assert proofs == 2
+    assert plans_opened == Counter(dict.fromkeys(plans, 1))
 
 
 def test_one_read_uses_the_verified_table_version_and_next_read_checks_latest(
