@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+from typing import TypeGuard
 
 from artisan.schemas.execution.curator_admission import CuratorAdmission
+from artisan.schemas.execution.curator_cache import CuratorCacheProof
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
 
 
@@ -49,4 +51,42 @@ def curator_cache_key(admission: CuratorAdmission) -> str | None:
     }
     return compute_content_digest(
         b"artisan.curator-cache-v1\0" + canonical_json_bytes(descriptor)
+    )
+
+
+def curator_cache_eligible(admission: CuratorAdmission) -> bool:
+    """Require ordinary execution and intrinsic and software cacheability."""
+    return (
+        admission.cacheable
+        and admission.software_cacheable
+        and admission.record.replay_of_execution_run_id is None
+    )
+
+
+def reusable_curator_cache_key(admission: CuratorAdmission) -> str | None:
+    """Qualify an admission for reuse and return its exact cache key."""
+    return curator_cache_key(admission) if curator_cache_eligible(admission) else None
+
+
+def reusable_curator_proof(
+    proof: CuratorCacheProof | None, key: str | None
+) -> TypeGuard[CuratorCacheProof]:
+    """Check the reusable proof fields available before loading its source."""
+    return (
+        key is not None
+        and proof is not None
+        and not proof.ineligible_reasons
+        and proof.cache_key == key
+    )
+
+
+def curator_proof_binds_admission(
+    proof: CuratorCacheProof, admission: CuratorAdmission
+) -> bool:
+    """Compare immutable source identity without loading source query effects."""
+    return (
+        proof.snapshot_digest == admission.view.digest
+        and proof.definition_digest == admission.definition_digest
+        and proof.software_digest == admission.software_digest
+        and proof.cache_key == curator_cache_key(admission)
     )

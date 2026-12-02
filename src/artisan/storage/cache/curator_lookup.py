@@ -11,7 +11,10 @@ from artisan.schemas.execution.curator_admission import (
     CuratorAdmissionReference,
 )
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
-from artisan.storage.cache.curator_identity import curator_cache_key
+from artisan.storage.cache.curator_identity import (
+    reusable_curator_cache_key,
+    reusable_curator_proof,
+)
 from artisan.storage.cache.curator_reuse_proof import curator_source_matches
 from artisan.storage.core.curator_reader import AcceptedCuratorResult, CuratorReader
 from artisan.storage.core.curator_view import CuratorView
@@ -39,8 +42,8 @@ def lookup_curator(
     current = read_curator_admission(
         admission, delta_root=committer.delta_root, fs=committer.fs
     )
-    key = curator_cache_key(current)
-    if not _eligible(current) or key is None:
+    key = reusable_curator_cache_key(current)
+    if key is None:
         return None
     view = CuratorView(committer, current.view)
     for row in committer._controls().sort("logical_commit_id").iter_rows(named=True):
@@ -49,7 +52,7 @@ def lookup_curator(
         candidate = committer._control_plan(row)
         if not isinstance(candidate, CuratorCommitPlan):
             continue
-        accepted = _matching_source(candidate, current, view, reader)
+        accepted = _matching_source(candidate, current, view, reader, cache_key=key)
         if accepted is not None:
             return CuratorCacheHit(admission, key, accepted)
     return None
@@ -76,7 +79,11 @@ def validate_curator_reuse_source(
         msg = "Curator reuse source must name its original executed completion"
         raise StoreIntegrityError(msg)
     accepted = _matching_source(
-        plan, current, CuratorView(committer, current.view), reader
+        plan,
+        current,
+        CuratorView(committer, current.view),
+        reader,
+        cache_key=reusable_curator_cache_key(current),
     )
     if accepted is None:
         msg = "Curator reuse source is not eligible for this exact current admission"
@@ -84,35 +91,25 @@ def validate_curator_reuse_source(
     return accepted
 
 
-def _eligible(admission: CuratorAdmission) -> bool:
-    return (
-        admission.cacheable
-        and admission.software_cacheable
-        and admission.record.replay_of_execution_run_id is None
-        and curator_cache_key(admission) is not None
-    )
-
-
 def _matching_source(
     candidate: CuratorCommitPlan,
     current: CuratorAdmission,
     view: CuratorView,
     reader: CuratorReader,
+    *,
+    cache_key: str | None,
 ) -> AcceptedCuratorResult | None:
     proof = candidate.cache_proof
     if (
-        not _eligible(current)
-        or candidate.step_run_id == current.record.step_run_id
-        or proof is None
-        or proof.ineligible_reasons
-        or proof.cache_key != curator_cache_key(current)
+        candidate.step_run_id == current.record.step_run_id
+        or not reusable_curator_proof(proof, cache_key)
     ):
         return None
     committer = reader.committer
     source = read_curator_admission(
         candidate.admission, delta_root=committer.delta_root, fs=committer.fs
     )
-    if not curator_source_matches(current, source, proof, view):
+    if not curator_source_matches(current, source, proof, view, cache_key=cache_key):
         return None
     accepted = reader.read_result(candidate.step_run_id, candidate.plan_digest)
     return accepted if accepted.result.status == StepStatus.SUCCEEDED else None
