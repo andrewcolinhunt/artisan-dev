@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import pytest
 from fixtures.configured_operations import CommandScale, ControllerScale, Scale
 
 from artisan.composites.base.called_operations import capture_called_operations
 from artisan.execution import CalledOperation, local_execution, run_operation
-from artisan.execution.configured_calls import configured_calls
+from artisan.execution.configured_calls import configured_calls, current_call_scope
 from artisan.execution.invocation import ExecuteFailure
 from artisan.execution.runtime_compatibility import capture_runtime_compatibility
 from artisan.operations.base import OperationDefinition
@@ -24,7 +26,7 @@ from artisan.schemas.execution.called_operations import (
     PreparedCalledOperation,
 )
 from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
-from artisan.schemas.specs.input_models import PreprocessInput
+from artisan.schemas.specs.input_models import ExecuteInput, PreprocessInput
 
 
 def test_configured_python_command_captures_adapter_mode() -> None:
@@ -72,6 +74,23 @@ def test_fileless_calls_use_fixed_settings_and_current_process(
             assert metric.is_finalized
 
 
+def test_first_joined_thread_call_retains_configured_selection() -> None:
+    with (
+        configured_calls(scope_for({"score": CalledOperation(Scale, {"factor": 2})})),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        copied = copy_context()
+        result = pool.submit(
+            copied.run, run_operation, Scale, selection_key="score", params={"value": 3}
+        ).result()
+        assert result.artifacts["metrics"][0].values["value"] == 6
+        with pytest.raises(ValueError, match="requires its selection_key"):
+            pool.submit(
+                copied.run, run_operation, Scale, params={"value": 3, "factor": 9}
+            ).result()
+    assert copied.run(current_call_scope) is None
+
+
 @pytest.mark.parametrize(
     ("key", "definition", "params", "message"),
     [
@@ -109,6 +128,65 @@ def test_command_call_runs_subprocess_and_leaves_files(
         )
     assert result.artifacts["metrics"][0].values["value"] == 12
     assert result.artifacts["metrics"][0].values["pid"] != os.getpid()
+    assert list(tmp_path.rglob("metric.json"))
+
+
+def test_native_call_inherits_configured_command_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unbound = copy_context()
+
+    class Parent(Scale):
+        name = "configured_native_parent"
+
+        def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
+            assert current_call_scope() is scope
+            for replacement in (
+                scope.model_copy(update={"operations": ()}),
+                cast(ConfiguredCallScope, None),
+            ):
+                with (
+                    pytest.raises(ValueError, match="Cannot change the active"),
+                    configured_calls(replacement),
+                ):
+                    pytest.fail("Active selection was changed")
+            with pytest.raises(ValueError, match="requires its selection_key"):
+                unbound.run(
+                    run_operation, CommandScale, params={"value": 4}, work_dir=tmp_path
+                )
+            with pytest.raises(ValueError, match="override"):
+                run_operation(
+                    CommandScale,
+                    selection_key="score",
+                    params={"value": 4, "factor": 8},
+                    work_dir=tmp_path,
+                )
+            result = run_operation(
+                CommandScale,
+                selection_key="score",
+                params={"value": self.params.value},
+                work_dir=tmp_path,
+            )
+            metric = result.artifacts["metrics"][0]
+            assert metric.values["pid"] != os.getpid()
+            assert metric.values["prefix"] == sys.prefix
+            assert current_call_scope() is scope
+            return {"values": [metric.values["value"]]}
+
+    scope = scope_for(
+        {
+            "parent": CalledOperation(Parent),
+            "score": CalledOperation(CommandScale, {"factor": 3}),
+        }
+    )
+    monkeypatch.setattr(
+        local_execution,
+        "select_local_software",
+        lambda *args, **kwargs: pytest.fail("software lookup"),
+    )
+    with configured_calls(scope):
+        result = run_operation(Parent, selection_key="parent", params={"value": 4})
+    assert result.artifacts["metrics"][0].values["value"] == 12
     assert list(tmp_path.rglob("metric.json"))
 
 
@@ -275,6 +353,7 @@ def test_configured_command_uses_separate_prepared_software(
     from artisan.execution.environments.command_witness import lookup_command_witness
     from artisan.execution.environments.observed_worker import observe_current_worker
     from artisan.execution.local_assignment import bind_local_software
+    from artisan.execution.local_software import LocalSoftware, local_software_scope
     from artisan.operations.examples import DataGenerator
 
     cache = os.environ.get("ARTISAN_TEST_PREPARED_CACHE")
@@ -297,9 +376,26 @@ def test_configured_command_uses_separate_prepared_software(
     )
     target = bound.called_operations[0].target
     assert target is not None
-    scope = scope_for({}).model_copy(
+
+    class Parent(Scale):
+        name = "configured_parent_of_prepared_command"
+
+        def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
+            scope = current_call_scope()
+            result = run_operation(
+                PreparedCommandProbe,
+                selection_key="compiler" if scope is not None else None,
+                work_dir=tmp_path,
+            )
+            assert current_call_scope() is scope
+            assert result.artifacts["metrics"][0].values == {"compiler_ran": True}
+            return super().execute_function(inputs)
+
+    parent_scope = scope_for({"parent": CalledOperation(Parent)})
+    scope = parent_scope.model_copy(
         update={
             "operations": (
+                *parent_scope.operations,
                 PreparedCalledOperation(
                     contract=captured.contract,
                     environment_key=environment_key(
@@ -311,17 +407,20 @@ def test_configured_command_uses_separate_prepared_software(
             "witness": lookup_command_witness(Path(cache)),
         }
     )
-    monkeypatch.setattr(
-        local_execution,
-        "select_local_software",
-        lambda *args, **kwargs: pytest.fail("software lookup"),
+    software = LocalSoftware(Path(cache), scope.pixi, scope.system_env, {})
+    with local_software_scope(software):
+        standalone = run_operation(Parent, params={"value": 4})
+    with monkeypatch.context() as patch, configured_calls(scope):
+        patch.setattr(
+            local_execution,
+            "select_local_software",
+            lambda *args, **kwargs: pytest.fail("software lookup"),
+        )
+        configured = run_operation(Parent, selection_key="parent", params={"value": 4})
+    assert (
+        standalone.artifacts["metrics"][0].artifact_id
+        == configured.artifacts["metrics"][0].artifact_id
     )
-    with configured_calls(scope):
-        for _ in range(2):
-            result = run_operation(
-                PreparedCommandProbe, selection_key="compiler", work_dir=tmp_path
-            )
-            assert result.artifacts["metrics"][0].values == {"compiler_ran": True}
     assert target.prefix != Path(sys.prefix)
     assert len(list(tmp_path.rglob("macros.txt"))) == 2
 
@@ -331,7 +430,6 @@ def test_configured_failure_propagates_and_releases_call_guard(cancelled: bool) 
     from concurrent.futures import CancelledError
 
     from artisan.execution.invocation import ExecuteFailure
-    from artisan.schemas.specs.input_models import ExecuteInput
 
     class Failure(Scale):
         name = "configured_failure_scale"
