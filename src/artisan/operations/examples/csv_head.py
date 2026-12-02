@@ -1,4 +1,4 @@
-"""Truncate CSV datasets to their first N rows — an execute_as_tool example."""
+"""Truncate CSV datasets to their first N rows — a run_function_as_command example."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from artisan.schemas.specs.output_spec import OutputSpec
 class CsvHead(OperationDefinition):
     """Truncate CSV datasets to their first N rows.
 
-    The reference ``execute_as_tool`` op: the body is plain Python — no
+    The reference ``run_function_as_command`` op: the body is plain Python — no
     external binary, no ``execute_command`` — yet the single flag makes
     it a command op everywhere. Locally it runs as a subprocess under
     the selected software. The same command can run standalone via
@@ -44,7 +44,7 @@ class CsvHead(OperationDefinition):
     name = "csv_head"
     version: ClassVar[str] = "2"
     description = "Truncate CSV datasets to their first N rows"
-    execute_as_tool: ClassVar[bool] = True
+    run_function_as_command: ClassVar[bool] = True
 
     class InputRole(StrEnum):
         dataset = auto()

@@ -78,7 +78,7 @@ performs no installation. See
 
 The runner's environment supplies worker Python and native libraries. An
 operation's `environment` supplies its command software; it does not move native
-`execute_function` to another interpreter. `execute_as_tool=True` is the supported
+`execute_function` to another interpreter. `run_function_as_command=True` is the supported
 Python child-process option and requires its importable operation and runtime
 packages in the tool environment. Provider placement belongs to the pipeline,
 not an operation-level compute selector or endpoint recipe.
