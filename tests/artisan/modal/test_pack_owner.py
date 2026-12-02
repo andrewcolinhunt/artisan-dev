@@ -8,6 +8,7 @@ import time
 from collections.abc import Iterator
 from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass
+from pathlib import Path
 from types import ModuleType
 from unittest.mock import Mock
 from uuid import uuid4
@@ -679,3 +680,45 @@ def test_slow_channel_cleanup_does_not_block_cancel_or_clear_unknown(
         release.set()
     finish(owner, function)
     assert owner.ownership_state() == OwnershipState.UNKNOWN
+
+
+def test_provider_thread_routes_observations_to_the_owning_session(
+    pack_request: ModalPack,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import logging
+
+    from artisan.utils.logging import (
+        RunLogSession,
+        bind_run_log,
+        configure_default_logging,
+    )
+
+    logger = logging.getLogger("artisan")
+    monkeypatch.setattr(logger, "handlers", [])
+    monkeypatch.setattr(logger, "propagate", False)
+    monkeypatch.setattr(logger, "level", logging.NOTSET)
+    configure_default_logging()
+    enabled = RunLogSession(str(tmp_path), "first")
+    disabled = RunLogSession(str(tmp_path), "second")
+    try:
+        with bind_run_log(enabled.session_id, True):
+            first = ModalPackOwner(Mock(), lambda: pack_request, count=3)
+        with bind_run_log(disabled.session_id, False):
+            second = ModalPackOwner(Mock(), lambda: pack_request, count=3)
+        for owner in (first, second):
+            thread = threading.Thread(target=owner._observe, args=("prepare",))
+            thread.start()
+            thread.join()
+    finally:
+        enabled.close()
+        disabled.close()
+    assert capsys.readouterr().err.count("Modal call observation") == 1
+    for session, owner in [(enabled, first), (disabled, second)]:
+        lines = Path(session.path).read_text().splitlines()
+        assert len(lines) == 1
+        event = json.loads(lines[0].split("Modal call observation ", 1)[1])
+        assert event["phase"] == "prepare"
+        assert event["owner_id"] == str(owner.observations[0].owner_id)

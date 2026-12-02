@@ -25,6 +25,7 @@ from artisan.execution.recording.retained_replay import (
     record_replay_diagnostic,
     record_selected_failed_replay_diagnostic,
 )
+from artisan.orchestration._run_display import StepProgress
 from artisan.orchestration.engine.pipeline_inputs import resolve_creator_inputs
 from artisan.orchestration.engine.pipeline_submission import CapturedStepRequest
 from artisan.orchestration.engine.retained_inputs import (
@@ -165,6 +166,9 @@ class CreatorStep:
                 )
             )
             self.check_cancelled()
+            if self.progress:
+                self.progress.total = len(admissions)
+                self.progress.activity = "running"
             if not self.skip_cache:
                 whole = self.results.lookup(self.record.step_run_id, self.cache_policy)
                 self.check_cancelled()
@@ -204,6 +208,7 @@ class CreatorStep:
         dispatch: AssignmentDispatch,
         replay_resources: RunnerResources | None = None,
     ) -> None:
+        self.progress: StepProgress | None = None
         self.record = record
         self.source = source
         self.tracker = tracker
@@ -341,6 +346,10 @@ class CreatorStep:
                     verify_source=partial(verify_cache_source, reader=self.reader),
                 )
                 reused.add(hit.admission.attempt.assignment)
+                if self.progress:
+                    self.progress.observe(
+                        hit.admission.attempt.assignment.unit_index, "reused"
+                    )
         return tuple(
             AdmittedAssignment(plan, reference)
             for reference in admissions
@@ -517,6 +526,8 @@ class CreatorStep:
             index = handle.attempt.assignment.unit_index
             if isinstance(error, AssignmentExecutionError):
                 self._observed_failures[index] = handle, failure
+                if self.progress:
+                    self.progress.failure(failure.error, index, delivery)
             self.tracker.committer.journal.cancel(handle.attempt)
             failures[index] = StepUnitFailure(error=failure.error)
             if self.failure_policy == FailurePolicy.FAIL_FAST:
@@ -535,6 +546,8 @@ class CreatorStep:
             self.tracker.committer.accept(
                 receipt, preserve_staging=self.dispatch.preserve_staging
             )
+        if self.progress:
+            self.progress.observe(handle.attempt.assignment.unit_index, "accepted")
         if self.replay_diagnostic is not None:
             record_replay_diagnostic(
                 receipt,
@@ -709,6 +722,8 @@ class CreatorStep:
             self._record_cancellation(CancellationStatus.CONFIRMED)
 
     def _finish_error(self, error: Exception, started: float) -> StepResult:
+        if self.progress and not self._user_cancelled:
+            self.progress.failure(self._diagnostic(error), step_error=True)
         self._stop.set()
         while True:
             outcome = self._cancel_live()
@@ -784,10 +799,15 @@ class CreatorStep:
                 and state.cancellation_status is not None
             ):
                 status = state.cancellation_status
-            return self.results.record_cancellation(
+            current = self.results.record_cancellation(
                 self.record.step_run_id,
                 CancellationAcknowledgement(status),
             )
+        if self.progress:
+            self.progress.cancelling = (
+                current.cancellation_status == CancellationStatus.REQUESTED
+            )
+        return current
 
     def check_cancelled(self) -> None:
         if self._stop.is_set():
@@ -820,6 +840,8 @@ class CreatorStep:
     def fail_before_admission(self, error: Exception) -> StepResult:
         if self._user_cancelled:
             return self._cancel_unadmitted()
+        if self.progress:
+            self.progress.failure(self._diagnostic(error), step_error=True)
         for reference in self._admissions:
             self.tracker.committer.journal.cancel(reference.attempt)
         state = self.tracker.current_state(self.record.step_run_id)

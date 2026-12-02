@@ -255,3 +255,35 @@ def test_composite_internal_failure_recorded(
         step=0,
         code_populated=False,
     )
+
+
+@pytest.mark.parametrize("backend", ["local", pytest.param("s3", marks=pytest.mark.s3)])
+def test_display_links_the_selected_scientific_failure(
+    backend: str,
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import logging
+
+    env = request.getfixturevalue(
+        "s3_pipeline_env" if backend == "s3" else "pipeline_env"
+    )
+    logger = logging.getLogger("artisan")
+    monkeypatch.setattr(logger, "handlers", [])
+    monkeypatch.setattr(logger, "propagate", False)
+    monkeypatch.setattr(logger, "level", logging.NOTSET)
+    with create_native_pipeline(
+        name="display",
+        delta_root=env["delta_root"],
+        staging_root=env["staging_root"],
+        working_root=env["working_root"],
+        storage=env.get("storage"),
+        files_root=env.get("files_root"),
+    ) as pipeline:
+        failed = pipeline.run(failure_ops.FailExecute)
+    assert failed.status == StepStatus.FAILED, failed.error
+    report = capsys.readouterr().err
+    log = report.partition("First failure log: ")[2].splitlines()[0]
+    assert pipeline_store(pipeline).fs.exists(log)
+    assert "boom in execute" in pipeline_store(pipeline).fs.cat(log).decode()
