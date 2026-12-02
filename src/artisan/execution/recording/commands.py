@@ -691,6 +691,18 @@ def capture_commands(
 
 
 @contextmanager
+def operation_command_scope(operation: Any) -> Iterator[None]:
+    """Keep child phase commands separate from the caller's execute invocation."""
+    invocation_token = _diagnostic_invocation.set(None)
+    tool_token = _diagnostic_tool.set(getattr(operation, "tool", None))
+    try:
+        yield
+    finally:
+        _diagnostic_tool.reset(tool_token)
+        _diagnostic_invocation.reset(invocation_token)
+
+
+@contextmanager
 def invocation_scope(
     operation: Any = None, invocation: int | None = None
 ) -> Iterator[int | None]:

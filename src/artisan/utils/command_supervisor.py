@@ -67,39 +67,41 @@ class OwnershipOutcome:
     reason: str | None = None
 
 
-class _ObservedCleanup(threading.local):
-    uncertain: bool | None = None
+@dataclass
+class _ObservedCleanup:
+    uncertain: bool = False
 
 
-_observed_cleanup = _ObservedCleanup()
+_observed_cleanup: _ObservedCleanup | None = None
 
 
 @contextlib.contextmanager
 def observe_command_cleanup() -> Iterator[None]:
     """Retain unresolved cleanup across a synchronous chain of direct calls."""
-    if _observed_cleanup.uncertain is not None:
+    global _observed_cleanup  # noqa: PLW0603
+    if _observed_cleanup is not None:
         yield
         return
-    _observed_cleanup.uncertain = False
+    observation = _ObservedCleanup()
+    _observed_cleanup = observation
     try:
         yield
     except BaseException as error:
-        if _observed_cleanup.uncertain and _UNKNOWN not in getattr(
-            error, "__notes__", ()
-        ):
+        if observation.uncertain and _UNKNOWN not in getattr(error, "__notes__", ()):
             error.add_note(_UNKNOWN)
         raise
     finally:
-        _observed_cleanup.uncertain = None
+        _observed_cleanup = None
 
 
-def _observe_uncertain_cleanup() -> None:
-    if _observed_cleanup.uncertain is not None:
-        _observed_cleanup.uncertain = True
+def _observe_uncertain_cleanup(observation: _ObservedCleanup | None) -> None:
+    if observation is not None:
+        observation.uncertain = True
 
 
 def _check_observed_cleanup() -> None:
-    if _observed_cleanup.uncertain:
+    observation = _observed_cleanup
+    if observation is not None and observation.uncertain:
         raise CommandOwnershipError(_UNKNOWN)
 
 
@@ -345,6 +347,7 @@ class CommandSupervisor:
     @classmethod
     def start(cls, *, secret: str | None = None) -> CommandSupervisor:
         """Start the owner before any worker or command can be submitted."""
+        observation = _observed_cleanup
         root = tempfile.mkdtemp(prefix="artisan-owner-", dir="/tmp")
         parent, child = socket.socketpair()
         secret = secret or uuid.uuid4().hex + uuid.uuid4().hex
@@ -386,7 +389,7 @@ class CommandSupervisor:
                     process.wait(timeout=0.1)
             if process is not None and process.returncode is None:
                 _retain_owner(process, root)
-                _observe_uncertain_cleanup()
+                _observe_uncertain_cleanup(observation)
             else:
                 shutil.rmtree(root, ignore_errors=True)
             if isinstance(error, (OSError, EOFError, ValueError)):
@@ -767,6 +770,7 @@ def validate_worker_attachment() -> None:
 def managed_invocation() -> Iterator[_Invocation]:
     """Attach one unit before bootstrap; share it with joined operation threads."""
     _check_observed_cleanup()
+    observation = _observed_cleanup
     global _current  # noqa: PLW0603
     with _invocation_lock:
         previous = _current
@@ -789,7 +793,7 @@ def managed_invocation() -> Iterator[_Invocation]:
                 deadline = time.monotonic() + CLEANUP_SECONDS
                 owner.request_close(deadline, immediate=True)
                 if owner.finish(deadline).state != "closed":
-                    _observe_uncertain_cleanup()
+                    _observe_uncertain_cleanup(observation)
                     error.add_note(_UNKNOWN)
             raise
         _current = invocation
@@ -818,7 +822,7 @@ def managed_invocation() -> Iterator[_Invocation]:
             _current = previous
         invocation.dispose()
         if invocation.uncertain:
-            _observe_uncertain_cleanup()
+            _observe_uncertain_cleanup(observation)
             if parent is not None:
                 parent.uncertain = True
             if failure is None:
@@ -870,13 +874,15 @@ def close_command_scope(error: BaseException | None = None) -> bool:
     closed = _current is None or _current.close(error)
     if error is None:
         _check_observed_cleanup()
-    return closed and not _observed_cleanup.uncertain
+    observation = _observed_cleanup
+    return closed and (observation is None or not observation.uncertain)
 
 
 @contextlib.contextmanager
 def command_attachment() -> Iterator[Attachment]:
     """Use expected ownership, or create an invocation-local standalone owner."""
     _check_observed_cleanup()
+    observation = _observed_cleanup
     invocation = _current if _current is not None else _bootstrap
     if invocation is not None and invocation.closed:
         invocation.check()
@@ -917,14 +923,14 @@ def command_attachment() -> Iterator[Attachment]:
             owner.request_close(deadline)
             outcome = owner.finish(deadline)
             if outcome.state != "closed":
-                _observe_uncertain_cleanup()
+                _observe_uncertain_cleanup(observation)
                 error.add_note(_UNKNOWN)
         raise
     finally:
         if owner is not None and not owner._closed:
             outcome = owner.finish(time.monotonic() + CLEANUP_SECONDS)
             if outcome.state != "closed":
-                _observe_uncertain_cleanup()
+                _observe_uncertain_cleanup(observation)
                 raise CommandOwnershipError(_UNKNOWN)
 
 

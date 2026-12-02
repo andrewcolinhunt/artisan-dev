@@ -10,7 +10,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import local
 from typing import Any
 
 from pydantic import BaseModel
@@ -35,12 +34,7 @@ from artisan.schemas.execution.called_operations import ConfiguredCallScope
 from artisan.utils.command_supervisor import configured_call_context
 from artisan.utils.external_tools import _ContainerCommandEnvironment
 
-
-class _NativeBinding(local):
-    scope: ConfiguredCallScope | None = None
-
-
-_native_binding = _NativeBinding()
+_native_scope: ConfiguredCallScope | None = None
 
 
 @dataclass(frozen=True)
@@ -93,23 +87,24 @@ class ConfiguredCommandEnvironment:
 @contextmanager
 def configured_calls(scope: ConfiguredCallScope) -> Iterator[None]:
     """Bind native phases to the same selection delivered to their commands."""
-    current = _native_binding.scope
+    global _native_scope  # noqa: PLW0603
+    current = _native_scope
     if current is not None:
         if current != scope:
             msg = "Cannot change the active configured operation selection"
             raise ValueError(msg)
         yield
         return
-    _native_binding.scope = scope
+    _native_scope = scope
     try:
         yield
     finally:
-        _native_binding.scope = None
+        _native_scope = None
 
 
 def current_call_scope() -> ConfiguredCallScope | None:
     """Use a bound scope or retrieve one from the authenticated native owner."""
-    if scope := _native_binding.scope:
+    if scope := _native_scope:
         return scope
     reference = configured_call_context()
     if reference is None:

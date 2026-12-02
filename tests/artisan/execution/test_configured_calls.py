@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from enum import StrEnum
 from pathlib import Path
@@ -65,6 +66,23 @@ def test_fileless_calls_use_fixed_settings_and_current_process(
             assert metric.values["value"] == expected
             assert metric.values["pid"] == os.getpid()
             assert metric.is_finalized
+
+
+def test_first_joined_thread_call_retains_configured_selection() -> None:
+    with (
+        configured_calls(scope_for({"score": CalledOperation(Scale, {"factor": 2})})),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        copied = copy_context()
+        result = pool.submit(
+            copied.run, run_operation, Scale, selection_key="score", params={"value": 3}
+        ).result()
+        assert result.artifacts["metrics"][0].values["value"] == 6
+        with pytest.raises(ValueError, match="requires its selection_key"):
+            pool.submit(
+                copied.run, run_operation, Scale, params={"value": 3, "factor": 9}
+            ).result()
+    assert copied.run(current_call_scope) is None
 
 
 @pytest.mark.parametrize(
