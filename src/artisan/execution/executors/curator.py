@@ -364,9 +364,7 @@ def _run_curator_flow(
             close_command_scope(exc)
             error = sanitize_diagnostic(format_error(exc))
             logger.error("Curator setup failed: %s", error)
-            return StagingResult(
-                success=False, error=error, execution_run_id=execution_run_id
-            )
+            return StagingResult(success=False, error=error)
         staged = _record_eager_exception(
             exc,
             execution_context,

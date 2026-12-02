@@ -14,6 +14,7 @@ from fixtures.retained_acceptance import open_committer
 
 from artisan.execution.assignment_transport import AssignmentDispatch
 from artisan.execution.curator_worker import AdmittedCurator
+from artisan.execution.recording.commands import current_recorder
 from artisan.execution.recording.parquet_writer import StagingResult
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.orchestration import _curator_step
@@ -45,6 +46,7 @@ from artisan.storage.io.curator_admission import read_curator_admission
 from artisan.storage.io.curator_plan import read_curator_plan
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import create_retained_store
+from artisan.storage.io.worker_seal import EXECUTION_SEAL_FILENAME
 
 
 @dataclass
@@ -283,6 +285,79 @@ def test_sealed_science_failure_cannot_be_changed_by_transport(tmp_path: Path) -
     assert plan is not None
     assert plan.table(TablePath.EXECUTIONS.value) is not None
     assert not result.output_roles
+
+
+def test_curator_setup_failure_returns_unstaged_diagnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execution = _execution(tmp_path)
+    secret = "synthetic-setup-secret"
+
+    def fail_context(**kwargs: object) -> None:
+        recorder = current_recorder()
+        assert recorder is not None
+        recorder.add_environment({"SYNTHETIC_TOKEN": secret})
+        message = f"synthetic setup failure: {secret}"
+        raise OSError(message)
+
+    monkeypatch.setattr(
+        "artisan.execution.executors.curator.build_execution_context", fail_context
+    )
+    with ThreadPoolExecutor() as pool:
+        result = RunSteps().submit(execution, pool).result()
+
+    (handle,) = execution.handles
+    reply = handle.result()
+    assert not reply.success
+    assert reply.execution_run_id is None
+    assert reply.staging_path is None
+    assert reply.error is not None
+    assert "synthetic setup failure" in reply.error
+    assert secret not in reply.error
+    assert result.status == StepStatus.FAILED
+    assert result.error == reply.error
+    assert execution.ownership_state() == OwnershipState.CLOSED
+
+
+@pytest.mark.parametrize("seal", ["missing", "altered"])
+def test_curator_rejects_a_bad_claimed_seal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seal: str
+) -> None:
+    execution = _execution(tmp_path)
+    launch = execution.runner.launch_curator
+
+    def launch_with_bad_seal(
+        curator: AdmittedCurator,
+        *,
+        software: AssignmentSoftware,
+        dispatch: AssignmentDispatch,
+    ) -> CuratorHandle:
+        handle = launch(curator, software=software, dispatch=dispatch)
+        staged = handle.result()
+        assert staged.execution_run_id is not None
+        assert staged.staging_path is not None
+        path = Path(staged.staging_path) / EXECUTION_SEAL_FILENAME
+        if seal == "missing":
+            path.unlink()
+        else:
+            path.write_bytes(b"synthetic altered seal")
+        return handle
+
+    monkeypatch.setattr(execution.runner, "launch_curator", launch_with_bad_seal)
+    with ThreadPoolExecutor() as pool:
+        result = RunSteps().submit(execution, pool).result()
+
+    assert result.status == StepStatus.FAILED
+    assert result.error is not None
+    assert "Unreadable worker seal" in result.error
+    assert not result.output_roles
+    plan = read_curator_plan(
+        execution.tracker.committer.delta_root,
+        result.step_run_id,
+        execution.tracker.committer.fs,
+    )
+    assert plan is not None
+    assert plan.table(TablePath.EXECUTIONS.value) is None
 
 
 def test_pending_owner_exists_before_resolution_failure(
