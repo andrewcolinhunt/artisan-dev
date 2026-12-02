@@ -232,7 +232,7 @@ def execution_contract(instance: Instance) -> ExecutionContract:
     if isinstance(instance, CompositeDefinition):
         return ExecutionContract(mode="composite")
     return _creator_execution_contract(
-        execute_as_tool=instance.execute_as_tool,
+        run_function_as_command=instance.run_function_as_command,
         is_command=instance.is_command_op,
         tool=instance.tool,
     )
@@ -240,13 +240,17 @@ def execution_contract(instance: Instance) -> ExecutionContract:
 
 def _creator_execution_contract(
     *,
-    execute_as_tool: bool,
+    run_function_as_command: bool,
     is_command: Callable[[], bool],
     tool: ToolSpec | None,
 ) -> ExecutionContract:
-    mode: Literal["native", "command", "python_adapter"] = (
-        "python_adapter" if execute_as_tool else "command" if is_command() else "native"
-    )
+    mode: Literal["native", "command", "python_adapter"]
+    if run_function_as_command:
+        mode = "python_adapter"
+    elif is_command():
+        mode = "command"
+    else:
+        mode = "native"
     return ExecutionContract(
         mode=mode,
         tool=None if tool is None else ToolContract(**tool.model_dump()),

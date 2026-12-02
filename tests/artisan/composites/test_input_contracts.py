@@ -15,10 +15,12 @@ from artisan.composites.base.compiler import (
 )
 from artisan.composites.base.root_selection import RootSelection
 from artisan.execution.recording.replay_snapshot import operation_behavior
-from artisan.operations.examples import DataGenerator
+from artisan.operations.examples import CsvHead, DataGenerator
+from artisan.registry.resolve import operation_identity
 from artisan.schemas import InputSpec
 from artisan.schemas.composites.plan import ExecutionRecipe, InvocationPolicy
 from artisan.schemas.enums import GroupByStrategy
+from artisan.schemas.execution.replay import ReplayOperation
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
 
 
@@ -164,7 +166,20 @@ def test_historical_operation_behavior_keeps_exact_bytes() -> None:
         Path(__file__).resolve().parents[2]
         / "fixtures/recipes/generator-behavior-v1.json"
     ).read_bytes()
+    recorded = ReplayOperation(
+        identity=operation_identity(DataGenerator),
+        configuration={},
+        behavior=json.loads(encoded),
+        artisan_version="0.0.0",
+    )
+    assert canonical_json_bytes(recorded.behavior) == encoded
     assert canonical_json_bytes(operation_behavior(DataGenerator())) == encoded
+
+
+def test_python_command_records_existing_replay_flag() -> None:
+    behavior = operation_behavior(CsvHead())
+    assert behavior["execute_as_tool"] is True
+    assert "run_function_as_command" not in behavior
 
 
 @pytest.mark.parametrize(

@@ -49,9 +49,9 @@ def operation_behavior(operation: OperationDefinition) -> dict[str, Any]:
                 "independent_input_streams",
                 "hydrate_inputs",
                 "per_artifact_dispatch",
-                "execute_as_tool",
             )
         },
+        "execute_as_tool": operation.run_function_as_command,
     }
 
 

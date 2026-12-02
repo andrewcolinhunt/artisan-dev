@@ -12,7 +12,7 @@ def tool_command_inputs(prepared: dict[str, Any]) -> dict[str, Any]:
     (the list interface ``execute_function()`` implementations expect); an
     external tool's argv addresses one artifact's files, so the framework
     unwraps single-element lists before ``execute_command`` — identically
-    under the selected command adapter. ``execute_as_tool``
+    under the selected command adapter. ``run_function_as_command``
     ops skip the unwrap: their generated argv embeds the dict as JSON, and
     the runner must re-deliver the exact list shape preprocess produced.
 

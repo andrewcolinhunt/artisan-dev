@@ -87,7 +87,7 @@ class DeclaredPairCommand(OperationDefinition):
     """Transport exact input IDs through an operation-owned relative-path manifest."""
 
     name = "test_declared_pair_command"
-    execute_as_tool: ClassVar[bool] = True
+    run_function_as_command: ClassVar[bool] = True
     InputRole: ClassVar[type[StrEnum]] = DeclaredPairs.InputRole
     OutputRole: ClassVar[type[StrEnum]] = DeclaredPairs.OutputRole
     inputs: ClassVar[dict[str, InputSpec]] = DeclaredPairs.inputs
