@@ -37,7 +37,7 @@ class RunnerOp(OperationDefinition):
 
     name: ClassVar[str] = "cli_runner_op_test"
     description: ClassVar[str] = "Writes marker.txt and records its inputs"
-    execute_as_tool: ClassVar[bool] = True
+    run_function_as_command: ClassVar[bool] = True
     inputs: ClassVar[dict[str, InputSpec]] = {}
     outputs: ClassVar[dict[str, OutputSpec]] = _RUNNER_OUTPUTS
 
@@ -61,7 +61,7 @@ class ReturningOp(OperationDefinition):
 
     name: ClassVar[str] = "cli_returning_op_test"
     description: ClassVar[str] = "Returns a value — contract violation"
-    execute_as_tool: ClassVar[bool] = True
+    run_function_as_command: ClassVar[bool] = True
     inputs: ClassVar[dict[str, InputSpec]] = {}
     outputs: ClassVar[dict[str, OutputSpec]] = _RUNNER_OUTPUTS
 
@@ -70,7 +70,7 @@ class ReturningOp(OperationDefinition):
 
 
 class TestOpRun:
-    """The execute_as_tool runner — module:Qualname, no registry discovery."""
+    """The run_function_as_command runner — module:Qualname, no registry discovery."""
 
     def test_happy_path_writes_to_execute_dir(self, tmp_path):
         rc = main(

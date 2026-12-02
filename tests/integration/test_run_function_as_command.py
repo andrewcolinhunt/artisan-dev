@@ -1,4 +1,4 @@
-"""End-to-end pipeline test for execute_as_tool ops.
+"""End-to-end pipeline test for run_function_as_command ops.
 
 CsvHead's Python body runs as a framework-generated subprocess
 (``artisan op run``) — the pipeline results must be indistinguishable
@@ -31,7 +31,7 @@ def test_flag_op_runs_as_subprocess_in_pipeline(pipeline_env: dict[str, str]):
     delta_root = pipeline_env["delta_root"]
 
     pipeline = create_native_pipeline(
-        name="test_execute_as_tool",
+        name="test_run_function_as_command",
         delta_root=delta_root,
         staging_root=pipeline_env["staging_root"],
         working_root=pipeline_env["working_root"],

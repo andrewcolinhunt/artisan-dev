@@ -864,16 +864,16 @@ The origin-step lookup here selects files created in this fresh store. For an
 existing store with cached steps or multiple runs, select the accepted output
 IDs through [run-scoped inspection](inspecting-evidence.md).
 
-(execute-as-tool)=
-### Python body as a command (`execute_as_tool`)
+(run-function-as-command)=
+### Python body as a command (`run_function_as_command`)
 
-Set `execute_as_tool=True` to run a Python body as a command in its declared tool
-environment:
+Set `run_function_as_command=True` to run `execute_function()` in the declared
+command environment.
 
 ```python
 class EmbedSequences(OperationDefinition):
     name = "embed_sequences"
-    execute_as_tool: ClassVar[bool] = True
+    run_function_as_command: ClassVar[bool] = True
     ...
 
     class Params(BaseModel):
@@ -915,7 +915,7 @@ class definition where possible:
 |----------|-----|
 | Python body that runs in the lifecycle worker | Plain function op |
 | External binary with its own CLI | `tool` + `execute_command()` |
-| Python body that should deploy like a tool (GPU model, heavy transform) | `execute_as_tool = True` |
+| Python function that runs in the command environment | `run_function_as_command = True` |
 
 Each command starts a subprocess. For short transforms, measure that overhead
 before choosing this execution form.
@@ -1132,13 +1132,24 @@ The operation's execution method determines its process and software:
 | `execute_command` without `environment` | Subprocess | Caller's software installation |
 | `execute_command` with `environment` | Subprocess | The declared, previously prepared environment |
 
-Preprocess and postprocess remain in the calling process. `execute_as_tool=True`
+Preprocess and postprocess remain in the calling process. `run_function_as_command=True`
 uses the command path for a Python body and requires its existing file-based
 contract. Managed commands preserve cancellation and cleanup; they do not create
 pipeline steps. See [environment preparation](execute-environments.md) for setup.
 
-Calls are sequential. Calling this helper from a normal managed operation is
-supported; recursive helper calls and concurrent calls in one process are not.
+An operation can call `run_operation` from any of its Python phases and use
+the result before continuing. The child runs on the calling thread and has its
+own input occurrences, artifact locators, and command scope when needed.
+Overlapping calls from other threads in the same process raise an error.
+
+Pass each child's inputs and captured context explicitly. For a file-backed
+child, choose a `work_dir` outside directories the parent scans for its own
+outputs. The parent decides which child results to keep and declares its
+own output lineage using its own input references.
+
+A parent can catch a child error and continue when command cleanup is confirmed.
+If cleanup cannot be confirmed, further calls in the chain fail and the parent
+cannot return a successful result.
 
 ### Select calls through run configuration
 
@@ -1146,6 +1157,11 @@ Use `CalledOperation` to bind a callback key to a creator class and fixed
 parameters before submitting the parent step. Supply the same selection to
 runner preparation and submission. The parent calls `run_operation` with the
 key and the exact creator class bound to it.
+
+In-process children inherit the admitted selection and current interpreter.
+Include the keys for every configured descendant in the parent's selection.
+When calling the same operations in a standalone program, pass explicit
+parameters and omit `selection_key`.
 
 ```python
 from pathlib import Path
@@ -1322,4 +1338,4 @@ with TemporaryDirectory() as directory:
   ingest operations
 - [Build a Pipeline](building-a-pipeline.md) — wiring operations into pipelines
 - [Op Container Images](op-container-images.md) — the image contract behind
-  `execute_as_tool` and external tool deployment
+  `run_function_as_command` and external tool deployment
