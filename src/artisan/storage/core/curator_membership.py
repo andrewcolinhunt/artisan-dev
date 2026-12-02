@@ -91,9 +91,15 @@ def current_states(view: CuratorView, pipeline_run_id: str | None) -> list[StepS
     """Validate complete terminal ownership before selecting current attempts."""
     from artisan.storage.core.curator_evidence import curator_result_evidence
 
+    read = _FrozenMetadataRead(view)
+    if (
+        view.snapshot.table(TablePath.STEPS.value) is None
+        and "step_result" not in read.controls["commit_kind"]
+    ):
+        return []
     evidence_view = view._at(view.snapshot)
     _, states = read_step_history(
-        _FrozenMetadataRead(view),
+        read,
         curator_evidence=lambda step_run_id: curator_result_evidence(
             evidence_view, step_run_id
         ),
