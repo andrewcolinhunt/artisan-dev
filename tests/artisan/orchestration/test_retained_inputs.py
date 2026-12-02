@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -51,8 +53,13 @@ from artisan.schemas.provenance.projection import (
     BoundaryInputAttribution,
 )
 from artisan.storage.core.curator_reader import AcceptedCuratorResult, CuratorReader
-from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReader
+from artisan.storage.core.retained_reader import (
+    AcceptedArtifact,
+    AssociationQuery,
+    RetainedReader,
+)
 from artisan.storage.io.curator_plan import read_curator_plan
+from artisan.storage.io.retained_read import RetainedReadSnapshot
 
 
 @pytest.fixture
@@ -776,6 +783,7 @@ def _measure(
 
 def test_curator_associations_union_frozen_seed_and_exact_later_edges(
     reader: RetainedReader,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, receipt = _seed(reader)
     original = reader.read(receipt).output("structures")[0]
@@ -788,12 +796,36 @@ def test_curator_associations_union_frozen_seed_and_exact_later_edges(
         recipe, {"data": [first]}, step_run_id="d" * 32, reader=reader
     )[0]
     snapshot = frozen.boundary.model_dump_json()
+    queries = tuple(
+        AssociationQuery(item.reference, "metric") for item in (first, other, first)
+    )
+    before = reader.associated_many(queries)
+    assert tuple(len(items) for items in before) == (1, 1, 1)
     later = _measure(reader, first, "e" * 32)
-    assert len(reader.associated(first.reference, "metric")) == 2
-    assert len(reader.associated(other.reference, "metric")) == 1
-    assert later.reference not in {
-        item.reference for item in reader.associated(other.reference, "metric")
-    }
+    original_snapshot = reader.committer._read_snapshot
+    reads = 0
+
+    @contextmanager
+    def count_snapshots() -> Iterator[RetainedReadSnapshot]:
+        nonlocal reads
+        reads += 1
+        with original_snapshot() as read:
+            yield read
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reader.committer, "_read_snapshot", count_snapshots)
+        after = reader.associated_many(queries)
+
+    assert reads == 1
+    before_references = tuple(
+        tuple(item.reference for item in items) for items in before
+    )
+    after_references = tuple(tuple(item.reference for item in items) for items in after)
+    assert after_references == (
+        (*before_references[0], later.reference),
+        before_references[1],
+        (*before_references[2], later.reference),
+    )
     fresh = prepare_step_inputs(
         recipe.model_copy(update={"policy": InvocationPolicy(artifacts_per_unit=3)}),
         {"data": [first, other, first]},

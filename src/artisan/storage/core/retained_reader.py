@@ -247,19 +247,31 @@ class RetainedReader:
         self, queries: Sequence[AssociationQuery]
     ) -> tuple[tuple[AcceptedArtifact, ...], ...]:
         """Combine exact direct edges with curator seeds and verified input aliases."""
+        if not queries:
+            return ()
+        with self.committer._read_snapshot() as read:
+            return self._associated_many(queries, read)
+
+    def _associated_many(
+        self, queries: Sequence[AssociationQuery], read: RetainedReadSnapshot
+    ) -> tuple[tuple[AcceptedArtifact, ...], ...]:
         from artisan.storage.core.curator_reader import CuratorReader
         from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 
-        if not queries:
-            return ()
-        view = CuratorView(self.committer, capture_curator_view(self.committer))
+        view = CuratorView(
+            self.committer,
+            capture_curator_view(self.committer, _read=read),
+            _read=read,
+        )
         projections = view.projections()
         diagnostics = frozenset(
             plan.receipt.delivery.delivery_id
-            for plan in self.completed_plans(ordinary=False)
+            for plan in self._completed_plans(read, ordinary=False)
             if plan.receipt.delivery.attempt.replay_of_execution_run_id is not None
         )
-        index = _Associations(projections, CuratorReader(self.committer), diagnostics)
+        index = _Associations(
+            projections, CuratorReader(self.committer), diagnostics, read
+        )
         selected = [index.lookup(query) for query in queries]
         results: dict[str, AcceptedResult] = {}
         curators: dict[tuple[str, str], AcceptedCuratorResult] = {}
@@ -270,7 +282,9 @@ class RetainedReader:
                 if isinstance(reference, AcceptedCuratorOccurrence):
                     owner = (reference.step_run_id, reference.plan_digest)
                     if owner not in curators:
-                        curators[owner] = index.curator_reader.read_result(*owner)
+                        curators[owner] = index.curator_reader._read_result(
+                            *owner, read
+                        )
                     curator = curators[owner]
                     artifacts.append(
                         AcceptedArtifact(
@@ -279,8 +293,8 @@ class RetainedReader:
                     )
                     continue
                 if reference.delivery_id not in results:
-                    results[reference.delivery_id] = self.read(
-                        projections[reference.delivery_id][0]
+                    results[reference.delivery_id] = self._read(
+                        projections[reference.delivery_id][0], read
                     )
                 result = results[reference.delivery_id]
                 artifacts.append(
@@ -332,7 +346,9 @@ class _Associations:
         projections: Mapping[str, tuple[SealedDelivery, BoundaryProjection]],
         curator_reader: CuratorReader,
         diagnostic_deliveries: frozenset[str],
+        read: RetainedReadSnapshot,
     ) -> None:
+        self._read = read
         self.projections = projections
         self.curator_reader = curator_reader
         self.curators: dict[tuple[str, str], CuratorCommitPlan] = {}
@@ -353,7 +369,7 @@ class _Associations:
     def curator_plan(self, reference: AcceptedCuratorOccurrence) -> CuratorCommitPlan:
         owner = (reference.step_run_id, reference.plan_digest)
         if owner not in self.curators:
-            plan = self.curator_reader.metadata(*owner)
+            plan = self.curator_reader._metadata(*owner, self._read)
             if not isinstance(plan, CuratorCommitPlan):
                 msg = "Curator cache membership is not an artifact producer"
                 raise StoreIntegrityError(msg)
