@@ -7,7 +7,6 @@ import json
 import sys
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -35,9 +34,7 @@ from artisan.schemas.execution.called_operations import ConfiguredCallScope
 from artisan.utils.command_supervisor import configured_call_context
 from artisan.utils.external_tools import _ContainerCommandEnvironment
 
-_current: ContextVar[ConfiguredCallScope | None] = ContextVar(
-    "configured_calls", default=None
-)
+_native_scope: ConfiguredCallScope | None = None
 
 
 @dataclass(frozen=True)
@@ -90,16 +87,24 @@ class ConfiguredCommandEnvironment:
 @contextmanager
 def configured_calls(scope: ConfiguredCallScope) -> Iterator[None]:
     """Bind native phases to the same selection delivered to their commands."""
-    token = _current.set(scope)
+    global _native_scope  # noqa: PLW0603
+    current = _native_scope
+    if current is not None:
+        if current != scope:
+            msg = "Cannot change the active configured operation selection"
+            raise ValueError(msg)
+        yield
+        return
+    _native_scope = scope
     try:
         yield
     finally:
-        _current.reset(token)
+        _native_scope = None
 
 
 def current_call_scope() -> ConfiguredCallScope | None:
     """Use a bound scope or retrieve one from the authenticated native owner."""
-    if scope := _current.get():
+    if scope := _native_scope:
         return scope
     reference = configured_call_context()
     if reference is None:
@@ -191,5 +196,6 @@ def configured_router(scope: ConfiguredCallScope, key: str) -> PreparedExecuteRo
         runtime_env=scope.runtime_env,
         witness=scope.witness,
         gpu=scope.gpu,
+        native_scope=scope,
         command_scope=child,
     )

@@ -6,10 +6,12 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextvars import copy_context
 from enum import StrEnum
 from pathlib import Path
-from threading import Event
+from threading import Event, get_ident
 from typing import Any, ClassVar
 
 import pytest
@@ -27,6 +29,7 @@ from artisan.composites import CompositeContext
 from artisan.composites.base.compiler import Definition
 from artisan.execution import invocation, local_execution, run_operation
 from artisan.execution.invocation import ExecuteFailure
+from artisan.execution.recording.commands import capture_commands
 from artisan.operations.base import OperationDefinition, PerArtifact
 from artisan.schemas import ArtifactResult, Environment, InputSpec, OutputSpec
 from artisan.schemas.artifact.execution_config import ExecutionConfigArtifact
@@ -41,7 +44,7 @@ from artisan.schemas.specs.input_models import (
 )
 from artisan.utils import command_supervisor
 from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
-from artisan.utils.external_tools import run_command
+from artisan.utils.external_tools import ExternalToolError, run_command
 from artisan.utils.hashing import compute_content_digest
 
 
@@ -475,63 +478,238 @@ def test_run_operation_nested_configs_use_each_explicit_reference_group(
     assert nested.values == {"source": {"$artifact": leaf.artifact_id}}
 
 
-def test_run_operation_reentrant_calls_fail_and_release_entry_guard() -> None:
-    class Recursive(Transform):
-        name = "direct_recursive"
+def test_run_operation_nested_fileless_calls_have_distinct_occurrences(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    caller = (os.getpid(), get_ident())
+    invocations = []
+
+    class Grandchild(_FilelessTransform):
+        name = "direct_nested_grandchild"
+
+        def preprocess(self, inputs: PreprocessInput) -> dict[str, Any]:
+            assert (os.getpid(), get_ident()) == caller
+            invocations.append(inputs.ref("structure", index=0).invocation_id)
+            return super().preprocess(inputs)
+
+    class Child(Grandchild):
+        name = "direct_nested_child"
+
+        def preprocess(self, inputs: PreprocessInput) -> dict[str, Any]:
+            super().preprocess(inputs)
+            result = run_operation(Grandchild, inputs=inputs.input_artifacts)
+            return {
+                "values": PerArtifact([coordinate(result.artifacts["structure"][0])])
+            }
+
+    class Parent(Grandchild):
+        name = "direct_nested_parent"
+
+        def preprocess(self, inputs: PreprocessInput) -> dict[str, Any]:
+            super().preprocess(inputs)
+            child = run_operation(Child, inputs=inputs.input_artifacts)
+            assert child.lineage["structure"][0].source_input_index == 0
+            return {
+                "values": PerArtifact([coordinate(child.artifacts["structure"][0])])
+            }
+
+    monkeypatch.setattr(command_supervisor.CommandSupervisor, "start", _forbid_setup)
+    monkeypatch.setattr(invocation.InvocationPaths, "create", _forbid_setup)
+    source = structure(1)
+    result = run_operation(Parent, inputs={"structure": [source]})
+    assert coordinate(result.artifacts["structure"][0]) == 4
+    assert len(set(invocations)) == len(invocations) == 3
+    assert result.lineage["structure"][0].source_artifact_id == source.artifact_id
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_run_operation_nested_input_paths_are_local(
+    tmp_path: Path, fails: bool
+) -> None:
+    source = structure(3)
+    metric = MetricArtifact.draft({"score": 7}, "score.json").finalize()
+    config = ExecutionConfigArtifact.draft(
+        {
+            "source": {"$artifact": source.artifact_id},
+            "score": {"$artifact": metric.artifact_id},
+        },
+        "config.json",
+    ).finalize()
+    paths = []
+
+    class Child(_ReadConfig):
+        name = "direct_child_paths"
+
+        class InputRole(StrEnum):
+            config = "config"
+            structure = "structure"
+
+        inputs: ClassVar = {
+            "config": InputSpec(
+                artifact_type="config",
+                materialize=False,
+                resolve_references=True,
+                with_associated=["metric"],
+            ),
+            "structure": InputSpec(artifact_type="csv"),
+        }
+
+        def preprocess(self, inputs: PreprocessInput) -> dict[str, Any]:
+            ref = inputs.ref("config", index=0)
+            schema = inputs.input_artifacts["config"][0]
+            data = inputs.input_artifacts["structure"][0]
+            captured = inputs.referenced_artifacts(ref)
+            (associated,) = inputs.associated_artifacts(ref, "metric")
+            assert data is captured[source.artifact_id]
+            assert associated is captured[metric.artifact_id]
+            assert data.metadata is source.metadata
+            handles = (data, associated)
+            local_paths = tuple(item.materialized_path for item in handles)
+            assert all(
+                path is not None and Path(path).is_file() for path in local_paths
+            )
+            paths.append(local_paths)
+            if type(self) is Parent:
+                kwargs = {
+                    "inputs": inputs.input_artifacts,
+                    "associations": {("config", 0, "metric"): [associated]},
+                    "config_references": {("config", 0): captured},
+                    "work_dir": tmp_path,
+                }
+                if fails:
+                    with pytest.raises(ExecuteFailure, match="child failed"):
+                        run_operation(Child, **kwargs)
+                else:
+                    result = run_operation(Child, **kwargs)
+                    (edge,) = result.lineage["metrics"]
+                    assert (edge.source_artifact_id, edge.source_input_index) == (
+                        schema.artifact_id,
+                        0,
+                    )
+                assert tuple(item.materialized_path for item in handles) == local_paths
+            return {"values": PerArtifact([coordinate(data)])}
 
         def execute_function(self, inputs: ExecuteInput) -> dict[str, Any]:
-            run_operation(_Generate)
+            if type(self) is Child and fails:
+                msg = "child failed after materialization"
+                raise ValueError(msg)
             return super().execute_function(inputs)
 
-    with pytest.raises(ExecuteFailure, match="recursive|reentrant|overlap|sequential"):
-        run_operation(Recursive, inputs={"structure": [structure(1)]})
-    assert run_operation(_Generate).artifacts["metrics"][0].values == {"value": 7}
+    class Parent(Child):
+        name = "direct_parent_paths"
+
+    result = run_operation(
+        Parent,
+        inputs={"config": [config], "structure": [source]},
+        associations={("config", 0, "metric"): [metric]},
+        config_references={
+            ("config", 0): {source.artifact_id: source, metric.artifact_id: metric}
+        },
+        work_dir=tmp_path,
+    )
+    assert result.artifacts["metrics"][0].values == {"score": 3}
+    assert len(paths) == 2
+    assert set(paths[0]).isdisjoint(paths[1])
+    assert all(item.materialized_path is None for item in (config, source, metric))
 
 
-def test_run_operation_overlapping_calls_fail_without_disturbing_active_call() -> None:
+def test_run_operation_nested_file_output_survives_parent(tmp_path: Path) -> None:
+    class Parent(_WriteFile):
+        name = "direct_parent_file"
+
+        def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
+            return run_operation(_WriteFile, work_dir=tmp_path)
+
+        def execute_function(self, inputs: ExecuteInput) -> None:
+            pass
+
+    result = run_operation(Parent)
+    (output,) = result.artifacts["files"]
+    assert Path(output.path).read_text() == "result"
+
+
+def test_run_operation_overlapping_calls_fail_at_child_depth() -> None:
     entered, release = Event(), Event()
+    contexts = []
 
     class Waiting(_Generate):
         name = "direct_waiting"
 
         def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
+            contexts.append(copy_context())
             entered.set()
             assert release.wait(10)
             return super().execute_function(inputs)
 
+    class Parent(_Generate):
+        name = "direct_waiting_parent"
+
+        def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
+            assert run_operation(Waiting).success
+            return super().execute_function(inputs)
+
     with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = pool.submit(run_operation, Waiting)
+        pending = pool.submit(run_operation, Parent)
         try:
             assert entered.wait(10)
-            with pytest.raises(
-                RuntimeError, match="recursive|reentrant|overlap|sequential"
-            ):
+            with pytest.raises(RuntimeError, match="overlap"):
                 run_operation(_Generate)
+            with pytest.raises(RuntimeError, match="overlap"):
+                contexts[0].run(run_operation, _Generate)
         finally:
             release.set()
         assert pending.result(timeout=10).artifacts["metrics"][0].values == {"value": 7}
-    assert run_operation(_Generate).success
+    assert contexts[0].run(run_operation, _Generate).success
 
 
 def test_run_operation_managed_parent_remains_usable_after_child_calls() -> None:
-    class Failure(_Generate):
-        name = "direct_parent_failure"
+    class Child(_Generate):
+        name = "direct_managed_child"
 
         def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
-            message = "child failed"
-            raise ValueError(message)
+            run_command(IdentityCommandEnvironment(), [sys.executable, "-c", "pass"])
+            return super().execute_function(inputs)
 
-    with command_supervisor.managed_invocation() as parent:
-        assert run_operation(_Generate).success
-        assert command_supervisor._current is parent
-        with pytest.raises(ExecuteFailure, match="child failed"):
-            run_operation(Failure)
-        assert command_supervisor._current is parent
-        command_supervisor.check_command_scope(expected=parent)
-        result = run_command(
-            IdentityCommandEnvironment(), [sys.executable, "-c", "print('alive')"]
-        )
-        assert result.stdout.strip() == "alive"
+    class Failure(Child):
+        name = "direct_managed_child_failure"
+
+        def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
+            run_command(
+                IdentityCommandEnvironment(),
+                [sys.executable, "-c", "raise SystemExit(5)"],
+            )
+            pytest.fail("Command unexpectedly succeeded")
+
+    class Parent(_Generate):
+        name = "direct_managed_parent"
+
+        def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
+            scope = command_supervisor._current
+            assert scope is not None
+            assert run_operation(Child).success
+            command_supervisor.check_command_scope(expected=scope)
+            with pytest.raises(ExecuteFailure, match="exit code 5"):
+                run_operation(Failure)
+            command_supervisor.check_command_scope(expected=scope)
+            result = run_command(
+                IdentityCommandEnvironment(), [sys.executable, "-c", "print('alive')"]
+            )
+            assert result.stdout.strip() == "alive"
+            return super().execute_function(inputs)
+
+    with (
+        command_supervisor.managed_invocation() as owner,
+        capture_commands() as recorder,
+    ):
+        assert run_operation(Parent).success
+        command_supervisor.check_command_scope(expected=owner)
+    commands = recorder.snapshot().commands
+    assert [(command.invocation, command.outcome) for command in commands] == [
+        (0, "succeeded"),
+        (1, "succeeded"),
+        (2, "failed"),
+    ]
+    assert commands[0].requested_argv[-1] == "print('alive')"
 
 
 def test_run_operation_native_authored_command_manages_its_own_process() -> None:
@@ -551,6 +729,157 @@ def test_run_operation_native_authored_command_manages_its_own_process() -> None
     assert not command_supervisor.has_command_scope()
 
 
+def test_nested_phase_commands_have_separate_diagnostic_invocations() -> None:
+    def command(label: str) -> None:
+        run_command(
+            IdentityCommandEnvironment(), [sys.executable, "-c", f"print({label!r})"]
+        )
+
+    class Child(_Generate):
+        name = "direct_child_phase_commands"
+
+        def preprocess(self, inputs: PreprocessInput) -> dict[str, Any]:
+            command("child preprocess")
+            return super().preprocess(inputs)
+
+        def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
+            command("child execute")
+            return super().execute_function(inputs)
+
+        def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
+            command("child postprocess")
+            return super().postprocess(inputs)
+
+    class Parent(_Generate):
+        name = "direct_parent_phase_commands"
+
+        def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
+            command("parent before")
+            run_operation(Child)
+            command("parent after")
+            return super().execute_function(inputs)
+
+    with command_supervisor.managed_invocation(), capture_commands() as recorder:
+        assert run_operation(Parent).success
+    commands = {
+        record.requested_argv[-1]: record for record in recorder.snapshot().commands
+    }
+    before = commands["print('parent before')"]
+    after = commands["print('parent after')"]
+    assert before.invocation == after.invocation
+    assert (before.sequence, after.sequence) == (0, 1)
+    assert len({record.invocation for record in commands.values()}) == 4
+
+
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("joined_thread", [False, True])
+def test_run_operation_caught_child_cleanup_failure_prevents_success(
+    monkeypatch: pytest.MonkeyPatch, managed: bool, joined_thread: bool
+) -> None:
+    from contextlib import nullcontext
+
+    error_type = command_supervisor.CommandOwnershipError
+    unknown = "cleanup could not be confirmed"
+    if managed:
+        request = command_supervisor._Connection.request
+        injected = False
+
+        def unconfirmed_close(
+            connection: command_supervisor._Connection, kind: str, **kwargs: Any
+        ) -> dict[str, Any]:
+            nonlocal injected
+            response = request(connection, kind, **kwargs)
+            if kind == "close" and not injected:
+                assert response["state"] == "closed"
+                injected = True
+                return response | {"state": "unknown"}
+            return response
+
+        monkeypatch.setattr(
+            command_supervisor._Connection, "request", unconfirmed_close
+        )
+    else:
+        finish = command_supervisor.CommandSupervisor.finish
+
+        def unconfirmed_finish(
+            owner: command_supervisor.CommandSupervisor, deadline: float
+        ) -> command_supervisor.OwnershipOutcome:
+            assert finish(owner, deadline).state == "closed"
+            return command_supervisor.OwnershipOutcome("unknown")
+
+        monkeypatch.setattr(
+            command_supervisor.CommandSupervisor, "finish", unconfirmed_finish
+        )
+
+    class Child(_Generate):
+        name = "direct_unconfirmed_cleanup_child"
+
+        def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
+            command = [sys.executable, "-c", "raise SystemExit(5)"]
+            if joined_thread:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pool.submit(
+                        run_command, IdentityCommandEnvironment(), command
+                    ).result()
+            else:
+                run_command(IdentityCommandEnvironment(), command)
+            pytest.fail("Command unexpectedly succeeded")
+
+    class Parent(_Generate):
+        name = "direct_unconfirmed_cleanup_parent"
+
+        def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
+            with pytest.raises(ExecuteFailure, match="exit code 5") as raised:
+                run_operation(Child)
+            original = raised.value.__cause__
+            assert isinstance(original, ExternalToolError)
+            assert any(unknown in note for note in original.__notes__)
+            with pytest.raises(error_type, match=unknown):
+                run_operation(_Generate)
+            with pytest.raises(error_type, match=unknown):
+                run_command(
+                    IdentityCommandEnvironment(), [sys.executable, "-c", "pass"]
+                )
+            return super().execute_function(inputs)
+
+    scope = command_supervisor.managed_invocation() if managed else nullcontext()
+    with pytest.raises(error_type, match=unknown), scope:
+        run_operation(Parent)
+    assert run_operation(_Generate).success
+
+
+def test_run_operation_lazy_owner_uncertainty_blocks_later_children() -> None:
+    error_type = command_supervisor.CommandOwnershipError
+    rejected = False
+
+    class UncertainGate:
+        def check(self) -> None:
+            pass
+
+        def activate(self) -> command_supervisor.Attachment:
+            msg = "Could not confirm command owner activation"
+            raise error_type(msg)
+
+    class Child(_Generate):
+        name = "direct_lazy_owner_child"
+
+        def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
+            run_command(IdentityCommandEnvironment(), [sys.executable, "-c", "pass"])
+            return super().execute_function(inputs)
+
+    with (
+        pytest.raises(error_type, match="cleanup could not be confirmed"),
+        command_supervisor.attached_worker_unit(UncertainGate()),
+        command_supervisor.managed_invocation(),
+    ):
+        with pytest.raises(error_type, match="confirm command owner activation"):
+            run_operation(Child)
+        with pytest.raises(error_type, match="cleanup could not be confirmed"):
+            run_operation(_Generate)
+        rejected = True
+    assert rejected
+
+
 def test_run_operation_cancellation_propagates_and_releases_guard() -> None:
     class Cancelled(_Generate):
         name = "direct_cancelled"
@@ -559,8 +888,64 @@ def test_run_operation_cancellation_propagates_and_releases_guard() -> None:
             message = "cancelled"
             raise CancelledError(message)
 
+    class Parent(_Generate):
+        name = "direct_cancelled_parent"
+
+        def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
+            run_operation(Cancelled)
+            pytest.fail("Nested cancellation was swallowed")
+
     with pytest.raises(CancelledError, match="cancelled"):
-        run_operation(Cancelled)
+        run_operation(Parent)
+    assert run_operation(_Generate).success
+
+
+def test_run_operation_owner_cancellation_stops_nested_command(tmp_path: Path) -> None:
+    ready = tmp_path / "running"
+
+    class Child(_Generate):
+        name = "direct_cancellable_child"
+
+        def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
+            run_command(
+                IdentityCommandEnvironment(),
+                [
+                    sys.executable,
+                    "-c",
+                    "import os,sys,time; from pathlib import Path; "
+                    "Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)",
+                    str(ready),
+                ],
+            )
+            pytest.fail("The cancelled command ran to completion")
+
+    class Parent(_Generate):
+        name = "direct_cancellable_parent"
+
+        def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
+            run_operation(Child)
+            pytest.fail("The cancelled child returned success")
+
+    def cancel(owner: command_supervisor.CommandSupervisor) -> None:
+        deadline = time.monotonic() + 10
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.exists()
+        owner.request_close(time.monotonic() + 5)
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        pytest.raises((ExecuteFailure, command_supervisor.CommandOwnershipError)),
+        command_supervisor.managed_invocation() as invocation,
+    ):
+        assert invocation.owner is not None
+        pending = pool.submit(cancel, invocation.owner)
+        try:
+            run_operation(Parent)
+        finally:
+            pending.result()
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(ready.read_text()), 0)
     assert run_operation(_Generate).success
 
 
