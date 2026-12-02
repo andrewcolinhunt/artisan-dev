@@ -265,7 +265,7 @@ def _validate_local_carriers(artifacts: Sequence[Artifact]) -> None:
     for artifact in artifacts:
         artifact.finalize()
         if artifact.EXTERNALLY_BACKED:
-            locator = getattr(artifact, next(iter(artifact.LOCATOR_FIELDS)))
+            locator = artifact._managed_location
             if not Path(locator).is_file():
                 msg = "Standalone inputs require available local artifact carriers"
                 raise ValueError(msg)

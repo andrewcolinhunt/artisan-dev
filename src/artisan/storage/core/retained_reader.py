@@ -318,11 +318,7 @@ class RetainedReader:
                         if artifact.artifact_id not in uris:
                             msg = "Accepted external artifact has no planned managed carrier"
                             raise StoreIntegrityError(msg)
-                        setattr(
-                            artifact,
-                            next(iter(artifact.LOCATOR_FIELDS)),
-                            uris[artifact.artifact_id],
-                        )
+                        artifact._bind_managed_location(uris[artifact.artifact_id])
                         artifact.verify_external_content(fs=self.committer.fs)
                     content[artifact.artifact_id] = artifact
         return content

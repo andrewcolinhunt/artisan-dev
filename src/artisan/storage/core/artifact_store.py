@@ -557,7 +557,6 @@ class ArtifactStore:
             key=lambda uri: (not self._is_managed_location(uri), uri),
         )
         attempted: list[str] = []
-        locator = next(iter(artifact.LOCATOR_FIELDS))
         for uri in locations:
             attempted.append(sanitized_uri(uri))
             try:
@@ -565,7 +564,7 @@ class ArtifactStore:
             except ValueError as exc:
                 msg = f"Persisted artifact location is invalid: {sanitized_uri(uri)!r}"
                 raise ArtifactIntegrityError(msg) from exc
-            setattr(artifact, locator, uri)
+            artifact._bind_managed_location(uri)
             try:
                 artifact.verify_external_content(fs=self._fs)
             except ArtifactIntegrityError:

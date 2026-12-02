@@ -71,7 +71,7 @@ class CuratorCarrierStager:
         if not artifact.EXTERNALLY_BACKED:
             return
         assert artifact.artifact_id is not None
-        uri = getattr(artifact, next(iter(artifact.LOCATOR_FIELDS)))
+        uri = artifact._managed_location
         captured = verify_owned_curator_file(uri)
         source_fs = LocalFileSystem() if captured is not None else self.fs
         with TemporaryDirectory(prefix="artisan-curator-carriers-") as scratch:
@@ -118,15 +118,16 @@ class CuratorCarrierStager:
         return inventory
 
     def _select(self, artifact: Artifact, locations: set[str]) -> ExternalCarrier:
-        locator = next(iter(artifact.LOCATOR_FIELDS))
         for uri in sorted(locations, key=self._location_key):
             candidate = artifact.model_copy(deep=True)
             try:
                 if uri not in self._sources:
-                    setattr(candidate, locator, uri)
+                    candidate._bind_managed_location(uri)
                     self.capture(candidate)
                 carrier = self._sources[uri]
-                setattr(candidate, locator, uri_join(self.directory, carrier.filename))
+                candidate._bind_managed_location(
+                    uri_join(self.directory, carrier.filename)
+                )
                 candidate.verify_external_content(fs=self.fs)
             except ArtifactIntegrityError:
                 raise

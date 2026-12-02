@@ -449,8 +449,7 @@ def _manage_carriers(
     for artifact_id, artifact in sorted(content.items()):
         if not artifact.EXTERNALLY_BACKED:
             continue
-        locator = next(iter(artifact.LOCATOR_FIELDS))
-        source = getattr(artifact, locator)
+        source = artifact._managed_location
         if not isinstance(source, str) or not source:
             msg = "Externally backed admitted input has no source location"
             raise StoreIntegrityError(msg)
@@ -460,7 +459,7 @@ def _manage_carriers(
             )
         carrier, location = sources[source]
         copy = artifact.model_copy(deep=True)
-        setattr(copy, locator, location)
+        copy._bind_managed_location(location)
         copy.verify_external_content(fs=fs)
         carriers[carrier.digest] = carrier
         bindings.append(

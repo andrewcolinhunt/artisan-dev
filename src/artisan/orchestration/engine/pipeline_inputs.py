@@ -410,7 +410,7 @@ def _hydrate_external(content: RegisteredContent, ids: set[str]) -> None:
             if artifact.to_row() != content.artifacts[artifact_id].to_row():
                 msg = "Hydrated input differs from its captured registered content"
                 raise StoreIntegrityError(msg)
-            uri = getattr(artifact, next(iter(artifact.LOCATOR_FIELDS)))
+            uri = artifact._managed_location
             verify_curator_carrier_read(
                 view, curator_carrier_read(view, artifact_id, uri)
             )
