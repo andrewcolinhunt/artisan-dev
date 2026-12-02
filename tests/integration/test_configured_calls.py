@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import platform
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 from fixtures.pipeline_store import pipeline_store
 
@@ -60,3 +65,48 @@ def test_configured_calls_publish_only_parent_step(
             assert reference.origin_step_number == origin
         assert sum(origin == 0 for origin in origins.values()) == 2
         assert sum(origin == 1 for origin in origins.values()) == 2
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or platform.machine() != "x86_64",
+    reason="The prepared local fixture uses a Linux x86-64 Pixi profile",
+)
+def test_prepared_command_handoff_closes_worker(tmp_path: Path) -> None:
+    fixture = (
+        Path(__file__).resolve().parents[1] / "fixtures/prepared_local_application"
+    )
+    profile = tmp_path / "profile"
+    manifest = profile / "source/pixi.toml"
+    runner = LocalRunner()
+    _run_profile_command(
+        sys.executable,
+        str(fixture / "create_profile.py"),
+        "--destination",
+        str(profile),
+    )
+    _run_profile_command(str(runner.pixi), "lock", "--manifest-path", str(manifest))
+    _run_profile_command(
+        str(runner.pixi),
+        "install",
+        "--locked",
+        "--manifest-path",
+        str(manifest),
+        "-e",
+        "worker",
+    )
+    _run_profile_command(
+        str(profile / "source/.pixi/envs/worker/bin/python"),
+        "-I",
+        str(fixture / "run_configured_calls.py"),
+        "--profile",
+        str(profile),
+        "--cache",
+        str(runner.cache_root),
+        "--output",
+        str(tmp_path / "proof"),
+    )
+
+
+def _run_profile_command(*argv: str) -> None:
+    result = subprocess.run(argv, check=False, capture_output=True, text=True)
+    assert result.returncode == 0, f"{argv!r}\n{result.stdout}\n{result.stderr}"
