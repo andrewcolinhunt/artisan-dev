@@ -24,8 +24,12 @@ def artifact_payload(
     storage: StorageConfig | None = None,
 ) -> dict[str, Any]:
     """Project accepted references with selected top-level metadata keys."""
-    from artisan.orchestration.run_status import resolve_step_number
+    from artisan.orchestration.engine.retained_artifact_query import (
+        _references_for_states,
+    )
+    from artisan.orchestration.engine.retained_run_status import read_named_current_step
     from artisan.storage.core.artifact_query import query_artifacts
+    from artisan.storage.io.retained_store import open_configured_store
 
     validate_int_range(limit, field="limit", minimum=1, maximum=100)
     keys = sorted(set(metadata_keys or []))
@@ -35,35 +39,33 @@ def artifact_payload(
         "metadata_keys": keys,
     }
     capability = "query_artifacts"
-    number = None
-    if step_name is not None:
-        assert pipeline_run_id is not None
-        args["step_name"] = step_name
-        capability = "get_step_result"
-        config = storage or StorageConfig()
-        number = resolve_step_number(
-            root,
-            pipeline_run_id,
-            step_name,
-            files_root=files_root,
-            fs=config.filesystem(),
-            storage_options=config.delta_storage_options(),
-        )
-    refs = (
-        []
-        if step_name is not None and number is None
-        else query_artifacts(
+    if step_name is None:
+        refs = query_artifacts(
             root,
             artifact_type=artifact_type,
             pipeline_run_id=pipeline_run_id,
             files_root=files_root,
             storage=storage,
         )
-    )
+    else:
+        assert pipeline_run_id is not None
+        args["step_name"] = step_name
+        capability = "get_step_result"
+        committer = open_configured_store(root, files_root=files_root, storage=storage)
+        with committer._read_snapshot() as snapshot:
+            state = read_named_current_step(snapshot, pipeline_run_id, step_name)
+            refs = (
+                _references_for_states(
+                    snapshot,
+                    [state],
+                    pipeline_run_id=pipeline_run_id,
+                    artifact_type=artifact_type,
+                )
+                if state is not None
+                else []
+            )
     rows = []
     for ref in refs:
-        if step_name is not None and ref.current_step_number != number:
-            continue
         row = ref.model_dump(exclude={"metadata"})
         if keys:
             row["metadata"] = {
