@@ -40,13 +40,12 @@ from artisan.storage.core.step_history import (
 from artisan.storage.core.store_format import assert_retained_store
 from artisan.storage.core.table_schemas import STEPS_SCHEMA, get_physical_schema
 from artisan.storage.io.admission import read_admission_record
-from artisan.storage.io.curator_plan import read_curator_plan
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.step_admission import (
     publish_step_admission,
     read_step_admission,
 )
-from artisan.storage.io.step_result_plan import read_step_result_plan
+from artisan.storage.io.terminal_plan import read_terminal_plan
 from artisan.utils.path import uri_join
 
 WRITER_PROPS = WriterProperties(compression="ZSTD")
@@ -258,10 +257,7 @@ class RetainedStepTracker:
                 history = read_step_attempt(read, step_run_id)
             current = history.state
             if current.status not in TERMINAL_STEP_STATUSES and (
-                read_step_result_plan(self._delta_root, step_run_id, self._fs)
-                is not None
-                or read_curator_plan(self._delta_root, step_run_id, self._fs)
-                is not None
+                read_terminal_plan(self._delta_root, step_run_id, self._fs) is not None
             ):
                 msg = (
                     "Recover the frozen terminal result before requesting cancellation"

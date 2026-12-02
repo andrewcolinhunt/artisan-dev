@@ -42,7 +42,6 @@ from artisan.storage.io.curator_control import verify_curator_controls
 from artisan.storage.io.curator_plan import (
     CuratorCommitPlan,
     CuratorPlan,
-    read_curator_plan,
 )
 from artisan.storage.io.curator_reuse_plan import CuratorReusePlan
 from artisan.storage.io.delta_files import DeltaSnapshot, append_table_files
@@ -69,10 +68,10 @@ from artisan.storage.io.retained_seal import capture_retained_delivery
 from artisan.storage.io.step_result_plan import (
     StepResultPlan,
     WholeStepReuse,
-    read_step_result_plan,
     verify_step_decisions,
 )
 from artisan.storage.io.table_effect import apply_table_effect
+from artisan.storage.io.terminal_plan import read_terminal_plan
 from artisan.utils.hashing import compute_content_digest, compute_stream_digest
 from artisan.utils.path import uri_join
 
@@ -439,27 +438,14 @@ class RetainedCommitter:
                 raise StoreIntegrityError(msg)
             return registration
         if row["commit_kind"] == "step_result":
-            step_plan = read_step_result_plan(
-                self.delta_root, row["step_run_id"], self.fs
-            )
-            curator_plan = read_curator_plan(
-                self.delta_root, row["step_run_id"], self.fs
-            )
-            if curator_plan is not None:
-                if (
-                    step_plan is not None
-                    or row["logical_commit_id"] != curator_plan.logical_commit_id
-                ):
-                    msg = "Step control has conflicting curator and scientific plans"
-                    raise StoreIntegrityError(msg)
-                return curator_plan
+            terminal = read_terminal_plan(self.delta_root, row["step_run_id"], self.fs)
             if (
-                step_plan is None
-                or row["logical_commit_id"] != step_plan.logical_commit_id
+                terminal is None
+                or row["logical_commit_id"] != terminal.logical_commit_id
             ):
                 msg = "Step control has no immutable matching result plan"
                 raise StoreIntegrityError(msg)
-            return step_plan
+            return terminal
         if (
             row["commit_kind"] != "retained_result"
             or row["recovery_batch_id"] is not None
