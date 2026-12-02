@@ -87,7 +87,11 @@ def test_retained_cleanup_failure_preserves_verified_result_and_retry(
             raise PermissionError(msg)
         remove(path)
 
-    with monkeypatch.context() as patch:
+    with (
+        monkeypatch.context() as patch,
+        caplog.at_level("WARNING", logger=retained_commit.__name__),
+    ):
+        patch.setattr(retained_commit.logger, "handlers", [caplog.handler])
         patch.setattr(fs, "rm", fail_seal_removal)
         plan = committer.accept(receipt)
 
