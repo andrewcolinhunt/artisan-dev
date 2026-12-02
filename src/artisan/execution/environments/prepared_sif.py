@@ -12,18 +12,16 @@ import tarfile
 import tempfile
 from pathlib import Path
 
+from artisan.execution.environments._wheel_builder import wheel_builders_match
 from artisan.execution.environments.container_runtime import (
     ApptainerRuntime,
     DockerRuntime,
     file_digest,
 )
-from artisan.execution.environments.native import (
-    _capture_current_source,
-    native_platform,
-    wheel_builders_match,
-)
+from artisan.execution.environments.pixi import native_platform
 from artisan.execution.environments.prepared_oci import verify_oci_environment
 from artisan.execution.environments.source import read_environment_inputs
+from artisan.execution.environments.source_membership import source_matches
 from artisan.schemas.execution.container_environment import (
     OCIDerivation,
     PreparedOCIEnvironment,
@@ -147,11 +145,7 @@ def lookup_sif_source_environment(
             or not wheel_builders_match(target.oci.native)
         ):
             continue
-        try:
-            captured = _capture_current_source(inputs, source)
-        except (ValueError, FileNotFoundError):
-            continue
-        if captured.source == source:
+        if source_matches(inputs, source):
             verify_sif_environment(target, apptainer=apptainer)
             matches.append(target)
     if len(matches) != 1:
