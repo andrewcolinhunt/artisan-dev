@@ -5,7 +5,7 @@ through the runner that will execute the operation. The Pixi manifest and lockfi
 are the source for native Pixi installations, OCI images, and Apptainer images.
 Provider settings choose where to run that software.
 
-Managed command execution, including `execute_as_tool=True`, currently requires
+Managed command execution, including `run_function_as_command=True`, currently requires
 Linux x86_64 for preparation and launch. For native Python operations, the
 default `LocalRunner()` can also use the current interpreter on Linux aarch64
 and Apple Silicon macOS.
@@ -40,7 +40,7 @@ within the project; source paths cannot traverse symlinks. Installable packages
 and wheels are the portable packaging path.
 
 The field applies to `execute_command()` and the child process used by
-`execute_as_tool=True`. Preprocess and postprocess run in the Artisan worker.
+`run_function_as_command=True`. Preprocess and postprocess run in the Artisan worker.
 A native `execute_function()` also runs in that worker and cannot switch Python
 through this field. Python-as-tool operations need Artisan and the operation's
 package installed in their tool environment. For a prepared native Pixi

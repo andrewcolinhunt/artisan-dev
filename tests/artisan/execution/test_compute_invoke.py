@@ -94,14 +94,14 @@ class _FunctionOp(OperationDefinition):
 
 
 class _FlagOp(OperationDefinition):
-    """execute_as_tool op: Python body shipped via the generated argv."""
+    """run_function_as_command op: Python body shipped via the generated argv."""
 
     class OutputRole(StrEnum):
         result = auto()
 
     name: ClassVar[str] = "invoke_flag_op_test"
     description: ClassVar[str] = "Writes nothing; exercises the shim argv"
-    execute_as_tool: ClassVar[bool] = True
+    run_function_as_command: ClassVar[bool] = True
     inputs: ClassVar[dict[str, InputSpec]] = {}
     outputs: ClassVar[dict[str, OutputSpec]] = {
         OutputRole.result: OutputSpec(
@@ -200,7 +200,7 @@ class TestInvokeCommandOp:
 
 
 class TestInvokeFlagOp:
-    """execute_as_tool form: generated argv with raw (list-shaped) inputs."""
+    """run_function_as_command form: generated argv with raw (list-shaped) inputs."""
 
     def test_run_command_receives_op_run_argv_with_raw_inputs(self, tmp_path):
         """No unwrap for flag-ops — the JSON embeds the list shape."""

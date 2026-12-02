@@ -89,7 +89,7 @@ def _capture(key: str, item: object) -> CapturedCalledOperation:
     tool = cast(ToolSpec | None, _default(definition, "tool"))
     environment = cast(Environment | None, _default(definition, "environment"))
     execution = _creator_execution_contract(
-        execute_as_tool=definition.execute_as_tool,
+        run_function_as_command=definition.run_function_as_command,
         is_command=definition.declares_command_execute,
         tool=tool,
     )

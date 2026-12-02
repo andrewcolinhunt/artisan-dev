@@ -435,7 +435,7 @@ def test_compile_rejects_dynamic_roles_and_composite_lineage(
 def test_compile_independent_command_reducer_is_not_admitted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(HistoryReducer, "execute_as_tool", True)
+    monkeypatch.setattr(HistoryReducer, "run_function_as_command", True)
     with pytest.raises(ValueError, match="native whole-stream"):
         compile_definition(HistoryReducer)
 
@@ -593,11 +593,11 @@ def test_compile_freezes_adapter_and_class_invocation_defaults(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plan = compile_definition(DataTransformer)
-    monkeypatch.setattr(DataTransformer, "execute_as_tool", True)
+    monkeypatch.setattr(DataTransformer, "run_function_as_command", True)
     assert compile_definition(DataTransformer).recipe.execution.mode == "python_adapter"
     with pytest.raises(ValueError, match="configuration changed"):
         plan.instantiate()
-    monkeypatch.setattr(DataTransformer, "execute_as_tool", False)
+    monkeypatch.setattr(DataTransformer, "run_function_as_command", False)
     monkeypatch.setattr(DataTransformer, "per_artifact_dispatch", False)
     with pytest.raises(ValueError, match="configuration changed"):
         plan.instantiate()

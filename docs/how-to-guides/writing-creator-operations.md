@@ -864,16 +864,16 @@ The origin-step lookup here selects files created in this fresh store. For an
 existing store with cached steps or multiple runs, select the accepted output
 IDs through [run-scoped inspection](inspecting-evidence.md).
 
-(execute-as-tool)=
-### Python body as a command (`execute_as_tool`)
+(run-function-as-command)=
+### Python body as a command (`run_function_as_command`)
 
-Set `execute_as_tool=True` to run a Python body as a command in its declared tool
-environment:
+Set `run_function_as_command=True` to run `execute_function()` in the declared
+command environment.
 
 ```python
 class EmbedSequences(OperationDefinition):
     name = "embed_sequences"
-    execute_as_tool: ClassVar[bool] = True
+    run_function_as_command: ClassVar[bool] = True
     ...
 
     class Params(BaseModel):
@@ -915,7 +915,7 @@ class definition where possible:
 |----------|-----|
 | Python body that runs in the lifecycle worker | Plain function op |
 | External binary with its own CLI | `tool` + `execute_command()` |
-| Python body that should deploy like a tool (GPU model, heavy transform) | `execute_as_tool = True` |
+| Python function that runs in the command environment | `run_function_as_command = True` |
 
 Each command starts a subprocess. For short transforms, measure that overhead
 before choosing this execution form.
@@ -1132,7 +1132,7 @@ The operation's execution method determines its process and software:
 | `execute_command` without `environment` | Subprocess | Caller's software installation |
 | `execute_command` with `environment` | Subprocess | The declared, previously prepared environment |
 
-Preprocess and postprocess remain in the calling process. `execute_as_tool=True`
+Preprocess and postprocess remain in the calling process. `run_function_as_command=True`
 uses the command path for a Python body and requires its existing file-based
 contract. Managed commands preserve cancellation and cleanup; they do not create
 pipeline steps. See [environment preparation](execute-environments.md) for setup.
@@ -1338,4 +1338,4 @@ with TemporaryDirectory() as directory:
   ingest operations
 - [Build a Pipeline](building-a-pipeline.md) — wiring operations into pipelines
 - [Op Container Images](op-container-images.md) — the image contract behind
-  `execute_as_tool` and external tool deployment
+  `run_function_as_command` and external tool deployment

@@ -19,6 +19,7 @@ from artisan.execution.configured_calls import configured_calls, current_call_sc
 from artisan.execution.invocation import ExecuteFailure
 from artisan.execution.runtime_compatibility import capture_runtime_compatibility
 from artisan.operations.base import OperationDefinition
+from artisan.operations.examples import CsvHead
 from artisan.schemas import InputSpec, MetricArtifact
 from artisan.schemas.execution.called_operations import (
     ConfiguredCallScope,
@@ -26,6 +27,11 @@ from artisan.schemas.execution.called_operations import (
 )
 from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
 from artisan.schemas.specs.input_models import ExecuteInput, PreprocessInput
+
+
+def test_configured_python_command_captures_adapter_mode() -> None:
+    (captured,) = capture_called_operations({"head": CalledOperation(CsvHead)})
+    assert captured.contract.execution.mode == "python_adapter"
 
 
 def scope_for(
