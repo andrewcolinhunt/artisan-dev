@@ -12,7 +12,8 @@ the operation definitions installed in the selected worker environment.
 
 Supply the original store binding and the definition you authorize Artisan to
 execute. This fragment assumes `execution_run_id` names a recorded `DataGenerator`
-execution:
+execution. Use absolute paths for local Delta, staging, and managed file roots so
+the worker can find them from its own working directory.
 
 ```python
 from pathlib import Path
@@ -20,12 +21,13 @@ from pathlib import Path
 from artisan.operations.examples import DataGenerator
 from artisan.orchestration import replay_execution
 
+delta_root = str(Path("runs/delta").resolve())
 result = replay_execution(
     execution_run_id,
-    delta_root="runs/delta",
+    delta_root=delta_root,
     operation=DataGenerator,
     working_root=Path("debug/work").resolve(),
-    staging_root="debug/staging",
+    staging_root=str(Path("debug/staging").resolve()),
 )
 print(result.step_result.status)
 print(result.execution_run_id)
@@ -56,12 +58,14 @@ outer execution ID; internal calls are part of that same recorded boundary.
 
 ## Choose diagnostic destinations
 
-The CLI requires an explicit importable definition:
+The CLI requires an explicit importable definition. This command assumes the
+selected software matches the recorded execution. If the CLI reports a change,
+see [Handle changed code and dependencies](#handle-changed-code-and-dependencies).
 
 ```bash
 artisan execution replay EXECUTION_RUN_ID \
   --operation artisan.operations.examples:DataGenerator \
-  --delta-root runs/delta --debug-root debug/case-17 --json
+  --delta-root "$PWD/runs/delta" --debug-root "$PWD/debug/case-17" --json
 ```
 
 Use repeatable `--definition MODULE:CLASS` for composite children and configured
@@ -84,15 +88,16 @@ configuration replacements decode JSON when valid and otherwise remain strings.
 JSON-quote text such as `"null"` when it must remain a string.
 
 The Python API accepts actual values through `runtime_replacements` and, for
-curators, `configuration_replacements`. For example, continuing with a curator
-whose evidence reports the corresponding omitted slot:
+curators, `configuration_replacements`. Reuse the resolved `delta_root` above.
+This example assumes the curator's evidence reports the corresponding omitted
+slot.
 
 ```python
 import os
 
 result = replay_execution(
     execution_run_id,
-    delta_root="runs/delta",
+    delta_root=delta_root,
     operation=MyCurator,
     configuration_replacements={"/params/token": os.environ["SERVICE_TOKEN"]},
 )
@@ -104,6 +109,7 @@ sensitivity carries into new framework diagnostic records. Raw tool output and
 operation-produced files can contain whatever the operation writes and are
 outside that filtering guarantee.
 
+(handle-changed-code-and-dependencies)=
 ## Handle changed code and dependencies
 
 Install the selected operation and dependencies before replay. For an external
@@ -114,10 +120,11 @@ environments beforehand.
 
 Replay checks operation identity and selected software. An observed local worker
 also captures its inherited environment, which can differ in a fresh process.
-`allow_code_change=True` or `--allow-code-change` explicitly permits selecting
-changed code or runtime software for diagnosis. It
-does not authorize stored imports, invent missing snapshots, or bypass input and
-store integrity checks. Worker entry still verifies the selected installed code.
+If replay reports `Selected replay software changed`, use the recorded software
+or explicitly authorize the current selection for a diagnostic run. Pass
+`allow_code_change=True` in Python or add `--allow-code-change` to the CLI command.
+Replay still requires trusted imports, captured snapshots, and valid input and
+store evidence. Worker entry verifies the selected installed code.
 
 (verify-replay)=
 ## Verify
@@ -161,9 +168,13 @@ print(inspect_worker_log(delta_root, execution_run_id))
 
 Logs are stored under `_artisan/worker_logs/<execution_run_id>.log` in the Delta
 root and can also be read for uncommitted or failed executions. The reader falls
-back to an embedded committed worker log when available. Missing logs do not
-establish an execution outcome; use persisted lifecycle and execution records
-for that. Log delivery is best effort and does not change recovery eligibility.
+back to a committed curator's embedded worker log when available. Use persisted
+lifecycle and execution records to determine the outcome. Log delivery is best
+effort and does not change recovery eligibility.
+
+For cloud stores, pass `files_root`, `fs=storage.filesystem()`, and
+`storage_options=storage.delta_storage_options()` to this reader and to
+`inspect_commands`. Use the same `StorageConfig` as the pipeline.
 
 ## Inspect commands from an execution
 

@@ -409,8 +409,10 @@ original content row and origin step; the current run's execution and cache-reus
 relations identify where it was used.
 
 A live-store query uses one read snapshot for artifact and provenance lookups
-within that query. The next ordinary query captures a fresh view. Readers may
-collect metadata to assemble ordered outputs or traverse provenance. Use read-only
+within that query. For example, `ArtifactStore.get_associated` resolves the
+relationships and loads their artifacts from the same snapshot. A later query
+captures a fresh view. Readers may collect metadata to assemble ordered outputs
+or traverse provenance. Use read-only
 [store repair inspection](../how-to-guides/configuring-execution.md#recovering-from-crashes)
 when you need a historical integrity audit.
 

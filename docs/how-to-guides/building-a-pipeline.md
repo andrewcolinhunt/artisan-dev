@@ -100,6 +100,8 @@ transformed = pipeline.run(
 identifies the source store, exact step attempt, and output role. Artisan resolves
 its accepted artifacts when the consumer runs. A later retry does not change the
 reference. The dict key (`"dataset"`) must match the consumer's input role name.
+If an input role declares a fixed artifact default, omit the role to use that
+default. Supplying an empty list for the role explicitly selects no artifacts.
 
 ### Ingest (external files)
 
@@ -111,13 +113,14 @@ from artisan.operations.curator import IngestCSV
 pipeline.run(definition=IngestCSV, name="ingest", inputs=["/data/a.csv", "/data/b.csv"])
 ```
 
-Raw file paths are auto-promoted to `FileRefArtifact` and committed to Delta
-Lake before the operation runs. The output role for `IngestCSV` is `"csv"`.
+Artisan copies the source bytes into managed storage and registers a
+`FileRefArtifact` before the operation runs. The output role for `IngestCSV` is
+`"csv"`.
 
-`IngestCSV` converts and stages each file before moving to the next. It keeps
-one execution and one cache entry for the complete import. Each CSV must fit
-in worker memory, but the converted contents of all files do not stay in memory
-together. The commit also needs
+`IngestCSV` converts and stages each file before moving to the next. One
+execution covers the complete import and can be reused as a whole when it
+qualifies for caching. Only one file's converted contents need to fit in
+worker memory at a time. The commit also needs
 [local scratch space](../concepts/storage-and-delta-lake.md#memory-and-local-scratch-space).
 
 The converted outputs become accepted only after the complete execution seals
@@ -170,13 +173,15 @@ a summary dict:
 
 ```python
 summary = pipeline.finalize()
-print(summary["pipeline_name"])  # "my_pipeline"
-print(summary["total_steps"])  # 3
-print(summary["overall_success"])  # True
+print(summary["pipeline_name"])
+print(summary["total_steps"])
+print(summary["overall_success"])
 ```
 
 Call `finalize()` when you have finished submitting steps, including when every
 step used `run()`. It releases the pipeline's executor and runner resources.
+`overall_success` is true when the run has at least one step and every current
+step succeeded or was skipped. Check individual statuses when skipped work matters.
 
 ---
 
@@ -265,7 +270,8 @@ merged = pipeline.run(
 # Downstream uses: merged.output("merged")
 ```
 
-Pass inputs as a list. The merged output role is always `"merged"`.
+Pass a list of output references or a mapping from labels to streams. `Merge`
+concatenates the inputs into the `"merged"` output role.
 
 ### Filtering by metrics
 
@@ -446,12 +452,13 @@ pipeline = PipelineManager.resume(
 )
 ```
 
-`resume()` reconstructs step results from Delta Lake and sets the step counter
-so new steps continue the sequence. Pass `pipeline_run_id="..."` to resume a
-specific run; omit it to resume the most recent. Pass `name="..."` to override
-the pipeline name. An unresolved `pending` or `running` attempt still prevents
-resume; recovering a previously claimed unit does not prove the old worker stopped.
-Rerun with `create()` to reuse those units in new attempts.
+`resume()` restores retained step results and appends new steps after the
+existing positions. Pass `pipeline_run_id="..."` to select a specific run.
+Omitting it selects the run with the latest step update. Pass `name="..."` to
+override the display name. Supply any custom cache or failure policy again for
+new submissions. Pending or running attempts and unknown worker ownership can
+prevent resume. Recovery can publish previously selected results. Use a new run
+to reuse eligible units from earlier attempts.
 
 `resume(recover_staging=False)` disables selected-result recovery.
 `preserve_staging=True` retains staging after commitment. These controls are
@@ -459,10 +466,10 @@ independent of cache policy. See
 [Staging preservation and recovery](../concepts/storage-and-delta-lake.md#staging-preservation)
 for the retention rules and interrupted-work example.
 
-If the pipeline used an external default step runner, recreate its configured
-instance before resuming. For a Slurm run, use the explicit environment and
-shared-path setup above, with the settings used by that run. Artisan persists
-the runner's stable name for provenance, not the configured Python object:
+If the pipeline had a configured default runner, supply a matching instance
+when resuming. This applies to configured local workers and external providers.
+For a Slurm run, use the explicit environment and shared-path setup above,
+with the settings used by that run.
 
 ```python
 # `runner` is the configured SlurmRunner from the setup above.
@@ -473,8 +480,7 @@ pipeline = PipelineManager.resume(
 )
 ```
 
-Core can reconstruct the built-in `"local"` runner by name; it does not
-register or reconstruct external providers.
+The default observed local runner can be restored by name.
 
 ### List previous runs
 
@@ -494,8 +500,8 @@ print(runs)  # polars DataFrame with run IDs, step counts, and timestamps
 | Problem | Cause | Fix |
 |---------|-------|-----|
 | `Output role 'X' not available` | Mismatched role name in `.output()` | Check the operation's output role names |
-| Downstream step receives 0 artifacts | Upstream step failed or filtered everything out | Check `step.status` and `step.succeeded_count` |
-| `Raw file paths are not allowed for creator operations` | Passed a file path list to a creator operation | Use `IngestCSV` first, then wire its output |
+| Downstream step receives 0 artifacts | The selected output is empty | Check the upstream status and inspect its accepted outputs |
+| Submission rejects file paths as creator inputs | Passed paths where artifact inputs are required | Use `IngestCSV` first, then wire its output |
 | Pipeline hangs on exit | Forgot `finalize()` after using `submit()` | Call `pipeline.finalize()` |
 | Re-run a step after changing code or external state | A prior cached result is still eligible | Pass `skip_cache=True`; see [Bypass caching](configuring-execution.md#bypass-caching-and-resume). Use a fresh store only when you want separate history |
 

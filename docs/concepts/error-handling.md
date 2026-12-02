@@ -33,7 +33,7 @@ step's status, duration, error, and counts of execution units. One unit may
 process several input artifacts and produce several outputs, so those counts
 are not artifact counts. A composite invocation is one complete unit.
 
-Use the result's output references only when its status makes outputs available.
+Use the result's output references when its status is `succeeded` or `partial`.
 Infrastructure failures are reported as failed steps, even when individual
 workers finished computation. See [Python API](../reference/python-api.md) for
 the public result and provider contracts.

@@ -253,8 +253,9 @@ For a failed example, follow the
 [error visibility tutorial](../tutorials/05-errors-and-control/02-error-visibility.ipynb).
 Call `artisan_get_step_logs` with the run ID, step name and `tail_lines`.
 The tool serves local failure logs beneath `<runs_dir>/logs/failures`, where
-`runs_dir` is the parent of the configured Delta root. Successful steps and
-unavailable local logs can both yield an empty tail.
+`runs_dir` is the parent of the configured Delta root. It reads logs for the
+selected attempt only. An empty tail can mean that the attempt has no recorded
+failures or that its local logs are unavailable.
 
 Requests accept 1–1,000 lines and read at most 100 files and 256 KiB in aggregate.
 The response must also fit the 48 KiB JSON budget, so it may omit more old lines

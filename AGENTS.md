@@ -176,14 +176,18 @@ src/artisan/                # Framework (domain-agnostic)
 │   ├── exceptions.py       # Execution-phase exceptions
 │   └── utils.py            # Execution helpers (run-id generation, artifact finalization)
 ├── modal/                  # Optional Modal runner and worker runtime
+├── inspection/             # Bounded evidence queries, operating guides, and report exports
 ├── operations/             # Base class + framework ops
 │   ├── base/               # OperationDefinition base class
 │   ├── curator/            # Curator ops (Filter, Merge, Ingest*, DeclareLineage)
 │   └── examples/           # Example/demo operations (DataGenerator, DataTransformer, MetricCalculator)
 ├── orchestration/          # Pipeline engine, dispatch, step execution
-│   ├── engine/             # Submission, source selection, result acceptance and recovery
+│   ├── engine/             # Input capture, source selection, result publication and recovery
 │   ├── runners/            # Local worker preparation, launch, packing and cancellation
 │   ├── pipeline_manager.py # PipelineManager orchestration entry point
+│   ├── _step_queue.py      # Serial step scheduling and predecessor waits
+│   ├── _creator_step.py    # Creator and composite unit admission, dispatch and acceptance
+│   ├── _curator_step.py    # Store-bound curator execution and settlement
 │   ├── runner_api.py       # Stable API for external runner providers
 │   ├── replay.py           # Single-execution diagnostic replay
 │   ├── run_history.py      # Run-history aggregation reader

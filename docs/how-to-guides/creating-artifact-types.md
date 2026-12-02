@@ -283,15 +283,19 @@ If you use a separate registration module, import that too.
 ## Load the type in every process
 
 Use an application module that imports your artifact definitions and operations.
-Pass that installed module to the pipeline:
+Pass that installed module to the pipeline. Use absolute local storage paths so
+workers can find the same store from their own working directories.
 
 ```python
+from pathlib import Path
+
 from artisan.orchestration import PipelineManager
 
+root = Path("custom_types").resolve()
 pipeline = PipelineManager.create(
     name="custom_types",
-    delta_root="custom_types/delta",
-    staging_root="custom_types/staging",
+    delta_root=str(root / "delta"),
+    staging_root=str(root / "staging"),
     application_modules=("my_project.artifacts",),
 )
 ```
@@ -506,7 +510,7 @@ Keep application definitions in the application package. Two layouts work:
 |---------|-------|-----|
 | `TypeError` at import time | Model is not an `Artifact`, or an external type lacks a valid locator, verifier, or materializer | Implement the required artifact contract |
 | `ValueError: Duplicate artifact type key` | Two `ArtifactTypeDef` subclasses share the same `key` | Use a unique key string |
-| `KeyError` when looking up the type | Type def class was never imported | Ensure the module is imported (add to `__init__.py`) |
+| `ApplicationRegistrationError` for an unknown artifact type | Type definition was never registered | Load the application module that imports the definition |
 | Data loss in round-trip | `to_row()` and `from_row()` are out of sync | Test with `from_row(artifact.to_row())` and compare all fields |
 | Non-deterministic artifact IDs | Type payload encoding is not canonical | Use deterministic UTF-8 JSON with sorted keys for structured identity payloads |
 | `POLARS_SCHEMA` mismatch | Schema columns don't match `to_row()` keys | Keep schema and `to_row()` in sync -- same keys, same order |
@@ -521,6 +525,7 @@ Confirm your type is registered:
 
 ```python
 from artisan.schemas import ArtifactTypeDef, ArtifactTypes
+from my_project.artifacts import DataRecordArtifact
 
 type_def = ArtifactTypeDef.get("data_record")
 assert type_def.model is DataRecordArtifact

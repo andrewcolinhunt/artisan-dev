@@ -155,8 +155,10 @@ each command. Preparation reuse avoids rebuilding the image; it does not remove
 this extraction cost. Native Pixi commands share the installed prefix directly.
 
 The current launcher checks require Docker client/server 28.5.1 and Apptainer
-1.5.4. Container preparation needs a local Docker builder and an existing base
-image. Running a prepared SIF needs Apptainer and access to the prepared files.
+1.5.4. Container preparation needs a local Docker daemon reachable through a
+Unix socket. The base image must already be available to that daemon, match the
+host's Linux architecture, and have no declared volumes or build hooks.
+Running a prepared SIF needs Apptainer and access to the prepared files.
 Check the installed runtime docstrings for supported host and GPU settings.
 
 ## Use a remote provider

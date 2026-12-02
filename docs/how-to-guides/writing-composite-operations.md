@@ -144,6 +144,7 @@ with an input named `weights` can use different defaults. To give both the same
 parent input, explicitly wire `ctx.input("weights")` into both calls. A matching
 name alone does not connect them.
 
+(declare-step-defaults)=
 ## Declare step defaults
 
 A composite can declare `runner_resources`, `batch_strategy`, and `group_by`

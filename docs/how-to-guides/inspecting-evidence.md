@@ -98,7 +98,11 @@ Within the selected run, `get_step_result` and `get_step_logs` use the current
 attempt at the highest logical step number that matches the requested name,
 even when that attempt has no accepted outputs or failure logs. To find
 accepted references for another current position, use `query_artifacts` and
-match `current_step_number`.
+match `current_step_number`. To inspect an exact historical attempt's artifacts,
+use the [Python result readers](inspecting-provenance.md#select-the-run-you-want-to-inspect)
+with its `step_run_id`. Failure-log excerpts require the original local log
+files. See [Inspect failure-log excerpts](connecting-mcp.md#inspect-failure-log-excerpts)
+for the standard location and response limits.
 
 ## Use the same contract from Python
 

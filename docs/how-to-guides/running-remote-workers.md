@@ -12,8 +12,9 @@ as the controller and the application packages your definitions use. Tool
 dependencies remain in the operations' own `Environment` declarations.
 
 For Modal, install `dexterity-artisan[modal]` in the controller and worker
-environments and configure your Modal account. Replace the project path and
-operation in this example with your own.
+environments and configure your Modal account. Match the full Python version,
+required package versions, and operation source on both sides. Replace the
+project path and operation in this example with your own.
 
 ```python
 from pathlib import Path
@@ -40,8 +41,8 @@ The selected callbacks must be native Python creators. The parent and callbacks
 use the prepared worker environment, including when the parent uses a command
 adapter in that environment.
 
-For a Mac controller and Linux Modal workers, prepare the worker image on
-Linux. Give the controller the same locked worker project, local source files
+For an Apple Silicon Mac controller, prepare the Modal worker image on
+Linux x86-64. Give the controller the same locked worker project, local source files
 referenced by that lock, prepared Modal image binding in the runner cache,
 and access to the deployment and shared store. Image lookup verifies the
 lock for the Linux worker platform. Keep the controller running until it has
@@ -85,6 +86,8 @@ worker assignment. Each unit retains its own persistence and cache result.
 
 The Modal runner can deliver a completed unit while later units in the pack
 are still running. The controller can accept that unit's verified result then.
+If the final Modal response is lost, the controller can recover unit replies
+verified against the original dispatch through shared storage.
 Publishing the step's outputs also requires worker closure. If closure
 remains unresolved, the step fails and exposes no outputs. Previously accepted
 results retain their acceptance records.
