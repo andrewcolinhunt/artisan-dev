@@ -20,11 +20,11 @@ from artisan.schemas.specs.output_spec import OutputSpec
 class StreamingEcho(OperationDefinition):
     """Echo numbered progress lines and write a marker through selected software.
 
-    Bash writes each progress line to the captured command output before waiting.
+    The shell writes each progress line to the captured command output before waiting.
     """
 
     name = "streaming_echo"
-    version: ClassVar[str] = "2"
+    version: ClassVar[str] = "3"
     description = "Echo numbered lines through selected command software"
 
     inputs: ClassVar[dict[str, Any]] = {}
@@ -56,7 +56,7 @@ class StreamingEcho(OperationDefinition):
     def execute_command(self, inputs: dict[str, Any]) -> list[str]:
         """Write numbered progress lines and one marker using selected software."""
         return [
-            "bash",
+            *self.tool.parts(),
             "-c",
             'for i in $(seq 1 "$1"); do '
             'echo "streaming_echo line $i / $1"; sleep 1; done; '
