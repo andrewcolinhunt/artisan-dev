@@ -13,6 +13,7 @@ import pathlib
 
 import polars as pl
 import pytest
+from fixtures.pipeline_store import pipeline_store
 
 pytestmark = pytest.mark.integration
 
@@ -75,7 +76,7 @@ class TestS3PipelineEndToEnd:
         from artisan.storage.core.execution_source import ScientificExecutionSource
 
         members = read_retained_execution_membership(
-            pipeline.committer, pipeline_run_id=pipeline.config.pipeline_run_id
+            pipeline_store(pipeline), pipeline_run_id=pipeline.config.pipeline_run_id
         )
         assert len(members) >= 2
         assert all(
@@ -86,6 +87,7 @@ class TestS3PipelineEndToEnd:
         """PipelineManager constructs cleanly with cloud persistence roots."""
         env = s3_pipeline_env
         pipeline = _make_pipeline(env, "s3_manager_init")
+        assert pipeline.log_path is None
         pipeline.finalize()
 
     def test_cloud_uri_input_ingestion(self, s3_pipeline_env):

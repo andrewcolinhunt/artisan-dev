@@ -109,7 +109,7 @@ def run_operation(
         return execute_local_call(
             plan,
             context.artifacts,
-            partial(_invoke, root=root),
+            partial(_invoke_creator_partition, root=root),
             root,
             identity=identity,
             context=frozen_context,
@@ -122,7 +122,7 @@ def run_operation(
         _call_lock.release()
 
 
-def _invoke(
+def _invoke_creator_partition(
     operation: OperationDefinition,
     context: FrozenInputContext,
     *,

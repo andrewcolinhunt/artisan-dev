@@ -9,12 +9,14 @@ from typing import Any
 
 import polars as pl
 import pytest
+from fixtures.pipeline_store import pipeline_store
 from fixtures.retained_pipeline import NativePipelineRunner
 from pydantic import BaseModel, Field, SecretStr
 
 from artisan.operations.base import OperationDefinition
 from artisan.operations.curator import IngestCSV
 from artisan.orchestration import PipelineManager
+from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas import ArtifactResult, CSVArtifact, StorageConfig, TablePath
 from artisan.schemas.orchestration.step_lifecycle import (
     StepDisposition,
@@ -97,15 +99,17 @@ def test_initial_pending_row_and_every_terminal_copy_are_safe(
         raw = "durable-nested-plaintext"
         params = {"nested": {"supplied": raw}, "fail": outcome == "failure"}
         if outcome == "skip":
-            manager._stopped = True
+            assert manager.run(IngestCSV, inputs=[]).status == StepStatus.SKIPPED
         if outcome == "cancel":
             manager.cancel()
-        create = manager.tracker.create_attempt
+        create = RetainedStepTracker.create_attempt
         observed: list[str] = []
         resource_secret = "durable-runner-extra-secret"
 
-        def create_attempt(record: StepStartRecord) -> StepState:
-            state = create(record)
+        def create_attempt(
+            self: RetainedStepTracker, record: StepStartRecord
+        ) -> StepState:
+            state = create(self, record)
             pending = _rows(manager, TablePath.STEPS).filter(
                 pl.col("step_run_id") == record.step_run_id
             )
@@ -118,12 +122,12 @@ def test_initial_pending_row_and_every_terminal_copy_are_safe(
             observed.append(record.params_json)
             return state
 
-        monkeypatch.setattr(manager.tracker, "create_attempt", create_attempt)
+        monkeypatch.setattr(RetainedStepTracker, "create_attempt", create_attempt)
         result = manager.run(
             DurableCurator,
             params=params,
             runner_resources={"extra": {"api_token": resource_secret}},
-            step_runner=NativePipelineRunner(manager.committer),
+            step_runner=NativePipelineRunner(pipeline_store(manager)),
         )
         assert (
             result.status
@@ -133,10 +137,11 @@ def test_initial_pending_row_and_every_terminal_copy_are_safe(
                 "skip": StepStatus.SKIPPED,
                 "cancel": StepStatus.CANCELLED,
             }[outcome]
-        )
+        ), result.error
         rows = _rows(manager, TablePath.STEPS)
         assert observed
-        assert set(rows["params_json"]) == set(observed)
+        attempt_rows = rows.filter(pl.col("step_run_id") == result.step_run_id)
+        assert set(attempt_rows["params_json"]) == set(observed)
         assert len(set(observed)) == 1
         for secret in (raw, resource_secret, "durable-storage-secret"):
             assert secret not in str(rows.to_dicts())
@@ -165,7 +170,6 @@ def test_invalid_private_parameter_rejects_before_pending(tmp_path: Path) -> Non
         }
         with pytest.raises(ValueError):
             manager.submit(DurableCurator, params=params)
-        assert not manager.executions
         assert _rows(manager, TablePath.STEPS).is_empty()
         assert params["nested"]["supplied"] == "private-value"
 
@@ -178,7 +182,7 @@ def test_dynamic_curator_marker_overlap_survives_cache_and_reopen(
         first = manager.run(
             DurableCurator,
             params=params,
-            step_runner=NativePipelineRunner(manager.committer),
+            step_runner=NativePipelineRunner(pipeline_store(manager)),
         )
         assert first.status == StepStatus.SUCCEEDED
         assert first.metadata["alias"] == "<redacted>"
@@ -191,7 +195,7 @@ def test_dynamic_curator_marker_overlap_survives_cache_and_reopen(
         cached = resumed.run(
             DurableCurator,
             params=params,
-            step_runner=NativePipelineRunner(resumed.committer),
+            step_runner=NativePipelineRunner(pipeline_store(resumed)),
         )
         assert cached.status == StepStatus.SUCCEEDED
         assert cached.disposition == StepDisposition.CACHE_HIT
@@ -203,7 +207,7 @@ def test_dynamic_curator_marker_overlap_survives_cache_and_reopen(
         cached_again = fresh.run(
             DurableCurator,
             params=params,
-            step_runner=NativePipelineRunner(fresh.committer),
+            step_runner=NativePipelineRunner(pipeline_store(fresh)),
         )
         assert cached_again.disposition == StepDisposition.CACHE_HIT
         assert cached_again.metadata["alias"] == "<redacted>"
@@ -225,7 +229,7 @@ def test_rejected_input_uri_remains_redacted_in_pending_and_failure(
         result = manager.run(
             IngestCSV,
             inputs=["https://:durable-uri-password@host.invalid/input.csv"],
-            step_runner=NativePipelineRunner(manager.committer),
+            step_runner=NativePipelineRunner(pipeline_store(manager)),
         )
         assert result.status == StepStatus.FAILED
         assert "durable-uri-password" not in str(

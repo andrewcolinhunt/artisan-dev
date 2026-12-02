@@ -134,7 +134,7 @@ def test_mixed_scientific_and_curator_history_does_not_read_carrier_bytes(
         committer, external_case(tmp_path)
     )
     plan = committer.accept(receipts[0])
-    scientific.finish(admitted.step_run_id)
+    scientific.publish_step_result(admitted.step_run_id)
     operation = DynamicCurator()
     curator, admission, reference = admit_curator(
         committer, operation, {}, step_run_id="b" * 32, **STAMPS
@@ -278,7 +278,7 @@ def test_completed_terminal_requires_exact_effect_before_history_or_names(
             committer, retained_case(tmp_path, kind="alias")
         )
         committer.accept(receipts[0])
-        results.finish(admitted.step_run_id)
+        results.publish_step_result(admitted.step_run_id)
     else:
         operation = DynamicCurator()
         curator, admission, reference = admit_curator(
@@ -339,7 +339,7 @@ def test_public_inspection_refreshes_retry_membership_and_keeps_protected_origin
     case = retained_case(tmp_path, kind="alias")
     results, admission, receipts = prepare_scientific(committer, case)
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     root = committer.delta_root
     run_id = "synthetic-pipeline"
     assert list_runs(root)["pipeline_run_id"].to_list() == [run_id]

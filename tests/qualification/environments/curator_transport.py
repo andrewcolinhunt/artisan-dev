@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,8 +15,11 @@ from artisan.execution.worker_requirements import observed_definition_sources
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.operations.curator.ingest_csv import IngestCSV
 from artisan.operations.curator.merge import Merge
-from artisan.orchestration.engine.retained_curator_executor import (
-    RetainedCuratorExecution,
+from artisan.orchestration._curator_step import CuratorStep
+from artisan.orchestration._step_queue import RunSteps
+from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
+from artisan.orchestration.engine.pipeline_submission import (
+    freeze_submission,
 )
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.runners.local import LocalRunner
@@ -27,12 +30,11 @@ from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepSt
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.storage.core.curator_reader import AcceptedCuratorResult, CuratorReader
 from artisan.storage.core.retained_reader import AcceptedArtifact
-from artisan.storage.core.store_format import initialize_retained_store
-from artisan.storage.io.assignment_journal import AssignmentJournal
 from artisan.storage.io.curator_admission import read_curator_admission
 from artisan.storage.io.curator_plan import read_curator_plan
 from artisan.storage.io.input_registration import register_raw_inputs
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_store import create_retained_store
 from artisan.utils.hashing import canonical_json_bytes, serialize_params
 
 
@@ -67,7 +69,7 @@ def _record(operation: OperationDefinition, number: int) -> StepStartRecord:
 def _run_step(
     operation: OperationDefinition,
     number: int,
-    resolve_inputs: Callable[[], Mapping[str, Sequence[AcceptedArtifact | str]]],
+    inputs: Mapping[str, Sequence[AcceptedArtifact | str]],
     *,
     committer: RetainedCommitter,
     runner: LocalRunner,
@@ -75,21 +77,23 @@ def _run_step(
     pool: ThreadPoolExecutor,
     expected: StepStatus = StepStatus.SUCCEEDED,
 ) -> tuple[AcceptedCuratorResult, dict[str, object]]:
-    execution = RetainedCuratorExecution(
+    steps = RunSteps()
+    execution = CuratorStep(
         _record(operation, number),
-        operation=operation,
-        resolve_inputs=resolve_inputs,
+        source=freeze_submission(
+            type(operation),
+            params=getattr(operation, "params", None),
+            runner_resources=RunnerResources(gpus=0),
+            inputs=normalize_pipeline_inputs(
+                inputs, store_identity=committer.store_identity
+            ),
+        ),
         tracker=RetainedStepTracker(committer, "qualification-pipeline"),
         runner=runner,
         dispatch=dispatch,
-        runner_resources=RunnerResources(gpus=0),
     )
     execution.results.initialize()
-    result = (
-        execution.run(pool)
-        if number % 2 == 0
-        else execution.submit(pool).result(timeout=90)
-    )
+    result = steps.submit(execution, pool).result(timeout=90)
     assert result.status == expected, result.error
     assert result.disposition == (
         StepDisposition.EXECUTED if expected == StepStatus.SUCCEEDED else None
@@ -132,11 +136,7 @@ def run() -> dict[str, object]:
         storage = StorageConfig()
         delta_root, files_root = str(root / "delta"), str(root / "files")
         fs = storage.filesystem()
-        initialize_retained_store(delta_root, fs)
-        journal = AssignmentJournal(delta_root, fs=fs)
-        journal.initialize()
-        committer = RetainedCommitter(delta_root, files_root, journal, fs=fs)
-        committer.initialize()
+        committer = create_retained_store(delta_root, files_root, fs=fs)
         runner = LocalRunner(cache_root=root / "no-install-cache")
         dispatch = AssignmentDispatch(
             delta_root,
@@ -164,7 +164,7 @@ def run() -> dict[str, object]:
         ingested, first = _run_step(
             IngestCSV(),
             0,
-            register,
+            register(),
             committer=committer,
             runner=runner,
             dispatch=dispatch,
@@ -176,7 +176,7 @@ def run() -> dict[str, object]:
         merged, second = _run_step(
             Merge(),
             1,
-            lambda: {"left": csv, "right": csv},
+            {"left": csv, "right": csv},
             committer=committer,
             runner=runner,
             dispatch=dispatch,
@@ -190,7 +190,7 @@ def run() -> dict[str, object]:
         empty, third = _run_step(
             Merge(),
             2,
-            lambda: {"empty": ()},
+            {},
             expected=StepStatus.FAILED,
             committer=committer,
             runner=runner,
@@ -202,7 +202,7 @@ def run() -> dict[str, object]:
         again, fourth = _run_step(
             Merge(),
             3,
-            lambda: {"left": csv, "right": csv},
+            {"left": csv, "right": csv},
             committer=committer,
             runner=runner,
             dispatch=dispatch,
@@ -223,7 +223,6 @@ def run() -> dict[str, object]:
             "source_removed_before_ingestion": True,
             "streamed_csv_verified": True,
             "required_empty_output_failure_verified": True,
-            "sync_async_verified": True,
             "observed_repeat_executed": True,
             "prepared_execution": False,
         }

@@ -162,7 +162,7 @@ def test_recover_selected_terminal_plan_after_controller_interruption(
 
     results.checkpoint = interrupt
     with pytest.raises(InterruptedError, match=boundary):
-        results.finish("a" * 32)
+        results.publish_step_result("a" * 32)
     states = _recover(committer)
     assert states[0].status == StepStatus.SUCCEEDED
     assert len(results.outputs("a" * 32)[0].occurrences) == 2

@@ -15,9 +15,9 @@ from artisan.execution.local_assignment import (
     bind_local_software,
 )
 from artisan.execution.local_packing import (
-    LocalAssignmentRequest,
     launch_local_assignments,
 )
+from artisan.execution.local_worker import LocalAssignmentRequest
 from artisan.schemas.orchestration.step_lifecycle import CancellationStatus
 from artisan.storage.io.retained_seal import capture_retained_delivery
 from artisan.utils.command_supervisor import CommandOwnershipError
@@ -55,10 +55,16 @@ def run_packing(
     literals = [runtime, {**runtime, "PROBE_CREDENTIAL": "synthetic-second"}]
     handles = launch_local_assignments(
         [
-            LocalAssignmentRequest(assignment, bindings, sealer, values)
+            LocalAssignmentRequest.for_live_assignment(
+                assignment, bindings, sealer, values
+            )
             for assignment, values in zip(assignments, literals, strict=True)
         ]
-        + [LocalAssignmentRequest(restored, native_bindings, sealer)],
+        + [
+            LocalAssignmentRequest.for_live_assignment(
+                restored, native_bindings, sealer
+            )
+        ],
         working_root=work / "workers",
         units_per_worker=3,
     )
@@ -98,7 +104,10 @@ def run_packing(
         admit(failure, native_bindings.software_digest, 13),
     )
     first, second = launch_local_assignments(
-        [LocalAssignmentRequest(item, native_bindings, sealer) for item in (good, bad)],
+        [
+            LocalAssignmentRequest.for_live_assignment(item, native_bindings, sealer)
+            for item in (good, bad)
+        ],
         working_root=work / "workers",
         units_per_worker=2,
     )
@@ -123,7 +132,7 @@ def run_packing(
     )
     cancelled, survivor = launch_local_assignments(
         [
-            LocalAssignmentRequest(item, bindings, sealer, runtime)
+            LocalAssignmentRequest.for_live_assignment(item, bindings, sealer, runtime)
             for item in (held, sibling)
         ],
         working_root=work / "workers",
@@ -153,7 +162,7 @@ def run_packing(
     )
     blocked_handle, after_handle = launch_local_assignments(
         [
-            LocalAssignmentRequest(item, native_bindings, sealer)
+            LocalAssignmentRequest.for_live_assignment(item, native_bindings, sealer)
             for item in (blocked, after)
         ],
         working_root=work / "workers",

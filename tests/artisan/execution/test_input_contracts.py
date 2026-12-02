@@ -80,7 +80,7 @@ def test_local_execution_preserves_singleton_and_optional_exact_edges(
         executed = execute_local_plan(
             plan,
             inputs,
-            executor.invoke,
+            executor.invoke_creator_partition,
             invocation_id="local",
             execute_adapter=lambda _op, _path: LocalExecuteRouter(),
             context_artifacts={},

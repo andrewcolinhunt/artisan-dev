@@ -48,7 +48,8 @@ class Executor:
     Files remain available between child calls and are removed on confirmed
     executor closure unless preservation was requested. Preservation never keeps
     command ownership active. This owner neither installs software nor accesses a store.
-    ``run`` accepts live definitions; ``invoke`` is the admitted partition kernel.
+    Use ``run`` for a standalone definition. A compiled plan calls
+    ``invoke_creator_partition`` for each group of creator inputs.
     """
 
     def __init__(
@@ -163,7 +164,7 @@ class Executor:
                 definition,
                 {} if inputs is None else inputs,
                 params,
-                self.invoke,
+                self.invoke_creator_partition,
                 self._root,
                 external_files=external_files,
             )
@@ -192,7 +193,7 @@ class Executor:
                 if observation is not None:
                     observation.cleanup = "closed" if closed else "unknown"
 
-    def invoke(
+    def invoke_creator_partition(
         self,
         operation: OperationDefinition,
         context: FrozenInputContext,

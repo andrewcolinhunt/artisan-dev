@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from final_control import ControlledRunner
+from final_control import ControlledRunner, ObservedRunner
 from modal_qualification_app import (
     CallbackLoop,
     CallbackReward,
@@ -25,10 +25,7 @@ from artisan.modal.pack_owner import ModalPackOwner
 from artisan.modal.software import ModalSoftware
 from artisan.orchestration import PipelineManager
 from artisan.orchestration.runner_api import (
-    AdmittedAssignment,
-    AssignmentDispatch,
     AssignmentHandle,
-    AssignmentSoftware,
     CancellationStatus,
     CompiledPlan,
     CuratorHandle,
@@ -50,11 +47,13 @@ BATCH = BatchStrategy(artifacts_per_unit=1, units_per_worker=2, max_workers=1)
 
 
 def native_callbacks(
-    pipeline: PipelineManager, resources: RunnerResources
+    pipeline: PipelineManager, runner: ModalRunner, resources: RunnerResources
 ) -> dict[str, Any]:
+    observed = ObservedRunner(runner)
     result = pipeline.run(
         CallbackLoop,
         called_operations={"reward": CalledOperation(CallbackReward)},
+        step_runner=observed,
         runner_resources=resources,
         skip_cache=True,
     )
@@ -63,7 +62,7 @@ def native_callbacks(
     assert value["total"] == sum(i**2 for i in range(100))
     assert value["platform"] == "linux"
     assert value["calls"] == 100
-    assert len(pipeline.executions[-1].handles) == 1
+    assert len(observed.handles) == 1
     return value
 
 
@@ -86,46 +85,46 @@ def cancel_running_unit(
         failure_policy=FailurePolicy.CONTINUE,
         skip_cache=True,
     )
-    execution = pipeline.executions[-1]
     deadline = time.monotonic() + 180
-    fs = pipeline.dispatch.storage.filesystem()
+    fs = pipeline.config.storage.filesystem()
     while time.monotonic() < deadline:
         root = observed.evidence.get("readiness_root")
-        if execution.handles and root and fs.exists(f"{root}/0.json"):
+        attempts = future.dispatched_attempts()
+        if attempts and root and fs.exists(f"{root}/0.json"):
             break
         assert not future.done, "Command exited before publishing its detached child"
         time.sleep(0.1)
     else:
         message = "Modal command did not register its detached child"
         raise TimeoutError(message)
-    first, sibling = execution.handles
-    assert pipeline.cancel_unit(first.attempt).status in {
+    first, sibling = sorted(attempts, key=lambda item: item.assignment.unit_index)
+    assert pipeline.cancel_unit(first).status in {
         CancellationStatus.REQUESTED,
         CancellationStatus.CONFIRMED,
     }
     result = future.result(timeout=120)
     assert (result.succeeded_count, result.failed_count) == (1, 1), result.error
-    assert pipeline.cancel_unit(first.attempt).status == CancellationStatus.CONFIRMED
-    assert pipeline.cancel_unit(sibling.attempt).status == CancellationStatus.REJECTED
+    assert pipeline.cancel_unit(first).status == CancellationStatus.CONFIRMED
+    assert pipeline.cancel_unit(sibling).status == CancellationStatus.REJECTED
     (value,) = metrics(pipeline, result.step_number)
     assert value["input"] == 1
     return {"cancellation": "confirmed", "accepted_sibling": value["input"]}
 
 
 def metrics(pipeline: PipelineManager, step_number: int) -> list[dict[str, Any]]:
-    dispatch = pipeline.dispatch
+    config = pipeline.config
     refs = query_artifacts(
-        dispatch.delta_root,
+        config.delta_root,
         artifact_type="metric",
         pipeline_run_id=pipeline.config.pipeline_run_id,
-        storage=dispatch.storage,
-        files_root=dispatch.files_root,
+        storage=config.storage,
+        files_root=config.files_root,
     )
     store = ArtifactStore(
-        dispatch.delta_root,
-        files_root=dispatch.files_root,
-        fs=dispatch.storage.filesystem(),
-        storage_options=dispatch.storage.delta_storage_options(),
+        config.delta_root,
+        files_root=config.files_root,
+        fs=config.storage.filesystem(),
+        storage_options=config.storage.delta_storage_options(),
     )
     values = []
     for item in refs:
@@ -169,11 +168,16 @@ def pack_evidence(
 
 
 def nominal(
-    pipeline: PipelineManager, manifest: Path, resources: RunnerResources
+    pipeline: PipelineManager,
+    runner: ModalRunner,
+    manifest: Path,
+    resources: RunnerResources,
 ) -> dict[str, object]:
     source = seed(pipeline)
+    observed = ObservedRunner(runner)
     result = pipeline.run(
         TwoTools,
+        step_runner=observed,
         inputs={"source": source},
         params={"manifest": str(manifest), "gpu": resources.gpus > 0},
         runner_resources=resources,
@@ -200,7 +204,7 @@ def nominal(
         if resources.gpus:
             assert value["native_gpu"]["output"] == 42
             assert [gpu["output"] for gpu in value["gpu"]] == [42, 42]
-    handles = pipeline.executions[-1].handles
+    handles = observed.handles
     assert len(handles) == 2
     assert handles[0].worker_owner is handles[1].worker_owner
     assert all(handle.ownership_state() == OwnershipState.CLOSED for handle in handles)
@@ -226,11 +230,16 @@ def nominal(
 
 
 def nonzero(
-    pipeline: PipelineManager, manifest: Path, resources: RunnerResources
+    pipeline: PipelineManager,
+    runner: ModalRunner,
+    manifest: Path,
+    resources: RunnerResources,
 ) -> dict[str, object]:
     source = seed(pipeline)
+    observed = ObservedRunner(runner)
     result = pipeline.run(
         CommandProbe,
+        step_runner=observed,
         inputs={"source": source},
         params={"manifest": str(manifest), "role": "a", "mode": "fail"},
         runner_resources=resources,
@@ -243,13 +252,12 @@ def nonzero(
     assert len(values) == 1
     assert values[0]["input"] == 0
     assert all(
-        handle.ownership_state() == OwnershipState.CLOSED
-        for handle in pipeline.executions[-1].handles
+        handle.ownership_state() == OwnershipState.CLOSED for handle in observed.handles
     )
     return {
         "status": result.status.value,
         "accepted_sibling": values[0],
-        "entries": pack_evidence(pipeline.executions[-1].handles),
+        "entries": pack_evidence(observed.handles),
     }
 
 
@@ -284,9 +292,7 @@ def cancellation(
         failure = type(error).__name__
     else:
         assert result.status in {StepStatus.FAILED, StepStatus.CANCELLED}
-    handles = controlled.evidence.pop("handles", ())
-    assert isinstance(handles, tuple)
-    assert len(handles) == 2
+    assert len(controlled.handles) == 2
     if unknown:
         assert controlled.evidence["unknown_retained"]
         assert pipeline.ownership_state() == OwnershipState.UNKNOWN
@@ -311,13 +317,10 @@ def curator_gpu(
     return {"status": result.status.value, "value": values[0]}
 
 
-class StaleGPU(ControlledRunner):
+class StaleGPU(ObservedRunner):
     """Alter only the resolved measurement to prove worker-side drift rejection."""
 
     name = "modal"
-
-    def __init__(self, runner: ModalRunner) -> None:
-        super().__init__(runner, "unknown")
 
     def resolve(
         self,
@@ -334,15 +337,6 @@ class StaleGPU(ControlledRunner):
         return replace(
             selected, gpu=selected.gpu.model_copy(update={"shell_sha256": "0" * 64})
         )
-
-    def launch(
-        self,
-        assignments: Sequence[AdmittedAssignment],
-        *,
-        software: AssignmentSoftware,
-        dispatch: AssignmentDispatch,
-    ) -> tuple[AssignmentHandle, ...]:
-        return self.delegate.launch(assignments, software=software, dispatch=dispatch)
 
 
 def stale_gpu(
@@ -365,7 +359,7 @@ def stale_gpu(
         failure = type(error).__name__
     else:
         assert result.status == StepStatus.FAILED
-    handles = pipeline.executions[-1].handles
+    handles = selected.handles
     assert len(handles) == 2
     owner = handles[0].worker_owner
     assert isinstance(owner, ModalPackOwner)

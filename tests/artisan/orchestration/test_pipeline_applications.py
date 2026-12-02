@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import pytest
 from fixtures.composition_operations import Transform
+from fixtures.pipeline_store import pipeline_tracker, recorded_step
 
 from artisan.errors import ApplicationRegistrationError
 from artisan.orchestration import PipelineConfig, PipelineManager
@@ -29,26 +30,16 @@ def test_factory_rejects_missing_application_before_store_creation(
     assert not (tmp_path / "new_staging").exists()
 
 
-def test_direct_configuration_does_not_merge_environment(
+def test_pipeline_config_does_not_merge_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with PipelineManager.create(
-        "test", str(tmp_path / "delta"), str(tmp_path / "staging")
-    ) as original:
-        pass
     monkeypatch.setenv("ARTISAN_LOAD_MODULES", "missing_ambient_application")
     config = PipelineConfig(
         name="test",
-        delta_root=original.config.delta_root,
-        staging_root=original.config.staging_root,
+        delta_root=str(tmp_path / "delta"),
+        staging_root=str(tmp_path / "staging"),
     )
     assert config.application_modules == ()
-    with PipelineManager(
-        original.committer,
-        original.dispatch,
-        pipeline_run_id="explicit-dispatch",
-    ) as manager:
-        assert manager.config.application_modules == ()
 
 
 @pytest.mark.parametrize(
@@ -63,8 +54,8 @@ def test_resume_checks_all_attempt_requirements_before_recovery(
         "source", delta_root=delta, staging_root=staging
     ) as manager:
         run = manager.config.pipeline_run_id
-        manager.run(Transform, inputs={"structure": []})
-        record = manager.executions[0].record
+        result = manager.run(Transform, inputs={"structure": []})
+        record = recorded_step(manager, result.step_run_id)
         options = json.loads(record.compute_options_json)
         for modules in (recorded, []):
             copied = record.model_copy(
@@ -75,8 +66,10 @@ def test_resume_checks_all_attempt_requirements_before_recovery(
                     ),
                 }
             )
-            manager.tracker.create_attempt(copied)
-            manager.tracker.skip_pending(copied.step_run_id, reason="pipeline_stopped")
+            pipeline_tracker(manager).create_attempt(copied)
+            pipeline_tracker(manager).skip_pending(
+                copied.step_run_id, reason="pipeline_stopped"
+            )
     recover = Mock(side_effect=AssertionError("recovery before requirement check"))
     bootstrap = Mock(wraps=module.bootstrap_applications)
     monkeypatch.setattr(module, "recover_pipeline_results", recover)

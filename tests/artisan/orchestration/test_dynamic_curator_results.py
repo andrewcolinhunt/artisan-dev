@@ -9,6 +9,7 @@ from typing import Any, ClassVar
 
 import polars as pl
 import pytest
+from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 from fixtures.run_outputs import commit_outputs
 from pydantic import BaseModel, Field
@@ -110,7 +111,7 @@ def _run(
     **kwargs: Any,
 ) -> StepResult:
     return pipeline.run(
-        operation, step_runner=NativePipelineRunner(pipeline.committer), **kwargs
+        operation, step_runner=NativePipelineRunner(pipeline_store(pipeline)), **kwargs
     )
 
 
@@ -141,9 +142,15 @@ def test_dynamic_result_commit_reopen_resume(
         assert result.output_types == expected
         assert result.output_roles == frozenset(expected)
         assert result.metadata["authored"] == {"selection": ["exact-source"]}
-        persisted = pipeline.tracker.current_state(result.step_run_id).to_step_result()
+        persisted = (
+            pipeline_tracker(pipeline)
+            .current_state(result.step_run_id)
+            .to_step_result()
+        )
         assert persisted.model_dump() == result.model_dump()
-        accepted = read_current_step_outputs(pipeline.committer, result.step_run_id)
+        accepted = read_current_step_outputs(
+            pipeline_store(pipeline), result.step_run_id
+        )
         assert {group.role for group in accepted} == set(expected)
     rows = pl.read_delta(tmp_path / "delta/orchestration/steps").sort("state_sequence")
     assert all(
@@ -154,7 +161,8 @@ def test_dynamic_result_commit_reopen_resume(
     with _resume(pipeline) as resumed:
         assert resumed[0] == result
         assert (
-            read_current_step_outputs(resumed.committer, result.step_run_id) == accepted
+            read_current_step_outputs(pipeline_store(resumed), result.step_run_id)
+            == accepted
         )
 
 
@@ -165,11 +173,13 @@ def test_dynamic_cache_preserves_metadata_and_exact_source(
     with _create(tmp_path) as pipeline:
         original = _run(pipeline, params={"empty": empty})
         source = read_curator_plan(
-            pipeline.committer.delta_root, original.step_run_id, pipeline.committer.fs
+            pipeline_store(pipeline).delta_root,
+            original.step_run_id,
+            pipeline_store(pipeline).fs,
         )
         assert isinstance(source, CuratorCommitPlan)
     with _create(tmp_path) as pipeline:
-        runner = NativePipelineRunner(pipeline.committer)
+        runner = NativePipelineRunner(pipeline_store(pipeline))
         reused = pipeline.run(
             DynamicCurator, params={"empty": empty}, step_runner=runner
         )
@@ -180,7 +190,9 @@ def test_dynamic_cache_preserves_metadata_and_exact_source(
         assert reused.metadata.get("authored") == original.metadata["authored"]
         assert reused.step_run_id != original.step_run_id
         plan = read_curator_plan(
-            pipeline.committer.delta_root, reused.step_run_id, pipeline.committer.fs
+            pipeline_store(pipeline).delta_root,
+            reused.step_run_id,
+            pipeline_store(pipeline).fs,
         )
         assert isinstance(plan, CuratorReusePlan)
         assert plan.source.step_run_id == original.step_run_id
@@ -189,9 +201,13 @@ def test_dynamic_cache_preserves_metadata_and_exact_source(
         assert execution is not None
         assert plan.source.execution_run_id == execution.row_keys[0][0]
         assert read_current_step_outputs(
-            pipeline.committer, reused.step_run_id
-        ) == read_current_step_outputs(pipeline.committer, original.step_run_id)
-        persisted = pipeline.tracker.current_state(reused.step_run_id).to_step_result()
+            pipeline_store(pipeline), reused.step_run_id
+        ) == read_current_step_outputs(pipeline_store(pipeline), original.step_run_id)
+        persisted = (
+            pipeline_tracker(pipeline)
+            .current_state(reused.step_run_id)
+            .to_step_result()
+        )
         assert persisted.model_dump() == reused.model_dump()
 
 
@@ -201,7 +217,7 @@ def test_static_curator_retains_empty_roles_and_metadata(tmp_path: Path) -> None
         assert result.status == StepStatus.SUCCEEDED, result.error
         assert result.output_types == {"found": "csv", "empty": "csv"}
         assert result.metadata["authored"] == {"selection": ["exact-source"]}
-        state = pipeline.tracker.current_state(result.step_run_id)
+        state = pipeline_tracker(pipeline).current_state(result.step_run_id)
         assert json.loads(state.compute_options_json)["dynamic_output_roles"] is False
 
 
@@ -217,12 +233,17 @@ def test_metadata_collisions_fail_before_worker_timings(
         assert result.error is not None
         assert "reserved framework keys" in result.error
         assert result.output_types == {}
-        assert read_current_step_outputs(pipeline.committer, result.step_run_id) == ()
+        assert (
+            read_current_step_outputs(pipeline_store(pipeline), result.step_run_id)
+            == ()
+        )
         plan = read_curator_plan(
-            pipeline.committer.delta_root, result.step_run_id, pipeline.committer.fs
+            pipeline_store(pipeline).delta_root,
+            result.step_run_id,
+            pipeline_store(pipeline).fs,
         )
         assert isinstance(plan, CuratorCommitPlan)
-        with pipeline.committer._read_snapshot() as read:
+        with pipeline_store(pipeline)._read_snapshot() as read:
             read.verify_effect(plan, TablePath.EXECUTIONS.value)
             execution = read.effect_row(plan, TablePath.EXECUTIONS.value)
         assert execution["success"] is False
@@ -256,7 +277,11 @@ def test_ingest_public_result_preserves_exact_source_metadata(tmp_path: Path) ->
             "include_prior_steps": False,
             "step_run_ids": [source_step],
         }
-        persisted = pipeline.tracker.current_state(result.step_run_id).to_step_result()
+        persisted = (
+            pipeline_tracker(pipeline)
+            .current_state(result.step_run_id)
+            .to_step_result()
+        )
         assert persisted.model_dump() == result.model_dump()
         assert IngestPipelineStep.cacheable is False
 
@@ -286,7 +311,7 @@ def test_reopen_rejects_dynamic_payload_not_matching_committed_evidence(
     )
     rows.write_delta(path, mode="overwrite")
     with pytest.raises((PersistenceIntegrityError, StoreIntegrityError)):
-        pipeline.tracker.current_state(result.step_run_id)
+        pipeline_tracker(pipeline).current_state(result.step_run_id)
     with pytest.raises((PersistenceIntegrityError, StoreIntegrityError)):
         _resume(pipeline)
 
@@ -325,7 +350,10 @@ def test_dynamic_summary_must_match_seal_before_publication(
         result = _run(pipeline)
         assert result.status == StepStatus.FAILED
         assert not result.output_roles
-        assert read_current_step_outputs(pipeline.committer, result.step_run_id) == ()
+        assert (
+            read_current_step_outputs(pipeline_store(pipeline), result.step_run_id)
+            == ()
+        )
 
 
 def test_completed_dynamic_output_feeds_downstream_before_and_after_resume(
@@ -365,16 +393,24 @@ def test_candidate_cannot_change_dynamic_marker_before_publication(
     monkeypatch.setattr(RetainedStepTracker, "_terminal_candidate", forge_marker)
     pipeline = _create(tmp_path)
     try:
+        future = pipeline.submit(
+            operation, step_runner=NativePipelineRunner(pipeline_store(pipeline))
+        )
         with pytest.raises(PersistenceIntegrityError, match="changed owner metadata"):
-            _run(pipeline, operation)
-        step_run_id = pipeline.executions[-1].record.step_run_id
+            future.result()
+        (state,) = pipeline_tracker(pipeline).load_current_states(
+            pipeline.config.pipeline_run_id
+        )
+        step_run_id = state.step_run_id
         assert (
             read_curator_plan(
-                pipeline.committer.delta_root, step_run_id, pipeline.committer.fs
+                pipeline_store(pipeline).delta_root,
+                step_run_id,
+                pipeline_store(pipeline).fs,
             )
             is None
         )
         with pytest.raises(StoreIntegrityError, match="not terminal"):
-            read_current_step_outputs(pipeline.committer, step_run_id)
+            read_current_step_outputs(pipeline_store(pipeline), step_run_id)
     finally:
         pipeline.close()

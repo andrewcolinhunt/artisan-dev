@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import polars as pl
 import pytest
+from fixtures.pipeline_store import pipeline_store
 
 pytestmark = pytest.mark.integration
 
@@ -81,7 +82,7 @@ def test_flag_op_runs_as_subprocess_in_pipeline(pipeline_env: dict[str, str]):
     selected = [
         member.source
         for member in read_retained_execution_membership(
-            pipeline.committer, pipeline_run_id=pipeline.config.pipeline_run_id
+            pipeline_store(pipeline), pipeline_run_id=pipeline.config.pipeline_run_id
         )
         if member.state.step_number == 1
     ]
@@ -91,8 +92,8 @@ def test_flag_op_runs_as_subprocess_in_pipeline(pipeline_env: dict[str, str]):
         receipt = source.plan.receipt
         observed = read_delivery_diagnostics(
             receipt.delivery,
-            delta_root=pipeline.committer.delta_root,
-            fs=pipeline.committer.fs,
+            delta_root=pipeline.config.delta_root,
+            fs=pipeline.config.storage.filesystem(),
             expected_seal_digest=receipt.seal_digest,
         )
         assert observed is not None

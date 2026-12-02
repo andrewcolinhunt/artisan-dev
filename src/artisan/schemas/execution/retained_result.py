@@ -47,8 +47,8 @@ class ExternalBinding(_SealModel):
     filename: str = Field(pattern=r"^carrier-[0-9a-f]{32}\.bin$", strict=True)
 
 
-class RetainedResultSeal(_SealModel):
-    """Complete immutable worker evidence; only a controller can accept it."""
+class StagedResultManifest(_SealModel):
+    """Inventory and completion evidence for one staged worker delivery."""
 
     domain: Literal["artisan.retained-delivery"] = "artisan.retained-delivery"
     schema_version: Literal[1] = 1
@@ -67,7 +67,7 @@ class RetainedResultSeal(_SealModel):
         return value
 
     @model_validator(mode="after")
-    def _validate_inventory(self) -> RetainedResultSeal:
+    def _validate_inventory(self) -> StagedResultManifest:
         names = [item.filename for item in self.tables]
         paths = [item.table_path for item in self.tables]
         carriers = [item.filename for item in self.carriers]

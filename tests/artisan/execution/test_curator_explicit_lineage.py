@@ -16,11 +16,7 @@ from artisan.execution.exceptions import (
     LineageIntegrityError,
 )
 from artisan.execution.executors.curator import _handle_artifact_result
-from artisan.execution.invocation import (
-    InvocationPaths,
-    PreparedInvocation,
-    postprocess_invocation,
-)
+from artisan.execution.invocation import _finalize_outputs
 from artisan.execution.lineage.builder import build_edges
 from artisan.execution.lineage.enrich import build_artifact_edges_from_types
 from artisan.operations.base.operation_definition import OperationDefinition
@@ -124,7 +120,7 @@ def test_curator_assigns_draft_origins_and_preserves_finalized_owners(
 
 
 @pytest.fixture(params=["creator", "curator"])
-def execute_declared_result(request, tmp_path, monkeypatch):
+def execute_declared_result(request, monkeypatch):
     """Exercise real validation/resolution, replacing only final persistence."""
     store = MagicMock()
     store.provenance.load_type_map.side_effect = lambda ids: dict.fromkeys(ids, "csv")
@@ -154,31 +150,25 @@ def execute_declared_result(request, tmp_path, monkeypatch):
                     replay_of_execution_run_id=None,
                 )
             return record.call_args.kwargs["lineage_edges"]
-        prepared = PreparedInvocation(
-            operation=operation,
-            context=FrozenInputContext(
-                "f" * 32,
-                {
-                    role: [CSVArtifact(artifact_id=aid) for aid in ids]
-                    for role, ids in inputs.items()
-                },
-            ),
-            paths=InvocationPaths.create(tmp_path, files_enabled=False),
-            step_number=1,
+        context = FrozenInputContext(
+            "f" * 32,
+            {
+                role: [CSVArtifact(artifact_id=aid) for aid in ids]
+                for role, ids in inputs.items()
+            },
         )
-        with patch.object(_TestOp, "postprocess", return_value=result):
-            finalized = postprocess_invocation(prepared, [])
+        finalized = _finalize_outputs(operation, result, context, 1, None)
         artifact_types = {
             artifact.artifact_id: artifact.artifact_type
             for values in [
-                *prepared.context.artifacts.values(),
+                *context.artifacts.values(),
                 *finalized.artifacts.values(),
             ]
             for artifact in values
         }
         return build_artifact_edges_from_types(
             build_edges(finalized.lineage, finalized.artifacts, artifact_types),
-            prepared.context.invocation_id,
+            context.invocation_id,
             artifact_types,
         )
 

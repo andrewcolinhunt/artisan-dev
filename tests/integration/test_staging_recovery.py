@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 
 import pytest
+from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 
 from artisan.operations.examples import DataGenerator
 from artisan.orchestration import PipelineManager, StepStatus
@@ -40,23 +41,26 @@ def _cancel_before_selection(
         preserve_staging=preserve,
     )
     receipts: list[SealedDelivery] = []
-    accept = manager.committer.accept
+    accept = RetainedCommitter.accept
 
     def cancel(
-        receipt: SealedDelivery, *, preserve_staging: bool = False
+        owner: RetainedCommitter,
+        receipt: SealedDelivery,
+        *,
+        preserve_staging: bool = False,
     ) -> RetainedCommitPlan:
         receipts.append(receipt)
         manager.cancel()
-        return accept(receipt, preserve_staging=preserve_staging)
+        return accept(owner, receipt, preserve_staging=preserve_staging)
 
     with monkeypatch.context() as patch, manager:
-        patch.setattr(manager.committer, "accept", cancel)
+        patch.setattr(RetainedCommitter, "accept", cancel)
         result = manager.run(DataGenerator, params={"count": 1, "seed": 91})
     assert result.status is StepStatus.CANCELLED, result.error
     assert manager.ownership_state() is OwnershipState.CLOSED
     assert len(receipts) == 1
     receipt = receipts[0]
-    committer = manager.committer
+    committer = pipeline_store(manager)
     assignment = receipt.delivery.attempt.assignment
     decision = committer.journal.state(assignment)
     assert decision is not None
@@ -86,14 +90,17 @@ def _cancel_before_selection(
         files_root=files_root,
         storage=storage,
     ) as reopened:
-        assert reopened.committer.journal.state(assignment) == decision
+        assert pipeline_store(reopened).journal.state(assignment) == decision
         assert (
-            read_execution_source(reopened.committer, receipt.delivery.delivery_id)
+            read_execution_source(
+                pipeline_store(reopened), receipt.delivery.delivery_id
+            )
             is None
         )
     assert _inventory(committer, staging_root) == evidence
     assert (
-        manager.tracker.current_state(result.step_run_id).status is StepStatus.CANCELLED
+        pipeline_tracker(manager).current_state(result.step_run_id).status
+        is StepStatus.CANCELLED
     )
 
 

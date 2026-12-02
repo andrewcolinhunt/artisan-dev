@@ -16,6 +16,8 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+from observed_launches import ObservedLaunches
+
 from artisan.execution.environments import native, worker_qualification
 from artisan.execution.local_worker import LocalAssignmentHandle
 from artisan.operations.examples import DataGenerator, DataTransformer
@@ -26,6 +28,7 @@ from artisan.schemas.execution.prepared_environment import PreparedNativeEnviron
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.operation_config.environment import Environment
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
+from artisan.storage.io.retained_store import open_configured_store
 
 
 def qualify(root: Path, runner: LocalRunner) -> dict[str, object]:
@@ -35,14 +38,18 @@ def qualify(root: Path, runner: LocalRunner) -> dict[str, object]:
     original_source, original_outputs = (), ()
     with _without_preparation():
         for index, current_runner in enumerate((runner, replace(runner))):
+            observed = ObservedLaunches(current_runner)
             with PipelineManager.create(
                 "prepared-cache",
                 str(root / "delta"),
                 str(root / "staging"),
                 files_root=str(root / "files"),
                 working_root=str(root / "working"),
-                default_step_runner=current_runner,
+                default_step_runner=observed,
             ) as pipeline:
+                store = open_configured_store(
+                    pipeline.config.delta_root, files_root=pipeline.config.files_root
+                )
                 source = pipeline.run(DataGenerator, params={"count": 2, "seed": 42})
                 assert source.status == StepStatus.SUCCEEDED, source.error
                 assert source.disposition == (
@@ -56,35 +63,28 @@ def qualify(root: Path, runner: LocalRunner) -> dict[str, object]:
                 assert transformed.status == StepStatus.SUCCEEDED, transformed.error
                 assert transformed.disposition == StepDisposition.EXECUTED
                 results = [source, transformed]
-                selected_source = read_current_step_outputs(
-                    pipeline.committer, source.step_run_id
-                )
+                selected_source = read_current_step_outputs(store, source.step_run_id)
                 if index == 0:
                     original_source = selected_source
                     original_outputs = read_current_step_outputs(
-                        pipeline.committer, transformed.step_run_id
+                        store, transformed.step_run_id
                     )
                 else:
-                    reused = pipeline.run(
+                    pending = pipeline.submit(
                         DataTransformer,
                         inputs={"dataset": source.output("datasets")},
                         params={"scale_factor": 2.0, "variants": 1},
                     )
+                    reused = pending.result()
                     assert reused.status == StepStatus.SUCCEEDED, reused.error
                     assert reused.disposition == StepDisposition.CACHE_HIT
                     assert selected_source == original_source
-                    selected = read_current_step_outputs(
-                        pipeline.committer, reused.step_run_id
-                    )
+                    selected = read_current_step_outputs(store, reused.step_run_id)
                     assert selected == original_outputs
                     assert sum(len(role.occurrences) for role in selected) == 2
-                    assert pipeline.executions[-1].handles == ()
+                    assert pending.dispatched_attempts() == ()
                     results.append(reused)
-                handles = [
-                    handle
-                    for execution in pipeline.executions
-                    for handle in execution.handles
-                ]
+                handles = [handle for pack in observed.packs for handle in pack]
                 assert handles
                 for handle in handles:
                     assert isinstance(handle, LocalAssignmentHandle)

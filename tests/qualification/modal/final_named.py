@@ -121,15 +121,15 @@ def _exercise(
         phase="science", group=group, pipeline_run_id=pipeline.config.pipeline_run_id
     )
     if group == "callbacks":
-        results["native_callbacks"] = native_callbacks(pipeline, resources)
+        results["native_callbacks"] = native_callbacks(pipeline, runner, resources)
         progress.update(phase="sibling_cancel")
         results["sibling_cancel"] = cancel_running_unit(
             pipeline, runner, manifest, resources
         )
     elif group == "cpu":
-        results["named_pack"] = nominal(pipeline, manifest, resources)
+        results["named_pack"] = nominal(pipeline, runner, manifest, resources)
         progress.update(phase="nonzero")
-        results["nonzero_continue"] = nonzero(pipeline, manifest, resources)
+        results["nonzero_continue"] = nonzero(pipeline, runner, manifest, resources)
         progress.update(phase="sibling_cancel")
         assert (
             results["named_pack"]["entries"]["pack_entry"]
@@ -139,7 +139,7 @@ def _exercise(
             pipeline, runner, manifest, resources, unknown=False
         )
     elif group == "gpu":
-        results["native_and_commands"] = nominal(pipeline, manifest, resources)
+        results["native_and_commands"] = nominal(pipeline, runner, manifest, resources)
         progress.update(phase="gpu_curator")
         results["curator"] = curator_gpu(pipeline, resources)
         progress.update(phase="gpu_stale_negative")

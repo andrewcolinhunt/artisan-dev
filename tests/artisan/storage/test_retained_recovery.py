@@ -197,7 +197,7 @@ def test_repair_finishes_exact_selected_step_terminal(
 
     results.checkpoint = checkpoint
     with pytest.raises(InterruptedError, match=boundary):
-        results.finish(admission.step_run_id)
+        results.publish_step_result(admission.step_run_id)
     report = apply_retained_repair(
         committer, staging_root=f"{committer.delta_root}/staging"
     )

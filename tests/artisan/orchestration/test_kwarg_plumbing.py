@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.composites.examples import GenerateAndScore
@@ -76,8 +77,16 @@ def test_submission_freezes_overrides_for_actual_admission(tmp_path: Path) -> No
         str(tmp_path / "staging"),
         working_root=str(tmp_path / "working"),
     ) as pipeline:
-        runner = NativePipelineRunner(pipeline.committer)
+        runner = NativePipelineRunner(pipeline_store(pipeline))
         params, resources, batching = {"count": 1}, {"cpus": 3}, {"units_per_worker": 2}
+        warm = pipeline.run(
+            DataGenerator,
+            params=params,
+            step_runner=runner,
+            runner_resources=resources,
+            batch_strategy=batching,
+        )
+        assert warm.status == StepStatus.SUCCEEDED, warm.error
         future = pipeline.submit(
             DataGenerator,
             params=params,
@@ -93,12 +102,12 @@ def test_submission_freezes_overrides_for_actual_admission(tmp_path: Path) -> No
         result = future.result()
         assert result.status == StepStatus.SUCCEEDED, result.error
         assert result.step_name == "display override"
-        execution = pipeline.executions[0]
-        assert execution.runner is runner
-        assert execution.runner_resources.cpus == 3
-        assert execution.batch_strategy.units_per_worker == 2
-        assert execution.cache_policy is CachePolicy.STEP_COMPLETED
-        assert execution.skip_cache is True
-        admission = pipeline.tracker.read_admission(result.step_run_id)
+        assert runner.resolutions == len(runner.packs) == 2
+        state = pipeline_tracker(pipeline).current_state(result.step_run_id)
+        options = json.loads(state.compute_options_json)
+        assert options["resources"]["cpus"] == 3
+        assert options["execution"]["units_per_worker"] == 2
+        assert options["cache_policy"] == CachePolicy.STEP_COMPLETED.value
+        admission = pipeline_tracker(pipeline).read_admission(result.step_run_id)
         assert json.loads(admission.recipe.params_json)["count"] == 1
         assert admission.recipe.definition.name == DataGenerator.name

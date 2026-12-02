@@ -171,7 +171,7 @@ def test_known_role_error_rejects_before_waiting_for_pending_predecessor(
                 pipeline.submit(
                     DataTransformer, inputs={"unknown": pending.output("datasets")}
                 )
-            assert len(pipeline.executions) == 1
+            assert pipeline.current_step == 1
         finally:
             runner.release.set()
         assert pending.result().status == StepStatus.SUCCEEDED

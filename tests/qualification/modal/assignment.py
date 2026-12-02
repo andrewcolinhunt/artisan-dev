@@ -24,13 +24,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 import modal
+from final_control import ObservedRunner
 from prepare_image import inventory
 from progress import Progress
 from shared_store import MINIO_IMAGE, _check_tunnel_closed
 
 from artisan.modal import ModalRunner
 from artisan.modal.bindings import PreparedModalImage
-from artisan.modal.diagnostics import redacted_message
+from artisan.modal.diagnostics import redacted_message, sensitive_strings
 from artisan.modal.image_store import publish_image
 from artisan.modal.resolution import function_profile
 from artisan.modal.runner import _function
@@ -41,6 +42,7 @@ from artisan.operations.examples.data_transformer import DataTransformer
 from artisan.orchestration import PipelineManager
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.runner_api import (
+    AssignmentDispatch,
     Environment,
     OwnershipState,
     RunnerResources,
@@ -48,6 +50,7 @@ from artisan.orchestration.runner_api import (
 from artisan.schemas.enums import CachePolicy
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
+from artisan.storage.io.retained_store import open_configured_store
 
 
 def _expire(_signal: int, _frame: object) -> None:
@@ -125,7 +128,21 @@ def _pipeline(
             "AWS_EC2_METADATA_DISABLED": "true",
         },
     )
-    progress.learn((key, password, endpoint))
+    values = (
+        key,
+        password,
+        endpoint,
+        *sensitive_strings(storage.options),
+        *storage.delta_options.values(),
+    )
+    progress.learn(values)
+
+    def learn_dispatch(dispatch: AssignmentDispatch) -> None:
+        nonlocal values
+        values = tuple(dict.fromkeys((*values, *sensitive_values(dispatch))))
+        progress.learn(values)
+
+    observed = ObservedRunner(runner, on_dispatch=learn_dispatch)
     bucket = "artisan-assignments-" + uuid.uuid4().hex
     fs = storage.filesystem()
     fs.mkdir(bucket)
@@ -144,11 +161,12 @@ def _pipeline(
             staging_root=staging_root,
             storage=storage,
             working_root=str(scratch / "working"),
-            default_step_runner=runner,
+            default_step_runner=observed,
             recover_staging=False,
         )
-        committer = pipeline.committer
-        progress.learn(sensitive_values(pipeline.dispatch))
+        committer = open_configured_store(
+            delta_root, files_root=files_root, storage=storage
+        )
         report["pipeline_run_id"] = pipeline.config.pipeline_run_id
         progress.update(pipeline_run_id=pipeline.config.pipeline_run_id)
         resources = RunnerResources(cpus=1, memory_gb=1, gpus=0, time_limit="00:03:00")
@@ -243,8 +261,7 @@ def _pipeline(
         )
         assert repeated.status == StepStatus.SUCCEEDED, repeated.error
         assert repeated.disposition == StepDisposition.EXECUTED
-        executions = pipeline.executions
-        handles = [handle for execution in executions for handle in execution.handles]
+        handles = observed.handles
         assert len(handles) == 4
         assert all(
             handle.done() and handle.ownership_state() == OwnershipState.CLOSED
@@ -299,12 +316,7 @@ def _pipeline(
         report["owners_closed"] = True
     except BaseException as error:
         body_failed = True
-        report["pipeline_error"] = _safe_error(
-            error,
-            sensitive_values(pipeline.dispatch)
-            if pipeline is not None
-            else (key, password, endpoint),
-        )
+        report["pipeline_error"] = _safe_error(error, values)
         progress.failure("pipeline_error", error)
         raise
     finally:
@@ -323,11 +335,6 @@ def _pipeline(
                 cleanup_error = error
                 report["pipeline_cleanup_error"] = {"type": type(error).__name__}
                 progress.failure("pipeline_cleanup_error", error)
-            handles = [
-                handle
-                for execution in pipeline.executions
-                for handle in execution.handles
-            ]
             report["handle_outcomes"] = [
                 {
                     "handle_type": type(handle).__name__,
@@ -339,7 +346,7 @@ def _pipeline(
                     ],
                     "diagnostic_write_error": handle.worker_owner.diagnostic_write_error,
                 }
-                for handle in handles
+                for handle in observed.handles
             ]
             progress.update(handle_outcomes=report["handle_outcomes"])
         if pipeline is None or pipeline.ownership_state() == OwnershipState.CLOSED:

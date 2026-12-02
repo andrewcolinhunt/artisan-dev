@@ -81,6 +81,8 @@ Local development examples in the README and docs use ordinary Pixi commands.
 
 ## Code Style
 
+Follow the [coding conventions](docs/contributing/coding-conventions.md) when writing, reviewing, or refactoring source code.
+
 - **DRY, YAGNI, KISS** — no premature abstractions
 - **No backwards-compat shims** — when removing/renaming, delete completely
 - **Fail fast** — validate inputs early, raise clear exceptions

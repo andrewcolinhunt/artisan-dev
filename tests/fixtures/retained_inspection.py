@@ -231,7 +231,7 @@ def commit_inspection_attempt(
         for index in range(len(references))
         if index != 0 or receipt is None
     }
-    coordinator.finish(
+    coordinator.publish_step_result(
         step_run_id, failures=failures, duration_seconds=duration_seconds
     )
     return step_run_id, (

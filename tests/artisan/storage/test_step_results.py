@@ -152,7 +152,7 @@ def test_whole_partial_step_reuse_preserves_failed_slots_and_original_outputs(
     source, admission, receipts = _prepare(committer, tmp_path / "source", count=3)
     committer.accept(receipts[0])
     committer.accept(receipts[2])
-    original = source.finish(
+    original = source.publish_step_result(
         admission.step_run_id, failures={1: StepUnitFailure(error="tool failed")}
     )
     current, selected, _ = _prepare(
@@ -189,7 +189,7 @@ def test_whole_step_rechecks_failed_input_and_successful_carrier_before_selectio
     committer = _committer(raw_backend_fs)
     source, original, receipts = _prepare(committer, tmp_path / "source", kind="file")
     accepted = committer.accept(receipts[0])
-    source.finish(
+    source.publish_step_result(
         original.step_run_id, failures={1: StepUnitFailure(error="original failure")}
     )
     current, admission, _ = _prepare(
@@ -241,7 +241,7 @@ def test_whole_step_identity_excludes_unqualified_sources_and_current_work(
         replay_of="e" * 32 if ineligible == "diagnostic_source" else None,
     )
     committer.accept(receipts[0])
-    source.finish(original.step_run_id)
+    source.publish_step_result(original.step_run_id)
     current, admission, _ = _prepare(
         committer,
         tmp_path / "current",
@@ -266,7 +266,7 @@ def test_completed_multi_output_plan_survives_process_hash_randomization(
         committer, tmp_path, count=1, roles=("structure", "metrics", "scores", "trace")
     )
     committer.accept(receipts[0])
-    final = results.finish(admission.step_run_id)
+    final = results.publish_step_result(admission.step_run_id)
     plan = read_step_result_plan(
         committer.delta_root, admission.step_run_id, committer.fs
     )
@@ -313,7 +313,7 @@ def test_completed_step_preserves_unit_and_duplicate_output_order(
         committer.accept(receipt)
     with pytest.raises(StoreIntegrityError, match="no completed"):
         results.outputs(admission.step_run_id)
-    final = results.finish(admission.step_run_id, duration_seconds=1.5)
+    final = results.publish_step_result(admission.step_run_id, duration_seconds=1.5)
     assert final.status == StepStatus.SUCCEEDED
     assert final.disposition == StepDisposition.EXECUTED
     assert (final.total_count, final.succeeded_count) == (2, 2)
@@ -339,7 +339,7 @@ def test_failed_units_are_fenced_before_terminal_visibility(
     failures = {1: StepUnitFailure(error="tool exited unsuccessfully")}
     if not success:
         failures[0] = StepUnitFailure(error="worker exited unsuccessfully")
-    final = results.finish(admission.step_run_id, failures=failures)
+    final = results.publish_step_result(admission.step_run_id, failures=failures)
     assert final.status == (StepStatus.PARTIAL if success else StepStatus.FAILED)
     assert final.failed_count == (1 if success else 2)
     for index in failures:
@@ -358,7 +358,7 @@ def test_reused_units_publish_current_membership_without_new_deliveries(
     verifier = partial(verify_cache_source, reader=RetainedReader(committer))
     for reference in admission.assignments:
         committer.journal.reuse(reference, sources[0], verify_source=verifier)
-    final = results.finish(admission.step_run_id)
+    final = results.publish_step_result(admission.step_run_id)
     assert final.disposition == StepDisposition.CACHE_HIT
     assert final.step_run_id == "b" * 32
     assert final.total_count == 2
@@ -386,7 +386,7 @@ def test_step_completion_recovers_exact_frozen_membership(
 
     results.checkpoint = interrupt
     with pytest.raises(InterruptedError, match=boundary):
-        results.finish(admission.step_run_id)
+        results.publish_step_result(admission.step_run_id)
     plan = read_step_result_plan(
         committer.delta_root, admission.step_run_id, committer.fs
     )
@@ -410,12 +410,12 @@ def test_whole_step_chooses_newest_eligible_completion_and_flattens_reuse(
     older, old_admission, old_receipts = _prepare(committer, tmp_path / "old")
     for receipt in old_receipts:
         committer.accept(receipt)
-    older.finish(old_admission.step_run_id)
+    older.publish_step_result(old_admission.step_run_id)
     newer, new_admission, new_receipts = _prepare(
         committer, tmp_path / "new", step_run_id="b" * 32
     )
     committer.accept(new_receipts[0])
-    newer.finish(
+    newer.publish_step_result(
         new_admission.step_run_id,
         failures={1: StepUnitFailure(error="new partial failure")},
     )
@@ -451,7 +451,7 @@ def test_whole_step_process_death_preserves_only_published_selection(
     committer = _committer(raw_backend_fs)
     source, original, receipts = _prepare(committer, tmp_path / "source")
     committer.accept(receipts[0])
-    source.finish(
+    source.publish_step_result(
         original.step_run_id, failures={1: StepUnitFailure(error="original failure")}
     )
     current, admission, _ = _prepare(
@@ -522,7 +522,7 @@ def test_whole_step_selection_serializes_with_cancellation(
     committer = _committer(raw_backend_fs)
     source, original, receipts = _prepare(committer, tmp_path / "source")
     committer.accept(receipts[0])
-    source.finish(
+    source.publish_step_result(
         original.step_run_id, failures={1: StepUnitFailure(error="original failure")}
     )
     current, admission, _ = _prepare(
@@ -563,7 +563,7 @@ def test_step_cannot_finish_with_unresolved_work(
     results, admission, receipts = _prepare(committer, tmp_path)
     committer.accept(receipts[0])
     with pytest.raises(StoreIntegrityError, match="no accepted result"):
-        results.finish(admission.step_run_id)
+        results.publish_step_result(admission.step_run_id)
     assert (
         results.tracker.current_state(admission.step_run_id).status
         == StepStatus.RUNNING
@@ -598,7 +598,7 @@ def test_cancelled_step_preserves_accepted_units_without_exposing_outputs(
 
     results.checkpoint = interrupt
     with pytest.raises(InterruptedError):
-        results.finish(
+        results.publish_step_result(
             admission.step_run_id,
             failures={}
             if all_accepted
@@ -631,7 +631,7 @@ def test_failure_policy_preserves_units_but_withholds_failed_step_outputs(
     committer = _committer(raw_backend_fs)
     results, admission, receipts = _prepare(committer, tmp_path)
     committer.accept(receipts[0])
-    final = results.finish(
+    final = results.publish_step_result(
         admission.step_run_id,
         failures={1: StepUnitFailure(error="tool failed")},
         failure_policy=FailurePolicy.CONTINUE
@@ -658,7 +658,7 @@ def test_requested_cancellation_cannot_publish_terminal_membership(
         CancellationAcknowledgement(CancellationStatus.REQUESTED),
     )
     with pytest.raises(ValueError, match="final cancellation acknowledgement"):
-        results.finish(admission.step_run_id)
+        results.publish_step_result(admission.step_run_id)
     assert (
         read_step_result_plan(committer.delta_root, admission.step_run_id, committer.fs)
         is None
@@ -678,7 +678,7 @@ def test_frozen_terminal_selection_wins_later_cancellation_after_controller_cras
 
     results.checkpoint = interrupt
     with pytest.raises(InterruptedError):
-        results.finish(admission.step_run_id)
+        results.publish_step_result(admission.step_run_id)
     reopened = RetainedStepResults(RetainedStepTracker(committer, "synthetic-pipeline"))
     request = CancellationAcknowledgement(CancellationStatus.REQUESTED)
     with pytest.raises(PersistenceIntegrityError, match="frozen terminal result"):
@@ -700,7 +700,7 @@ def test_optional_output_aggregation_keeps_original_unit_membership(
     results, admission, receipts = _prepare(committer, tmp_path, optional=membership)
     for receipt in receipts:
         committer.accept(receipt)
-    final = results.finish(admission.step_run_id)
+    final = results.publish_step_result(admission.step_run_id)
     assert final.output_roles == {"data"}
     output = results.outputs(admission.step_run_id)
     assert [group.role for group in output] == ["data"]
@@ -741,7 +741,10 @@ def test_step_records_retry_attempt_without_changing_initial_finite_work(
         fs=committer.fs,
     )
     committer.accept(receipt)
-    assert results.finish(admission.step_run_id).status == StepStatus.SUCCEEDED
+    assert (
+        results.publish_step_result(admission.step_run_id).status
+        == StepStatus.SUCCEEDED
+    )
     plan = read_step_result_plan(
         committer.delta_root, admission.step_run_id, committer.fs
     )
@@ -789,7 +792,10 @@ def test_controller_death_preserves_terminal_selection_and_visibility(
             reopened.tracker.current_state(admission.step_run_id).status
             == StepStatus.RUNNING
         )
-    assert reopened.finish(admission.step_run_id).status == StepStatus.SUCCEEDED
+    assert (
+        reopened.publish_step_result(admission.step_run_id).status
+        == StepStatus.SUCCEEDED
+    )
     assert len(reopened.outputs(admission.step_run_id)[0].occurrences) == 2
 
 
@@ -805,7 +811,7 @@ def test_failed_delivery_source_requires_complete_terminal_and_exact_admission(
     results, admission, receipts = _prepare(committer, tmp_path, count=1)
     delivery = DeliveryIdentity.new(admission.assignments[0].attempt)
     assert read_execution_source(committer, delivery.delivery_id) is None
-    final = results.finish(
+    final = results.publish_step_result(
         admission.step_run_id,
         failures={
             0: StepUnitFailure(error="authored failure", failed_delivery=delivery)
@@ -841,7 +847,7 @@ def test_failed_delivery_cannot_replace_a_selected_winner(
     results, admission, receipts = _prepare(committer, tmp_path, count=1)
     committer.accept(receipts[0])
     failure = DeliveryIdentity.new(admission.assignments[0].attempt)
-    final = results.finish(
+    final = results.publish_step_result(
         admission.step_run_id,
         failures={
             0: StepUnitFailure(error="later redelivery failed", failed_delivery=failure)
@@ -866,7 +872,7 @@ def test_failed_source_survives_whole_step_reuse_without_new_execution_identity(
     original, admission, receipts = _prepare(committer, tmp_path / "original")
     committer.accept(receipts[0])
     failure = DeliveryIdentity.new(admission.assignments[1].attempt)
-    original.finish(
+    original.publish_step_result(
         admission.step_run_id,
         failures={
             1: StepUnitFailure(error="authored failure", failed_delivery=failure)
@@ -996,7 +1002,7 @@ def test_failed_source_rejects_changed_required_authority(
     committer = _committer(raw_backend_fs)
     results, admission, _ = _prepare(committer, tmp_path, count=1)
     delivery = DeliveryIdentity.new(admission.assignments[0].attempt)
-    results.finish(
+    results.publish_step_result(
         admission.step_run_id,
         failures={
             0: StepUnitFailure(error="authored failure", failed_delivery=delivery)
@@ -1030,7 +1036,7 @@ def test_stale_failed_delivery_does_not_fence_current_admission(
     attempt = admission.assignments[0].attempt
     wrong = DeliveryIdentity.new(attempt.model_copy(update={"attempt": 9}))
     with pytest.raises(StoreIntegrityError, match="current unit admission"):
-        results.finish(
+        results.publish_step_result(
             admission.step_run_id,
             failures={0: StepUnitFailure(error="stale failure", failed_delivery=wrong)},
         )
@@ -1051,7 +1057,7 @@ def test_failed_source_duplicate_identity_across_completed_owners_rejects(
     committer = _committer(raw_backend_fs)
     first, admitted, _ = _prepare(committer, tmp_path / "first", count=1)
     delivery = DeliveryIdentity.new(admitted.assignments[0].attempt)
-    first.finish(
+    first.publish_step_result(
         admitted.step_run_id,
         failures={0: StepUnitFailure(error="first failure", failed_delivery=delivery)},
     )
@@ -1059,7 +1065,7 @@ def test_failed_source_duplicate_identity_across_completed_owners_rejects(
         committer, tmp_path / "second", count=1, step_run_id="b" * 32
     )
     duplicate = delivery.model_copy(update={"attempt": admitted.assignments[0].attempt})
-    second.finish(
+    second.publish_step_result(
         admitted.step_run_id,
         failures={
             0: StepUnitFailure(error="second failure", failed_delivery=duplicate)

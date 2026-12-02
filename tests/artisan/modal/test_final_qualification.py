@@ -844,7 +844,7 @@ def test_nominal_pack_rejects_different_native_worker_pids(
         ],
     )
     with pytest.raises(AssertionError):
-        cases.nominal(pipeline, tmp_path, RunnerResources(gpus=0))
+        cases.nominal(pipeline, Mock(), tmp_path, RunnerResources(gpus=0))
 
 
 def test_pack_evidence_rejects_missing_core_outcome(harness) -> None:

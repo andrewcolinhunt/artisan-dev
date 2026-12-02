@@ -126,7 +126,7 @@ def test_whole_partial_keeps_original_failed_delivery_and_moved_run_history(
     original, admission, receipts = prepare_scientific(committer, case, count=3)
     committer.accept(receipts[0])
     failed = DeliveryIdentity.new(admission.assignments[1].attempt)
-    original.finish(
+    original.publish_step_result(
         admission.step_run_id,
         failures={
             1: StepUnitFailure(
@@ -198,7 +198,7 @@ def test_repeated_unit_selections_preserve_order_but_inspection_deduplicates(
     original, admission, receipts = prepare_scientific(committer, case, count=2)
     for receipt in receipts:
         committer.accept(receipt)
-    original.finish(admission.step_run_id)
+    original.publish_step_result(admission.step_run_id)
     current, admitted, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=3
     )
@@ -211,7 +211,7 @@ def test_repeated_unit_selections_preserve_order_but_inspection_deduplicates(
                 verify_cache_source, reader=RetainedReader(committer)
             ),
         )
-    current.finish(admitted.step_run_id)
+    current.publish_step_result(admitted.step_run_id)
     publication = _export(committer, tmp_path / "bundle")
     runs = publication.metadata().runs
     assert runs is not None
@@ -269,7 +269,7 @@ def test_latest_failure_masks_exports_and_preserves_prior_attempts_and_runs(
         committer, retained_case(tmp_path, kind="alias")
     )
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     _lifecycle_only(committer)
     _lifecycle_only(committer, identity="f" * 32, run="another-run")
     expected = list_retained_runs(committer)
@@ -298,7 +298,7 @@ def test_metadata_index_does_not_hydrate_content_or_read_changed_carrier(
         committer, external_case(tmp_path / "external")
     )
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     publication = _export(committer, tmp_path / "bundle")
     expected = inspection.query_publication_artifacts(
         publication, pipeline_run_id="synthetic-pipeline"
@@ -332,7 +332,7 @@ def test_full_content_read_crosschecks_protected_index_rows(
         committer, retained_case(tmp_path, kind="alias")
     )
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     publication = _export(committer, tmp_path / "bundle")
     payload = publication.metadata().model_dump(mode="json")
     descriptor = payload["artifact_index"]
@@ -441,7 +441,7 @@ def test_export_rejects_structurally_valid_changed_selected_terminal(
         committer, retained_case(tmp_path, kind="alias")
     )
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     path = f"{committer.delta_root}/{TablePath.STEPS.value}"
     rows = pl.read_delta(path)
     terminal = pl.col("status") == "succeeded"
@@ -552,7 +552,7 @@ def test_bundle_rejects_inconsistent_protected_selection_and_table_evidence(
         committer, retained_case(tmp_path, kind="alias")
     )
     committer.accept(receipts[0])
-    results.finish(admission.step_run_id)
+    results.publish_step_result(admission.step_run_id)
     publication = _export(committer, tmp_path / "bundle")
     payload = publication.metadata().model_dump(mode="json")
     if tamper in {"lifecycle", "index"}:

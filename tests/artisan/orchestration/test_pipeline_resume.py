@@ -11,6 +11,7 @@ import polars as pl
 import pytest
 from fixtures.composition_operations import Transform, structure
 from fixtures.curator_cache import DynamicCurator
+from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.orchestration import pipeline_manager as module
@@ -60,7 +61,7 @@ def test_resume_policy_default_applies_only_to_new_submissions(
     tmp_path: Path, default: CachePolicy | None
 ) -> None:
     with _create(tmp_path) as original:
-        runner = NativePipelineRunner(original.committer)
+        runner = NativePipelineRunner(pipeline_store(original))
         first = original.run(
             Transform,
             inputs={"structure": [structure(0)]},
@@ -104,7 +105,7 @@ def test_resume_reconstructs_accepted_and_skipped_state(tmp_path: Path) -> None:
         accepted = original.run(
             Transform,
             inputs={"structure": [structure(0)]},
-            step_runner=NativePipelineRunner(original.committer),
+            step_runner=NativePipelineRunner(pipeline_store(original)),
         )
         skipped = original.run(Transform, inputs={"structure": []})
     with _resume(original) as resumed:
@@ -113,7 +114,9 @@ def test_resume_reconstructs_accepted_and_skipped_state(tmp_path: Path) -> None:
             accepted.step_run_id,
             skipped.step_run_id,
         ]
-        states = resumed.tracker.load_current_states(resumed.config.pipeline_run_id)
+        states = pipeline_tracker(resumed).load_current_states(
+            resumed.config.pipeline_run_id
+        )
         assert states[0].step_spec_id
         assert states[1].step_spec_id is None
         assert resumed[1].status == StepStatus.SKIPPED
@@ -126,21 +129,24 @@ def test_resume_output_chaining_preserves_exact_accepted_sources(
         source = original.run(
             Transform,
             inputs={"structure": [structure(0)]},
-            step_runner=NativePipelineRunner(original.committer),
+            step_runner=NativePipelineRunner(pipeline_store(original)),
         )
-        outputs = read_current_step_outputs(original.committer, source.step_run_id)
+        outputs = read_current_step_outputs(
+            pipeline_store(original), source.step_run_id
+        )
     with _resume(original) as resumed:
         ref = resumed[0].output("structure")
         assert ref.source.step_run_id == source.step_run_id
-        assert ref.source.store == resumed.committer.store_identity
+        assert ref.source.store == pipeline_store(resumed).store_identity
         assert ref.role == "structure"
         assert (
-            read_current_step_outputs(resumed.committer, source.step_run_id) == outputs
+            read_current_step_outputs(pipeline_store(resumed), source.step_run_id)
+            == outputs
         )
         child = resumed.run(
             Transform,
             inputs={"structure": ref},
-            step_runner=NativePipelineRunner(resumed.committer),
+            step_runner=NativePipelineRunner(pipeline_store(resumed)),
         )
         assert child.status == StepStatus.SUCCEEDED
         assert child.step_number == 1
@@ -173,7 +179,8 @@ def _external_pipeline(
     with _create(tmp_path, default_step_runner=runner) as pipeline:
         if local_override:
             selected = pipeline.run(
-                DynamicCurator, step_runner=NativePipelineRunner(pipeline.committer)
+                DynamicCurator,
+                step_runner=NativePipelineRunner(pipeline_store(pipeline)),
             )
             assert selected.status == StepStatus.SUCCEEDED
         skipped = pipeline.run(
@@ -222,7 +229,11 @@ def _configured_pipeline(tmp_path: Path) -> tuple[PipelineManager, LocalRunner]:
 
 def test_resume_requires_explicit_configured_local_runner(tmp_path: Path) -> None:
     pipeline, runner = _configured_pipeline(tmp_path)
-    options = json.loads(pipeline.executions[0].record.compute_options_json)
+    options = json.loads(
+        pipeline_tracker(pipeline)
+        .current_state(pipeline[0].step_run_id)
+        .compute_options_json
+    )
     assert options["pipeline_default_step_runner"] == "local"
     assert options["pipeline_default_runner_requires_instance"] is True
     assert str(runner.cache_root) not in json.dumps(options)
@@ -246,7 +257,9 @@ def test_resume_uses_explicit_runtime_settings_without_reconstructing_them(
         assert resumed.runner is supplied
         result = resumed.run(Transform, inputs={"structure": []})
         options = json.loads(
-            resumed.tracker.current_state(result.step_run_id).compute_options_json
+            pipeline_tracker(resumed)
+            .current_state(result.step_run_id)
+            .compute_options_json
         )
         assert options["pipeline_default_runner_requires_instance"] is True
     with pytest.raises(ValueError, match="explicit matching"):
@@ -270,16 +283,17 @@ def test_resume_recovers_selected_terminal_before_exposing_results(
             raise ControllerInterrupted()
 
     pipeline = _create(tmp_path)
-    runner = NativePipelineRunner(pipeline.committer)
+    runner = NativePipelineRunner(pipeline_store(pipeline))
     with monkeypatch.context() as patch:
         patch.setattr(RetainedStepResults, "_checkpoint", interrupt)
+        future = pipeline.submit(
+            Transform, inputs={"structure": [structure(0)]}, step_runner=runner
+        )
         with pytest.raises(ControllerInterrupted):
-            pipeline.run(
-                Transform, inputs={"structure": [structure(0)]}, step_runner=runner
-            )
+            future.result()
     pipeline.close()
-    source = pipeline.executions[0].record.step_run_id
-    assert pipeline.tracker.current_state(source).status == StepStatus.RUNNING
+    source = future.output("structure").source.step_run_id
+    assert pipeline_tracker(pipeline).current_state(source).status == StepStatus.RUNNING
     recovery = module.recover_pipeline_results
     events: list[str] = []
 
@@ -292,7 +306,7 @@ def test_resume_recovers_selected_terminal_before_exposing_results(
         assert events == ["recover"]
         assert resumed[0].status == StepStatus.SUCCEEDED
         assert resumed[0].step_run_id == source
-        assert read_current_step_outputs(resumed.committer, source)
+        assert read_current_step_outputs(pipeline_store(resumed), source)
     assert runner.resolutions == 1
 
 
@@ -301,7 +315,7 @@ def test_resume_appends_after_failure_and_preserves_run_failure(tmp_path: Path) 
         failed = pipeline.run(
             DynamicCurator,
             params={"fail": True},
-            step_runner=NativePipelineRunner(pipeline.committer),
+            step_runner=NativePipelineRunner(pipeline_store(pipeline)),
         )
         assert failed.status == StepStatus.FAILED
     original = _steps(pipeline)
@@ -310,7 +324,7 @@ def test_resume_appends_after_failure_and_preserves_run_failure(tmp_path: Path) 
         succeeded = resumed.run(
             Transform,
             inputs={"structure": [structure(0)]},
-            step_runner=NativePipelineRunner(resumed.committer),
+            step_runner=NativePipelineRunner(pipeline_store(resumed)),
         )
         assert succeeded.step_number == 1
         assert succeeded.status == StepStatus.SUCCEEDED

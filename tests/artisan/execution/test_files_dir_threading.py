@@ -7,9 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from artisan.execution.invocation import InvocationPaths, prepare_invocation
-from artisan.operations.examples.file_generator import FileGenerator
-from artisan.schemas.specs.input_models import ExecuteInput, FrozenInputContext
+from artisan.execution.invocation import InvocationPaths, _prepare_execute_calls
+from artisan.schemas.specs.input_models import ExecuteInput
 
 
 class TestExecuteInputFilesDir:
@@ -35,20 +34,14 @@ def test_file_directory_is_explicit_and_isolated_per_slot(
     tmp_path: Path, enabled: bool
 ) -> None:
     paths = InvocationPaths.create(tmp_path, files_enabled=enabled)
-    prepared = prepare_invocation(
-        FileGenerator(),
-        FrozenInputContext("files", {}),
-        paths,
-        batch_size=2,
-        materialization_references={},
-    )
-    assert len(prepared.execute_inputs) == 2
+    calls = _prepare_execute_calls({}, paths, 2, per_artifact=True, metadata={})
+    assert len(calls) == 2
     if enabled:
         expected = [
             str(tmp_path / "files_outputs" / f"artifact_{index}") for index in range(2)
         ]
-        assert [item.files_dir for item in prepared.execute_inputs] == expected
+        assert [item.files_dir for item in calls] == expected
         assert all(Path(path).is_dir() for path in expected)
     else:
-        assert [item.files_dir for item in prepared.execute_inputs] == [None, None]
+        assert [item.files_dir for item in calls] == [None, None]
         assert not (tmp_path / "files_outputs").exists()

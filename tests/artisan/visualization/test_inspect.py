@@ -65,7 +65,7 @@ def test_public_failures_preserve_whole_partial_reuse_and_global_original_identi
     source, admission, receipts = prepare_scientific(committer, case, count=3)
     committer.accept(receipts[0])
     failed = DeliveryIdentity.new(admission.assignments[1].attempt)
-    source.finish(
+    source.publish_step_result(
         admission.step_run_id,
         failures={
             1: StepUnitFailure(error="scientific failure", failed_delivery=failed),
