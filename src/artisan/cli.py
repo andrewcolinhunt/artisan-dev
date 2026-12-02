@@ -66,10 +66,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     run = op_sub.add_parser(
         "run",
-        help=(
-            "Run an execute_as_tool op's Python body (the framework-generated "
-            "command behind such ops)"
-        ),
+        help="Run execute_function() for an operation with run_function_as_command=True",
     )
     run.add_argument(
         "target", help="Op class as module:Qualname (e.g. 'mypkg.ops:EmbedSequences')"
@@ -551,7 +548,7 @@ def _file_shaped(inputs: dict[str, Any]) -> dict[str, list[str]]:
         else:
             msg = (
                 f"input {role!r} is {type(value).__name__}, not a file path — "
-                "execute_as_tool ops receive role -> path(s); scalars belong "
+                "run_function_as_command ops receive role -> path(s); scalars belong "
                 "in Params"
             )
             raise ValueError(msg)
@@ -582,7 +579,7 @@ def _op_run(args: argparse.Namespace) -> int:
 
 
 def _op_run_managed(args: argparse.Namespace) -> int:
-    """Run an execute_as_tool op's function through the command adapter.
+    """Run execute_function() through the command adapter.
 
     Resolves the class by ``module:Qualname`` (no registry discovery),
     rebuilds the op from the params JSON, and calls the Python body
@@ -639,7 +636,7 @@ def _op_run_managed(args: argparse.Namespace) -> int:
         sys.stderr.write(
             redact_values(
                 f"{op_cls.__name__}.execute_function returned "
-                f"{type(result).__name__} — execute_as_tool ops must write files "
+                f"{type(result).__name__} — run_function_as_command ops must write files "
                 "to execute_dir and return None\n",
                 attachment_sensitive_values(),
             )

@@ -68,7 +68,7 @@ class NestedCommands(CommandLoop):
 
 class AdaptedNative(DataTransformer):
     name = "environment_selection_adapter"
-    execute_as_tool = True
+    run_function_as_command = True
     environment: Environment = TOOL
 
 

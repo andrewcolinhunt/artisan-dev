@@ -101,13 +101,13 @@ that command in its prepared environment inside the selected worker's host or
 container. `Environment.from_pixi(...)` supplies software independently of the
 runner that places the worker.
 
-An operation with `execute_as_tool=True` runs its Python body in a managed
+An operation with `run_function_as_command=True` runs its Python body in a managed
 subprocess in the selected environment. Artisan supplies the command
 (`artisan op run <module:Qualname>`). Use prepared file inputs and collect
 output files in postprocess.
 
 See [Writing Creator Operations — Python body as a
-command](../how-to-guides/writing-creator-operations.md#execute-as-tool) and
+command](../how-to-guides/writing-creator-operations.md#run-function-as-command) and
 [Op Container Images](../how-to-guides/op-container-images.md) for the
 preparation mechanics.
 

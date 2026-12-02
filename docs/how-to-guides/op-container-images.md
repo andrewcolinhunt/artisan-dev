@@ -8,7 +8,7 @@ select Docker or Apptainer on the runner. The complete preparation example is in
 ## Choose what belongs in the tool image
 
 A command environment contains its executable, dependencies, and activation
-settings. A Python operation using `execute_as_tool=True` also needs Artisan and
+settings. A Python operation using `run_function_as_command=True` also needs Artisan and
 its own application package. Preprocess and postprocess dependencies belong in
 the worker environment. Include application resources in their installed packages
 or declare additional project assets in the Pixi manifest.

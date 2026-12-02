@@ -392,7 +392,9 @@ def test_replay_restores_root_batch_and_grouping_without_replacing_nested_defaul
     assert changed.plan.calls[0].plan.recipe.policy.artifacts_per_unit == 2
 
 
-@pytest.mark.parametrize("changed_field", ["per_artifact_dispatch", "execute_as_tool"])
+@pytest.mark.parametrize(
+    "changed_field", ["per_artifact_dispatch", "run_function_as_command"]
+)
 def test_changed_root_execution_requires_explicit_replay_selection(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -400,7 +402,9 @@ def test_changed_root_execution_requires_explicit_replay_selection(
 ) -> None:
     plan = compile_definition(Increment, batch_strategy={"artifacts_per_unit": 3})
     reader, receipt, admission = _accept_plan(tmp_path, plan)
-    monkeypatch.setattr(Increment, changed_field, changed_field == "execute_as_tool")
+    monkeypatch.setattr(
+        Increment, changed_field, changed_field == "run_function_as_command"
+    )
     options = {
         "registered_definitions": _registered(Increment),
         "runtime_replacements": {},
