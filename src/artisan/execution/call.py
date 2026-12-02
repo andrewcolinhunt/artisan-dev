@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
-from threading import Lock
+from threading import RLock
 from uuid import uuid4
 
 from fsspec import AbstractFileSystem
@@ -23,14 +23,20 @@ from artisan.execution.external_access import freeze_external_files
 from artisan.execution.inputs.local_context import capture_local_context
 from artisan.execution.invocation import InvocationPaths, invoke_operation
 from artisan.execution.local_execution import execute_local_call, local_inputs
+from artisan.execution.recording.commands import operation_command_scope
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.external_descriptor import PreparedExternalFiles
 from artisan.schemas.execution.curator_result import ArtifactResult
 from artisan.schemas.specs.input_models import FrozenInputContext
-from artisan.utils.command_supervisor import has_command_scope, managed_invocation
+from artisan.utils.command_supervisor import (
+    check_command_scope,
+    has_command_scope,
+    managed_invocation,
+    observe_command_cleanup,
+)
 
-_call_lock = Lock()
+_call_lock = RLock()
 
 
 def run_operation(
@@ -50,6 +56,9 @@ def run_operation(
     software and managed subprocesses. This call neither publishes results nor
     installs environments, and retains no history between calls.
 
+    An operation may call this function synchronously on the same thread.
+    Each call has its own input occurrences and runtime artifact locators.
+
     Args:
         definition: Creator operation or static composite class.
         inputs: Finalized artifacts in ordered role streams. Omitted roles use
@@ -68,13 +77,11 @@ def run_operation(
         Finalized outputs, explicit lineage, and retained reference support.
 
     Raises:
-        RuntimeError: If another call is active in this process, including recursion.
+        RuntimeError: If a call on another thread is active in the process.
         ValueError: If required inputs, context, paths, or software are unavailable.
+        CommandOwnershipError: If managed command cleanup cannot be confirmed.
     """
-    if not _call_lock.acquire(blocking=False):
-        msg = "Operation calls must be sequential and nonrecursive"
-        raise RuntimeError(msg)
-    try:
+    with _operation_call():
         scope = current_call_scope()
         plan = None
         adapter_factory = None
@@ -117,7 +124,20 @@ def run_operation(
             external_files=external_files,
             adapter_factory=adapter_factory,
             step_number=scope.step_number if scope is not None else None,
+            isolate_inputs=True,
         )
+
+
+@contextmanager
+def _operation_call() -> Iterator[None]:
+    if not _call_lock.acquire(blocking=False):
+        msg = "Operation calls cannot overlap across threads"
+        raise RuntimeError(msg)
+    try:
+        with observe_command_cleanup():
+            check_command_scope()
+            yield
+            check_command_scope()
     finally:
         _call_lock.release()
 
@@ -139,7 +159,7 @@ def _invoke_creator_partition(
         if has_command_scope() or operation.is_command_op()
         else nullcontext()
     )
-    with scope:
+    with operation_command_scope(operation), scope:
         paths = (
             InvocationPaths.create(root / uuid4().hex)
             if root is not None
