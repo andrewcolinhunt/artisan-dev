@@ -43,7 +43,7 @@
         "dev",
         "python",
         "-c",
-        "import sys; from pathlib import Path; from artisan.execution.environments.native import _prepare_builder, native_platform; target = _prepare_builder(Path(sys.argv[1]), native_platform()); Path(sys.argv[2]).write_text(target.model_dump_json(indent=2) + \"\\n\")",
+        "import sys; from pathlib import Path; from artisan.execution.environments._wheel_builder import prepare_wheel_builder; from artisan.execution.environments.pixi import native_platform; target = prepare_wheel_builder(Path(sys.argv[1]), native_platform()); Path(sys.argv[2]).write_text(target.model_dump_json(indent=2) + \"\\n\")",
         "${OWNED}/cache",
         "${OWNED}/builder.json"
       ]

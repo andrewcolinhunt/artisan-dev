@@ -19,6 +19,7 @@ from artisan.execution.curator_worker import (
     PreparedCuratorSoftware,
     execute_admitted_curator,
 )
+from artisan.execution.environments._wheel_builder import wheel_builder_digest
 from artisan.execution.environments.command_witness import (
     prepare_command_witness,
     verify_command_witness,
@@ -30,7 +31,6 @@ from artisan.execution.environments.container_source import (
     verify_container_source,
     write_container_payload,
 )
-from artisan.execution.environments.native import wheel_builder_digest
 from artisan.execution.environments.native_gpu import (
     capture_native_gpu,
     verify_native_gpu_loader,

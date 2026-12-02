@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from artisan.execution.environments import container_source, native
+from artisan.execution.environments import _wheel_builder, container_source, native
 from artisan.execution.environments.local_packages import (
     LocalPackageSelection,
     select_local_package,
@@ -20,7 +20,6 @@ from artisan.execution.environments.native import (
     _workspace,
     lookup_native_environment,
     prepare_native_environment,
-    wheel_builder_digest,
 )
 from artisan.execution.environments.native_target import verify_native_environment
 from artisan.execution.environments.source import (
@@ -29,6 +28,7 @@ from artisan.execution.environments.source import (
     read_environment_inputs,
 )
 from artisan.execution.environments.source_membership import source_membership
+from artisan.orchestration.runner_api import wheel_builder_digest
 from artisan.schemas.execution.prepared_environment import (
     NATIVE_PENDING_FILENAME,
     DerivedWheel,
@@ -250,11 +250,11 @@ def test_lookup_rejects_changed_builder_without_invalidating_admitted_target(
         backend = tmp_path / "changed_backend.py"
         backend.write_text("# changed wheel builder\n")
         monkeypatch.setattr(
-            "artisan.execution.environments.native.BACKEND_SCRIPT", backend
+            "artisan.execution.environments._wheel_builder.BACKEND_SCRIPT", backend
         )
     else:
         monkeypatch.setattr(
-            "artisan.execution.environments.native.HATCH_VERSION", "1.31.1"
+            "artisan.execution.environments._wheel_builder.HATCH_VERSION", "1.31.1"
         )
     assert _workspace(cache_root, target.source, target.platform) != target.workspace
     with (
@@ -287,20 +287,20 @@ def test_explicit_prepare_reuses_local_source_then_prepares_changed_builder(
         patch("artisan.execution.environments.native.pixi_version"),
         patch("artisan.execution.environments.native._validate_manifest"),
         patch(
-            "artisan.execution.environments.native._prepare_builder",
+            "artisan.execution.environments._wheel_builder.prepare_wheel_builder",
             return_value=Mock(),
         ),
-        patch(
-            "artisan.execution.environments.native.native_executable",
-            return_value=Path("/unused/python"),
+        patch.object(native, "native_executable", return_value=Path("/unused/python")),
+        patch.object(
+            _wheel_builder, "native_executable", return_value=Path("/unused/python")
         ),
         patch(
-            "artisan.execution.environments.native.select_local_package",
+            "artisan.execution.environments._wheel_builder.select_local_package",
             return_value=selected,
         ),
-        patch("artisan.execution.environments.native._build_wheels") as build,
+        patch("artisan.execution.environments._wheel_builder.build_wheels") as build,
         patch(
-            "artisan.execution.environments.native._install_locked", side_effect=install
+            "artisan.execution.environments.native.install_locked", side_effect=install
         ) as installer,
         patch(
             "artisan.execution.environments.native._install_wheels"
@@ -314,7 +314,7 @@ def test_explicit_prepare_reuses_local_source_then_prepares_changed_builder(
         backend = tmp_path / "changed_backend.py"
         backend.write_text("# changed wheel builder\n")
         monkeypatch.setattr(
-            "artisan.execution.environments.native.BACKEND_SCRIPT", backend
+            "artisan.execution.environments._wheel_builder.BACKEND_SCRIPT", backend
         )
         changed_wheel = wheel.model_copy(
             update={"builder_digest": wheel_builder_digest("linux-64")}
@@ -366,13 +366,16 @@ def test_native_and_container_preparation_bind_same_source_and_wheels(
     pixi = tmp_path / "pixi-executable"
     pixi.write_bytes(b"fixture pixi")
     monkeypatch.setattr(native, "pixi_version", Mock())
-    monkeypatch.setattr(native, "_prepare_builder", builder)
-    monkeypatch.setattr(native, "select_local_package", select)
+    monkeypatch.setattr(_wheel_builder, "prepare_wheel_builder", builder)
+    monkeypatch.setattr(_wheel_builder, "select_local_package", select)
     monkeypatch.setattr(native, "native_executable", Mock(return_value=Path("/python")))
-    monkeypatch.setattr(native, "backend_command", build_wheel)
-    monkeypatch.setattr(native, "verify_wheel_metadata", Mock())
+    monkeypatch.setattr(
+        _wheel_builder, "native_executable", Mock(return_value=Path("/python"))
+    )
+    monkeypatch.setattr(_wheel_builder, "backend_command", build_wheel)
+    monkeypatch.setattr(_wheel_builder, "verify_wheel_metadata", Mock())
     monkeypatch.setattr(native, "_validate_manifest", Mock())
-    monkeypatch.setattr(native, "_install_locked", install)
+    monkeypatch.setattr(native, "install_locked", install)
     monkeypatch.setattr(native, "_install_wheels", Mock())
     monkeypatch.setattr(native, "verify_wheel_installation", Mock())
     monkeypatch.setattr(container_source, "native_platform", native.native_platform)

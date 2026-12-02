@@ -9,18 +9,17 @@ from unittest.mock import patch
 import pytest
 
 from artisan.execution.environments.native import (
-    _install_locked,
-    _pixi,
     lookup_native_environment,
     prepare_native_environment,
 )
 from artisan.execution.environments.native_target import verify_native_environment
+from artisan.execution.environments.pixi import install_locked, run_pixi
 from artisan.schemas.operation_config.environment import Environment
 
 
 @pytest.mark.parametrize("offline", [None, "true", "false"])
 @pytest.mark.parametrize("command", ["lock", "install"])
-def test_native_pixi_preserves_offline_policy(
+def test_pixi_preserves_offline_policy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline: str | None, command: str
 ) -> None:
     monkeypatch.delenv("PIXI_OFFLINE", raising=False)
@@ -32,14 +31,14 @@ def test_native_pixi_preserves_offline_policy(
     manifest = tmp_path / "pixi.toml"
     with (
         patch(
-            "artisan.execution.environments.native.pixi_executable", return_value="pixi"
+            "artisan.execution.environments.pixi.pixi_executable", return_value="pixi"
         ),
-        patch("artisan.execution.environments.native.subprocess.run") as run,
+        patch("artisan.execution.environments.pixi.subprocess.run") as run,
     ):
         if command == "lock":
-            _pixi(["lock", "--no-config"], manifest)
+            run_pixi(["lock", "--no-config"], manifest)
         else:
-            _install_locked(manifest, "default")
+            install_locked(manifest, "default")
     environment = run.call_args.kwargs["env"]
     assert environment.get("PIXI_OFFLINE") == offline
     assert environment["PIXI_CACHE_DIR"] == str(tmp_path / "cache")
@@ -85,7 +84,7 @@ def test_prepare_once_reuses_target_across_declarations_and_preserves_old_cache(
         patch("artisan.execution.environments.native.pixi_version"),
         patch("artisan.execution.environments.native._validate_manifest"),
         patch(
-            "artisan.execution.environments.native._install_locked", side_effect=install
+            "artisan.execution.environments.native.install_locked", side_effect=install
         ) as installer,
     ):
         first = prepare_native_environment(declaration, cache_root=cache)
@@ -115,7 +114,7 @@ def test_bound_target_survives_authored_change_but_next_lookup_requires_preparat
         patch("artisan.execution.environments.native.pixi_version"),
         patch("artisan.execution.environments.native._validate_manifest"),
         patch(
-            "artisan.execution.environments.native._install_locked", side_effect=install
+            "artisan.execution.environments.native.install_locked", side_effect=install
         ),
     ):
         target = prepare_native_environment(declaration, cache_root=tmp_path / "cache")

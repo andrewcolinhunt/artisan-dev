@@ -7,6 +7,7 @@ from pathlib import Path
 
 from artisan.schemas.execution.prepared_environment import (
     NATIVE_BINDING_FILENAME,
+    EnvironmentSource,
     PreparedNativeEnvironment,
 )
 
@@ -55,3 +56,20 @@ def publish_native_environment(target: PreparedNativeEnvironment) -> None:
     temporary = target.workspace / f"{NATIVE_BINDING_FILENAME}.tmp"
     temporary.write_text(target.model_dump_json(indent=2))
     temporary.replace(target.workspace / NATIVE_BINDING_FILENAME)
+
+
+def read_native_binding(
+    workspace: Path, source: EnvironmentSource, selected_platform: str
+) -> PreparedNativeEnvironment:
+    """Read a native completion record bound to the expected preparation inputs."""
+    target = PreparedNativeEnvironment.model_validate_json(
+        (workspace / NATIVE_BINDING_FILENAME).read_bytes()
+    )
+    if (
+        target.workspace != workspace
+        or target.source != source
+        or target.platform != selected_platform
+    ):
+        msg = "Prepared native binding does not match its source or final location"
+        raise ValueError(msg)
+    return target

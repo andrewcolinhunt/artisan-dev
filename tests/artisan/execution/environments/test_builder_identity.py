@@ -12,7 +12,6 @@ from artisan.execution.environments.container_runtime import (
     DockerRuntime,
 )
 from artisan.execution.environments.container_source import ContainerBuildInputs
-from artisan.execution.environments.native import wheel_builder_digest
 from artisan.execution.environments.prepared_oci import (
     _reuse_oci_environment,
     lookup_oci_environment,
@@ -20,6 +19,7 @@ from artisan.execution.environments.prepared_oci import (
 )
 from artisan.execution.environments.prepared_sif import lookup_sif_source_environment
 from artisan.execution.environments.source import CapturedEnvironment
+from artisan.orchestration.runner_api import wheel_builder_digest
 from artisan.schemas.execution.container_environment import (
     PreparedOCIEnvironment,
     PreparedSIFEnvironment,
@@ -91,8 +91,8 @@ def test_container_lookup_rejects_changed_builder_without_builder_cache(
             f"{module}.read_environment_inputs", lambda *a, **k: object()
         )
         monkeypatch.setattr(
-            f"{module}._capture_current_source",
-            lambda *a: CapturedEnvironment(local_oci.native.source, ()),
+            f"{module}.source_matches",
+            lambda *a: True,
         )
         monkeypatch.setattr(f"{module}.verify_{kind}_environment", lambda *a, **k: None)
     declaration = Environment.from_pixi(tmp_path / "pixi.toml")
@@ -122,11 +122,11 @@ def test_container_lookup_rejects_changed_builder_without_builder_cache(
         backend = tmp_path / "backend.py"
         backend.write_text("# changed static build backend\n")
         monkeypatch.setattr(
-            "artisan.execution.environments.native.BACKEND_SCRIPT", backend
+            "artisan.execution.environments._wheel_builder.BACKEND_SCRIPT", backend
         )
     else:
         monkeypatch.setattr(
-            "artisan.execution.environments.native.HATCH_VERSION", "99.0"
+            "artisan.execution.environments._wheel_builder.HATCH_VERSION", "99.0"
         )
     assert (
         _reuse_oci_environment(
@@ -174,7 +174,7 @@ def test_oci_cache_key_includes_same_filename_wheel_bytes(
     monkeypatch.setattr(
         f"{module}.write_container_recipe", lambda *a, **k: local_oci.recipe_sha256
     )
-    monkeypatch.setattr(f"{module}._verify_current_source", lambda *a: None)
+    monkeypatch.setattr(f"{module}.verify_current_source", lambda *a: None)
     monkeypatch.setattr(f"{module}.verify_oci_environment", lambda *a, **k: None)
     monkeypatch.setattr(f"{module}._seal_image_binding", lambda target, **k: target)
     monkeypatch.setattr(DockerRuntime, "identity", lambda _: local_oci.build_runtime)

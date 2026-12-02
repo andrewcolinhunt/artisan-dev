@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from artisan.execution.environments._wheel_builder import wheel_builders_match
 from artisan.execution.environments.container_runtime import DockerRuntime, file_digest
 from artisan.execution.environments.container_source import (
     CONTAINER_WORKSPACE,
@@ -14,14 +15,16 @@ from artisan.execution.environments.container_source import (
     container_recipe_digest,
     write_container_recipe,
 )
-from artisan.execution.environments.native import (
-    _capture_current_source,
-    _verify_current_source,
+from artisan.execution.environments.pixi import (
     native_platform,
-    wheel_builders_match,
+    pixi_executable,
+    pixi_version,
 )
-from artisan.execution.environments.pixi import pixi_executable, pixi_version
 from artisan.execution.environments.source import read_environment_inputs
+from artisan.execution.environments.source_membership import (
+    source_matches,
+    verify_current_source,
+)
 from artisan.schemas.execution.container_environment import (
     ContainerLauncherIdentity,
     PreparedOCIEnvironment,
@@ -123,7 +126,7 @@ def prepare_oci_environment(
             workspace=CONTAINER_WORKSPACE,
             prefix=CONTAINER_WORKSPACE / ".pixi/envs" / inputs.captured.source.name,
         )
-        _verify_current_source(declaration, inputs.captured.source, native_platform())
+        verify_current_source(declaration, inputs.captured.source, native_platform())
         target = PreparedOCIEnvironment(
             native=payload,
             image_id=image,
@@ -154,11 +157,7 @@ def lookup_oci_environment(
             or not wheel_builders_match(target.native)
         ):
             continue
-        try:
-            captured = _capture_current_source(inputs, target.native.source)
-        except (ValueError, FileNotFoundError):
-            continue
-        if captured.source == target.native.source:
+        if source_matches(inputs, target.native.source):
             verify_oci_environment(target, docker=docker)
             matches.append(target)
     if len(matches) != 1:
@@ -189,16 +188,14 @@ def _reuse_oci_environment(
             or target.pixi_sha256 != pixi_digest
         ):
             continue
-        try:
-            source = _capture_current_source(inputs, target.native.source).source
-        except (ValueError, FileNotFoundError):
+        if not source_matches(inputs, target.native.source):
             continue
         recipe = container_recipe_digest(
-            source,
+            target.native.source,
             target.native.wheels,
             base_image=f"artisan-environment-base:{base_image_id.removeprefix('sha256:')}",
         )
-        if source == target.native.source and recipe == target.recipe_sha256:
+        if recipe == target.recipe_sha256:
             verify_oci_environment(target, docker=docker)
             return target
     return None
