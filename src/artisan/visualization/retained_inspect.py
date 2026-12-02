@@ -19,6 +19,7 @@ from artisan.orchestration.engine.retained_execution_query import (
     ExecutionMembership,
     _execution_membership,
 )
+from artisan.orchestration.engine.retained_run_status import read_named_current_step
 from artisan.schemas.execution.command_record import CommandRecording
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.storage.core.execution_source import (
@@ -61,6 +62,16 @@ def retained_failures(
         )
         members = _execution_membership(snapshot, states)
     return _failure_rows(committer, members, original_origins=pipeline_run_id is None)
+
+
+def retained_step_failures(
+    committer: RetainedCommitter, *, pipeline_run_id: str, step_name: str
+) -> pl.DataFrame:
+    """Read failure-log membership from the exact current named attempt."""
+    with committer._read_snapshot() as snapshot:
+        state = read_named_current_step(snapshot, pipeline_run_id, step_name)
+        members = _execution_membership(snapshot, [state]) if state is not None else ()
+        return _failure_rows(committer, members)
 
 
 def _failure_rows(

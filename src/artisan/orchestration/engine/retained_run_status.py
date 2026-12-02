@@ -20,6 +20,7 @@ from artisan.storage.core.step_history import (
     select_current_steps,
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_read import RetainedReadSnapshot
 
 
 def retained_run_status(
@@ -75,12 +76,18 @@ def resolve_retained_step_number(
     """Resolve the first current step with this name in ascending logical order."""
     _require_run(pipeline_run_id)
     with committer._read_snapshot() as snapshot:
-        _, attempts = read_step_history(snapshot)
-        states = select_current_steps(attempts, pipeline_run_id)
-        return next(
-            (state.step_number for state in states if state.step_name == step_name),
-            None,
-        )
+        state = read_named_current_step(snapshot, pipeline_run_id, step_name)
+        return state.step_number if state is not None else None
+
+
+def read_named_current_step(
+    snapshot: RetainedReadSnapshot, pipeline_run_id: str, step_name: str
+) -> StepState | None:
+    """Return the first current attempt with this name from the caller's proof."""
+    _require_run(pipeline_run_id)
+    _, attempts = read_step_history(snapshot)
+    states = select_current_steps(attempts, pipeline_run_id)
+    return next((state for state in states if state.step_name == step_name), None)
 
 
 def list_retained_runs(committer: RetainedCommitter) -> pl.DataFrame:
