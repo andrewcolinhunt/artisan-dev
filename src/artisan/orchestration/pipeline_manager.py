@@ -84,7 +84,7 @@ from artisan.utils.application_modules import (
     resolve_application_modules,
 )
 from artisan.utils.command_supervisor import CommandOwnershipError
-from artisan.utils.logging import _configure_default_logging, _RunLogSession
+from artisan.utils.logging import RunLogSession, configure_default_logging
 from artisan.utils.path import uri_join, uri_parent
 
 type _StepAttempt = CreatorStep | CuratorStep
@@ -108,7 +108,7 @@ class _PipelineSummary(TypedDict):
     overall_success: bool
 
 
-def _close_run_log(session: _RunLogSession) -> None:
+def _close_run_log(session: RunLogSession) -> None:
     with suppress(Exception):
         session.close()
 
@@ -415,9 +415,9 @@ class PipelineManager:
         self._closed = False
         self._summary: _PipelineSummary | None = None
         self._signals = None
-        self._log_session: _RunLogSession | None = None
+        self._log_session: RunLogSession | None = None
         self._log_finalizer: (
-            weakref.finalize[[_RunLogSession], PipelineManager] | None
+            weakref.finalize[[RunLogSession], PipelineManager] | None
         ) = None
         self._pool = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="artisan-pipeline"
@@ -426,9 +426,9 @@ class PipelineManager:
 
     def _configure_logging(self) -> None:
         try:
-            _configure_default_logging()
+            configure_default_logging()
             if self._config.storage.is_local:
-                session = _RunLogSession(
+                session = RunLogSession(
                     uri_join(uri_parent(self._config.delta_root), "logs"),
                     self._config.pipeline_run_id,
                 )
