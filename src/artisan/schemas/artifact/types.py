@@ -7,9 +7,12 @@ are string-compatible enum members: ``ArtifactTypes.CSV == "csv"`` is True.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Iterator
 from enum import StrEnum
-from typing import ClassVar
+from typing import Any, ClassVar
+
+from artisan._registration import register, registration_view
 
 
 class _BuiltinArtifactType(StrEnum):
@@ -21,6 +24,13 @@ class _BuiltinArtifactType(StrEnum):
     CSV = "csv"
 
 
+class _DynamicAttributes(dict[tuple[type, str], str]):
+    def __setitem__(self, key: tuple[type, str], value: str) -> None:
+        namespace, name = key
+        setattr(namespace, name, value)
+        super().__setitem__(key, value)
+
+
 class _ArtifactTypesMeta(type):
     """Metaclass enabling ``in`` checks and iteration on ArtifactTypes."""
 
@@ -28,11 +38,29 @@ class _ArtifactTypesMeta(type):
         """Check if a type key is registered."""
         if not isinstance(item, str):
             return False
-        return item in cls._registry  # type: ignore[attr-defined]
+        return item in registration_view(cls._registry)
 
     def __iter__(cls) -> Iterator[str]:
         """Iterate over all registered type keys."""
-        return iter(cls._registry)  # type: ignore[attr-defined]
+        return iter(registration_view(cls._registry))
+
+    def __getattribute__(cls, name: str) -> Any:
+        if name == name.upper():
+            registered = cls._attributes
+            attributes = registration_view(registered)
+            if attributes is not registered:
+                for owner in cls.__mro__:
+                    key = (owner, name)
+                    if key in attributes and attributes[key] != registered.get(key):
+                        return attributes[key]
+                    if name in vars(owner):
+                        break
+        return super().__getattribute__(name)
+
+    def __dir__(cls) -> list[str]:
+        attributes = registration_view(cls._attributes)
+        names = {name for owner, name in attributes if owner in cls.__mro__}
+        return sorted(set(super().__dir__()) | names)
 
 
 class ArtifactTypes(metaclass=_ArtifactTypesMeta):
@@ -64,6 +92,8 @@ class ArtifactTypes(metaclass=_ArtifactTypesMeta):
         m.value: m.value for m in _BuiltinArtifactType
     }
 
+    _attributes: ClassVar[_DynamicAttributes] = _DynamicAttributes()
+
     @classmethod
     def register(cls, key: str) -> str:
         """Register a type key, returning its existing value when already present.
@@ -78,21 +108,28 @@ class ArtifactTypes(metaclass=_ArtifactTypesMeta):
         Returns:
             The registered type string.
         """
-        if key in cls._registry:
-            return cls._registry[key]
-        cls._registry[key] = key
-        setattr(cls, key.upper(), key)
-        return key
+        caller_module = sys._getframe(1).f_globals.get("__name__")
+        register(caller_module, lambda: cls._register_key(key))
+        return registration_view(cls._registry)[key]
+
+    @classmethod
+    def _register_key(cls, key: str) -> bool:
+        keys = registration_view(cls._registry)
+        if key in keys:
+            return False
+        keys[key] = key
+        registration_view(cls._attributes)[cls, key.upper()] = key
+        return True
 
     @classmethod
     def all(cls) -> list[str]:
         """Return all registered type keys."""
-        return list(cls._registry.keys())
+        return list(registration_view(cls._registry))
 
     @classmethod
     def is_registered(cls, key: str) -> bool:
         """Return True if the given type key is in the registry."""
-        return key in cls._registry
+        return key in registration_view(cls._registry)
 
     @classmethod
     def matches(cls, spec_type: str, concrete_type: str) -> bool:

@@ -36,7 +36,7 @@ def list_operations(
     Returns:
         Sorted list of ``OperationSummary``.
     """
-    summaries = [cls.to_summary() for cls in OperationDefinition._registry.values()]
+    summaries = [cls.to_summary() for cls in OperationDefinition.get_all().values()]
     if kind is not None:
         summaries = [s for s in summaries if s.kind == kind]
     if query is not None:
@@ -87,9 +87,10 @@ def examples(name: str) -> list[OperationExample]:
 
 def _lookup_operation(name: str) -> type[OperationDefinition]:
     """Resolve a registry name or raise the shared agent-facing error."""
-    cls = OperationDefinition._registry.get(name)
+    operations = OperationDefinition.get_all()
+    cls = operations.get(name)
     if cls is None:
-        registered = set(OperationDefinition._registry.keys())
+        registered = set(operations)
         raise ArtisanError(
             code=ErrorCode.UNKNOWN_OPERATION,
             error_type="validation",
