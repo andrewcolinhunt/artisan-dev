@@ -19,6 +19,7 @@ from artisan.orchestration.engine.current_outputs import (
     read_current_step_outputs,
     read_source_run_outputs,
 )
+from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
@@ -197,6 +198,13 @@ def test_source_run_selection_and_hydration_share_captured_steps_version(
     monkeypatch.setattr(
         current_outputs, "read_step_history", remove_terminal_after_capture
     )
+
+    def unexpected_tracker(*args: object, **kwargs: object) -> None:
+        msg = "Ordinary output reads do not need a mutation tracker"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(RetainedStepTracker, "__init__", unexpected_tracker)
+    assert read_current_step_outputs(committer, admission.step_run_id) == expected
     (selected,) = read_source_run_outputs(
         committer, pipeline_run_id="synthetic-pipeline", step_number=7
     )
