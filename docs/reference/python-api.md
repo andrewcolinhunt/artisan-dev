@@ -19,6 +19,7 @@ signature and docstring for arguments, defaults, return values, and exceptions.
 | Invoke creators and composites inside an existing process | `artisan.execution` | `run_operation`, `Executor` |
 | Select creator calls at preparation and submission | `artisan.execution` | `CalledOperation`, `run_operation(selection_key=...)` |
 | Retain generated external files | `artisan.schemas` | `ExecuteInput`, `PostprocessInput`, `FileRefArtifact` |
+| Prepare and verify an existing external file installation | `artisan.storage.external_access` | `prepare_external_files`, `expected_receipt_digest`, `verify_prepared_external_files` |
 | Load trusted application definitions | `artisan.orchestration`, `artisan.registry` | `PipelineManager.create(application_modules=...)`, `bootstrap_applications` |
 | Resolve typed configuration dependencies | `artisan.schemas` | `InputSpec.resolve_references`, `PreprocessInput.referenced_artifacts`, `ArtifactResult.referenced_artifacts` |
 | Run a command inside an operation | `artisan.utils` | `run_command`, `format_args` |

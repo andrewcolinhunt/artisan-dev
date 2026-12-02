@@ -176,26 +176,24 @@ inside one worker per unit, under the outer persistence boundary.
 
 ### Creator operations: the sandbox lifecycle
 
-Each creator execution gets an isolated sandbox on disk:
+Each creator invocation in a pipeline gets its own sandbox in the worker's
+scratch directory. Operation code receives paths to these locations:
 
 ```
-{working_root}/{N}_{op_name}/{ab}/{cd}/{execution_run_id}/
+<invocation sandbox>/
     materialized_inputs/    # Input artifacts written to disk
     preprocess/             # Preprocess working directory
     execute/                # Execute output directory
     postprocess/            # Postprocess working directory
+    files_outputs/          # Files the operation can return for retention
     tool_output.log         # Captured tool stdout/stderr
 ```
-
-The `{ab}/{cd}` directories (first four characters of the run ID, split into
-two levels) distribute sandboxes across the filesystem, avoiding inode
-contention on HPC shared filesystems.
 
 The framework runs the [three-phase creator lifecycle](operations-model.md#the-creator-lifecycle)
 within this sandbox, with two additional runtime steps:
 
-**Materialize inputs** (before preprocess). Artifact content is written to disk
-in the `materialized_inputs/` directory. Config artifacts are materialized last
+**Materialize inputs** (before preprocess). Inputs that request local files are
+materialized in the `materialized_inputs/` directory. Config artifacts are materialized last
 because they may contain `$artifact` references that resolve to paths of other
 materialized artifacts. Operations can request format conversion at this stage
 (e.g., materializing with a different file extension) via the `materialize_as`
@@ -213,8 +211,8 @@ each draft's registered type, canonical content, and semantic metadata. It then
 protects durable fields and saves an identity snapshot for later integrity
 checks.
 
-After normal completion, the sandbox is cleaned up unless `preserve_working`
-is set. Failed uploads and uncertain command cleanup retain it for diagnosis.
+The executor removes its scratch files after confirmed cleanup, including after
+an operation error. Set `preserve_working=True` to keep them for diagnosis.
 
 ### Curator operations: the lightweight path
 
@@ -381,8 +379,7 @@ An error's phase determines where Artisan records it:
 |-------|-------------|-----------------|
 | API-shape validation | Raised immediately in `submit()` | Nothing dispatched, no attempt accepted |
 | Operational preparation after acceptance | Attempt becomes `failed` | Fresh attempt ID + error |
-| Execute phase (worker) | Caught, failure staged | Input edges + failure record in staging |
-| Postprocess/lineage (worker) | Caught, failure staged | Same as execute failure |
+| Creator execution or postprocessing | The worker reports the unit failure after confirming cleanup | Diagnostic for the failed call and any recorded phase or command evidence |
 | Dispatch infrastructure | Caught in step executor | Failed step + single `error` diagnostic |
 | Commit (orchestrator) | Attempt becomes `failed` | Error plus any physical records already written |
 | Curator worker fails before sealing a result | Attempt becomes `failed` | Step-level diagnostic. Available worker logs or incomplete staging may remain. |

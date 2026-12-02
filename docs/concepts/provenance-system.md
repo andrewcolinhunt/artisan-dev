@@ -319,12 +319,14 @@ including ancestry projected across discarded composite intermediates. A
 run-scoped graph shows a separate participation node at each logical step
 that reused an execution.
 
-Both graphs use left-to-right layout with strict column ordering
-(execution column -> data column -> next execution column) to maintain
-readability. Backward edges (such as passthrough artifacts consumed by a later
-step) are rendered as dashed lines to avoid breaking the layout.
+Both graphs lay out execution and data columns from left to right. The micro
+graph uses dashed edges for connections that would otherwise pull nodes out of
+their assigned columns, such as passthrough outputs that point to an earlier
+artifact.
 
-In Jupyter, a stepper widget adds each step to the micro graph as you navigate.
+In Jupyter, the stepper captures one store view and renders cumulative micro
+graphs by origin step. See [Visualize a selected run](../how-to-guides/inspecting-provenance.md#visualize-a-selected-run)
+for graphs scoped to a run in a shared store.
 
 ---
 

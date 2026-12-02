@@ -54,9 +54,21 @@ class TransformAndScore(CompositeDefinition):
         ctx.output("metrics", scored.output("metrics"))
 ```
 
-`ctx.call` declares wiring. It does not execute anything during `compose`.
-`ctx.output` selects the public outputs. Leave `derives_from` unset on the
-composite's `OutputSpec`s because Artisan projects lineage from the children.
+(composite-wiring-methods)=
+### Wiring methods
+
+Artisan supplies `ctx` when it compiles the composite. The four methods in
+`compose()` describe how data will flow when a worker runs the plan.
+
+| Call in the example | What it declares |
+| --- | --- |
+| `ctx.input("dataset")` | A reference to the composite's incoming dataset. |
+| `ctx.call(DataTransformer, ...)` | A creator or nested composite call. The returned handle, `transformed`, gives access to its output roles. |
+| `transformed.output("dataset")` | A reference to the transform's dataset output. The example feeds it to the scorer and also exports it. |
+| `ctx.output("metrics", scored.output("metrics"))` | Binds the composite's public metrics role to the scorer's output. Pass a sequence of references to concatenate streams in order. |
+
+Leave `derives_from` unset on the composite's `OutputSpec`s because Artisan
+projects lineage from the children.
 
 ## Run the composite in a pipeline
 
@@ -144,6 +156,7 @@ with an input named `weights` can use different defaults. To give both the same
 parent input, explicitly wire `ctx.input("weights")` into both calls. A matching
 name alone does not connect them.
 
+(declare-step-defaults)=
 ## Declare step defaults
 
 A composite can declare `runner_resources`, `batch_strategy`, and `group_by`

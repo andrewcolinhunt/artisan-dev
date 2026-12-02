@@ -61,8 +61,9 @@ and reader that uses it must load the definition; see
 ## Step runner
 
 An execution component that places scientific or curator workers and owns their
-transport and process resources. Core supplies `LocalRunner`; external packages
-supply runners such as `SlurmRunner` and `SlurmIntraRunner` from `artisan-submitit`.
+transport and process resources. Artisan includes `LocalRunner` and the optional
+`artisan.modal.ModalRunner`. The separate `artisan-submitit` package supplies
+`SlurmRunner` and `SlurmIntraRunner`.
 Providers implement software resolution and worker launch using the contracts
 exported by `artisan.orchestration.runner_api`. Unit result handles and the shared
 worker's ownership state distinguish result delivery from confirmed closure.
@@ -219,8 +220,8 @@ as the `batch_strategy` attribute on an [OperationDefinition](#glossary-operatio
 (glossary-execution-context)=
 ## ExecutionContext
 
-A frozen dataclass carrying one execution's identities, worker and step details,
-store reference, and working paths. Artisan creates it at execution start.
+A frozen dataclass carrying an execution's identities, worker and step details,
+store reference, and staging location.
 
 ---
 
@@ -261,7 +262,8 @@ Controls how the framework handles individual execution failures within a step.
 `CONTINUE` (default) logs failures and commits successful items, reporting
 failure counts in [StepResult](#glossary-step-result). `FAIL_FAST` makes an
 observed failure return a failed step result with no downstream outputs. The
-failed execution and finished sibling work remain persisted for audit.
+failure diagnostic and any previously accepted sibling results remain available
+for inspection.
 
 ---
 
@@ -312,9 +314,10 @@ See [Explicit lineage](../concepts/provenance-system.md#explicit-lineage).
 (glossary-logical-commit)=
 ## Logical commit
 
-An immutable plan that coordinates a batch of effects across Delta tables. A
-normal step commit includes its terminal result snapshot; a recovery batch
-retains the source step's existing outcome. Each physical table write is atomic.
+An immutable plan that coordinates a batch of effects across Delta tables.
+A creator unit can have its own completed commit while sibling units are still
+running. A separate terminal plan records the step outcome and its selected
+results. Each physical table write is atomic.
 The writer verifies the effects before recording completion, and supported
 Artisan readers use that record for visibility. Raw Delta reads can include
 incomplete writes. See [Commit ordering](../concepts/storage-and-delta-lake.md#commit-ordering).
@@ -456,12 +459,10 @@ inspection. Interrupted work may also leave directories behind; see
 (glossary-staging)=
 ## Staging
 
-The intermediate write area where workers write Parquet files instead of
-committing directly to Delta Lake. This avoids transaction conflicts on shared
-filesystems. After all workers in a step complete, the orchestrator commits
-staged files and the terminal step snapshot through a
-[logical commit](#glossary-logical-commit). The controller verifies the
-worker's sealed staging inventory before accepting the result.
+The area where workers write result files and seal an inventory for the
+controller to verify. The controller commits each accepted creator unit and,
+once the unit outcomes are known, publishes the step's output selection. See
+[logical commit](#glossary-logical-commit).
 
 ---
 

@@ -17,8 +17,8 @@ Before writing a custom curator, check whether a
 This example implements a merge to show the curator contract. For ordinary
 pipeline merging, use the built-in `Merge` operation.
 
-Put custom curator definitions in an installed, importable application package
-before submitting them to a pipeline worker.
+Put custom curator definitions in an installed application module such as
+`example_ops.curators` before submitting them to a pipeline worker.
 
 ```python
 from __future__ import annotations
@@ -210,10 +210,10 @@ reference a dynamic role; asynchronous handles expose the declared contract.
 Curators with declared outputs retain those
 descriptors, including optional roles with no artifacts.
 
-Operation-authored metadata on all three result models
-are available at the top level of `StepResult.metadata`. They survive cache reuse
-and pipeline reopening. Reserve `timings`, `skip_reason`, `status`, `cancelled`,
-and `skipped` for the framework; returning any of those keys fails the execution.
+Metadata from any of the three result models is available at the top level of
+`StepResult.metadata` after cache reuse and pipeline reopening. Returning a
+framework-owned key fails execution. Reserved keys include `timings`,
+`skip_reason`, `status`, `cancelled`, and `skipped`.
 Step timings describe the current attempt, while execution timings remain on the
 execution record.
 
@@ -302,7 +302,8 @@ The following classes use the imports from the `SimpleMerge` example.
 
 ### Pattern A: Filter (passthrough)
 
-Return the IDs of artifacts whose `original_name` matches a pattern:
+Select artifacts whose `original_name` contains a substring. Return matching
+IDs in input order, preserving repeated occurrences.
 
 ```python
 from enum import StrEnum, auto
@@ -347,11 +348,14 @@ class NameFilter(OperationDefinition):
         pt_df = inputs.get("passthrough", pl.DataFrame({"artifact_id": []}))
         ids = pt_df["artifact_id"].to_list()
 
-        # Load artifacts from the store and filter by name
         artifacts = artifact_store.get_artifacts_by_type(ids, ArtifactTypes.CSV)
+        matching_ids = {
+            artifact_id
+            for artifact_id, artifact in artifacts.items()
+            if artifact.original_name and self.params.contains in artifact.original_name
+        }
         passed = [
-            aid for aid, art in artifacts.items()
-            if art.original_name and self.params.contains in art.original_name
+            artifact_id for artifact_id in ids if artifact_id in matching_ids
         ]
 
         return PassthroughResult(
@@ -616,6 +620,8 @@ from unittest.mock import Mock
 
 import polars as pl
 
+from example_ops.curators import TaggedMerge
+
 
 def test_merge_combines_streams():
     """Test that merge combines artifact IDs from multiple streams."""
@@ -656,27 +662,39 @@ etc.).
 
 ## Verify
 
-Confirm your operation works end-to-end in a minimal pipeline:
+Run `SimpleMerge` from your installed application package in a temporary store.
+The curated step should report five accepted outputs from its two input streams.
 
 ```python
-from artisan.operations.examples import DataGenerator
-from artisan.orchestration import PipelineManager
-from artisan.orchestration import StepStatus
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-pipeline = PipelineManager.create(
-    name="test", delta_root="test/delta", staging_root="test/staging",
-)
-output = pipeline.output
-pipeline.run(definition=DataGenerator, name="gen_a", params={"count": 3, "seed": 42})
-pipeline.run(definition=DataGenerator, name="gen_b", params={"count": 2, "seed": 43})
-step = pipeline.run(
-    definition=SimpleMerge,
-    name="merge",
-    inputs=[output("gen_a", "datasets"), output("gen_b", "datasets")],
-)
-assert step.status is StepStatus.SUCCEEDED
-assert step.output_roles == {"merged"}
-assert pipeline.finalize()["overall_success"]
+from artisan.operations.examples import DataGenerator
+from artisan.orchestration import PipelineManager, StepStatus
+from artisan.visualization import inspect_step
+from example_ops.curators import SimpleMerge
+
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    with PipelineManager.create(
+        name="test_simple_merge",
+        delta_root=str(root / "delta"),
+        staging_root=str(root / "staging"),
+    ) as pipeline:
+        first = pipeline.run(DataGenerator, params={"count": 3, "seed": 42})
+        second = pipeline.run(DataGenerator, params={"count": 2, "seed": 43})
+        step = pipeline.run(
+            SimpleMerge,
+            inputs=[first.output("datasets"), second.output("datasets")],
+        )
+        assert step.status is StepStatus.SUCCEEDED, step.error
+        assert step.output_roles == {"merged"}
+        outputs = inspect_step(
+            str(root / "delta"),
+            step.step_number,
+            pipeline_run_id=pipeline.config.pipeline_run_id,
+        )
+        assert outputs.height == 5
 ```
 
 ---

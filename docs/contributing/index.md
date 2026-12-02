@@ -2,6 +2,8 @@
 
 Conventions for changing Artisan and writing extensions.
 
+- **[Contributor Tasks](contributor-tasks.md)** -- Choose a Pixi task for
+  testing, formatting, building documentation, or publishing a release
 - **[Writing Documentation](writing-docs.md)** -- Page purpose, maintainability,
   examples, and verification
 - **[Coding Conventions](coding-conventions.md)** -- Code style, naming,
