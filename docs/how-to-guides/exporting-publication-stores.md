@@ -70,9 +70,11 @@ published locators and cannot fall back to files elsewhere on the host.
 
 ## Choose what to omit
 
-`redact` contains explicit, case-sensitive substrings. They are omitted only from
-classified operational fields, including supported diagnostic observations and
-raw input locators. Scientific identity, software identity, exact occurrence
+Pass `redact` a sequence of nonempty, case-sensitive substrings, such as
+`("/private/root",)`. The exporter validates the sequence before capturing source
+run history or writing the destination. It applies redactions only to classified
+operational fields, including supported diagnostic observations and raw input
+locators. Scientific identity, software identity, exact occurrence
 membership, and declared lineage remain protected. File locators point to
 verified copies inside the bundle.
 

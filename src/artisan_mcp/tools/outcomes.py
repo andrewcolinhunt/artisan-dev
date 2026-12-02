@@ -48,7 +48,8 @@ def register(mcp: FastMCP) -> None:
         Execution status and criterion results remain separate. The summary
         covers every selected observation; observations pages preserve exact
         values and artifact references. Missing measurements are incomplete,
-        and empty or unavailable populations are unassessed. Follow returned
+        and empty or unavailable populations are unassessed. A name alone selects
+        the highest current position with that name. Follow returned
         arguments with the exact step_run_id when paging. A failed criterion
         is successful inspection, while invalid selectors are query errors.
         """

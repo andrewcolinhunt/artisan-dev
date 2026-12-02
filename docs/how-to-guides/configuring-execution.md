@@ -69,6 +69,12 @@ require trusted configuration again: stored module names cannot authorize
 imports. Missing registrations are configuration errors; install and load the
 required definitions before trying to repair a store.
 
+If registration reports `RETRY_LATER`, retry after the other application
+import finishes. If an import failed or Artisan reports that registrations
+were rolled back, fix the import problem and restart the interpreter before
+retrying. A dependency can remain imported after its registrations were rolled
+back.
+
 ## Choose a step runner
 
 The built-in default is `LocalRunner()`, which uses the current Python

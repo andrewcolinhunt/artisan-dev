@@ -93,14 +93,14 @@ DEFINITIONS = (
     ),
     InspectionDefinition(
         "get_step_result",
-        "Inspect a named step's accepted output references.",
+        "Inspect accepted output references at the highest current position with this name.",
         requests.StepResultRequest,
         ArtifactPage,
-        lambda **kwargs: artifacts.artifact_payload(**kwargs),
+        lambda **kwargs: artifacts.named_step_artifact_payload(**kwargs),
     ),
     InspectionDefinition(
         "get_step_logs",
-        "Read a bounded excerpt of a step's failure logs.",
+        "Read bounded failure logs at the highest current position with this name.",
         requests.StepLogsRequest,
         models.LogsResponse,
         lambda **kwargs: logs.logs_payload(**kwargs),

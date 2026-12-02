@@ -16,11 +16,11 @@ from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.core.step_history import (
     latest_steps_by_position,
+    read_named_current_step,
     read_step_history,
     select_current_steps,
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_read import RetainedReadSnapshot
 
 
 def retained_run_status(
@@ -73,21 +73,11 @@ def retained_run_status(
 def resolve_retained_step_number(
     committer: RetainedCommitter, pipeline_run_id: str, step_name: str
 ) -> int | None:
-    """Resolve the first current step with this name in ascending logical order."""
+    """Resolve the highest current position with this name."""
     _require_run(pipeline_run_id)
     with committer._read_snapshot() as snapshot:
         state = read_named_current_step(snapshot, pipeline_run_id, step_name)
         return state.step_number if state is not None else None
-
-
-def read_named_current_step(
-    snapshot: RetainedReadSnapshot, pipeline_run_id: str, step_name: str
-) -> StepState | None:
-    """Return the first current attempt with this name from the caller's proof."""
-    _require_run(pipeline_run_id)
-    _, attempts = read_step_history(snapshot)
-    states = select_current_steps(attempts, pipeline_run_id)
-    return next((state for state in states if state.step_name == step_name), None)
 
 
 def list_retained_runs(committer: RetainedCommitter) -> pl.DataFrame:

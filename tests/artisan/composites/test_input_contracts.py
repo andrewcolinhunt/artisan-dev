@@ -82,7 +82,7 @@ def test_root_overrides_preserve_declared_sharing() -> None:
     assert plan.recipe.policy.shared_input_roles == ("offset",)
     assert plan.recipe.policy.artifacts_per_unit == 7
     with pytest.raises(ValueError, match="declared invocation behavior"):
-        RootSelection(InvocationPolicy()).snapshot(SharedOffset())
+        RootSelection(InvocationPolicy()).apply_and_snapshot(SharedOffset())
     assert compile_captured_definition(SharedOffset, plan.recipe).recipe == plan.recipe
 
 

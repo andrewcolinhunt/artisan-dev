@@ -91,6 +91,15 @@ local file containing the JSON representation of the store's `StorageConfig`.
 This file may contain credentials. See [Configure S3-Compatible Storage](configuring-s3.md)
 for the backend settings.
 
+(select-a-named-step)=
+### Select a named step
+
+Within the selected run, `get_step_result` and `get_step_logs` use the current
+attempt at the highest logical step number that matches the requested name,
+even when that attempt has no accepted outputs or failure logs. To find
+accepted references for another current position, use `query_artifacts` and
+match `current_step_number`.
+
 ## Use the same contract from Python
 
 Python callers initialize trusted application definitions explicitly. Replace

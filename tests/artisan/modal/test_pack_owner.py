@@ -5,26 +5,35 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import CancelledError, Future
+from dataclasses import dataclass
 from types import ModuleType
 from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from fsspec import AbstractFileSystem
 
 from artisan.modal import pack_owner, pack_worker
+from artisan.modal.handles import ModalCuratorHandle
 from artisan.modal.pack_control import (
     ModalPack,
     PackChannel,
+    PackEntry,
+    UnitProgress,
 )
 from artisan.modal.pack_owner import ModalPackOwner
 from artisan.modal.transport import ModalCall
 from artisan.orchestration.runner_api import (
     CancellationStatus,
     CommandOwnershipError,
+    CuratorReply,
+    CuratorReplyContext,
     InertCallControl,
     InertCallResult,
     OwnershipState,
+    StagingResult,
 )
 
 
@@ -246,6 +255,206 @@ def test_failure_authority_and_secret_observations(
     assert not any(
         value in encoded for value in (secret, "quoted", "uri-secret", "capability")
     )
+
+
+@dataclass
+class InterruptedPack:
+    owner: ModalPackOwner
+    handle: ModalCuratorHandle
+    sibling: ModalCuratorHandle
+    channel: PackChannel
+    staged: StagingResult
+    sibling_started: threading.Event
+    release_stale_poll: threading.Event
+    sdk_response: bytes | None = None
+    reply_for_sibling: bool = False
+
+    def start(self) -> None:
+        self.owner.start()
+        assert self.sibling_started.wait(3)
+        assert self.owner._wake.wait(3)
+
+
+@pytest.fixture
+def interrupted_pack(
+    pack_request: ModalPack,
+    pack_runtime: ModuleType,
+    control_fs: AbstractFileSystem,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[InterruptedPack]:
+    stale_poll_started, release_stale_poll = threading.Event(), threading.Event()
+    sibling_started, release_sibling = threading.Event(), threading.Event()
+    original_entry = PackChannel.entry
+    contexts = tuple(
+        CuratorReplyContext.model_validate_json(call.reply_context)
+        for call in pack_request.calls
+    )
+
+    def execute(call: ModalCall, _control: InertCallControl) -> InertCallResult:
+        if call != pack_request.calls[0]:
+            sibling_started.set()
+            assert release_sibling.wait(5)
+            return outcome(unknown=True)
+        context = contexts[1] if pack.reply_for_sibling else contexts[0]
+        reply = CuratorReply.staged(context, pack.staged).model_dump_json().encode()
+        return outcome().model_copy(update={"reply": reply})
+
+    def entry(channel: PackChannel) -> PackEntry | None:
+        snapshot = original_entry(channel)
+        if not stale_poll_started.is_set():
+            assert snapshot is None
+            stale_poll_started.set()
+            assert release_stale_poll.wait(5)
+        return snapshot
+
+    class InterruptedReply(Function):
+        def spawn(self, encoded: bytes) -> Function:
+            self.encoded = encoded
+            return self
+
+        def get(self) -> object:
+            assert stale_poll_started.wait(5)
+            assert self.encoded is not None
+            super().spawn(self.encoded)
+            assert sibling_started.wait(5)
+            if pack.sdk_response is not None:
+                return pack.sdk_response
+            msg = "synthetic lost SDK reply"
+            raise ConnectionError(msg)
+
+    monkeypatch.setattr(pack_runtime, "execute_call", execute)
+    monkeypatch.setattr(PackChannel, "entry", entry)
+    monkeypatch.setattr(pack_owner, "_POLL_SECONDS", 30)
+    function = InterruptedReply()
+    owner = ModalPackOwner(function, lambda: pack_request, count=3)
+    pack = InterruptedPack(
+        owner=owner,
+        handle=ModalCuratorHandle(contexts[0].admission, owner),
+        sibling=ModalCuratorHandle(contexts[1].admission, owner, index=1),
+        channel=PackChannel(pack_request, fs=control_fs),
+        staged=StagingResult(success=True, artifact_ids=["published-artifact"]),
+        sibling_started=sibling_started,
+        release_stale_poll=release_stale_poll,
+    )
+    try:
+        yield pack
+    finally:
+        release_stale_poll.set()
+        release_sibling.set()
+        if owner._thread.ident is not None:
+            finish(owner, function)
+
+
+def test_lost_sdk_reply_recovers_published_unit_after_stale_poll(
+    interrupted_pack: InterruptedPack,
+) -> None:
+    pack = interrupted_pack
+    pack.start()
+    pack.release_stale_poll.set()
+
+    assert pack.handle.result(3) == pack.staged
+    with pytest.raises(CommandOwnershipError):
+        pack.sibling.result(3)
+    assert pack.owner.outcome(1) is None
+    assert pack.owner._finished.wait(3)
+    assert pack.owner.ownership_state() == OwnershipState.UNKNOWN
+    assert pack.channel.entry() is not None
+
+
+def test_malformed_sdk_response_does_not_reconcile_progress(
+    interrupted_pack: InterruptedPack,
+) -> None:
+    pack = interrupted_pack
+    pack.sdk_response = b"invalid JSON exchange"
+    pack.start()
+
+    with pytest.raises(CommandOwnershipError):
+        pack.handle.result(3)
+    pack.release_stale_poll.set()
+    assert pack.owner._finished.wait(3)
+    assert pack.owner.outcome(0) is None
+    assert pack.owner.ownership_state() == OwnershipState.UNKNOWN
+
+
+def test_lost_sdk_reply_rejects_malformed_progress(
+    interrupted_pack: InterruptedPack,
+) -> None:
+    pack = interrupted_pack
+    pack.start()
+    pack.channel.fs.pipe_file(f"{pack.channel.root}/unit-0.json", b"invalid JSON")
+    pack.release_stale_poll.set()
+
+    with pytest.raises(CommandOwnershipError):
+        pack.handle.result(3)
+    assert pack.owner.outcome(0) is None
+    assert pack.owner.ownership_state() == OwnershipState.UNKNOWN
+
+
+def test_recovered_reply_still_requires_exact_curator_admission(
+    interrupted_pack: InterruptedPack,
+) -> None:
+    pack = interrupted_pack
+    pack.reply_for_sibling = True
+    pack.start()
+    pack.release_stale_poll.set()
+
+    with pytest.raises(ValueError, match="different curator admission"):
+        pack.handle.result(3)
+    assert pack.owner._finished.wait(3)
+    assert pack.owner.ownership_state() == OwnershipState.UNKNOWN
+
+
+@pytest.mark.parametrize("close_early", [False, True], ids=["cleanup", "early-close"])
+def test_lost_sdk_reply_ignores_progress_read_past_deadline(
+    interrupted_pack: InterruptedPack,
+    monkeypatch: pytest.MonkeyPatch,
+    close_early: bool,
+) -> None:
+    pack = interrupted_pack
+    fresh_read, release_fresh = threading.Event(), threading.Event()
+    original = PackChannel.progress
+
+    def progress(
+        channel: PackChannel, entry: PackEntry, index: int
+    ) -> UnitProgress | None:
+        record = original(channel, entry, index)
+        if index == 0:
+            assert record is not None
+            fresh_read.set()
+            assert release_fresh.wait(5)
+        return record
+
+    if not close_early:
+        monkeypatch.setattr(pack_owner, "_CLEANUP_SECONDS", 1)
+    monkeypatch.setattr(PackChannel, "progress", progress)
+    pack.start()
+    collector = pack.owner._collector
+    assert collector is not None
+    join = Mock(wraps=collector.join)
+    monkeypatch.setattr(collector, "join", join)
+    try:
+        pack.release_stale_poll.set()
+        assert fresh_read.wait(3)
+        if close_early:
+            pack.owner.request_close(time.monotonic())
+        assert pack.owner._finished.wait(3)
+        assert collector.is_alive()
+        join.assert_called_once_with(0)
+        with pytest.raises(CommandOwnershipError):
+            pack.handle.result(0)
+        with pytest.raises(CommandOwnershipError):
+            pack.sibling.result(0)
+        assert pack.owner.outcome(0) is None
+        assert pack.owner.outcome(1) is None
+        assert pack.owner.ownership_state() == OwnershipState.UNKNOWN
+    finally:
+        release_fresh.set()
+        collector.join(3)
+    assert not collector.is_alive()
+    assert pack.owner.outcome(0) is None
+    assert pack.handle.cancel().status == CancellationStatus.UNKNOWN
+    with pytest.raises(CommandOwnershipError):
+        pack.handle.result(0)
 
 
 @pytest.mark.usefixtures("control_fs")

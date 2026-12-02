@@ -169,11 +169,12 @@ role/type checks or the validation of its source. See
 
 ### Curator operations in subprocesses
 
-The selected runner places a curator in its own worker. A killed worker, for
-example after an out-of-memory failure, can leave only infrastructure diagnostics
-and no authored result. Managed commands still require cleanup. If cleanup
-cannot be confirmed, the step fails without accepting outputs and preserves
-the available workspace and evidence.
+The selected runner places a curator in its own worker. If setup fails before
+the execution context is built, the failed step records the worker's diagnostic
+without an execution ID. A killed worker can also leave only a step-level
+diagnostic. A failure sealed by the worker can have its own execution record.
+If worker or managed command cleanup remains unconfirmed, the step fails and
+preserves available workspace and evidence. Output acceptance requires closure.
 
 ### Composite operations
 
