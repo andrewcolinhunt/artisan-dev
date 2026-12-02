@@ -266,6 +266,94 @@ class OutcomeAssessment(StrictModel):
     observations: list[AssessmentObservation]
 
 
+def read_metric_observations(
+    delta_root: str,
+    selection: OutcomeSelection,
+    metric_paths: list[list[str]],
+    *,
+    metadata_keys: list[str] | None = None,
+    storage: StorageConfig | None = None,
+    files_root: str | None = None,
+) -> MetricObservationSet:
+    """Read precise accepted metric evidence from one exact step attempt.
+
+    Args:
+        delta_root: Store containing Artisan's committed tables.
+        selection: Explicit run, step and metric-capable output role.
+        metric_paths: At most 40 distinct literal object-key paths.
+        metadata_keys: At most 20 explicit top-level artifact metadata keys.
+        storage: Filesystem and storage options; local by default.
+        files_root: Managed carrier root; required for nonlocal/custom storage.
+
+    Returns:
+        Complete observations or an unavailable population with lifecycle evidence.
+
+    Raises:
+        OutcomeSelectionError: Request is invalid, ambiguous or not a metric role.
+        ArtifactIntegrityError: Selected persisted metric evidence is inconsistent.
+    """
+    try:
+        selection = OutcomeSelection.model_validate(selection)
+        projection = _Projection(
+            metric_paths=metric_paths,
+            metadata_keys=[] if metadata_keys is None else metadata_keys,
+        )
+    except ValidationError as exc:
+        msg = "Invalid observation selection or projection"
+        raise OutcomeSelectionError(msg) from exc
+    from artisan.storage.io.retained_store import open_configured_store
+    from artisan.visualization.retained_outcomes import (
+        read_retained_metric_observations,
+    )
+
+    return read_retained_metric_observations(
+        open_configured_store(delta_root, files_root=files_root, storage=storage),
+        selection,
+        projection.metric_paths,
+        metadata_keys=projection.metadata_keys,
+    )
+
+
+def assess_outcomes(
+    delta_root: str,
+    selection: OutcomeSelection,
+    spec: AssessmentSpec,
+    *,
+    storage: StorageConfig | None = None,
+    files_root: str | None = None,
+) -> OutcomeAssessment:
+    """Assess the complete selected metric role under explicit numeric criteria.
+
+    Args:
+        delta_root: Store containing Artisan's committed tables.
+        selection: Run, step and output role; exact history is optional.
+        spec: Bounded numeric checks and optional expected observation count.
+        storage: Filesystem and storage options; local by default.
+        files_root: Managed carrier root; required for nonlocal/custom storage.
+
+    Returns:
+        Exact criterion results with population coverage and execution state.
+
+    Raises:
+        AssessmentSpecError: Criteria are invalid, before any storage read.
+        OutcomeSelectionError: The selected attempt/role is invalid or ambiguous.
+        ArtifactIntegrityError: Selected metric evidence fails integrity checks.
+    """
+    try:
+        spec = AssessmentSpec.model_validate(spec)
+    except ValidationError as exc:
+        msg = "Invalid assessment specification"
+        raise AssessmentSpecError(msg) from exc
+    source = read_metric_observations(
+        delta_root,
+        selection,
+        [check.metric_path for check in spec.checks],
+        storage=storage,
+        files_root=files_root,
+    )
+    return _evaluate_observations(source, spec)
+
+
 class _Projection(StrictModel):
     metric_paths: list[MetricPath]
     metadata_keys: list[MetadataKey]
@@ -483,54 +571,6 @@ def _observations_from_rows(
     return observations
 
 
-def read_metric_observations(
-    delta_root: str,
-    selection: OutcomeSelection,
-    metric_paths: list[list[str]],
-    *,
-    metadata_keys: list[str] | None = None,
-    storage: StorageConfig | None = None,
-    files_root: str | None = None,
-) -> MetricObservationSet:
-    """Read precise accepted metric evidence from one exact step attempt.
-
-    Args:
-        delta_root: Store containing Artisan's committed tables.
-        selection: Explicit run, step and metric-capable output role.
-        metric_paths: At most 40 distinct literal object-key paths.
-        metadata_keys: At most 20 explicit top-level artifact metadata keys.
-        storage: Filesystem and storage options; local by default.
-        files_root: Managed carrier root; required for nonlocal/custom storage.
-
-    Returns:
-        Complete observations or an unavailable population with lifecycle evidence.
-
-    Raises:
-        OutcomeSelectionError: Request is invalid, ambiguous or not a metric role.
-        ArtifactIntegrityError: Selected persisted metric evidence is inconsistent.
-    """
-    try:
-        selection = OutcomeSelection.model_validate(selection)
-        projection = _Projection(
-            metric_paths=metric_paths,
-            metadata_keys=[] if metadata_keys is None else metadata_keys,
-        )
-    except ValidationError as exc:
-        msg = "Invalid observation selection or projection"
-        raise OutcomeSelectionError(msg) from exc
-    from artisan.storage.io.retained_store import open_configured_store
-    from artisan.visualization.retained_outcomes import (
-        read_retained_metric_observations,
-    )
-
-    return read_retained_metric_observations(
-        open_configured_store(delta_root, files_root=files_root, storage=storage),
-        selection,
-        projection.metric_paths,
-        metadata_keys=projection.metadata_keys,
-    )
-
-
 def _observation_set(
     resolved: ResolvedOutcomeSelection,
     projection: _Projection,
@@ -698,43 +738,3 @@ def _evaluate_observations(
         reason=reason,
         observations=rows,
     )
-
-
-def assess_outcomes(
-    delta_root: str,
-    selection: OutcomeSelection,
-    spec: AssessmentSpec,
-    *,
-    storage: StorageConfig | None = None,
-    files_root: str | None = None,
-) -> OutcomeAssessment:
-    """Assess the complete selected metric role under explicit numeric criteria.
-
-    Args:
-        delta_root: Store containing Artisan's committed tables.
-        selection: Run, step and output role; exact history is optional.
-        spec: Bounded numeric checks and optional expected observation count.
-        storage: Filesystem and storage options; local by default.
-        files_root: Managed carrier root; required for nonlocal/custom storage.
-
-    Returns:
-        Exact criterion results with population coverage and execution state.
-
-    Raises:
-        AssessmentSpecError: Criteria are invalid, before any storage read.
-        OutcomeSelectionError: The selected attempt/role is invalid or ambiguous.
-        ArtifactIntegrityError: Selected metric evidence fails integrity checks.
-    """
-    try:
-        spec = AssessmentSpec.model_validate(spec)
-    except ValidationError as exc:
-        msg = "Invalid assessment specification"
-        raise AssessmentSpecError(msg) from exc
-    source = read_metric_observations(
-        delta_root,
-        selection,
-        [check.metric_path for check in spec.checks],
-        storage=storage,
-        files_root=files_root,
-    )
-    return _evaluate_observations(source, spec)
