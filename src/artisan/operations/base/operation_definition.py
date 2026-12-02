@@ -528,15 +528,17 @@ class OperationDefinition(BaseModel):
             register(cls.__module__, lambda: OperationDefinition._register_class(cls))
 
     @staticmethod
-    def _register_class(cls: type[OperationDefinition]) -> bool:
+    def _register_class(operation: type[OperationDefinition]) -> bool:
         operations = registration_view(OperationDefinition._registry)
-        existing = operations.get(cls.name)
+        existing = operations.get(operation.name)
         if existing is None:
-            operations[cls.name] = cls
-        elif existing is not cls:
+            operations[operation.name] = operation
+        elif existing is not operation:
             collisions = registration_view(OperationDefinition._name_collisions)
-            collisions.append((cls.name, existing.__module__, cls.__module__))
-        return existing is not cls
+            collisions.append(
+                (operation.name, existing.__module__, operation.__module__)
+            )
+        return existing is not operation
 
     @classmethod
     def _validate_registry_metadata(cls) -> None:
