@@ -11,11 +11,15 @@ from fixtures.composition_operations import Transform, coordinate, structure
 from fixtures.pipeline_store import pipeline_store
 from fixtures.retained_pipeline import NativePipelineRunner
 
+from artisan.composites.base.compiled import CompiledPlan
 from artisan.orchestration import PipelineManager, StepFuture
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
+from artisan.orchestration.engine.pipeline_submission import CapturedStepRequest
+from artisan.schemas.execution.step_admission import ADMISSION_DIGEST
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.specs.input_models import PreprocessInput
+from artisan.storage.core.step_history import read_step_attempt, read_step_history
 
 
 @pytest.fixture
@@ -146,3 +150,48 @@ def test_submitted_cache_hit_preserves_original_outputs_without_launch(
     assert read_current_step_outputs(
         pipeline_store(manager), reused.step_run_id
     ) == read_current_step_outputs(pipeline_store(manager), original.step_run_id)
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_submit_compilation_follows_pending_write_and_skips_empty_raw_paths(
+    pipeline: tuple[PipelineManager, NativePipelineRunner],
+    monkeypatch: pytest.MonkeyPatch,
+    empty: bool,
+) -> None:
+    manager, runner = pipeline
+    store = pipeline_store(manager)
+    compiled = []
+
+    def fail_compile(request: CapturedStepRequest) -> CompiledPlan:
+        with store._read_snapshot() as read:
+            _, attempts = read_step_history(read)
+        (pending,) = attempts
+        assert pending.status == StepStatus.PENDING
+        assert pending.step_name == Transform.name
+        compiled.append(pending.step_run_id)
+        msg = "synthetic compilation failure"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(CapturedStepRequest, "compile", fail_compile)
+    future = manager.submit(
+        Transform,
+        inputs=[] if empty else {"structure": [structure(0)]},
+        step_runner=runner,
+    )
+    result = future.result()
+    assert future.dispatched_attempts() == ()
+    assert not runner.entered.is_set()
+    with store._read_snapshot() as read:
+        history = read_step_attempt(read, result.step_run_id)
+    statuses = history.rows.sort("state_sequence")["status"].to_list()
+    if empty:
+        assert compiled == []
+        assert statuses == ["pending", "skipped"]
+        assert result.metadata["skip_reason"] == "empty_inputs"
+    else:
+        assert compiled == [result.step_run_id]
+        assert statuses == ["pending", "running", "failed"]
+        assert result.error is not None
+        assert "synthetic compilation failure" in result.error
+    assert future.status == result.status == history.state.status
+    assert ADMISSION_DIGEST not in history.state.metadata

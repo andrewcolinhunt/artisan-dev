@@ -84,7 +84,7 @@ class CreatorStep:
 
     replay_diagnostic: RetainedReplayDiagnostic | None
 
-    def execute(self, run: RunSteps) -> StepResult:
+    def execute(self, run: RunSteps, *, plan: CompiledPlan | None) -> StepResult:
         """Run the queued attempt and publish its terminal result."""
         started = time.monotonic()
         try:
@@ -105,8 +105,7 @@ class CreatorStep:
                 if roles and not any(roles.values()):
                     return run.stop_for_empty_inputs(self)
                 run.check_cancellation(self)
-                assert self.plan is not None
-                plan = self.plan
+                assert plan is not None
                 prepared = prepare_step_inputs(
                     plan.recipe,
                     roles,
@@ -115,7 +114,7 @@ class CreatorStep:
                     constants=plan.constants,
                 )
             else:
-                plan = source.plan
+                assert plan is not None
                 prepared = (
                     UnitInputs(source.identity, source.boundary, source.artifacts),
                 )
@@ -123,7 +122,7 @@ class CreatorStep:
             _validate_partition_owners(prepared, self.record)
             if not prepared:
                 return self.tracker.admit(
-                    self._step_admission(plan, None)
+                    self._step_admission(plan, software_digest=None, assignments=())
                 ).to_step_result()
             software = self.runner.resolve(
                 plan,
@@ -141,7 +140,7 @@ class CreatorStep:
                     self.tracker.committer, software.software_digest
                 )
                 self.check_cancelled()
-            self._publish_unit_admissions(plan, prepared, software)
+            admissions = self._publish_unit_admissions(plan, prepared, software)
         except CancelledError:
             return self._cancel_unadmitted()
         except AssignmentLaunchError as error:
@@ -158,7 +157,13 @@ class CreatorStep:
         except Exception as error:
             return self.fail_before_admission(error)
         try:
-            self.tracker.admit(self._step_admission(plan, software.software_digest))
+            self.tracker.admit(
+                self._step_admission(
+                    plan,
+                    software_digest=software.software_digest,
+                    assignments=admissions,
+                )
+            )
             self.check_cancelled()
             if not self.skip_cache:
                 whole = self.results.lookup(self.record.step_run_id, self.cache_policy)
@@ -167,7 +172,7 @@ class CreatorStep:
                     return self.results.reuse(
                         whole, duration_seconds=time.monotonic() - started
                     )
-            pending = self._select_cache_misses(plan)
+            pending = self._record_reuse_and_select_misses(plan, admissions)
             observed = self._dispatch_and_collect(pending, software)
             failures = self._terminal_failures(observed)
             self._settle_cancellation()
@@ -242,7 +247,6 @@ class CreatorStep:
         self._cancelled_units: dict[AssignmentAttempt, CancellationAcknowledgement] = {}
         self._worker_owners: list[WorkerOwner] = []
         self.future: Future[StepResult] | None = None
-        self.plan: CompiledPlan | None = None
         self._cancel_deadline: float | None = None
         self._user_cancelled = False
         self._closure_unknown = False
@@ -291,7 +295,8 @@ class CreatorStep:
         plan: CompiledPlan,
         prepared: Sequence[UnitInputs],
         software: AssignmentSoftware,
-    ) -> None:
+    ) -> tuple[AdmissionReference, ...]:
+        references = []
         for unit in prepared:
             self.check_cancelled()
             reference = _publish_assignment(
@@ -303,25 +308,31 @@ class CreatorStep:
             )
             with self.lock:
                 self._admissions.append(reference)
+            references.append(reference)
         self.check_cancelled()
+        return tuple(references)
 
     def _step_admission(
-        self, plan: CompiledPlan, software_digest: str | None
+        self,
+        plan: CompiledPlan,
+        *,
+        software_digest: str | None,
+        assignments: tuple[AdmissionReference, ...],
     ) -> StepAdmission:
         return StepAdmission(
             step_run_id=self.record.step_run_id,
             step_number=self.record.step_number,
             recipe=plan.recipe,
             software_digest=software_digest,
-            assignments=tuple(self._admissions),
+            assignments=assignments,
         )
 
-    def _select_cache_misses(
-        self, plan: CompiledPlan
+    def _record_reuse_and_select_misses(
+        self, plan: CompiledPlan, admissions: tuple[AdmissionReference, ...]
     ) -> tuple[AdmittedAssignment, ...]:
         reused = set()
         if not self.skip_cache and not self._stop.is_set():
-            for hit in _cache_hits(self._admissions, self.reader):
+            for hit in _cache_hits(admissions, self.reader):
                 if self._stop.is_set():
                     break
                 self.tracker.committer.journal.reuse(
@@ -332,7 +343,7 @@ class CreatorStep:
                 reused.add(hit.admission.attempt.assignment)
         return tuple(
             AdmittedAssignment(plan, reference)
-            for reference in self._admissions
+            for reference in admissions
             if reference.attempt.assignment not in reused
         )
 

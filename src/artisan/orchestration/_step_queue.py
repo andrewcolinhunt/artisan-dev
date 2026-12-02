@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import threading
 from concurrent.futures import Executor, Future
+from functools import partial
 
 from artisan.orchestration._creator_step import CreatorStep
 from artisan.orchestration._curator_step import CuratorStep
@@ -36,15 +37,18 @@ class RunSteps:
                 raise RuntimeError(msg)
             pending = step.tracker.create_attempt(step.record)
             try:
-                if (
-                    isinstance(step, CreatorStep)
-                    and isinstance(step.source, CapturedStepRequest)
-                    and step.source.inputs.raw_paths != ()
-                ):
-                    step.plan = step.source.compile()
-                step.future = pool.submit(
-                    contextvars.copy_context().run, step.execute, self
-                )
+                if isinstance(step, CreatorStep):
+                    source = step.source
+                    if isinstance(source, CapturedStepRequest):
+                        plan = (
+                            None if source.inputs.raw_paths == () else source.compile()
+                        )
+                    else:
+                        plan = source.plan
+                    execute = partial(step.execute, self, plan=plan)
+                else:
+                    execute = partial(step.execute, self)
+                step.future = pool.submit(contextvars.copy_context().run, execute)
             except Exception as error:
                 step.future = Future()
                 failure = (
