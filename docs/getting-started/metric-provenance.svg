@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="545" height="425" viewBox="0 0 436 340"
+     role="img" aria-labelledby="title description">
+  <title id="title">Two views of the same metric calculation</title>
+  <desc id="description">One execution takes CSV A and CSV B as inputs and produces
+    Result 1 and Result 2. The declared parent of Result 1 is CSV A.
+    The declared parent of Result 2 is CSV B.</desc>
+  <style>
+    svg {
+      --paper: #fff; --ink: #1e293b; --muted: #46566b; --rule: #d0d9e3;
+      --artifact: #f4f7fa; --outline: #718096; --edge: #50657b;
+      --execution: #29496e; --on-execution: #fff;
+      font-family: system-ui, sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --paper: #1c1917; --ink: #f1f5f9; --muted: #c1cbd8; --rule: #525861;
+        --artifact: #272b30; --outline: #95a4b8; --edge: #b2c2d4;
+        --execution: #bdd9fa; --on-execution: #142b44;
+      }
+    }
+    text { fill: var(--ink); }
+    .heading { font-size: 19px; font-weight: 650; }
+    .column { fill: var(--muted); font-size: 15px; }
+    .node { fill: var(--artifact); stroke: var(--outline); }
+    .label { font-size: 16px; text-anchor: middle; }
+    .operation { fill: var(--on-execution); font-weight: 600; }
+    .edges { fill: none; stroke: var(--edge); stroke-width: 1.7; marker-end: url(#arrow); }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4"
+            markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="var(--edge)"/>
+    </marker>
+    <rect id="artifact" class="node" width="92" height="34" rx="4"/>
+  </defs>
+
+  <rect width="436" height="340" rx="8" fill="var(--paper)"/>
+  <g aria-label="Execution provenance">
+    <text x="16" y="27" class="heading">Execution provenance</text>
+    <text x="62" y="56" text-anchor="middle" class="column">Inputs</text>
+    <text x="374" y="56" text-anchor="middle" class="column">Outputs</text>
+
+    <g class="edges">
+      <path d="M108 84 L141 101"/>
+      <path d="M108 137 L141 120"/>
+      <path d="M293 101 L326 84"/>
+      <path d="M293 120 L326 137"/>
+    </g>
+    <use href="#artifact" x="16" y="67"/>
+    <use href="#artifact" x="16" y="120"/>
+    <rect x="143" y="91" width="150" height="39" rx="12" fill="var(--execution)"/>
+    <use href="#artifact" x="328" y="67"/>
+    <use href="#artifact" x="328" y="120"/>
+    <g class="label">
+      <text x="62" y="90">CSV A</text>
+      <text x="62" y="143">CSV B</text>
+      <text x="218" y="116" class="operation">Calculate metrics</text>
+      <text x="374" y="90">Result 1</text>
+      <text x="374" y="143">Result 2</text>
+    </g>
+  </g>
+
+  <path d="M16 176 H420" stroke="var(--rule)"/>
+  <g aria-label="Artifact provenance">
+    <text x="16" y="206" class="heading">Artifact provenance</text>
+    <text x="62" y="235" text-anchor="middle" class="column">Parent CSV</text>
+    <text x="374" y="235" text-anchor="middle" class="column">Metric artifact</text>
+
+    <g class="edges">
+      <path d="M108 261 H326"/>
+      <path d="M108 308 H326"/>
+    </g>
+    <use href="#artifact" x="16" y="244"/>
+    <use href="#artifact" x="16" y="291"/>
+    <use href="#artifact" x="328" y="244"/>
+    <use href="#artifact" x="328" y="291"/>
+    <g class="label">
+      <text x="62" y="267">CSV A</text>
+      <text x="62" y="314">CSV B</text>
+      <text x="374" y="267">Result 1</text>
+      <text x="374" y="314">Result 2</text>
+    </g>
+  </g>
+</svg>
