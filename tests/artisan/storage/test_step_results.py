@@ -43,6 +43,7 @@ from artisan.storage.io.admission import (
     read_admission_record,
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_read import RetainedControlProof
 from artisan.storage.io.retained_seal import stage_retained_result
 from artisan.storage.io.step_result_plan import (
     CurrentStepUnits,
@@ -146,7 +147,7 @@ def _committer(backend: Backend) -> RetainedCommitter:
 
 
 def test_whole_partial_step_reuse_preserves_failed_slots_and_original_outputs(
-    raw_backend_fs: Backend, tmp_path: Path
+    raw_backend_fs: Backend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     committer = _committer(raw_backend_fs)
     source, admission, receipts = _prepare(committer, tmp_path / "source", count=3)
@@ -170,9 +171,19 @@ def test_whole_partial_step_reuse_preserves_failed_slots_and_original_outputs(
         1,
     )
     assert reused.error == original.error
-    assert current.outputs(selected.step_run_id) == source.outputs(
-        admission.step_run_id
-    )
+    expected = source.outputs(admission.step_run_id)
+    control_proof = committer._control_proof
+    proofs = 0
+
+    def count_proof() -> RetainedControlProof:
+        nonlocal proofs
+        proofs += 1
+        return control_proof()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(committer, "_control_proof", count_proof)
+        assert current.outputs(selected.step_run_id) == expected
+    assert proofs == 1
     assert current.recover(selected.step_run_id) == reused
     for reference in selected.assignments:
         state = committer.journal.state(reference.attempt.assignment)

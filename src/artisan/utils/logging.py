@@ -28,6 +28,56 @@ _LOG_FORMAT = "%(asctime)s.%(msecs)03d | %(levelname)-7s | %(name)s - %(message)
 _LOG_DATEFMT = "%H:%M:%S"
 
 
+def configure_logging(
+    level: str = "INFO",
+    suppress_noise: bool = True,
+    loggers: tuple[str, ...] = ("artisan",),
+) -> None:
+    """Configure logging for artisan execution.
+
+    Preserve existing handlers; otherwise install a Rich console handler.
+    Repeated calls update levels without adding duplicate handlers.
+
+    Args:
+        level: Log level for the configured loggers. Defaults to ``"INFO"``.
+        suppress_noise: Set noisy third-party loggers to CRITICAL when True,
+            or INFO when False.
+        loggers: Root logger names to configure. Defaults to ``("artisan",)``.
+    """
+    for logger_name in loggers:
+        logger = logging.getLogger(logger_name)
+        logger.setLevel(getattr(logging, level.upper()))
+
+        _install_console_handler(logger)
+
+    if suppress_noise:
+        for name in _NOISY_LOGGERS:
+            logging.getLogger(name).setLevel(logging.CRITICAL)
+    else:
+        for name in _NOISY_LOGGERS:
+            logging.getLogger(name).setLevel(logging.INFO)
+
+
+def configure_default_logging() -> None:
+    """Install automatic console output without changing explicit severity."""
+    logger = logging.getLogger("artisan")
+    if not logger.handlers:
+        if logger.level == logging.NOTSET:
+            logger.setLevel(logging.INFO)
+        _install_console_handler(logger)
+        for name in _NOISY_LOGGERS:
+            logging.getLogger(name).setLevel(logging.CRITICAL)
+
+
+def _install_console_handler(logger: logging.Logger) -> None:
+    """Install the shared console format while preserving configured handlers."""
+    if not logger.handlers:
+        handler = _ConsoleHandler(stream=sys.stdout)
+        handler.setFormatter(logging.Formatter(_LOG_FORMAT, datefmt=_LOG_DATEFMT))
+        logger.addHandler(handler)
+    logger.propagate = False
+
+
 class _LogHighlighter(RegexHighlighter):
     """Highlight log levels and URLs in plain-text log lines."""
 
@@ -88,46 +138,42 @@ class _ConsoleHandler(logging.StreamHandler):  # type: ignore[type-arg]
             self.handleError(record)
 
 
-def configure_logging(
-    level: str = "INFO",
-    suppress_noise: bool = True,
-    loggers: tuple[str, ...] = ("artisan",),
-) -> None:
-    """Configure logging for artisan execution.
-
-    Preserve existing handlers; otherwise install a Rich console handler.
-    Repeated calls update levels without adding duplicate handlers.
-
-    Args:
-        level: Log level for the configured loggers. Defaults to ``"INFO"``.
-        suppress_noise: Set noisy third-party loggers to CRITICAL when True,
-            or INFO when False.
-        loggers: Root logger names to configure. Defaults to ``("artisan",)``.
-    """
-    for logger_name in loggers:
-        logger = logging.getLogger(logger_name)
-        logger.setLevel(getattr(logging, level.upper()))
-
-        _install_console_handler(logger)
-
-    if suppress_noise:
-        for name in _NOISY_LOGGERS:
-            logging.getLogger(name).setLevel(logging.CRITICAL)
-    else:
-        for name in _NOISY_LOGGERS:
-            logging.getLogger(name).setLevel(logging.INFO)
-
-
-def _install_console_handler(logger: logging.Logger) -> None:
-    """Install the shared console format while preserving configured handlers."""
-    if not logger.handlers:
-        handler = _ConsoleHandler(stream=sys.stdout)
-        handler.setFormatter(logging.Formatter(_LOG_FORMAT, datefmt=_LOG_DATEFMT))
-        logger.addHandler(handler)
-    logger.propagate = False
-
-
 _LOG_SESSION: ContextVar[str | None] = ContextVar("artisan_log_session", default=None)
+
+
+class RunLogSession:
+    """Own one unique local pipeline file and its context-scoped lifetime."""
+
+    def __init__(self, logs_root: str, pipeline_run_id: str) -> None:
+        self.session_id = str(uuid4())
+        prefix = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        directory = (
+            Path(logs_root).absolute()
+            / "runs"
+            / (f"{prefix}_{self.session_id}_{quote(pipeline_run_id, safe='')}")
+        )
+        directory.mkdir(parents=True, exist_ok=False)
+        self.path = str(directory / "pipeline.log")
+        self._handler = _SessionFileHandler(Path(self.path), self.session_id)
+        try:
+            logging.getLogger("artisan").addHandler(self._handler)
+        except BaseException:
+            self.close()
+            raise
+
+    @contextmanager
+    def bind(self) -> Iterator[None]:
+        """Bind only this call boundary and restore the previous nested context."""
+        token = _LOG_SESSION.set(self.session_id)
+        try:
+            yield
+        finally:
+            _LOG_SESSION.reset(token)
+
+    def close(self) -> None:
+        """Detach before taking the emit lock, preserving all other handlers."""
+        logging.getLogger("artisan").removeHandler(self._handler)
+        self._handler.close()
 
 
 class _SessionFileHandler(logging.handlers.RotatingFileHandler):
@@ -194,49 +240,3 @@ class _SessionFileHandler(logging.handlers.RotatingFileHandler):
                 logging.Handler.close(self)
         finally:
             self.release()
-
-
-class _RunLogSession:
-    """Own one unique local pipeline file and its context-scoped lifetime."""
-
-    def __init__(self, logs_root: str, pipeline_run_id: str) -> None:
-        self.session_id = str(uuid4())
-        prefix = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-        directory = (
-            Path(logs_root).absolute()
-            / "runs"
-            / (f"{prefix}_{self.session_id}_{quote(pipeline_run_id, safe='')}")
-        )
-        directory.mkdir(parents=True, exist_ok=False)
-        self.path = str(directory / "pipeline.log")
-        self._handler = _SessionFileHandler(Path(self.path), self.session_id)
-        try:
-            logging.getLogger("artisan").addHandler(self._handler)
-        except BaseException:
-            self.close()
-            raise
-
-    @contextmanager
-    def bind(self) -> Iterator[None]:
-        """Bind only this call boundary and restore the previous nested context."""
-        token = _LOG_SESSION.set(self.session_id)
-        try:
-            yield
-        finally:
-            _LOG_SESSION.reset(token)
-
-    def close(self) -> None:
-        """Detach before taking the emit lock, preserving all other handlers."""
-        logging.getLogger("artisan").removeHandler(self._handler)
-        self._handler.close()
-
-
-def _configure_default_logging() -> None:
-    """Install automatic console output without changing explicit severity."""
-    logger = logging.getLogger("artisan")
-    if not logger.handlers:
-        if logger.level == logging.NOTSET:
-            logger.setLevel(logging.INFO)
-        _install_console_handler(logger)
-        for name in _NOISY_LOGGERS:
-            logging.getLogger(name).setLevel(logging.CRITICAL)

@@ -321,7 +321,7 @@ class RetainedStepTracker:
             state = self.current_state(admission.step_run_id)
             _validate_identity(state, admission)
             if state.status in {StepStatus.RUNNING, StepStatus.SKIPPED}:
-                if self._admission_for(state) == admission:
+                if read_step_admission_for(self.committer, state) == admission:
                     return state
                 msg = "Step admission changed after dispatch became eligible"
                 raise StoreIntegrityError(msg)
@@ -356,19 +356,7 @@ class RetainedStepTracker:
 
     def read_admission(self, step_run_id: str) -> StepAdmission:
         """Read membership against the recorded lifecycle digest, never a listing."""
-        return self._admission_for(self.current_state(step_run_id))
-
-    def _admission_for(self, state: StepState) -> StepAdmission:
-        """Verify frozen membership against an already validated lifecycle state."""
-        digest = state.metadata.get(ADMISSION_DIGEST)
-        if not isinstance(digest, str):
-            msg = "Step has no durable finite assignment admission"
-            raise StoreIntegrityError(msg)
-        admission = read_step_admission(
-            state.step_run_id, digest, delta_root=self._delta_root, fs=self._fs
-        )
-        _validate_identity(state, admission)
-        return admission
+        return read_step_admission_for(self.committer, self.current_state(step_run_id))
 
     def _validate_assignments(self, admission: StepAdmission) -> None:
         for reference in admission.assignments:
@@ -594,6 +582,21 @@ class RetainedStepTracker:
             "error": state.error,
             "metadata": json.dumps(state.metadata) if state.metadata else None,
         }
+
+
+def read_step_admission_for(
+    committer: RetainedCommitter, state: StepState
+) -> StepAdmission:
+    """Verify frozen membership against an already validated lifecycle state."""
+    digest = state.metadata.get(ADMISSION_DIGEST)
+    if not isinstance(digest, str):
+        msg = "Step has no durable finite assignment admission"
+        raise StoreIntegrityError(msg)
+    admission = read_step_admission(
+        state.step_run_id, digest, delta_root=committer.delta_root, fs=committer.fs
+    )
+    _validate_identity(state, admission)
+    return admission
 
 
 def _validate_identity(state: StepState, admission: StepAdmission) -> None:

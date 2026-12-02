@@ -109,11 +109,17 @@ class RetainedReader:
         if not receipts:
             return ()
         with self.committer._read_snapshot() as snapshot:
-            results = {}
-            for receipt in receipts:
-                if receipt not in results:
-                    results[receipt] = self._read(receipt, snapshot)
-            return tuple(results[receipt] for receipt in receipts)
+            return self._read_many(receipts, snapshot)
+
+    def _read_many(
+        self, receipts: Sequence[SealedDelivery], snapshot: RetainedReadSnapshot
+    ) -> tuple[AcceptedResult, ...]:
+        snapshot.require_committer(self.committer)
+        results = {
+            receipt: self._read(receipt, snapshot)
+            for receipt in dict.fromkeys(receipts)
+        }
+        return tuple(results[receipt] for receipt in receipts)
 
     def _read(
         self, receipt: SealedDelivery, snapshot: RetainedReadSnapshot

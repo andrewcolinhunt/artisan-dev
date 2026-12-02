@@ -92,16 +92,12 @@ def _store_context(args: argparse.Namespace) -> str:
 
 def _inspect(args: argparse.Namespace) -> BaseModel:
     from artisan.cli import _storage_config
-    from artisan.inspection import inspect_evidence
-    from artisan.inspection.api import validate_request
-    from artisan.inspection.catalog import definition
+    from artisan.inspection.api import _dispatch_inspection, _prepare_inspection
 
-    arguments = _request(args.request)
-    validate_request(args.capability, arguments)
-    if definition(args.capability).requires_store:
-        return inspect_evidence(
-            args.capability,
-            arguments,
+    prepared = _prepare_inspection(args.capability, _request(args.request))
+    if prepared.definition.requires_store:
+        return _dispatch_inspection(
+            prepared,
             delta_root=_store_context(args),
             files_root=args.files_root,
             storage=_storage_config(args),
@@ -113,7 +109,7 @@ def _inspect(args: argparse.Namespace) -> BaseModel:
         extra_modules=list(resolve_application_modules(args.load_module)),
         include_environment=False,
     )
-    return inspect_evidence(args.capability, arguments, discovery=discovery)
+    return _dispatch_inspection(prepared, discovery=discovery)
 
 
 def _export(args: argparse.Namespace) -> BaseModel:

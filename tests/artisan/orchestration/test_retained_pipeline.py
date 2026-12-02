@@ -36,7 +36,11 @@ from artisan.operations.curator.merge import Merge
 from artisan.operations.examples.wait_tool import WaitTool
 from artisan.orchestration import _creator_step as creator_module
 from artisan.orchestration import _curator_step as curator_module
-from artisan.orchestration.engine.current_outputs import read_current_step_outputs
+from artisan.orchestration.engine.current_outputs import (
+    StepAttemptOutputs,
+    read_current_step_outputs,
+    read_exact_step_outputs,
+)
 from artisan.orchestration.engine.pipeline_inputs import (
     FrozenPipelineInputs,
     PipelineInputs,
@@ -67,8 +71,8 @@ from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.specs.input_models import PostprocessInput, PreprocessInput
 from artisan.schemas.specs.input_spec import InputSpec
 from artisan.schemas.specs.output_spec import OutputSpec
-from artisan.storage.core.retained_reader import AcceptedArtifact, AcceptedRole
-from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.core.retained_reader import AcceptedArtifact
+from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.utils.command_supervisor import CommandOwnershipError
 
 
@@ -555,14 +559,12 @@ def test_optional_empty_output_does_not_stop_until_exact_consumer_resolution(
         assert pipeline.run(DynamicCurator).status == StepStatus.SUCCEEDED
         calls = []
 
-        def resolve(
-            committer: RetainedCommitter, step_run_id: str
-        ) -> tuple[AcceptedRole, ...]:
+        def resolve(read: RetainedReadSnapshot, step_run_id: str) -> StepAttemptOutputs:
             calls.append(step_run_id)
-            return read_current_step_outputs(committer, step_run_id)
+            return read_exact_step_outputs(read, step_run_id)
 
         monkeypatch.setattr(
-            "artisan.orchestration.engine.pipeline_inputs.read_current_step_outputs",
+            "artisan.orchestration.engine.pipeline_inputs.read_exact_step_outputs",
             resolve,
         )
         result = pipeline.run(
