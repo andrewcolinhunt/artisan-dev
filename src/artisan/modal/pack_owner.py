@@ -103,6 +103,9 @@ class ModalPackOwner:
         self._finished = threading.Event()
         self._collect_stop = threading.Event()
         self._wake = threading.Event()
+        self._collection = threading.Condition(self._lock)
+        self._collector_done = False
+        self._recovery_deadline: float | None = None
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._collector: threading.Thread | None = None
         self._cancel_thread: threading.Thread | None = None
@@ -154,7 +157,11 @@ class ModalPackOwner:
                 self._flush_cancellation()
                 self._request_sdk_cancel()
             self._observe("receive")
-            received = call.get()
+            try:
+                received = call.get()
+            except BaseException:
+                self._recover_progress()
+                raise
             self._observe("decode")
             if not isinstance(received, bytes):
                 msg = "Modal worker returned a non-bytes exchange"
@@ -185,7 +192,7 @@ class ModalPackOwner:
         finally:
             self._collect_stop.set()
             self._wake.set()
-            deadline = self._cleanup_deadline()
+            deadline = self._cleanup_deadline(self._recovery_deadline)
             if self._collector is not None and self._collector.ident is not None:
                 self._collector.join(max(0, deadline - time.monotonic()))
                 closed &= not self._collector.is_alive()
@@ -220,14 +227,26 @@ class ModalPackOwner:
         with self._lock:
             return self._deadline is not None and time.monotonic() >= self._deadline
 
-    def _cleanup_deadline(self) -> float:
+    def _cleanup_deadline(self, deadline: float | None = None) -> float:
         with self._lock:
-            ordinary = time.monotonic() + _CLEANUP_SECONDS
+            if deadline is None:
+                deadline = time.monotonic() + _CLEANUP_SECONDS
             return (
-                min(ordinary, self._deadline)
+                min(deadline, self._deadline)
                 if self._deadline is not None
-                else ordinary
+                else deadline
             )
+
+    def _recover_progress(self) -> None:
+        with self._collection:
+            deadline = self._cleanup_deadline()
+            self._recovery_deadline = deadline
+            self._wake.set()
+            while not self._collector_done:
+                remaining = self._cleanup_deadline(deadline) - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._collection.wait(remaining)
 
     def _bind_entry(self, entry: PackEntry) -> None:
         value = PackEntry(
@@ -259,15 +278,16 @@ class ModalPackOwner:
             ):
                 msg = "Modal units reused an actual core entry"
                 raise ValueError(msg)
-            unit.progress = progress
             future = unit.future
-            if future.done():
+            if future.done() or self._recovery_expired():
                 return
             if (
                 unit.cancel_deadline is not None
                 and time.monotonic() >= unit.cancel_deadline
             ):
                 unit.cancel_expired = True
+            if self._recovery_deadline is None or not unit.cancel_expired:
+                unit.progress = progress
             status = unit.cancellation_status()
             if status == CancellationStatus.UNKNOWN:
                 self._unknown = True
@@ -299,23 +319,47 @@ class ModalPackOwner:
                 self._sent.add(index)
 
     def _collect(self) -> None:
-        assert self._channel is not None
         try:
-            while not self._collect_stop.is_set():
-                self._flush_cancellation()
-                entry = self._channel.entry()
-                if entry is not None:
-                    self._bind_entry(entry)
-                    for index in range(len(self._units)):
-                        progress = self._channel.progress(entry, index)
-                        if progress is not None:
-                            self._receive(progress)
-                self._wake.wait(_POLL_SECONDS)
+            while True:
                 self._wake.clear()
+                with self._lock:
+                    if self._collect_stop.is_set() or self._recovery_expired():
+                        return
+                    # An in-flight poll cannot satisfy a later recovery request.
+                    final_pass = self._recovery_deadline is not None
+                self._poll_progress()
+                if final_pass:
+                    return
+                self._wake.wait(_POLL_SECONDS)
         except BaseException as error:
             self._mark_unknown()
             self._observe("failed", error=error)
             self._fail_remaining(CommandOwnershipError(_UNKNOWN))
+        finally:
+            with self._collection:
+                self._collector_done = True
+                self._collection.notify_all()
+
+    def _recovery_expired(self) -> bool:
+        return (
+            self._recovery_deadline is not None
+            and time.monotonic() >= self._cleanup_deadline(self._recovery_deadline)
+        )
+
+    def _poll_progress(self) -> None:
+        assert self._channel is not None
+        self._flush_cancellation()
+        entry = self._channel.entry()
+        if entry is None:
+            return
+        self._bind_entry(entry)
+        for index in range(len(self._units)):
+            with self._lock:
+                if self._recovery_expired():
+                    return
+            progress = self._channel.progress(entry, index)
+            if progress is not None:
+                self._receive(progress)
 
     def _mark_unknown(self) -> None:
         with self._lock:
@@ -378,7 +422,7 @@ class ModalPackOwner:
         if not math.isfinite(deadline):
             msg = "Modal close requires a finite local deadline"
             raise ValueError(msg)
-        with self._lock:
+        with self._collection:
             if self._finished.is_set() and self._state == OwnershipState.CLOSED:
                 return
             self._deadline = (
@@ -387,6 +431,7 @@ class ModalPackOwner:
                 else deadline
             )
             deadline = self._deadline
+            self._collection.notify_all()
         self._wake.set()
         self._finished.wait(max(0, deadline - time.monotonic()))
         if self.ownership_state() != OwnershipState.CLOSED:
