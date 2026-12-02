@@ -12,10 +12,7 @@ from typing import TYPE_CHECKING, Any
 from fsspec import AbstractFileSystem
 
 from artisan.utils.path import uri_join, uri_parent
-from artisan.visualization.graph.micro import (
-    get_max_step_number,
-    render_micro_graph_steps,
-)
+from artisan.visualization.graph.micro import render_micro_graph_steps
 
 if TYPE_CHECKING:
     import ipywidgets
@@ -64,13 +61,6 @@ def display_provenance_stepper(
         output_dir = str(output_dir)
     os.makedirs(output_dir, exist_ok=True)
 
-    max_step = get_max_step_number(
-        delta_root, storage_options=storage_options, fs=fs, files_root=files_root
-    )
-    if max_step is None:
-        label = widgets.Label(value="No pipeline steps to display.")
-        return widgets.VBox([label])
-
     rendered_paths = render_micro_graph_steps(
         delta_root,
         output_dir,
@@ -84,6 +74,7 @@ def display_provenance_stepper(
         label = widgets.Label(value="No pipeline steps to display.")
         return widgets.VBox([label])
 
+    max_step = len(rendered_paths) - 1
     slider = widgets.IntSlider(
         value=max_step,
         min=0,

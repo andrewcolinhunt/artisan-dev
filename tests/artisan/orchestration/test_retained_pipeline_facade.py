@@ -413,6 +413,8 @@ def test_logging_reaches_controller_context_and_isolates_sessions(
     monkeypatch: pytest.MonkeyPatch,
     log_capture: logging.Logger,
 ) -> None:
+    configured_handler = logging.NullHandler()
+    log_capture.addHandler(configured_handler)
     first = _pipeline(tmp_path / "one", "one")
     second = _pipeline(tmp_path / "two", "two")
     original = first.runner.resolve
@@ -438,6 +440,8 @@ def test_logging_reaches_controller_context_and_isolates_sessions(
     assert "unbound marker" not in one + two
     assert first._log_session is not None
     assert first._log_session._handler not in log_capture.handlers
+    assert log_capture.handlers == [configured_handler]
+    assert log_capture.level == logging.DEBUG
     assert first.finalize()["total_steps"] == 1
     assert Path(first.log_path).read_text() == one
 
@@ -450,7 +454,7 @@ def test_log_setup_and_cleanup_errors_do_not_replace_execution_error(
         msg = "synthetic sink failure"
         raise OSError(msg)
 
-    monkeypatch.setattr(module, "_RunLogSession", fail)
+    monkeypatch.setattr(module, "RunLogSession", fail)
     monkeypatch.setattr(module.logger, "warning", fail)
     with _pipeline(tmp_path) as pipeline:
         assert pipeline.log_path is None

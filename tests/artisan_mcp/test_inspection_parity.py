@@ -6,23 +6,30 @@ import asyncio
 import json
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import Mock
 
 import pytest
 from fastmcp import Client
 from fixtures.outcome_store import append_metric_attempt
 from mcp.types import TextContent
 
+from artisan import registry
 from artisan.cli import main
 from artisan.errors import ArtisanError, CommitError
+from artisan.inspection import artifacts
 from artisan.inspection._boundary import error_payload
 from artisan.inspection._evidence import json_ready
+from artisan.inspection._pagination import paginate
 from artisan.inspection.api import inspect_evidence
-from artisan.registry import bootstrap_applications, discover
+from artisan.inspection.requests import QueryArtifactsRequest
+from artisan.registry import bootstrap_applications, discover, discovery
 from artisan.schemas import MetricArtifact
+from artisan_mcp._boundary import inspection_tool
 
 if TYPE_CHECKING:
-    from fastmcp import FastMCP
+    from fastmcp import Context, FastMCP
 
 
 type CliPayload = Callable[
@@ -51,6 +58,69 @@ def cli_payload(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> CliPayload
         return status, json.loads(output.out)
 
     return call
+
+
+@pytest.mark.parametrize("adapter", ["cli", "mcp"])
+@pytest.mark.parametrize("valid", [True, False])
+def test_adapters_validate_once_before_store_setup(
+    adapter: str,
+    valid: bool,
+    tmp_path: Path,
+    cli_payload: CliPayload,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = str(tmp_path / "unopened")
+    arguments = (
+        {"metadata_keys": ["z", "a", "z"]}
+        if valid
+        else {"metadata_keys": ["private", 1]}
+    )
+    order: list[str] = []
+    validate = QueryArtifactsRequest.model_validate
+
+    def validate_once(values: dict[str, Any]) -> QueryArtifactsRequest:
+        order.append("validate")
+        return validate(values)
+
+    bootstrap = Mock(side_effect=lambda *_args, **_kwargs: order.append("bootstrap"))
+
+    def read(**kwargs: Any) -> dict[str, Any]:
+        order.append("dispatch")
+        assert kwargs["metadata_keys"] == ["a", "z"]
+        assert kwargs["root"] == root
+        return paginate(
+            [], kwargs["limit"], None, capability="query_artifacts", arguments={}
+        )
+
+    monkeypatch.setattr(QueryArtifactsRequest, "model_validate", validate_once)
+    monkeypatch.setattr(discovery, "bootstrap_applications", bootstrap)
+    monkeypatch.setattr(registry, "bootstrap_applications", bootstrap)
+    monkeypatch.setattr(artifacts, "artifact_payload", read)
+
+    if adapter == "cli":
+        status, payload = cli_payload("query_artifacts", arguments, root)
+        assert status == (0 if valid else 1)
+    else:
+        context = SimpleNamespace(
+            lifespan_context={
+                "trusted_modules": (),
+                "config": SimpleNamespace(delta_root=root),
+            },
+        )
+        result = inspection_tool(
+            "query_artifacts", arguments, ctx=cast("Context", context)
+        )
+        assert result.is_error is (not valid)
+        payload = result.structured_content
+        assert isinstance(payload, dict)
+
+    if valid:
+        assert order == ["validate", "bootstrap", "dispatch"]
+        assert payload["total_items"] == 0
+    else:
+        assert order == ["validate"]
+        assert payload["code"] == "param_type_mismatch"
+        assert "private" not in json.dumps(payload)
 
 
 @pytest.mark.parametrize(

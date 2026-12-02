@@ -40,10 +40,8 @@ def logs_payload(
     storage: StorageConfig | None = None,
 ) -> dict[str, Any]:
     """Read bounded failure-log excerpts within the configured log root."""
-    import polars as pl
-
-    from artisan.orchestration.run_status import resolve_step_number
-    from artisan.visualization.inspect import inspect_failures
+    from artisan.storage.io.retained_store import open_configured_store
+    from artisan.visualization.retained_inspect import retained_step_failures
 
     validate_int_range(
         tail_lines,
@@ -51,31 +49,14 @@ def logs_payload(
         minimum=1,
         maximum=MAX_TAIL_LINES,
     )
-    storage = StorageConfig() if storage is None else storage
-    opts = storage.delta_storage_options()
-    fs = storage.filesystem()
-
-    number = resolve_step_number(
-        root,
-        pipeline_run_id,
-        step_name,
-        storage_options=opts,
-        fs=fs,
-        files_root=files_root,
-    )
-    if number is None:
-        return _excerpt([], set(), False)
-
-    failures = inspect_failures(
-        root,
+    failures = retained_step_failures(
+        open_configured_store(root, files_root=files_root, storage=storage),
         pipeline_run_id=pipeline_run_id,
-        storage_options=opts,
-        fs=fs,
-        files_root=files_root,
+        step_name=step_name,
     )
     logs_root = os.path.join(os.path.dirname(root.rstrip("/")), "logs", "failures")
     paths: list[str] = []
-    for row in failures.filter(pl.col("step") == number).iter_rows(named=True):
+    for row in failures.iter_rows(named=True):
         if row["log"] is None:
             continue
         path = _contained_log_path(logs_root, row["log"])

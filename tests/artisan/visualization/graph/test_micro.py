@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Literal
 
 import graphviz
 import polars as pl
@@ -17,6 +18,7 @@ from artisan.utils.hashing import compute_content_digest
 from artisan.visualization.graph import (
     build_micro_graph,
     get_max_step_number,
+    micro,
     render_micro_graph,
     render_micro_graph_steps,
 )
@@ -420,3 +422,32 @@ class TestRenderMicroGraphSteps:
             with open(p, "rb") as f:
                 content = f.read()
             assert content[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_graph_sequence_keeps_evidence_from_before_first_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "delta"
+    commit_inspection_attempt(root, number=0, name="first")
+    commit_inspection_attempt(root, number=2, name="last")
+    render = micro.render_graph
+    rendered = []
+
+    def add_step_after_first_frame(
+        graph: graphviz.Digraph, output_path: str, format: Literal["svg", "png"]
+    ) -> str:
+        rendered.append(graph.source)
+        if len(rendered) == 1:
+            commit_inspection_attempt(root, number=1, name="late_arrival")
+        return render(graph, output_path, format)
+
+    monkeypatch.setattr(micro, "render_graph", add_step_after_first_frame)
+    paths = micro.render_micro_graph_steps(str(root), str(tmp_path / "images"))
+    assert [Path(path).name for path in paths] == [
+        "step_00.svg",
+        "step_01.svg",
+        "step_02.svg",
+    ]
+    assert "last" in rendered[-1]
+    assert all("late_arrival" not in frame for frame in rendered)
+    assert "late_arrival" in micro.build_micro_graph(str(root)).source

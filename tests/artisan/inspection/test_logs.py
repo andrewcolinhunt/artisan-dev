@@ -13,17 +13,17 @@ from artisan.inspection.logs import logs_payload
 def test_null_failure_log_is_skipped_without_hiding_available_logs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from artisan.orchestration import run_status
-    from artisan.visualization import inspect
+    from artisan.storage.io import retained_store
+    from artisan.visualization import retained_inspect
 
     root = tmp_path / "store"
     log = tmp_path / "logs" / "failures" / "known.log"
     log.parent.mkdir(parents=True)
     log.write_text("observed failure\n")
-    monkeypatch.setattr(run_status, "resolve_step_number", lambda *args, **kwargs: 1)
+    monkeypatch.setattr(retained_store, "open_configured_store", lambda *a, **k: None)
     monkeypatch.setattr(
-        inspect,
-        "inspect_failures",
+        retained_inspect,
+        "retained_step_failures",
         lambda *args, **kwargs: pl.DataFrame(
             {"step": [1, 1], "log": [None, "known.log"]}
         ),
