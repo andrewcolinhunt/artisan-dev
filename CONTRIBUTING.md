@@ -40,8 +40,20 @@ pixi install -e dev
 pixi run -e dev setup
 ```
 
-For parallel work, install an environment in each Git worktree and run commands
-from that checkout. See [worktree setup](docs/getting-started/using-pixi.md#working-in-multiple-worktrees).
+### Working in multiple worktrees
+
+Run Pixi from the Git worktree you are editing. In each new worktree, install
+its own development environment and check which Python and Artisan it uses.
+
+```bash
+cd /path/to/your/worktree
+pixi install -e dev
+pixi run -e dev python -c "import sys, artisan; print(sys.executable); print(artisan.__file__)"
+```
+
+Both paths should point into that worktree. Sharing or copying another
+worktree’s `.pixi/envs/` can load Artisan from the wrong checkout. Pixi’s
+package cache already shares downloads across worktrees.
 
 ### Environments
 

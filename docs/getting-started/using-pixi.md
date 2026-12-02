@@ -50,9 +50,10 @@ running it again from another environment replaces that kernel registration.
 
 ## Opening an interactive shell
 
-Use `pixi run` for one command or open a shell for interactive work:
-
-NOTE: should provide a couple of sentences about the other common options that people would be used to. conda activate, uv ..., venv... etc.
+If you usually use `conda activate` or activate a Python virtual environment,
+`pixi shell -e dev` opens a shell for Artisan development. For a single
+command, `pixi run -e dev python --version` runs Python in that environment,
+much as `uv run python --version` does in a uv project.
 
 ```bash
 pixi shell                 # Default environment
@@ -70,29 +71,6 @@ $ pixi shell -e dev
 ```
 
 Each terminal can use a different environment.
-
----
-
-(working-in-multiple-worktrees)=
-## Working in multiple worktrees
-
-NOTE: Remove this section from the getting-started guide. The README and
-CONTRIBUTING both link here, so update those links when moving the instructions.
-
-Run Pixi from the Git worktree you are editing. Each checkout keeps its own
-environments under `.pixi/envs/`, with its editable Artisan install pointing at
-that checkout. Install the development environment when starting a new worktree:
-
-```bash
-cd /path/to/your/worktree
-pixi install -e dev
-pixi run -e dev python -c "import sys, artisan; print(sys.executable); print(artisan.__file__)"
-```
-
-Both printed paths should belong to that worktree. Keep these installed
-environments separate: do not copy or symlink another worktree's `.pixi/envs`
-directory or use its interpreter. Pixi's shared package cache already reuses
-downloads across checkouts. Agents should use `--locked` for routine commands.
 
 ---
 
