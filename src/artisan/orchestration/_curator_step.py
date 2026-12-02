@@ -14,6 +14,7 @@ from artisan.execution.curator_worker import AdmittedCurator
 from artisan.execution.recording.durable import configuration_recorder
 from artisan.execution.recording.parquet_writer import StagingResult
 from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.orchestration._run_display import StepProgress
 from artisan.orchestration.curator_replay import (
     CuratorReplayPreparation,
     prepare_curator_replay_admission,
@@ -51,7 +52,7 @@ from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.cache.curator_lookup import lookup_curator
 from artisan.storage.core.curator_reader import CuratorReader
-from artisan.storage.core.curator_staging import read_staged_curator_result
+from artisan.storage.core.curator_staging import read_staged_curator_execution
 from artisan.utils._command_supervisor import CLEANUP_SECONDS
 from artisan.utils.command_supervisor import CommandOwnershipError
 from artisan.utils.external_tools import redact_values
@@ -123,6 +124,8 @@ class CuratorStep:
                 self.check_cancelled()
                 if hit is not None:
                     return self.results.reuse(hit)
+            if self.progress:
+                self.progress.activity = "running"
             handle = self._launch_curator(operation, self._reference, software)
             staged = self._wait_for_staged_result(handle)
             self.check_cancelled()
@@ -155,6 +158,7 @@ class CuratorStep:
         dispatch: AssignmentDispatch,
         replay_resources: RunnerResources | None = None,
     ) -> None:
+        self.progress: StepProgress | None = None
         self.record = record
         self.source = source
         self.tracker = tracker
@@ -277,16 +281,23 @@ class CuratorStep:
             raise RuntimeError(msg)
         if staged.execution_run_id is None:
             raise RuntimeError(staged.error or "Curator returned no sealed execution")
-        result = read_staged_curator_result(
+        result, timestamp = read_staged_curator_execution(
             admission,
             staged.execution_run_id,
             staging_root=self.dispatch.staging_root,
             committer=self.tracker.committer,
             duration_seconds=time.monotonic() - started,
         )
+        if self.progress and result.error:
+            self.progress.failure(self.recorder.sanitize(result.error))
         self.check_cancelled()
         assert self._reference is not None
-        return self.results.finish(self._reference, staged.execution_run_id, result)
+        published = self.results.finish(
+            self._reference, staged.execution_run_id, result
+        )
+        if self.progress and published == result and result.failed_count:
+            self.progress.curator_log = (staged.execution_run_id, timestamp)
+        return published
 
     @property
     def handles(self) -> tuple[CuratorHandle, ...]:
@@ -349,6 +360,12 @@ class CuratorStep:
         )
 
     def finish_failure(self, error: Exception) -> StepResult:
+        message = redact_values(
+            self.recorder.sanitize(str(error) or type(error).__name__),
+            tuple(self.dispatch.runtime_env.values()),
+        )
+        if self.progress and not self._user_cancelled:
+            self.progress.failure(message, step_error=True)
         self._stop.set()
         with self.lock:
             self._cancel_deadline = self._cancel_deadline or (
@@ -372,10 +389,6 @@ class CuratorStep:
         state = self.tracker.current_state(self.record.step_run_id)
         if state.status in TERMINAL_STEP_STATUSES:
             return state.to_step_result()
-        message = redact_values(
-            self.recorder.sanitize(str(error) or type(error).__name__),
-            tuple(self.dispatch.runtime_env.values()),
-        )
         if self._reference is not None:
             return self.results.finish_without_execution(self._reference, error=message)
         cancelled = state.cancellation_status == CancellationStatus.CONFIRMED
@@ -403,9 +416,14 @@ class CuratorStep:
                 and state.cancellation_status is not None
             ):
                 status = state.cancellation_status
-            return self.results.record_cancellation(
+            current = self.results.record_cancellation(
                 self.record.step_run_id, CancellationAcknowledgement(status)
             )
+        if self.progress:
+            self.progress.cancelling = (
+                current.cancellation_status == CancellationStatus.REQUESTED
+            )
+        return current
 
     def _owners_state(self) -> OwnershipState:
         try:

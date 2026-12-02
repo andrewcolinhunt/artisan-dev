@@ -14,10 +14,11 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, TextIO
 from urllib.parse import quote
 from uuid import uuid4
 
+from pydantic import BaseModel
 from rich.console import Console
 from rich.highlighter import RegexHighlighter
 from rich.theme import Theme
@@ -58,21 +59,38 @@ def configure_logging(
             logging.getLogger(name).setLevel(logging.INFO)
 
 
-def configure_default_logging() -> None:
+def configure_default_logging() -> Console | None:
     """Install automatic console output without changing explicit severity."""
     logger = logging.getLogger("artisan")
-    if not logger.handlers:
+    ancestor: logging.Logger | None = logger
+    while ancestor is not None:
+        if any(
+            not isinstance(h, (_ConsoleHandler, _SessionFileHandler))
+            for h in ancestor.handlers
+        ):
+            return None
+        ancestor = ancestor.parent if ancestor.propagate else None
+    if not any(isinstance(h, _ConsoleHandler) for h in logger.handlers):
         if logger.level == logging.NOTSET:
             logger.setLevel(logging.INFO)
-        _install_console_handler(logger)
+        _install_console_handler(logger, stream=sys.stderr)
         for name in _NOISY_LOGGERS:
             logging.getLogger(name).setLevel(logging.CRITICAL)
 
+    if logger.isEnabledFor(logging.INFO):
+        handler = next(h for h in logger.handlers if isinstance(h, _ConsoleHandler))
+        if handler.console.file is sys.stderr:
+            return handler.console
+        return Console(file=sys.stderr)
+    return None
 
-def _install_console_handler(logger: logging.Logger) -> None:
+
+def _install_console_handler(
+    logger: logging.Logger, *, stream: TextIO | None = None
+) -> None:
     """Install the shared console format while preserving configured handlers."""
-    if not logger.handlers:
-        handler = _ConsoleHandler(stream=sys.stdout)
+    if not any(not isinstance(h, _SessionFileHandler) for h in logger.handlers):
+        handler = _ConsoleHandler(stream=stream or sys.stdout)
         handler.setFormatter(logging.Formatter(_LOG_FORMAT, datefmt=_LOG_DATEFMT))
         logger.addHandler(handler)
     logger.propagate = False
@@ -129,6 +147,10 @@ class _ConsoleHandler(logging.StreamHandler):  # type: ignore[type-arg]
 
     def emit(self, record: logging.LogRecord) -> None:
         """Format and print a log record through the Rich console."""
+        if getattr(record, "run_summary", False) or (
+            _DISPLAY.get() and getattr(record, "modal_event", None) is not None
+        ):
+            return
         try:
             message = self.format(record)
             self.console.print(message, soft_wrap=True)
@@ -139,6 +161,25 @@ class _ConsoleHandler(logging.StreamHandler):  # type: ignore[type-arg]
 
 
 _LOG_SESSION: ContextVar[str | None] = ContextVar("artisan_log_session", default=None)
+
+
+_DISPLAY: ContextVar[bool] = ContextVar("artisan_run_display", default=False)
+
+
+def run_log_context() -> tuple[str | None, bool]:
+    """Capture only the logging identities needed by provider threads."""
+    return _LOG_SESSION.get(), _DISPLAY.get()
+
+
+@contextmanager
+def bind_run_log(session: str | None, display: bool) -> Iterator[None]:
+    log_token = _LOG_SESSION.set(session)
+    display_token = _DISPLAY.set(display)
+    try:
+        yield
+    finally:
+        _DISPLAY.reset(display_token)
+        _LOG_SESSION.reset(log_token)
 
 
 class RunLogSession:
@@ -192,6 +233,13 @@ class _SessionFileHandler(logging.handlers.RotatingFileHandler):
         except BaseException:
             self.close()
             raise
+
+    def format(self, record: logging.LogRecord) -> str:
+        line = super().format(record)
+        event = getattr(record, "modal_event", None)
+        if isinstance(event, BaseModel):
+            return f"{line} {event.model_dump_json(exclude_none=True)}"
+        return line
 
     def filter(self, record: logging.LogRecord) -> bool | logging.LogRecord:
         """Accept only the owning context, without retaining a manager."""

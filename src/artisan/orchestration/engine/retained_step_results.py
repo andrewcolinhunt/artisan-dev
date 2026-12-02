@@ -163,6 +163,8 @@ class RetainedStepResults:
         self.committer = tracker.committer
         self.reader = RetainedReader(self.committer)
         self.checkpoint = checkpoint
+        self.capture_selection = False
+        self.completed_source: tuple[str, StepResultPlan] | None = None
 
     def record_cancellation(
         self, step_run_id: str, outcome: CancellationAcknowledgement
@@ -308,7 +310,7 @@ class RetainedStepResults:
 
     def _verify_source_completion(
         self, plan: StepResultPlan, read: RetainedReadSnapshot
-    ) -> None:
+    ) -> str:
         read.require_committer(self.committer)
         if self._read_plan(plan.step_run_id) != plan:
             msg = "Whole-step cache source changed its immutable plan"
@@ -320,6 +322,7 @@ class RetainedStepResults:
         state = read_step_attempt(read, plan.step_run_id).state
         self._verify_sources(plan, read, state)
         _verify_terminal(plan, read, state)
+        return state.pipeline_run_id
 
     def publish_step_result(
         self,
@@ -432,11 +435,13 @@ class RetainedStepResults:
                 with self.committer._read_snapshot() as read:
                     history = read_step_attempt(read, step_run_id)
                     state = history.state
-                    self._verify_sources(plan, read, state)
+                    source = self._verify_sources(plan, read, state)
                     controls = read.controls
                     control = control_for(plan, controls)
                     if control is not None and control["state"] == "complete":
                         _verify_terminal(plan, read, state)
+                        if self.capture_selection and plan.result.failed_count:
+                            self.completed_source = source
                         return plan.result
                     if control is not None and control["state"] != "planned":
                         msg = "Step result plan is not eligible for recovery"
@@ -468,7 +473,7 @@ class RetainedStepResults:
                 self._checkpoint("terminal")
             with self.committer._read_snapshot() as read:
                 state = read_step_attempt(read, step_run_id).state
-                self._verify_sources(plan, read, state)
+                source = self._verify_sources(plan, read, state)
             complete_control(
                 plan,
                 uri_join(self.committer.delta_root, TablePath.LOGICAL_COMMITS.value),
@@ -478,6 +483,8 @@ class RetainedStepResults:
                 state = read_step_attempt(read, step_run_id).state
                 _verify_terminal(plan, read, state)
             self._checkpoint("complete")
+            if self.capture_selection and plan.result.failed_count:
+                self.completed_source = source
             return plan.result
 
     def outputs(self, step_run_id: str) -> tuple[AcceptedRole, ...]:
@@ -548,7 +555,7 @@ class RetainedStepResults:
 
     def _verify_sources(
         self, plan: StepResultPlan, read: RetainedReadSnapshot, state: StepState
-    ) -> None:
+    ) -> tuple[str, StepResultPlan]:
         read.require_committer(self.committer)
         _verify_plan_admission(plan, read, state)
         states = self.committer.journal.states(
@@ -561,16 +568,17 @@ class RetainedStepResults:
             verify_step_reuse_source(
                 plan, read.controls, {source.step_run_id: source}, self.committer
             )
-            self._verify_source_completion(source, read)
+            source_run_id = self._verify_source_completion(source, read)
             verify_step_inputs(
                 plan.decision_admissions,
                 source.decision_admissions,
                 self.reader,
                 _read=read,
             )
-        else:
-            for receipt in dict.fromkeys(plan.selected_receipts):
-                self.reader._read(receipt, read)
+            return source_run_id, source
+        for receipt in dict.fromkeys(plan.selected_receipts):
+            self.reader._read(receipt, read)
+        return state.pipeline_run_id, plan
 
     def _validate_terminal(
         self,

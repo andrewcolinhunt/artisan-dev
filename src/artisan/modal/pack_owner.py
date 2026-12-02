@@ -29,6 +29,7 @@ from artisan.orchestration.runner_api import (
     OwnershipState,
     WorkerOwner,
 )
+from artisan.utils.logging import bind_run_log, run_log_context
 
 _LOGGER = logging.getLogger("artisan.modal.call_owner")
 _UNKNOWN = "Modal input ended without confirmed worker cleanup"
@@ -89,6 +90,7 @@ class ModalPackOwner:
         self._observations: list[CallObservation] = []
         self._call_id: str | None = None
         self._diagnostic_write_error: str | None = None
+        self._log_context = run_log_context()
         self._lock = threading.RLock()
         self._units = tuple(_Unit() for _ in range(count))
         self._sent: set[int | None] = set()
@@ -111,6 +113,7 @@ class ModalPackOwner:
         self._cancel_thread: threading.Thread | None = None
 
     def start(self) -> None:
+        self._log_context = run_log_context()
         self._observe("start")
         try:
             self._thread.start()
@@ -511,7 +514,8 @@ class ModalPackOwner:
                 else None,
             )
             self._observations.append(event)
-        _LOGGER.info("Modal call observation", extra={"modal_event": event})
+        with bind_run_log(*self._log_context):
+            _LOGGER.info("Modal call observation", extra={"modal_event": event})
 
     @property
     def diagnostic_write_error(self) -> str | None:

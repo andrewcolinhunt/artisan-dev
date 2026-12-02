@@ -14,6 +14,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
     StepDisposition,
     StepStatus,
 )
+from artisan.utils.configuration_secrets import safe_text
 
 
 class StepResult(BaseModel):
@@ -56,6 +57,18 @@ class StepResult(BaseModel):
     )
 
     _source: StepSource | None = PrivateAttr(default=None)
+
+    def _repr_mimebundle_(self, **kwargs: object) -> dict[str, str]:
+        """Show a compact notebook value without loading artifacts or diagnostics."""
+        label = safe_text(self.step_name)
+        fields = [label, self.status.value]
+        if self.total_count:
+            fields.append(
+                f"{self.succeeded_count:,} succeeded, {self.failed_count:,} failed"
+            )
+        if self.disposition == StepDisposition.CACHE_HIT:
+            fields.append("reused from cache")
+        return {"text/plain": f"StepResult({', '.join(fields)})"}
 
     def _bind_source(self, source: StepSource) -> StepResult:
         """Attach live source context to a copy, leaving durable facts unchanged."""

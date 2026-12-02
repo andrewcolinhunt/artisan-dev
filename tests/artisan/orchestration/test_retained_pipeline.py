@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -450,7 +451,13 @@ class _PartialTransform(Transform):
 
 def test_pipeline_whole_step_policy_run_submit_override_and_resume_audit(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    logger = logging.getLogger("artisan")
+    monkeypatch.setattr(logger, "handlers", [])
+    monkeypatch.setattr(logger, "propagate", False)
+    monkeypatch.setattr(logger, "level", logging.NOTSET)
     pipeline, runner = _pipeline(tmp_path)
     inputs = {"structure": [structure(0), structure(1)]}
     packing = {"units_per_worker": 2, "max_workers": 1}
@@ -465,6 +472,7 @@ def test_pipeline_whole_step_policy_run_submit_override_and_resume_audit(
             ).status
             == StepStatus.PARTIAL
         )
+    capsys.readouterr()
     pack_count = len(runner.packs)
     with PipelineManager.create(
         "reused",
@@ -482,6 +490,14 @@ def test_pipeline_whole_step_policy_run_submit_override_and_resume_audit(
         assert read_current_step_outputs(
             pipeline_store(reused), hit.step_run_id
         ) == read_current_step_outputs(pipeline_store(pipeline), original.step_run_id)
+    reused_display = capsys.readouterr().err
+    assert "1 succeeded, 1 failed · reused from cache" in reused_display
+    assert "synthetic partial failure" in reused_display
+    assert (
+        f"Run {pipeline.config.pipeline_run_id} · step attempt {original.step_run_id}"
+        in reused_display
+    )
+    assert "First failure observed" not in reused_display
     with PipelineManager.resume(
         pipeline.config.delta_root,
         pipeline.config.staging_root,
@@ -500,6 +516,7 @@ def test_pipeline_whole_step_policy_run_submit_override_and_resume_audit(
         assert [
             json.loads(state.compute_options_json)["cache_policy"] for state in states
         ] == ["step_completed", "all_succeeded"]
+    assert "1 prior step" in capsys.readouterr().err
     with PipelineManager.create(
         "override",
         pipeline.config.delta_root,

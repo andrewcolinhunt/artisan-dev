@@ -435,8 +435,8 @@ def test_logging_reaches_controller_context_and_isolates_sessions(
     assert "first controller marker" in one
     assert "first controller marker" not in two
     assert "Pipeline 'one': cancellation requested" in one
-    assert "Pipeline 'one' complete" in one
-    assert "Pipeline 'two' complete" in two
+    assert "Pipeline one succeeded" in one
+    assert "Pipeline two finished with no steps" in two
     assert "unbound marker" not in one + two
     assert first._log_session is not None
     assert first._log_session._handler not in log_capture.handlers

@@ -30,6 +30,7 @@ def _reset_loggers():
         artisan_logger.propagate,
     )
     artisan_logger.handlers.clear()
+    artisan_logger.propagate = False
     artisan_logger.setLevel(logging.NOTSET)
     yield
     for handler in artisan_logger.handlers[:]:
@@ -274,3 +275,15 @@ def test_session_attach_error_closes_open_sink(tmp_path, monkeypatch):
         RunLogSession(str(tmp_path), "broken")
     assert handlers[0].stream is None
     assert handlers[0] not in logger.handlers
+
+
+def test_default_logging_preserves_inherited_application_handler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logger = logging.getLogger("artisan")
+    logger.propagate = True
+    monkeypatch.setattr(logging.getLogger(), "handlers", [logging.NullHandler()])
+    assert configure_default_logging() is None
+    assert logger.propagate
+    assert logger.level == logging.NOTSET
+    assert not logger.handlers
