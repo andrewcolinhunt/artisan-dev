@@ -38,6 +38,14 @@ def _file_digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _require_observed_worker_platform() -> None:
+    system = platform.system()
+    if system == "Linux" or (system == "Darwin" and platform.machine() == "arm64"):
+        return
+    msg = "Observed local workers require Linux or Apple Silicon macOS"
+    raise ValueError(msg)
+
+
 @dataclass(frozen=True)
 class ObservedWorker:
     """Observed Python and package metadata; ambient software is not cacheable."""
@@ -75,9 +83,9 @@ class ObservedWorker:
 
     def verify(self) -> None:
         """Check the selected interpreter and package compatibility before execution."""
+        _require_observed_worker_platform()
         if (
-            platform.system() != "Linux"
-            or Path(sys.executable).absolute() != self.executable
+            Path(sys.executable).absolute() != self.executable
             or Path(sys.prefix) != self.prefix
             or Path(sys.base_prefix) != self.base_prefix
             or not self.executable.is_file()
@@ -99,9 +107,7 @@ class ObservedWorker:
 
 def observe_current_worker(names: Sequence[str]) -> ObservedWorker:
     """Measure this interpreter and selected packages without qualifying a child."""
-    if platform.system() != "Linux":
-        msg = "Observed local workers require Linux"
-        raise ValueError(msg)
+    _require_observed_worker_platform()
     executable = Path(sys.executable).absolute()
     if not executable.is_file() or not os.access(executable, os.X_OK):
         msg = "The current Python executable is unavailable"

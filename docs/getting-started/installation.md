@@ -9,7 +9,8 @@ Upgrading an existing checkout or store? Read [Before upgrading](#before-upgradi
 
 - [Pixi](https://pixi.sh) **0.83.0**, which installs Python 3.12 and the other
   dependencies
-- **Local workers:** Linux x86-64 or ARM64 for native Python operations.
+- **Local workers:** The default Python runner supports Linux x86-64, Linux ARM64,
+  and Apple Silicon macOS for native Python operations.
   Preparing and running managed command operations requires Linux x86-64.
 - **Apple Silicon macOS:** The lockfile also supports installation for storage,
   inspection, and controlling prepared Linux workers on Modal.
