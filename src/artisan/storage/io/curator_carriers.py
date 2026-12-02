@@ -71,7 +71,7 @@ class CuratorCarrierStager:
         if not artifact.EXTERNALLY_BACKED:
             return
         assert artifact.artifact_id is not None
-        uri = artifact._managed_location
+        uri = cast(str, artifact._managed_location)
         captured = verify_owned_curator_file(uri)
         source_fs = LocalFileSystem() if captured is not None else self.fs
         with TemporaryDirectory(prefix="artisan-curator-carriers-") as scratch:

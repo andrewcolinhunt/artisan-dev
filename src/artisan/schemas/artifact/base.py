@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from enum import Enum
 from pathlib import Path
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar, Self, cast
 
 import polars as pl
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
@@ -140,7 +140,7 @@ class Artifact(BaseModel):
     @property
     def _managed_location(self) -> str | None:
         """Return the current location of a managed carrier, if bound."""
-        return getattr(self, self._managed_location_field())
+        return cast(str | None, getattr(self, self._managed_location_field()))
 
     def _bind_managed_location(self, location: str) -> None:
         """Assign a managed carrier location in place."""
