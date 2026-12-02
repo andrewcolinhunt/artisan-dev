@@ -117,7 +117,8 @@ class RunOutput:
                 ):
                     from IPython.display import display
 
-                    self._handle = display(self._bundle(), raw=True, display_id=True)  # type: ignore[no-untyped-call]
+                    publish: Callable[..., _NotebookDisplay | None] = display
+                    self._handle = publish(self._bundle(), raw=True, display_id=True)
                     if self._handle is not None:
                         return
             self._terminal = (
