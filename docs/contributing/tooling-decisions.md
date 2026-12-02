@@ -90,7 +90,7 @@ parallel suites. Notebook tests execute the tutorial cells.
 
 Notebook assertions check expected outcomes; execution alone catches only code
 failures. The docs build checks rendering. The
-[task list](../getting-started/using-pixi.md#dev-environment)
+[task list](contributor-tasks.md#dev-environment)
 and [documentation guide](writing-docs.md#building-and-previewing-docs) describe
 how to run the relevant checks.
 

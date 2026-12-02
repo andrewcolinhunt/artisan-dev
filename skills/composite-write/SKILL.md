@@ -7,9 +7,9 @@ description: Write, scaffold, or review an Artisan CompositeDefinition that conn
 
 Implement the requested composition with the installed public API. Inspect the
 child operations' role, parameter, and lineage contracts before wiring them.
-Use [Write Composite Operations](../../docs/how-to-guides/writing-composite-operations.md)
-for the maintained example and [CompositeDefinition Reference](../../docs/reference/composite-definition.md)
-for public entry points. In an installed application without this source tree,
+See the [composite writing example](../../docs/how-to-guides/writing-composite-operations.md)
+and its [wiring methods](../../docs/how-to-guides/writing-composite-operations.md#composite-wiring-methods).
+In an installed application without this source tree,
 consult the corresponding published documentation and installed docstrings.
 
 ## Choose the boundary

@@ -28,8 +28,6 @@ Build operations, configure pipelines, and work with results.
   Bind prepared weights or reference bundles and inspect explicit model defaults
 - [Run Remote Workers](running-remote-workers.md) -- Prepare a provider worker
   and configure shared result storage
-- [Debug a Recorded Execution](debugging-executions.md) -- Replay one unit and
-  retain diagnostic evidence
 - [Prepare Tool Container Images](op-container-images.md) -- Build OCI or SIF
   tool images from a locked Pixi project
 - [Configuring S3-Compatible Storage](configuring-s3.md) -- Point Delta
@@ -39,6 +37,8 @@ Build operations, configure pipelines, and work with results.
 
 - [Inspect Evidence Locally](inspecting-evidence.md) -- Find available queries
   and inspect runs through Python or the CLI
+- [Debug a Recorded Execution](debugging-executions.md) -- Replay one unit and
+  retain diagnostic evidence
 - [Export Complete Evidence](exporting-evidence.md) -- Save and verify complete
   assessments and comparisons
 - [Export a Sanitized Inspection Store](exporting-publication-stores.md) -- Share

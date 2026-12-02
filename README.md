@@ -204,7 +204,7 @@ pixi run -e dev test-unit
 
 `test` includes local notebooks and requires Docker for container checks. S3
 tests use MinIO in Docker or a configured S3 endpoint. Modal checks are separate.
-See the [development task list](docs/getting-started/using-pixi.md#dev-environment)
+See the [development task list](docs/contributing/contributor-tasks.md#dev-environment)
 for focused suites and their resource requirements.
 
 ### Formatting and linting

@@ -540,7 +540,7 @@ assert pipeline.finalize()["overall_success"]
 ## Cross-references
 
 - [Configuring Execution](configuring-execution.md) — resources, batching, step runners
-- [CompositeDefinition Reference](../reference/composite-definition.md) — composite entry points and usage
+- [Composite wiring methods](writing-composite-operations.md#composite-wiring-methods) — connect child calls and select their public outputs
 - [First Pipeline Tutorial](../tutorials/01-getting-started/01-first-pipeline.ipynb) — interactive walkthrough
 - [Execution Flow](../concepts/execution-flow.md) — what happens under the hood
 - [Writing Creator Operations](writing-creator-operations.md) — building custom operations

@@ -199,7 +199,7 @@ entry points. Cover results, errors, and meaningful side effects such as files
 written. Those checks should still apply when private helpers move or disappear.
 
 Markers distinguish pipeline integration from resource requirements. The
-[development task list](../getting-started/using-pixi.md#dev-environment) describes
+[development task list](contributor-tasks.md#dev-environment) describes
 which suites need Docker, object storage, or Modal credentials. Run the checks
 appropriate to the change and the repository's required pre-PR checks.
 
