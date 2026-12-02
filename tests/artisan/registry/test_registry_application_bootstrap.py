@@ -214,3 +214,86 @@ def test_bootstrap_rejects_cached_dependency_with_rolled_back_registrations(
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("outer_fails", [False, True])
+def test_bootstrap_rejects_dependency_with_pending_registrations_on_other_thread(
+    tmp_path: Path, outer_fails: bool
+) -> None:
+    (tmp_path / "paused_parent.py").write_text(
+        dedent("""
+        from __main__ import dependency_loaded, finish_import
+        import pending_dependency
+
+        dependency_loaded.set()
+        assert finish_import.wait(10)
+        """)
+        + ('raise RuntimeError("private import error")\n' if outer_fails else "")
+    )
+    (tmp_path / "pending_dependency.py").write_text(
+        dedent("""
+        from artisan.operations.base import OperationDefinition
+
+
+        class PendingOperation(OperationDefinition):
+            name = "pending_example"
+            description = "Fixture operation."
+
+            def execute_function(self, inputs):
+                return None
+        """)
+    )
+    (tmp_path / "unrelated_application.py").write_text("pass\n")
+    script = dedent("""
+        import sys
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        from artisan.errors import ApplicationRegistrationError
+        from artisan.operations.base import OperationDefinition
+        from artisan.registry import bootstrap_applications, discover
+
+        sys.path.insert(0, sys.argv[1])
+        outer_fails = sys.argv[2] == "True"
+        dependency_loaded = Event()
+        finish_import = Event()
+        bootstrap_applications(())
+        with ThreadPoolExecutor() as executor:
+            attempt = executor.submit(discover, ["paused_parent"], include_environment=False)
+            try:
+                assert dependency_loaded.wait(10)
+                assert "pending_dependency" in sys.modules
+                assert "pending_example" not in OperationDefinition.get_all()
+                bootstrap_applications(("unrelated_application",))
+                try:
+                    bootstrap_applications(("pending_dependency",))
+                except ApplicationRegistrationError as exc:
+                    assert exc.envelope.recovery_hint == "RETRY_LATER"
+                    assert exc.__cause__ is None
+                else:
+                    raise AssertionError("Startup accepted a dependency's pending registrations")
+            finally:
+                finish_import.set()
+            assert bool(attempt.result().errors) is outer_fails
+
+        if outer_fails:
+            try:
+                bootstrap_applications(("pending_dependency",))
+            except ApplicationRegistrationError as exc:
+                assert "restart the interpreter" in str(exc)
+                assert "private import error" not in str(exc.to_dict())
+            else:
+                raise AssertionError("Startup accepted a dependency's rolled-back registrations")
+            assert "pending_example" not in OperationDefinition.get_all()
+        else:
+            bootstrap_applications(("pending_dependency",))
+            assert OperationDefinition.get("pending_example").__module__ == "pending_dependency"
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), str(outer_fails)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
