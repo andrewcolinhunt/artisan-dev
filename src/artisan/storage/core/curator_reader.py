@@ -20,6 +20,7 @@ from artisan.schemas.provenance.projection import (
     AcceptedCuratorOccurrence,
     AcceptedProducer,
 )
+from artisan.storage.cache.curator_identity import reusable_curator_cache_key
 from artisan.storage.cache.curator_reuse_proof import curator_source_matches
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
@@ -228,6 +229,7 @@ class CuratorReader:
             source_admission,
             source.cache_proof,
             CuratorView(self.committer, admission.view, _read=read),
+            cache_key=reusable_curator_cache_key(admission),
         ):
             msg = "Curator reuse no longer matches its exact admitted source proof"
             raise StoreIntegrityError(msg)
