@@ -191,8 +191,8 @@ require relocking. See
 [reviewing lockfile changes](docs/getting-started/using-pixi.md#reviewing-lockfile-changes)
 for the refresh and review workflow.
 
-Each Git worktree uses its own Pixi environments. Run commands from the checkout
-you are editing; see [working in multiple worktrees](docs/getting-started/using-pixi.md#working-in-multiple-worktrees).
+Each Git worktree uses its own Pixi environments. For setup and verification,
+see [working in multiple worktrees](CONTRIBUTING.md#working-in-multiple-worktrees).
 
 ### Running tests
 
