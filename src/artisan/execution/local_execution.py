@@ -76,6 +76,7 @@ def execute_local_call(
     tool_backend: Literal["pixi", "docker", "apptainer"] = "pixi",
     cache_root: Path | None = None,
     step_number: int | None = None,
+    isolate_inputs: bool = False,
 ) -> ArtifactResult:
     """Execute a validated local boundary using caller-owned paths and context."""
     if next(partition_local_inputs(inputs, plan.recipe.policy), None) is None:
@@ -83,7 +84,9 @@ def execute_local_call(
             artifacts={spec.role: [] for spec in plan.recipe.outputs},
             lineage={spec.role: [] for spec in plan.recipe.outputs},
         )
-    inputs, captured = _clone_external_artifacts(inputs, captured)
+    inputs, captured = _local_artifact_handles(
+        inputs, captured, isolate_inputs=isolate_inputs
+    )
     inventory = [artifact for values in inputs.values() for artifact in values]
     inventory.extend(captured.values())
     _validate_local_carriers(inventory)
@@ -192,18 +195,20 @@ def select_local_software(
     )
 
 
-def _clone_external_artifacts(
+def _local_artifact_handles(
     inputs: Mapping[str, Sequence[Artifact]],
     captured: Mapping[OccurrenceAddress, Artifact],
+    *,
+    isolate_inputs: bool,
 ) -> tuple[dict[str, tuple[Artifact, ...]], dict[OccurrenceAddress, Artifact]]:
     clones: dict[int, Artifact] = {}
 
     def clone(artifact: Artifact) -> Artifact:
-        if not artifact.EXTERNAL_REFERENCE:
+        if not isolate_inputs and not artifact.EXTERNAL_REFERENCE:
             return artifact
         key = id(artifact)
         if key not in clones:
-            clones[key] = artifact.model_copy(deep=True)
+            clones[key] = artifact.model_copy(deep=not isolate_inputs)
         return clones[key]
 
     return (
