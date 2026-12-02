@@ -12,6 +12,7 @@ For a higher-level step-based view, see ``artisan.visualization.graph.macro``.
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from typing import Literal, cast
 
 import graphviz
@@ -160,6 +161,29 @@ def build_micro_graph(
     Returns:
         Graphviz Digraph object (renders inline in Jupyter).
     """
+    data = _read_graph_data(
+        delta_root, storage_options, fs, pipeline_run_id, files_root
+    )
+    return _build_graph(data, max_step)
+
+
+@dataclass(frozen=True)
+class _GraphData:
+    executions: pl.DataFrame
+    artifact_index: pl.DataFrame
+    exec_edges: pl.DataFrame
+    artifact_edges: pl.DataFrame
+    name_labels: dict[str, str]
+    run_scoped: bool
+
+
+def _read_graph_data(
+    delta_root: str,
+    storage_options: dict[str, str] | None,
+    fs: AbstractFileSystem | None,
+    pipeline_run_id: str | None,
+    files_root: str | None,
+) -> _GraphData:
     committer = open_configured_store(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
     )
@@ -202,6 +226,21 @@ def build_micro_graph(
             )
         name_labels = _load_artifact_labels(snapshot, artifact_index)
 
+    return _GraphData(
+        executions=executions,
+        artifact_index=artifact_index,
+        exec_edges=exec_edges,
+        artifact_edges=artifact_edges,
+        name_labels=name_labels,
+        run_scoped=pipeline_run_id is not None,
+    )
+
+
+def _build_graph(data: _GraphData, max_step: int | None) -> graphviz.Digraph:
+    executions = data.executions
+    artifact_index = data.artifact_index
+    exec_edges = data.exec_edges
+    artifact_edges = data.artifact_edges
     if max_step is not None:
         executions = executions.filter(pl.col("origin_step_number") <= max_step)
 
@@ -209,7 +248,7 @@ def build_micro_graph(
         exec_edges = exec_edges.filter(
             pl.col("execution_run_id").is_in(included_exec_ids)
         )
-        if pipeline_run_id is None:
+        if not data.run_scoped:
             artifact_index = artifact_index.filter(
                 pl.col("origin_step_number") <= max_step
             )
@@ -228,7 +267,7 @@ def build_micro_graph(
             & pl.col("target_artifact_id").is_in(included_artifact_ids)
         )
 
-    artifact_labels = _build_artifact_labels(artifact_index, name_labels)
+    artifact_labels = _build_artifact_labels(artifact_index, data.name_labels)
 
     graph = graphviz.Digraph("provenance", format="svg")
     apply_default_layout(graph)
@@ -447,8 +486,10 @@ def get_max_step_number(
     )
     with committer._read_snapshot() as snapshot:
         executions = _execution_rows(snapshot, pipeline_run_id)
-    if executions.is_empty():
-        return None
+    return _max_execution_step(executions)
+
+
+def _max_execution_step(executions: pl.DataFrame) -> int | None:
     return cast("int | None", executions["origin_step_number"].max())
 
 
@@ -480,9 +521,8 @@ def render_micro_graph_steps(
     output_dir = str(output_dir)
     os.makedirs(output_dir, exist_ok=True)
 
-    max_step = get_max_step_number(
-        delta_root, storage_options=storage_options, fs=fs, files_root=files_root
-    )
+    data = _read_graph_data(delta_root, storage_options, fs, None, files_root)
+    max_step = _max_execution_step(data.executions)
     if max_step is None:
         return []
 
@@ -490,15 +530,8 @@ def render_micro_graph_steps(
     for step in range(max_step + 1):
         filename = f"step_{step:02d}"
         output_path = os.path.join(output_dir, filename)
-        rendered = render_micro_graph(
-            delta_root,
-            output_path,
-            format=format,
-            max_step=step,
-            storage_options=storage_options,
-            fs=fs,
-            files_root=files_root,
+        rendered_paths.append(
+            render_graph(_build_graph(data, step), output_path, format)
         )
-        rendered_paths.append(rendered)
 
     return rendered_paths
