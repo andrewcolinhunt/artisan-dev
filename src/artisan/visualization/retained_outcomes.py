@@ -13,10 +13,7 @@ from artisan.orchestration.engine.retained_artifact_query import (
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.storage.core.step_history import (
-    read_step_history,
-    select_current_steps,
-)
+from artisan.storage.core.step_history import read_step_history
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.visualization.comparison import (
@@ -51,8 +48,9 @@ def read_retained_metric_observations(
 ) -> MetricObservationSet:
     """Read a selected role's inline metrics under one fresh metadata proof.
 
-    Exact historical attempts use their own terminal selection. Otherwise the
-    latest attempt masks prior results, including when it has no usable outputs.
+    Exact historical attempts use their own terminal selection. A name alone
+    selects the current attempt at the highest matching position, even when it
+    has no usable outputs.
     No unrelated artifact payloads, external carriers or diagnostics are read.
     """
     return _read_populations(
@@ -115,15 +113,7 @@ def _read_populations(
         raise OutcomeSelectionError(msg) from error
     with committer._read_snapshot() as snapshot:
         _, attempts = read_step_history(snapshot)
-        resolved = [
-            _resolve_selection(
-                attempts
-                if item.step_run_id is not None
-                else select_current_steps(attempts, item.pipeline_run_id),
-                item,
-            )
-            for item in selections
-        ]
+        resolved = [_resolve_selection(attempts, item) for item in selections]
         if any(
             _population_state(state, item.role)[0] == "available"
             for state, item in resolved

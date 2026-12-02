@@ -61,8 +61,8 @@ def register(mcp: FastMCP) -> None:
 
         Direct, cached and passthrough outputs retain current/origin identity.
         Metadata requires explicit metadata_keys; payloads and role grouping are
-        not returned. Unknown steps give empty pages. Repeated step names select
-        the existing first match, so resolve uniqueness through run status first.
+        not returned. A name selects the highest current position with that name.
+        A missing step or unavailable outputs give an empty page.
         """
         return inspection_tool(
             "get_step_result",

@@ -14,6 +14,7 @@ from artisan.schemas.provenance.projection import ProjectedOccurrence
 from artisan.storage.core.artifact_query import ArtifactRef, _parse_metadata
 from artisan.storage.core.committed_scan import verify_snapshot_effect
 from artisan.storage.core.step_history import (
+    read_named_current_step,
     read_step_history,
     select_current_steps,
 )
@@ -51,6 +52,26 @@ def query_retained_artifacts(
         return _references_for_states(
             snapshot,
             states,
+            pipeline_run_id=pipeline_run_id,
+            artifact_type=artifact_type,
+        )
+
+
+def query_named_step_artifacts(
+    committer: RetainedCommitter,
+    *,
+    pipeline_run_id: str,
+    step_name: str,
+    artifact_type: str | None = None,
+) -> list[ArtifactRef]:
+    """List accepted exports at the highest matching current position."""
+    with committer._read_snapshot() as snapshot:
+        state = read_named_current_step(snapshot, pipeline_run_id, step_name)
+        if state is None:
+            return []
+        return _references_for_states(
+            snapshot,
+            [state],
             pipeline_run_id=pipeline_run_id,
             artifact_type=artifact_type,
         )

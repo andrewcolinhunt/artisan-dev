@@ -32,6 +32,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
     StepStatus,
 )
 from artisan.schemas.orchestration.step_state import StepState
+from artisan.storage.core.step_history import select_current_steps, select_named_step
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
 
 
@@ -103,7 +104,11 @@ def _spec_fingerprint(domain: str, spec: BaseModel) -> str:
 
 
 class OutcomeSelection(StrictModel):
-    """Select a run, named step and role, optionally fixing position or history."""
+    """Select a run, named step and role, optionally fixing position or history.
+
+    A name alone selects the highest current position with that name, regardless
+    of status or role availability.
+    """
 
     pipeline_run_id: Label
     step_name: Label
@@ -289,7 +294,7 @@ def read_metric_observations(
         Complete observations or an unavailable population with lifecycle evidence.
 
     Raises:
-        OutcomeSelectionError: Request is invalid, ambiguous or not a metric role.
+        OutcomeSelectionError: Request is invalid or does not select a metric role.
         ArtifactIntegrityError: Selected persisted metric evidence is inconsistent.
     """
     try:
@@ -336,7 +341,7 @@ def assess_outcomes(
 
     Raises:
         AssessmentSpecError: Criteria are invalid, before any storage read.
-        OutcomeSelectionError: The selected attempt/role is invalid or ambiguous.
+        OutcomeSelectionError: The selected attempt or role is invalid.
         ArtifactIntegrityError: Selected metric evidence fails integrity checks.
     """
     try:
@@ -373,25 +378,30 @@ class _Projection(StrictModel):
 def _resolve_selection(
     states: list[StepState], selection: OutcomeSelection
 ) -> tuple[StepState, ResolvedOutcomeSelection]:
-    matches = [
-        state
-        for state in states
-        if state.pipeline_run_id == selection.pipeline_run_id
-        and state.step_name == selection.step_name
-        and (
-            selection.step_number is None or state.step_number == selection.step_number
+    if selection.step_run_id is None:
+        state = select_named_step(
+            select_current_steps(states, selection.pipeline_run_id),
+            selection.step_name,
+            step_number=selection.step_number,
         )
-        and (
-            selection.step_run_id is None or state.step_run_id == selection.step_run_id
+    else:
+        state = next(
+            (
+                state
+                for state in states
+                if state.step_run_id == selection.step_run_id
+                and state.pipeline_run_id == selection.pipeline_run_id
+                and state.step_name == selection.step_name
+                and (
+                    selection.step_number is None
+                    or state.step_number == selection.step_number
+                )
+            ),
+            None,
         )
-    ]
-    if not matches:
+    if state is None:
         msg = "No attempt matches the supplied run and step"
         raise OutcomeSelectionError(msg)
-    if len(matches) != 1:
-        msg = "The step name is ambiguous; specify step_number or exact step_run_id"
-        raise OutcomeSelectionError(msg)
-    state = matches[0]
     if state.replay_of_execution_run_id is not None:
         msg = "Diagnostic replay attempts are not assessable"
         raise OutcomeSelectionError(msg)

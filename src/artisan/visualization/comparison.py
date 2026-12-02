@@ -262,7 +262,7 @@ def compare_runs(
 
     Raises:
         ComparisonSpecError: The spec or explicit pair membership is invalid.
-        OutcomeSelectionError: A selection is invalid or ambiguous.
+        OutcomeSelectionError: A selection is invalid.
         ArtifactIntegrityError: Persisted metric evidence is inconsistent.
     """
     spec = _validated_spec(spec)

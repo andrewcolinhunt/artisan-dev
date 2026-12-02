@@ -525,10 +525,10 @@ def test_curator_metric_reuse_keeps_current_membership_and_original_origin(
     assert observed.observations[0].step_number == 9
     assert observed.observations[0].origin_step_number == 7
     assert observed.observations[0].artifact_id == first.observations[0].artifact_id
-    with pytest.raises(OutcomeSelectionError, match="ambiguous"):
-        read_retained_metric_observations(
-            committer, _selection(name="merge", role="merged"), []
-        )
+    named = read_retained_metric_observations(
+        committer, _selection(name="merge", role="merged"), [["score"]]
+    )
+    assert named == observed
 
 
 def test_invalid_comparison_selection_fails_before_any_store_read(

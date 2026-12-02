@@ -100,6 +100,30 @@ def select_current_steps(
     )
 
 
+def select_named_step(
+    current_steps: list[StepState], step_name: str, *, step_number: int | None = None
+) -> StepState | None:
+    """Select the highest matching position from one run's current attempts."""
+    matches = (
+        state
+        for state in current_steps
+        if state.step_name == step_name
+        and (step_number is None or state.step_number == step_number)
+    )
+    return max(matches, key=lambda state: state.step_number, default=None)
+
+
+def read_named_current_step(
+    snapshot: RetainedReadSnapshot, pipeline_run_id: str, step_name: str
+) -> StepState | None:
+    """Read the highest matching current position under the caller's proof."""
+    if not pipeline_run_id:
+        msg = "Run inspection requires an explicit pipeline run"
+        raise ValueError(msg)
+    _, attempts = read_step_history(snapshot)
+    return select_named_step(select_current_steps(attempts, pipeline_run_id), step_name)
+
+
 def latest_steps_by_position(states: list[StepState]) -> list[StepState]:
     """Select the latest attempt at each logical step number."""
     latest: dict[int, StepState] = {}
