@@ -152,3 +152,11 @@ worker before execution and writes `proof.json` after all assertions pass. The
 controller uses the profile's installed environment; the pipeline uses a separate
 prepared prefix from the same source. This CPU proof does not require model weights
 or a GPU.
+
+## Configured command handoff
+
+On Linux x86-64, `tests/integration/test_configured_calls.py` creates a fresh
+profile from the checkout and installs its `worker` environment. The test
+prepares a second Python interpreter from the same manifest and checks the
+executables and process IDs reported by the worker and command, the configured
+callback results, the recorded command, and worker closure.

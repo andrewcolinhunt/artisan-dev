@@ -28,6 +28,7 @@ from artisan.execution.local_software import (
 from artisan.execution.recording.commands import invocation_scope, reserve_invocations
 from artisan.execution.scientific_failure import scientific_phase
 from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.schemas.execution.called_operations import ConfiguredCallScope
 from artisan.schemas.execution.command_witness import PreparedCommandWitness
 from artisan.schemas.execution.gpu import NativeGPUAllocation
 from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
@@ -169,7 +170,8 @@ class PreparedExecuteRouter(ExecuteRouter):
         sensitive_values: tuple[str, ...] = (),
         gpu: NativeGPUAllocation | None = None,
         local_software: LocalSoftware | None = None,
-        call_context: dict[str, Any] | None = None,
+        native_scope: ConfiguredCallScope | None = None,
+        command_scope: ConfiguredCallScope | None = None,
     ) -> None:
         self.target = target
         self.pixi = pixi
@@ -181,8 +183,8 @@ class PreparedExecuteRouter(ExecuteRouter):
         self.witness = witness
         self.sensitive_values = sensitive_values
         self.local_software = local_software
-        self.call_context = call_context
-        self.native_call_context: dict[str, Any] | None = None
+        self.native_scope = native_scope
+        self.command_scope = command_scope
 
     @contextmanager
     def context(self) -> Iterator[None]:
@@ -190,17 +192,10 @@ class PreparedExecuteRouter(ExecuteRouter):
         with ExitStack() as stack:
             if self.local_software is not None:
                 stack.enter_context(local_software_scope(self.local_software))
-            if self.native_call_context is not None:
+            if self.native_scope is not None:
                 from artisan.execution.configured_calls import configured_calls
-                from artisan.schemas.execution.called_operations import (
-                    ConfiguredCallScope,
-                )
 
-                stack.enter_context(
-                    configured_calls(
-                        ConfiguredCallScope.model_validate(self.native_call_context)
-                    )
-                )
+                stack.enter_context(configured_calls(self.native_scope))
             yield
 
     def route_execute(
@@ -241,14 +236,14 @@ class PreparedExecuteRouter(ExecuteRouter):
                         self.gpu,
                         self.local_software,
                     )
-                if self.call_context is not None:
+                if self.command_scope is not None:
                     from artisan.execution.configured_calls import (
                         ConfiguredCommandEnvironment,
                     )
 
                     environment = ConfiguredCommandEnvironment(
                         environment,
-                        self.call_context,
+                        self.command_scope,
                         Path(sandbox_root) / "command-runtime",
                     )
                 prepared = (

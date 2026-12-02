@@ -8,24 +8,30 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
-from artisan.composites.base.compiler import compile_definition
+from prepared_local_application.configured_command import ConfiguredCommand
+
 from artisan.execution import CalledOperation
-from artisan.execution.compute.prepared import PreparedCommandEnvironment
-from artisan.execution.configured_calls import ConfiguredCommandEnvironment
-from artisan.execution.local_assignment import PreparedLocalBindings
+from artisan.execution.environments.native import lookup_native_environment
+from artisan.execution.recording.delivery_diagnostics import read_delivery_diagnostics
 from artisan.operations.examples import (
     ConfiguredGenerator,
     DataGenerator,
-    DataTransformerScript,
 )
 from artisan.orchestration import PipelineManager, StepDisposition, StepStatus
+from artisan.orchestration.engine.current_outputs import read_current_step_outputs
+from artisan.orchestration.engine.retained_execution_query import (
+    read_retained_execution_membership,
+)
 from artisan.orchestration.runners import LocalRunner
-from artisan.schemas import Environment, RunnerResources
-from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
-from artisan.utils.external_tools import run_command
+from artisan.schemas import Environment, MetricArtifact
+from artisan.schemas.execution.worker_ownership import OwnershipState
+from artisan.storage import ArtifactStore
+from artisan.storage.core.execution_source import ScientificExecutionSource
+from artisan.storage.io.retained_store import open_configured_store
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--profile", type=Path, required=True)
@@ -34,47 +40,74 @@ parser.add_argument("--output", type=Path, required=True)
 args = parser.parse_args()
 root = args.profile.resolve()
 declaration = Environment.from_pixi(root / "source/pixi.toml", name="worker")
-DataTransformerScript.model_fields["environment"].default = declaration
-DataTransformerScript.model_rebuild(force=True)
-selection = {"generator": CalledOperation(DataGenerator, {"count": 1})}
+selection = {"generator": CalledOperation(DataGenerator, {"count": 3})}
 runner = LocalRunner(cache_root=args.cache.resolve())
-runner.prepare(DataTransformerScript, called_operations=selection)
-plan = compile_definition(DataTransformerScript, called_operations=selection)
-bindings = runner.resolve(plan, RunnerResources())
-assert isinstance(bindings, PreparedLocalBindings)
-target = bindings.tools[0].target
-assert isinstance(target, PreparedNativeEnvironment)
+modules = ("prepared_local_application.configured_command",)
+params = {"manifest": str(root / "source/pixi.toml")}
+runner.prepare(
+    ConfiguredCommand,
+    params=params,
+    called_operations=selection,
+    application_modules=modules,
+)
+target = lookup_native_environment(declaration, cache_root=runner.cache_root)
 assert target.prefix != Path(sys.prefix)
-scope = bindings._call_scope(target, {})
 scratch = args.output.resolve()
 scratch.mkdir(parents=True, exist_ok=True)
-environment = ConfiguredCommandEnvironment(
-    PreparedCommandEnvironment(target, runner.pixi, runner.system_env, scratch, {}),
-    scope.model_dump(mode="json"),
-    scratch,
-)
-program = """
-import json,sys
-from pathlib import Path
-from artisan.execution import run_operation
-from artisan.execution import local_execution
-from artisan.operations.examples import DataGenerator
+with PipelineManager.create(
+    "command-handoff",
+    delta_root=str(scratch / "command-delta"),
+    staging_root=str(scratch / "command-staging"),
+    working_root=str(scratch / "command-work"),
+    default_step_runner=runner,
+    application_modules=modules,
+) as pipeline:
+    step = pipeline.run(ConfiguredCommand, params=params, called_operations=selection)
+    assert step.status == StepStatus.SUCCEEDED, step.error
+    assert pipeline.ownership_state() is OwnershipState.CLOSED
 
-def reject(*args, **kwargs):
-    raise AssertionError('Callback looked up software')
-local_execution.select_local_software = reject
-counts = []
-for seed in (1,2):
-    result = run_operation(DataGenerator, selection_key='generator', params={'seed': seed}, work_dir=Path.cwd())
-    counts.append(len(result.artifacts['datasets']))
-Path('proof.json').write_text(json.dumps({'prefix':sys.prefix, 'counts': counts}))
-"""
-run_command(environment, ["python", "-I", "-c", program], cwd=str(scratch))
-report = json.loads((scratch / "proof.json").read_text())
-assert report["counts"] == [1, 1], report
-assert report["prefix"] == str(target.prefix), report
-print(json.dumps(report), flush=True)
+    store = open_configured_store(
+        pipeline.config.delta_root, files_root=pipeline.config.files_root
+    )
+    (role,) = read_current_step_outputs(store, step.step_run_id)
+    (occurrence,) = role.occurrences
+    output = ArtifactStore(pipeline.config.delta_root).get_artifact(
+        occurrence.artifact.artifact_id
+    )
+    assert isinstance(output, MetricArtifact)
+    values = dict(output.values)
+    worker_pid = values.pop("worker_pid")
+    command_pid = values.pop("command_pid")
+    assert len({os.getpid(), worker_pid, command_pid}) == 3, output.values
+    assert values == {
+        "worker_python": sys.executable,
+        "command_python": str(target.prefix / "bin/python"),
+        "worker_count": 3,
+        "command_counts": [3, 3],
+    }, output.values
 
+    (member,) = read_retained_execution_membership(
+        store, pipeline_run_id=pipeline.config.pipeline_run_id
+    )
+    assert isinstance(member.source, ScientificExecutionSource)
+    receipt = member.source.plan.receipt
+    diagnostics = read_delivery_diagnostics(
+        receipt.delivery,
+        delta_root=pipeline.config.delta_root,
+        fs=pipeline.config.storage.filesystem(),
+        expected_seal_digest=receipt.seal_digest,
+    )
+    assert diagnostics is not None
+    assert diagnostics.cleanup == "closed"
+    (invocation,) = diagnostics.invocations
+    (command,) = invocation.command_recording.commands
+    assert command.environment.type == "ConfiguredCommandEnvironment"
+    assert command.requested_argv[:3] == ["python", "-I", "-m"]
+    assert output.values["command_python"] in command.argv
+    assert (command.outcome, command.returncode) == ("succeeded", 0)
+    print(json.dumps(output.values), flush=True)
+
+selection = {"generator": CalledOperation(DataGenerator, {"count": 1})}
 worker_runner = LocalRunner(environment=declaration, cache_root=args.cache.resolve())
 worker_runner.prepare(ConfiguredGenerator, called_operations=selection)
 with PipelineManager.create(

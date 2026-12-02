@@ -134,7 +134,7 @@ def test_running_command_reuses_selection_for_native_and_command_calls(
     worker = observe_current_worker(TRANSPORT_PACKAGES)
     environment = ConfiguredCommandEnvironment(
         ObservedCommandEnvironment(worker, tmp_path / "parent", {}),
-        scope.model_dump(mode="json"),
+        scope,
         tmp_path / "parent",
     )
     fixture_root = Path(__file__).resolve().parents[2]
@@ -173,6 +173,89 @@ Path("report.json").write_text(json.dumps({"pid": os.getpid(), "values": values,
     assert [pair[1]["value"] for pair in report["values"]] == [6, 12]
     assert all(pair[0]["pid"] == report["pid"] for pair in report["values"])
     assert all(pair[1]["pid"] != report["pid"] for pair in report["values"])
+
+
+def test_reused_command_environment_gives_each_launch_its_own_handoff(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from fixtures.commands import IdentityCommandEnvironment
+
+    from artisan.execution.configured_calls import ConfiguredCommandEnvironment
+    from artisan.utils.external_tools import run_command
+
+    both_wrapped = Barrier(2)
+
+    class ConcurrentCommands(IdentityCommandEnvironment):
+        def wrap_command(self, command: list[str], cwd: str | None = None) -> list[str]:
+            both_wrapped.wait(timeout=30)
+            return super().wrap_command(command, cwd)
+
+    scope = scope_for({"scale": CalledOperation(Scale)})
+    environment = ConfiguredCommandEnvironment(ConcurrentCommands(), scope, tmp_path)
+    program = (
+        "import json; from artisan.utils.command_supervisor import configured_call_context; "
+        "print(json.dumps(configured_call_context()))"
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        runs = [
+            pool.submit(run_command, environment, [sys.executable, "-I", "-c", program])
+            for _ in range(2)
+        ]
+        references = [json.loads(run.result().stdout) for run in runs]
+    assert references[0]["path"] != references[1]["path"]
+    for reference in references:
+        path = Path(reference["path"])
+        data = path.read_bytes()
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert reference == {
+            "path": str(path),
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+        assert ConfiguredCallScope.model_validate_json(data) == scope
+
+
+def test_invalid_attachment_creates_no_configured_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fixtures.commands import IdentityCommandEnvironment
+
+    from artisan.execution.configured_calls import ConfiguredCommandEnvironment
+    from artisan.utils.command_supervisor import CommandOwnershipError
+    from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
+    from artisan.utils.external_tools import run_command
+
+    monkeypatch.setenv(COMMAND_ATTACHMENT_ENV[0], str(tmp_path / "missing.sock"))
+    environment = ConfiguredCommandEnvironment(
+        IdentityCommandEnvironment(), scope_for({}), tmp_path
+    )
+    with pytest.raises(CommandOwnershipError):
+        run_command(environment, [sys.executable, "-V"])
+    assert not list(tmp_path.glob("configured-calls-*.json"))
+
+
+def test_configured_command_failure_retains_runtime_and_record(tmp_path: Path) -> None:
+    from fixtures.commands import IdentityCommandEnvironment
+
+    from artisan.execution.configured_calls import ConfiguredCommandEnvironment
+    from artisan.execution.recording.commands import capture_commands
+    from artisan.utils.external_tools import ExternalToolError, run_command
+
+    environment = ConfiguredCommandEnvironment(
+        IdentityCommandEnvironment(), scope_for({}), tmp_path
+    )
+    argv = [sys.executable, "-I", "-c", "raise SystemExit(17)"]
+    with capture_commands() as recorder, pytest.raises(ExternalToolError) as caught:
+        run_command(environment, argv)
+    assert caught.value.runtime is environment
+    (record,) = recorder.snapshot().commands
+    assert record.environment.type == "ConfiguredCommandEnvironment"
+    assert (record.outcome, record.returncode) == ("failed", 17)
 
 
 def test_configured_command_uses_separate_prepared_software(
