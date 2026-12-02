@@ -20,7 +20,6 @@ import polars as pl
 from artisan.execution.context.builder import build_execution_context
 from artisan.execution.curator_definition import verify_curator_definition
 from artisan.execution.curator_resources import curator_resources
-from artisan.execution.executors.curator_metadata import validate_curator_metadata
 from artisan.execution.executors.curator_stream import handle_artifact_stream
 from artisan.execution.inputs.instantiation import hydrate_associated
 from artisan.execution.lineage.builder import build_edges
@@ -49,13 +48,14 @@ from artisan.execution.recording.recorder import (
     record_passthrough,
 )
 from artisan.execution.recording.replay_snapshot import (
-    capture_replay,
+    ReplayRecordingFields,
     replay_recording_fields,
     verify_replay_worker,
 )
 from artisan.execution.utils import (
     finalize_artifacts,
     generate_execution_run_id,
+    validate_curator_metadata,
     validate_passthrough_result,
 )
 from artisan.operations.base.operation_definition import OperationDefinition
@@ -232,13 +232,14 @@ def run_curator_flow(
         commands.add_environment(
             {str(i): value for i, value in enumerate(unit.replay_sensitive_values)}
         )
-        with capture_replay(unit):
-            return _run_curator_flow(
-                unit,
-                worker_config,
-                curator_view=curator_view,
-                read_recorder=read_recorder,
-            )
+        replay = replay_recording_fields(unit)
+        return _run_curator_flow(
+            unit,
+            worker_config,
+            replay=replay,
+            curator_view=curator_view,
+            read_recorder=read_recorder,
+        )
 
 
 def _validate_observation(
@@ -290,6 +291,7 @@ def _run_curator_flow(
     unit: ExecutionUnit,
     worker_config: WorkerConfig,
     *,
+    replay: ReplayRecordingFields,
     curator_view: CuratorView | None = None,
     read_recorder: CuratorReadRecorder | None = None,
 ) -> StagingResult:
@@ -321,7 +323,7 @@ def _run_curator_flow(
                 curator_view=curator_view,
             )
             artifact_store = execution_context.artifact_store
-            verify_replay_worker(unit)
+            verify_replay_worker(operation, replay["replay_snapshot"])
 
             input_dfs = {
                 role: pl.DataFrame({"artifact_id": ids}) for role, ids in inputs.items()
@@ -364,7 +366,12 @@ def _run_curator_flow(
                 success=False, error=error, execution_run_id=execution_run_id
             )
         staged = _record_eager_exception(
-            exc, execution_context, unit, params_dict, worker_config.failure_logs_root
+            exc,
+            execution_context,
+            unit,
+            params_dict,
+            worker_config.failure_logs_root,
+            replay=replay,
         )
     else:
         if isinstance(result, ArtifactStreamResult):
@@ -379,6 +386,7 @@ def _run_curator_flow(
                     params_dict,
                     unit.user_overrides,
                     worker_config.failure_logs_root,
+                    replay=replay,
                     read_recorder=read_recorder,
                 )
             except Exception as exc:
@@ -400,6 +408,7 @@ def _run_curator_flow(
             params_dict,
             timings,
             worker_config.failure_logs_root,
+            replay=replay,
             read_recorder=read_recorder,
         )
 
@@ -416,11 +425,13 @@ def _complete_eager_result(
     timings: dict[str, Any],
     failure_logs_root: str | None,
     *,
+    replay: ReplayRecordingFields,
     read_recorder: CuratorReadRecorder | None,
 ) -> StagingResult:
     try:
         validate_curator_metadata(result.metadata)
         with phase_timer("record", timings):
+            timestamp_end = datetime.now(UTC)
             if not result.success:
                 return _record_eager_failure(
                     context,
@@ -428,17 +439,18 @@ def _complete_eager_result(
                     params,
                     failure_logs_root,
                     result.error or "Unknown error",
+                    replay=replay,
+                    timestamp_end=timestamp_end,
                 )
             if read_recorder is not None:
                 context = replace(context, curator_cache_proof=read_recorder.finish())
             result = result.model_copy(
                 update={"metadata": {"timings": timings, **result.metadata}}
             )
-            timestamp_end = datetime.now(UTC)
             match result:
                 case ArtifactResult():
                     return _handle_artifact_result(
-                        **replay_recording_fields(),
+                        **replay,
                         command_recording=command_snapshot(),
                         result=result,
                         operation=unit.operation,
@@ -450,7 +462,7 @@ def _complete_eager_result(
                     )
                 case PassthroughResult():
                     return _handle_passthrough_result(
-                        **replay_recording_fields(),
+                        **replay,
                         command_recording=command_snapshot(),
                         result=result,
                         operation=unit.operation,
@@ -466,10 +478,12 @@ def _complete_eager_result(
                         f"Expected ArtifactResult or PassthroughResult."
                     )
                     return _record_eager_failure(
-                        context, unit, params, failure_logs_root, error
+                        context, unit, params, failure_logs_root, error, replay=replay
                     )
     except Exception as exc:
-        return _record_eager_exception(exc, context, unit, params, failure_logs_root)
+        return _record_eager_exception(
+            exc, context, unit, params, failure_logs_root, replay=replay
+        )
 
 
 def _record_eager_exception(
@@ -478,6 +492,8 @@ def _record_eager_exception(
     unit: ExecutionUnit,
     params: dict[str, Any],
     failure_logs_root: str | None,
+    *,
+    replay: ReplayRecordingFields,
 ) -> StagingResult:
     close_command_scope(error)
     if execution_is_sealed(context):
@@ -488,6 +504,7 @@ def _record_eager_exception(
         params,
         failure_logs_root,
         format_error(error),
+        replay=replay,
         error_envelope=error_envelope_dict(error),
     )
 
@@ -499,16 +516,20 @@ def _record_eager_failure(
     failure_logs_root: str | None,
     error: str,
     *,
+    replay: ReplayRecordingFields,
     error_envelope: dict[str, Any] | None = None,
+    timestamp_end: datetime | None = None,
 ) -> StagingResult:
     try:
         return record_execution_failure(
-            **replay_recording_fields(),
+            **replay,
             command_recording=command_snapshot(),
             execution_context=context,
             error=error,
             inputs=unit.inputs,
-            timestamp_end=datetime.now(UTC),
+            timestamp_end=timestamp_end
+            if timestamp_end is not None
+            else datetime.now(UTC),
             params=params,
             user_overrides=unit.user_overrides,
             failure_logs_root=failure_logs_root,

@@ -86,14 +86,6 @@ def execute(tmp_path, monkeypatch):
         operation=StreamTestOp(),
     )
     monkeypatch.setattr(curator_stream, "command_snapshot", CommandRecording.empty)
-    monkeypatch.setattr(
-        curator_stream,
-        "replay_recording_fields",
-        lambda: {
-            "replay_snapshot": ReplaySnapshot.unavailable("stream_unit_test"),
-            "replay_of_execution_run_id": None,
-        },
-    )
     original = StreamRecorder.__init__
     monkeypatch.setattr(
         StreamRecorder,
@@ -112,6 +104,10 @@ def execute(tmp_path, monkeypatch):
             {},
             None,
             None,
+            replay={
+                "replay_snapshot": ReplaySnapshot.unavailable("stream_unit_test"),
+                "replay_of_execution_run_id": None,
+            },
         )
 
     run.context = context
@@ -460,8 +456,6 @@ def test_unexpected_outer_stream_error_never_calls_eager_failure_fallback(
 ):
     from artisan.execution.executors import curator
     from artisan.execution.models.execution_unit import ExecutionUnit
-    from artisan.execution.recording.commands import capture_commands
-    from artisan.execution.recording.replay_snapshot import capture_replay
 
     monkeypatch.setattr(
         StreamTestOp,
@@ -478,8 +472,7 @@ def test_unexpected_outer_stream_error_never_calls_eager_failure_fallback(
     monkeypatch.setattr(curator, "record_execution_failure", fallback)
     unit = ExecutionUnit(operation=StreamTestOp(), inputs={}, step_number=1)
     runtime = _runtime(tmp_path)
-    with capture_commands(unit.operation), capture_replay(unit):
-        result = curator._run_curator_flow(unit, runtime)
+    result = curator.run_curator_flow(unit, runtime)
     assert not result.success
     assert result.execution_run_id is None
     fallback.assert_not_called()

@@ -11,7 +11,6 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 from artisan.execution.exceptions import ArtifactValidationError
-from artisan.execution.executors.curator_metadata import validate_curator_metadata
 from artisan.execution.lineage.builder import build_edges
 from artisan.execution.lineage.enrich import (
     build_artifact_edges_from_types,
@@ -32,8 +31,9 @@ from artisan.execution.recording.recorder import (
     execution_is_sealed,
     record_execution_failure,
 )
-from artisan.execution.recording.replay_snapshot import replay_recording_fields
+from artisan.execution.recording.replay_snapshot import ReplayRecordingFields
 from artisan.execution.recording.stream_recorder import StreamRecorder
+from artisan.execution.utils import validate_curator_metadata
 from artisan.schemas.execution.curator_result import (
     ArtifactEmission,
     ArtifactResult,
@@ -135,6 +135,7 @@ def handle_artifact_stream(
     user_overrides: dict[str, Any] | None,
     failure_logs_root: str | None,
     *,
+    replay: ReplayRecordingFields,
     read_recorder: CuratorReadRecorder | None = None,
 ) -> StagingResult:
     """Consume and seal one complete stream, containing every failure fallback."""
@@ -181,7 +182,7 @@ def handle_artifact_stream(
         timings["record"] = round(time.perf_counter() - record_start, 4)
         timings["total"] = round(time.perf_counter() - total_start, 4)
         _write_execution_record(
-            **replay_recording_fields(),
+            **replay,
             command_recording=command_snapshot(),
             execution_run_id=context.execution_run_id,
             execution_spec_id=context.execution_spec_id,
@@ -230,7 +231,7 @@ def handle_artifact_stream(
                 error += f" | Stream staging close failed: {format_error(cleanup)}"
             try:
                 failure = record_execution_failure(
-                    **replay_recording_fields(),
+                    **replay,
                     command_recording=command_snapshot(),
                     execution_context=context,
                     error=error,

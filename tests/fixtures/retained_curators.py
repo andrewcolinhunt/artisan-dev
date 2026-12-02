@@ -17,11 +17,9 @@ from artisan.execution.executors.curator import (
     _handle_passthrough_result,
 )
 from artisan.execution.executors.curator_stream import handle_artifact_stream
-from artisan.execution.models.execution_unit import ExecutionUnit
 from artisan.execution.recording.commands import capture_commands, command_snapshot
 from artisan.execution.recording.parquet_writer import StagingResult
 from artisan.execution.recording.recorder import record_execution_failure
-from artisan.execution.recording.replay_snapshot import capture_replay
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.orchestration.engine.retained_curator import CuratorResults
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
@@ -152,15 +150,6 @@ def stage_curator(
                 )
             }
         )
-    unit = ExecutionUnit(
-        operation=operation,
-        inputs=inputs,
-        step_number=admission.record.step_number,
-        step_run_id=admission.record.step_run_id,
-        execution_spec_id=admission.digest,
-        replay_snapshot=replay,
-        replay_of_execution_run_id=admission.record.replay_of_execution_run_id,
-    )
     context = ExecutionContext(
         execution_run_id=uuid4().hex,
         execution_spec_id=admission.digest,
@@ -174,11 +163,7 @@ def stage_curator(
         operation=operation,
         step_run_id=admission.record.step_run_id,
     )
-    with (
-        managed_invocation(),
-        capture_commands(operation),
-        capture_replay(unit),
-    ):
+    with managed_invocation(), capture_commands(operation):
         output = operation.execute_curator(
             {
                 role: pl.DataFrame(
@@ -214,6 +199,10 @@ def stage_curator(
                 serialize_params(operation),
                 None,
                 None,
+                replay={
+                    "replay_snapshot": replay,
+                    "replay_of_execution_run_id": admission.record.replay_of_execution_run_id,
+                },
             )
         elif isinstance(output, ArtifactResult):
             staged = _handle_artifact_result(

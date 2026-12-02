@@ -16,12 +16,9 @@ from pydantic import BaseModel, Field, SecretStr
 from artisan.execution.models.execution_unit import ExecutionUnit
 from artisan.execution.recording.curator_replay import capture_curator_replay
 from artisan.execution.recording.replay_snapshot import (
-    ReplayBuilder,
     _configuration,
-    capture_replay,
-    current_replay_builder,
+    replay_recording_fields,
 )
-from artisan.schemas.artifact.metric import MetricArtifact
 from artisan.schemas.execution.curator_admission import (
     CuratorAdmission,
     CuratorInputAssociation,
@@ -115,17 +112,16 @@ def unit(tmp_path: Path) -> ExecutionUnit:
 def test_capture_preserves_supplied_admission_and_repeated_positions(
     unit: ExecutionUnit,
 ) -> None:
-    with capture_replay(unit) as builder:
-        snapshot = builder.snapshot
-        assert snapshot.source.execution_spec_id == unit.execution_spec_id
-        assert [item.artifact_id for item in snapshot.inputs["data"]] == unit.inputs[
-            "data"
-        ]
-        assert [item.position for item in snapshot.inputs["data"]] == [0, 1, 2]
-        assert [item.artifact_ids for item in snapshot.associated] == [[], []]
-        assert snapshot.group_ids is None
-        assert current_replay_builder() is builder
-    assert current_replay_builder() is None
+    recording = replay_recording_fields(unit)
+    snapshot = recording["replay_snapshot"]
+    assert snapshot is not unit.replay_snapshot
+    assert snapshot.source is not None
+    assert snapshot.source.execution_spec_id == unit.execution_spec_id
+    assert [item.artifact_id for item in snapshot.inputs["data"]] == unit.inputs["data"]
+    assert [item.position for item in snapshot.inputs["data"]] == [0, 1, 2]
+    assert [item.artifact_ids for item in snapshot.associated] == [[], []]
+    assert snapshot.group_ids is None
+    assert recording["replay_of_execution_run_id"] is None
 
 
 def test_runtime_associations_cannot_replace_captured_empty_membership(
@@ -135,11 +131,8 @@ def test_runtime_associations_cannot_replace_captured_empty_membership(
         item.model_copy(update={"artifact_ids": ["e" * 32]})
         for item in unit.associated_inputs
     ]
-    with (
-        pytest.raises(ValueError, match="Runtime associations differ"),
-        capture_replay(unit),
-    ):
-        pytest.fail("changed membership entered capture")
+    with pytest.raises(ValueError, match="Runtime associations differ"):
+        replay_recording_fields(unit)
 
 
 def test_missing_admission_evidence_never_opens_an_ambient_store(
@@ -149,10 +142,11 @@ def test_missing_admission_evidence_never_opens_an_ambient_store(
         pytest.fail("capture discovered an ambient store")
 
     monkeypatch.setattr(ArtifactStore, "__init__", forbidden)
-    with capture_replay(ExecutionUnit(operation=DynamicCurator())) as builder:
-        assert builder.snapshot == ReplaySnapshot.unavailable(
-            "required_admission_unavailable"
-        )
+    recording = replay_recording_fields(ExecutionUnit(operation=DynamicCurator()))
+    assert recording == {
+        "replay_snapshot": ReplaySnapshot.unavailable("required_admission_unavailable"),
+        "replay_of_execution_run_id": None,
+    }
 
 
 def test_capture_rejects_association_changes_inside_supplied_snapshot(
@@ -164,18 +158,12 @@ def test_capture_rejects_association_changes_inside_supplied_snapshot(
         ReplaySnapshot.model_validate(payload)
 
 
-def test_association_owner_order_does_not_change_membership() -> None:
-    artifact = MetricArtifact.draft({"value": 1}, "metric.json", 0).finalize()
-    captured = {("a" * 32, "metric"): [], ("b" * 32, "metric"): [artifact]}
-    builder = ReplayBuilder(ReplaySnapshot.unavailable("fixture"))
-    builder.record_associated(captured)
-    snapshot = builder.snapshot
-    prior_order = snapshot.model_copy(
-        update={"associated": list(reversed(snapshot.associated))}
-    )
-    replay = ReplayBuilder(prior_order)
-    replay.record_associated(captured)
-    assert replay.snapshot.associated == snapshot.associated
+def test_association_owner_order_does_not_change_membership(
+    unit: ExecutionUnit,
+) -> None:
+    first = replay_recording_fields(unit)
+    unit.associated_inputs.reverse()
+    assert replay_recording_fields(unit) == first
 
 
 def test_private_slots_precede_pydantic_masking_and_preserve_defaults() -> None:
