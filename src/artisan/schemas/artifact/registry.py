@@ -134,28 +134,31 @@ class ArtifactTypeDef:
         register(cls.__module__, lambda: ArtifactTypeDef._register_class(cls))
 
     @staticmethod
-    def _register_class(cls: type[ArtifactTypeDef]) -> bool:
+    def _register_class(definition: type[ArtifactTypeDef]) -> bool:
         definitions = registration_view(ArtifactTypeDef._registry)
         for existing in definitions.values():
-            if existing is not cls and existing.table_path == cls.table_path:
+            if (
+                existing is not definition
+                and existing.table_path == definition.table_path
+            ):
                 msg = (
-                    f"Duplicate artifact table path {cls.table_path!r}: "
-                    f"{cls.__name__} conflicts with {existing.__name__}"
+                    f"Duplicate artifact table path {definition.table_path!r}: "
+                    f"{definition.__name__} conflicts with {existing.__name__}"
                 )
                 raise ValueError(msg)
 
-        if cls.key in definitions:
-            existing = definitions[cls.key]
-            if existing is not cls:
+        if definition.key in definitions:
+            existing = definitions[definition.key]
+            if existing is not definition:
                 msg = (
-                    f"Duplicate artifact type key {cls.key!r}: "
-                    f"{cls.__name__} conflicts with {existing.__name__}"
+                    f"Duplicate artifact type key {definition.key!r}: "
+                    f"{definition.__name__} conflicts with {existing.__name__}"
                 )
                 raise ValueError(msg)
             return False
 
-        ArtifactTypes._register_key(cls.key)
-        definitions[cls.key] = cls
+        ArtifactTypes._register_key(definition.key)
+        definitions[definition.key] = definition
         return True
 
     @classmethod

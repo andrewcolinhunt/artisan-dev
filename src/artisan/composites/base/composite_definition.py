@@ -93,8 +93,8 @@ class CompositeDefinition(BaseModel):
         register(cls.__module__, lambda: CompositeDefinition._register_class(cls))
 
     @staticmethod
-    def _register_class(cls: type[CompositeDefinition]) -> bool:
-        registration_view(CompositeDefinition._registry)[cls.name] = cls
+    def _register_class(composite: type[CompositeDefinition]) -> bool:
+        registration_view(CompositeDefinition._registry)[composite.name] = composite
         return True
 
     @classmethod
