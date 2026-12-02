@@ -6,8 +6,9 @@ are the source for native Pixi installations, OCI images, and Apptainer images.
 Provider settings choose where to run that software.
 
 Managed command execution, including `execute_as_tool=True`, currently requires
-Linux x86_64 for preparation and launch. Native Python workers also support
-Linux aarch64.
+Linux x86_64 for preparation and launch. For native Python operations, the
+default `LocalRunner()` can also use the current interpreter on Linux aarch64
+and Apple Silicon macOS.
 
 ## Declare a tool environment
 

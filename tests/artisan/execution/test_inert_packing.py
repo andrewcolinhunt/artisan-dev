@@ -130,9 +130,9 @@ def _call(
                     [
                         sys.executable,
                         "-c",
-                        "import subprocess,sys,time; from pathlib import Path; "
+                        "import os,subprocess,sys,time; from pathlib import Path; "
                         f"{spawn}"
-                        f"Path({str(evidence / 'command-started')!r}).touch(); "
+                        f"Path({str(evidence / 'command-started')!r}).write_text(str(os.getpid())); "
                         "time.sleep(20)",
                     ],
                 )
@@ -309,10 +309,7 @@ def test_inert_unit_cancel_keeps_sibling_and_native_unknown(
         _close(handles, evidence)
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux", reason="detached descendant cleanup requires Linux"
-)
-def test_worker_death_during_lazy_command_reaps_detached_child(
+def test_worker_death_during_lazy_command_cleans_up_owned_processes(
     worker: LocalWorkerProfile, tmp_path: Path
 ) -> None:
     evidence = tmp_path / "evidence"
@@ -325,16 +322,27 @@ def test_worker_death_during_lazy_command_reaps_detached_child(
         assert AssignmentReply.model_validate_json(
             handles[0].result(timeout=15)
         ).receipt
-        child = evidence / "detached-pid"
-        _wait_for(lambda: child.exists() and bool(child.read_text()))
+        command = evidence / "command-started"
+        _wait_for(lambda: command.exists() and bool(command.read_text()))
+        command_pid = int(command.read_text())
+        if sys.platform == "linux":
+            child = evidence / "detached-pid"
+            _wait_for(lambda: child.exists() and bool(child.read_text()))
         worker_pid = json.loads((evidence / "unit-1.json").read_text())["pid"]
         os.kill(worker_pid, signal.SIGKILL)
         for handle in handles[1:]:
             with pytest.raises((CommandOwnershipError, RuntimeError)):
                 handle.result(timeout=15)
+        owner = handles[0].worker_owner
+        assert owner is not None
+        _wait_for(lambda: owner.ownership_state() != OwnershipState.PENDING)
+        assert owner.ownership_state() == OwnershipState.CLOSED
         assert not (evidence / "unit-2.json").exists()
         with pytest.raises(ProcessLookupError):
-            os.kill(int(child.read_text()), 0)
+            os.kill(command_pid, 0)
+        if sys.platform == "linux":
+            with pytest.raises(ProcessLookupError):
+                os.kill(int(child.read_text()), 0)
     finally:
         _close(handles, evidence)
 

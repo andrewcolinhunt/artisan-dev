@@ -203,7 +203,8 @@ Markers distinguish pipeline integration from resource requirements. The
 which suites need Docker, object storage, or Modal credentials. Run the checks
 appropriate to the change and the repository's required pre-PR checks.
 
-CI runs core tests and tutorials in separate jobs so each tutorial executes once.
+CI runs the full tutorial suite on Linux and the first pipeline tutorial on
+Apple Silicon macOS.
 The `large_deposit` marker identifies the over-1-GiB deposit memory qualification:
 the `bounded-storage` job owns it on supported Linux platforms, and the ordinary
 CI integration stage excludes it. Keep that marker limited to tests with an
