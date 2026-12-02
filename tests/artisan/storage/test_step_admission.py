@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from threading import Event
 
 import pytest
 from fsspec import AbstractFileSystem
@@ -15,12 +19,17 @@ from artisan.orchestration.engine.retained_step_tracker import RetainedStepTrack
 from artisan.schemas.execution.assignment import AssignmentAttempt, AssignmentIdentity
 from artisan.schemas.execution.step_admission import StepAdmission
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.schemas.orchestration.step_lifecycle import StepStatus
+from artisan.schemas.orchestration.step_lifecycle import (
+    CancellationAcknowledgement,
+    CancellationStatus,
+    StepStatus,
+)
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.storage.core.store_format import initialize_retained_store
 from artisan.storage.io.admission import publish_admission
 from artisan.storage.io.assignment_journal import AssignmentJournal
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.utils.hashing import canonical_json_bytes
 
 type Backend = tuple[AbstractFileSystem, StorageConfig, str]
@@ -241,3 +250,54 @@ def test_finite_admission_rejects_missing_reordered_or_repeated_units(
                 "assignments": references,
             }
         )
+
+
+def test_admission_and_cancellation_use_the_same_lock_order(
+    raw_backend_fs: Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tracker, admission = _prepare(raw_backend_fs)
+    committer = tracker.committer
+    capture = committer._read_snapshot
+    admission_reading = Event()
+    cancellation_started = Event()
+    allow_admission = Event()
+
+    @contextmanager
+    def hold_admission_read() -> Iterator[RetainedReadSnapshot]:
+        if not admission_reading.is_set():
+            admission_reading.set()
+            assert allow_admission.wait(timeout=10)
+        with capture() as read:
+            yield read
+
+    def request_cancellation() -> bool:
+        # If admission holds the tracker lock first, cancellation can take the
+        # committer lock while admission is paused, creating a lock inversion.
+        acquired = committer._lock.acquire(blocking=False)
+        if acquired:
+            committer._lock.release()
+            cancellation_started.set()
+            return True
+        cancellation_started.set()
+        tracker.record_cancellation(
+            admission.step_run_id,
+            StepStatus.RUNNING,
+            CancellationAcknowledgement(CancellationStatus.REQUESTED),
+        )
+        return acquired
+
+    monkeypatch.setattr(committer, "_read_snapshot", hold_admission_read)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        admitting = executor.submit(tracker.admit, admission)
+        try:
+            assert admission_reading.wait(timeout=10)
+            cancelling = executor.submit(request_cancellation)
+            assert cancellation_started.wait(timeout=10)
+            assert not cancelling.done()
+        finally:
+            allow_admission.set()
+        assert admitting.result(timeout=10).status == StepStatus.RUNNING
+        assert not cancelling.result(timeout=10)
+    state = tracker.current_state(admission.step_run_id)
+    assert state.state_sequence == 2
+    assert state.cancellation_status == CancellationStatus.REQUESTED

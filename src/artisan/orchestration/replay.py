@@ -46,6 +46,9 @@ from artisan.storage.core.execution_source import (
     ScientificExecutionSource,
     read_execution_source,
 )
+from artisan.storage.core.step_history import (
+    read_step_history,
+)
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import open_configured_store
 from artisan.utils.path import uri_join, uri_parent
@@ -269,9 +272,8 @@ def _select_runner(
             if isinstance(source, ScientificExecutionSource)
             else source.plan.step_run_id
         )
-        tracker = RetainedStepTracker(committer, "replay-source-inspection")
         with committer._read_snapshot() as snapshot:
-            _, attempts = tracker._read_lifecycle(snapshot)
+            _, attempts = read_step_history(snapshot)
         names = [
             item.compute_backend for item in attempts if item.step_run_id == step_id
         ]

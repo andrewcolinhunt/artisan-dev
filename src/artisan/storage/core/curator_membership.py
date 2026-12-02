@@ -9,6 +9,12 @@ import polars as pl
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
+from artisan.storage.core.step_history import (
+    current_step_state,
+    read_step_attempt,
+    read_step_history,
+    select_current_steps,
+)
 from artisan.storage.io.retained_read import RetainedControlProof, RetainedReadSnapshot
 
 if TYPE_CHECKING:
@@ -53,15 +59,12 @@ class _FrozenMetadataRead(RetainedReadSnapshot):
 
 def owning_pipeline_run(view: CuratorView, admission: CuratorAdmission) -> str:
     """Resolve immutable invocation ownership, never current result membership."""
-    from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
-
-    tracker = RetainedStepTracker(view.committer, "")
 
     def read_owner(step_run_id: str) -> StepState:
         return (
-            tracker.current_state(step_run_id)
+            current_step_state(view.committer, step_run_id)
             if view._read is None
-            else tracker._read_state(step_run_id, view._read)[1]
+            else read_step_attempt(view._read, step_run_id).state
         )
 
     state = read_owner(admission.record.step_run_id)
@@ -86,31 +89,16 @@ def owning_pipeline_run(view: CuratorView, admission: CuratorAdmission) -> str:
 
 def current_states(view: CuratorView, pipeline_run_id: str | None) -> list[StepState]:
     """Validate complete terminal ownership before selecting current attempts."""
-    from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
     from artisan.storage.core.curator_evidence import curator_result_evidence
-    from artisan.storage.core.curator_result import dynamic_output_roles
 
-    tracker = RetainedStepTracker(view.committer, "")
-    rows = view.physical(TablePath.STEPS.value).collect()
-    tracker._validate_physical_rows(rows)
-    tracker._validate_completed_terminals(_FrozenMetadataRead(view))
-    states = []
     evidence_view = view._at(view.snapshot)
-    for group in rows.partition_by("step_run_id", maintain_order=True):
-        evidence = None
-        if (
-            dynamic_output_roles(group["compute_options_json"][0])
-            and group["status"].is_in(["succeeded", "partial"]).any()
-        ):
-            evidence = curator_result_evidence(evidence_view, group["step_run_id"][0])
-        states.append(
-            tracker._validate_attempt_rows(
-                group,
-                result_evidence=evidence,
-                controls=view.controls,
-            )
-        )
-    return tracker._select_current_states(states, pipeline_run_id)
+    _, states = read_step_history(
+        _FrozenMetadataRead(view),
+        curator_evidence=lambda step_run_id: curator_result_evidence(
+            evidence_view, step_run_id
+        ),
+    )
+    return select_current_steps(states, pipeline_run_id)
 
 
 def accepted_step_frame(view: CuratorView) -> pl.DataFrame:

@@ -6,8 +6,6 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError
 from contextlib import ExitStack
 
-import polars as pl
-
 from artisan.errors import StoreIntegrityError
 from artisan.orchestration.engine.retained_step_tracker import (
     RetainedStepTracker,
@@ -38,6 +36,12 @@ from artisan.storage.core.committed_scan import verify_snapshot_effect
 from artisan.storage.core.retained_reader import (
     AcceptedRole,
     RetainedReader,
+)
+from artisan.storage.core.step_history import (
+    StepAttemptHistory,
+    decode_step_state,
+    read_step_attempt,
+    read_step_history,
 )
 from artisan.storage.io.admission import read_admission_record
 from artisan.storage.io.bounded_evidence import DiskTable
@@ -102,9 +106,13 @@ class RetainedStepResults:
         self, step_run_id: str, cache_policy: CachePolicy
     ) -> WholeStepCacheHit | None:
         """Prefer the newest eligible whole completion to independent unit hits."""
-        admission = self.tracker.read_admission(step_run_id)
+        with self.committer._read_snapshot() as read:
+            _, attempts = read_step_history(read)
+            admission = self.tracker._admission_for(
+                read_step_attempt(read, step_run_id).state
+            )
         states = sorted(
-            self.tracker.load_all_current_states(),
+            attempts,
             key=lambda state: state.timestamp,
             reverse=True,
         )
@@ -232,7 +240,7 @@ class RetainedStepResults:
         if control is None or control["state"] != "complete":
             msg = "Whole-step cache source is not complete"
             raise StoreIntegrityError(msg)
-        _, state = self.tracker._read_state(plan.step_run_id, read)
+        state = read_step_attempt(read, plan.step_run_id).state
         self._verify_sources(plan, read, state)
         self._verify_terminal(plan, read, state)
 
@@ -250,7 +258,7 @@ class RetainedStepResults:
             if self._read_plan(step_run_id) is not None:
                 return self.recover(step_run_id)
             with self.committer._read_snapshot() as read:
-                _, state = self.tracker._read_state(step_run_id, read)
+                state = read_step_attempt(read, step_run_id).state
                 admission = self.tracker._admission_for(state)
             if not admission.assignments:
                 return state.to_step_result()
@@ -304,7 +312,8 @@ class RetainedStepResults:
                 metadata={**state.metadata, ADMISSION_DIGEST: admission.digest},
             )
             with self.committer._read_snapshot() as read:
-                rows, current = self.tracker._read_state(step_run_id, read)
+                history = read_step_attempt(read, step_run_id)
+                current = history.state
                 if self.tracker._admission_for(current) != admission:
                     msg = "Step admission changed during unit resolution"
                     raise StoreIntegrityError(msg)
@@ -318,8 +327,7 @@ class RetainedStepResults:
                     status,
                     step_spec_id=admission.digest,
                     result=result,
-                    rows=rows,
-                    controls=read.controls,
+                    history=history,
                 )
             publish_step_result_plan(
                 admission,
@@ -345,7 +353,8 @@ class RetainedStepResults:
                 raise StoreIntegrityError(msg)
             with ExitStack() as captured:
                 with self.committer._read_snapshot() as read:
-                    rows, state = self.tracker._read_state(step_run_id, read)
+                    history = read_step_attempt(read, step_run_id)
+                    state = history.state
                     self._verify_sources(plan, read, state)
                     controls = read.controls
                     control = control_for(plan, controls)
@@ -362,7 +371,7 @@ class RetainedStepResults:
                             fs=self.committer.fs,
                         )
                     )
-                    self._validate_terminal(plan, terminal, read, rows, state)
+                    self._validate_terminal(plan, terminal, history)
                 if control is None:
                     append_table_files(
                         self.committer._snapshot(TablePath.LOGICAL_COMMITS.value),
@@ -381,7 +390,7 @@ class RetainedStepResults:
                 )
                 self._checkpoint("terminal")
             with self.committer._read_snapshot() as read:
-                _, state = self.tracker._read_state(step_run_id, read)
+                state = read_step_attempt(read, step_run_id).state
                 self._verify_sources(plan, read, state)
             complete_control(
                 plan,
@@ -389,7 +398,7 @@ class RetainedStepResults:
                 storage_options=self.committer.storage_options,
             )
             with self.committer._read_snapshot() as read:
-                _, state = self.tracker._read_state(step_run_id, read)
+                state = read_step_attempt(read, step_run_id).state
                 self._verify_terminal(plan, read, state)
             self._checkpoint("complete")
             return plan.result
@@ -408,7 +417,7 @@ class RetainedStepResults:
             if control is None or control["state"] != "complete":
                 msg = "Step result membership is not complete"
                 raise StoreIntegrityError(msg)
-            _, state = self.tracker._read_state(step_run_id, read)
+            state = read_step_attempt(read, step_run_id).state
             self._verify_sources(plan, read, state)
             self._verify_terminal(plan, read, state)
         if plan.result.status not in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:
@@ -519,12 +528,11 @@ class RetainedStepResults:
         self,
         plan: StepResultPlan,
         terminal: DiskTable,
-        read: RetainedReadSnapshot,
-        rows: pl.DataFrame,
-        current: StepState,
+        history: StepAttemptHistory,
     ) -> None:
+        current = history.state
         row = terminal.get_row(plan.terminal.row_keys[0])
-        saved = self.tracker._validated_snapshot(row)
+        saved = decode_step_state(row)
         _validate_identity(saved, plan.admission)
         if (
             saved.to_step_result() != plan.result
@@ -538,13 +546,12 @@ class RetainedStepResults:
             plan.result.status,
             step_spec_id=plan.admission.digest,
             result=plan.result,
-            rows=rows,
-            controls=read.controls,
+            history=history,
         ).row(0, named=True)
         ignored = {"timestamp", "state_sequence"}
-        if saved.model_dump(exclude=ignored) != self.tracker._validated_snapshot(
-            expected
-        ).model_dump(exclude=ignored):
+        if saved.model_dump(exclude=ignored) != decode_step_state(expected).model_dump(
+            exclude=ignored
+        ):
             msg = "Terminal snapshot changed its pending step owner"
             raise StoreIntegrityError(msg)
         if saved.state_sequence != current.state_sequence + 1:

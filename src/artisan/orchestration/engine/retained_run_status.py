@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 from collections import Counter
+from typing import Any
 
 import polars as pl
+from polars.datatypes import DataType, DataTypeClass
 
 from artisan.orchestration.engine.retained_artifact_query import (
     _references_for_states,
 )
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.run_status import RunStatus, _iso, _step_status
+from artisan.schemas.orchestration.step_lifecycle import StepStatus
+from artisan.schemas.orchestration.step_state import StepState
+from artisan.storage.core.step_history import (
+    latest_steps_by_position,
+    read_step_history,
+    select_current_steps,
+)
 from artisan.storage.io.retained_commit import RetainedCommitter
 
 
@@ -25,9 +33,8 @@ def retained_run_status(
     """
     _require_run(pipeline_run_id)
     with committer._read_snapshot() as snapshot:
-        tracker = RetainedStepTracker(committer, pipeline_run_id)
-        lifecycle, attempts = tracker._read_lifecycle(snapshot)
-        states = tracker._select_current_states(attempts, pipeline_run_id)
+        lifecycle, attempts = read_step_history(snapshot)
+        states = select_current_steps(attempts, pipeline_run_id)
         if not states:
             return RunStatus(
                 pipeline_run_id=pipeline_run_id,
@@ -45,7 +52,7 @@ def retained_run_status(
             counts.setdefault(reference.current_step_number, Counter())[
                 reference.artifact_type
             ] += 1
-        rollup = tracker._summarize_runs(lifecycle, attempts).filter(
+        rollup = _summarize_runs(lifecycle, attempts).filter(
             pl.col("pipeline_run_id") == pipeline_run_id
         )
         row = rollup.row(0, named=True)
@@ -68,9 +75,8 @@ def resolve_retained_step_number(
     """Resolve the first current step with this name in ascending logical order."""
     _require_run(pipeline_run_id)
     with committer._read_snapshot() as snapshot:
-        tracker = RetainedStepTracker(committer, pipeline_run_id)
-        _, attempts = tracker._read_lifecycle(snapshot)
-        states = tracker._select_current_states(attempts, pipeline_run_id)
+        _, attempts = read_step_history(snapshot)
+        states = select_current_steps(attempts, pipeline_run_id)
         return next(
             (state.step_number for state in states if state.step_name == step_name),
             None,
@@ -84,12 +90,51 @@ def list_retained_runs(committer: RetainedCommitter) -> pl.DataFrame:
     Reading never hydrates artifacts, recovers selections or infers worker closure.
     """
     with committer._read_snapshot() as snapshot:
-        tracker = RetainedStepTracker(committer, "")
-        rows, attempts = tracker._read_lifecycle(snapshot)
-        return tracker._summarize_runs(rows, attempts)
+        rows, attempts = read_step_history(snapshot)
+        return _summarize_runs(rows, attempts)
 
 
 def _require_run(pipeline_run_id: str) -> None:
     if not pipeline_run_id:
         msg = "Run inspection requires an explicit pipeline run"
         raise ValueError(msg)
+
+
+def _summarize_runs(rows: pl.DataFrame, states: list[StepState]) -> pl.DataFrame:
+    """Roll up one captured history using its already validated current attempts."""
+    schema: dict[str, DataType | DataTypeClass] = {
+        "pipeline_run_id": pl.String,
+        "step_count": pl.UInt32,
+        "last_status": pl.String,
+        "started_at": pl.Datetime("us", "UTC"),
+        "ended_at": pl.Datetime("us", "UTC"),
+    }
+    if rows.is_empty():
+        return pl.DataFrame(schema=schema)
+    result: list[dict[str, Any]] = []
+    for run_id in {state.pipeline_run_id for state in states}:
+        latest_positions = latest_steps_by_position(
+            [state for state in states if state.pipeline_run_id == run_id]
+        )
+        latest = max(latest_positions, key=lambda state: state.timestamp)
+        started_at = rows.filter(
+            (pl.col("pipeline_run_id") == run_id)
+            & (pl.col("status") == StepStatus.PENDING.value)
+        )["timestamp"].min()
+        active = any(
+            state.status in {StepStatus.PENDING, StepStatus.RUNNING}
+            for state in latest_positions
+        )
+        ended_at = (
+            None if active else max(state.timestamp for state in latest_positions)
+        )
+        result.append(
+            {
+                "pipeline_run_id": run_id,
+                "step_count": len({state.step_number for state in latest_positions}),
+                "last_status": latest.status.value,
+                "started_at": started_at,
+                "ended_at": ended_at,
+            }
+        )
+    return pl.DataFrame(result, schema=schema).sort("started_at", descending=True)

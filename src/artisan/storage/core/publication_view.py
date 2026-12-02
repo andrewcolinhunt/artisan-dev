@@ -348,12 +348,12 @@ class _PublicationView:
 
     def step_names(self, pipeline_run_id: str | None) -> dict[int, str]:
         from artisan.orchestration.engine.publication_runs import _validate_run_rows
-        from artisan.orchestration.engine.step_tracker import StepTracker
+        from artisan.storage.core.step_history import select_current_steps
 
         attempts = _validate_run_rows(self.manifest, self._lifecycle().collect())
         return {
             state.step_number: state.step_name
-            for state in StepTracker._select_current_states(attempts, pipeline_run_id)
+            for state in select_current_steps(attempts, pipeline_run_id)
         }
 
     def accepted_artifact_ids_by_step(self, artifact_type: str) -> dict[int, set[str]]:
@@ -362,11 +362,11 @@ class _PublicationView:
             _exports,
             _validate_run_rows,
         )
-        from artisan.orchestration.engine.step_tracker import StepTracker
+        from artisan.storage.core.step_history import select_current_steps
 
         attempts = _validate_run_rows(self.manifest, self._lifecycle().collect())
         selected: dict[int, set[str]] = {}
-        for state in StepTracker._select_current_states(attempts):
+        for state in select_current_steps(attempts):
             for item in _exports(self.manifest, state):
                 if item.artifact_type == artifact_type:
                     selected.setdefault(state.step_number, set()).add(item.artifact_id)

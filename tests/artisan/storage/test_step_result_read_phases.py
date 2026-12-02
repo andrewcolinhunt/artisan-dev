@@ -17,6 +17,7 @@ from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.storage.cache.retained_step_lookup import verify_step_inputs
 from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_SCHEMA
 from artisan.storage.core.retained_reader import RetainedReader
+from artisan.storage.core.step_history import read_step_attempt
 from artisan.storage.io.commit_contract import LogicalEffect
 from artisan.storage.io.delta_files import DeltaSnapshot, append_table_files
 from artisan.storage.io.retained_read import RetainedControlProof
@@ -29,19 +30,19 @@ def test_terminal_helpers_reject_a_proof_from_another_binding(
     raw_backend_fs: Backend, tmp_path: Path
 ) -> None:
     committer = _committer(raw_backend_fs)
-    results, admission, _ = _prepare(committer, tmp_path, count=1)
+    _, admission, _ = _prepare(committer, tmp_path, count=1)
     fs, storage, _ = raw_backend_fs
     other = open_committer(committer.delta_root, fs, storage)
-    with other._read_snapshot() as read:
-        with pytest.raises(StoreIntegrityError, match="another store binding"):
-            results.tracker._read_state(admission.step_run_id, read)
-        with pytest.raises(StoreIntegrityError, match="another store binding"):
-            verify_step_inputs(
-                admission.assignments,
-                admission.assignments,
-                RetainedReader(committer),
-                _read=read,
-            )
+    with (
+        other._read_snapshot() as read,
+        pytest.raises(StoreIntegrityError, match="another store binding"),
+    ):
+        verify_step_inputs(
+            admission.assignments,
+            admission.assignments,
+            RetainedReader(committer),
+            _read=read,
+        )
 
 
 @pytest.mark.parametrize("complete", [False, True])
@@ -244,9 +245,9 @@ def test_lifecycle_uses_one_fixed_steps_version_and_next_read_is_fresh(
 
     monkeypatch.setattr(committer, "_snapshot", change_after_capture)
     with committer._read_snapshot() as read:
-        assert results.tracker._read_state(admission.step_run_id, read)[1] == expected
-        assert results.tracker._read_state(admission.step_run_id, read)[1] == expected
+        assert read_step_attempt(read, admission.step_run_id).state == expected
+        assert read_step_attempt(read, admission.step_run_id).state == expected
     with committer._read_snapshot() as read:
-        current = results.tracker._read_state(admission.step_run_id, read)[1]
+        current = read_step_attempt(read, admission.step_run_id).state
         assert current.step_name == "changed owner"
     assert changed

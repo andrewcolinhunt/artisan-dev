@@ -71,6 +71,12 @@ from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.core.curator_result import dynamic_output_roles
+from artisan.storage.core.step_history import (
+    decode_step_state,
+    latest_steps_by_position,
+    read_step_history,
+    select_current_steps,
+)
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import create_retained_store, open_retained_store
 from artisan.utils.application_modules import (
@@ -320,7 +326,7 @@ class PipelineManager:
         if not foreign:
             return
         with self._committer._read_snapshot() as read:
-            _, attempts = self._tracker._read_lifecycle(read)
+            _, attempts = read_step_history(read)
         selected = {
             state.step_run_id: state
             for state in attempts
@@ -383,7 +389,7 @@ class PipelineManager:
         self._dispatch = dispatch
         self._tracker = RetainedStepTracker(committer, pipeline_run_id)
         with committer._read_snapshot() as read:
-            _, all_attempts = self._tracker._read_lifecycle(read)
+            _, all_attempts = read_step_history(read)
         attempts = [
             state for state in all_attempts if state.pipeline_run_id == pipeline_run_id
         ]
@@ -394,7 +400,7 @@ class PipelineManager:
         ):
             msg = "Resolve unfinished pipeline ownership before resuming submissions"
             raise PersistenceIntegrityError(msg)
-        states = self._tracker._latest_by_position(attempts)
+        states = latest_steps_by_position(attempts)
         self.runner = runner
         self._config = config
         self._defaults = defaults or _PipelineDefaults(
@@ -550,10 +556,9 @@ class PipelineManager:
             fs=config.storage.filesystem(),
             storage_options=config.storage.delta_storage_options(),
         )
-        tracker = RetainedStepTracker(committer, config.pipeline_run_id)
         with committer._read_snapshot() as read:
-            _, attempts = tracker._read_lifecycle(read)
-        current = tracker._select_current_states(attempts, pipeline_run_id)
+            _, attempts = read_step_history(read)
+        current = select_current_steps(attempts, pipeline_run_id)
         if not current:
             msg = "No step attempts found for the selected pipeline run"
             raise ValueError(msg)
@@ -597,10 +602,8 @@ class PipelineManager:
 
     def _snapshot(self) -> tuple[pl.DataFrame, list[StepState]]:
         with self._committer._read_snapshot() as read:
-            rows, attempts = self._tracker._read_lifecycle(read)
-            states = self._tracker._select_current_states(
-                attempts, self._config.pipeline_run_id
-            )
+            rows, attempts = read_step_history(read)
+            states = select_current_steps(attempts, self._config.pipeline_run_id)
             return rows, states
 
     def _results(self) -> list[StepResult]:
@@ -650,8 +653,8 @@ class PipelineManager:
             msg = "pipeline_run_id must be a nonempty string"
             raise ValueError(msg)
         with self._committer._read_snapshot() as read:
-            _, attempts = self._tracker._read_lifecycle(read)
-            states = self._tracker._select_current_states(attempts, run_id)
+            _, attempts = read_step_history(read)
+            states = select_current_steps(attempts, run_id)
         selected = next(
             (state for state in states if state.step_number == step_number), None
         )
@@ -752,7 +755,7 @@ class PipelineManager:
                 (pl.col("step_run_id") == selected.step_run_id)
                 & (pl.col("state_sequence") == 0)
             ).row(0, named=True)
-            selected = self._tracker._row_to_state(initial)
+            selected = decode_step_state(initial)
         if role not in selected.output_roles:
             msg = f"Output role {role!r} not available for step {name!r}"
             raise ValueError(msg)
