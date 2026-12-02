@@ -67,7 +67,7 @@ class PrivateCurator(DynamicCurator):
 
 
 @pytest.fixture
-def unit(tmp_path: Path) -> ExecutionUnit:
+def captured_unit(tmp_path: Path) -> tuple[ExecutionUnit, ReplaySnapshot]:
     storage = StorageConfig()
     committer = open_committer(
         str(tmp_path / "snapshot-store"), storage.filesystem(), storage, initialize=True
@@ -100,21 +100,22 @@ def unit(tmp_path: Path) -> ExecutionUnit:
         delta_root=committer.delta_root, staging_root=str(tmp_path / "staging")
     )
     snapshot = capture_curator_replay(operation, admission, runtime, {})
-    return ExecutionUnit(
+    unit = ExecutionUnit(
         operation=operation,
         inputs={"data": [item.artifact_id for item in admission.inputs[0].members]},
         execution_spec_id=admission.digest,
-        replay_snapshot=snapshot,
         associated_inputs=snapshot.associated,
     )
+    return unit, snapshot
 
 
 def test_capture_preserves_supplied_admission_and_repeated_positions(
-    unit: ExecutionUnit,
+    captured_unit: tuple[ExecutionUnit, ReplaySnapshot],
 ) -> None:
-    recording = replay_recording_fields(unit)
+    unit, captured_snapshot = captured_unit
+    recording = replay_recording_fields(captured_snapshot, unit.associated_inputs)
     snapshot = recording["replay_snapshot"]
-    assert snapshot is not unit.replay_snapshot
+    assert snapshot is not captured_snapshot
     assert snapshot.source is not None
     assert snapshot.source.execution_spec_id == unit.execution_spec_id
     assert [item.artifact_id for item in snapshot.inputs["data"]] == unit.inputs["data"]
@@ -125,14 +126,15 @@ def test_capture_preserves_supplied_admission_and_repeated_positions(
 
 
 def test_runtime_associations_cannot_replace_captured_empty_membership(
-    unit: ExecutionUnit,
+    captured_unit: tuple[ExecutionUnit, ReplaySnapshot],
 ) -> None:
+    unit, snapshot = captured_unit
     unit.associated_inputs = [
         item.model_copy(update={"artifact_ids": ["e" * 32]})
         for item in unit.associated_inputs
     ]
     with pytest.raises(ValueError, match="Runtime associations differ"):
-        replay_recording_fields(unit)
+        replay_recording_fields(snapshot, unit.associated_inputs)
 
 
 def test_missing_admission_evidence_never_opens_an_ambient_store(
@@ -142,7 +144,7 @@ def test_missing_admission_evidence_never_opens_an_ambient_store(
         pytest.fail("capture discovered an ambient store")
 
     monkeypatch.setattr(ArtifactStore, "__init__", forbidden)
-    recording = replay_recording_fields(ExecutionUnit(operation=DynamicCurator()))
+    recording = replay_recording_fields(None, [])
     assert recording == {
         "replay_snapshot": ReplaySnapshot.unavailable("required_admission_unavailable"),
         "replay_of_execution_run_id": None,
@@ -150,20 +152,24 @@ def test_missing_admission_evidence_never_opens_an_ambient_store(
 
 
 def test_capture_rejects_association_changes_inside_supplied_snapshot(
-    unit: ExecutionUnit,
+    captured_unit: tuple[ExecutionUnit, ReplaySnapshot],
 ) -> None:
-    payload = unit.replay_snapshot.model_dump(mode="json")
+    _, snapshot = captured_unit
+    payload = snapshot.model_dump(mode="json")
     payload["associated"][0]["artifact_ids"] = ["e" * 32]
     with pytest.raises(ValueError, match="frozen cache inputs"):
         ReplaySnapshot.model_validate(payload)
 
 
 def test_association_owner_order_does_not_change_membership(
-    unit: ExecutionUnit,
+    captured_unit: tuple[ExecutionUnit, ReplaySnapshot],
 ) -> None:
-    first = replay_recording_fields(unit)
-    unit.associated_inputs.reverse()
-    assert replay_recording_fields(unit) == first
+    unit, snapshot = captured_unit
+    first = replay_recording_fields(snapshot, unit.associated_inputs)
+    assert (
+        replay_recording_fields(snapshot, tuple(reversed(unit.associated_inputs)))
+        == first
+    )
 
 
 def test_private_slots_precede_pydantic_masking_and_preserve_defaults() -> None:
@@ -208,10 +214,9 @@ def test_private_mapping_key_cannot_become_unrestorable_configuration() -> None:
 
 
 def test_exported_replacement_pointers_preserve_escaped_keys_and_list_slots(
-    unit: ExecutionUnit,
+    captured_unit: tuple[ExecutionUnit, ReplaySnapshot],
 ) -> None:
-    snapshot = unit.replay_snapshot
-    assert snapshot is not None
+    _, snapshot = captured_unit
     payload = snapshot.model_dump(mode="json")
     payload["operation"]["configuration"] = {
         "path/~items": ["omit-example-value", "ordinary"],
