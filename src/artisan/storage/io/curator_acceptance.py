@@ -141,7 +141,7 @@ def _candidate_locations(
 def _validate_content(
     read: RetainedReadSnapshot,
     admitted_controls: pl.DataFrame,
-    definition: ArtifactTypeDef,
+    definition: type[ArtifactTypeDef],
     ids: set[str],
     *,
     staged: DiskTable | None,

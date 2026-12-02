@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 from fsspec import get_filesystem_class
 from fsspec.implementations.local import LocalFileSystem
 
@@ -133,7 +135,7 @@ def _localize(view: CuratorView, artifact: Artifact) -> Artifact:
     if not artifact.EXTERNALLY_BACKED:
         return artifact
     assert artifact.artifact_id is not None
-    uri = artifact._managed_location
+    uri = cast(str, artifact._managed_location)
     witness = curator_carrier_read(view, artifact.artifact_id, uri)
     path = capture_curator_carrier(
         artifact,

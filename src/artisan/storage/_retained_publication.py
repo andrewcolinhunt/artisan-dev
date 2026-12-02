@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import polars as pl
 from fsspec.implementations.local import LocalFileSystem
@@ -884,7 +884,7 @@ def _copy_content(
             msg = "Inspection sources disagree on protected artifact rows"
             raise StoreIntegrityError(msg)
         if artifact.EXTERNALLY_BACKED:
-            uri = artifact._managed_location
+            uri = cast(str, artifact._managed_location)
             carrier = by_uri[uri]
             binding = ManagedArtifactBinding(
                 artifact_id=artifact.artifact_id, carrier_digest=carrier.digest
