@@ -33,6 +33,7 @@ from artisan.execution.runtime_compatibility import verify_runtime_compatibility
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.execution.called_operations import ConfiguredCallScope
 from artisan.utils.command_supervisor import configured_call_context
+from artisan.utils.external_tools import _ContainerCommandEnvironment
 
 _current: ContextVar[ConfiguredCallScope | None] = ContextVar(
     "configured_calls", default=None
@@ -73,6 +74,14 @@ class ConfiguredCommandEnvironment:
 
     def wrap_command(self, command: list[str], cwd: str | None = None) -> list[str]:
         return self.environment.wrap_command(command, cwd)
+
+    def prepare_container_argv(
+        self, command: list[str], cwd: str | None
+    ) -> tuple[list[str], list[str] | None]:
+        """Preserve exact Docker ownership through the configured wrapper."""
+        if isinstance(self.environment, _ContainerCommandEnvironment):
+            return self.environment.prepare_container_argv(command, cwd)
+        return self.wrap_command(command, cwd), None
 
     def prepare_env(self) -> dict[str, str]:
         return self.environment.prepare_env()

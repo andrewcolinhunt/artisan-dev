@@ -249,8 +249,13 @@ def test_real_command_environment_cwd_and_log_modes(streaming, tmp_path):
 
 @pytest.mark.parametrize("streaming", [False, True])
 def test_real_command_universal_newlines(streaming):
+    class PlainAdapter(IdentityCommandEnvironment):
+        def _command_arguments(self, command: list[str], cwd: str | None) -> None:
+            message = "Unrelated private adapter method was called"
+            raise AssertionError(message)
+
     result = run_command(
-        IdentityCommandEnvironment(),
+        PlainAdapter(),
         [sys.executable, "-c", "import os; os.write(1,b'a\\r\\nb\\rc')"],
         stream_output=streaming,
     )

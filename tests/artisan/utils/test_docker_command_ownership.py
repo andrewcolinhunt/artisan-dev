@@ -12,7 +12,11 @@ from typing import ClassVar
 
 import pytest
 
+from artisan.execution.configured_calls import ConfiguredCommandEnvironment
 from artisan.execution.environments.container_runtime import DockerRuntime
+from artisan.execution.runtime_compatibility import capture_runtime_compatibility
+from artisan.schemas.execution.called_operations import ConfiguredCallScope
+from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
 from artisan.utils.command_supervisor import (
     CommandOwnershipError,
     CommandSupervisor,
@@ -118,10 +122,14 @@ class DockerCommandAdapter:
     public_env: tuple[str, ...] = ()
 
     def wrap_command(self, command: list[str], cwd: str | None = None) -> list[str]:
-        return ["docker", "run", "--rm", "test-image", *command]
+        argv, _ = self.prepare_container_argv(command, cwd)
+        return argv
 
-    def _managed_container_command(self, wrapped: list[str]) -> list[str]:
-        return ["docker", "create", *wrapped[3:]]
+    def prepare_container_argv(
+        self, command: list[str], _cwd: str | None = None
+    ) -> tuple[list[str], list[str]]:
+        payload = ["test-image", *command]
+        return ["docker", "run", "--rm", *payload], ["docker", "create", *payload]
 
     def prepare_env(self) -> dict[str, str]:
         return {
@@ -136,7 +144,7 @@ class DockerCommandAdapter:
 
 def _launch(owner: CommandSupervisor) -> ManagedCommand:
     environment = DockerCommandAdapter()
-    wrapped = environment.wrap_command(["synthetic-payload"])
+    wrapped, create = environment.prepare_container_argv(["synthetic-payload"])
     return ManagedCommand(
         owner.attachment,
         wrapped,
@@ -144,7 +152,7 @@ def _launch(owner: CommandSupervisor) -> ManagedCommand:
         None,
         merged=False,
         external=True,
-        docker_create=environment._managed_container_command(wrapped),
+        docker_create=create,
     )
 
 
@@ -236,12 +244,30 @@ def test_remote_docker_endpoint_rejected_before_command_launch(fake_docker):
     assert not (root / "create-args").exists()
 
 
+@pytest.mark.parametrize("configured", [False, True])
 def test_control_children_keep_helper_env_without_forwarding_host_secrets_to_container(
-    fake_docker, monkeypatch
-):
+    fake_docker, monkeypatch, tmp_path: Path, configured: bool
+) -> None:
     root = fake_docker("natural")
     monkeypatch.setenv("UNRELATED_HOST_SECRET", "dummy-sensitive-value")
-    assert run_command(DockerCommandAdapter(), ["payload"]).stdout == "payload\n"
+    adapter = DockerCommandAdapter()
+    environment = (
+        ConfiguredCommandEnvironment(
+            adapter,
+            ConfiguredCallScope(
+                operations=(),
+                caller_prefix=Path(sys.prefix),
+                caller_compatibility=capture_runtime_compatibility(TRANSPORT_PACKAGES),
+                pixi=Path("/pixi"),
+                system_env=Path("/usr/bin/env"),
+                runtime_env={},
+            ),
+            tmp_path,
+        )
+        if configured
+        else adapter
+    )
+    assert run_command(environment, ["payload"]).stdout == "payload\n"
     for stage in ("create", "start", "inspect", "rm"):
         keys = set(json.loads((root / f"{stage}-environment").read_text()))
         assert not keys.intersection(COMMAND_ATTACHMENT_ENV)

@@ -93,6 +93,13 @@ class PreparedContainerCommandEnvironment:
 
     def wrap_command(self, command: list[str], cwd: str | None = None) -> list[str]:
         """Use immutable image identity with no pull, install or host executable fallback."""
+        argv, _ = self.prepare_container_argv(command, cwd)
+        return argv
+
+    def prepare_container_argv(
+        self, command: list[str], cwd: str | None
+    ) -> tuple[list[str], list[str] | None]:
+        """Build diagnostic argv and, for Docker, exact container owner argv."""
         if not command or cwd is None:
             msg = "Prepared container commands require an executable and owned working directory"
             raise ValueError(msg)
@@ -154,10 +161,7 @@ class PreparedContainerCommandEnvironment:
         mounts = self._mounts(working)
         if isinstance(self.runtime, DockerRuntime):
             assert isinstance(self.target, PreparedOCIEnvironment)
-            prefix = [
-                str(self.runtime.executable),
-                "run",
-                "--rm",
+            payload = [
                 "--pull=never",
                 "--read-only",
                 "--network=none",
@@ -171,7 +175,7 @@ class PreparedContainerCommandEnvironment:
             ]
             external_roots = {item.root for item in self.external_files}
             for path, readonly in mounts:
-                prefix.extend(
+                payload.extend(
                     [
                         "--mount",
                         f"type=bind,source={path},target={path}"
@@ -184,8 +188,12 @@ class PreparedContainerCommandEnvironment:
                     ]
                 )
             if devices:
-                prefix.extend(["--gpus", '"device=' + ",".join(devices) + '"'])
-            return [*prefix, self.target.image_id, *activated]
+                payload.extend(["--gpus", '"device=' + ",".join(devices) + '"'])
+            payload.extend([self.target.image_id, *activated])
+            return (
+                [str(self.runtime.executable), "run", "--rm", *payload],
+                ["docker", "create", *payload],
+            )
         assert isinstance(self.target, PreparedSIFEnvironment)
         prefix = [
             str(self.runtime.executable),
@@ -204,7 +212,7 @@ class PreparedContainerCommandEnvironment:
             prefix.extend(["--bind", f"{path}:{path}:" + ("ro" if readonly else "rw")])
         if devices:
             prefix.append("--nv")
-        return [*prefix, str(self.target.sif), "/usr/bin/env", *activated]
+        return [*prefix, str(self.target.sif), "/usr/bin/env", *activated], None
 
     def _mounts(self, working: Path) -> tuple[tuple[Path, bool], ...]:
         self._validate_external_mounts(working)
@@ -267,14 +275,6 @@ class PreparedContainerCommandEnvironment:
                 if root.is_relative_to(other) or other.is_relative_to(root):
                     msg = "External container mounts overlap another mount or control path"
                     raise ValueError(msg)
-
-    def _managed_container_command(self, wrapped: list[str]) -> list[str] | None:
-        """Let the existing native owner create and retain the exact Docker container."""
-        return (
-            ["docker", "create", *wrapped[3:]]
-            if isinstance(self.runtime, DockerRuntime)
-            else None
-        )
 
     def prepare_env(self) -> dict[str, str]:
         """Construct a clean host launcher environment and owned scratch directories."""
