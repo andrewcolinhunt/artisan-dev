@@ -619,8 +619,9 @@ class _Invocation:
             self.uncertain = True
             _record_uncertainty(self.attachment, error, self.deadline)
             raise
+        # Joined command threads can mark uncertainty while the request waits.
         if (
-            self.uncertain
+            self.uncertain  # type: ignore[redundant-expr]
             or response.get("uncertain")
             or response.get("state") == "unknown"
             or not response.get("admission")
