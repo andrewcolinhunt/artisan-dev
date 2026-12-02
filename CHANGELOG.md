@@ -31,6 +31,8 @@ User-facing changes are recorded here using
 
 ### Changed
 
+- Rename `execute_as_tool` to `run_function_as_command` in operation classes.
+  Upgrade Artisan in both the worker and the command environment.
 - The Modal runner now ships with Artisan. Install `dexterity-artisan[modal]`
   and import `ModalRunner` from `artisan.modal`. Update the controller and
   prepare a matching worker deployment before running remote steps. See

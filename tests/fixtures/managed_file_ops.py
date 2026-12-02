@@ -25,7 +25,7 @@ class ManagedFileCommand(OperationDefinition):
     """Copy selected command outputs while preserving exact manifest parents."""
 
     name = "test_managed_file_command"
-    execute_as_tool: ClassVar[bool] = True
+    run_function_as_command: ClassVar[bool] = True
 
     class InputRole(StrEnum):
         source = auto()

@@ -295,7 +295,7 @@ def test_router_marks_only_confirmed_normal_tool_failure(
     )
     operation = SimpleNamespace(
         is_command_op=lambda: True,
-        execute_as_tool=True,
+        run_function_as_command=True,
         execute_command=lambda inputs: ["/bin/sh", "-c", f"exit {code}"],
     )
     with assignment_science(), pytest.raises(AssignmentExecutionError) as caught:
@@ -320,7 +320,7 @@ def test_router_keeps_launcher_or_exec_failure_infrastructure(
     )
     operation = SimpleNamespace(
         is_command_op=lambda: True,
-        execute_as_tool=True,
+        run_function_as_command=True,
         execute_command=lambda inputs: ["/bin/true"],
     )
     with (

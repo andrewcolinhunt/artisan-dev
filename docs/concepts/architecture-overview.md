@@ -141,7 +141,7 @@ See [Execution Flow](execution-flow.md) for each phase.
 
 The runner places the complete worker lifecycle. A plain `execute_function`,
 preprocess, and postprocess use the worker's Python environment. A command or
-`execute_as_tool` operation uses a managed subprocess in its prepared tool
+`run_function_as_command` operation uses a managed subprocess in its prepared tool
 environment. The same locked Pixi definition can supply native, OCI, and
 Apptainer targets; provider preparation happens before submission. See
 [Configure Execution](../how-to-guides/configuring-execution.md) and

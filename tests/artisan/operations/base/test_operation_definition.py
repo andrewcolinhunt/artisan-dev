@@ -107,14 +107,14 @@ class ShellTool(OperationDefinition):
 
 
 class FlagOp(OperationDefinition):
-    """execute_as_tool fixture: a Python body shipped as a framework command."""
+    """run_function_as_command fixture: a Python body shipped as a framework command."""
 
     class OutputRole(StrEnum):
         result = auto()
 
     name: ClassVar[str] = "flag_op_def_test"
     description: ClassVar[str] = "Writes a marker file via the op-run shim"
-    execute_as_tool: ClassVar[bool] = True
+    run_function_as_command: ClassVar[bool] = True
     inputs: ClassVar[dict[str, InputSpec]] = {}
     outputs: ClassVar[dict[str, OutputSpec]] = {
         OutputRole.result: OutputSpec(
@@ -1056,8 +1056,27 @@ class TestIntrospectionPayloads:
         }
 
 
-class TestExecuteAsTool:
-    """execute_as_tool: a function op shipped as a framework command."""
+class TestRunFunctionAsCommand:
+    """run_function_as_command: a function op shipped as a framework command."""
+
+    @pytest.mark.parametrize(
+        "declaration",
+        [
+            {"name": "old_command_flag"},
+            {"__annotations__": {"execute_as_tool": ClassVar[bool]}},
+            {"name": "both_command_flags", "run_function_as_command": True},
+        ],
+        ids=["named", "unnamed-base", "both-names"],
+    )
+    def test_retired_flag_requires_rename(self, declaration: dict[str, Any]) -> None:
+        with pytest.raises(
+            TypeError, match="rename execute_as_tool to run_function_as_command"
+        ):
+            type(
+                "OldCommandDeclaration",
+                (OperationDefinition,),
+                {"__module__": __name__, "execute_as_tool": True, **declaration},
+            )
 
     def test_flag_op_passes_subclass_validation(self):
         """The flag satisfies the must-implement check and the predicates."""
@@ -1070,7 +1089,7 @@ class TestExecuteAsTool:
 
             class NoBody(OperationDefinition):
                 name: ClassVar[str] = "flag_no_body_test"
-                execute_as_tool: ClassVar[bool] = True
+                run_function_as_command: ClassVar[bool] = True
                 inputs: ClassVar[dict[str, InputSpec]] = {}
                 outputs: ClassVar[dict[str, OutputSpec]] = {}
 
@@ -1079,7 +1098,7 @@ class TestExecuteAsTool:
 
             class FlagAndCommand(OperationDefinition):
                 name: ClassVar[str] = "flag_and_command_test"
-                execute_as_tool: ClassVar[bool] = True
+                run_function_as_command: ClassVar[bool] = True
                 inputs: ClassVar[dict[str, InputSpec]] = {}
                 outputs: ClassVar[dict[str, OutputSpec]] = {}
 
@@ -1094,7 +1113,7 @@ class TestExecuteAsTool:
 
             class FlagAndTool(OperationDefinition):
                 name: ClassVar[str] = "flag_and_tool_test"
-                execute_as_tool: ClassVar[bool] = True
+                run_function_as_command: ClassVar[bool] = True
                 inputs: ClassVar[dict[str, InputSpec]] = {}
                 outputs: ClassVar[dict[str, OutputSpec]] = {}
                 tool: ToolSpec = ToolSpec(executable="bash", interpreter=None)
@@ -1108,7 +1127,7 @@ class TestExecuteAsTool:
 
             class FlagTopLevel(OperationDefinition):
                 name: ClassVar[str] = "flag_top_level_test"
-                execute_as_tool: ClassVar[bool] = True
+                run_function_as_command: ClassVar[bool] = True
                 inputs: ClassVar[dict[str, InputSpec]] = {}
                 outputs: ClassVar[dict[str, OutputSpec]] = {}
                 rate: float = 1.0
@@ -1126,7 +1145,7 @@ class TestExecuteAsTool:
 
             class FlagLooseParams(OperationDefinition):
                 name: ClassVar[str] = "flag_loose_params_test"
-                execute_as_tool: ClassVar[bool] = True
+                run_function_as_command: ClassVar[bool] = True
                 inputs: ClassVar[dict[str, InputSpec]] = {}
                 outputs: ClassVar[dict[str, OutputSpec]] = {}
                 params: LooseConfig = LooseConfig()
@@ -1143,7 +1162,7 @@ class TestExecuteAsTool:
                 {
                     "__module__": "__main__",
                     "name": "flag_main_module_test",
-                    "execute_as_tool": True,
+                    "run_function_as_command": True,
                     "inputs": {},
                     "outputs": {},
                     "execute_function": lambda self, inputs: None,

@@ -248,7 +248,7 @@ class PreparedExecuteRouter(ExecuteRouter):
                     )
                 prepared = (
                     inputs.inputs
-                    if operation.execute_as_tool
+                    if operation.run_function_as_command
                     else tool_command_inputs(inputs.inputs)
                 )
                 with scientific_phase("execute_command"):

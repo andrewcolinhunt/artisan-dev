@@ -228,7 +228,11 @@ class OperationDefinition(BaseModel):
     calls_operations: ClassVar[bool] = False
     """Whether this command hosts configured calls and needs their Python code."""
 
-    execute_as_tool: ClassVar[bool] = False
+    if not TYPE_CHECKING:
+        # Reserve the retired name so Pydantic passes unannotated declarations to the subclass hook.
+        execute_as_tool: ClassVar[bool]
+
+    run_function_as_command: ClassVar[bool] = False
     """Run ``execute_function`` as a framework-generated command.
 
     Opting in makes this op a command op everywhere — a subprocess
@@ -294,7 +298,7 @@ class OperationDefinition(BaseModel):
         """Assemble the tool command from params + prepared inputs.
 
         Artisan runs the returned argv in the selected command environment.
-        For ``execute_as_tool``, the base implementation builds the
+        For ``run_function_as_command``, the base implementation builds the
         ``artisan op run`` argv and preserves the prepared input shapes.
 
         Args:
@@ -307,9 +311,9 @@ class OperationDefinition(BaseModel):
 
         Raises:
             NotImplementedError: If the subclass neither overrides this
-                method nor sets ``execute_as_tool``.
+                method nor sets ``run_function_as_command``.
         """
-        if self.execute_as_tool:
+        if self.run_function_as_command:
             return [
                 "artisan",
                 "op",
@@ -326,11 +330,11 @@ class OperationDefinition(BaseModel):
     def is_command_op(self) -> bool:
         """True when this op runs via the framework tool path.
 
-        Command ops either set ``execute_as_tool`` (the framework
+        Command ops either set ``run_function_as_command`` (the framework
         supplies the command) or declare a ``ToolSpec`` (``tool``) and
         override ``execute_command()`` instead of ``execute_function()``.
         """
-        return self.execute_as_tool or (
+        return self.run_function_as_command or (
             type(self).execute_command is not OperationDefinition.execute_command
             and self.tool is not None
         )
@@ -342,7 +346,7 @@ class OperationDefinition(BaseModel):
         Reads field defaults rather than instance state —
         Compilation and the CLI consult class-level config only.
         """
-        return cls.execute_as_tool or (
+        return cls.run_function_as_command or (
             cls.execute_command is not OperationDefinition.execute_command
             and cls.model_fields["tool"].default is not None
         )
@@ -371,7 +375,7 @@ class OperationDefinition(BaseModel):
         execution uses the lifecycle worker's Python environment or, for a
         standalone call, the caller's environment. To use a separate prepared tool
         environment, declare a ``tool`` and implement ``execute_command()``,
-        or use ``execute_as_tool`` for a file-based Python body.
+        or use ``run_function_as_command`` for a file-based Python body.
 
         Calling this method directly exercises only the computation. Use
         ``run_operation()`` to exercise the standalone creator lifecycle.
@@ -448,6 +452,11 @@ class OperationDefinition(BaseModel):
         attributes (name, inputs, outputs) are available for validation.
         """
         super().__pydantic_init_subclass__(**kwargs)
+        if "execute_as_tool" in cls.__dict__ or "execute_as_tool" in cls.__dict__.get(
+            "__annotations__", {}
+        ):
+            msg = f"{cls.__name__}: rename execute_as_tool to run_function_as_command"
+            raise TypeError(msg)
 
         if cls.name == "":
             return
@@ -464,8 +473,10 @@ class OperationDefinition(BaseModel):
         has_execute_command = (
             cls.execute_command is not OperationDefinition.execute_command
         )
-        if cls.execute_as_tool:
-            cls._validate_execute_as_tool(has_execute_function, has_execute_command)
+        if cls.run_function_as_command:
+            cls._validate_run_function_as_command(
+                has_execute_function, has_execute_command
+            )
         if has_execute_command and cls.model_fields["tool"].default is None:
             msg = (
                 f"{cls.__name__} implements execute_command() but declares no "
@@ -647,10 +658,10 @@ class OperationDefinition(BaseModel):
             visit(role)
 
     @classmethod
-    def _validate_execute_as_tool(
+    def _validate_run_function_as_command(
         cls, has_execute_function: bool, has_execute_command: bool
     ) -> None:
-        """Reject execute_as_tool misdeclarations at class definition.
+        """Reject run_function_as_command misdeclarations at class definition.
 
         The flag wraps a Python body in a framework-generated command, so
         the class must (1) live in an importable module, (2) implement
@@ -663,28 +674,28 @@ class OperationDefinition(BaseModel):
         """
         if cls.__module__ == "__main__":
             msg = (
-                f"{cls.__name__} sets execute_as_tool=True but is defined in "
+                f"{cls.__name__} sets run_function_as_command=True but is defined in "
                 "__main__ — the runner resolves ops by module:qualname, so "
                 "flag-ops must live in an importable module"
             )
             raise TypeError(msg)
         if not has_execute_function:
             msg = (
-                f"{cls.__name__} sets execute_as_tool=True but does not "
+                f"{cls.__name__} sets run_function_as_command=True but does not "
                 "implement execute_function() — the flag runs a Python body "
                 "as a framework-generated command"
             )
             raise TypeError(msg)
         if has_execute_command:
             msg = (
-                f"{cls.__name__} sets execute_as_tool=True and overrides "
+                f"{cls.__name__} sets run_function_as_command=True and overrides "
                 "execute_command() — the framework supplies the command for "
                 "flag-ops; implement execute_function() only"
             )
             raise TypeError(msg)
         if cls.model_fields["tool"].default is not None:
             msg = (
-                f"{cls.__name__} sets execute_as_tool=True and declares a "
+                f"{cls.__name__} sets run_function_as_command=True and declares a "
                 "ToolSpec — `tool` means an external binary the op invokes; "
                 "the framework needs no ToolSpec for its own argv"
             )
@@ -883,7 +894,7 @@ class OperationDefinition(BaseModel):
 def _inputs_json(op_name: str, inputs: dict[str, Any]) -> str:
     """Serialize prepared inputs for the ``artisan op run`` argv.
 
-    This checks JSON serialization for the local execute-as-tool command.
+    This checks JSON serialization for the generated command.
     Shared or multi-item lists remain intact. Command transport
     separately enforces one file per input role.
 
@@ -904,7 +915,7 @@ def _inputs_json(op_name: str, inputs: dict[str, Any]) -> str:
         except TypeError as exc:
             msg = (
                 f"prepared input {role!r} of {op_name} is not "
-                "JSON-serializable for execute_as_tool"
+                "JSON-serializable for run_function_as_command"
             )
             raise TypeError(msg) from exc
     return json.dumps(inputs)
