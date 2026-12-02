@@ -4,22 +4,14 @@ from __future__ import annotations
 
 import json
 import logging
-import threading
-from collections.abc import Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from pydantic import BaseModel, SecretBytes, SecretStr
 
 from artisan.errors import ArtisanError, ErrorCode
 from artisan.execution.recording.commands import CommandRecorder
 from artisan.registry.resolve import operation_identity
-from artisan.schemas.execution.replay import (
-    ReplayAssociation,
-    ReplayReplacement,
-    ReplaySnapshot,
-)
+from artisan.schemas.execution.replay import ReplayReplacement, ReplaySnapshot
 from artisan.utils.configuration_secrets import (
     credential_name,
     credential_url,
@@ -29,10 +21,7 @@ from artisan.utils.json import child_pointer, set_pointer
 if TYPE_CHECKING:
     from artisan.execution.models.execution_unit import ExecutionUnit
     from artisan.operations.base.operation_definition import OperationDefinition
-    from artisan.schemas.artifact.base import Artifact
     from artisan.schemas.execution.worker_config import WorkerConfig
-
-_current: ContextVar[ReplayBuilder | None] = ContextVar("replay_builder", default=None)
 
 
 def operation_behavior(operation: OperationDefinition) -> dict[str, Any]:
@@ -159,62 +148,26 @@ def _configuration(
     return payload, slots
 
 
-class ReplayBuilder:
-    """Mutable evidence confined to one dispatched unit, with thread-safe slots."""
+class ReplayRecordingFields(TypedDict):
+    """Validated replay evidence passed to a curator's durable recorder."""
 
-    def __init__(self, snapshot: ReplaySnapshot) -> None:
-        self._snapshot = snapshot
-        self._lock = threading.Lock()
-
-    @property
-    def snapshot(self) -> ReplaySnapshot:
-        """Emit independently validated evidence at the recording boundary."""
-        with self._lock:
-            return ReplaySnapshot.model_validate_json(self._snapshot.model_dump_json())
-
-    def record_associated(
-        self, associated: dict[tuple[str, str], list[Artifact]]
-    ) -> None:
-        """Verify hydrated membership and retain canonical association evidence."""
-        records = [
-            ReplayAssociation(
-                primary_id=primary,
-                artifact_type=kind,
-                artifact_ids=[
-                    a.artifact_id for a in artifacts if a.artifact_id is not None
-                ],
-            )
-            for (primary, kind), artifacts in sorted(associated.items())
-        ]
-        with self._lock:
-            if self._snapshot.associated_complete and records != sorted(
-                self._snapshot.associated,
-                key=lambda item: (item.primary_id, item.artifact_type),
-            ):
-                msg = "Hydrated associations differ from the frozen input snapshot"
-                raise ValueError(msg)
-            self._snapshot = self._snapshot.model_copy(
-                update={"associated": records, "associated_complete": True}
-            )
+    replay_snapshot: ReplaySnapshot
+    replay_of_execution_run_id: str | None
 
 
-def current_replay_builder() -> ReplayBuilder | None:
-    """Return the builder propagated through the current lifecycle context."""
-    return _current.get()
-
-
-def replay_snapshot() -> ReplaySnapshot:
-    """Require an active execution capture scope for durable recording."""
-    builder = current_replay_builder()
-    if builder is None:
-        msg = "Replay evidence requires an active capture scope"
-        raise RuntimeError(msg)
-    return builder.snapshot
-
-
-def replay_recording_fields() -> dict[str, Any]:
-    """Read the immutable snapshot once at a durable recorder boundary."""
-    snapshot = replay_snapshot()
+def replay_recording_fields(unit: ExecutionUnit) -> ReplayRecordingFields:
+    """Freeze captured evidence and confirm its agreement with worker inputs."""
+    snapshot = unit.replay_snapshot or ReplaySnapshot.unavailable(
+        "required_admission_unavailable"
+    )
+    snapshot = ReplaySnapshot.model_validate_json(snapshot.model_dump_json())
+    if snapshot.associated_complete and sorted(
+        unit.associated_inputs, key=lambda item: (item.primary_id, item.artifact_type)
+    ) != sorted(
+        snapshot.associated, key=lambda item: (item.primary_id, item.artifact_type)
+    ):
+        msg = "Runtime associations differ from the frozen replay snapshot"
+        raise ValueError(msg)
     return {
         "replay_snapshot": snapshot,
         "replay_of_execution_run_id": (
@@ -223,36 +176,13 @@ def replay_recording_fields() -> dict[str, Any]:
     }
 
 
-@contextmanager
-def capture_replay(unit: ExecutionUnit) -> Iterator[ReplayBuilder]:
-    """Record only evidence already captured against a required curator admission."""
-    snapshot = unit.replay_snapshot or ReplaySnapshot.unavailable(
-        "required_admission_unavailable"
-    )
-    if snapshot.associated_complete and sorted(
-        unit.associated_inputs, key=lambda item: (item.primary_id, item.artifact_type)
-    ) != sorted(
-        snapshot.associated, key=lambda item: (item.primary_id, item.artifact_type)
-    ):
-        msg = "Runtime associations differ from the frozen replay snapshot"
-        raise ValueError(msg)
-    builder = ReplayBuilder(snapshot)
-    token = _current.set(builder)
-    try:
-        yield builder
-    finally:
-        _current.reset(token)
-
-
-def verify_replay_worker(unit: ExecutionUnit) -> None:
+def verify_replay_worker(
+    operation: OperationDefinition, snapshot: ReplaySnapshot
+) -> None:
     """Verify selected replay code, then enable DEBUG logging in its worker."""
-    snapshot = unit.replay_snapshot
-    if snapshot is None or snapshot.diagnostic is None:
+    if snapshot.diagnostic is None:
         return
-    if (
-        operation_identity(type(unit.operation))
-        != snapshot.diagnostic.selected_identity
-    ):
+    if operation_identity(type(operation)) != snapshot.diagnostic.selected_identity:
         msg = "Replay worker operation code differs from selected driver code"
         raise ArtisanError(
             code=ErrorCode.REPLAY_CODE_CHANGED,

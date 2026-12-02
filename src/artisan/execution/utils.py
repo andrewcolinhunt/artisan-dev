@@ -1,17 +1,30 @@
 """Shared utility helpers for execution flows.
 
 Provides execution-run ID generation, artifact finalization, and
-passthrough result validation.
+curator result validation.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 
 from artisan.execution.exceptions import PassthroughValidationError
 from artisan.schemas.artifact.base import Artifact
+from artisan.schemas.execution.curator_cache import CURATOR_CACHE_PROOF_KEY
+from artisan.schemas.execution.curator_carriers import CURATOR_CARRIER_INVENTORY_KEY
 from artisan.schemas.execution.curator_result import PassthroughResult
 from artisan.schemas.specs.output_spec import OutputSpec
+
+_RESERVED_METADATA = {
+    "timings",
+    "skip_reason",
+    "status",
+    "cancelled",
+    "skipped",
+    CURATOR_CACHE_PROOF_KEY,
+    CURATOR_CARRIER_INVENTORY_KEY,
+}
 
 
 def generate_execution_run_id(
@@ -49,6 +62,13 @@ def finalize_artifacts(
         role: [draft.finalize() for draft in drafts]
         for role, drafts in draft_artifacts.items()
     }
+
+
+def validate_curator_metadata(metadata: Mapping[str, object]) -> None:
+    """Reject authored metadata that would overwrite framework-owned fields."""
+    if _RESERVED_METADATA.intersection(metadata):
+        msg = "Curator metadata uses reserved framework keys"
+        raise ValueError(msg)
 
 
 def validate_passthrough_result(
