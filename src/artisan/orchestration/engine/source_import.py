@@ -133,8 +133,7 @@ def _localize(view: CuratorView, artifact: Artifact) -> Artifact:
     if not artifact.EXTERNALLY_BACKED:
         return artifact
     assert artifact.artifact_id is not None
-    locator = next(iter(artifact.LOCATOR_FIELDS))
-    uri = getattr(artifact, locator)
+    uri = artifact._managed_location
     witness = curator_carrier_read(view, artifact.artifact_id, uri)
     path = capture_curator_carrier(
         artifact,
@@ -143,7 +142,7 @@ def _localize(view: CuratorView, artifact: Artifact) -> Artifact:
         size_bytes=witness.carrier.size_bytes,
         fs=view.committer.fs,
     )
-    localized = artifact.model_copy(deep=True, update={locator: str(path)})
+    localized = artifact._with_managed_location(str(path))
     if localized.to_row() != protected:
         msg = "Source localization changed a protected artifact row"
         raise ArtifactIntegrityError(msg)

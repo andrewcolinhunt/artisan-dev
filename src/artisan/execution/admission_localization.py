@@ -80,9 +80,7 @@ def localize_admission(
 
 
 def _localized_artifact(artifact: Artifact, path: Path) -> Artifact:
-    clone = artifact.model_copy(
-        deep=True, update={next(iter(artifact.LOCATOR_FIELDS)): str(path)}
-    )
+    clone = artifact._with_managed_location(str(path))
     if clone.to_row() != artifact.to_row():
         msg = "Localizing an admitted carrier changed its protected artifact fields"
         raise StoreIntegrityError(msg)

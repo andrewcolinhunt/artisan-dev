@@ -884,7 +884,7 @@ def _copy_content(
             msg = "Inspection sources disagree on protected artifact rows"
             raise StoreIntegrityError(msg)
         if artifact.EXTERNALLY_BACKED:
-            uri = getattr(artifact, next(iter(artifact.LOCATOR_FIELDS)))
+            uri = artifact._managed_location
             carrier = by_uri[uri]
             binding = ManagedArtifactBinding(
                 artifact_id=artifact.artifact_id, carrier_digest=carrier.digest

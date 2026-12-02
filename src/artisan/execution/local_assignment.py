@@ -683,7 +683,7 @@ def container_input_files(artifacts: Sequence[Artifact]) -> tuple[Path, ...]:
     files = set()
     for artifact in artifacts:
         if artifact.EXTERNALLY_BACKED:
-            locator = getattr(artifact, next(iter(artifact.LOCATOR_FIELDS)))
+            locator = artifact._managed_location
             path = Path(locator)
             if not path.is_absolute() or not path.is_file() or path.resolve() != path:
                 msg = "Container input carriers require admitted local regular files"

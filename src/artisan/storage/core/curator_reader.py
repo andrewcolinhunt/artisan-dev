@@ -290,7 +290,7 @@ class CuratorReader:
         """Bind only the readable URI selected by ordinary artifact hydration."""
         selected = pl.DataFrame(
             [
-                (artifact_id, getattr(artifact, next(iter(artifact.LOCATOR_FIELDS))))
+                (artifact_id, artifact._managed_location)
                 for artifact_id, artifact in content.items()
                 if artifact.EXTERNALLY_BACKED
             ],
