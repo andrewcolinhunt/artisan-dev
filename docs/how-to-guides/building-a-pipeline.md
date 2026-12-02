@@ -143,9 +143,9 @@ pipeline.run(
 )
 ```
 
-When a pipeline contains multiple steps with the same name, `output()` returns
-the most recent one by default. To reference a specific instance, pass
-`step_number`:
+When a name repeats, `output()` selects the current attempt at the highest
+matching logical step number. Pass `step_number` to select a particular
+position:
 
 ```python
 output("gen", "datasets", step_number=0)

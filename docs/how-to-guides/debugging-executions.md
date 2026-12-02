@@ -138,9 +138,10 @@ execution ID may be absent when work never produced an accepted record.
 Diagnostic coverage is reported separately as complete, incomplete, or unavailable;
 missing diagnostics do not establish that no command ran.
 
-Unconfirmed cleanup retains ownership and evidence. Do not treat a provider
-acknowledgement or process exit alone as proof that all external work stopped.
-See [managed command ownership](configuring-execution.md#keep-managed-commands-in-the-foreground).
+If replay cannot establish worker closure, it raises during finalization and
+retains ownership and the available evidence. A returned diagnostic result and
+its coverage describe the replay after finalization. See
+[managed command ownership](configuring-execution.md#keep-managed-commands-in-the-foreground).
 
 Curators can read current accepted store state. Their arbitrary queries, external
 files, network reads, and randomness are not historical snapshots. Replay verifies

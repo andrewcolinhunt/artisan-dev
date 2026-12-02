@@ -192,10 +192,10 @@ the orchestrator coordinates those writes.
 successful result. Finished sibling work and staged failure records can still
 be persisted according to the step's failure policy.
 
-**Consistency checks.** The orchestrator can validate staged data before
-committing — checking for duplicates, verifying referential integrity, and
-ensuring all expected results are present. Direct worker writes would bypass
-these checks.
+**Consistency checks.** Before selecting a curator result for acceptance, the
+controller checks that every artifact the result references was visible to the
+curator at admission or staged by that same execution. It validates the artifact
+types and content and verifies external bytes against the recorded identity.
 
 ---
 
@@ -316,7 +316,9 @@ for example to investigate a worker result. This controls staging retention;
 Preservation applies to the current action. A later recovery or repair with
 preservation off verifies the corresponding committed batch before cleaning its
 retained files. Immediate cleanup uses the verification from the commit that
-just finished.
+just finished. If a filesystem error interrupts creator delivery cleanup after
+completion, Artisan logs a warning and leaves the commit complete. Staging files
+may remain.
 
 (storage-crash-recovery)=
 ## Crash recovery
@@ -406,9 +408,9 @@ and artifact content. For a store shared by several runs, select the
 original content row and origin step; the current run's execution and cache-reuse
 relations identify where it was used.
 
-Readers capture the evidence needed for the selected result and may collect
-metadata to assemble ordered outputs or traverse provenance. They do not audit
-every unrelated historical result. Use read-only
+A live-store query uses one read snapshot for artifact and provenance lookups
+within that query. The next ordinary query captures a fresh view. Readers may
+collect metadata to assemble ordered outputs or traverse provenance. Use read-only
 [store repair inspection](../how-to-guides/configuring-execution.md#recovering-from-crashes)
 when you need a historical integrity audit.
 

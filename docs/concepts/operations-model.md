@@ -58,9 +58,10 @@ lets you test input adaptation without running the computation.
 ### Execute: compute
 
 `execute_function` receives a frozen `ExecuteInput` containing the prepared
-inputs and, when available, a working directory. It can write output files or
-return values in a dictionary. Artisan combines the returned dictionaries from
-per-artifact calls into `PostprocessInput.memory_outputs`.
+inputs and, when available, a working directory. It can write output files
+or return values for postprocess. Artisan collects those return values in
+`PostprocessInput.memory_outputs` even when there is one execute call. See
+[Implement postprocess](../how-to-guides/writing-creator-operations.md#implement-postprocess).
 
 Operations that invoke a command implement `execute_command`, returning an argv
 for a managed subprocess. Both function and command operations can run in local
@@ -71,11 +72,10 @@ the computation; a pipeline test also checks dispatch and artifact handling.
 
 ### Postprocess: construct
 
-Postprocess builds typed draft artifacts from the execute directory's files
-and the value returned by `execute_function`. Assign `original_name` for each
-artifact's human-readable name and declare each
-output's exact parents in `ArtifactResult.lineage`; the framework never uses
-that name to select parents.
+Postprocess builds typed draft artifacts from collected execute files and
+native Python return values. Set each artifact's human-readable `original_name`
+and declare its exact parents in `ArtifactResult.lineage`. Parent selection uses
+the explicit lineage declaration.
 
 ### Generative creators
 

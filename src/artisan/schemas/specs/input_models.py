@@ -379,10 +379,14 @@ class PostprocessInput(_InputArtifactsMixin):
         step_number: Current pipeline step number, or None for a standalone call.
         postprocess_dir: Directory for postprocess files, or None for a fileless
             direct call. Most postprocessing can use in-memory results.
-        file_outputs: Files collected from execute directories. Empty for
-            fileless direct calls. Read their content to create artifact drafts.
-        memory_outputs: Whatever execute returned (Any type).
-            Could be a subprocess result, dict, library object, None, etc.
+        file_outputs: Files collected from each execute directory in call
+            order. Empty for fileless direct calls.
+        memory_outputs: Collected execute returns, even for one call. If every
+            return is a dict, the first dict supplies the keys and values for
+            each key present are gathered in call order. When all values for
+            a key are lists, Artisan concatenates them. If any return is not a
+            dict, Artisan collects the returns into a list. Managed commands
+            and calls that all return None leave this field as None.
         input_artifacts: Full input context with metadata.
             Artifacts have materialized_path set when materialization was requested.
             Use for output naming and explicit parent declarations.

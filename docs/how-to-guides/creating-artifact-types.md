@@ -475,8 +475,9 @@ def _identity_payload(self) -> bytes | None:
     ).encode("utf-8")
 ```
 
-The declared locator must be a model field, must stay out of `POLARS_SCHEMA`,
-and must not appear in `_identity_payload()`. Locations are stored separately in
+An externally backed type declares exactly one locator in `LOCATOR_FIELDS`. That
+locator must be a model field. Exclude it from `POLARS_SCHEMA` and
+`_identity_payload()`. Locations are stored separately in
 `artifacts/locations`, so the same verified bytes retain one ID after relocation
 or consolidation. An external type must also implement
 `verify_external_content()` and `_materialize_content()` using bounded,

@@ -293,15 +293,14 @@ class OperationDefinition(BaseModel):
     def execute_command(self, inputs: dict[str, Any]) -> list[str]:
         """Assemble the tool command from params + prepared inputs.
 
-        Command ops override this instead of ``execute_function()``; the
-        framework runs the returned argv with the selected command software.
-        ``execute_as_tool`` ops do not
-        override this: the base implementation returns the generic
-        ``artisan op run`` argv for them.
+        Artisan runs the returned argv in the selected command environment.
+        For ``execute_as_tool``, the base implementation builds the
+        ``artisan op run`` argv and preserves the prepared input shapes.
 
         Args:
-            inputs: Prepared inputs from ``preprocess()``
-                (``ExecuteInput.inputs``).
+            inputs: Prepared inputs for this call. For authored commands,
+                Artisan unwraps top-level lists of length one before calling
+                this method.
 
         Returns:
             The argv list, typically ``[*self.tool.parts(), ...]``.
@@ -367,21 +366,23 @@ class OperationDefinition(BaseModel):
     def execute_function(self, inputs: ExecuteInput) -> Any:
         """Run the core computation for a creator operation, as a Python body.
 
-        The function form of the execute phase: override to receive prepared
-        inputs from preprocess, write output files to ``inputs.execute_dir``,
-        and access config parameters via ``self``. The work is code — it
-        runs where the lifecycle worker is. Ops whose work should ship to a
-        remote backend declare a ``tool`` + ``execute_command()`` instead.
+        Use the prepared inputs from preprocess and access parameters via
+        ``self``. Write any output files to ``inputs.execute_dir``. Native
+        execution uses the lifecycle worker's Python environment or, for a
+        standalone call, the caller's environment. To use a separate prepared tool
+        environment, declare a ``tool`` and implement ``execute_command()``,
+        or use ``execute_as_tool`` for a file-based Python body.
 
-        The execution layer performs this slot (via ``invoke_op_work()``);
-        direct calls bypass orchestration (sandboxing, lineage, caching)
-        and should only be used for testing.
+        Calling this method directly exercises only the computation. Use
+        ``run_operation()`` to exercise the standalone creator lifecycle.
 
         Args:
             inputs: Prepared inputs from preprocess and the execute directory.
 
         Returns:
-            Raw result of any type, passed to postprocess as memory_outputs.
+            One call's result. Artisan collects the results for
+            ``PostprocessInput.memory_outputs`` even when execute runs once.
+            Return ``None`` when postprocess only needs generated files.
 
         Raises:
             NotImplementedError: If the subclass does not override this
@@ -398,21 +399,21 @@ class OperationDefinition(BaseModel):
     ) -> CuratorResult:
         """Run the core computation for a curator operation.
 
-        Override instead of ``execute_function()`` for operations that
-        manipulate artifact metadata without worker dispatch. Curator
-        operations execute locally, skip sandboxing, and receive DataFrames
-        with at least an ``artifact_id`` column per role.
+        The selected step runner places this method in a curator worker.
+        Artisan calls it once with the admitted input roles and a bound store
+        view. Curators use a single phase and receive artifact IDs without
+        creator-style input materialization.
 
         Args:
             inputs: Role names mapped to DataFrames, each with an
                 ``artifact_id`` column, plus frozen declared associations
                 available through ``associated_artifacts()``.
             step_number: Current pipeline step number.
-            artifact_store: Store for hydration and lineage lookups.
+            artifact_store: Read-only store view for hydration and lineage lookups.
 
         Returns:
-            CuratorResult (ArtifactResult, ArtifactStreamResult, or
-            PassthroughResult). Stream items are consumed inside this execution.
+            New artifacts, a stream of drafts, or existing artifact IDs to
+            forward. The worker consumes any stream before sealing its result.
 
         Raises:
             NotImplementedError: If not overridden (operation is a creator).

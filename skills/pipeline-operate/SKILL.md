@@ -55,7 +55,8 @@ trusted module configuration or connection changes, not on every read.
 
 ## Preserve the essential boundaries
 
-Resolve repeated step names and retain exact attempts returned by readers.
+Check which logical position a name selects and retain exact attempt IDs
+returned by readers.
 Current accepted membership differs from artifact origin; an earlier successful
 attempt does not supply a failed retry's outputs. Missing evidence, failed
 criteria, query errors and unknown workload closure are separate conclusions.

@@ -41,12 +41,12 @@ known, use a small `list_runs` page and the conversation to identify it. Ask whe
 several targets fit. Choose the newest only when requested; an empty response
 alone establishes neither target existence nor success.
 
-Step names can repeat within a run. Establish uniqueness before using a
-name-only step result or log read, which can resolve to the first match. For
-repeated names, use accepted artifact references with the known
-`current_step_number`, an assessment/comparison `step_number`, or another
-supported exact reader. State when the available log reader cannot select the
-requested occurrence.
+Within a run, a name-only step result or log read selects the current attempt
+at the highest logical step number that matches the name, even when that
+attempt has no outputs or failure logs. For another current position, query
+accepted artifact references and match `current_step_number`. Assessment and
+comparison selectors accept `step_number` to require a position. State when
+the available log reader cannot select the requested occurrence.
 
 Keep returned exact `step_run_id` values for assessment/comparison follow-ups.
 Never invent an attempt ID. Historical selections and current attempts answer
