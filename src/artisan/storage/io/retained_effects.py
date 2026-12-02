@@ -50,14 +50,22 @@ class RetainedPlanEvidence:
     tables: Mapping[str, DiskTable]
 
 
-def retained_plan_directory(delta_root: str, assignment: AssignmentIdentity) -> str:
-    return uri_join(
-        delta_root, "_artisan", "retained-commits", assignment.assignment_id
+def retained_plan_directory(
+    delta_root: str, assignment: AssignmentIdentity | str
+) -> str:
+    assignment_id = (
+        assignment if isinstance(assignment, str) else assignment.assignment_id
     )
+    if len(assignment_id) != 32 or any(
+        char not in "0123456789abcdef" for char in assignment_id
+    ):
+        msg = "Retained plan has an invalid assignment identity"
+        raise StoreIntegrityError(msg)
+    return uri_join(delta_root, "_artisan", "retained-commits", assignment_id)
 
 
 def read_retained_plan(
-    delta_root: str, assignment: AssignmentIdentity, fs: AbstractFileSystem
+    delta_root: str, assignment: AssignmentIdentity | str, fs: AbstractFileSystem
 ) -> RetainedCommitPlan | None:
     """Read an exact canonical plan without treating its presence as acceptance."""
     path = uri_join(retained_plan_directory(delta_root, assignment), "plan.json")
@@ -66,8 +74,10 @@ def read_retained_plan(
     with fs.open(path, "rb", cache_type="none") as stream:
         encoded = stream.read()
     plan = RetainedCommitPlan.model_validate_json(encoded)
+    owner = plan.receipt.delivery.attempt.assignment
+    identity = owner.assignment_id if isinstance(assignment, str) else owner
     if (
-        plan.receipt.delivery.attempt.assignment != assignment
+        identity != assignment
         or canonical_json_bytes(plan.model_dump(mode="json")) != encoded
     ):
         msg = "Retained plan has noncanonical bytes or another assignment owner"

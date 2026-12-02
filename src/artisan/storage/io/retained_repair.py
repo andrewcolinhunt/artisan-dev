@@ -149,19 +149,12 @@ def _read_plan(
 ) -> CandidatePlan:
     owner = posixpath.basename(posixpath.dirname(path))
     if namespace == "retained-commits":
-        with committer.fs.open(path, "rb", cache_type="none") as stream:
-            candidate = RetainedCommitPlan.model_validate_json(stream.read())
-        assignment = candidate.receipt.delivery.attempt.assignment
-        if assignment.assignment_id != owner:
-            message = "Retained plan is stored under another assignment"
-            raise StoreIntegrityError(message)
-        plan: CandidatePlan | None = read_retained_plan(
-            committer.delta_root, assignment, committer.fs
-        )
-        if plan != candidate:
-            message = "Retained plan differs from its canonical owner"
-            raise StoreIntegrityError(message)
-        committer._require_plan_owner(candidate, candidate.receipt, candidate.admission)
+        retained = read_retained_plan(committer.delta_root, owner, committer.fs)
+        if retained is not None:
+            committer._require_plan_owner(
+                retained, retained.receipt, retained.admission
+            )
+        plan: CandidatePlan | None = retained
     elif namespace == "input-registrations":
         plan = read_input_registration(committer.delta_root, owner, committer.fs)
     elif namespace == "step-results":

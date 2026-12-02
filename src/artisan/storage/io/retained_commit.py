@@ -454,23 +454,11 @@ class RetainedCommitter:
             msg = "Logical commit control is outside the retained domain"
             raise StoreIntegrityError(msg)
         assignment_id = row["logical_commit_id"].removeprefix("retained_result:")
-        if len(assignment_id) != 32 or any(
-            char not in "0123456789abcdef" for char in assignment_id
-        ):
-            msg = "Retained control has an invalid assignment identity"
-            raise StoreIntegrityError(msg)
-        path = uri_join(
-            self.delta_root, "_artisan", "retained-commits", assignment_id, "plan.json"
-        )
-        with self.fs.open(path, "rb", cache_type="none") as stream:
-            candidate = RetainedCommitPlan.model_validate_json(stream.read())
-        plan = read_retained_plan(
-            self.delta_root, candidate.receipt.delivery.attempt.assignment, self.fs
-        )
-        if plan != candidate or plan.logical_commit_id != row["logical_commit_id"]:
+        retained = read_retained_plan(self.delta_root, assignment_id, self.fs)
+        if retained is None or retained.logical_commit_id != row["logical_commit_id"]:
             msg = "Retained control names another immutable plan"
             raise StoreIntegrityError(msg)
-        return plan
+        return retained
 
     def _verify_complete(
         self, plan: RetainedCommitPlan, controls: pl.DataFrame
