@@ -10,11 +10,12 @@ from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.operations.curator.ingest_csv import IngestCSV
-from artisan.orchestration import PipelineManager
+from artisan.orchestration import PipelineManager, list_runs
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
+from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.specs.input_models import PreprocessInput
 
 
@@ -36,6 +37,40 @@ def _pipeline(tmp_path: Path) -> tuple[PipelineManager, NativePipelineRunner]:
     runner = NativePipelineRunner(pipeline_store(pipeline))
     pipeline.runner = runner
     return pipeline, runner
+
+
+def test_list_runs_reuses_manager_binding_with_fresh_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from artisan.storage.io import retained_store
+
+    pipeline, _ = _pipeline(tmp_path)
+    tracker = pipeline_tracker(pipeline)
+    record = StepStartRecord(
+        step_run_id="a" * 32,
+        step_number=1,
+        step_name="synthetic-step",
+        operation_class="synthetic.Operation",
+        params_json="{}",
+        input_refs_json="{}",
+        compute_backend="local",
+        compute_options_json="{}",
+        output_roles_json="[]",
+        output_types_json="{}",
+    )
+    with pipeline, monkeypatch.context() as scoped:
+        scoped.setattr(
+            retained_store,
+            "_bind_retained_store",
+            lambda *args, **kwargs: pytest.fail("Another store was opened"),
+        )
+        assert pipeline.list_runs().is_empty()
+        tracker.create_attempt(record)
+        assert pipeline.list_runs()["last_status"].to_list() == ["pending"]
+        tracker.skip_pending(record.step_run_id, reason="empty_inputs")
+        history = pipeline.list_runs()
+        assert history["last_status"].to_list() == ["skipped"]
+    assert history.equals(list_runs(pipeline.config.delta_root))
 
 
 def test_explicit_default_instance_and_composite_share_public_submission(

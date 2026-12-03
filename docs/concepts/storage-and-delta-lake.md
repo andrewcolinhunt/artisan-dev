@@ -21,9 +21,12 @@ can deduplicate while distinct output occurrences keep their original identities
 The built-in CSV type uses `artifacts/csvs`. `FileRefArtifact` metadata uses
 `artifacts/file_refs`. Managed copies of file payloads live under `files_root`.
 
-Initialization claims an empty root and creates every required table. Opening a
-store validates the manifest and all registered physical schemas without creating
-missing tables. A manifest by itself is not evidence of a complete store.
+Initialization claims an empty root and creates every required table. An explicit
+full store open validates the manifest and all registered physical schemas.
+Run history and status queries validate the manifest and the tables they need
+to verify the current lifecycle and control evidence. These reads raise an
+integrity error if a required table is missing.
+
 Historical numeric formats, unlabeled nonempty roots, and unknown versions reject
 without modification. There is no automatic migration or manifest-edit upgrade.
 Use fresh Delta and staging roots; inspect older stores with their matching Artisan

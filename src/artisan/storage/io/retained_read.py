@@ -9,17 +9,16 @@ from typing import TYPE_CHECKING, Any
 import polars as pl
 
 from artisan.errors import StoreIntegrityError
+from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.provenance.projection import BoundaryProjection
 from artisan.storage.core.committed_scan import scan_plan_keys, verify_snapshot_effect
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
-from artisan.storage.core.table_schemas import get_physical_schema_for_path
 from artisan.storage.io.curator_control import CandidatePlan
 from artisan.storage.io.delta_files import DeltaSnapshot
 from artisan.storage.io.logical_control import control_for
 from artisan.storage.io.projection_encoding import decode_projection
 from artisan.storage.io.retained_plan import RetainedCommitPlan
-from artisan.utils.path import uri_join
 
 if TYPE_CHECKING:
     from artisan.storage.io.retained_commit import RetainedCommitter
@@ -31,6 +30,7 @@ class RetainedControlProof:
 
     controls: pl.DataFrame
     plans: Mapping[str, CandidatePlan]
+    control_snapshot: DeltaSnapshot | None = None
 
 
 class RetainedReadSnapshot:
@@ -49,6 +49,11 @@ class RetainedReadSnapshot:
         self.controls = proof.controls
         self._plans = proof.plans
         self._snapshots: dict[tuple[str, int | None], DeltaSnapshot] = {}
+        control_snapshot = proof.control_snapshot
+        if control_snapshot is not None:
+            path = TablePath.LOGICAL_COMMITS.value
+            self._snapshots[path, None] = control_snapshot
+            self._snapshots[path, control_snapshot.delta.version()] = control_snapshot
         self._effects: set[tuple[str, str, int]] = set()
         self._effect_rows: dict[tuple[str, str, int], dict[str, Any]] = {}
         self._verified: set[SealedDelivery] = set()
@@ -75,17 +80,8 @@ class RetainedReadSnapshot:
             snapshot = (
                 self.committer._snapshot(table_path)
                 if version is None
-                else DeltaSnapshot(
-                    uri_join(self.committer.delta_root, table_path),
-                    get_physical_schema_for_path(table_path),
-                    fs=self.committer.fs,
-                    storage_options=self.committer.storage_options,
-                    version=version,
-                )
+                else self.committer._table_snapshot(table_path, version=version)
             )
-            if snapshot.partitions:
-                msg = "Retained tables require unpartitioned protected origins"
-                raise StoreIntegrityError(msg)
             captured_key = table_path, snapshot.delta.version()
             self._snapshots[key] = self._snapshots.setdefault(captured_key, snapshot)
         return self._snapshots[key]

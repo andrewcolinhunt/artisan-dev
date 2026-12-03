@@ -32,7 +32,6 @@ from artisan.storage.io.logical_control import control_for
 from artisan.storage.io.projection_encoding import decode_projection
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 from artisan.storage.io.step_result_plan import StepResultPlan
-from artisan.utils.path import uri_join
 
 if TYPE_CHECKING:
     from artisan.storage.io.retained_commit import RetainedCommitter
@@ -234,11 +233,8 @@ def _retained_projection(
         if version is None:
             msg = "Curator source has no captured projection version"
             raise StoreIntegrityError(msg)
-        physical = pl.read_delta(
-            uri_join(committer.delta_root, table.table_path),
-            version=version.version,
-            storage_options=committer.storage_options,
-        )
+        snapshot = committer._table_snapshot(table.table_path, version=version.version)
+        physical = pl.read_delta(snapshot.delta)
         verify_plan_effect(plan, table.table_path, physical, controls)
         tables[table.name] = physical.filter(
             pl.col("logical_commit_id") == plan.logical_commit_id

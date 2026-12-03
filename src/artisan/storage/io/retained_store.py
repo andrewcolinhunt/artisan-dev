@@ -64,7 +64,27 @@ def open_configured_store(
     fs: AbstractFileSystem | None = None,
     storage_options: dict[str, str] | None = None,
 ) -> RetainedCommitter:
-    """Open a configured read binding without initialization or recovery."""
+    """Open and validate all registered tables without initialization or recovery."""
+    committer = bind_configured_store(
+        delta_root,
+        files_root=files_root,
+        storage=storage,
+        fs=fs,
+        storage_options=storage_options,
+    )
+    _validate_required_tables(committer)
+    return committer
+
+
+def bind_configured_store(
+    delta_root: str,
+    *,
+    files_root: str | None = None,
+    storage: StorageConfig | None = None,
+    fs: AbstractFileSystem | None = None,
+    storage_options: dict[str, str] | None = None,
+) -> RetainedCommitter:
+    """Bind a retained domain for a reader that validates the tables it opens."""
     if storage is not None and (fs is not None or storage_options is not None):
         msg = "Supply StorageConfig or filesystem/storage_options, not both"
         raise ValueError(msg)
@@ -78,7 +98,7 @@ def open_configured_store(
         if fs is not None
         else get_filesystem_class(storage.protocol).protocol,
     )
-    return open_retained_store(
+    return _bind_retained_store(
         delta_root,
         files_root,
         fs=storage.filesystem() if fs is None else fs,
@@ -134,14 +154,20 @@ def open_retained_store(
     payloads. Selected reads and mutations retain their own exact evidence checks.
     Missing tables reject rather than triggering initialization or recovery.
     """
-    _validate_roots(delta_root, files_root, fs)
-    committer = _committer(delta_root, files_root, fs, storage_options)
+    committer = _bind_retained_store(
+        delta_root, files_root, fs=fs, storage_options=storage_options
+    )
+    _validate_required_tables(committer)
+    return committer
+
+
+def _validate_required_tables(committer: RetainedCommitter) -> None:
     for path in _required_tables():
-        if not fs.exists(uri_join(delta_root, path, "_delta_log")):
+        log_path = uri_join(committer.delta_root, path, "_delta_log")
+        if not committer.fs.exists(log_path):
             msg = f"Retained store is missing required table {path!r}"
             raise StoreIntegrityError(msg)
         _validate_table(committer, path)
-    return committer
 
 
 def initialize_framework_tables(committer: RetainedCommitter) -> None:
@@ -187,6 +213,17 @@ def _validate_roots(delta_root: str, files_root: str, fs: AbstractFileSystem) ->
     validate_persistable_uri(delta_root)
     validate_persistable_uri(files_root)
     assert_writable_store(delta_root, fs)
+
+
+def _bind_retained_store(
+    delta_root: str,
+    files_root: str,
+    *,
+    fs: AbstractFileSystem,
+    storage_options: dict[str, str] | None,
+) -> RetainedCommitter:
+    _validate_roots(delta_root, files_root, fs)
+    return _committer(delta_root, files_root, fs, storage_options)
 
 
 def _committer(
