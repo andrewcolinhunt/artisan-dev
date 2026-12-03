@@ -37,6 +37,7 @@ def list_runs(
 
     Raises:
         StoreIntegrityError: Required evidence is missing or inconsistent.
+        DeltaError: The Delta reader cannot decode a table's transaction log.
     """
     from artisan.orchestration.engine.retained_run_status import list_retained_runs
     from artisan.storage.io.retained_store import bind_configured_store

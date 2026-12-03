@@ -506,15 +506,7 @@ class RetainedCommitter:
                     raise StoreIntegrityError(msg)
 
     def _snapshot(self, table_path: str) -> DeltaSnapshot:
-        snapshot = DeltaSnapshot(
-            uri_join(self.delta_root, table_path),
-            get_physical_schema_for_path(table_path),
-            fs=self.fs,
-            storage_options=self.storage_options,
-        )
-        if snapshot.partitions:
-            msg = "Retained tables require unpartitioned protected origins"
-            raise StoreIntegrityError(msg)
+        snapshot = self._table_snapshot(table_path, version=None)
         if table_path == TablePath.STEPS.value and self._store_identity is None:
             self._store_identity = StoreIdentity(
                 delta_root=_identity_root(self.delta_root, self.fs),
@@ -522,6 +514,19 @@ class RetainedCommitter:
                 # Delta metadata IDs are UUID strings; the upstream type says int.
                 steps_table_id=cast(str, snapshot.delta.metadata().id),
             )
+        return snapshot
+
+    def _table_snapshot(self, table_path: str, *, version: int | None) -> DeltaSnapshot:
+        snapshot = DeltaSnapshot(
+            uri_join(self.delta_root, table_path),
+            get_physical_schema_for_path(table_path),
+            fs=self.fs,
+            storage_options=self.storage_options,
+            version=version,
+        )
+        if snapshot.partitions:
+            msg = "Retained tables require unpartitioned protected origins"
+            raise StoreIntegrityError(msg)
         return snapshot
 
     def _cleanup(self, plan: RetainedCommitPlan) -> None:
