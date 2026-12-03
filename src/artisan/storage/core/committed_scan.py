@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import tempfile
+from collections import defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
@@ -12,6 +14,7 @@ import polars as pl
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import TablePath
 from artisan.storage.core.table_schemas import (
+    get_natural_key,
     is_global_artifact_table,
 )
 from artisan.storage.io.bounded_evidence import DiskTable
@@ -167,6 +170,70 @@ def _owned_rows(
     return physical.filter(pl.col("logical_commit_id") == plan.logical_commit_id)
 
 
+class StepTerminalRows:
+    """Row locations in the full Steps frame already read by the history proof."""
+
+    def __init__(self, rows: pl.DataFrame, plans: Collection[LogicalEffect]) -> None:
+        self._rows = rows
+        self._by_key: dict[tuple[Any, ...], list[int]] = defaultdict(list)
+        self._by_owner: dict[str, list[int]] = defaultdict(list)
+        path = TablePath.STEPS.value
+        owners = {plan.logical_commit_id for plan in plans}
+        expected_keys = {
+            key
+            for plan in plans
+            if (terminal := plan.table(path)) is not None
+            for key in terminal.row_keys
+        }
+        keys = get_natural_key(path)
+        for position, (step_run_id, sequence, owner) in enumerate(
+            rows.select(*keys, "logical_commit_id").iter_rows()
+        ):
+            key = step_run_id, sequence
+            if key in expected_keys:
+                self._by_key[key].append(position)
+            if owner in owners:
+                self._by_owner[owner].append(position)
+
+    def effect_row(self, plan: LogicalEffect) -> dict[str, Any]:
+        """Verify and return one exact completed terminal without another scan."""
+        path = TablePath.STEPS.value
+        table = plan.table(path)
+        if table is None or table.row_count != 1:
+            msg = "Complete execution/terminal effect requires one exact row"
+            raise StoreIntegrityError(msg)
+        wanted = set(self._by_key.get(table.row_keys[0], ()))
+        owned = set(self._by_owner.get(plan.logical_commit_id, ()))
+        position = None
+        for index in sorted(wanted | owned):
+            if index not in wanted:
+                msg = f"Commit {plan.logical_commit_id} owns unplanned {path} rows"
+                raise StoreIntegrityError(msg)
+            owner = self._rows["logical_commit_id"][index]
+            _require_key_owner(
+                owner, path, owned=index in owned, global_artifacts=False
+            )
+            if position is not None:
+                msg = f"Duplicate natural key in table {path!r}"
+                raise StoreIntegrityError(msg)
+            position = index
+        if position is None:
+            msg = f"Complete commit {plan.logical_commit_id} is missing {path} rows"
+            raise StoreIntegrityError(msg)
+        selected = self._rows.slice(position, 1)
+        if (
+            canonical_table_plan_key(
+                plan.logical_commit_id, path, selected.drop("logical_commit_id")
+            )
+            != table.table_plan_key
+        ):
+            msg = (
+                f"Complete commit {plan.logical_commit_id} has conflicting {path} rows"
+            )
+            raise StoreIntegrityError(msg)
+        return selected.row(0, named=True)
+
+
 @dataclass
 class EffectKeys:
     """Compact row locations for all matching values and eligible representatives."""
@@ -208,12 +275,9 @@ def scan_plan_keys(
                     raise StoreIntegrityError(msg)
             if key not in wanted:
                 continue
-            if owner is None:
-                msg = f"Table {table.table_path!r} contains unowned rows"
-                raise StoreIntegrityError(msg)
-            if not global_artifacts and not owned:
-                msg = f"Natural key already belongs to another commit in {table.table_path}"
-                raise StoreIntegrityError(msg)
+            _require_key_owner(
+                owner, table.table_path, owned=owned, global_artifacts=global_artifacts
+            )
             result.matched.setdefault(path, set()).add(position)
             if owned or (global_artifacts and owner in complete):
                 if key in result.satisfied:
@@ -222,6 +286,17 @@ def scan_plan_keys(
                 result.satisfied.add(key)
                 result.eligible.setdefault(path, set()).add(position)
     return result
+
+
+def _require_key_owner(
+    owner: str | None, table_path: str, *, owned: bool, global_artifacts: bool
+) -> None:
+    if owner is None:
+        msg = f"Table {table_path!r} contains unowned rows"
+        raise StoreIntegrityError(msg)
+    if not global_artifacts and not owned:
+        msg = f"Natural key already belongs to another commit in {table_path}"
+        raise StoreIntegrityError(msg)
 
 
 def verify_snapshot_effect(
