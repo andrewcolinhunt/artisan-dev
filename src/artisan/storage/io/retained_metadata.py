@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage.core.step_history import decode_step_state
+from artisan.storage.io.commit_contract import LogicalEffect
 from artisan.storage.io.curator_admission import read_curator_admission
 from artisan.storage.io.curator_carrier_effects import sealed_curator_carriers
 from artisan.storage.io.curator_plan import (
@@ -23,10 +25,17 @@ type _StepPlan = StepResultPlan | CuratorPlan
 
 
 def read_terminal_metadata(
-    snapshot: RetainedReadSnapshot, plan: _StepPlan
+    snapshot: RetainedReadSnapshot,
+    plan: _StepPlan,
+    *,
+    read_terminal_row: Callable[[LogicalEffect], dict[str, Any]] | None = None,
 ) -> StepResult:
     """Bind the exact physical lifecycle result to its scientific selection plan."""
-    row = _effect_row(snapshot, plan, TablePath.STEPS)
+    row = (
+        _effect_row(snapshot, plan, TablePath.STEPS)
+        if read_terminal_row is None
+        else read_terminal_row(plan)
+    )
     result = decode_step_state(row).to_step_result()
     if isinstance(plan, StepResultPlan) and result != plan.result:
         msg = "Scientific terminal metadata differs from its selection plan"
@@ -41,7 +50,11 @@ def _effect_row(
 
 
 def read_curator_source_metadata(
-    snapshot: RetainedReadSnapshot, plan: CuratorPlan, terminal: StepResult
+    snapshot: RetainedReadSnapshot,
+    plan: CuratorPlan,
+    terminal: StepResult,
+    *,
+    read_terminal_row: Callable[[LogicalEffect], dict[str, Any]] | None = None,
 ) -> tuple[CuratorCommitPlan, dict[str, Any]]:
     """Bind executed or reused curator metadata to its original sealed evidence."""
     if isinstance(plan, CuratorReusePlan):
@@ -59,7 +72,9 @@ def read_curator_source_metadata(
         )
         expected = curator_reuse_result(
             admission,
-            read_terminal_metadata(snapshot, source),
+            read_terminal_metadata(
+                snapshot, source, read_terminal_row=read_terminal_row
+            ),
             cancellation_status=terminal.cancellation_status,
             error=terminal.error,
         )

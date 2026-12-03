@@ -22,7 +22,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
     validate_step_transition,
 )
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.storage.core.committed_scan import filter_committed_rows
+from artisan.storage.core.committed_scan import StepTerminalRows, filter_committed_rows
 from artisan.storage.core.curator_result import (
     dynamic_output_roles,
     validate_dynamic_result,
@@ -49,7 +49,7 @@ def read_step_history(
 ) -> tuple[pl.DataFrame, list[StepState]]:
     """Read every exact attempt at one captured steps version and control proof."""
     rows = _read_physical_rows(read)
-    _verify_completed_terminals(read)
+    _verify_completed_terminals(read, rows=rows)
     return rows, [
         _decode_live_attempt(group, read, curator_evidence=curator_evidence)
         for group in rows.partition_by("step_run_id", maintain_order=True)
@@ -206,7 +206,10 @@ def decode_step_history(rows: list[dict[str, Any]]) -> StepState:
 
 
 def _verify_completed_terminals(
-    read: RetainedReadSnapshot, *, step_run_id: str | None = None
+    read: RetainedReadSnapshot,
+    *,
+    step_run_id: str | None = None,
+    rows: pl.DataFrame | None = None,
 ) -> None:
     """Bind all selected terminals, including an entirely missing history row."""
     from artisan.storage.io.curator_plan import CuratorCommitPlan
@@ -225,12 +228,17 @@ def _verify_completed_terminals(
     owners = controls.filter(
         (pl.col("commit_kind") == "step_result") & (pl.col("state") == "complete")
     )["logical_commit_id"]
-    for owner in owners:
-        plan = read.completed_control_plan(owner)
+    plans = [read.completed_control_plan(owner) for owner in owners]
+    read_terminal_row = (
+        StepTerminalRows(rows, plans).effect_row if rows is not None and plans else None
+    )
+    for plan in plans:
         if not isinstance(plan, (StepResultPlan, CuratorCommitPlan, CuratorReusePlan)):
             msg = "Completed step has an incompatible terminal selection"
             raise StoreIntegrityError(msg)
-        terminal = read_terminal_metadata(read, plan)
+        terminal = read_terminal_metadata(
+            read, plan, read_terminal_row=read_terminal_row
+        )
         if (
             isinstance(plan, CuratorCommitPlan)
             and plan.table(TablePath.EXECUTIONS.value) is None
@@ -238,7 +246,9 @@ def _verify_completed_terminals(
         ):
             continue
         if isinstance(plan, (CuratorCommitPlan, CuratorReusePlan)):
-            read_curator_source_metadata(read, plan, terminal)
+            read_curator_source_metadata(
+                read, plan, terminal, read_terminal_row=read_terminal_row
+            )
 
 
 def _validate_physical_rows(rows: pl.DataFrame) -> None:
