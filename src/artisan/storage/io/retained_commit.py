@@ -415,8 +415,9 @@ class RetainedCommitter:
                 verify_step_reuse_source(step, controls, steps, self)
         verify_curator_controls(self, controls, plans)
         return RetainedControlProof(
-            controls,
-            MappingProxyType({plan.logical_commit_id: plan for plan in plans}),
+            controls=controls,
+            plans=MappingProxyType({plan.logical_commit_id: plan for plan in plans}),
+            control_snapshot=snapshot,
         )
 
     def _control_plan(

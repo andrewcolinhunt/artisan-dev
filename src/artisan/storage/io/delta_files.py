@@ -20,11 +20,6 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
 from deltalake import DeltaTable
-from deltalake.exceptions import (
-    DeltaProtocolError,
-    SchemaMismatchError,
-    TableNotFoundError,
-)
 from deltalake.transaction import AddAction, CommitProperties
 from fsspec import AbstractFileSystem
 from fsspec.implementations.local import LocalFileSystem
@@ -113,13 +108,9 @@ class DeltaSnapshot:
         self.path = path
         self.schema = dict(schema)
         self.fs = fs
-        try:
-            self.delta = DeltaTable(
-                path, version=version, storage_options=storage_options or {}
-            )
-        except (DeltaProtocolError, SchemaMismatchError, TableNotFoundError) as exc:
-            msg = f"Cannot open required Delta table {posixpath.basename(path)!r}"
-            raise StoreIntegrityError(msg) from exc
+        self.delta = DeltaTable(
+            path, version=version, storage_options=storage_options or {}
+        )
         self.arrow_schema = pa.schema(self.delta.schema().to_arrow())
         self.partitions = self.delta.metadata().partition_columns
         self._validate_contract()
