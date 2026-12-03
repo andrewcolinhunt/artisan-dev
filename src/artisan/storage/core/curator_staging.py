@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime
 
 import polars as pl
 
@@ -31,6 +32,25 @@ def read_staged_curator_result(
     committer: RetainedCommitter,
     duration_seconds: float | None = None,
 ) -> StepResult:
+    """Read the step summary for a verified sealed curator invocation."""
+    result, _ = read_staged_curator_execution(
+        admission,
+        execution_run_id,
+        staging_root=staging_root,
+        committer=committer,
+        duration_seconds=duration_seconds,
+    )
+    return result
+
+
+def read_staged_curator_execution(
+    admission: CuratorAdmission,
+    execution_run_id: str,
+    *,
+    staging_root: str,
+    committer: RetainedCommitter,
+    duration_seconds: float | None = None,
+) -> tuple[StepResult, datetime]:
     """Summarize one sealed invocation; acceptance still verifies all table effects.
 
     The transport supplies only an execution locator. Its success flag, output
@@ -72,7 +92,7 @@ def read_staged_curator_result(
             )
         else:
             output_types, metadata = {}, {}
-        return StepResult(
+        result = StepResult(
             step_run_id=record.step_run_id,
             step_number=record.step_number,
             step_name=record.step_name,
@@ -87,6 +107,7 @@ def read_staged_curator_result(
             error=None if success else execution["error"] or "Curator execution failed",
             duration_seconds=duration_seconds,
         )
+        return result, execution["timestamp_start"]
 
 
 def _frame(captured: CapturedWorkerFiles, table: TablePath) -> pl.DataFrame:

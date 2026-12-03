@@ -9,10 +9,11 @@ import time
 import weakref
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, nullcontext, suppress
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock
 from types import TracebackType
 from typing import Literal, Protocol, TypedDict, cast, overload
 from uuid import uuid4
@@ -27,6 +28,8 @@ from artisan.errors import PersistenceIntegrityError
 from artisan.execution.assignment_transport import AssignmentDispatch
 from artisan.orchestration._creator_step import CreatorStep
 from artisan.orchestration._curator_step import CuratorStep
+from artisan.orchestration._run_display import StepProgress, run_footer
+from artisan.orchestration._run_output import RunOutput
 from artisan.orchestration._step_queue import RunSteps
 from artisan.orchestration.engine.pipeline_inputs import (
     FrozenPipelineInputs,
@@ -85,7 +88,8 @@ from artisan.utils.application_modules import (
     resolve_application_modules,
 )
 from artisan.utils.command_supervisor import CommandOwnershipError
-from artisan.utils.logging import RunLogSession, configure_default_logging
+from artisan.utils.configuration_secrets import safe_text
+from artisan.utils.logging import RunLogSession, bind_run_log, configure_default_logging
 from artisan.utils.path import uri_join, uri_parent
 
 type _StepAttempt = CreatorStep | CuratorStep
@@ -314,6 +318,14 @@ class PipelineManager:
             ):
                 msg = "Pipeline position already has a submitted execution"
                 raise ValueError(msg)
+            if self._output:
+                with suppress(Exception):
+                    self._output.open()
+            execution.progress = StepProgress(
+                record, self._output, self.config.pipeline_run_id
+            )
+            if isinstance(execution, CreatorStep):
+                execution.results.capture_selection = self._output is not None
             future = self._steps.submit(execution, self._pool)
             self._step_run_ids[record.step_number] = record.step_run_id
             self._next_step = max(self._next_step, record.step_number + 1)
@@ -363,9 +375,13 @@ class PipelineManager:
         config: PipelineConfig,
         runner: PipelineRunner,
         defaults: _PipelineDefaults | None = None,
+        *,
+        display: bool = True,
     ) -> PipelineManager:
         manager = object.__new__(cls)
-        manager._initialize_run(committer, dispatch, config, runner, defaults)
+        manager._initialize_run(
+            committer, dispatch, config, runner, defaults, display=display
+        )
         return manager
 
     def _initialize_run(
@@ -375,6 +391,8 @@ class PipelineManager:
         config: PipelineConfig,
         runner: PipelineRunner,
         defaults: _PipelineDefaults | None,
+        *,
+        display: bool,
     ) -> None:
         pipeline_run_id = config.pipeline_run_id
         if not pipeline_run_id.strip():
@@ -415,6 +433,7 @@ class PipelineManager:
         self._steps = RunSteps()
         self._closed = False
         self._summary: _PipelineSummary | None = None
+        self._finalize_lock = Lock()
         self._signals = None
         self._log_session: RunLogSession | None = None
         self._log_finalizer: (
@@ -423,24 +442,35 @@ class PipelineManager:
         self._pool = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="artisan-pipeline"
         )
-        self._configure_logging()
+        self._output: RunOutput | None = None
+        self._started = time.monotonic()
+        self._prior_steps = len(states)
+        self._log_identity = str(uuid4())
+        self._configure_logging(display)
 
-    def _configure_logging(self) -> None:
+    def _configure_logging(self, display: bool) -> None:
         try:
-            configure_default_logging()
+            console = configure_default_logging()
+            if display and console is not None:
+                self._output = RunOutput(
+                    safe_text(self.config.name),
+                    safe_text(self.config.pipeline_run_id),
+                    console,
+                )
             if self._config.storage.is_local:
                 session = RunLogSession(
                     uri_join(uri_parent(self._config.delta_root), "logs"),
                     self._config.pipeline_run_id,
                 )
                 self._log_session = session
+                self._log_identity = session.session_id
                 self._log_finalizer = weakref.finalize(self, _close_run_log, session)
         except Exception:
             with suppress(Exception):
                 logger.warning("Could not configure pipeline logging", exc_info=True)
 
     def _log_context(self) -> AbstractContextManager[None]:
-        return self._log_session.bind() if self._log_session else nullcontext()
+        return bind_run_log(self._log_identity, self._output is not None)
 
     def _close_log_session(self) -> None:
         if self._log_finalizer is not None:
@@ -464,8 +494,12 @@ class PipelineManager:
         preserve_working: bool = False,
         recover_staging: bool = True,
         application_modules: Sequence[str] | None = None,
+        display: bool = True,
     ) -> PipelineManager:
         """Create a run without preparing software or recovering unrelated work.
+
+        Set ``display=False`` to disable automatic run progress in the terminal
+        and notebooks. Diagnostic logging follows the configured handlers.
 
         Only the built-in ``local`` name can construct a runner. External
         providers and configured local workers are supplied as live instances.
@@ -501,7 +535,7 @@ class PipelineManager:
             fs=config.storage.filesystem(),
             storage_options=config.storage.delta_storage_options(),
         )
-        return cls._open_run(committer, dispatch, config, runner)
+        return cls._open_run(committer, dispatch, config, runner, display=display)
 
     @classmethod
     def resume(
@@ -522,6 +556,7 @@ class PipelineManager:
         preserve_working: bool = False,
         recover_staging: bool = True,
         application_modules: Sequence[str] | None = None,
+        display: bool = True,
     ) -> PipelineManager:
         """Restore exact run defaults and optionally finish already selected results.
 
@@ -529,6 +564,7 @@ class PipelineManager:
         recorded names never grant import authority. Every historical attempt is
         checked before recovery. Pending, running or UNKNOWN ownership prevents
         new submissions, even when hidden by a newer attempt at the same position.
+        Set ``display=False`` to disable automatic run progress for this session.
         A display-name override does not change the original durable pipeline name.
         """
         config = PipelineConfig(
@@ -583,7 +619,9 @@ class PipelineManager:
                 staging_root=staging_root,
                 preserve_staging=preserve_staging,
             )
-        return cls._open_run(committer, dispatch, config, runner, defaults)
+        return cls._open_run(
+            committer, dispatch, config, runner, defaults, display=display
+        )
 
     @property
     def config(self) -> PipelineConfig:
@@ -816,6 +854,9 @@ class PipelineManager:
             with self._log_context():
                 self._close_workers()
         finally:
+            if self._output:
+                with suppress(Exception):
+                    self._output.close()
             self._close_log_session()
 
     def _close_workers(self) -> None:
@@ -847,7 +888,7 @@ class PipelineManager:
         or synthesizes a result for a failed controller.
         """
         try:
-            with self._log_context():
+            with self._finalize_lock, self._log_context():
                 if self._summary is not None:
                     return self._summary
                 self._close_workers()
@@ -882,13 +923,26 @@ class PipelineManager:
                     ),
                 }
                 with suppress(Exception):
-                    logger.info(
-                        "Pipeline '%s' complete: %d steps",
+                    footer = run_footer(
                         self.config.name,
-                        len(results),
+                        results,
+                        success=summary["overall_success"],
+                        elapsed=time.monotonic() - self._started,
+                        prior=self._prior_steps,
                     )
+                    logger.info("%s", footer, extra={"run_summary": True})
+                    if self._output:
+                        self._output.open()
+                        self._output.close(footer)
                 self._summary = summary
                 return summary
+        except BaseException:
+            if self._output:
+                with suppress(Exception):
+                    self._output.close(
+                        "Pipeline finalization interrupted or unresolved"
+                    )
+            raise
         finally:
             self._close_log_session()
 

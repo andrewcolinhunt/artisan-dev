@@ -129,6 +129,19 @@ def _format_authority(host: str, port: int | None) -> str:
     return display_host if port is None else f"{display_host}:{port}"
 
 
+_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_URI = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>]+")
+
+
+def safe_text(text: str) -> str:
+    """Normalize untrusted labels before sending them to a terminal or notebook."""
+    return "".join(
+        c
+        for c in _URI.sub(lambda m: safe_uri_display(m[0]), _ANSI.sub("", text))
+        if c.isprintable()
+    )
+
+
 def safe_uri_display(uri: object) -> str:
     """Remove credentials, query data, and fragments from a URI diagnostic."""
     if not isinstance(uri, str):

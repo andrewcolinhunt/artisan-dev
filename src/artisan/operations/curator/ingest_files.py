@@ -114,13 +114,14 @@ class IngestFiles(OperationDefinition):
             )
 
         return ArtifactStreamResult(
+            metadata={"files_ingested": len(file_ref_ids)},
             items=self._convert_files(
                 file_ref_ids,
                 file_refs_by_id,
                 step_number,
                 artifact_store._fs if view is not None else artifact_store.filesystem,
                 view=view,
-            )
+            ),
         )
 
     def _convert_files(
