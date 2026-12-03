@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
@@ -23,6 +24,7 @@ from artisan.orchestration.run_status import RunStatus, _iso, _step_status
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_state import StepState
+from artisan.storage.core.curator_evidence import read_required_curator_result_evidence
 from artisan.storage.core.step_history import (
     latest_steps_by_position,
     read_named_current_step,
@@ -45,8 +47,7 @@ def retained_run_status(
     neither recovers a selected plan nor establishes artifact availability.
     """
     _require_run(pipeline_run_id)
-    with _read_run_history(committer) as snapshot:
-        lifecycle, attempts = read_step_history(snapshot)
+    with _read_run_history(committer) as (snapshot, lifecycle, attempts):
         states = select_current_steps(attempts, pipeline_run_id)
         if not states:
             return RunStatus(
@@ -98,17 +99,24 @@ def list_retained_runs(committer: RetainedCommitter) -> pl.DataFrame:
     Preserve the existing history columns, timestamps and newest-started ordering.
     Reading never hydrates artifacts, recovers selections or infers worker closure.
     """
-    with _read_run_history(committer) as snapshot:
-        rows, attempts = read_step_history(snapshot)
+    with _read_run_history(committer) as (_, rows, attempts):
         return _summarize_runs(rows, attempts)
 
 
 @contextmanager
-def _read_run_history(committer: RetainedCommitter) -> Iterator[RetainedReadSnapshot]:
+def _read_run_history(
+    committer: RetainedCommitter,
+) -> Iterator[tuple[RetainedReadSnapshot, pl.DataFrame, list[StepState]]]:
     try:
         with committer._read_snapshot() as snapshot:
             snapshot.snapshot(TablePath.STEPS.value)
-            yield snapshot
+            rows, attempts = read_step_history(
+                snapshot,
+                curator_evidence=partial(
+                    read_required_curator_result_evidence, snapshot
+                ),
+            )
+            yield snapshot, rows, attempts
     except (
         DeltaProtocolError,
         FileNotFoundError,

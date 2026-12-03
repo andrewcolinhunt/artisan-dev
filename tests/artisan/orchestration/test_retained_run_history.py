@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from collections import Counter
 from pathlib import Path
@@ -9,9 +10,11 @@ from typing import Any
 
 import polars as pl
 import pytest
+from deltalake import DeltaTable
 from fixtures.candidate_outputs import external_case, prepare_scientific
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
-from fixtures.retained_curators import admit_curator
+from fixtures.retained_acceptance import admit_case
+from fixtures.retained_curators import admit_curator, stage_curator
 from fixtures.retained_inspection import commit_inspection_attempt
 from fixtures.retained_results import retained_case
 
@@ -35,6 +38,8 @@ from artisan.schemas.orchestration.step_lifecycle import (
 )
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_PATH
+from artisan.storage.core.projection_schemas import PROJECTION_TABLES
+from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.delta_files import DeltaSnapshot
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_read import RetainedControlProof, RetainedReadSnapshot
@@ -181,6 +186,72 @@ def test_run_history_rejects_missing_active_control_file(
 
     with pytest.raises(StoreIntegrityError, match="required Delta table"):
         inspect_evidence("list_runs", {}, delta_root=root)
+
+
+@pytest.mark.parametrize(
+    "required",
+    [TablePath.CACHE_REUSE, TablePath.ARTIFACT_INDEX, TablePath.EXECUTION_EDGES],
+)
+def test_dynamic_history_requires_only_its_summary_tables(
+    committer: RetainedCommitter, required: TablePath
+) -> None:
+    operation = DynamicCurator(params=DynamicCurator.Params(empty=True))
+    curator, admission, reference = admit_curator(
+        committer, operation, {}, step_run_id="a" * 32, **STAMPS
+    )
+    staged, terminal, _ = stage_observed(curator, admission, operation)
+    curator.finish(reference, staged.execution_run_id, terminal)
+    root = Path(committer.delta_root)
+    unrelated = root / "artifacts/metrics"
+    shutil.rmtree(unrelated)
+    pl.DataFrame(schema={"wrong": pl.String}).write_delta(unrelated)
+
+    assert list_runs(str(root))["last_status"].to_list() == ["succeeded"]
+    assert (
+        run_status(str(root), "synthetic-pipeline").last_status == StepStatus.SUCCEEDED
+    )
+
+    shutil.rmtree(root / required.value)
+    with pytest.raises(StoreIntegrityError, match="required Delta table"):
+        list_runs(str(root))
+    with pytest.raises(StoreIntegrityError, match="required Delta table"):
+        run_status(str(root), "synthetic-pipeline")
+
+
+def test_history_validates_curator_projection_at_its_admitted_version(
+    committer: RetainedCommitter, tmp_path: Path
+) -> None:
+    _, receipt = admit_case(committer, tmp_path, kind="alias")
+    committer.accept(receipt)
+    source = RetainedReader(committer).read(receipt).output("data")[0]
+    operation = Merge()
+    curator, admission, reference = admit_curator(
+        committer, operation, {"first": (source,)}, step_run_id="b" * 32
+    )
+    staged, terminal = stage_curator(curator, admission, operation)
+    curator.finish(reference, staged.execution_run_id, terminal)
+    path = PROJECTION_TABLES[0].table_path
+    admitted = admission.view.table(path)
+    assert admitted is not None
+    table = DeltaTable(str(Path(committer.delta_root, path)))
+    assert table.version() == admitted.version
+    table.alter.set_table_properties(
+        {"delta.deletedFileRetentionDuration": "interval 1 week"}
+    )
+    assert table.version() > admitted.version
+    assert list_runs(committer.delta_root)["last_status"].to_list() == ["succeeded"]
+
+    log = Path(committer.delta_root, path, "_delta_log")
+    new_actions = (log / f"{table.version():020d}.json").read_text().splitlines()
+    metadata = next(line for line in new_actions if "metaData" in json.loads(line))
+    admitted_log = log / f"{admitted.version:020d}.json"
+    admitted_log.write_text(
+        "\n".join([*admitted_log.read_text().splitlines(), metadata, ""])
+    )
+    with pytest.raises(StoreIntegrityError, match="Unsupported Delta protocol"):
+        list_runs(committer.delta_root)
+    with pytest.raises(StoreIntegrityError, match="Unsupported Delta protocol"):
+        run_status(committer.delta_root, "synthetic-pipeline")
 
 
 def test_history_keeps_latest_positions_start_times_and_unknown_ownership(

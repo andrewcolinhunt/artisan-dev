@@ -6,7 +6,11 @@ import polars as pl
 
 from artisan.schemas.enums import TablePath
 from artisan.storage.core.committed_scan import _visibility_expression
-from artisan.storage.core.curator_view import CuratorView, capture_curator_view
+from artisan.storage.core.curator_view import (
+    CuratorView,
+    capture_curator_tables,
+    capture_curator_view,
+)
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_read import RetainedReadSnapshot
 
@@ -21,6 +25,20 @@ def read_curator_result_evidence(
     view = CuratorView(
         committer, capture_curator_view(committer, _read=_read), _read=_read
     )
+    return curator_result_evidence(view, step_run_id)
+
+
+def read_required_curator_result_evidence(
+    read: RetainedReadSnapshot, step_run_id: str
+) -> dict[str, pl.DataFrame]:
+    """Require the four tables that establish a completed dynamic step's summary."""
+    tables = (
+        TablePath.CACHE_REUSE.value,
+        TablePath.EXECUTIONS.value,
+        TablePath.EXECUTION_EDGES.value,
+        TablePath.ARTIFACT_INDEX.value,
+    )
+    view = CuratorView(read.committer, capture_curator_tables(read, tables), _read=read)
     return curator_result_evidence(view, step_run_id)
 
 

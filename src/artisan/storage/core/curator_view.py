@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 import polars as pl
@@ -54,20 +55,29 @@ def capture_curator_view(
         with committer._read_snapshot() as read:
             return capture_curator_view(committer, _read=read)
     _read.require_committer(committer)
-    controls = _read.controls.filter(pl.col("state") == "complete")
     paths = set(retained_table_paths()) | {table.value for table in FRAMEWORK_SCHEMAS}
-    versions = []
-    for table_path in sorted(paths):
-        path = uri_join(committer.delta_root, table_path)
-        if committer.fs.exists(uri_join(path, "_delta_log")):
-            versions.append(
-                CuratorTableVersion(
-                    table_path=table_path,
-                    version=_read.snapshot(table_path).delta.version(),
-                )
-            )
+    return capture_curator_tables(
+        _read,
+        (
+            path
+            for path in paths
+            if committer.fs.exists(uri_join(committer.delta_root, path, "_delta_log"))
+        ),
+    )
+
+
+def capture_curator_tables(
+    read: RetainedReadSnapshot, table_paths: Iterable[str]
+) -> CuratorReadSnapshot:
+    """Capture the required table versions and their visible owners for this read."""
+    controls = read.controls.filter(pl.col("state") == "complete")
     return CuratorReadSnapshot(
-        tables=tuple(versions),
+        tables=tuple(
+            CuratorTableVersion(
+                table_path=path, version=read.snapshot(path).delta.version()
+            )
+            for path in sorted(table_paths)
+        ),
         controls=tuple(
             CuratorCompletedControl.model_validate(
                 {name: row[name] for name in CuratorCompletedControl.model_fields}
