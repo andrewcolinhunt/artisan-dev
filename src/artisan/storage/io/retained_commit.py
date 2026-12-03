@@ -349,13 +349,9 @@ class RetainedCommitter:
         return self._control_proof().controls
 
     def _control_proof(self) -> RetainedControlProof:
-        controls = pl.read_delta(
-            uri_join(self.delta_root, TablePath.LOGICAL_COMMITS.value),
-            storage_options=self.storage_options,
-        )
-        if dict(controls.schema) != get_physical_schema_for_path(
-            TablePath.LOGICAL_COMMITS.value
-        ):
+        snapshot = self._snapshot(TablePath.LOGICAL_COMMITS.value)
+        controls = pl.read_delta(snapshot.delta)
+        if dict(controls.schema) != snapshot.schema:
             msg = "Retained logical commit table has an unexpected schema"
             raise StoreIntegrityError(msg)
         validate_control_rows(controls)

@@ -21,6 +21,9 @@ def list_runs(
 ) -> pl.DataFrame:
     """List all pipeline runs recorded in the Delta root.
 
+    Each call verifies the current lifecycle and its control evidence. Only
+    tables needed for that proof are opened.
+
     Args:
         delta_root: Root path for Delta Lake tables.
         files_root: Managed carrier root. Local stores default to sibling files;
@@ -31,10 +34,13 @@ def list_runs(
     Returns:
         DataFrame with columns ``pipeline_run_id``, ``step_count``,
         ``last_status``, ``started_at``, ``ended_at`` — one row per run.
+
+    Raises:
+        StoreIntegrityError: Required evidence is missing or inconsistent.
     """
     from artisan.orchestration.engine.retained_run_status import list_retained_runs
-    from artisan.storage.io.retained_store import open_configured_store
+    from artisan.storage.io.retained_store import bind_configured_store
 
     return list_retained_runs(
-        open_configured_store(delta_root, files_root=files_root, storage=storage)
+        bind_configured_store(delta_root, files_root=files_root, storage=storage)
     )
