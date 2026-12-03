@@ -33,7 +33,7 @@ def test_configured_open_rejects_two_storage_spellings_before_io(
     extra: dict[str, object],
 ) -> None:
     with (
-        patch("artisan.storage.io.retained_store.open_retained_store") as opened,
+        patch("artisan.storage.io.retained_store._bind_retained_store") as opened,
         pytest.raises(ValueError, match="not both"),
     ):
         open_configured_store("/unused", storage=StorageConfig(), **extra)
@@ -48,7 +48,10 @@ def test_nonlocal_reader_requires_explicit_files_root_before_io() -> None:
 def test_configured_open_preserves_exact_fs_options_and_custom_root() -> None:
     fs = UnopenedCloud()
     options = {"AWS_REGION": "synthetic-region"}
-    with patch("artisan.storage.io.retained_store.open_retained_store") as opened:
+    with (
+        patch("artisan.storage.io.retained_store._bind_retained_store") as opened,
+        patch("artisan.storage.io.retained_store._validate_required_tables") as checked,
+    ):
         open_configured_store(
             "s3://synthetic/delta",
             files_root="s3://carriers/root",
@@ -58,6 +61,7 @@ def test_configured_open_preserves_exact_fs_options_and_custom_root() -> None:
     opened.assert_called_once_with(
         "s3://synthetic/delta", "s3://carriers/root", fs=fs, storage_options=options
     )
+    checked.assert_called_once_with(opened.return_value)
 
 
 def test_bounded_inspection_forwards_storage_as_call_context(tmp_path: Path) -> None:
@@ -66,8 +70,8 @@ def test_bounded_inspection_forwards_storage_as_call_context(tmp_path: Path) -> 
     create_retained_store(str(root), str(files), fs=storage.filesystem())
     from artisan.storage.io import retained_store
 
-    opened = retained_store.open_configured_store
-    with patch.object(retained_store, "open_configured_store", wraps=opened) as tracked:
+    bind = retained_store.bind_configured_store
+    with patch.object(retained_store, "bind_configured_store", wraps=bind) as tracked:
         result = inspect_evidence(
             "list_runs",
             {},

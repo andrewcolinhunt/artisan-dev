@@ -349,13 +349,9 @@ class RetainedCommitter:
         return self._control_proof().controls
 
     def _control_proof(self) -> RetainedControlProof:
-        controls = pl.read_delta(
-            uri_join(self.delta_root, TablePath.LOGICAL_COMMITS.value),
-            storage_options=self.storage_options,
-        )
-        if dict(controls.schema) != get_physical_schema_for_path(
-            TablePath.LOGICAL_COMMITS.value
-        ):
+        snapshot = self._snapshot(TablePath.LOGICAL_COMMITS.value)
+        controls = pl.read_delta(snapshot.delta)
+        if dict(controls.schema) != snapshot.schema:
             msg = "Retained logical commit table has an unexpected schema"
             raise StoreIntegrityError(msg)
         validate_control_rows(controls)
@@ -419,8 +415,9 @@ class RetainedCommitter:
                 verify_step_reuse_source(step, controls, steps, self)
         verify_curator_controls(self, controls, plans)
         return RetainedControlProof(
-            controls,
-            MappingProxyType({plan.logical_commit_id: plan for plan in plans}),
+            controls=controls,
+            plans=MappingProxyType({plan.logical_commit_id: plan for plan in plans}),
+            control_snapshot=snapshot,
         )
 
     def _control_plan(
@@ -509,15 +506,7 @@ class RetainedCommitter:
                     raise StoreIntegrityError(msg)
 
     def _snapshot(self, table_path: str) -> DeltaSnapshot:
-        snapshot = DeltaSnapshot(
-            uri_join(self.delta_root, table_path),
-            get_physical_schema_for_path(table_path),
-            fs=self.fs,
-            storage_options=self.storage_options,
-        )
-        if snapshot.partitions:
-            msg = "Retained tables require unpartitioned protected origins"
-            raise StoreIntegrityError(msg)
+        snapshot = self._table_snapshot(table_path, version=None)
         if table_path == TablePath.STEPS.value and self._store_identity is None:
             self._store_identity = StoreIdentity(
                 delta_root=_identity_root(self.delta_root, self.fs),
@@ -525,6 +514,19 @@ class RetainedCommitter:
                 # Delta metadata IDs are UUID strings; the upstream type says int.
                 steps_table_id=cast(str, snapshot.delta.metadata().id),
             )
+        return snapshot
+
+    def _table_snapshot(self, table_path: str, *, version: int | None) -> DeltaSnapshot:
+        snapshot = DeltaSnapshot(
+            uri_join(self.delta_root, table_path),
+            get_physical_schema_for_path(table_path),
+            fs=self.fs,
+            storage_options=self.storage_options,
+            version=version,
+        )
+        if snapshot.partitions:
+            msg = "Retained tables require unpartitioned protected origins"
+            raise StoreIntegrityError(msg)
         return snapshot
 
     def _cleanup(self, plan: RetainedCommitPlan) -> None:

@@ -2,23 +2,33 @@
 
 from __future__ import annotations
 
+import json
+import shutil
+from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import polars as pl
 import pytest
+from deltalake import DeltaTable
 from fixtures.candidate_outputs import external_case, prepare_scientific
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
-from fixtures.retained_curators import admit_curator
+from fixtures.retained_acceptance import admit_case
+from fixtures.retained_curators import admit_curator, stage_curator
+from fixtures.retained_inspection import commit_inspection_attempt
 from fixtures.retained_results import retained_case
 
 from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
+from artisan.inspection import inspect_evidence
 from artisan.operations.curator.merge import Merge
+from artisan.orchestration import list_runs
 from artisan.orchestration.engine.retained_run_status import (
     list_retained_runs,
     resolve_retained_step_number,
     retained_run_status,
 )
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
+from artisan.orchestration.run_status import run_status
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_lifecycle import (
@@ -27,10 +37,16 @@ from artisan.schemas.orchestration.step_lifecycle import (
     StepStatus,
 )
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
+from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_PATH
+from artisan.storage.core.projection_schemas import PROJECTION_TABLES
+from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.delta_files import DeltaSnapshot
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_read import RetainedControlProof, RetainedReadSnapshot
-from artisan.storage.io.retained_store import create_retained_store
+from artisan.storage.io.retained_store import (
+    create_retained_store,
+    open_configured_store,
+)
 from artisan.utils.path import uri_join
 
 
@@ -74,6 +90,168 @@ def test_empty_history_preserves_existing_columns_and_dtypes(
         "started_at": pl.Datetime("us", "UTC"),
         "ended_at": pl.Datetime("us", "UTC"),
     }
+
+
+@pytest.mark.parametrize("capability", ["list_runs", "get_run_status"])
+def test_public_run_history_opens_only_proof_tables(
+    committer: RetainedCommitter, monkeypatch: pytest.MonkeyPatch, capability: str
+) -> None:
+    tracker = RetainedStepTracker(committer, "run")
+    attempt = _pending(tracker, "a")
+    tracker.transition(attempt.step_run_id, StepStatus.PENDING, StepStatus.RUNNING)
+    opened: Counter[str] = Counter()
+    init = DeltaSnapshot.__init__
+
+    def track(self: DeltaSnapshot, path: str, *args: Any, **kwargs: Any) -> None:
+        opened[Path(path).relative_to(committer.delta_root).as_posix()] += 1
+        init(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(DeltaSnapshot, "__init__", track)
+    arguments = {"pipeline_run_id": "run"} if capability == "get_run_status" else {}
+    result = inspect_evidence(capability, arguments, delta_root=committer.delta_root)
+    payload = result.model_dump()
+    row = payload["items"][0] if capability == "list_runs" else payload
+    assert row["last_status"] == "running"
+    assert set(opened) == {
+        ASSIGNMENT_DECISIONS_PATH,
+        TablePath.LOGICAL_COMMITS.value,
+        TablePath.STEPS.value,
+    }
+    assert opened[TablePath.LOGICAL_COMMITS.value] == opened[TablePath.STEPS.value] == 1
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_history_and_full_open_validate_their_required_tables(
+    committer: RetainedCommitter, malformed: bool
+) -> None:
+    root = committer.delta_root
+    path = Path(root, TablePath.ARTIFACT_INDEX.value)
+    shutil.rmtree(path)
+    if malformed:
+        pl.DataFrame(schema={"wrong": pl.String}).write_delta(path)
+
+    assert list_runs(root).is_empty()
+    assert run_status(root, "unknown").steps == []
+    with pytest.raises(StoreIntegrityError, match=path.name):
+        open_configured_store(root)
+    assert path.exists() == malformed
+
+
+@pytest.mark.parametrize(
+    "table",
+    [TablePath.STEPS.value, TablePath.LOGICAL_COMMITS.value, ASSIGNMENT_DECISIONS_PATH],
+)
+@pytest.mark.parametrize("malformed", [False, True])
+def test_public_run_history_rejects_missing_or_malformed_proof_tables(
+    committer: RetainedCommitter, table: str, malformed: bool
+) -> None:
+    root = committer.delta_root
+    path = Path(root, table)
+    shutil.rmtree(path)
+    if malformed:
+        pl.DataFrame(schema={"wrong": pl.String}).write_delta(path)
+
+    message = "unexpected schema" if malformed else "required Delta table"
+    with pytest.raises(StoreIntegrityError, match=message):
+        inspect_evidence("list_runs", {}, delta_root=root)
+    with pytest.raises(StoreIntegrityError, match=message):
+        inspect_evidence("get_run_status", {"pipeline_run_id": "run"}, delta_root=root)
+    assert path.exists() == malformed
+
+
+def test_run_status_requires_index_for_selected_output_counts(
+    committer: RetainedCommitter, tmp_path: Path
+) -> None:
+    results, admission, receipts = prepare_scientific(
+        committer, retained_case(tmp_path, kind="alias")
+    )
+    committer.accept(receipts[0])
+    results.publish_step_result(admission.step_run_id)
+    root = committer.delta_root
+    path = Path(root, TablePath.ARTIFACT_INDEX.value)
+    shutil.rmtree(path)
+
+    assert list_runs(root)["last_status"].to_list() == ["succeeded"]
+    with pytest.raises(StoreIntegrityError, match="required Delta table"):
+        run_status(root, "synthetic-pipeline")
+
+
+def test_run_history_rejects_missing_active_control_file(
+    committer: RetainedCommitter,
+) -> None:
+    root = committer.delta_root
+    commit_inspection_attempt(root, committer=committer)
+    controls = committer._snapshot(TablePath.LOGICAL_COMMITS.value)
+    committer.fs.rm(controls.delta.file_uris()[0])
+
+    with pytest.raises(StoreIntegrityError, match="required Delta table"):
+        inspect_evidence("list_runs", {}, delta_root=root)
+
+
+@pytest.mark.parametrize(
+    "required",
+    [TablePath.CACHE_REUSE, TablePath.ARTIFACT_INDEX, TablePath.EXECUTION_EDGES],
+)
+def test_dynamic_history_requires_only_its_summary_tables(
+    committer: RetainedCommitter, required: TablePath
+) -> None:
+    operation = DynamicCurator(params=DynamicCurator.Params(empty=True))
+    curator, admission, reference = admit_curator(
+        committer, operation, {}, step_run_id="a" * 32, **STAMPS
+    )
+    staged, terminal, _ = stage_observed(curator, admission, operation)
+    curator.finish(reference, staged.execution_run_id, terminal)
+    root = Path(committer.delta_root)
+    unrelated = root / "artifacts/metrics"
+    shutil.rmtree(unrelated)
+    pl.DataFrame(schema={"wrong": pl.String}).write_delta(unrelated)
+
+    assert list_runs(str(root))["last_status"].to_list() == ["succeeded"]
+    assert (
+        run_status(str(root), "synthetic-pipeline").last_status == StepStatus.SUCCEEDED
+    )
+
+    shutil.rmtree(root / required.value)
+    with pytest.raises(StoreIntegrityError, match="required Delta table"):
+        list_runs(str(root))
+    with pytest.raises(StoreIntegrityError, match="required Delta table"):
+        run_status(str(root), "synthetic-pipeline")
+
+
+def test_history_validates_curator_projection_at_its_admitted_version(
+    committer: RetainedCommitter, tmp_path: Path
+) -> None:
+    _, receipt = admit_case(committer, tmp_path, kind="alias")
+    committer.accept(receipt)
+    source = RetainedReader(committer).read(receipt).output("data")[0]
+    operation = Merge()
+    curator, admission, reference = admit_curator(
+        committer, operation, {"first": (source,)}, step_run_id="b" * 32
+    )
+    staged, terminal = stage_curator(curator, admission, operation)
+    curator.finish(reference, staged.execution_run_id, terminal)
+    path = PROJECTION_TABLES[0].table_path
+    admitted = admission.view.table(path)
+    assert admitted is not None
+    table = DeltaTable(str(Path(committer.delta_root, path)))
+    assert table.version() == admitted.version
+    table.alter.set_table_properties(
+        {"delta.deletedFileRetentionDuration": "interval 1 week"}
+    )
+    assert table.version() > admitted.version
+    assert list_runs(committer.delta_root)["last_status"].to_list() == ["succeeded"]
+
+    log = Path(committer.delta_root, path, "_delta_log")
+    new_actions = (log / f"{table.version():020d}.json").read_text().splitlines()
+    metadata = next(line for line in new_actions if "metaData" in json.loads(line))
+    admitted_log = log / f"{admitted.version:020d}.json"
+    admitted_log.write_text(
+        "\n".join([*admitted_log.read_text().splitlines(), metadata, ""])
+    )
+    with pytest.raises(StoreIntegrityError, match="Unsupported Delta protocol"):
+        list_runs(committer.delta_root)
+    with pytest.raises(StoreIntegrityError, match="Unsupported Delta protocol"):
+        run_status(committer.delta_root, "synthetic-pipeline")
 
 
 def test_history_keeps_latest_positions_start_times_and_unknown_ownership(
@@ -317,8 +495,7 @@ def test_public_inspection_refreshes_retry_membership_and_keeps_protected_origin
     committer: RetainedCommitter,
     tmp_path: Path,
 ) -> None:
-    from artisan.orchestration.run_history import list_runs
-    from artisan.orchestration.run_status import resolve_step_number, run_status
+    from artisan.orchestration.run_status import resolve_step_number
     from artisan.storage.core.artifact_query import query_artifacts
 
     case = retained_case(tmp_path, kind="alias")

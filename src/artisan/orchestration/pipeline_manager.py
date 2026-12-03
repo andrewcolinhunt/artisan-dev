@@ -47,6 +47,7 @@ from artisan.orchestration.engine.pipeline_submission import (
     CapturedStepRequest,
     freeze_submission,
 )
+from artisan.orchestration.engine.retained_run_status import list_retained_runs
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.runners.assignment import AssignmentRunner
 from artisan.orchestration.runners.curator import CuratorRunner
@@ -638,6 +639,14 @@ class PipelineManager:
     def log_path(self) -> str | None:
         """Return this session's local log path, including after the sink closes."""
         return self._log_session.path if self._log_session else None
+
+    def list_runs(self) -> pl.DataFrame:
+        """Read all pipeline runs in this store with a fresh lifecycle proof.
+
+        Uses this manager's existing store binding. The result has the same
+        columns and ordering as :func:`artisan.orchestration.list_runs`.
+        """
+        return list_retained_runs(self._committer)
 
     def _snapshot(self) -> tuple[pl.DataFrame, list[StepState]]:
         with self._committer._read_snapshot() as read:

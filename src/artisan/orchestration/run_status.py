@@ -97,6 +97,9 @@ def run_status(
 ) -> RunStatus:
     """Assemble the current status of one pipeline run.
 
+    Each call verifies the current lifecycle, control and output count evidence.
+    Only tables needed for that proof are opened.
+
     Args:
         delta_root: Root path for Delta Lake tables.
         pipeline_run_id: The run to describe.
@@ -110,12 +113,13 @@ def run_status(
 
     Raises:
         StoreIntegrityError: The store or selected lifecycle evidence is incomplete.
+        DeltaError: The Delta reader cannot decode a table's transaction log.
     """
     from artisan.orchestration.engine.retained_run_status import retained_run_status
-    from artisan.storage.io.retained_store import open_configured_store
+    from artisan.storage.io.retained_store import bind_configured_store
 
     return retained_run_status(
-        open_configured_store(delta_root, files_root=files_root, storage=storage),
+        bind_configured_store(delta_root, files_root=files_root, storage=storage),
         pipeline_run_id,
     )
 
