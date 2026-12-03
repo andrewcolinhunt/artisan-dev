@@ -112,8 +112,8 @@ def test_cli_reads_store_with_explicit_storage(
             committer=committer,
         )
 
-    open_store = Mock(wraps=retained_store.open_retained_store)
-    monkeypatch.setattr(retained_store, "open_retained_store", open_store)
+    open_store = Mock(wraps=retained_store._bind_retained_store)
+    monkeypatch.setattr(retained_store, "_bind_retained_store", open_store)
     flags = [
         "--delta-root",
         root,

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
+from typing import Any
 
 import polars as pl
 import pytest
@@ -12,13 +14,16 @@ from fixtures.retained_curators import admit_curator
 from fixtures.retained_results import retained_case
 
 from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
+from artisan.inspection import inspect_evidence
 from artisan.operations.curator.merge import Merge
+from artisan.orchestration import list_runs
 from artisan.orchestration.engine.retained_run_status import (
     list_retained_runs,
     resolve_retained_step_number,
     retained_run_status,
 )
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
+from artisan.orchestration.run_status import run_status
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_lifecycle import (
@@ -27,10 +32,14 @@ from artisan.schemas.orchestration.step_lifecycle import (
     StepStatus,
 )
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
+from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_PATH
 from artisan.storage.io.delta_files import DeltaSnapshot
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_read import RetainedControlProof, RetainedReadSnapshot
-from artisan.storage.io.retained_store import create_retained_store
+from artisan.storage.io.retained_store import (
+    create_retained_store,
+    open_configured_store,
+)
 from artisan.utils.path import uri_join
 
 
@@ -74,6 +83,88 @@ def test_empty_history_preserves_existing_columns_and_dtypes(
         "started_at": pl.Datetime("us", "UTC"),
         "ended_at": pl.Datetime("us", "UTC"),
     }
+
+
+@pytest.mark.parametrize("capability", ["list_runs", "get_run_status"])
+def test_public_run_history_opens_only_proof_tables(
+    committer: RetainedCommitter, monkeypatch: pytest.MonkeyPatch, capability: str
+) -> None:
+    tracker = RetainedStepTracker(committer, "run")
+    attempt = _pending(tracker, "a")
+    tracker.transition(attempt.step_run_id, StepStatus.PENDING, StepStatus.RUNNING)
+    opened: set[str] = set()
+    init = DeltaSnapshot.__init__
+
+    def track(self: DeltaSnapshot, path: str, *args: Any, **kwargs: Any) -> None:
+        opened.add(Path(path).relative_to(committer.delta_root).as_posix())
+        init(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(DeltaSnapshot, "__init__", track)
+    arguments = {"pipeline_run_id": "run"} if capability == "get_run_status" else {}
+    result = inspect_evidence(capability, arguments, delta_root=committer.delta_root)
+    payload = result.model_dump()
+    row = payload["items"][0] if capability == "list_runs" else payload
+    assert row["last_status"] == "running"
+    assert opened == {
+        ASSIGNMENT_DECISIONS_PATH,
+        TablePath.LOGICAL_COMMITS.value,
+        TablePath.STEPS.value,
+    }
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_history_and_full_open_validate_their_required_tables(
+    committer: RetainedCommitter, malformed: bool
+) -> None:
+    root = committer.delta_root
+    path = Path(root, TablePath.ARTIFACT_INDEX.value)
+    shutil.rmtree(path)
+    if malformed:
+        pl.DataFrame(schema={"wrong": pl.String}).write_delta(path)
+
+    assert list_runs(root).is_empty()
+    assert run_status(root, "unknown").steps == []
+    with pytest.raises(StoreIntegrityError, match=path.name):
+        open_configured_store(root)
+    assert path.exists() == malformed
+
+
+@pytest.mark.parametrize(
+    "table",
+    [TablePath.STEPS.value, TablePath.LOGICAL_COMMITS.value, ASSIGNMENT_DECISIONS_PATH],
+)
+@pytest.mark.parametrize("malformed", [False, True])
+def test_public_run_history_rejects_missing_or_malformed_proof_tables(
+    committer: RetainedCommitter, table: str, malformed: bool
+) -> None:
+    root = committer.delta_root
+    path = Path(root, table)
+    shutil.rmtree(path)
+    if malformed:
+        pl.DataFrame(schema={"wrong": pl.String}).write_delta(path)
+
+    with pytest.raises(StoreIntegrityError, match=Path(table).name):
+        inspect_evidence("list_runs", {}, delta_root=root)
+    with pytest.raises(StoreIntegrityError, match=Path(table).name):
+        inspect_evidence("get_run_status", {"pipeline_run_id": "run"}, delta_root=root)
+    assert path.exists() == malformed
+
+
+def test_run_status_requires_index_for_selected_output_counts(
+    committer: RetainedCommitter, tmp_path: Path
+) -> None:
+    results, admission, receipts = prepare_scientific(
+        committer, retained_case(tmp_path, kind="alias")
+    )
+    committer.accept(receipts[0])
+    results.publish_step_result(admission.step_run_id)
+    root = committer.delta_root
+    path = Path(root, TablePath.ARTIFACT_INDEX.value)
+    shutil.rmtree(path)
+
+    assert list_runs(root)["last_status"].to_list() == ["succeeded"]
+    with pytest.raises(StoreIntegrityError, match=path.name):
+        run_status(root, "synthetic-pipeline")
 
 
 def test_history_keeps_latest_positions_start_times_and_unknown_ownership(
@@ -317,8 +408,7 @@ def test_public_inspection_refreshes_retry_membership_and_keeps_protected_origin
     committer: RetainedCommitter,
     tmp_path: Path,
 ) -> None:
-    from artisan.orchestration.run_history import list_runs
-    from artisan.orchestration.run_status import resolve_step_number, run_status
+    from artisan.orchestration.run_status import resolve_step_number
     from artisan.storage.core.artifact_query import query_artifacts
 
     case = retained_case(tmp_path, kind="alias")

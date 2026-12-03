@@ -9,7 +9,6 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
-from deltalake.exceptions import TableNotFoundError
 
 from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
 from artisan.schemas.enums import TablePath
@@ -137,10 +136,7 @@ def latest_steps_by_position(states: list[StepState]) -> list[StepState]:
 def _read_physical_rows(
     read: RetainedReadSnapshot, *, step_run_id: str | None = None
 ) -> pl.DataFrame:
-    try:
-        physical = read.snapshot(TablePath.STEPS.value)
-    except TableNotFoundError:
-        return pl.DataFrame(schema=get_physical_schema(TablePath.STEPS))
+    physical = read.snapshot(TablePath.STEPS.value)
     frames = []
     for frame in physical.iter_frames():
         _validate_physical_rows(frame)
