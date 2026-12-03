@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,7 @@ import pytest
 from fixtures.candidate_outputs import external_case, prepare_scientific
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
 from fixtures.retained_curators import admit_curator
+from fixtures.retained_inspection import commit_inspection_attempt
 from fixtures.retained_results import retained_case
 
 from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
@@ -92,11 +94,11 @@ def test_public_run_history_opens_only_proof_tables(
     tracker = RetainedStepTracker(committer, "run")
     attempt = _pending(tracker, "a")
     tracker.transition(attempt.step_run_id, StepStatus.PENDING, StepStatus.RUNNING)
-    opened: set[str] = set()
+    opened: Counter[str] = Counter()
     init = DeltaSnapshot.__init__
 
     def track(self: DeltaSnapshot, path: str, *args: Any, **kwargs: Any) -> None:
-        opened.add(Path(path).relative_to(committer.delta_root).as_posix())
+        opened[Path(path).relative_to(committer.delta_root).as_posix()] += 1
         init(self, path, *args, **kwargs)
 
     monkeypatch.setattr(DeltaSnapshot, "__init__", track)
@@ -105,11 +107,12 @@ def test_public_run_history_opens_only_proof_tables(
     payload = result.model_dump()
     row = payload["items"][0] if capability == "list_runs" else payload
     assert row["last_status"] == "running"
-    assert opened == {
+    assert set(opened) == {
         ASSIGNMENT_DECISIONS_PATH,
         TablePath.LOGICAL_COMMITS.value,
         TablePath.STEPS.value,
     }
+    assert opened[TablePath.LOGICAL_COMMITS.value] == opened[TablePath.STEPS.value] == 1
 
 
 @pytest.mark.parametrize("malformed", [False, True])
@@ -143,9 +146,10 @@ def test_public_run_history_rejects_missing_or_malformed_proof_tables(
     if malformed:
         pl.DataFrame(schema={"wrong": pl.String}).write_delta(path)
 
-    with pytest.raises(StoreIntegrityError, match=Path(table).name):
+    message = "unexpected schema" if malformed else "required Delta table"
+    with pytest.raises(StoreIntegrityError, match=message):
         inspect_evidence("list_runs", {}, delta_root=root)
-    with pytest.raises(StoreIntegrityError, match=Path(table).name):
+    with pytest.raises(StoreIntegrityError, match=message):
         inspect_evidence("get_run_status", {"pipeline_run_id": "run"}, delta_root=root)
     assert path.exists() == malformed
 
@@ -163,8 +167,20 @@ def test_run_status_requires_index_for_selected_output_counts(
     shutil.rmtree(path)
 
     assert list_runs(root)["last_status"].to_list() == ["succeeded"]
-    with pytest.raises(StoreIntegrityError, match=path.name):
+    with pytest.raises(StoreIntegrityError, match="required Delta table"):
         run_status(root, "synthetic-pipeline")
+
+
+def test_run_history_rejects_missing_active_control_file(
+    committer: RetainedCommitter,
+) -> None:
+    root = committer.delta_root
+    commit_inspection_attempt(root, committer=committer)
+    controls = committer._snapshot(TablePath.LOGICAL_COMMITS.value)
+    committer.fs.rm(controls.delta.file_uris()[0])
+
+    with pytest.raises(StoreIntegrityError, match="required Delta table"):
+        inspect_evidence("list_runs", {}, delta_root=root)
 
 
 def test_history_keeps_latest_positions_start_times_and_unknown_ownership(

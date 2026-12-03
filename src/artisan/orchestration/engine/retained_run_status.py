@@ -3,15 +3,24 @@
 from __future__ import annotations
 
 from collections import Counter
-from typing import Any
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any
 
 import polars as pl
+from deltalake.exceptions import (
+    DeltaProtocolError,
+    SchemaMismatchError,
+    TableNotFoundError,
+)
 from polars.datatypes import DataType, DataTypeClass
 
+from artisan.errors import StoreIntegrityError
 from artisan.orchestration.engine.retained_artifact_query import (
     _references_for_states,
 )
 from artisan.orchestration.run_status import RunStatus, _iso, _step_status
+from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.core.step_history import (
@@ -21,6 +30,9 @@ from artisan.storage.core.step_history import (
     select_current_steps,
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
+
+if TYPE_CHECKING:
+    from artisan.storage.io.retained_read import RetainedReadSnapshot
 
 
 def retained_run_status(
@@ -33,7 +45,7 @@ def retained_run_status(
     neither recovers a selected plan nor establishes artifact availability.
     """
     _require_run(pipeline_run_id)
-    with committer._read_snapshot() as snapshot:
+    with _read_run_history(committer) as snapshot:
         lifecycle, attempts = read_step_history(snapshot)
         states = select_current_steps(attempts, pipeline_run_id)
         if not states:
@@ -86,9 +98,25 @@ def list_retained_runs(committer: RetainedCommitter) -> pl.DataFrame:
     Preserve the existing history columns, timestamps and newest-started ordering.
     Reading never hydrates artifacts, recovers selections or infers worker closure.
     """
-    with committer._read_snapshot() as snapshot:
+    with _read_run_history(committer) as snapshot:
         rows, attempts = read_step_history(snapshot)
         return _summarize_runs(rows, attempts)
+
+
+@contextmanager
+def _read_run_history(committer: RetainedCommitter) -> Iterator[RetainedReadSnapshot]:
+    try:
+        with committer._read_snapshot() as snapshot:
+            snapshot.snapshot(TablePath.STEPS.value)
+            yield snapshot
+    except (
+        DeltaProtocolError,
+        FileNotFoundError,
+        SchemaMismatchError,
+        TableNotFoundError,
+    ) as exc:
+        msg = "Cannot read a required Delta table or its proof for run history"
+        raise StoreIntegrityError(msg) from exc
 
 
 def _require_run(pipeline_run_id: str) -> None:

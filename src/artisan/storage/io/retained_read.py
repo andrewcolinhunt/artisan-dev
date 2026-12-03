@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import polars as pl
 
 from artisan.errors import StoreIntegrityError
+from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.provenance.projection import BoundaryProjection
 from artisan.storage.core.committed_scan import scan_plan_keys, verify_snapshot_effect
@@ -31,6 +32,7 @@ class RetainedControlProof:
 
     controls: pl.DataFrame
     plans: Mapping[str, CandidatePlan]
+    control_snapshot: DeltaSnapshot | None = None
 
 
 class RetainedReadSnapshot:
@@ -49,6 +51,11 @@ class RetainedReadSnapshot:
         self.controls = proof.controls
         self._plans = proof.plans
         self._snapshots: dict[tuple[str, int | None], DeltaSnapshot] = {}
+        control_snapshot = proof.control_snapshot
+        if control_snapshot is not None:
+            path = TablePath.LOGICAL_COMMITS.value
+            self._snapshots[path, None] = control_snapshot
+            self._snapshots[path, control_snapshot.delta.version()] = control_snapshot
         self._effects: set[tuple[str, str, int]] = set()
         self._effect_rows: dict[tuple[str, str, int], dict[str, Any]] = {}
         self._verified: set[SealedDelivery] = set()
