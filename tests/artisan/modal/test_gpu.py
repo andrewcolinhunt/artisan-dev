@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -20,9 +21,11 @@ from artisan.operations.curator.merge import Merge
 from artisan.operations.examples.data_transformer import DataTransformer
 from artisan.orchestration.runner_api import (
     AssignmentLaunchError,
+    CancellationStatus,
     CommandOwnershipError,
     CuratorLaunchError,
     NativeGPUAllocation,
+    NativeGPUSoftware,
     OwnershipState,
     PreparedLocalBindings,
     RunnerResources,
@@ -284,6 +287,58 @@ def test_resolve_remeasures_before_each_cache_decision(
     assert resolve().software_digest == resolve().software_digest
     assert len(seen) == 2
     assert seen[0].nonce != seen[1].nonce
+
+
+@pytest.mark.parametrize(
+    ("profile_timeout", "ready_after", "budget"),
+    [
+        pytest.param(3600, 90, 300, id="queued-past-one-minute"),
+        pytest.param(3600, 300, 300, id="startup-deadline"),
+        pytest.param(45, 90, 45, id="shorter-function-timeout"),
+    ],
+)
+def test_gpu_probe_uses_bounded_startup_budget(
+    prepared: tuple,
+    monkeypatch: pytest.MonkeyPatch,
+    profile_timeout: int,
+    ready_after: int,
+    budget: int,
+) -> None:
+    image, worker, _ = prepared
+    started = 10.0
+    now = started
+    measured = allocation().software_profile()
+    owner = Mock(spec=runner.GPUProbeOwner)
+    owner.ownership_state.return_value = OwnershipState.UNKNOWN
+
+    def wait_for_probe(timeout: float) -> NativeGPUSoftware:
+        nonlocal now
+        now += min(timeout, ready_after)
+        if ready_after >= timeout:
+            raise TimeoutError
+        owner.ownership_state.return_value = OwnershipState.CLOSED
+        return measured
+
+    owner.result.side_effect = wait_for_probe
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(runner, "GPUProbeOwner", Mock(return_value=owner))
+    monkeypatch.setattr(runner.ModalRunner, "_lookup_profile", Mock())
+    provider = runner.ModalRunner(worker, "sample")
+    profile = selected(image).function.model_copy(
+        update={"timeout_seconds": profile_timeout}
+    )
+    if ready_after < budget:
+        assert provider._measure_gpu(image, profile, curator=False) == measured
+        owner.request_close.assert_not_called()
+    else:
+        with pytest.raises(AssignmentLaunchError) as caught:
+            provider._measure_gpu(image, profile, curator=False)
+        assert isinstance(caught.value.__cause__, TimeoutError)
+        assert caught.value.handles == ()
+        assert caught.value.worker_owners == (owner,)
+        assert caught.value.cancellation.status == CancellationStatus.UNKNOWN
+        owner.request_close.assert_called_once_with(started + budget)
+    owner.result.assert_called_once_with(budget)
 
 
 @pytest.mark.parametrize("curator", [False, True])

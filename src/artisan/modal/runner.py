@@ -61,6 +61,8 @@ from artisan.orchestration.runner_api import (
 )
 from artisan.registry import bootstrap_applications
 
+_STARTUP_TIMEOUT_SECONDS = 300
+
 
 def _deployment_name(
     app_name: str, image: PreparedModalImage, profile: ModalFunctionProfile
@@ -83,7 +85,7 @@ def _function(app: object, profile: ModalFunctionProfile) -> ModalFunction:
         memory=profile.memory_mb,
         gpu=f"{profile.gpu_type}:{profile.gpu_count}" if profile.gpu_count else None,
         timeout=profile.timeout_seconds,
-        startup_timeout=300,
+        startup_timeout=_STARTUP_TIMEOUT_SECONDS,
         max_containers=1,
         retries=0,
         include_source=False,
@@ -302,7 +304,10 @@ class ModalRunner:
             compatibility=compatibility,
         )
         owner = GPUProbeOwner(self._lookup_profile(image, profile), request)
-        deadline = time.monotonic() + min(profile.timeout_seconds, 60)
+        # A fresh probe uses the deployed function and may wait for a cold worker.
+        deadline = time.monotonic() + min(
+            profile.timeout_seconds, _STARTUP_TIMEOUT_SECONDS
+        )
         try:
             owner.start()
             result = owner.result(max(0.0, deadline - time.monotonic()))
