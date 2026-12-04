@@ -1,7 +1,7 @@
 [project]
 name = "dexterity-artisan"
 version = "0.2.0.dev0"
-description = "A domain-agnostic pipeline framework with provenance tracking"
+description = "A domain-agnostic Python framework for reusable computational abstractions and provenance tracking"
 readme = "README.md"
 requires-python = ">=3.12"
 license = {text = "BSD-3-Clause"}

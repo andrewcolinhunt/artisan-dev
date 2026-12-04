@@ -8,7 +8,7 @@
       "name": "artisan",
       "source": "./",
       "strict": false,
-      "description": "Skills for building Artisan pipelines and inspecting their results",
+      "description": "Skills for authoring Artisan artifact types, operations, composites, and pipelines, and inspecting results",
       "skills": [
         "./skills/operation-write",
         "./skills/pipeline-write",

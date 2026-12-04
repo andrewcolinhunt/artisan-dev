@@ -28,23 +28,30 @@ See [Create a New Artifact Type](../how-to-guides/creating-artifact-types.md).
 
 ### Operations
 
-An **operation** does one piece of work in a pipeline. A **creator** computes
-a result, such as a transformed dataset or its measurements. A **curator**
-organizes data. For example, a filter passes selected datasets to the next
-step. An ingestion curator can also create artifacts from files you supply.
-See [Operations Model](../concepts/operations-model.md).
+An **operation** does one unit of computational work with declared inputs and
+outputs. A **creator** computes a result, such as a transformed dataset or its
+measurements. A **curator** organizes data in a pipeline. For example, a filter
+passes selected datasets to the next step, and an ingestion curator creates
+artifacts from files you supply.
+
+You can run a creator directly in Python with `run_operation` or `Executor`
+without opening a store or running commit machinery, or submit it as a tracked
+step in a pipeline. See [Operations Model](../concepts/operations-model.md) and
+[Call without a pipeline](../how-to-guides/writing-creator-operations.md#call-operation-directly).
 
 ### Pipelines
 
-A **pipeline** connects operations so the output of one step can feed another.
-Here the transformation step produces the CSVs that the measurement step reads.
-The filter uses each median to decide which transformed datasets go on to
-refinement. Run the example in
+A **pipeline**, managed by `PipelineManager`, connects operations as tracked
+steps so the output of one step feeds another and results are stored with
+provenance. Here the transformation step produces the CSVs that the measurement
+step reads. The filter uses each median to decide which transformed datasets go
+on to refinement. Run the example in
 [Your First Pipeline](../tutorials/01-getting-started/01-first-pipeline.ipynb).
 
 If you often transform a dataset and score the result together, you can bundle
-those computations into one reusable step called a **composite**. The filter
-remains a separate step. See
+those computations into one reusable **composite**. Like a creator, a composite
+can run directly in Python (`run_operation`, `Executor`) or as a single tracked
+step in a pipeline, while the filter remains a separate step. See
 [Composites and Composition](../concepts/composites-and-composition.md).
 
 ### Provenance
@@ -74,6 +81,7 @@ For how Artisan keeps those records, see
 
 | Goal | Page |
 |------|------|
+| Understand design tradeoffs and limits | [Positioning and Design Approach](../reference/positioning.md) |
 | Agent-assisted development | [Using Coding Agents](using-coding-agents.md) |
 | Build your first pipeline hands-on | [Tutorials](../tutorials/index.md) |
 | Learn the framework in depth | [Concepts](../concepts/index.md) |

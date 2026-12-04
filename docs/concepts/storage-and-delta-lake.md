@@ -142,6 +142,7 @@ Staging separates concurrent worker output from shared table writes.
 
 ### The core idea
 
+(shared-state-is-never-mutated-concurrently)=
 Workers never write to shared Delta tables. Each stages a complete result in its
 own delivery directory. The controller verifies the selected delivery against
 its admission and records a winner before publishing its table effects. A
@@ -343,6 +344,10 @@ under ordinary cache rules. Recovery does not restart scientific computation,
 reconnect to a scheduler job, or infer that a recorded running worker has stopped.
 
 Unclaimed, incomplete, or uncertain evidence remains available for diagnosis.
+When inspecting a recovered run, use the
+[selected step attempt](../how-to-guides/inspecting-provenance.md#select-the-run-you-want-to-inspect).
+Recovering files from an earlier success does not replace a later failed or
+unfinished attempt.
 `preserve_staging=True` keeps staged files after successful publication; it does
 not make them acceptance authority. Diagnostic replay attempts cannot become
 ordinary cache entries or supply ordinary recovery results.

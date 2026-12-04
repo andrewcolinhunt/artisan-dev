@@ -53,11 +53,13 @@ test:
 
 about:
   home: https://github.com/dexterity-systems/artisan
-  summary: A domain-agnostic pipeline framework with provenance tracking
+  summary: A domain-agnostic Python framework for reusable computational abstractions and provenance tracking
   description: |
-    Artisan is a pipeline framework that gives computational tools a common
-    interface and chains them into tracked, repeatable workflows. Every result
-    is automatically linked back to the inputs and parameters that produced it.
+    Artisan is a Python framework for defining reusable typed data models and
+    checked tool integrations. You can run integrations directly from Python,
+    compose them under one execution boundary, or scale them as tracked pipelines.
+    Persisted runs record exact per-result provenance linking each output to the
+    inputs, parameters, and software that produced it.
   license: BSD-3-Clause
   license_file: LICENSE
   doc_url: https://artisan.readthedocs.io
