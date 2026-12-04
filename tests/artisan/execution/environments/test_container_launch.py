@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -24,6 +26,50 @@ from artisan.schemas.execution.container_environment import (
     PreparedOCIEnvironment,
     PreparedSIFEnvironment,
 )
+
+
+@pytest.mark.parametrize(
+    ("injections", "expected_user"),
+    [
+        ({}, "uid-45678"),
+        ({"USER": "selected-user"}, "selected-user"),
+        ({"USER": "selected-user", "LOGNAME": "selected-logname"}, "selected-logname"),
+    ],
+)
+def test_docker_launch_supplies_user_lookup_for_numeric_uid(
+    tmp_path: Path,
+    oci: PreparedOCIEnvironment,
+    docker: DockerRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+    injections: dict[str, str],
+    expected_user: str,
+) -> None:
+    monkeypatch.setattr("os.getuid", lambda: 45678)
+    monkeypatch.setattr("os.getgid", lambda: 45679)
+    monkeypatch.setenv("LOGNAME", "host-only-logname")
+    monkeypatch.setenv("USER", "host-only-user")
+    sandbox = tmp_path / "invocation"
+    execute = sandbox / "execute"
+    execute.mkdir(parents=True)
+    witness = _witness(sandbox)
+    environment = PreparedContainerCommandEnvironment(
+        oci, docker, sandbox, injections, witness=witness
+    )
+    argv = environment.wrap_command(["python"], str(execute))
+
+    assert argv[argv.index("--user") + 1] == "45678:45679"
+    activated = argv[
+        argv.index("--environment") + 3 : argv.index(str(witness.target.executable))
+    ]
+    values = dict(item.split("=", 1) for item in activated)
+    assert values["USER"] == injections.get("USER", "uid-45678")
+    assert values.get("LOGNAME") == injections.get("LOGNAME")
+    observed = subprocess.check_output(
+        [sys.executable, "-c", "import getpass; print(getpass.getuser())"],
+        env=values,
+        text=True,
+    )
+    assert observed.strip() == expected_user
 
 
 def _witness(sandbox: Path) -> WitnessInvocation:
