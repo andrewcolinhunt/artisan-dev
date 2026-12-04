@@ -1,8 +1,9 @@
 # Using Coding Agents
 
 Use your coding agent with Artisan's shared project instructions and skills to
-write pipelines and inspect runs. Local inspection uses the project's Python
-environment and needs no MCP server.
+author reusable artifact types, operations, composites, and pipelines, and to
+inspect runs. Local inspection uses the project's Python environment and needs
+no MCP server.
 
 ---
 
@@ -177,3 +178,4 @@ The plugin exposes the same skills with namespaced commands such as
 
 - [Installation](installation.md) — Installing Artisan and configuring your environment
 - [Orientation](orientation.md) — How the framework's concepts fit together
+- [Positioning and Design Approach — Skills and checked software](../reference/positioning.md#skills-and-checked-software) — How skills, checked contracts, and coding agents divide work

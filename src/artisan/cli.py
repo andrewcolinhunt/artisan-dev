@@ -40,7 +40,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="artisan", description="Artisan pipeline framework CLI"
+        prog="artisan", description="Artisan computational framework CLI"
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

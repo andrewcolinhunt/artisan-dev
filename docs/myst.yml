@@ -5,7 +5,7 @@ version: 1
 
 project:
   title: Artisan
-  subtitle: Composable, observable computational workflows
+  subtitle: Reusable computational abstractions and queryable result records
   copyright: "2026"
   license: BSD-3-Clause
 
@@ -85,6 +85,7 @@ project:
     - title: Concepts
       children:
         - file: concepts/index.md
+        - file: concepts/design-principles.md
         - title: System Architecture
           children:
             - file: concepts/architecture-overview.md
@@ -96,11 +97,8 @@ project:
           children:
             - file: concepts/provenance-system.md
             - file: concepts/execution-flow.md
-            - file: concepts/storage-and-delta-lake.md
-        - title: Design Rationale
-          children:
-            - file: concepts/design-principles.md
             - file: concepts/error-handling.md
+            - file: concepts/storage-and-delta-lake.md
 
     # ── How-to Guides ──
     - title: How-to Guides
@@ -137,6 +135,7 @@ project:
     - title: Reference
       children:
         - file: reference/index.md
+        - file: reference/positioning.md
         - file: reference/python-api.md
         - file: reference/comparison-to-alternatives.md
         - file: reference/glossary.md

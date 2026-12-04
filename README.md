@@ -1,69 +1,87 @@
 # Artisan
 
-A Python framework for computational workflows that others can understand,
-reuse, and extend.
+A Python framework for building reusable computational abstractions and
+queryable result records that people and coding agents can extend.
 
-Artisan helps researchers and AI agents build analyses from reusable tools and
-previous computational work. It defines how tools exchange data, handles their
-execution, and records how individual results were produced.
+Artisan helps researchers and coding agents define the data types and tool
+integrations a field works with once, instead of rewriting wrappers, parsers,
+and glue scripts for every study. It checks how tools exchange data, handles
+their execution across local or remote compute, and records how individual
+results were produced.
 
 The goal is for each investigation to contribute methods and evidence that
-later work can use. Tested integrations, reusable workflows, and inspectable
-results become available to another researcher or agent without having to
-reconstruct the original work.
+later work can build on. Tested integrations, composed methods, and
+inspectable results remain available to another researcher or agent without
+reconstructing the original run.
 
 Artisan grew out of computational protein design. Other fields can use the
 same framework with their own tools and data types.
 
 ---
 
-## Why Artisan?
+## What Artisan provides
 
-### Work with scientific concepts
+### Define shared concepts and reusable tools
 
 A package for a field gives its tools a shared vocabulary. In protein design,
 this includes structures, sequences, annotations, measurements, and named
-methods. Tool developers handle input preparation and output interpretation in
-reusable integrations. Researchers combine those tools using familiar
-scientific concepts and parameters.
+methods. Tool authors handle input preparation, execution, and output
+interpretation inside reusable integrations, with tool dependencies declared
+independently in locked Pixi projects.
 
-Each integration specifies the inputs it accepts, its settings, and the outputs
-it produces. Artisan checks inputs and outputs against those requirements,
-helping tools written by different people work together.
+Each integration specifies the inputs it accepts, its parameters, the outputs
+it produces, and how outputs derive from inputs. Artisan validates those
+contracts when modules are imported. Tests and fixes stay with the
+integration, so improvements apply everywhere the tool is used.
+
+### Run directly or scale with full tracking
+
+Artisan separates running a tool from persisting a pipeline step, so one
+integration works at different levels of overhead:
+
+- **Direct execution in Python:** Call a wrapped tool or composition directly
+  from a script, notebook, or fast agent loop without opening a store or
+  paying commit overhead.
+- **Bounded composition:** Group multi-step methods or adaptive loops under
+  one worker, cache, and persistence boundary while keeping temporary
+  intermediates out of storage.
+- **Tracked pipelines:** Run work through the pipeline manager when you need
+  durable storage, batching, crash recovery, qualified result caching, and
+  exact provenance across steps.
+
+The same integrations run locally with worker processes, on Modal with the
+bundled runner, or on Slurm through the separate `artisan-submitit` provider.
 
 ### Use accumulated history in new computations
 
-Artisan preserves a queryable history of computational work. It connects each
-computation to its inputs and outputs, and each individual result to the data
-it was derived from. These relationships remain explicit even when a tool
-processes many inputs in a batch.
+Artisan preserves a queryable history of persisted computational work. It
+connects each execution to its inputs, parameters, software, and outputs, and
+each individual result to the specific inputs it was derived from. These
+relationships remain explicit even when a tool processes many inputs in a
+batch.
 
 Later steps and new analyses can use that history to compare methods, evaluate
 related results, revisit earlier inputs, and decide what to compute next. For
-example, compare protein designs from previous experiments, trace promising
-results to their original designs and settings, then select them for further
-evaluation.
+example, you can compare protein designs from previous experiments, trace
+promising scores back to their original designs and settings, and select them
+for further evaluation. Cached results are reused automatically when qualified
+software, declared inputs, and settings match a previous computation.
 
-The recorded history remains available across analyses using the same storage,
-including intermediate results and how they were produced.
+### Build lasting abstractions with coding agents
 
-### Build on earlier work
+Without explicit contracts, coding agents tend to generate one-off scripts and
+reinvent file parsers for each task. Artisan gives agents checked interfaces
+and portable skills so they can author reusable data types, tool integrations,
+and pipelines that stay tested in a codebase.
 
-A tested integration can serve many workflows. Tests and fixes stay with it,
-so improvements are available wherever it is used.
+For persisted runs, structured inspection interfaces let people and agents
+query run status, failures, accepted outputs, and lineage directly, without
+scraping logs or reconstructing directory layouts.
 
-Another researcher or agent can inspect how a result was produced, apply a new
-evaluation to stored data, or extend an existing workflow. Artisan can reuse
-cached results when qualified worker software, declared inputs, and settings
-match a previous computation.
-
-Artisan runs locally with worker processes. The bundled Modal runner and the
-separate `artisan-submitit` provider for Slurm place the same operation or
-composite lifecycle on remote workers. Tool dependencies are declared
-independently in locked Pixi projects.
-
-See the [orientation](docs/getting-started/orientation.md) for the execution and
-storage model, including its limits.
+See [Positioning and Design Approach](docs/reference/positioning.md) for the
+design tradeoffs and current limits, and the
+[orientation](docs/getting-started/orientation.md) for the execution and
+storage model.
 
 > **Status:** This project is in early development. APIs may change between
 > releases.
@@ -248,7 +266,8 @@ pixi run -e docs docs-clean
   building pipelines, writing operations, and more
 - **[Concepts](docs/concepts/index.md)** — Architecture, design principles, and
   system internals
-- **[Reference](docs/reference/index.md)** — Public API lookup and terminology
+- **[Reference](docs/reference/index.md)** — Positioning, public API lookup,
+  alternatives, and terminology
 
 ---
 
@@ -298,8 +317,10 @@ same run ID.
 
 ## Architecture
 
-Artisan is a domain-agnostic pipeline framework. It handles execution,
-orchestration, storage, provenance tracking, and the base operation interface.
-Domain-specific operations extend it by subclassing `OperationDefinition`.
+Artisan is a domain-agnostic computational framework. It handles direct
+operation execution, bounded composition, tracked pipeline orchestration,
+storage, provenance tracking, and checked input, output, and lineage contracts.
+Domain packages extend it with custom artifact types, operations, and
+composites.
 
 See [Architecture Overview](docs/concepts/architecture-overview.md) for details.

@@ -241,7 +241,7 @@ docs/
 │   └── 09-writing-operations/   # Writing operations and composites
 ├── concepts/                    # Architecture, design principles, provenance, execution flow
 ├── how-to-guides/               # Writing operations, configuring execution, provenance
-├── reference/                   # Glossary, comparison to alternatives
+├── reference/                   # Positioning, Python API, glossary, comparison to alternatives
 └── contributing/                # Writing docs, coding conventions, tooling decisions
 ```
 

@@ -1,22 +1,34 @@
 # Comparison to Alternatives
 
-Choose Artisan when a Python pipeline needs reusable tool integrations, typed
-artifacts, explicit per-artifact lineage, and queryable results.
-Artisan runs locally without an orchestration server. Cluster execution uses a
-separate runner provider to prepare and place the entire Artisan worker.
+Choose Artisan when Python computational work needs reusable tool integrations,
+typed artifacts, explicit per-artifact lineage, and queryable results. Unlike
+workflow engines whose task definitions assume a scheduler or workflow run,
+Artisan decouples tool execution from pipeline persistence: the same
+`OperationDefinition` or `CompositeDefinition` can run directly in Python
+(`run_operation`, `Executor`), inside a bounded composition or adaptive loop
+(`CalledOperation`), or as a tracked step under `PipelineManager`. Artisan runs
+locally without an orchestration server, and cluster execution uses a separate
+runner provider to prepare and place the entire Artisan worker.
+
+A plain Python script or a small custom harness is faster to set up for a
+one-off experiment, a short in-memory loop, or work that does not need durable
+provenance or cross-run reuse. See
+[Positioning and Design Approach](positioning.md) for the full design tradeoffs
+and current limits.
 
 Use the linked framework documentation to check behavior for the version you
 plan to use.
 
 ## Choosing a framework
 
-| Workflow need | Framework to evaluate |
+| Computational need | Tool or framework to evaluate |
 | --- | --- |
+| Run a one-off script or short in-memory loop without durable provenance | Plain Python script or small custom harness |
 | Connect command-line processes through data channels and resume prior tasks | [Nextflow](https://docs.seqera.io/nextflow/cache-and-resume) |
 | Describe file-producing rules and their dependencies in a Python-based workflow language | [Snakemake](https://snakemake.readthedocs.io/en/stable/) |
 | Schedule and monitor task DAGs through a scheduler and metadata database | [Airflow](https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/overview.html) |
 | Add run tracking, retries, deployments, and schedules to Python functions | [Prefect](https://docs.prefect.io/v3/concepts/flows) |
-| Store typed results and their declared parents, then query them across pipeline runs | Artisan |
+| Reuse typed tool integrations directly in Python or in tracked pipelines with queryable provenance | Artisan |
 
 An external scheduler can launch an Artisan script. Artisan then owns that
 script's step execution, result storage, and provenance. It does not provide a
@@ -48,14 +60,18 @@ cross-table boundary. See [storage](../concepts/storage-and-delta-lake.md).
 
 ## Mapping concepts
 
-These are approximate correspondences, not interchangeable APIs.
+These are approximate correspondences, not interchangeable APIs. In Artisan,
+`OperationDefinition` and `CompositeDefinition` are not bound to
+`PipelineManager`: you can run creators and static composites directly in Python
+with `run_operation` or `Executor`, or use `CalledOperation` to run configured
+inner creator calls inside one parent step for bounded adaptive loops.
 
 | Other framework concept | Artisan interface |
 | --- | --- |
-| Nextflow process, Snakemake rule, Airflow task, Prefect task | `OperationDefinition`, with declared input and output roles |
+| Nextflow process, Snakemake rule, Airflow task, Prefect task | `OperationDefinition`, with declared input and output roles (callable directly in Python or in a pipeline) |
 | Nextflow workflow, Snakefile, Airflow DAG, Prefect flow | `PipelineManager`, which submits and records pipeline steps |
 | Dependency between tasks or rules | `OutputReference`, connecting a step's output role to a later input |
-| Reusable group of transformations | `CompositeDefinition`, which runs creator calls under one outer persistence and cache boundary |
+| Reusable group of transformations | `CompositeDefinition` for static wiring (callable directly or as one step), or `CalledOperation` for configured inner calls in a bounded adaptive loop under one parent step's persistence and cache boundary |
 | Produced file or task return value | An artifact with a type, content identity, and declared parents |
 
 An operation may produce many artifacts within one execution. It declares the

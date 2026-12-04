@@ -8,15 +8,22 @@ orchestrator sequences steps and commits accepted results.
 
 ## The core idea
 
-A pipeline is a sequence of steps. Each step runs an operation on a batch of
-artifacts and creates or routes artifacts. Artisan resolves inputs, dispatches
-work, tracks provenance, checks caches, and commits results to durable storage.
-The operation supplies its computation, output names, and exact parent declarations.
+Operations define typed inputs, outputs, computation, and exact parent
+declarations. Artisan separates running an operation from persisting a pipeline
+step:
+
+- **Direct execution (`run_operation`, `Executor`)** invokes a creator or
+  composite directly in Python, running its lifecycle and lineage validation in
+  memory without Orchestration or Storage.
+- **Tracked pipelines (`PipelineManager`)** sequence steps over batches of
+  artifacts, adding input admission, caching, batching, remote worker dispatch,
+  and durable Delta Lake commits.
 
 ```
-You write:   "Run this operation on these datasets"
-                      │
-Framework handles:    resolve + verify + group inputs → check cache → dispatch
+Direct in Python:     materialize inputs → run operation → validate declared lineage
+                      → return finalized artifacts in memory
+
+Tracked pipeline:     resolve + verify + group inputs → check cache → dispatch
                       → materialize inputs → run operation → validate declared lineage
                       → stage results → complete a logical Delta Lake commit
 ```
@@ -34,8 +41,8 @@ execution, and orchestration:
                        │
 ┌──────────────────────▼───────────────────────────────────┐
 │  Execution                                               │
-│  Runs operations on workers: sandbox, materialize,       │
-│  lifecycle phases, lineage capture, result staging       │
+│  Runs operations directly in Python or on workers:       │
+│  sandbox, materialize, lifecycle phases, lineage capture │
 └──────────┬───────────────────────────────────┬───────────┘
            │                                   │
 ┌──────────▼───────────┐  ┌────────────────────▼──────────┐
@@ -51,9 +58,19 @@ execution, and orchestration:
 └─────────────────────────────────────────────────────────┘
 ```
 
-Creators receive prepared inputs without needing store access. Curators receive
-an `ArtifactStore` for collection queries. Both can be tested directly, while
-pipeline tests also exercise dispatch, validation, and persistence.
+Because Execution does not require Orchestration or Storage to run a creator or
+composite, `run_operation` and `Executor` call the Execution layer directly in
+Python and return finalized outputs in memory. `PipelineManager` in
+Orchestration adds admission, caching, batching, remote dispatch, result
+staging, and durable Delta Lake commits. Curators receive an `ArtifactStore`
+for collection queries and run as top-level pipeline steps.
+
+(layers-depend-downward-only)=
+Application packages supply their own artifact types and operations through
+the [public Python API](../reference/python-api.md). Load the package’s
+[registration modules](../how-to-guides/configuring-execution.md#load-application-definitions-in-every-process)
+in the workers and readers that use its definitions. This keeps field-specific
+code in the application and allows Artisan’s internal modules to change.
 
 ---
 
@@ -77,10 +94,10 @@ files; the orchestrator owns shared store writes.
 
 An admitted scientific unit binds the compiled operation or composite, exact
 input occurrences, parameters, and selected software. When configuration
-selects additional creator calls, admission also captures those choices and
-their fixed parameters. Dispatch configuration supplies storage and working
-locations. A curator has its own admitted store-bound request. Both use the
-same controller acceptance rules.
+selects additional creator calls through `CalledOperation`, admission also
+captures those choices and their fixed parameters. Dispatch configuration
+supplies storage and working locations. A curator has its own admitted
+store-bound request. Both use the same controller acceptance rules.
 
 Incomplete worker output is not accepted as a successful result. Recovery can
 finish verified output only after the controller has recorded its acceptance claim. The orchestrator writes the
@@ -100,10 +117,15 @@ use the contracts exported by `artisan.orchestration.runner_api`.
 | `artisan.modal.ModalRunner` | Prepared worker image on Modal |
 | `artisan-submitit` | Scheduled Slurm allocation |
 
+(scale-is-transparent)=
 Each execution unit has its own result handle. A worker may run several compatible
 units sequentially, and its owner remains active until shared resources close.
 Result delivery and worker closure are separate facts. The worker uses the shared
 Artisan lifecycle; providers do not implement their own persistence rules.
+
+Scheduling, filesystem access, credentials, and evidence of cancellation
+depend on the provider. Verify the application and its required tools in each
+target environment.
 
 The controller can cancel a pipeline or target one dispatched creator unit
 while its siblings continue. Confirmed cancellation requires evidence that
@@ -197,11 +219,16 @@ commit visibility, and recovery, see
 
 ### Composites: reusable compositions of operations
 
-A **composite** declares reusable creator wiring, such as transform-then-score,
-in a `CompositeDefinition.compose()` method. Its children run in one worker per
-input unit, under one persistence and cache boundary. It selects the outputs to
-retain; Artisan derives their lineage from the children's ordinary declarations.
-See [Composites and Composition](composites-and-composition.md) for boundaries and
+A **composite** declares reusable static creator wiring, such as
+transform-then-score, in a `CompositeDefinition.compose()` method. Its children
+run in one worker per input unit, under one persistence and cache boundary (or
+directly in memory via `run_operation` and `Executor`). It selects the outputs
+to retain; Artisan derives their lineage from the children's ordinary
+declarations. When a multi-step method needs a data-dependent loop that inspects
+intermediate results to choose arguments for the next call, a creator can invoke
+other creators through configured [`CalledOperation`](../how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration)
+parameters under the parent step's boundary. See
+[Composites and Composition](composites-and-composition.md) for boundaries and
 [Writing Composite Operations](../how-to-guides/writing-composite-operations.md)
 for a complete example.
 
@@ -281,5 +308,6 @@ version.
 | Understand the execution phases in detail | [Execution Flow](execution-flow.md) |
 | Understand the storage layer | [Storage and Delta Lake](storage-and-delta-lake.md) |
 | Understand design rationale | [Design Principles](design-principles.md) |
+| Understand tradeoffs and current boundaries | [Positioning and Design Approach](../reference/positioning.md) |
 | Build your first pipeline | [First Pipeline Tutorial](../tutorials/01-getting-started/01-first-pipeline.ipynb) |
 | Look up terminology | [Glossary](../reference/glossary.md) |

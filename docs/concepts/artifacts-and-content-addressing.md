@@ -202,14 +202,16 @@ For supported result queries, see
 
 ## How content addressing enables caching
 
-Cache keys combine artifact identities with the operation, parameters, and
+Cache keys combine artifact identities with the operation and its version, parameters, and
 effective configuration. Execution keys describe one batch; step keys describe
 the full prepared input snapshot and include the step number. Both use the same
 validated inputs, preserving roles, grouping, order, types, and duplicates.
 
 Both levels identify the declared invocation. Reuse also depends on the
 operation's cacheability and the applicable cache policy. Operations that read
-mutable external state must declare that they are not cacheable.
+mutable external state must set `cacheable=False`. See
+[operation cacheability](operations-model.md#cacheability) for when to increment
+the operation version or disable reuse.
 
 A hit reuses an existing execution and its output edges. The current step keeps
 its own attempt ID and records which executions it reused.
@@ -221,8 +223,8 @@ For the full two-level caching mechanism, see
 
 ## Cross-references
 
-- [Design Principles](design-principles.md) -- Rationale for content addressing
-  and other foundational decisions
+- [Using results in later work](design-principles.md#using-results-in-later-work) -- How later
+  analyses use stored results and their relationships
 - [Storage and Delta Lake](storage-and-delta-lake.md) -- How artifacts are
   persisted, table layout, and the staging-commit pattern
 - [Execution Flow](execution-flow.md) -- How artifacts are materialized,

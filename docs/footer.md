@@ -3,7 +3,7 @@
 :::{grid-item}
 **Artisan**
 
-Composable, observable computational workflows.
+Reusable computational abstractions and queryable result records.
 
 BSD-3-Clause License
 :::
