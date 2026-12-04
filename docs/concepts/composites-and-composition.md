@@ -117,10 +117,12 @@ and carry context across sequential calls. Both direct APIs return results in
 memory.
 
 When a creator needs to compute arguments from intermediate results and then
-invoke another creator, use a [configured operation call](../how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration).
-The parent receives the result in memory and declares its own outputs and
-lineage. A static composite uses its declared wiring to select outputs and
-project lineage from child results.
+invoke another creator, use a [`CalledOperation`](../how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration)
+(configured operation call). The parent receives each inner result in memory and
+declares its own outputs and lineage. Inner `CalledOperation` calls share the
+parent step's outer cache and recovery boundary; they have no independent child
+cache or recovery checkpoint. A static composite uses its declared wiring to
+select outputs and project lineage from child results.
 
 Direct calls, executor sessions and pipeline workers share plan interpretation,
 operation phases, artifact validation and in-memory lineage construction. Direct

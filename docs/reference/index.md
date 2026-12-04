@@ -1,7 +1,11 @@
 # Reference
 
-Find public interfaces, inspect installed API definitions, or look up a term.
+Find public interfaces, inspect installed API definitions, review Artisan's
+positioning and limits, or look up a term.
 
+- [Positioning and Design Approach](positioning.md) -- Why Artisan separates
+  tool execution from pipeline tracking, how it works with coding agents, and
+  its current boundaries
 - [Python API Lookup](python-api.md) -- Public packages, signatures, docstrings,
   and schema inspection for your installed version
 - [Comparison to Alternatives](comparison-to-alternatives.md) -- How Artisan

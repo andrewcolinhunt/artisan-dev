@@ -1,7 +1,9 @@
 # Build a Pipeline
 
 Create a pipeline, use operations or composites as steps, and connect their
-outputs to the next step.
+outputs to the next step. Use `PipelineManager` for tracked, durable, or scaled
+runs; for quick scripts, notebooks, or exploratory loops that do not need a
+store, see [Call without a pipeline](writing-creator-operations.md#call-operation-directly).
 
 Check your application's existing operations before writing a new one. Use the
 [creator authoring guide](writing-creator-operations.md) if none fits your task.

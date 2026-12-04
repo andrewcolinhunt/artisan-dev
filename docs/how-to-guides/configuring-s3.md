@@ -33,6 +33,9 @@ pipeline = PipelineManager.create(
 
 `create()` assigns a fresh run ID while keeping this run's history in the
 selected store. Call `pipeline.finalize()` when you finish submitting work.
+Only one pipeline controller or offline repair process may mutate a given S3
+store at a time; other researchers or agents can inspect it read-only through
+[remote store inspection](inspecting-evidence.md#read-a-remote-store-or-a-custom-files-root).
 
 Set `working_root` to an absolute local path for worker sandboxes. Artisan
 publishes failure logs under `<parent of delta_root>/logs/failures/`, using each

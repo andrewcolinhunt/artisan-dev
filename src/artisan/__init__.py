@@ -1,4 +1,4 @@
-"""Artisan: framework for artifact-centric computational pipelines."""
+"""Artisan: Python framework for reusable computational abstractions and provenance tracking."""
 
 from __future__ import annotations
 

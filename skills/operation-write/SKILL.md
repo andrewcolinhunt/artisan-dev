@@ -24,7 +24,11 @@ signature or configuration catalog in the new operation.
 Do not mix curator and creator methods. Both use the pipeline's selected worker
 runner. Preprocess, postprocess, and native Python run in that worker; a command
 may use a separate declared tool environment. Curators remain top-level pipeline
-operations, outside scientific composites and standalone `Executor.run`.
+operations, outside scientific composites and standalone `run_operation` or
+`Executor.run` calls. When a creator needs data-dependent nested creator calls
+under one outer step boundary, bind them with `CalledOperation` and call
+`run_operation`; see
+[configured creator calls](../../docs/how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration).
 
 ## Define a reviewable contract
 
@@ -104,9 +108,10 @@ module name is insufficient authorization. See
 [application loading](../../docs/how-to-guides/configuring-execution.md#load-application-definitions-in-every-process).
 
 Test pure scientific logic directly when useful, then check the actual lifecycle.
-Use `Executor.run` for local creator/composite authoring without a store,
-or a small pipeline for curator and durable acceptance behavior. Keep the executor
-open while using temporary carriers. Test relevant empty/required outputs,
-parameter errors, duplicate input occurrences, and exact lineage. Use real
-admission and accepted fixtures for persistence checks; mocked rows do not prove
-producer authority. Report separately any untested provider or external-tool path.
+Use `run_operation` or `Executor.run` for local creator/composite execution and
+verification without a store, or a small pipeline for curator and durable
+acceptance behavior. Keep the executor open while using temporary carriers. Test
+relevant empty/required outputs, parameter errors, duplicate input occurrences,
+and exact lineage. Use real admission and accepted fixtures for persistence
+checks; mocked rows do not prove producer authority. Report separately any
+untested provider or external-tool path.

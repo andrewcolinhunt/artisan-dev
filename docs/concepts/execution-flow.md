@@ -3,7 +3,9 @@
 `pipeline.run()` prepares inputs, reuses eligible cached work, dispatches the
 remaining execution units, and commits their results. Workers stage isolated
 files; the orchestrator decides which results become visible to readers and
-downstream steps.
+downstream steps. For direct, unpersisted execution in Python (`run_operation`
+and `Executor`), see [Operations Model](operations-model.md) and
+[Composites and Composition](composites-and-composition.md).
 
 ---
 
@@ -150,7 +152,9 @@ native, container, and remote runtime targets.
 ### Batching and dispatch
 
 Inputs that need execution are partitioned into independently admitted units
-for workers.
+for workers. On short computations, preparing working directories, verifying
+inputs, and staging outputs can take longer than the computation itself.
+Batching lets several artifacts share the setup cost.
 
 **Level 1 batching** (`artifacts_per_unit`) controls how many artifacts each
 unit processes. An ML inference operation might set this to 1 (one structure per
