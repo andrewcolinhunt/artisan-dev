@@ -17,7 +17,7 @@ individual tables. Artisan coordinates multi-table result visibility through
 (glossary-artifact)=
 ## Artifact
 
-Typed pipeline data identified by a hash of its type, canonical content, and
+Typed data identified by a hash of its type, canonical content, and
 semantic metadata. Artifacts start as mutable drafts;
 [finalization](#glossary-draft-finalize) protects their durable state.
 External storage locations do not affect
@@ -150,9 +150,10 @@ bytes with different types or semantic names remain distinct. See
 An [operation](#glossary-operation) subclass that runs heavy computation
 (external tools, GPU work) through a three-phase lifecycle: `preprocess`,
 `execute_function` or `execute_command`, and `postprocess`. Creators produce
-new artifacts from inputs, run in worker processes via a
-[step runner](#glossary-backend), and execute inside an isolated
-[sandbox](#glossary-sandbox) directory. See
+new artifacts from inputs. They can run directly in Python (`run_operation`,
+[Executor](#glossary-executor)) or in worker processes via a
+[step runner](#glossary-backend), using an isolated [sandbox](#glossary-sandbox)
+directory when file-based execution requires one. See
 [Operations Model](../concepts/operations-model.md).
 
 ---
@@ -251,7 +252,7 @@ persistence or cache boundaries.
 A context manager for sequential local creator and composite calls. It keeps
 temporary files available between calls and removes them after confirmed closure
 unless preservation was requested. It neither accesses a store nor prepares
-software. See [local operation verification](../how-to-guides/writing-creator-operations.md#verify).
+software. See [direct operation calls](../how-to-guides/writing-creator-operations.md#call-operation-directly).
 
 ---
 
@@ -349,7 +350,7 @@ See [Operations Model](../concepts/operations-model.md).
 (glossary-operation-definition)=
 ## OperationDefinition
 
-The Pydantic base class for all pipeline operations. Subclasses declare
+The Pydantic base class for Artisan operations. Subclasses declare
 `inputs`, `outputs`, `name`, and lifecycle methods. The framework validates
 subclass declarations at class definition time (role enums, lineage
 configuration, method implementations) and registers the operation by name.
@@ -552,6 +553,8 @@ preferences, and worker metadata. Software dependencies belong to
 
 ## See also
 
+- [Positioning and Design Approach](positioning.md) -- design tradeoffs,
+  execution boundaries, and current limits
 - [Python API](python-api.md) -- public entry points, source definitions, and docstrings
 - [Architecture Overview](../concepts/architecture-overview.md) -- design
   rationale for the framework's key abstractions

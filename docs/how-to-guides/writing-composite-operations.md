@@ -1,8 +1,11 @@
 # Write Composite Operations
 
-A composite connects creators and selects the outputs to keep. Submit it through
-`pipeline.run()` or `pipeline.submit()`, just like an operation. Each execution
-unit runs its children in one worker and persists one boundary result.
+A composite connects creators and selects the outputs to keep. Call a static
+composite directly in Python with `run_operation` or `Executor` (see
+[Call without a pipeline](writing-creator-operations.md#call-operation-directly)),
+or submit it through `pipeline.run()` or `pipeline.submit()` for tracked
+persistence and scaling. In a pipeline, each execution unit runs its children
+in one worker and persists one boundary result.
 
 ## Minimal working example
 
@@ -72,8 +75,11 @@ projects lineage from the children.
 
 ## Run the composite in a pipeline
 
-After installing that package in your worker environment, run this separate
-script with a fresh output directory:
+For quick local runs without a store, call a static composite directly with
+`run_operation` or `Executor` (see
+[Call without a pipeline](writing-creator-operations.md#call-operation-directly)).
+For tracked persistence and scaling, install the package in your worker
+environment and submit it through `pipeline.run()` or `pipeline.submit()`:
 
 ```python
 from pathlib import Path
@@ -138,7 +144,10 @@ children explicitly through `ctx.call(..., params=...)`.
 
 Loops and conditionals may depend on those parameters. They cannot depend on
 future artifact values: `CompositeRef` describes wiring and contains no result
-data. Keep scientific choices in `Params`; do not choose calls based on worker
+data. For data-dependent or adaptive loops under one outer step boundary, use
+`CalledOperation` as shown in
+[Select calls through run configuration](writing-creator-operations.md#select-calls-through-run-configuration).
+Keep scientific choices in `Params`; do not choose calls based on worker
 resources or batch defaults. Do not read stores, dispatch workers, or install
 software inside `compose`.
 

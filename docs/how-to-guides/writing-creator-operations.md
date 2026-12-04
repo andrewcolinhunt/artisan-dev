@@ -296,7 +296,9 @@ params: Params = Params()
 ```
 
 Access parameter values in lifecycle methods through `self.params`, such as
-`self.params.scale_factor`. Override them at the pipeline step level:
+`self.params.scale_factor`. Override them either in direct calls
+(`run_operation(MyOp, inputs=..., params={"scale_factor": 2.0})`) or at
+pipeline submission:
 
 ```python
 pipeline.run(definition=MyOp, inputs=..., params={"scale_factor": 2.0})
@@ -1049,10 +1051,8 @@ See [Configuring Execution](configuring-execution.md) for resource and batching 
 
 ---
 
-## Verify
-
 (call-operation-directly)=
-### Call without a pipeline
+## Call without a pipeline
 
 Use `run_operation` to call a creator or static composite from Python. It runs the
 normal phases and returns finalized artifacts and lineage without opening a store,
@@ -1151,7 +1151,72 @@ A parent can catch a child error and continue when command cleanup is confirmed.
 If cleanup cannot be confirmed, further calls in the chain fail and the parent
 cannot return a successful result.
 
-### Select calls through run configuration
+### Supply declared supporting artifacts
+
+A direct call cannot query a store for missing dependencies. Operations that request
+associations accept `associations={("role", index, "artifact_type"): [artifact]}`.
+Indices refer to the original supplied input streams before batching. An empty
+sequence is explicitly known-empty; omitting required membership is an error.
+
+Results keep any required generated referents in runtime support, so a composite
+need not add public outputs just to keep those referents alive. For your own
+`MakeConfig` and `Predict` definitions, the handoff pattern is:
+
+```python
+configured = run_operation(
+    MakeConfig,
+    inputs={"source": [source]},
+    work_dir=work_dir,
+)
+prediction = run_operation(
+    Predict,
+    inputs={"config": configured.artifacts["config"]},
+    config_references={
+        ("config", 0): configured.referenced_artifacts("config", index=0),
+    },
+    work_dir=work_dir,
+)
+```
+
+This fragment assumes one returned configuration and a caller-owned `work_dir`.
+The accessor selects that exact output's direct references. Missing support raises;
+it does not silently become an empty mapping. Support is excluded from result
+serialization and does not publish a child graph. The next call still validates
+its supplied references; it does not infer associations or historical producers.
+
+### Use an executor for an owned lifetime
+
+`Executor` retains sequential-call context and cleans up its own scratch files.
+The following example continues with `ScaleData` defined above. Keep the executor
+open while using its output files:
+
+```python
+from artisan.execution import Executor
+
+source = CSVArtifact.draft(
+    content=b"id,value\n1,10\n2,20\n", original_name="test.csv"
+).finalize()
+with Executor() as executor:
+    artifact_result = executor.run(
+        ScaleData,
+        inputs={"dataset": [source, source]},
+        params={"factor": 3.0},
+    )
+    assert artifact_result.success
+    assert [edge.source_input_index for edge in artifact_result.lineage["dataset"]] == [
+        0,
+        1,
+    ]
+    assert len(artifact_result.artifacts["dataset"]) == 2
+    assert all(
+        artifact.content == b"id,value\n1,30.0\n2,60.0\n"
+        for artifact in artifact_result.artifacts["dataset"]
+    )
+```
+
+---
+
+## Select calls through run configuration
 
 Use `CalledOperation` to bind a callback key to a creator class and fixed
 parameters before submitting the parent step. Supply the same selection to
@@ -1235,68 +1300,12 @@ To [replay](debugging-executions.md) a parent execution, supply its configured
 creator classes alongside any static composite children. Artisan restores the
 recorded keys and fixed settings.
 
-### Supply declared supporting artifacts
+---
 
-A direct call cannot query a store for missing dependencies. Operations that request
-associations accept `associations={("role", index, "artifact_type"): [artifact]}`.
-Indices refer to the original supplied input streams before batching. An empty
-sequence is explicitly known-empty; omitting required membership is an error.
+## Verify
 
-Results keep any required generated referents in runtime support, so a composite
-need not add public outputs just to keep those referents alive. For your own
-`MakeConfig` and `Predict` definitions, the handoff pattern is:
-
-```python
-configured = run_operation(
-    MakeConfig,
-    inputs={"source": [source]},
-    work_dir=work_dir,
-)
-prediction = run_operation(
-    Predict,
-    inputs={"config": configured.artifacts["config"]},
-    config_references={
-        ("config", 0): configured.referenced_artifacts("config", index=0),
-    },
-    work_dir=work_dir,
-)
-```
-
-This fragment assumes one returned configuration and a caller-owned `work_dir`.
-The accessor selects that exact output's direct references. Missing support raises;
-it does not silently become an empty mapping. Support is excluded from result
-serialization and does not publish a child graph. The next call still validates
-its supplied references; it does not infer associations or historical producers.
-
-### Use an executor for an owned lifetime
-
-`Executor` retains sequential-call context and cleans up its own scratch files.
-The following example continues with `ScaleData` defined above. Keep the executor
-open while using its output files:
-
-```python
-from artisan.execution import Executor
-
-source = CSVArtifact.draft(
-    content=b"id,value\n1,10\n2,20\n", original_name="test.csv"
-).finalize()
-with Executor() as executor:
-    artifact_result = executor.run(
-        ScaleData,
-        inputs={"dataset": [source, source]},
-        params={"factor": 3.0},
-    )
-    assert artifact_result.success
-    assert [edge.source_input_index for edge in artifact_result.lineage["dataset"]] == [
-        0,
-        1,
-    ]
-    assert len(artifact_result.artifacts["dataset"]) == 2
-    assert all(
-        artifact.content == b"id,value\n1,30.0\n2,60.0\n"
-        for artifact in artifact_result.artifacts["dataset"]
-    )
-```
+Use `run_operation` or `Executor` from [Call without a pipeline](#call-operation-directly)
+for quick local verification without a store.
 
 For a persisted integration test, install `ScaleData` in an application module
 such as `example_ops.creators`. Run it with a temporary store:

@@ -1,6 +1,6 @@
 # How-to Guides
 
-Build operations, configure pipelines, and work with results.
+Build operations, run them directly or in tracked pipelines, configure compute and storage, and work with results.
 
 ## Operations
 
@@ -13,8 +13,14 @@ Build operations, configure pipelines, and work with results.
 - [Creating Artifact Types](creating-artifact-types.md) -- Define custom
   artifact types for your domain
 
-## Pipelines
+## Running Operations and Pipelines
 
+- [Call an Operation Without a Pipeline](writing-creator-operations.md#call-operation-directly) --
+  Run creators or static composites directly in Python with `run_operation` or
+  `Executor`
+- [Select Calls Through Run Configuration](writing-creator-operations.md#select-calls-through-run-configuration) --
+  Run data-dependent or adaptive creator calls under one outer step with
+  `CalledOperation`
 - [Building a Pipeline](building-a-pipeline.md) -- Create, wire, and execute
   a pipeline
 
@@ -52,5 +58,5 @@ Build operations, configure pipelines, and work with results.
 ## Cross-references
 
 - [Concepts](../concepts/index.md) -- Understand the design decisions behind the tasks in these guides
-- [Reference](../reference/index.md) -- Public entry points, source contracts, and terminology
+- [Reference](../reference/index.md) -- Positioning, comparison to alternatives, public APIs, and terminology
 - [Tutorials](../tutorials/index.md) -- Hands-on walkthroughs that introduce the framework interactively

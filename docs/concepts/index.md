@@ -1,8 +1,9 @@
 # Concepts
 
-Start with [Architecture Overview](architecture-overview.md) to understand how
-Artisan runs operations and stores results. The pages below explain each
-component's behavior and limits.
+Start with [Design Principles](design-principles.md) to see how teams share
+methods and use the history of individual results in later analyses.
+For an overview of how the framework runs operations and stores results, see
+[Architecture Overview](architecture-overview.md).
 
 ## System architecture
 
@@ -22,18 +23,14 @@ component's behavior and limits.
 - [Provenance System](provenance-system.md) -- Dual provenance: execution
   and artifact lineage tracking
 - [Execution Flow](execution-flow.md) -- Dispatch, execute, commit lifecycle
+- [Error Handling](error-handling.md) -- Failure policies, diagnostics, and
+  output availability
 - [Storage and Delta Lake](storage-and-delta-lake.md) -- Why Delta Lake for
   artifact persistence
 
-## Design rationale
-
-- [Design Principles](design-principles.md) -- Motivating goals and the
-  design decisions behind the framework
-- [Error Handling](error-handling.md) -- Failure policies, diagnostics, and
-  output availability
-
 ## Cross-references
 
+- [Positioning and Design Approach](../reference/positioning.md) -- Design tradeoffs, execution levels, coding-agent workflows, and current boundaries
 - [Tutorials](../tutorials/index.md) -- Hands-on walkthroughs that demonstrate these concepts in practice
 - [How-to Guides](../how-to-guides/index.md) -- Task-oriented instructions that apply these concepts
 - [Python API](../reference/python-api.md) -- Public entry points and links to source definitions and docstrings

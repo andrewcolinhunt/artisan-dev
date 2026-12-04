@@ -1,148 +1,64 @@
 # Design Principles
 
-Artisan separates computation, declared lineage, and persistence so you can
-inspect what ran and reuse accepted results. These boundaries also define what
-operation authors and pipeline owners must provide.
+Artisan grew out of computational protein design. Getting a tool to work
+reliably took substantial effort, and researchers wanted to use what they had
+learned in other studies. They also needed to make decisions about earlier
+inputs using results produced several steps later. The aim is for each
+investigation to contribute both methods and evidence that other researchers
+and coding agents can use.
 
-## Content is identity
+> Research teams should be free to define the concepts they work with and choose their methods. The framework should make those methods easy to combine and run. Each run should preserve enough context for someone else to understand what happened, reproduce it, and build on it.
 
-An artifact ID hashes its registered type, canonical content, and semantic
-metadata. Changing a name or semantic metadata creates a new identity even when
-the bytes stay the same. Moving verified external bytes to another location
-does not change identity.
+(shared-definitions-and-reusable-methods)=
+## Shared definitions and reusable methods
 
-Drafts remain mutable while an operation builds them. Finalization validates the
-content and descriptors, assigns the ID, and protects durable fields. To change
-an artifact, create another draft. Identical typed semantic artifacts share a
-stored content row, while executions remain separate historical events.
+A team might define a measurement as a value with units, a reference to the
+sample, and the conditions under which it was taken. With that agreement, one
+researcher can write a tool that produces measurements and another can write a
+tool that compares them. Both use the same definition, even if they choose
+different ways to analyze the data.
 
-Cache keys identify a declared invocation: the operation and behavior version,
-parameters, effective configuration, and typed input occurrences. Input roles,
-positions, grouping, and duplicates all matter. A key match makes work eligible
-for reuse; cache policy and the prior result still determine whether it is used.
+In Artisan, a package for a research field supplies those definitions. A tool
+author uses them to specify what an *operation* accepts and produces. The
+operation prepares inputs, runs the tool, and interprets its results. Its tests
+stay with the integration, so another researcher can use the method without
+having to learn the tool’s file conventions or write another parser.
+See [Operations Model](operations-model.md).
 
-Operation authors must increment `version` when code or dependency changes can
-change results for the same declared invocation. Operations that read mutable
-external state must set `cacheable=False`. Artifact hashing does not make
-undeclared inputs or nondeterministic computations reproducible.
+Researchers can reuse one operation from a colleague’s study or package several
+together as a composite. Because Artisan separates running an operation from
+persisting a pipeline step, the same integration works at three levels:
+directly in Python with `run_operation` or `Executor` without opening a store,
+inside a bounded composite or configured `CalledOperation` loop under one
+persistence boundary, or in a tracked `PipelineManager` run with durable
+storage, caching, and remote execution. See
+[Composites and Composition](composites-and-composition.md).
 
-See [Artifacts and Content Addressing](artifacts-and-content-addressing.md) and
-[cache policy](../how-to-guides/configuring-execution.md#set-cache-policy).
+(using-results-in-later-work)=
+## Using results in later work
 
-## Operations declare exact parents
+Suppose a researcher transforms a collection of samples and scores the
+transformed results. They want to select the **original samples** for
+follow-up. Knowing that a tool read twenty samples and returned twenty scores
+still leaves open which score belongs to which original sample.
 
-Execution provenance records which artifacts an execution consumed and produced.
-Artifact provenance records the exact parents of each new output. A batch that
-consumes A and B and produces C and D does not reveal whether C came from A,
-B, or both. The operation supplies that relationship explicitly.
+As the analysis runs, Artisan records each operation’s inputs, settings, and
+outputs. The operation declares which inputs contributed to each individual
+result. A later step can follow those relationships from the scores back
+through the transformations to select the original samples. Months later, a
+colleague can query a read-only S3 store or an
+[exported publication store](../how-to-guides/exporting-publication-stores.md)
+with a different selection criterion, or open a stored archive for a later
+non-concurrent run to evaluate an intermediate result without rerunning the
+original analysis. Only one pipeline controller may mutate a store at a time.
+See [Provenance System](provenance-system.md) and
+[Inspect Pipeline Results and Provenance](../how-to-guides/inspecting-provenance.md).
 
-Artisan validates declared parents before accepting outputs. It does not infer
-missing parents from names, config references, or dispatch positions.
+The computational record shows which samples were selected. The researcher
+supplies the reason for the choice, such as why a particular score justified
+excluding a sample. The longer-term aim is to connect predictions, physical
+experiments, and model updates so that someone examining an update can trace
+it back to the observations and predictions that informed it.
 
-Several jointly necessary parents form one derivation group. Input pairing
-groups work for dispatch and caching separately; it does not supply lineage.
-
-The framework can verify that a declared parent belongs to the allowed input
-role. It cannot determine whether that parent is scientifically correct. Test
-that relationship in the operation's tests.
-
-See [Provenance System](provenance-system.md).
-
-(creator-operations-are-pure-computation)=
-## Creators separate computation from coordination
-
-A creator's preprocess phase adapts artifacts to prepared inputs. Execute runs
-the computation. Postprocess constructs draft artifacts and declares their
-parents. The framework owns dispatch, working directories, staging, and commits.
-
-This separation lets you test each phase directly. It does not make arbitrary
-Python code side-effect-free: creators can read files and invoke external tools.
-Keep undeclared external state out of cacheable operations, and use managed
-command execution when Artisan needs to own command cancellation.
-
-Curators receive an `ArtifactStore` because filtering, merging, and ingestion
-need collection queries. The selected step runner places the curator worker.
-Curators return result objects, and the orchestrator owns their commits.
-
-Pipeline code chooses runner instances and per-step placement. Operations
-provide provider-neutral resource and batching defaults. Composites run
-reusable creator wiring within one persistence boundary.
-
-See [Operations Model](operations-model.md) and
-[Configure Execution](../how-to-guides/configuring-execution.md).
-
-(scale-is-transparent)=
-## Runners share the execution contract
-
-The local runner, Modal runner, and external providers dispatch execution units and
-return ordered results through the same public runner contract. Operation
-phases, lineage validation, and logical commits remain framework responsibilities.
-
-Providers still differ in scheduling, filesystem access, credentials, and
-cancellation evidence. Install the application and required tools in each
-execution environment. A local success does not by itself qualify a remote
-provider or container image.
-
-The shared execution path has overhead: working directories, input verification,
-and staged files can dominate short computations. Batching amortizes that work
-across several artifacts.
-
-See [Execution Flow](execution-flow.md) and
-[Architecture Overview](architecture-overview.md#the-orchestrator-worker-split).
-
-(shared-state-is-never-mutated-concurrently)=
-## One writer coordinates shared state
-
-Workers write isolated staging files. One orchestrator or repair process at a
-time writes a store. Each logical commit has an immutable plan, a fixed order
-of table effects, and a completion marker published last. Supported readers
-expose the result only after that completion boundary.
-
-This coordinates visibility across Delta tables; it does not turn several
-physical table writes into one Delta transaction. Raw table reads can expose
-partial effects. A crash may leave an exact plan available for retry or a sealed
-execution available for recovery after verification.
-
-Accepted outputs remain durable independently of later work. Cancellation
-prevents unfinished work from being published as successful output, while a
-result committed before cancellation remains available. Recovering execution
-files does not silently replace a run's latest failed or unfinished attempt
-with an earlier success.
-
-See [Storage and Delta Lake](storage-and-delta-lake.md#the-staging-commit-pattern),
-[Error Handling](error-handling.md), and
-[run selection](../how-to-guides/inspecting-provenance.md#select-the-run-you-want-to-inspect).
-
-(layers-depend-downward-only)=
-## Keep public boundaries small
-
-Use public package imports for application code. Schemas define data contracts,
-operations define computation, storage supplies supported readers, execution
-runs workers, and orchestration sequences steps. Internal modules can change
-without becoming an application compatibility contract.
-
-Custom artifact types and operations live in their application package. Trusted
-application loading imports their definitions before workers or readers need
-them. The framework remains domain-agnostic; registering a domain type does not
-require adding domain logic to core.
-
-See [Python API](../reference/python-api.md) and
-[application loading](../how-to-guides/configuring-execution.md#load-application-definitions-in-every-process).
-
-## Fail fast, fail loud
-
-Artisan checks operation declarations when their classes are defined, validates
-call shape before accepting a step attempt, and validates stored input content
-before cache lookup or dispatch. These checks catch different errors at the
-point where the relevant evidence becomes available.
-
-For example, class validation checks parent-role contracts; runtime validation
-checks the actual parent IDs and output indices, which are not yet known when
-the class is defined.
-
-An accepted attempt that fails records the available error and phase context.
-The failure policy determines whether successful sibling units supply outputs
-when another unit fails. If Artisan cannot confirm that the worker and its
-commands stopped, it records the cleanup outcome as `unknown`.
-
-See [Error Handling](error-handling.md).
+See [Positioning and Design Approach](../reference/positioning.md) for the
+design tradeoffs, coding-agent workflows, and current boundaries.

@@ -38,10 +38,15 @@ grouping inside the composite.
    outputs may be explicitly empty.
 
 References contain wiring, not artifact values or futures. Loops and conditions
-may depend on parameters, but not on future output contents. Keep composition
-deterministic and free of provisioning, command execution, and filesystem I/O.
-Do not attach child runner, cache, retry, batching, or persistence settings.
-Base scientific wiring on `Params`, not on execution-default fields.
+may depend on parameters, but not on future output contents. For a
+data-dependent or adaptive loop under one outer boundary, write a creator with
+`CalledOperation` and configured `run_operation` calls instead (see
+`operation-write` and
+[configured creator calls](../../docs/how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration)).
+Keep composition deterministic and free of provisioning, command execution, and
+filesystem I/O. Do not attach child runner, cache, retry, batching, or
+persistence settings. Base scientific wiring on `Params`, not on
+execution-default fields.
 
 ## Select what survives
 
@@ -80,11 +85,14 @@ operation. The reference identifies its exact source attempt and store. A saved
 result selected with `pipeline.get_step(step_number, pipeline_run_id=...)` uses
 the same interface; cross-run inputs require the same authoritative store.
 
-For local authoring checks, use `Executor` from `artisan.execution` as a
-context manager and call `executor.run(Definition, inputs=..., params=...)`.
-Inputs are finalized artifacts with local carriers. The executor retains temporary
-artifacts across sequential calls and performs no store writes or provisioning.
-See [Prepare Execute Environments](../../docs/how-to-guides/execute-environments.md)
+For direct calls or local authoring checks without a store, call
+`run_operation(Definition, inputs=..., params=...)` or use `Executor` from
+`artisan.execution` as a context manager with
+`executor.run(Definition, inputs=..., params=...)`. Inputs are finalized
+artifacts with local carriers. `Executor` retains temporary artifacts across
+sequential calls, and neither entry point writes to a store or provisions
+software. See
+[Prepare Execute Environments](../../docs/how-to-guides/execute-environments.md)
 when a child needs prepared software.
 
 Verify the requested behavior with a small real invocation: selected output roles,

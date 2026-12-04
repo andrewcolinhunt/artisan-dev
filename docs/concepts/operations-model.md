@@ -1,12 +1,19 @@
 # Operations Model
 
-An operation declares its inputs, outputs, and configuration, then implements
-the work. Artisan delivers inputs, dispatches workers, validates output lineage,
-and records results.
+An operation declares its inputs, outputs, configuration, and lineage rules,
+then implements the work. It keeps a tool's input preparation, computation, and
+output handling in one reusable integration.
 
-An operation keeps a tool's input preparation, computation, and output handling
-together. Test that integration independently, then reuse it in pipelines or
-[composites](composites-and-composition.md).
+A creator operation runs through the same lifecycle at three levels of overhead:
+
+- **Directly in Python** with [`run_operation`](../how-to-guides/writing-creator-operations.md#call-operation-directly)
+  or `Executor`, returning finalized outputs and validated lineage in memory
+  without opening a store.
+- **Inside a bounded composition** via a static [`CompositeDefinition`](composites-and-composition.md)
+  or a configured [`CalledOperation`](../how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration)
+  loop, sharing one worker, cache, and persistence boundary.
+- **As a tracked pipeline step** via `PipelineManager`, adding input admission,
+  caching, batching, remote dispatch, and Delta Lake commits.
 
 ---
 
@@ -22,6 +29,7 @@ queries. They use different lifecycles and input delivery:
 | Lifecycle | `preprocess` → `execute_function` / `execute_command` → `postprocess` | `execute_curator` |
 | Sandboxing | Isolated directories per phase | Isolated process without creator phase directories |
 | Input delivery | Artifact models, optionally hydrated and materialized | DataFrames of artifact IDs |
+| Where it runs | Direct Python (`run_operation`/`Executor`), composites/`CalledOperation`, or pipeline workers | Top-level pipeline workers (store-bound) |
 | Worker dispatch | Built-in local runner or external provider | Built-in local runner or external provider |
 | Return type | `ArtifactResult` (from postprocess) | `ArtifactResult`, `ArtifactStreamResult`, or `PassthroughResult` |
 
@@ -64,11 +72,17 @@ or return values for postprocess. Artisan collects those return values in
 [Implement postprocess](../how-to-guides/writing-creator-operations.md#implement-postprocess).
 
 Operations that invoke a command implement `execute_command`, returning an argv
-for a managed subprocess. Both function and command operations can run in local
-or remote workers. See [Command operations and tool environments](#command-operations-and-tool-environments).
+for a managed subprocess. Both function and command operations run directly in
+Python (`run_operation` or `Executor`), inside compositions, or in local and
+remote pipeline workers. In direct calls, native Python operations run in the
+calling process without opening a store, while command operations still spawn a
+managed subprocess per invocation in their prepared tool environment. See
+[Command operations and tool environments](#command-operations-and-tool-environments).
 
-You can test the method directly with an `ExecuteInput`. Such a test exercises
-the computation; a pipeline test also checks dispatch and artifact handling.
+You can also call `execute_function` directly with an `ExecuteInput` in a unit
+test to exercise only the computation, use `run_operation` or `Executor` to run
+the full preprocess-execute-postprocess lifecycle and lineage validation in
+memory, or run a pipeline step to test dispatch and persistence.
 
 ### Postprocess: construct
 
@@ -87,10 +101,15 @@ artifacts have no parents.
 
 ### Why this design matters
 
+(creator-operations-are-pure-computation)=
 You can test each phase independently and inspect its files in the matching
 `preprocess/`, `execute/`, or `postprocess/` directory. External tools work with
 ordinary files; preprocess and postprocess handle their integration with
 artifacts and lineage.
+
+Creator code can read files and start processes. Use a managed command when
+Artisan needs to cancel the process, and account for external inputs when
+deciding whether the operation is [cacheable](#cacheability).
 
 (command-operations-and-tool-environments)=
 ### Command operations and tool environments
@@ -270,6 +289,7 @@ Operations use two distinct configuration patterns: infrastructure
 configuration through built-in fields, and algorithm configuration through a
 nested `Params` class.
 
+(cacheability)=
 ### Cacheability
 
 An operation's `cacheable` class declaration says whether its declared inputs
@@ -375,10 +395,16 @@ pair them.
 
 ## Operations in the bigger picture
 
-Creators adapt inputs, compute, and construct outputs. Curators also use the
-store for collection queries. The framework owns dispatch, input preparation,
-cache selection, result validation, and commits. Pipeline code chooses runner
-instances and per-step execution overrides.
+Creators adapt inputs, compute, and construct outputs. They run directly in
+Python (`run_operation` or `Executor`) with no store, inside bounded
+compositions (`CompositeDefinition` or `CalledOperation`) under one persistence
+boundary, or as tracked pipeline steps (`PipelineManager`). Curators run as
+top-level pipeline steps with an admitted store view for collection queries.
+
+In direct calls, Artisan runs the creator lifecycle, finalizes artifacts, and
+validates declared lineage in memory. In tracked pipelines, the framework also
+owns input admission, cache selection, worker dispatch, and Delta Lake commits,
+while pipeline code chooses runner instances and per-step overrides.
 
 ---
 
@@ -396,5 +422,5 @@ instances and per-step execution overrides.
   dispatch-execute-commit pipeline
 - [Provenance System](provenance-system.md) — How declarations constrain
   lineage tracking
-- [Design Principles](design-principles.md) — Rationale for separating computation and coordination
-  and the layered architecture
+- [Shared definitions and reusable methods](design-principles.md#shared-definitions-and-reusable-methods)
+  — Why an integration can serve several studies

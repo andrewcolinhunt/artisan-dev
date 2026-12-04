@@ -200,7 +200,8 @@ duplicate exact declarations. Two different parents in one role are valid.
 Completeness validation requires every derived output occurrence to have a
 parent from every listed role except those in `optional_parent_roles`. Roots
 must have no mappings. These checks run before recording success or staging
-artifact edges and do not consider filenames.
+artifact edges. Filenames, references embedded in configuration, and the order
+in which inputs were paired for dispatch do not establish parentage.
 
 Structural validation cannot decide whether the author selected the scientifically
 correct parents. That responsibility belongs to the operation and its tests.

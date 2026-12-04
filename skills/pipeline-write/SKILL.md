@@ -127,5 +127,6 @@ Validate a small representative path before scaling: expected status, output
 roles/cardinality, required lineage, asynchronous wiring, and closure. Use public
 inspection readers for accepted results. Distinguish local/source tests from
 installed or remote provider qualification, and report external dependencies that
-were not exercised. For temporary-only creator experimentation, use
-`Executor.run` instead of fabricating a store or pipeline receipt.
+were not exercised. For unpersisted direct execution or fast exploratory loops,
+use `run_operation` or `Executor.run` instead of fabricating a store or pipeline
+receipt.

@@ -145,8 +145,13 @@ zero pairing groups skips that step without stopping the pipeline.
 
 ## Validation errors: fail before work begins
 
-Some errors are caught before any execution starts. When you call `run()` or
-`submit()`, the pipeline manager validates your inputs immediately:
+Artisan checks an operation’s declarations when its class is defined. For
+example, it can check the allowed parent roles then. Checking which specific
+parents an output declares requires the inputs and results of an execution.
+See [lineage validation](provenance-system.md#lineage-validation).
+
+When you call `run()` or `submit()`, the pipeline manager validates your inputs
+immediately:
 
 - Unrecognized parameter keys
 - Unrecognized resource, batching, or tool configuration keys
@@ -158,8 +163,9 @@ Invalid parameter values also raise before a pending step is recorded. You can
 construct the operation's `Params` directly to validate those values separately.
 
 Checks that read stored inputs, such as identity, content, external locations,
-and input pairing, also happen during preparation after acceptance. Their
-failures become failed attempts. An empty stream does not bypass its declared
+and input pairing, happen during preparation after acceptance and before cache
+lookup or dispatch. Failures at this point become failed attempts.
+An empty stream does not bypass its declared
 role/type checks or the validation of its source. See
 [Python API](../reference/python-api.md) for each entry point's documented exceptions.
 

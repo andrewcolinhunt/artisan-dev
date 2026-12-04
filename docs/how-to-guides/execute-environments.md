@@ -60,7 +60,10 @@ runner.prepare(Align)
 ```
 
 Then pass `step_runner=runner` to your pipeline submission, or use
-`PipelineManager.create(..., default_step_runner=runner)`.
+`PipelineManager.create(..., default_step_runner=runner)`. Once prepared
+locally, you can also invoke command operations directly with `run_operation` or
+`Executor` without opening a pipeline; see
+[Call without a pipeline](writing-creator-operations.md#call-operation-directly).
 
 `prepare` installs or builds missing software. It prepares each distinct command
 environment in a composite once and reuses existing compatible targets. If
