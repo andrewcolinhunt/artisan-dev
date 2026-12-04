@@ -129,6 +129,10 @@ class PreparedContainerCommandEnvironment:
             "TMPDIR": str(self.scratch / "tmp"),
             **self.env,
         }
+        docker_uid = os.getuid() if isinstance(self.runtime, DockerRuntime) else None
+        if docker_uid is not None:
+            # The image might have no passwd entry for this numeric Docker user.
+            values.setdefault("USER", f"uid-{docker_uid}")
         devices = self.runtime.gpu_devices
         if devices is not None:
             values["CUDA_VISIBLE_DEVICES"] = (
@@ -159,7 +163,7 @@ class PreparedContainerCommandEnvironment:
             *resolved,
         ]
         mounts = self._mounts(working)
-        if isinstance(self.runtime, DockerRuntime):
+        if docker_uid is not None:
             assert isinstance(self.target, PreparedOCIEnvironment)
             payload = [
                 "--pull=never",
@@ -167,7 +171,7 @@ class PreparedContainerCommandEnvironment:
                 "--network=none",
                 "--init",
                 "--user",
-                f"{os.getuid()}:{os.getgid()}",
+                f"{docker_uid}:{os.getgid()}",
                 "--workdir",
                 str(working),
                 "--entrypoint",
