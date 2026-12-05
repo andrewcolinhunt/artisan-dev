@@ -8,7 +8,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, cast
 from uuid import uuid4
 
 from artisan.execution import CalledOperation
@@ -321,7 +321,7 @@ class ModalRunner:
             raise TypeError(message)
         validate_dispatch(dispatch, software)
         for item in admitted:
-            if not isinstance(item, AdmittedAssignment):
+            if not isinstance(cast(object, item), AdmittedAssignment):
                 message = "Modal launch requires an admitted assignment for every unit"
                 raise TypeError(message)
             if (
