@@ -70,14 +70,12 @@ artisan execution replay EXECUTION_RUN_ID \
 
 Use repeatable `--definition MODULE:CLASS` for composite children and configured
 creators. Use `--load-module MODULE` for trusted registrations. `--debug-root`
-chooses the parent for fresh local working files. `--staging-root` must use the
-source store's configured protocol. Use `--files-root` for the source store's
-managed artifact files. Nonlocal stores require it explicitly.
+chooses the parent for fresh local working files. Use `--files-root` when the
+source store's managed artifact files live outside the default sibling `files`
+directory.
 
-Use `--storage-config path/to/storage.json` for an explicit `StorageConfig` JSON
-file. The Python API accepts `storage=StorageConfig(...)`. Credentials remain
-caller-supplied runtime configuration. Diagnostic destinations must not overlap
-the store or an existing source sandbox.
+Diagnostic destinations must not overlap the store or an existing source
+sandbox.
 
 ## Supply omitted configuration explicitly
 
@@ -172,9 +170,8 @@ back to a committed curator's embedded worker log when available. Use persisted
 lifecycle and execution records to determine the outcome. Log delivery is best
 effort and does not change recovery eligibility.
 
-For cloud stores, pass `files_root`, `fs=storage.filesystem()`, and
-`storage_options=storage.delta_storage_options()` to this reader and to
-`inspect_commands`. Use the same `StorageConfig` as the pipeline.
+If the store uses a custom managed files location, pass `files_root` to this
+reader and to `inspect_commands`.
 
 ## Inspect commands from an execution
 

@@ -155,11 +155,6 @@ class ModalSoftware:
         self._verify_provider()
         self.local.verify(plan)
 
-    def verify_worker(self) -> None:
-        """Verify a curator worker without inventing a scientific plan."""
-        self._verify_provider()
-        self.local.verify_worker()
-
     def create_adapter(
         self,
         assignment: Assignment,

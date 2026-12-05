@@ -125,7 +125,7 @@ def test_inert_call_uses_shared_owner_and_never_exposes_unknown_success(
 def test_nested_native_calls_reject_before_allocating_an_independent_owner(
     inert: InertWorkerCall, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
-    from artisan.execution.assignment_transport import AssignmentDispatch
+    from artisan.execution.assignment_transport import CuratorDispatch
     from artisan.execution.curator_worker import (
         AdmittedCurator,
         LocalCuratorHandle,
@@ -155,7 +155,7 @@ def test_nested_native_calls_reject_before_allocating_an_independent_owner(
                 Merge(),
                 CuratorReplyContext.model_validate_json(inert.reply_context).admission,
             )
-            dispatch = AssignmentDispatch(
+            dispatch = CuratorDispatch(
                 str(tmp_path / "delta"),
                 str(tmp_path / "files"),
                 str(tmp_path / "staging"),

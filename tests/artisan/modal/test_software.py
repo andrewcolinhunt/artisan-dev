@@ -11,7 +11,12 @@ import pytest
 from artisan.modal import software
 from artisan.modal.bindings import PIXI, ModalFunctionRuntime, PreparedModalImage
 from artisan.modal.software import ModalSoftware
-from artisan.orchestration.runner_api import Environment, PreparedLocalBindings
+from artisan.operations.examples.data_transformer import DataTransformer
+from artisan.orchestration.runner_api import (
+    Environment,
+    PreparedLocalBindings,
+    compile_definition,
+)
 
 
 def binding(image: PreparedModalImage) -> ModalSoftware:
@@ -34,12 +39,13 @@ def binding(image: PreparedModalImage) -> ModalSoftware:
     return ModalSoftware(image, local, function)
 
 
-def test_worker_verification_measures_provider_before_trusted_local_science(
+def test_verification_measures_provider_before_trusted_local_science(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     image, _, _ = prepared
     selected = binding(image)
+    plan = compile_definition(DataTransformer)
     seen = []
     monkeypatch.setattr(
         software, "verify_modal_runtime", lambda value: seen.append(value)
@@ -48,9 +54,10 @@ def test_worker_verification_measures_provider_before_trusted_local_science(
         software, "verify_modal_function", lambda value: seen.append(value)
     )
     monkeypatch.setattr(
-        PreparedLocalBindings, "verify_worker", lambda self: seen.append(self)
+        PreparedLocalBindings, "verify", lambda self, _plan: seen.append(self)
     )
-    selected.verify_worker()
+    assert not hasattr(selected, "verify_worker")
+    selected.verify(plan)
     assert seen == [
         image.startup.runtime,
         selected.function,
@@ -71,6 +78,7 @@ def test_actual_provider_mismatch_cannot_be_hidden_by_controller_digest(
 ) -> None:
     image, _, _ = prepared
     selected = binding(image)
+    plan = compile_definition(DataTransformer)
     expected = selected.software_digest
     monkeypatch.setattr(software, "verify_modal_runtime", Mock())
     monkeypatch.setattr(
@@ -79,10 +87,10 @@ def test_actual_provider_mismatch_cannot_be_hidden_by_controller_digest(
         Mock(side_effect=ValueError("actual image differs")),
     )
     entered = Mock()
-    monkeypatch.setattr(PreparedLocalBindings, "verify_worker", entered)
+    monkeypatch.setattr(PreparedLocalBindings, "verify", entered)
     assert selected.software_digest == expected
     with pytest.raises(ValueError, match="actual image differs"):
-        selected.verify_worker()
+        selected.verify(plan)
     entered.assert_not_called()
 
 

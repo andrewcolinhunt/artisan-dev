@@ -10,7 +10,6 @@ from unittest.mock import patch
 
 import pytest
 from fixtures.retained_results import RetainedCase
-from fsspec import AbstractFileSystem
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.errors import StoreIntegrityError
@@ -35,7 +34,6 @@ from artisan.schemas.execution.external_access import (
     ExternalAccessMount,
     ExternalAccessRecord,
 )
-from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import BoundaryProjection
 from artisan.storage.core.store_format import initialize_retained_store
@@ -385,40 +383,3 @@ def test_external_access_mount_requires_literal_readonly(
             ExternalAccessMount.model_validate_json(json.dumps(data))
         else:
             ExternalAccessMount.model_validate(data)
-
-
-def test_external_admission_roundtrips_shared_s3_without_payload_access(
-    tmp_path: Path,
-    s3_fs: tuple[AbstractFileSystem, StorageConfig, str],
-) -> None:
-    fs, _, prefix = s3_fs
-    case = _case(tmp_path)
-    delta_root, files_root = f"{prefix}/store", f"{prefix}/managed"
-    initialize_retained_store(delta_root, fs)
-    with patch(
-        "artisan.storage.io.admission.open_external",
-        side_effect=AssertionError("External payload was opened"),
-    ):
-        reference = publish_admission(
-            case.attempt,
-            case.recipe,
-            case.boundary,
-            case.artifacts,
-            step_number=1,
-            delta_root=delta_root,
-            files_root=files_root,
-            fs=fs,
-            external_access=case.access,
-        )
-        with capture_admission(
-            reference, delta_root=delta_root, files_root=files_root, fs=fs
-        ) as captured:
-            assert isinstance(captured.record, AdmissionRecordWithAccess)
-            assert captured.external_access == case.access
-            assert captured.record.carriers == captured.record.external_bindings == ()
-            assert (
-                next(iter(captured.artifacts.values())).to_row()
-                == case.artifact.to_row()
-            )
-    assert not fs.exists(files_root)
-    assert not case.access.bindings[0].prepared.root.exists()

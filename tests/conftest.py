@@ -2,12 +2,8 @@
 
 from __future__ import annotations
 
-import contextlib
-import logging
 import os
 import socket
-import sys
-import uuid
 from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
@@ -32,40 +28,11 @@ rootutils.setup_root(
 )
 
 
-# s3fs can leave wakeup sockets for collection after pytest restores its warning hooks.
-_original_unraisablehook = sys.unraisablehook
-
-
-def _quiet_socket_resourcewarning_hook(args):
-    if args.exc_type is ResourceWarning and isinstance(args.object, socket.socket):
-        return
-    _original_unraisablehook(args)
-
-
-sys.unraisablehook = _quiet_socket_resourcewarning_hook
-
-
-# MinIO RELEASE.2025-04-22T22-12-26Z, built from unmodified commit
-# 0d7408fc9969caf07de6a8c3a84f9fbb10a6739e for linux/amd64 and linux/arm64.
-# Build recipe: https://github.com/coollabsio/minio
-_MINIO_IMAGE = (
-    "ghcr.io/coollabsio/minio@"
-    "sha256:a4938f37f1be1841b8e7b627ad0207b265345fd0d063e42d7410c78af0e63e68"
-)
-
 _DOCKER_SOCKET_CANDIDATES: tuple[str, ...] = (
     os.path.expanduser("~/.docker/run/docker.sock"),
     "/var/run/docker.sock",
     os.path.expanduser("~/.colima/default/docker.sock"),
     os.path.expanduser("~/.orbstack/run/docker.sock"),
-)
-
-_MINIO_SKIP_REASON: dict[str, str] = {}
-
-_MINIO_HOWTO = (
-    "Start Docker (or Docker Desktop / OrbStack / Colima), or set "
-    "ARTISAN_S3_ENDPOINT to an available test S3 service with "
-    "ARTISAN_S3_ACCESS_KEY and ARTISAN_S3_SECRET_KEY."
 )
 
 
@@ -92,43 +59,12 @@ def _probe_docker_socket() -> str | None:
     return None
 
 
-def _detect_minio_unavailable() -> str | None:
-    """Return a skip reason if MinIO can't be brought up locally, else None.
-
-    Classifies the failure mode so the user knows what to fix:
-    testcontainers missing, Docker daemon unreachable, or the MinIO
-    container itself failing to come up.
-    """
-    try:
-        import testcontainers.minio  # noqa: F401
-    except ImportError as exc:
-        return (
-            f"testcontainers package not installed ({exc.name}). "
-            f"Install dev deps (`pixi install -e dev`), or set "
-            f"ARTISAN_S3_ENDPOINT to a long-lived MinIO/S3 instance."
-        )
-
-    docker_host = os.environ.get("DOCKER_HOST", "")
-    if docker_host and not docker_host.startswith("unix://"):
-        return None
-
-    if _probe_docker_socket() is None:
-        tried = ", ".join(_DOCKER_SOCKET_CANDIDATES)
-        return f"No Docker daemon detected (probed {tried}). {_MINIO_HOWTO}"
-    return None
-
-
 def pytest_addoption(parser: pytest.Parser) -> None:
     """Allow release checks to require external test resources."""
     parser.addoption(
         "--require-docker",
         action="store_true",
         help="Require a local Docker engine and prepare its test image before collection.",
-    )
-    parser.addoption(
-        "--require-s3",
-        action="store_true",
-        help="Fail S3 fixture setup instead of skipping when MinIO is unavailable.",
     )
 
 
@@ -182,150 +118,15 @@ def docker_image(pytestconfig: pytest.Config, monkeypatch: pytest.MonkeyPatch) -
     return runtime.image_id
 
 
-def _minio_unavailable(config: pytest.Config, reason: str) -> None:
-    """Fail required S3 checks, or retain an actionable optional skip reason."""
-    if config.getoption("--require-s3"):
-        pytest.fail(f"S3 tests are required: {reason}", pytrace=False)
-    _MINIO_SKIP_REASON["reason"] = reason
-    logging.getLogger(__name__).warning(reason)
-
-
-@pytest.fixture
-def minio_image(pytestconfig: pytest.Config) -> str:
-    """Return the canonical pin for tests that require an additional endpoint."""
-    reason = _detect_minio_unavailable()
-    if reason is not None:
-        _minio_unavailable(pytestconfig, reason)
-        pytest.skip(reason)
-    return _MINIO_IMAGE
-
-
-@pytest.fixture(scope="session")
-def minio_endpoint(pytestconfig: pytest.Config) -> Iterator[dict[str, str] | None]:
-    """Endpoint + credentials for the session-scoped MinIO storage service.
-
-    Honors ``ARTISAN_S3_ENDPOINT`` for developer-owned instances; otherwise
-    boots a MinIO container via testcontainers. With ``--require-s3``, a
-    startup failure is a test error; otherwise yields ``None`` and retains
-    a specific skip reason for optional local tests. Teardown failures
-    always surface as errors.
-    """
-    os.environ.setdefault("AWS_EC2_METADATA_DISABLED", "true")
-
-    # This MinIO release requires Content-MD5 for DeleteObjects. The boto3 default sends CRC32.
-    os.environ.setdefault("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
-    os.environ.setdefault("AWS_RESPONSE_CHECKSUM_VALIDATION", "when_required")
-
-    existing = os.environ.get("ARTISAN_S3_ENDPOINT")
-    if existing:
-        yield {
-            "endpoint_url": existing,
-            "access_key": os.environ.get("ARTISAN_S3_ACCESS_KEY", "minioadmin"),
-            "secret_key": os.environ.get("ARTISAN_S3_SECRET_KEY", "minioadmin"),
-        }
-        return
-
-    skip_reason = _detect_minio_unavailable()
-    if skip_reason is not None:
-        _minio_unavailable(pytestconfig, skip_reason)
-        yield None
-        return
-
-    from testcontainers.minio import MinioContainer
-
-    with contextlib.ExitStack() as stack:
-        try:
-            minio = stack.enter_context(MinioContainer(image=_MINIO_IMAGE))
-            host_ip = minio.get_container_host_ip()
-            port = minio.get_exposed_port(9000)
-            endpoint = {
-                "endpoint_url": f"http://{host_ip}:{port}",
-                "access_key": minio.access_key,
-                "secret_key": minio.secret_key,
-            }
-        except Exception as exc:
-            reason = (
-                f"MinIO container failed to start ({type(exc).__name__}: {exc}). "
-                f"{_MINIO_HOWTO}"
-            )
-            _minio_unavailable(pytestconfig, reason)
-            endpoint = None
-        yield endpoint
-
-
-@pytest.fixture
-def s3_fs(minio_endpoint):
-    """Per-test S3 filesystem with an isolated bucket on the session MinIO.
-
-    Returns a ``(fs, storage_config, uri_prefix)`` tuple. Bucket is created
-    in setup and torn down at test end. Skips with a specific reason
-    (no Docker, no testcontainers, image pull failed, etc.) read from
-    ``_MINIO_SKIP_REASON`` so the user knows what to fix.
-    """
-    if minio_endpoint is None:
-        pytest.skip(
-            _MINIO_SKIP_REASON.get("reason", "MinIO unavailable (reason unknown)")
-        )
-
-    import s3fs
-
-    from artisan.schemas.execution.storage_config import StorageConfig
-
-    worker_id = os.environ.get("PYTEST_XDIST_WORKER", "gw-main")
-    bucket = f"artisan-test-{worker_id}-{uuid.uuid4().hex[:8]}"
-
-    fs = s3fs.S3FileSystem(
-        key=minio_endpoint["access_key"],
-        secret=minio_endpoint["secret_key"],
-        client_kwargs={"endpoint_url": minio_endpoint["endpoint_url"]},
-        use_ssl=False,
-    )
-    fs.mkdir(bucket)
-
-    storage = StorageConfig(
-        protocol="s3",
-        options={
-            "key": minio_endpoint["access_key"],
-            "secret": minio_endpoint["secret_key"],
-            "client_kwargs": {"endpoint_url": minio_endpoint["endpoint_url"]},
-            "use_ssl": False,
-        },
-        delta_options={
-            "AWS_ENDPOINT_URL": minio_endpoint["endpoint_url"],
-            "AWS_ACCESS_KEY_ID": minio_endpoint["access_key"],
-            "AWS_SECRET_ACCESS_KEY": minio_endpoint["secret_key"],
-            "AWS_REGION": "us-east-1",
-            "AWS_ALLOW_HTTP": "true",
-        },
-    )
-
-    yield fs, storage, f"s3://{bucket}"
-
-    with contextlib.suppress(Exception):
-        fs.rm(bucket, recursive=True)
-
-
 def pytest_collection_modifyitems(
     config: pytest.Config,
     items: list[pytest.Item],
 ) -> None:
-    """Auto-apply resource markers to Docker- and MinIO-backed tests.
-
-    Any test whose fixture closure pulls in the MinIO-backed fixtures
-    needs an S3 endpoint (Docker/MinIO, or ``ARTISAN_S3_ENDPOINT``).
-    Marking by fixture usage cannot drift the way per-test marks can.
-    The ``backend_fs``-style ``[local, s3]`` params carry an explicit
-    ``pytest.param("s3", marks=pytest.mark.s3)`` instead — they resolve
-    ``s3_fs`` lazily via ``request.getfixturevalue``, which is invisible
-    to the fixture closure inspected here.
-    """
-    s3_marker = pytest.mark.s3
+    """Auto-apply resource markers to Docker-backed tests."""
     for item in items:
         fixtures = getattr(item, "fixturenames", ())
         if "docker_image" in fixtures:
             item.add_marker(pytest.mark.docker)
-        if "s3_fs" in fixtures or "minio_endpoint" in fixtures:
-            item.add_marker(s3_marker)
 
 
 @pytest.fixture(autouse=True)

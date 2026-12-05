@@ -9,22 +9,25 @@ from artisan.orchestration import runner_api
 from artisan.orchestration.runner_api import (
     ApptainerRuntime,
     ContainerLauncherIdentity,
+    CuratorDispatch,
     LocalRunner,
     PreparedSIFEnvironment,
-    execute_admitted_assignment,
+    WorkerExecutionContext,
     execute_admitted_curator,
     execute_inert_call,
+    execute_staged_assignment,
     launch_inert_calls,
+    load_staged_admission,
     serialize_worker_call,
     verify_sif_environment,
 )
 
 
 def test_worker_entry_points_keep_provider_signatures() -> None:
-    assert list(signature(execute_admitted_assignment).parameters) == [
+    assert list(signature(execute_staged_assignment).parameters) == [
         "admitted",
         "software",
-        "dispatch",
+        "context",
         "working_root",
     ]
     assert list(signature(execute_admitted_curator).parameters) == [
@@ -33,6 +36,19 @@ def test_worker_entry_points_keep_provider_signatures() -> None:
         "dispatch",
         "working_root",
     ]
+    assert list(signature(load_staged_admission).parameters) == [
+        "reference",
+        "admission_dir",
+        "carriers_root",
+    ]
+    assert {
+        "CuratorDispatch",
+        "WorkerExecutionContext",
+        "execute_staged_assignment",
+        "load_staged_admission",
+    } <= set(runner_api.__all__)
+    assert CuratorDispatch is not None
+    assert WorkerExecutionContext is not None
     assert "application_modules" in signature(serialize_worker_call).parameters
     assert "control" in signature(execute_inert_call).parameters
     assert {"runtime_env", "preserve_working"} <= signature(

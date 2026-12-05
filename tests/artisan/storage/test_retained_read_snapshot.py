@@ -48,7 +48,8 @@ def test_batch_reads_open_each_effect_table_once_and_keep_duplicate_order(
         )
         for receipt in receipts
     }
-    open_file = fs.open
+    fs_type = type(fs)
+    open_file = fs_type.open
     snapshot = committer._snapshot
     control_proof = committer._control_proof
     proofs = 0
@@ -62,15 +63,15 @@ def test_batch_reads_open_each_effect_table_once_and_keep_duplicate_order(
         opened[table_path] += 1
         return snapshot(table_path)
 
-    def count_plan(path, *args, **kwargs):
-        normalized = fs._strip_protocol(str(path))
+    def count_plan(self, path, *args, **kwargs):
+        normalized = self._strip_protocol(str(path))
         if normalized in plans:
             plans_opened[normalized] += 1
-        return open_file(path, *args, **kwargs)
+        return open_file(self, path, *args, **kwargs)
 
     monkeypatch.setattr(committer, "_snapshot", count_snapshot)
     monkeypatch.setattr(committer, "_control_proof", count_proof)
-    monkeypatch.setattr(fs, "open", count_plan)
+    monkeypatch.setattr(fs_type, "open", count_plan)
     selected = reader.read_many((*receipts, receipts[0]))
     assert selected == (*expected, expected[0])
     assert opened

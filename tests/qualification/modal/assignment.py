@@ -1,8 +1,8 @@
-"""Qualify admitted native creator/curator calls against one ephemeral shared S3 store.
+"""Qualify admitted native creator calls against one local controller store.
 
 The controller uses the normal provider runner and SDK spawn/get path. Only named
 function discovery is substituted with a function in this owned ephemeral App.
-This does not qualify persistent deployment, multi-unit packs, or GPU execution.
+This does not qualify persistent deployment or GPU execution.
 """
 
 from __future__ import annotations
@@ -13,13 +13,11 @@ import hashlib
 import io
 import json
 import os
-import secrets
 import shutil
 import signal
 import sys
 import tempfile
 import time
-import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,11 +25,10 @@ import modal
 from final_control import ObservedRunner
 from prepare_image import inventory
 from progress import Progress
-from shared_store import MINIO_IMAGE, _check_tunnel_closed
 
 from artisan.modal import ModalRunner
 from artisan.modal.bindings import PreparedModalImage
-from artisan.modal.diagnostics import redacted_message, sensitive_strings
+from artisan.modal.diagnostics import redacted_message
 from artisan.modal.image_store import publish_image
 from artisan.modal.resolution import function_profile
 from artisan.modal.runner import _function
@@ -68,74 +65,14 @@ def _safe_error(error: BaseException, values: tuple[str, ...]) -> dict[str, str]
         return {"type": "diagnostic_failure", "message": "Diagnostic formatting failed"}
 
 
-def _stop_store(
-    control: modal.Queue,
-    call: modal.FunctionCall,
-    report: dict[str, object],
-    progress: Progress,
-) -> Exception | None:
-    """Retain store cleanup errors without replacing a prior scientific failure."""
-    failures: list[Exception] = []
-    progress.update(phase="store_stop")
-    try:
-        control.put("stop", partition="stop")
-    except Exception as error:
-        failures.append(error)
-        progress.failure("server_stop_error", error)
-    try:
-        report["server_cleanup"] = call.get(timeout=30)
-        progress.update(server_cleanup=report["server_cleanup"])
-    except Exception as error:
-        failures.append(error)
-        report["server_cleanup"] = {"ownership": "unknown"}
-        progress.failure("server_result_error", error)
-        try:
-            call.cancel(terminate_containers=True)
-        except Exception as cancel_error:
-            failures.append(cancel_error)
-            progress.failure("server_cancel_error", cancel_error)
-    report["server_cleanup_errors"] = [type(error).__name__ for error in failures]
-    return failures[0] if failures else None
-
-
 def _pipeline(
-    endpoint: str,
-    credentials: dict[str, str],
     runner: ModalRunner,
     scratch: Path,
     report: dict[str, object],
     progress: Progress,
 ) -> None:
-    key, password = credentials["MINIO_ROOT_USER"], credentials["MINIO_ROOT_PASSWORD"]
-    storage = StorageConfig(
-        protocol="s3",
-        options={
-            "key": key,
-            "secret": password,
-            "client_kwargs": {"endpoint_url": endpoint, "region_name": "us-east-1"},
-            "config_kwargs": {
-                "s3": {"addressing_style": "path"},
-                "retries": {"max_attempts": 2},
-                "connect_timeout": 10,
-                "read_timeout": 30,
-            },
-        },
-        delta_options={
-            "AWS_ENDPOINT_URL": endpoint,
-            "AWS_ACCESS_KEY_ID": key,
-            "AWS_SECRET_ACCESS_KEY": password,
-            "AWS_REGION": "us-east-1",
-            "AWS_EC2_METADATA_DISABLED": "true",
-        },
-    )
-    values = (
-        key,
-        password,
-        endpoint,
-        *sensitive_strings(storage.options),
-        *storage.delta_options.values(),
-    )
-    progress.learn(values)
+    storage = StorageConfig()
+    values: tuple[str, ...] = ()
 
     def learn_dispatch(dispatch: AssignmentDispatch) -> None:
         nonlocal values
@@ -143,11 +80,9 @@ def _pipeline(
         progress.learn(values)
 
     observed = ObservedRunner(runner, on_dispatch=learn_dispatch)
-    bucket = "artisan-assignments-" + uuid.uuid4().hex
-    fs = storage.filesystem()
-    fs.mkdir(bucket)
+    store_root = scratch / "store"
     delta_root, files_root, staging_root = (
-        f"s3://{bucket}/{part}" for part in ("delta", "files", "staging")
+        str(store_root / part) for part in ("delta", "files", "staging")
     )
     pipeline: PipelineManager | None = None
     body_failed = False
@@ -174,8 +109,8 @@ def _pipeline(
         original = b"id,x,y,z,score\nsample,1,2,3,4\n"
         source.write_bytes(original)
         params = {"scale_factor": 2.0, "noise_amplitude": 0.0, "seed": 1}
-        report["phase"] = "remote_ingest"
-        progress.update(phase="remote_ingest")
+        report["phase"] = "local_ingest"
+        progress.update(phase="local_ingest")
         ingested = pipeline.run(
             IngestCSV, inputs=[str(source)], runner_resources=resources
         )
@@ -262,38 +197,14 @@ def _pipeline(
         assert repeated.status == StepStatus.SUCCEEDED, repeated.error
         assert repeated.disposition == StepDisposition.EXECUTED
         handles = observed.handles
-        assert len(handles) == 4
+        assert len(handles) == 2
         assert all(
             handle.done() and handle.ownership_state() == OwnershipState.CLOSED
             for handle in handles
         )
-        owners = {id(handle.worker_owner): handle.worker_owner for handle in handles}
-        assert all(
-            owner.ownership_state() == OwnershipState.CLOSED
-            for owner in owners.values()
-        )
-        progress_records = [
-            handle.worker_owner.outcome(handle.index) for handle in handles
-        ]
-        assert all(
-            record is not None and not record.skipped for record in progress_records
-        )
-        outcomes = [record.outcome for record in progress_records]
-        assert all(
-            outcome is not None
-            and outcome.ownership == OwnershipState.CLOSED
-            and not outcome.retained_working
-            for outcome in outcomes
-        )
-        assert len({outcome.entry_id for outcome in outcomes}) == 4
-        receipts = [handle.result() for handle in handles if hasattr(handle, "attempt")]
+        receipts = [handle.result() for handle in handles]
         assert len(receipts) == 2
         assert len({receipt.delivery.delivery_id for receipt in receipts}) == 2
-        assert all(
-            handle.attempt.software_cacheable
-            for handle in handles
-            if hasattr(handle, "attempt")
-        )
         report["steps"] = [
             {
                 "status": result.status.value,
@@ -302,17 +213,11 @@ def _pipeline(
             }
             for result in (ingested, transformed, merged, cached, repeated)
         ]
-        report["entry_ids"] = [str(outcome.entry_id) for outcome in outcomes]
         report["delivery_ids"] = [receipt.delivery.delivery_id for receipt in receipts]
         report["exact_outputs"] = [2, 4, 6, 8]
-        report["worker_scratch_removed"] = True
-        report["shared_owner_count"] = len(owners)
         report["controller_cache_skipped_sdk_entry"] = True
         report["source_removed_after_ingestion"] = not source.exists()
         assert pipeline.ownership_state() == OwnershipState.CLOSED
-        size = sum(item["size"] for item in fs.find(bucket, detail=True).values())
-        assert size < 32 * 1024**2
-        report["store_bytes"] = size
         report["owners_closed"] = True
     except BaseException as error:
         body_failed = True
@@ -351,8 +256,6 @@ def _pipeline(
             progress.update(handle_outcomes=report["handle_outcomes"])
         if pipeline is None or pipeline.ownership_state() == OwnershipState.CLOSED:
             try:
-                fs.rm(bucket, recursive=True)
-                report["bucket_removed"] = not fs.exists(bucket)
                 shutil.rmtree(scratch)
             except Exception as error:
                 cleanup_error = error
@@ -372,14 +275,6 @@ def qualify(
     progress: Progress,
 ) -> None:
     os.environ["MODAL_IMAGE_BUILDER_VERSION"] = "2025.06"
-    credentials = {
-        "MINIO_ROOT_USER": "artisan" + secrets.token_hex(12),
-        "MINIO_ROOT_PASSWORD": secrets.token_urlsafe(36),
-    }
-    secret = modal.Secret.from_dict(credentials)
-    server_image = modal.Image.from_registry(MINIO_IMAGE, add_python="3.12").entrypoint(
-        []
-    )
     app = modal.App()
     resources = RunnerResources(cpus=1, memory_gb=1, gpus=0, time_limit="00:03:00")
     invoke = _function(app, function_profile(binding.image_id, resources))
@@ -389,116 +284,25 @@ def qualify(
         cache_root=cache_root,
     )
     publish_image(binding, cache_root=cache_root)
-    endpoint: str | None = None
-    with modal.Queue.ephemeral() as control:
-
-        @app.function(
-            image=server_image,
-            cpu=1,
-            memory=1024,
-            timeout=1200,
-            startup_timeout=300,
-            max_containers=1,
-            retries=0,
-            secrets=[secret],
-            serialized=True,
-            include_source=False,
-        )
-        def serve() -> dict[str, bool]:
-            import os
-            import queue
-            import socket
-            import subprocess
-            import time
-
-            import modal
-
-            process = subprocess.Popen(
-                ["/usr/bin/minio", "server", "--address", ":9000", "/tmp/store"],
-                env={**os.environ, "MINIO_BROWSER": "off", "MINIO_UPDATE": "off"},
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+    with app.run():
+        report["app_id"] = app.app_id
+        progress.update(phase="app_running", app_id=app.app_id)
+        try:
+            scratch = Path(tempfile.mkdtemp(prefix="modal-assignment-"))
+            previous = signal.signal(signal.SIGALRM, _expire)
+            signal.setitimer(signal.ITIMER_REAL, 900)
             try:
-                deadline = time.monotonic() + 40
-                while True:
-                    if process.poll() is not None or time.monotonic() >= deadline:
-                        msg = "Disposable store readiness failed"
-                        raise RuntimeError(msg)
-                    try:
-                        with socket.create_connection(("127.0.0.1", 9000), timeout=1):
-                            break
-                    except OSError:
-                        time.sleep(0.1)
-                with modal.forward(9000) as tunnel:
-                    control.put(tunnel.url, partition="ready")
-                    deadline = time.monotonic() + 1080
-                    while time.monotonic() < deadline:
-                        try:
-                            if control.get(timeout=1, partition="stop") == "stop":
-                                break
-                        except queue.Empty:
-                            pass
-                    else:
-                        msg = "Disposable store lifetime expired"
-                        raise TimeoutError(msg)
+                with patch.object(ModalRunner, "_lookup_function", return_value=invoke):
+                    _pipeline(runner, scratch, report, progress)
             finally:
-                process.terminate()
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
-            return {
-                "server_closed": process.poll() is not None,
-                "tunnel_context_closed": True,
-            }
-
-        with app.run():
-            report["app_id"] = app.app_id
-            progress.update(phase="app_running", app_id=app.app_id)
-            progress.update(phase="store_submit")
-            call = serve.spawn()
-            progress.update(phase="store_submitted", store_call_id=call.object_id)
-            report["phase"] = "store_readiness"
-            progress.update(phase="store_readiness")
-            body_failed = False
-            try:
-                endpoint = control.get(timeout=300, partition="ready")
-                assert isinstance(endpoint, str)
-                assert endpoint.startswith("https://")
-                report["endpoint_sha256"] = hashlib.sha256(
-                    endpoint.encode()
-                ).hexdigest()
-                scratch = Path(tempfile.mkdtemp(prefix="modal-assignment-"))
-                previous = signal.signal(signal.SIGALRM, _expire)
-                signal.setitimer(signal.ITIMER_REAL, 900)
-                try:
-                    with patch.object(
-                        ModalRunner, "_lookup_function", return_value=invoke
-                    ):
-                        _pipeline(
-                            endpoint, credentials, runner, scratch, report, progress
-                        )
-                finally:
-                    signal.setitimer(signal.ITIMER_REAL, 0)
-                    signal.signal(signal.SIGALRM, previous)
-            except BaseException as error:
-                body_failed = True
-                report["workflow_error"] = _safe_error(
-                    error, tuple(credentials.values())
-                )
-                progress.failure("workflow_error", error)
-                raise
-            finally:
-                cleanup_error = _stop_store(control, call, report, progress)
-                if cleanup_error is not None and not body_failed:
-                    raise cleanup_error
-    report.update(app_context_closed=True, queue_context_closed=True)
-    progress.update(app_context_closed=True, queue_context_closed=True)
-    if endpoint is not None:
-        _check_tunnel_closed(endpoint)
-        report["tunnel_unavailable_after_close"] = True
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                signal.signal(signal.SIGALRM, previous)
+        except BaseException as error:
+            report["workflow_error"] = _safe_error(error, ())
+            progress.failure("workflow_error", error)
+            raise
+    report.update(app_context_closed=True)
+    progress.update(app_context_closed=True)
 
 
 def main() -> int:

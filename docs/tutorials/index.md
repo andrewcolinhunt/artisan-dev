@@ -5,8 +5,8 @@ reusable operations. Complete [Installation](../getting-started/installation.md)
 first, including the source checkout and Jupyter kernel. Some tutorials read
 fixtures or companion modules from that checkout.
 
-Follow the sections below for the local learning path. The two optional Modal
-tutorials appear at the end. Both need Modal and object-storage credentials.
+Follow the sections below for the local learning path. The optional Modal
+tutorial appears at the end and requires Modal credentials.
 
 Local notebooks keep their results in temporary workspaces. Within a workspace,
 rerunning `tutorial_setup` clears that named run directory unless the call
@@ -66,12 +66,11 @@ sets `clean=False`. The caching examples show when to keep a previous run.
 
 ## Cloud tutorials (optional)
 
-These tutorials make billable Modal and object-storage calls. Set up Modal
-authentication, a locked worker project, and a writable S3-compatible bucket
-before starting. Each notebook prepares its own named worker deployment.
+This tutorial makes billable Modal calls while keeping the pipeline store local
+to your workstation. Set up Modal authentication and a locked worker project
+before starting. The notebook prepares its own named worker deployment.
 
 1. [Run Full Workers on Modal](07-compute-backends/04-modal-execution.ipynb) (~15 min) — Run the same command operation locally and on Modal, then inspect its invocation markers
-2. [Delivering Outputs to Object Storage](07-compute-backends/05-modal-r2-outputs.ipynb) (~10 min) — Publish remote outputs to an S3-compatible prefix, verify them, and clean up
 
 ## Related documentation
 

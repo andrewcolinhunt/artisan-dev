@@ -40,9 +40,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-s3 = ["botocore", "s3fs"]
-gcs = ["gcsfs"]
-modal = ["modal==1.4.1", "s3fs==2026.2.0"]
+modal = ["modal==1.4.1"]
 mcp = ["fastmcp>=3.4.0", "pydantic-settings", "typer"]
 
 [project.scripts]
@@ -125,8 +123,6 @@ graphviz = "*"          # Python bindings for Graphviz (provenance graph visuali
 modal = "*"             # Modal SDK for remote compute routing
 httpx = "*"             # Redaction of URLs in persisted configuration
 python-dotenv = "*"     # Read local environment configuration
-s3fs = "*"              # Worker-side s3:// input refs + stored-output delivery
-                        # (the artisan-worker image installs this environment)
 
 # =============================================================================
 # DEV FEATURE - Development tools (testing, linting, debugging, notebooks)
@@ -162,10 +158,6 @@ icecream = "*"
 # Packaging
 build = ">=1.4.0,<2"
 twine = ">=6.2.0,<7"
-
-# S3 testing — MinIO test container (s3fs itself lives in the default
-# environment; pip consumers still opt in via the `dexterity-artisan[s3]` extra)
-testcontainers = { version = "*", extras = ["minio"] }
 
 # =============================================================================
 # MCP FEATURE - Model Context Protocol server (dexterity-artisan[mcp] extra)
@@ -209,11 +201,10 @@ install-kernel = "python -m ipykernel install --user --name=artisan --display-na
 install-hooks = "pre-commit install"
 prepare-docker-tests = "python tests/fixtures/docker_runtime.py"  # Check Docker access and cache the pinned test image
 test-docker = "pytest -m docker --require-docker"  # Required live container cancellation and working-directory checks
-test = { cmd = "pytest tests docs/tutorials -m 'not modal' -n auto --maxprocesses=16 --dist=loadgroup --nbval-lax --nbval-current-env --require-docker --require-s3", env = { POLARS_MAX_THREADS = "4", OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1" } }  # All local suites share one worker pool; notebook cells stay together
+test = { cmd = "pytest tests docs/tutorials -m 'not modal' -n auto --maxprocesses=16 --dist=loadgroup --nbval-lax --nbval-current-env --require-docker", env = { POLARS_MAX_THREADS = "4", OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1" } }  # All local suites share one worker pool; notebook cells stay together
 test-seq = "pytest -m 'not notebook and not modal' --require-docker"  # Fully sequential (for debugging test interactions)
-test-unit = { cmd = "pytest -m 'not integration and not notebook and not modal and not s3' -n auto --maxprocesses=16", env = { POLARS_MAX_THREADS = "4", OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1" } }  # Unit tests with automatic workers capped at 16 (no external services)
-test-integration = { cmd = "pytest -m 'integration and not s3' -n auto --maxprocesses=16 --require-docker", env = { POLARS_MAX_THREADS = "4", OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1" } }  # End-to-end pipeline tests in parallel; requires local Docker
-test-s3 = { cmd = "pytest -m s3 -n auto --maxprocesses=16 --require-s3", env = { POLARS_MAX_THREADS = "4", OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1" } }  # Required S3-backend tests; needs Docker (MinIO) or ARTISAN_S3_ENDPOINT
+test-unit = { cmd = "pytest -m 'not integration and not notebook and not modal' -n auto --maxprocesses=16", env = { POLARS_MAX_THREADS = "4", OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1" } }  # Unit tests with automatic workers capped at 16 (no external services)
+test-integration = { cmd = "pytest -m 'integration' -n auto --maxprocesses=16 --require-docker", env = { POLARS_MAX_THREADS = "4", OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1" } }  # End-to-end pipeline tests in parallel; requires local Docker
 test-notebook = { cmd = "pytest -m 'notebook and not modal' -n auto --maxprocesses=16 --dist=loadfile --nbval-lax docs/tutorials/", env = { POLARS_MAX_THREADS = "4", OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1" } }  # Execute every CI-runnable tutorial notebook end-to-end (loadfile keeps all cells of one notebook on one worker)
 test-notebook-modal = "pytest -m 'notebook and modal' --nbval-lax docs/tutorials/"  # Modal tutorial notebooks; needs Modal credentials (sequential: notebooks may target the same deployed app)
 test-modal = "pytest -m modal -n 2"  # Real-Modal smoke tests; needs MODAL_TOKEN_ID/MODAL_TOKEN_SECRET (or ~/.modal.toml)
@@ -245,7 +236,6 @@ markers = [
     "integration: end-to-end pipeline tests using local filesystem storage — run with '-m integration'",
     "docker: needs a local Linux Docker engine (auto-applied to docker_image users by tests/conftest.py)",
     "large_deposit: over-1-GiB deposit RSS qualification owned by the bounded-storage CI job on supported Linux platforms",
-    "s3: needs an S3 backend — MinIO via Docker, or ARTISAN_S3_ENDPOINT — run with '-m s3' (auto-applied to s3_fs/minio_endpoint users by tests/conftest.py)",
     "notebook: executes a tutorial notebook end-to-end via nbval (auto-applied by docs/tutorials/conftest.py)",
     "modal: ships work to real Modal cloud — needs MODAL_TOKEN_ID/MODAL_TOKEN_SECRET — run with '-m modal' (also auto-applied to Modal tutorial notebooks by docs/tutorials/conftest.py)",
 ]

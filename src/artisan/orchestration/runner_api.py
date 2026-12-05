@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.composites.base.compiler import Definition, Parameters, compile_definition
-from artisan.execution.admitted_worker import execute_admitted_assignment
+from artisan.execution.admitted_worker import execute_staged_assignment
 from artisan.execution.assignment import Assignment, PreparedAssignmentSoftware
 from artisan.execution.assignment_reply import AssignmentReply, AssignmentReplyContext
 from artisan.execution.assignment_transport import (
     AdmittedAssignment,
     AssignmentDispatch,
+    CuratorDispatch,
+    WorkerExecutionContext,
 )
 from artisan.execution.composition import ExecuteAdapter
 from artisan.execution.curator_definition import capture_curator_definition
@@ -107,6 +109,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
     CancellationAcknowledgement,
     CancellationStatus,
 )
+from artisan.storage.io.admission import load_staged_admission
 from artisan.utils.command_supervisor import CommandOwnershipError
 
 __all__ = [
@@ -129,6 +132,7 @@ __all__ = [
     "ContainerBuildInputs",
     "ContainerLauncherIdentity",
     "CuratorAdmissionReference",
+    "CuratorDispatch",
     "CuratorHandle",
     "CuratorLaunchError",
     "CuratorReply",
@@ -165,6 +169,7 @@ __all__ = [
     "SealedDelivery",
     "StagingResult",
     "StorageConfig",
+    "WorkerExecutionContext",
     "WorkerOwner",
     "WorkerTransportHeader",
     "capture_container_inputs",
@@ -174,11 +179,12 @@ __all__ = [
     "compile_definition",
     "controller_definition_sources",
     "controller_worker_sources",
-    "execute_admitted_assignment",
     "execute_admitted_curator",
     "execute_inert_call",
+    "execute_staged_assignment",
     "freeze_external_files",
     "launch_inert_calls",
+    "load_staged_admission",
     "merge_runner_resources",
     "observed_controller_sources",
     "observed_definition_sources",

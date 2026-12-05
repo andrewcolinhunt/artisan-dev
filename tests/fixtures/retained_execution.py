@@ -5,17 +5,21 @@ from __future__ import annotations
 import threading
 from collections.abc import Sequence
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+from fsspec.implementations.local import LocalFileSystem
 
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.execution.assignment_transport import (
     AdmittedAssignment,
     AssignmentDispatch,
+    WorkerExecutionContext,
 )
 from artisan.execution.composition import execute_compiled_plan
 from artisan.execution.compute.local import LocalExecuteRouter
 from artisan.execution.executor import Executor
 from artisan.execution.scientific_failure import assignment_science
+from artisan.execution.worker_reply import capture_delivery_diagnostics_slot
 from artisan.orchestration.runners.assignment import (
     AssignmentSoftware,
 )
@@ -25,13 +29,14 @@ from artisan.schemas.execution.assignment import (
     SealedDelivery,
     SuccessfulDelivery,
 )
+from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.worker_ownership import OwnershipState, WorkerOwner
 from artisan.schemas.operation_config.runner_resources import RunnerResources
 from artisan.schemas.orchestration.step_lifecycle import (
     CancellationAcknowledgement,
     CancellationStatus,
 )
-from artisan.storage.io.admission import capture_admission
+from artisan.storage.io.admission import load_staged_admission
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_seal import stage_retained_result
 from artisan.utils.command_supervisor import close_command_scope
@@ -48,6 +53,9 @@ class NativeSoftware:
 class NativeHandle:
     attempt: AssignmentAttempt
     future: Future[SealedDelivery]
+    _diagnostics: list[DeliveryDiagnostics] = field(
+        default_factory=list, repr=False, compare=False, kw_only=True
+    )
 
     @property
     def worker_owner(self) -> WorkerOwner | None:
@@ -55,6 +63,9 @@ class NativeHandle:
 
     def result(self, timeout: float | None = None) -> SealedDelivery:
         return self.future.result(timeout=timeout)
+
+    def delivery_diagnostics(self) -> DeliveryDiagnostics | None:
+        return self._diagnostics[0] if self._diagnostics else None
 
     def done(self) -> bool:
         return self.future.done()
@@ -120,25 +131,31 @@ class NativeRunner:
         for assignment, handle in zip(assignments, handles, strict=True):
             if not handle.future.set_running_or_notify_cancel():
                 continue
-            try:
-                handle.future.set_result(self._invoke(assignment, dispatch))
-            except BaseException as error:
-                handle.future.set_exception(error)
+            with capture_delivery_diagnostics_slot() as slot:
+                try:
+                    result = self._invoke(assignment, dispatch)
+                except BaseException as error:
+                    if slot:
+                        handle._diagnostics.append(slot[0])
+                    handle.future.set_exception(error)
+                else:
+                    if slot:
+                        handle._diagnostics.append(slot[0])
+                    handle.future.set_result(result)
 
     def _invoke(
         self, assignment: AdmittedAssignment, dispatch: AssignmentDispatch
     ) -> SealedDelivery:
         delivery = DeliveryIdentity.new(assignment.admission.attempt)
-        fs = dispatch.storage.filesystem()
+        context = WorkerExecutionContext.from_dispatch(assignment, dispatch)
+        fs = LocalFileSystem()
         with (
-            capture_admission(
+            load_staged_admission(
                 assignment.admission,
-                delta_root=dispatch.delta_root,
-                files_root=dispatch.files_root,
-                fs=fs,
-                verify_producer=self.committer._verify_producer,
+                admission_dir=context.admission_dir,
+                carriers_root=context.carriers_root,
             ) as captured,
-            Executor(working_root=dispatch.working_root) as executor,
+            Executor(working_root=context.working_root) as executor,
             assignment_science(),
         ):
             boundary = captured.record.boundary
@@ -169,7 +186,7 @@ class NativeRunner:
             )
             assert close_command_scope()
             return stage_retained_result(
-                dispatch.staging_root,
+                str(context.output_staging_root),
                 SuccessfulDelivery(
                     delivery=delivery, computation_complete=True, cleanup_complete=True
                 ),

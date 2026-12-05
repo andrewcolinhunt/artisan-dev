@@ -30,7 +30,6 @@ _TUTORIALS_DIR = Path(__file__).parent
 
 INFRA_NOTEBOOKS = {
     "07-compute-backends/04-modal-execution.ipynb": "modal",
-    "07-compute-backends/05-modal-r2-outputs.ipynb": "modal",
 }
 
 SKIP_NOTEBOOKS_BROKEN: set[str] = set()

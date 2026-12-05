@@ -68,8 +68,13 @@ def provenance_edges(
     """
     from artisan.schemas.execution.storage_config import StorageConfig
     from artisan.storage.core.provenance_store import ProvenanceStore
+    from artisan.storage.io.retained_store import require_local_storage
 
     storage = storage or StorageConfig()
+    require_local_storage(
+        storage,
+        roots=(delta_root,) if files_root is None else (delta_root, files_root),
+    )
     store = ProvenanceStore(
         delta_root,
         fs=storage.filesystem(),

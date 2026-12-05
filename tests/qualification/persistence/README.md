@@ -1,18 +1,14 @@
 # Retained result storage qualification
 
 This executable prototype tests a closed retained-result format and a serialized
-controller decision against real local and MinIO Parquet/Delta storage. It does
+controller decision against real local Parquet/Delta storage. It does
 not activate a production format or replace the production committer.
 
 Run from the repository environment:
 
 ```bash
-pixi run --locked -e dev pytest tests/qualification/persistence -m 'not s3'
-pixi run --locked -e dev pytest tests/qualification/persistence -m s3 --require-s3
+pixi run --locked -e dev pytest tests/qualification/persistence
 ```
-
-The S3 command requires the existing Docker/MinIO fixture or the repository's
-configured S3 test endpoint. An unavailable backend is an incomplete check.
 
 ## Candidate encoding
 

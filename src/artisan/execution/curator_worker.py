@@ -9,7 +9,7 @@ from typing import Protocol
 
 from artisan.errors import StoreIntegrityError
 from artisan.execution.application_bootstrap import bootstrap_worker_applications
-from artisan.execution.assignment_transport import AssignmentDispatch
+from artisan.execution.assignment_transport import CuratorDispatch
 from artisan.execution.curator_definition import verify_curator_definition
 from artisan.execution.executors.curator import run_curator_flow
 from artisan.execution.local_assignment import PreparedLocalBindings
@@ -77,7 +77,7 @@ class PreparedCuratorSoftware(Protocol):
 def _capture_entry(
     curator: AdmittedCurator,
     software: PreparedCuratorSoftware,
-    dispatch: AssignmentDispatch,
+    dispatch: CuratorDispatch,
 ) -> tuple[CuratorAdmission, RetainedCommitter]:
     fs = dispatch.storage.filesystem()
     admission = read_curator_admission(
@@ -142,7 +142,7 @@ def _capture_entry(
 def execute_admitted_curator(
     curator: AdmittedCurator,
     software: PreparedCuratorSoftware,
-    dispatch: AssignmentDispatch,
+    dispatch: CuratorDispatch,
     *,
     working_root: Path | None = None,
 ) -> StagingResult:
@@ -235,7 +235,7 @@ class LocalCuratorHandle(LocalCallHandle[StagingResult]):
         self,
         curator: AdmittedCurator,
         software: PreparedLocalBindings,
-        dispatch: AssignmentDispatch,
+        dispatch: CuratorDispatch,
         *,
         worker_entry: Callable[..., StagingResult],
     ) -> None:

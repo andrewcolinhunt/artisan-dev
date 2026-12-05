@@ -83,8 +83,6 @@ def test_copy_uses_bounded_reads_and_leaves_source_available(backend_fs):
     assert len(source.read_sizes) >= 16
     assert fs.size(path) == len(source.data)
     assert source.data[-19:] == b"x" * 19
-    if not isinstance(fs, LocalFileSystem):
-        assert not fs.transaction.files
 
 
 def test_source_failure_cannot_publish_partial_canonical_object(backend_fs):
@@ -98,12 +96,7 @@ def test_source_failure_cannot_publish_partial_canonical_object(backend_fs):
         publication.publish_immutable_file(fs, path, "source", source_fs=source)
     assert not fs.exists(path)
     assert len(source.data) == 8 * STREAM_CHUNK_BYTES
-    if isinstance(fs, LocalFileSystem):
-        assert len(fs.glob(f"{path}.tmp-*")) == 1
-    else:
-        bucket, _, _ = fs.split_path(path)
-        assert not fs.call_s3("list_multipart_uploads", Bucket=bucket).get("Uploads")
-        assert not fs.transaction.files
+    assert len(fs.glob(f"{path}.tmp-*")) == 1
 
 
 def test_source_change_during_copy_is_rejected_before_publication(backend_fs):
@@ -197,83 +190,6 @@ def test_local_ambiguous_publication_retry_retains_source(tmp_path, monkeypatch)
     monkeypatch.setattr(publication, "_sync_directory_chain", sync)
     publication.publish_immutable_file(fs, path, str(source))
     assert source.read_bytes() == b"completed"
-
-
-def test_s3_ambiguous_completion_is_verified_and_retryable(
-    s3_fs, tmp_path, monkeypatch
-):
-    from s3fs.core import S3File
-
-    fs, _, root = s3_fs
-    source = tmp_path / "source.parquet"
-    source.write_bytes(b"x" * (7 * STREAM_CHUNK_BYTES))
-    commit = S3File.commit
-    committed = []
-
-    def committed_then_lost(self):
-        commit(self)
-        committed.append(self.path)
-        msg = "lost upload acknowledgement"
-        raise OSError(msg)
-
-    monkeypatch.setattr(S3File, "commit", committed_then_lost)
-    path = f"{root}/effect.parquet"
-    publication.publish_immutable_file(
-        fs, path, str(source), source_fs=LocalFileSystem()
-    )
-    publication.publish_immutable_file(
-        fs, path, str(source), source_fs=LocalFileSystem()
-    )
-    assert len(committed) == 1
-    assert fs.size(path) == source.stat().st_size
-    assert source.exists()
-
-
-def test_s3_empty_file_never_replaces_peer(s3_fs, tmp_path, monkeypatch):
-    fs, _, root = s3_fs
-    source = tmp_path / "empty.parquet"
-    source.touch()
-    path = f"{root}/effect.parquet"
-    call_s3 = fs.call_s3
-    raced = []
-
-    def peer_wins(method, **kwargs):
-        if method == "put_object" and not raced:
-            raced.append(True)
-            call_s3(
-                "put_object", Bucket=kwargs["Bucket"], Key=kwargs["Key"], Body=b"peer"
-            )
-            assert kwargs["IfNoneMatch"] == "*"
-        return call_s3(method, **kwargs)
-
-    monkeypatch.setattr(fs, "call_s3", peer_wins)
-    with pytest.raises(StoreIntegrityError, match="Conflicting immutable"):
-        publication.publish_immutable_file(
-            fs, path, str(source), source_fs=LocalFileSystem()
-        )
-    assert fs.cat_file(path) == b"peer"
-
-
-def test_s3_upload_keeps_one_small_buffer(s3_fs, monkeypatch):
-    from s3fs.core import S3File
-
-    fs, _, root = s3_fs
-    source = _Source(b"x" * (17 * STREAM_CHUNK_BYTES + 1))
-    upload = S3File._upload_chunk
-    buffered = []
-
-    def observe(self, final=False):
-        buffered.append(self.buffer.tell())
-        assert self.autocommit is False
-        return upload(self, final=final)
-
-    monkeypatch.setattr(S3File, "_upload_chunk", observe)
-    publication.publish_immutable_file(
-        fs, f"{root}/effect.parquet", "source", source_fs=source
-    )
-    assert len(buffered) >= 4
-    assert max(buffered) <= 5 * STREAM_CHUNK_BYTES
-    assert not fs.transaction.files
 
 
 def test_unsupported_file_publication_fails_before_source_read():

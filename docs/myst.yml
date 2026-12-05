@@ -79,7 +79,6 @@ project:
         - title: Cloud tutorials (optional)
           children:
             - file: tutorials/07-compute-backends/04-modal-execution.ipynb
-            - file: tutorials/07-compute-backends/05-modal-r2-outputs.ipynb
 
     # ── Concepts ──
     - title: Concepts
@@ -119,7 +118,6 @@ project:
             - file: how-to-guides/execute-environments.md
             - file: how-to-guides/external-artifact-access.md
             - file: how-to-guides/running-remote-workers.md
-            - file: how-to-guides/configuring-s3.md
             - file: how-to-guides/op-container-images.md
         - title: Results
           children:

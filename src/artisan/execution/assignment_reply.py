@@ -13,6 +13,7 @@ from artisan.schemas.execution.assignment import (
     DeliveryIdentity,
     SealedDelivery,
 )
+from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.worker_transport import WorkerTransportHeader
 from artisan.utils.command_supervisor import CommandOwnershipError
 from artisan.utils.external_tools import redact_values
@@ -48,10 +49,17 @@ class AssignmentReply(BaseModel):
     message: str | None = None
     phase: str | None = None
     call_path: tuple[str, ...] = ()
+    diagnostics: DeliveryDiagnostics | None = None
 
     @model_validator(mode="after")
     def validate_outcome(self) -> Self:
         """Reject incomplete, contradictory and cross-attempt worker replies."""
+        if (
+            self.diagnostics is not None
+            and self.diagnostics.delivery.attempt != self.attempt
+        ):
+            msg = "Worker reply diagnostics belong to a different admitted attempt"
+            raise ValueError(msg)
         if self.kind == "success":
             if (
                 self.receipt is None
@@ -63,6 +71,15 @@ class AssignmentReply(BaseModel):
             ):
                 msg = "Successful assignment reply requires its exact receipt only"
                 raise ValueError(msg)
+            if self.diagnostics is not None and (
+                self.diagnostics.delivery != self.receipt.delivery
+                or self.diagnostics.outcome != "success"
+                or self.diagnostics.seal_digest != self.receipt.seal_digest
+            ):
+                msg = (
+                    "Successful assignment reply diagnostics disagree with its receipt"
+                )
+                raise ValueError(msg)
         elif self.receipt is not None or not self.message:
             msg = "Failed assignment reply requires a diagnostic and no receipt"
             raise ValueError(msg)
@@ -73,10 +90,29 @@ class AssignmentReply(BaseModel):
             ):
                 msg = "Scientific failure requires its exact closed delivery"
                 raise ValueError(msg)
+            if self.diagnostics is not None and (
+                self.diagnostics.delivery != self.failed_delivery
+                or self.diagnostics.outcome != "science"
+            ):
+                msg = "Scientific failure diagnostics disagree with its closed delivery"
+                raise ValueError(msg)
         elif (
             self.phase is not None or self.call_path or self.failed_delivery is not None
         ):
             msg = "Infrastructure failures cannot claim a scientific call location"
+            raise ValueError(msg)
+        elif self.kind == "ownership":
+            if self.diagnostics is not None and (
+                self.diagnostics.outcome != "ownership"
+                or self.diagnostics.cleanup != "unknown"
+            ):
+                msg = "Ownership failure diagnostics disagree with unknown ownership"
+                raise ValueError(msg)
+        elif self.diagnostics is not None and self.diagnostics.outcome not in {
+            "infrastructure",
+            "cancelled",
+        }:
+            msg = "Infrastructure failure diagnostics disagree with reply outcome"
             raise ValueError(msg)
         return self
 
@@ -87,6 +123,7 @@ class AssignmentReply(BaseModel):
         error: Exception,
         *,
         sensitive_values: tuple[str, ...] = (),
+        diagnostics: DeliveryDiagnostics | None = None,
     ) -> Self:
         """Copy known failure authority into JSON without serializing exceptions."""
         if isinstance(error, AssignmentExecutionError):
@@ -105,6 +142,7 @@ class AssignmentReply(BaseModel):
                 call_path=tuple(
                     redact_values(part, sensitive_values) for part in error.call_path
                 ),
+                diagnostics=diagnostics,
             )
         return cls(
             attempt=attempt,
@@ -114,6 +152,7 @@ class AssignmentReply(BaseModel):
             message=redact_values(
                 sanitize_diagnostic(format_error(error)), sensitive_values
             ),
+            diagnostics=diagnostics,
         )
 
     def result(

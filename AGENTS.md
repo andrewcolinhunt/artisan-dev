@@ -68,7 +68,6 @@ Local development examples in the README and docs use ordinary Pixi commands.
 ~/.pixi/bin/pixi run --locked -e dev test
 ~/.pixi/bin/pixi run --locked -e dev test-unit
 ~/.pixi/bin/pixi run --locked -e dev test-integration
-~/.pixi/bin/pixi run --locked -e dev test-s3
 ~/.pixi/bin/pixi run --locked -e dev test-notebook
 ~/.pixi/bin/pixi run --locked -e dev test-notebook-modal
 ~/.pixi/bin/pixi run --locked -e dev test-seq
@@ -119,8 +118,7 @@ Tests mirror source structure: `tests/artisan/{module}/`
 - Cover: happy path, edge cases, error conditions
 - Markers separate test type from resource needs:
   - `@pytest.mark.integration` — end-to-end pipeline tests (live in `tests/integration/`)
-  - `@pytest.mark.s3` — needs MinIO/S3 (auto-applied to `s3_fs` users; `[local, s3]` backend params mark the s3 param explicitly)
-- Integration and s3 tests run in parallel via pytest-xdist
+- Integration tests run in parallel via pytest-xdist
 
 ---
 
@@ -147,9 +145,8 @@ Types: `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, `perf`, `style`
 1. `~/.pixi/bin/pixi run --locked -e dev fmt`
 2. `~/.pixi/bin/pixi run --locked -e dev test-unit`
 3. `~/.pixi/bin/pixi run --locked -e dev test-integration`
-4. `~/.pixi/bin/pixi run --locked -e dev test-s3`
-5. `~/.pixi/bin/pixi run --locked -e dev test-notebook`
-6. `~/.pixi/bin/pixi run --locked -e docs docs-build`
+4. `~/.pixi/bin/pixi run --locked -e dev test-notebook`
+5. `~/.pixi/bin/pixi run --locked -e docs docs-build`
 
 ---
 

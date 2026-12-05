@@ -10,7 +10,7 @@ from fixtures.pipeline_store import pipeline_store
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.orchestration import PipelineManager
-from artisan.orchestration.runner_api import AssignmentDispatch
+from artisan.orchestration.runner_api import CuratorDispatch
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 
 
@@ -57,7 +57,7 @@ def test_manager_rejects_direct_construction(tmp_path: Path) -> None:
     with _pipeline(tmp_path) as pipeline:
         config = pipeline.config
         assert config.files_root is not None
-        dispatch = AssignmentDispatch(
+        dispatch = CuratorDispatch(
             config.delta_root,
             config.files_root,
             config.staging_root,

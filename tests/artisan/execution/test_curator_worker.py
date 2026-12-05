@@ -15,7 +15,7 @@ from fixtures.retained_curators import admit_curator
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.errors import StoreIntegrityError
-from artisan.execution.assignment_transport import AssignmentDispatch
+from artisan.execution.assignment_transport import CuratorDispatch
 from artisan.execution.curator_worker import (
     AdmittedCurator,
     PreparedCuratorSoftware,
@@ -44,7 +44,7 @@ class CuratorCase:
     curator: AdmittedCurator
     admission: CuratorAdmission
     software: PreparedCuratorSoftware
-    dispatch: AssignmentDispatch
+    dispatch: CuratorDispatch
     coordinator: CuratorResults
 
 
@@ -67,7 +67,7 @@ def case(tmp_path: Path) -> CuratorCase:
     software.software_digest = admission.software_digest
     software.software_cacheable = False
     software.application_modules = ()
-    dispatch = AssignmentDispatch(
+    dispatch = CuratorDispatch(
         committer.delta_root,
         committer.files_root,
         coordinator.staging.staging_dir,
@@ -84,13 +84,10 @@ def case(tmp_path: Path) -> CuratorCase:
     )
 
 
-@pytest.mark.parametrize("backend", ["local", pytest.param("s3", marks=pytest.mark.s3)])
 def test_closed_curator_failure_publishes_log_on_configured_filesystem(
-    tmp_path: Path, request: pytest.FixtureRequest, backend: str
+    tmp_path: Path,
 ) -> None:
     fs, storage, root = LocalFileSystem(), StorageConfig(), str(tmp_path / "case")
-    if backend == "s3":
-        fs, storage, root = request.getfixturevalue("s3_fs")
     committer = open_committer(root, fs, storage, initialize=True)
     operation = DynamicCurator(params=DynamicCurator.Params(fail=True))
     coordinator, admission, reference = admit_curator(
@@ -105,7 +102,7 @@ def test_closed_curator_failure_publishes_log_on_configured_filesystem(
     software.software_digest = admission.software_digest
     software.software_cacheable = False
     software.application_modules = ()
-    dispatch = AssignmentDispatch(
+    dispatch = CuratorDispatch(
         committer.delta_root,
         committer.files_root,
         coordinator.staging.staging_dir,

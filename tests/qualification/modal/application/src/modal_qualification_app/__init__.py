@@ -32,7 +32,6 @@ from artisan.schemas.specs.input_models import (
     PreprocessInput,
 )
 from artisan.storage.core.artifact_store import ArtifactStore
-from modal_qualification_app.command_program import signal_ready
 from modal_qualification_app.gpu_kernel import run_kernel
 
 _PACKAGE = Path(__file__).parent
@@ -139,9 +138,6 @@ class NativeProbe(OperationDefinition):
         hold: bool = Field(
             default=False, description="Hold native execution past cancellation."
         )
-        signal: bool = Field(
-            default=False, description="Publish exact live-call readiness."
-        )
 
     params: Params = Params()
 
@@ -158,8 +154,6 @@ class NativeProbe(OperationDefinition):
     def execute_function(self, inputs: ExecuteInput) -> dict[str, Any]:
         assert len(inputs.inputs["items"]) == 1
         value = dict(inputs.inputs["items"][0])
-        if self.params.hold or self.params.signal:
-            signal_ready(value["input"])
         if self.params.hold:
             time.sleep(30)
         if self.params.gpu:

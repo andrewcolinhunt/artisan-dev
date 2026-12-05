@@ -19,7 +19,6 @@ from artisan.modal.bindings import (
     PreparedModalImage,
 )
 from artisan.modal.image_store import ImageSelection, publish_image
-from artisan.modal.pack_control import ModalPack
 from artisan.modal.resolution import bind_software, function_profile
 from artisan.modal.transport import ModalCall
 from artisan.modal.volumes import (
@@ -286,12 +285,11 @@ def test_runtime_rejects_unqualified_volume_flags(
         runtime.capture_modal_function()
 
 
-def test_transport_preserves_versioned_mount_profile(pack_request: ModalPack) -> None:
-    original = pack_request.calls[0]
+def test_transport_preserves_versioned_mount_profile(modal_call: ModalCall) -> None:
     profile = function_profile(
-        original.function.image_id, _resources(), volumes=(_volume(),)
+        modal_call.function.image_id, _resources(), volumes=(_volume(),)
     )
-    request = original.model_copy(update={"function": profile})
+    request = modal_call.model_copy(update={"function": profile})
     restored = ModalCall.model_validate_json(request.model_dump_json())
     assert isinstance(restored.function, ModalFunctionRuntimeWithVolumes)
     assert restored.function.mount_inventory() == (_volume(),)

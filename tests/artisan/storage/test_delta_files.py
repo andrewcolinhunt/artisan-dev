@@ -4,12 +4,9 @@ from __future__ import annotations
 
 import errno
 import json
-import os
 import random
-from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
 from pathlib import Path
-from threading import Event
 from typing import Any
 
 import polars as pl
@@ -192,72 +189,6 @@ def test_delta_scratch_disk_full_preserves_source_and_registers_no_files(
     current = DeltaSnapshot(snapshot.path, SCHEMA, fs=fs, storage_options=options)
     assert current.delta.version() == 0
     assert list(current.iter_frames()) == []
-
-
-def test_throttled_s3_upload_blocks_next_file_and_bounds_active_buffer(
-    s3_fs, monkeypatch
-):
-    from s3fs.core import S3File
-
-    fs, storage, root = s3_fs
-    options = storage.delta_storage_options()
-    snapshot = _table(root, fs, options)
-    entered, release, advanced = Event(), Event(), Event()
-    upload = S3File._upload_chunk
-    active = set()
-    buffered = []
-    produced = []
-
-    def delayed_upload(self, final=False):
-        active.add(self.path)
-        try:
-            assert len(active) == 1
-            buffered.append(self.buffer.tell())
-            if not entered.is_set():
-                entered.set()
-                assert release.wait(timeout=10), "Timed out releasing throttled upload"
-            return upload(self, final=final)
-        finally:
-            active.remove(self.path)
-
-    def frames():
-        for index in range(3):
-            produced.append(index)
-            if index:
-                advanced.set()
-            yield pl.DataFrame(
-                {
-                    "id": [str(index)],
-                    "payload": [os.urandom(6 * STREAM_CHUNK_BYTES)],
-                    "origin_step_number": [7],
-                },
-                schema=SCHEMA,
-            )
-
-    monkeypatch.setattr(S3File, "_upload_chunk", delayed_upload)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(
-            append_table_files,
-            snapshot,
-            frames(),
-            step_number=7,
-            statistics_columns=["id"],
-            target_bytes=1,
-        )
-        try:
-            assert entered.wait(timeout=10), "First upload never started"
-            assert not advanced.wait(timeout=0.1)
-            assert produced == [0]
-            assert len(active) == 1
-        finally:
-            release.set()
-        assert future.result(timeout=30) == 3
-    assert not active
-    assert max(buffered) <= 5 * STREAM_CHUNK_BYTES
-    assert not fs.transaction.files
-    current = DeltaSnapshot(snapshot.path, SCHEMA, fs=fs, storage_options=options)
-    assert current.delta.version() == 1
-    assert len(current.files) == 3
 
 
 def test_completed_file_scratch_is_released_before_next_file(backend_fs, monkeypatch):

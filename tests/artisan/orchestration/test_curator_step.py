@@ -12,7 +12,7 @@ import pytest
 from fixtures.curator_cache import DynamicCurator, stage_observed
 from fixtures.retained_acceptance import open_committer
 
-from artisan.execution.assignment_transport import AssignmentDispatch
+from artisan.execution.assignment_transport import CuratorDispatch
 from artisan.execution.curator_worker import AdmittedCurator
 from artisan.execution.recording.commands import current_recorder
 from artisan.execution.recording.parquet_writer import StagingResult
@@ -120,7 +120,7 @@ class _Runner:
         curator: AdmittedCurator,
         *,
         software: AssignmentSoftware,
-        dispatch: AssignmentDispatch,
+        dispatch: CuratorDispatch,
     ) -> _Handle:
         self.count += 1
         if self.partial_start:
@@ -201,7 +201,7 @@ def _execution(
         ),
         tracker=tracker,
         runner=runner or _Runner(committer),
-        dispatch=AssignmentDispatch(
+        dispatch=CuratorDispatch(
             committer.delta_root,
             committer.files_root,
             str(root / "staging"),
@@ -330,7 +330,7 @@ def test_curator_rejects_a_bad_claimed_seal(
         curator: AdmittedCurator,
         *,
         software: AssignmentSoftware,
-        dispatch: AssignmentDispatch,
+        dispatch: CuratorDispatch,
     ) -> CuratorHandle:
         handle = launch(curator, software=software, dispatch=dispatch)
         staged = handle.result()
@@ -424,7 +424,7 @@ def test_incomplete_curator_launch_evidence_keeps_ownership_unknown(
         curator: AdmittedCurator,
         *,
         software: AssignmentSoftware,
-        dispatch: AssignmentDispatch,
+        dispatch: CuratorDispatch,
     ) -> CuratorHandle:
         if reply == "no_owner":
             message = "Cleanup pending"
@@ -460,7 +460,7 @@ def test_cancel_while_provider_is_returning_curator_handle(
         curator: AdmittedCurator,
         *,
         software: AssignmentSoftware,
-        dispatch: AssignmentDispatch,
+        dispatch: CuratorDispatch,
     ) -> CuratorHandle:
         handle = launch(curator, software=software, dispatch=dispatch)
         entered.set()

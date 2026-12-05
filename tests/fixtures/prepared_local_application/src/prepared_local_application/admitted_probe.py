@@ -80,10 +80,9 @@ def _step(
         tracker=RetainedStepTracker(committer, "installed-controller-proof"),
         runner=runner,
         dispatch=AssignmentDispatch(
-            committer.delta_root,
-            committer.files_root,
-            str(root / "staging"),
-            StorageConfig(),
+            Path(committer.delta_root) / "_artisan" / "admissions",
+            Path(committer.files_root),
+            root / "staging",
             root / "workers",
             {
                 "PROBE_LITERAL": "a literal $value with spaces",

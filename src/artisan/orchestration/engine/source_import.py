@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import cast
 
-from fsspec import get_filesystem_class
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.errors import ArtifactIntegrityError
@@ -18,6 +17,7 @@ from artisan.storage.io.curator_external_reads import curator_carrier_read
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import (
     open_retained_store,
+    require_local_storage,
     resolve_store_files_root,
 )
 
@@ -49,13 +49,16 @@ def import_configured_outputs(
 
 
 def _source_files_root(params: IngestPipelineStep.Params) -> str:
-    if params.source_files_root is None and not params.source_storage.is_local:
-        msg = "Cloud source storage requires an explicit source_files_root"
-        raise ValueError(msg)
+    require_local_storage(
+        params.source_storage,
+        roots=(params.source_delta_root,)
+        if params.source_files_root is None
+        else (params.source_delta_root, params.source_files_root),
+    )
     return resolve_store_files_root(
         params.source_delta_root,
         params.source_files_root,
-        protocols=get_filesystem_class(params.source_storage.protocol).protocol,
+        protocols=LocalFileSystem.protocol,
     )
 
 

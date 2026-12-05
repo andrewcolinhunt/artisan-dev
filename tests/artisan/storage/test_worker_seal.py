@@ -90,7 +90,7 @@ def test_worker_capture_is_private_and_owns_its_scratch(tmp_path):
 def test_inventory_hashing_disables_remote_readahead(tmp_path, monkeypatch):
     from fsspec.implementations.local import LocalFileSystem
 
-    fs = LocalFileSystem()
+    fs = LocalFileSystem(skip_instance_cache=True)
     directory = _seal(fs, str(tmp_path))
     original_open = fs.open
 
@@ -109,7 +109,7 @@ def test_worker_capture_reads_source_in_bounded_chunks_and_decodes_only_seal(
 ):
     from fsspec.implementations.local import LocalFileSystem
 
-    fs = LocalFileSystem()
+    fs = LocalFileSystem(skip_instance_cache=True)
     directory = _seal(fs, str(tmp_path))
     original_open = fs.open
 
