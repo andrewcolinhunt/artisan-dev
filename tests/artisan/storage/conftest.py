@@ -25,7 +25,7 @@ type Backend = tuple[AbstractFileSystem, StorageConfig, str]
 @pytest.fixture
 def raw_backend_fs(tmp_path: Path) -> Backend:
     """Provide an isolated local backend location without creating a store."""
-    return LocalFileSystem(skip_instance_cache=True), StorageConfig(), str(tmp_path)
+    return LocalFileSystem(), StorageConfig(), str(tmp_path)
 
 
 @pytest.fixture
