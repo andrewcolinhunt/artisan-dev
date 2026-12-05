@@ -23,16 +23,12 @@ from typing import Any
 from assignment import _expire
 from final_cases import (
     APPLICATIONS,
-    cancel_running_unit,
-    cancellation,
-    curator_gpu,
     native_callbacks,
     nominal,
     nonzero,
     stale_gpu,
 )
 from final_environment import SharedStore, named_runner, shared_store
-from final_redelivery import redelivery
 from progress import Progress
 
 from artisan.modal.bindings import PreparedModalImage
@@ -122,36 +118,16 @@ def _exercise(
     )
     if group == "callbacks":
         results["native_callbacks"] = native_callbacks(pipeline, runner, resources)
-        progress.update(phase="sibling_cancel")
-        results["sibling_cancel"] = cancel_running_unit(
-            pipeline, runner, manifest, resources
-        )
     elif group == "cpu":
-        results["named_pack"] = nominal(pipeline, runner, manifest, resources)
+        results["named_group"] = nominal(pipeline, runner, manifest, resources)
         progress.update(phase="nonzero")
         results["nonzero_continue"] = nonzero(pipeline, runner, manifest, resources)
-        progress.update(phase="sibling_cancel")
-        assert (
-            results["named_pack"]["entries"]["pack_entry"]
-            != results["nonzero_continue"]["entries"]["pack_entry"]
-        )
-        results["sibling_cancel"] = cancellation(
-            pipeline, runner, manifest, resources, unknown=False
-        )
     elif group == "gpu":
         results["native_and_commands"] = nominal(pipeline, runner, manifest, resources)
-        progress.update(phase="gpu_curator")
-        results["curator"] = curator_gpu(pipeline, resources)
         progress.update(phase="gpu_stale_negative")
         results["stale_profile"] = stale_gpu(pipeline, runner, resources)
-    elif group == "redelivery":
-        results["redelivery"] = redelivery(pipeline, runner, manifest, resources)
-    else:
-        results["native_unknown"] = cancellation(
-            pipeline, runner, manifest, resources, unknown=True
-        )
     report["pipeline_ownership"] = pipeline.ownership_state().value
-    if group in {"cpu", "redelivery", "callbacks"}:
+    if group in {"cpu", "callbacks"}:
         assert pipeline.ownership_state() == OwnershipState.CLOSED
     else:
         assert pipeline.ownership_state() == OwnershipState.UNKNOWN

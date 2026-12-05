@@ -9,7 +9,7 @@ import time
 from concurrent.futures import Future
 
 from artisan.modal.gpu import GPUProbe, GPUProbeReply
-from artisan.modal.pack_owner import ModalFunction, ModalFunctionCall
+from artisan.modal.unit_owner import ModalFunction, ModalFunctionCall
 from artisan.orchestration.runner_api import (
     CommandOwnershipError,
     NativeGPUSoftware,

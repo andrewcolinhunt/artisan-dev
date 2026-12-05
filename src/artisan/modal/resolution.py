@@ -19,18 +19,14 @@ from artisan.orchestration.runner_api import (
     CompiledPlan,
     Environment,
     NativeGPUSoftware,
-    OperationDefinition,
     PreparedCalledOperation,
     PreparedExternalFiles,
     PreparedLocalBindings,
     PreparedToolBinding,
     RunnerResources,
     RuntimeCompatibility,
-    capture_curator_definition,
-    controller_definition_sources,
     controller_worker_sources,
     observed_controller_sources,
-    observed_definition_sources,
     select_runtime_compatibility,
     select_tool_environments,
     verify_runtime_compatibility,
@@ -38,34 +34,25 @@ from artisan.orchestration.runner_api import (
 
 
 def requirements(
-    subject: CompiledPlan | OperationDefinition,
+    plan: CompiledPlan,
     providers: tuple[type, ...],
     applications: tuple[str, ...],
 ) -> tuple[tuple[str, ...], tuple[Environment, ...]]:
     """Use the trusted collector and compiled command selections as the sole recipe."""
-    if isinstance(subject, CompiledPlan):
-        if any(
-            item.contract.execution.mode != "native"
-            for item in subject.called_operations
-        ):
-            msg = "Modal configured callbacks must be native Python operations"
-            raise ValueError(msg)
-        names, _ = observed_controller_sources(
-            subject, providers, application_modules=applications
-        )
-        declarations = tuple(
-            dict.fromkeys(
-                selected.declaration
-                for selected in select_tool_environments(subject)
-                if selected.declaration is not None
-            )
-        )
-        return names, declarations
-    capture_curator_definition(subject)
-    names, _ = observed_definition_sources(
-        (type(subject),), providers, application_modules=applications
+    if any(item.contract.execution.mode != "native" for item in plan.called_operations):
+        msg = "Modal configured callbacks must be native Python operations"
+        raise ValueError(msg)
+    names, _ = observed_controller_sources(
+        plan, providers, application_modules=applications
     )
-    return names, ()
+    declarations = tuple(
+        dict.fromkeys(
+            selected.declaration
+            for selected in select_tool_environments(plan)
+            if selected.declaration is not None
+        )
+    )
+    return names, declarations
 
 
 def function_profile(
@@ -102,29 +89,20 @@ def function_profile(
 
 
 def controller_compatibility(
-    subject: CompiledPlan | OperationDefinition,
+    plan: CompiledPlan,
     providers: tuple[type, ...],
     worker: Environment,
     image: PreparedModalImage,
     applications: tuple[str, ...],
 ) -> RuntimeCompatibility:
     """Select compatible controller packages from the prepared worker coverage."""
-    if isinstance(subject, CompiledPlan):
-        names, _sources = controller_worker_sources(
-            subject,
-            providers,
-            worker,
-            image.startup.worker,
-            application_modules=applications,
-        )
-    else:
-        names, _sources = controller_definition_sources(
-            (type(subject),),
-            providers,
-            worker,
-            image.startup.worker,
-            application_modules=applications,
-        )
+    names, _sources = controller_worker_sources(
+        plan,
+        providers,
+        worker,
+        image.startup.worker,
+        application_modules=applications,
+    )
     compatibility = image.startup.worker.compatibility
     assert compatibility is not None
     selected = select_runtime_compatibility(compatibility, names)
@@ -133,7 +111,7 @@ def controller_compatibility(
 
 
 def bind_software(
-    subject: CompiledPlan | OperationDefinition,
+    plan: CompiledPlan,
     selected: ImageSelection,
     compatibility: RuntimeCompatibility,
     resources: RunnerResources,
@@ -146,29 +124,23 @@ def bind_software(
     """Bind call paths to already resolved targets without reopening source files."""
     image = selected.image
     worker = image.startup.worker.model_copy(update={"compatibility": compatibility})
-    tools = (
-        ()
-        if not isinstance(subject, CompiledPlan)
-        else tuple(
-            PreparedToolBinding(
-                selection.call_path,
-                worker
-                if selection.declaration is None
-                or selected.targets[selection.declaration].digest == worker.digest
-                else selected.targets[selection.declaration],
-            )
-            for selection in select_tool_environments(subject)
+    tools = tuple(
+        PreparedToolBinding(
+            selection.call_path,
+            worker
+            if selection.declaration is None
+            or selected.targets[selection.declaration].digest == worker.digest
+            else selected.targets[selection.declaration],
         )
+        for selection in select_tool_environments(plan)
     )
     local = PreparedLocalBindings(
         worker=worker,
         tools=tools,
         called_operations=tuple(
             PreparedCalledOperation(contract=item.contract, environment_key=None)
-            for item in subject.called_operations
-        )
-        if isinstance(subject, CompiledPlan)
-        else (),
+            for item in plan.called_operations
+        ),
         pixi=PIXI,
         system_env=Path("/usr/bin/env"),
         launcher=image.startup.launcher,

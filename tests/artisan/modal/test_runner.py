@@ -14,14 +14,14 @@ from artisan.execution import CalledOperation
 from artisan.modal import ModalRunner, runner
 from artisan.modal.bindings import PreparedModalImage
 from artisan.modal.image_store import publish_image
-from artisan.modal.pack_owner import ModalPackOwner
 from artisan.modal.software import ModalSoftware
-from artisan.operations.curator.merge import Merge
+from artisan.modal.unit_owner import ModalGroupOwner, ModalUnitOwner
 from artisan.operations.examples.data_generator import DataGenerator
 from artisan.operations.examples.data_transformer import DataTransformer
 from artisan.operations.examples.streaming_echo import StreamingEcho
 from artisan.orchestration.engine.pipeline_submission import freeze_submission
 from artisan.orchestration.runner_api import (
+    AssignmentDispatch,
     AssignmentLaunchError,
     CancellationStatus,
     Environment,
@@ -29,6 +29,8 @@ from artisan.orchestration.runner_api import (
     RunnerResources,
     compile_definition,
 )
+from artisan.orchestration.runners.assignment import AssignmentRunner
+from artisan.orchestration.runners.curator import CuratorRunner
 
 
 class ResourceGenerator(DataGenerator):
@@ -41,28 +43,26 @@ class ResourceComposite(GenerateAndScore):
     runner_resources: RunnerResources = RunnerResources(cpus=4, memory_gb=16, gpus=1)
 
 
-class ResourceMerge(Merge):
-    name = "modal_prepare_resource_merge"
-    runner_resources: RunnerResources = RunnerResources(cpus=4, memory_gb=16, gpus=1)
+def test_modal_runner_implements_assignment_runner_only(tmp_path: Path) -> None:
+    selected = ModalRunner(Environment.from_pixi(tmp_path / "pixi.toml"), "sample")
+    assert isinstance(selected, AssignmentRunner)
+    assert not isinstance(selected, CuratorRunner)
+    for removed in ("prepare_curator", "resolve_curator", "launch_curator"):
+        assert not hasattr(selected, removed)
 
 
-@pytest.mark.parametrize(
-    "definition", [ResourceGenerator, ResourceComposite, ResourceMerge]
-)
+@pytest.mark.parametrize("definition", [ResourceGenerator, ResourceComposite])
 @pytest.mark.parametrize("override", [None, RunnerResources(memory_gb=32)])
 def test_prepare_uses_the_same_resource_defaults_and_patch_as_submission(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    definition: type[ResourceGenerator] | type[ResourceComposite] | type[ResourceMerge],
+    definition: type[ResourceGenerator] | type[ResourceComposite],
     override: RunnerResources | None,
 ) -> None:
     prepare = Mock()
     monkeypatch.setattr(ModalRunner, "_prepare", prepare)
     selected = ModalRunner(Environment.from_pixi(tmp_path / "pixi.toml"), "sample")
-    if definition is ResourceMerge:
-        selected.prepare_curator(definition(), runner_resources=override)
-    else:
-        selected.prepare(definition, runner_resources=override)
+    selected.prepare(definition, runner_resources=override)
     resources = prepare.call_args.args[1]
     assert (
         resources == freeze_submission(definition, runner_resources=override).resources
@@ -100,7 +100,7 @@ runner = ModalRunner(Environment.from_pixi(Path(sys.argv[1]), name="worker"), "s
     assert result.returncode == 0, result.stderr
 
 
-def test_resolve_creator_and_curator_only_read_prepared_requirements(
+def test_resolve_only_reads_prepared_requirements(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -125,12 +125,10 @@ def test_resolve_creator_and_curator_only_read_prepared_requirements(
     changed = selected.resolve(
         compile_definition(DataTransformer, params={"scale_factor": 7.0}), resources
     )
-    curator = selected.resolve_curator(Merge(), resources)
     assert isinstance(first, ModalSoftware)
     assert isinstance(changed, ModalSoftware)
-    assert isinstance(curator, ModalSoftware)
-    assert first.image == changed.image == curator.image == image
-    assert first.software_digest == changed.software_digest == curator.software_digest
+    assert first.image == changed.image == image
+    assert first.software_digest == changed.software_digest
     callbacks = {"reward": CalledOperation(DataGenerator, {"count": 2})}
     plan = compile_definition(DataTransformer, called_operations=callbacks)
     callback_software = selected.resolve(plan, resources)
@@ -294,7 +292,7 @@ def test_inaccessible_or_ambiguous_preparation_does_not_build_or_deploy(
     app.assert_not_called()
 
 
-def test_empty_pack_fails_before_any_owner_starts(
+def test_empty_launch_fails_before_any_owner_starts(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -307,53 +305,68 @@ def test_empty_pack_fails_before_any_owner_starts(
     owner.assert_not_called()
 
 
-def test_thread_start_failure_retains_handle_and_worker_owner(
+def test_thread_start_failure_retains_handle_and_unit_owner(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     _, worker, _ = prepared
-    owner = ModalPackOwner(Mock(), Mock(), count=1)
+    dispatch = AssignmentDispatch(
+        admissions_root=tmp_path / "admissions",
+        files_root=tmp_path / "files",
+        staging_root=tmp_path / "staging",
+        working_root=tmp_path / "work",
+    )
+    assignment = Mock()
+    owner = ModalGroupOwner((assignment,), Mock(), dispatch, Mock())
     monkeypatch.setattr(
         owner._thread, "start", Mock(side_effect=RuntimeError("start failed"))
     )
     monkeypatch.setattr(ModalRunner, "_owner", lambda *_args: owner)
-    monkeypatch.setattr(runner, "sensitive_values", lambda _dispatch: ())
-    assignment = Mock()
     selected = ModalRunner(worker, "sample")
     with pytest.raises(AssignmentLaunchError) as raised:
-        selected.launch((assignment,), software=Mock(), dispatch=Mock())
+        selected.launch((assignment,), software=Mock(), dispatch=dispatch)
     error = raised.value
     assert error.handles[0].attempt is assignment.attempt
-    assert error.handles[0].worker_owner is owner
-    assert error.worker_owners == (owner,)
+    assert error.handles[0].worker_owner is owner.units[0]
+    assert error.worker_owners == owner.units
     assert error.cancellation.status == CancellationStatus.UNKNOWN
     assert owner.ownership_state() == OwnershipState.UNKNOWN
+    assert error.handles[0].ownership_state() == OwnershipState.UNKNOWN
 
 
-def test_creator_and_curator_handles_share_the_ordered_owner(
+def test_launch_creates_distinct_unit_owners_backed_by_one_group(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     _, worker, _ = prepared
-    owner = Mock(spec=ModalPackOwner)
+    dispatch = AssignmentDispatch(
+        admissions_root=tmp_path / "admissions",
+        files_root=tmp_path / "files",
+        staging_root=tmp_path / "staging",
+        working_root=tmp_path / "work",
+    )
+    assignments = (Mock(), Mock())
+    owner = ModalGroupOwner(assignments, Mock(), dispatch, Mock())
+    started = Mock()
+    monkeypatch.setattr(owner, "start", started)
     captured = []
 
     def make_owner(
         _self: ModalRunner, admitted: tuple, _software: object, _dispatch: object
-    ) -> Mock:
+    ) -> ModalGroupOwner:
         captured.append(admitted)
         return owner
 
     monkeypatch.setattr(ModalRunner, "_owner", make_owner)
-    monkeypatch.setattr(runner, "sensitive_values", lambda _dispatch: ())
     selected = ModalRunner(worker, "sample")
-    assignments = (Mock(), Mock())
-    handles = selected.launch(assignments, software=Mock(), dispatch=Mock())
-    curator = Mock()
-    curator_handle = selected.launch_curator(curator, software=Mock(), dispatch=Mock())
-    assert captured == [assignments, (curator,)]
-    assert [handle.index for handle in handles] == [0, 1]
-    assert all(handle.worker_owner is owner for handle in handles)
-    assert curator_handle.worker_owner is owner
-    assert curator_handle.index == 0
-    assert owner.start.call_count == 2
+    handles = selected.launch(assignments, software=Mock(), dispatch=dispatch)
+    assert captured == [assignments]
+    assert len(handles) == 2
+    assert isinstance(handles[0].worker_owner, ModalUnitOwner)
+    assert isinstance(handles[1].worker_owner, ModalUnitOwner)
+    assert handles[0].worker_owner is not handles[1].worker_owner
+    assert handles[0].worker_owner is owner.units[0]
+    assert handles[1].worker_owner is owner.units[1]
+    started.assert_called_once_with()
