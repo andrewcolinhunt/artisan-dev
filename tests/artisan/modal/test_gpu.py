@@ -11,19 +11,18 @@ from uuid import uuid4
 import pytest
 from test_software import binding
 
-from artisan.modal import gpu, pack_worker, runner, software, transport
+from artisan.modal import gpu, runner, software, transport, unit_worker
 from artisan.modal.bindings import PreparedModalImage
 from artisan.modal.gpu import GPUProbe, GPUProbeReply
 from artisan.modal.image_store import publish_image
 from artisan.modal.resolution import function_profile
 from artisan.modal.software import ModalSoftware
-from artisan.operations.curator.merge import Merge
+from artisan.modal.transport import ModalCall
 from artisan.operations.examples.data_transformer import DataTransformer
 from artisan.orchestration.runner_api import (
     AssignmentLaunchError,
     CancellationStatus,
     CommandOwnershipError,
-    CuratorLaunchError,
     NativeGPUAllocation,
     NativeGPUSoftware,
     OwnershipState,
@@ -205,21 +204,21 @@ def test_worker_rejects_driver_drift_and_invalid_loader(
         gpu.capture_worker_gpu(1, current.software_profile())
 
 
-@pytest.mark.usefixtures("pack_runtime")
+@pytest.mark.usefixtures("unit_runtime")
 def test_probe_and_science_share_poisoned_worker_lease(
     prepared: tuple, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     probe = request(prepared[0])
     monkeypatch.setattr(
-        pack_worker, "probe_gpu", Mock(side_effect=CommandOwnershipError("unknown"))
+        unit_worker, "probe_gpu", Mock(side_effect=CommandOwnershipError("unknown"))
     )
     with pytest.raises(CommandOwnershipError, match="unknown"):
-        pack_worker.invoke_pack(probe.model_dump_json().encode())
-    with pytest.raises(CommandOwnershipError, match="unresolved pack"):
-        pack_worker.invoke_pack(probe.model_dump_json().encode())
+        unit_worker.invoke_unit(probe.model_dump_json().encode())
+    with pytest.raises(CommandOwnershipError, match="unresolved unit"):
+        unit_worker.invoke_unit(probe.model_dump_json().encode())
 
 
-@pytest.mark.usefixtures("pack_runtime")
+@pytest.mark.usefixtures("unit_runtime")
 def test_completed_probe_releases_lease_without_authored_entry(
     prepared: tuple, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -230,23 +229,22 @@ def test_completed_probe_releases_lease_without_authored_entry(
         entry_id=uuid4(),
         software=allocation().software_profile(),
     )
-    monkeypatch.setattr(pack_worker, "probe_gpu", lambda _: reply)
+    monkeypatch.setattr(unit_worker, "probe_gpu", lambda _: reply)
     science = Mock(side_effect=AssertionError("authored science"))
-    monkeypatch.setattr(pack_worker, "execute_call", science)
+    monkeypatch.setattr(unit_worker, "execute_call", science)
     assert (
-        pack_worker.invoke_pack(probe.model_dump_json().encode())
+        unit_worker.invoke_unit(probe.model_dump_json().encode())
         == reply.model_dump_json().encode()
     )
     assert (
-        pack_worker.invoke_pack(probe.model_dump_json().encode())
+        unit_worker.invoke_unit(probe.model_dump_json().encode())
         == reply.model_dump_json().encode()
     )
     science.assert_not_called()
 
 
-@pytest.mark.parametrize("curator", [False, True])
 def test_resolve_remeasures_before_each_cache_decision(
-    prepared: tuple, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, curator: bool
+    prepared: tuple, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     image, worker, _ = prepared
     publish_image(image, cache_root=tmp_path)
@@ -280,8 +278,6 @@ def test_resolve_remeasures_before_each_cache_decision(
     resources = RunnerResources(gpus=1, extra={"gpu_type": "A10G"})
 
     def resolve() -> object:
-        if curator:
-            return provider.resolve_curator(Merge(), resources)
         return provider.resolve(compile_definition(DataTransformer), resources)
 
     assert resolve().software_digest == resolve().software_digest
@@ -328,11 +324,11 @@ def test_gpu_probe_uses_bounded_startup_budget(
         update={"timeout_seconds": profile_timeout}
     )
     if ready_after < budget:
-        assert provider._measure_gpu(image, profile, curator=False) == measured
+        assert provider._measure_gpu(image, profile) == measured
         owner.request_close.assert_not_called()
     else:
         with pytest.raises(AssignmentLaunchError) as caught:
-            provider._measure_gpu(image, profile, curator=False)
+            provider._measure_gpu(image, profile)
         assert isinstance(caught.value.__cause__, TimeoutError)
         assert caught.value.handles == ()
         assert caught.value.worker_owners == (owner,)
@@ -341,17 +337,15 @@ def test_gpu_probe_uses_bounded_startup_budget(
     owner.result.assert_called_once_with(budget)
 
 
-@pytest.mark.parametrize("curator", [False, True])
 def test_resolution_failure_retains_unknown_probe_owner(
-    prepared: tuple, monkeypatch: pytest.MonkeyPatch, curator: bool
+    prepared: tuple, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     image, worker, _ = prepared
     function = Mock(spawn=Mock(side_effect=OSError("submission ambiguous")))
     monkeypatch.setattr(runner.ModalRunner, "_lookup_profile", lambda *_: function)
     provider = runner.ModalRunner(worker, "sample")
-    error_type = CuratorLaunchError if curator else AssignmentLaunchError
-    with pytest.raises(error_type) as caught:
-        provider._measure_gpu(image, selected(image).function, curator=curator)
+    with pytest.raises(AssignmentLaunchError) as caught:
+        provider._measure_gpu(image, selected(image).function)
     assert caught.value.handles == ()
     assert len(caught.value.worker_owners) == 1
     assert caught.value.worker_owners[0].ownership_state() == OwnershipState.UNKNOWN
@@ -359,16 +353,14 @@ def test_resolution_failure_retains_unknown_probe_owner(
 
 @pytest.mark.parametrize("phase", ["code", "driver"])
 def test_gpu_preflight_rejects_before_any_unpickle(
-    pack_request: object, monkeypatch: pytest.MonkeyPatch, phase: str
+    modal_call: ModalCall, monkeypatch: pytest.MonkeyPatch, phase: str
 ) -> None:
-    from artisan.modal.transport import ModalCall
     from artisan.orchestration.runner_api import InertCallControl
 
-    original = pack_request.calls[0]
     call = ModalCall.model_validate(
         {
-            **original.model_dump(),
-            "function": original.function.model_copy(
+            **modal_call.model_dump(),
+            "function": modal_call.function.model_copy(
                 update={"gpu_count": 1, "gpu_type": "A10G"}
             ),
             "gpu": allocation().software_profile(),
@@ -395,7 +387,7 @@ def test_gpu_preflight_rejects_before_any_unpickle(
         driver.assert_called_once_with(1, call.gpu)
 
 
-def test_gpu_software_rechecks_actual_driver_before_curator_or_creator(
+def test_gpu_software_rechecks_actual_driver_before_creator(
     prepared: tuple, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     selected_software = selected(prepared[0])
@@ -406,15 +398,11 @@ def test_gpu_software_rechecks_actual_driver_before_curator_or_creator(
         "capture_worker_gpu",
         Mock(side_effect=ValueError("current driver differs")),
     )
-    verify_creator, verify_curator = Mock(), Mock()
+    verify_creator = Mock()
     monkeypatch.setattr(PreparedLocalBindings, "verify", verify_creator)
-    monkeypatch.setattr(PreparedLocalBindings, "verify_worker", verify_curator)
-    with pytest.raises(ValueError, match="current driver"):
-        selected_software.verify_worker()
     with pytest.raises(ValueError, match="current driver"):
         selected_software.verify(compile_definition(DataTransformer))
     verify_creator.assert_not_called()
-    verify_curator.assert_not_called()
 
 
 def test_assignment_function_uses_exact_gpu_resource_string(
@@ -434,7 +422,7 @@ def test_assignment_function_uses_exact_gpu_resource_string(
     profile = function_profile(
         "im-qualified", RunnerResources(gpus=2, extra={"gpu_type": "A10G"})
     )
-    assert runner._function(application, profile) is pack_worker.invoke_pack
+    assert runner._function(application, profile) is unit_worker.invoke_unit
     assert seen[0]["gpu"] == "A10G:2"
     assert seen[0]["retries"] == 0
     assert seen[0]["max_containers"] == 1

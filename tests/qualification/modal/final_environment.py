@@ -20,10 +20,22 @@ from shared_store import MINIO_IMAGE, _check_tunnel_closed
 from artisan.modal import ModalRunner
 from artisan.modal.bindings import PreparedModalImage
 from artisan.modal.image_store import publish_image
-from artisan.modal.pack_control import write_once
 from artisan.modal.resolution import function_profile
 from artisan.modal.runner import _deployment_name, _function
 from artisan.orchestration.runner_api import Environment, RunnerResources, StorageConfig
+
+
+def _write_once(fs: object, path: str, payload: bytes) -> None:
+    try:
+        fs.pipe_file(path, payload, mode="create")  # type: ignore[attr-defined]
+    except Exception as error:
+        if (
+            getattr(error, "errno", None) == 17
+            or "412" in str(error)
+            or "PreconditionFailed" in str(error)
+        ):
+            raise FileExistsError(path) from error
+        raise
 
 
 def stop_application(app_id: str) -> dict[str, object]:
@@ -250,9 +262,9 @@ def shared_store(
                     fs.mkdir(bucket)
                     fs.pipe_file(bucket + "/signed-probe", b"verified")
                     assert fs.cat_file(bucket + "/signed-probe") == b"verified"
-                    write_once(fs, bucket + "/conditional-probe", b"first")
+                    _write_once(fs, bucket + "/conditional-probe", b"first")
                     try:
-                        write_once(fs, bucket + "/conditional-probe", b"second")
+                        _write_once(fs, bucket + "/conditional-probe", b"second")
                     except FileExistsError:
                         pass
                     else:

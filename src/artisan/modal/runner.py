@@ -15,11 +15,8 @@ from artisan.execution import CalledOperation
 from artisan.modal.bindings import ModalFunctionProfile, PreparedModalImage
 from artisan.modal.gpu import GPUProbe
 from artisan.modal.gpu_owner import GPUProbeOwner
-from artisan.modal.handles import ModalAssignmentHandle, ModalCuratorHandle
+from artisan.modal.handles import ModalAssignmentHandle
 from artisan.modal.image_store import MissingPreparedImage, lookup_image, publish_image
-from artisan.modal.pack_control import ModalPack
-from artisan.modal.pack_owner import ModalFunction, ModalPackOwner
-from artisan.modal.pack_worker import invoke_pack
 from artisan.modal.preparation import BASE_IMAGE, _require_sdk, prepare_image
 from artisan.modal.resolution import (
     bind_software,
@@ -28,7 +25,9 @@ from artisan.modal.resolution import (
     requirements,
 )
 from artisan.modal.software import ModalSoftware
-from artisan.modal.submission import prepare_call, sensitive_values, validate_dispatch
+from artisan.modal.submission import validate_dispatch
+from artisan.modal.unit_owner import ModalFunction, ModalGroupOwner
+from artisan.modal.unit_worker import invoke_unit
 from artisan.modal.volumes import (
     ModalVolumeBinding,
     resolve_volume_mounts,
@@ -37,7 +36,6 @@ from artisan.modal.volumes import (
 )
 from artisan.orchestration.runner_api import (
     AdmittedAssignment,
-    AdmittedCurator,
     AssignmentDispatch,
     AssignmentHandle,
     AssignmentLaunchError,
@@ -45,12 +43,9 @@ from artisan.orchestration.runner_api import (
     CancellationAcknowledgement,
     CancellationStatus,
     CompiledPlan,
-    CuratorHandle,
-    CuratorLaunchError,
     Definition,
     Environment,
     NativeGPUSoftware,
-    OperationDefinition,
     OwnershipState,
     Parameters,
     PreparedExternalFiles,
@@ -93,7 +88,7 @@ def _function(app: object, profile: ModalFunctionProfile) -> ModalFunction:
             str(mount.mount_path): modal.Volume.from_id(mount.volume_id).read_only()
             for mount in profile.mount_inventory()
         },
-    )(invoke_pack)
+    )(invoke_unit)
 
 
 @dataclass(frozen=True)
@@ -102,8 +97,8 @@ class ModalRunner:
 
     Construction does no observation or provisioning. Explicit preparation builds
     and deploys the assignment entrypoint. Resolution reads existing evidence;
-    launch only invokes a previously prepared endpoint. Ordered units share one
-    SDK input while retaining independent command cancellation and result handles.
+    launch invokes one Modal call per unit over an ephemeral transfer volume while
+    retaining independent result and cancellation handles.
     """
 
     environment: Environment
@@ -158,23 +153,9 @@ class ModalRunner:
             application_modules,
         )
 
-    def prepare_curator(
-        self,
-        operation: OperationDefinition,
-        *,
-        runner_resources: RunnerResources | None = None,
-        application_modules: tuple[str, ...] = (),
-    ) -> None:
-        bootstrap_applications(application_modules, purpose="Modal curator preparation")
-        self._prepare(
-            operation,
-            merge_runner_resources(operation.runner_resources, runner_resources),
-            application_modules,
-        )
-
     def _prepare(
         self,
-        subject: CompiledPlan | OperationDefinition,
+        plan: CompiledPlan,
         resources: RunnerResources,
         applications: tuple[str, ...],
     ) -> None:
@@ -183,7 +164,7 @@ class ModalRunner:
         function_profile("im-pending", resources)
         mounts = resolve_volume_mounts(self.volumes)
         providers = self._providers()
-        names, tools = requirements(subject, providers, applications)
+        names, tools = requirements(plan, providers, applications)
         try:
             image = lookup_image(
                 self.environment,
@@ -201,12 +182,12 @@ class ModalRunner:
                 base_image=self.base_image,
             )
             controller_compatibility(
-                subject, providers, self.environment, image, applications
+                plan, providers, self.environment, image, applications
             )
             publish_image(image, cache_root=self.cache_root)
         else:
             controller_compatibility(
-                subject, providers, self.environment, image, applications
+                plan, providers, self.environment, image, applications
             )
         profile = function_profile(image.image_id, resources, volumes=mounts)
         if self._deployment_exists(image, profile):
@@ -238,25 +219,16 @@ class ModalRunner:
     ) -> AssignmentSoftware:
         return self._resolve(plan, runner_resources, application_modules)
 
-    def resolve_curator(
-        self,
-        operation: OperationDefinition,
-        runner_resources: RunnerResources,
-        *,
-        application_modules: tuple[str, ...] = (),
-    ) -> AssignmentSoftware:
-        return self._resolve(operation, runner_resources, application_modules)
-
     def _resolve(
         self,
-        subject: CompiledPlan | OperationDefinition,
+        plan: CompiledPlan,
         resources: RunnerResources,
         applications: tuple[str, ...],
     ) -> ModalSoftware:
         function_profile("im-pending", resources)
         mounts = resolve_volume_mounts(self.volumes)
         providers = self._providers()
-        names, tools = requirements(subject, providers, applications)
+        names, tools = requirements(plan, providers, applications)
         selected = lookup_image(
             self.environment,
             tools,
@@ -266,17 +238,15 @@ class ModalRunner:
         )
         image = selected.image
         compatibility = controller_compatibility(
-            subject, providers, self.environment, image, applications
+            plan, providers, self.environment, image, applications
         )
         profile = function_profile(image.image_id, resources, volumes=mounts)
         if mounts and not self._deployment_exists(image, profile):
             message = "Modal endpoint with the selected volumes is not prepared"
             raise ValueError(message)
-        gpu = self._measure_gpu(
-            image, profile, curator=not isinstance(subject, CompiledPlan)
-        )
+        gpu = self._measure_gpu(image, profile)
         return bind_software(
-            subject,
+            plan,
             selected,
             compatibility,
             resources,
@@ -290,8 +260,6 @@ class ModalRunner:
         self,
         image: PreparedModalImage,
         profile: ModalFunctionProfile,
-        *,
-        curator: bool,
     ) -> NativeGPUSoftware | None:
         if not profile.gpu_count:
             return None
@@ -317,9 +285,8 @@ class ModalRunner:
             return result
         except BaseException as error:
             owner.request_close(deadline)
-            failure = CuratorLaunchError if curator else AssignmentLaunchError
             message = "Modal GPU qualification failed"
-            raise failure(
+            raise AssignmentLaunchError(
                 message,
                 handles=(),
                 worker_owners=(owner,),
@@ -345,32 +312,26 @@ class ModalRunner:
 
     def _owner(
         self,
-        admitted: tuple[AdmittedAssignment | AdmittedCurator, ...],
+        admitted: tuple[AdmittedAssignment, ...],
         software: AssignmentSoftware,
         dispatch: AssignmentDispatch,
-    ) -> ModalPackOwner:
+    ) -> ModalGroupOwner:
         if not isinstance(software, ModalSoftware):
             message = "Modal launch requires exact resolved Modal software"
             raise TypeError(message)
         validate_dispatch(dispatch, software)
+        for item in admitted:
+            if not isinstance(item, AdmittedAssignment):
+                message = "Modal launch requires an admitted assignment for every unit"
+                raise TypeError(message)
+            if (
+                item.attempt.software_digest != software.software_digest
+                or item.attempt.software_cacheable != software.software_cacheable
+            ):
+                message = "Modal assignment differs from its admitted software"
+                raise ValueError(message)
         function = self._lookup_function(software)
-
-        def prepare() -> ModalPack:
-            return ModalPack(
-                pack_id=uuid4(),
-                staging_root=dispatch.staging_root,
-                storage=dispatch.storage,
-                calls=tuple(
-                    prepare_call(item, software, dispatch) for item in admitted
-                ),
-            )
-
-        return ModalPackOwner(
-            function,
-            prepare,
-            count=len(admitted),
-            sensitive_values=sensitive_values(dispatch),
-        )
+        return ModalGroupOwner(admitted, software, dispatch, function)
 
     def launch(
         self,
@@ -384,45 +345,17 @@ class ModalRunner:
             raise ValueError(msg)
         owner = self._owner(tuple(assignments), software, dispatch)
         handles = tuple(
-            ModalAssignmentHandle(
-                item.attempt,
-                owner,
-                index=index,
-                sensitive_values=sensitive_values(dispatch),
-            )
-            for index, item in enumerate(assignments)
+            ModalAssignmentHandle(item.attempt, unit_owner)
+            for item, unit_owner in zip(assignments, owner.units, strict=True)
         )
         try:
             owner.start()
         except Exception as error:
-            msg = "Modal pack startup failed"
+            msg = "Modal unit group startup failed"
             raise AssignmentLaunchError(
                 msg,
                 handles=handles,
-                worker_owners=(owner,),
+                worker_owners=owner.units,
                 cancellation=CancellationAcknowledgement(CancellationStatus.UNKNOWN),
             ) from error
         return handles
-
-    def launch_curator(
-        self,
-        curator: AdmittedCurator,
-        *,
-        software: AssignmentSoftware,
-        dispatch: AssignmentDispatch,
-    ) -> CuratorHandle:
-        owner = self._owner((curator,), software, dispatch)
-        handle = ModalCuratorHandle(
-            curator.admission, owner, sensitive_values=sensitive_values(dispatch)
-        )
-        try:
-            owner.start()
-        except Exception as error:
-            message = "Modal curator startup failed"
-            raise CuratorLaunchError(
-                message,
-                handles=(handle,),
-                worker_owners=(owner,),
-                cancellation=CancellationAcknowledgement(CancellationStatus.UNKNOWN),
-            ) from error
-        return handle

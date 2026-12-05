@@ -14,8 +14,8 @@ from artisan.modal import transport
 from artisan.modal.bindings import ModalFunctionRuntime, ModalRuntimePayload
 from artisan.modal.transport import ModalCall
 from artisan.orchestration.runner_api import (
-    CuratorAdmissionReference,
-    CuratorReplyContext,
+    AssignmentAttempt,
+    AssignmentReplyContext,
     InertCallControl,
     InertCallResult,
     OwnershipState,
@@ -50,9 +50,16 @@ def submitted(monkeypatch: pytest.MonkeyPatch) -> ModalCall:
         ),
         payload_sha256=hashlib.sha256(payload).hexdigest(),
     )
-    context = CuratorReplyContext(
-        admission=CuratorAdmissionReference(
-            step_run_id="a" * 32, admission_digest="b" * 32
+    context = AssignmentReplyContext(
+        attempt=AssignmentAttempt.model_validate(
+            {
+                "assignment": {"step_run_id": "a" * 32, "unit_index": 0},
+                "attempt": 0,
+                "generation": 0,
+                "recipe_digest": "b" * 32,
+                "software_digest": "c" * 64,
+                "input_context_digest": "d" * 32,
+            }
         ),
         payload_sha256=header.payload_sha256,
         sensitive_values=(),

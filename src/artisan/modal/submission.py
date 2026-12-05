@@ -2,92 +2,83 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from pathlib import Path
 
-from artisan.modal.diagnostics import sensitive_strings
 from artisan.modal.software import ModalSoftware
 from artisan.modal.transport import ModalCall
 from artisan.orchestration.runner_api import (
     AdmittedAssignment,
-    AdmittedCurator,
     AssignmentDispatch,
     AssignmentReplyContext,
-    CuratorReplyContext,
-    execute_admitted_assignment,
-    execute_admitted_curator,
+    WorkerExecutionContext,
+    execute_staged_assignment,
     serialize_worker_call,
 )
 
 
+def _require_local_root(path: object, label: str) -> None:
+    if not isinstance(path, Path) or not path.is_absolute() or ".." in path.parts:
+        message = f"Modal {label} must be an explicit normalized absolute local path"
+        raise ValueError(message)
+
+
 def validate_dispatch(dispatch: AssignmentDispatch, software: ModalSoftware) -> None:
-    """Require shared S3 authority, never controller-local paths or a mirror."""
-    if dispatch.storage.protocol != "s3":
-        message = "Modal assignments require explicit shared S3 storage"
-        raise ValueError(message)
-    if any(
-        not path.startswith("s3://") or not path.removeprefix("s3://").partition("/")[0]
-        for path in (dispatch.delta_root, dispatch.files_root, dispatch.staging_root)
-    ):
-        message = "Modal store and staging roots must be explicit S3 locations"
-        raise ValueError(message)
+    """Require local normalized dispatch roots and matching application modules."""
+    if not isinstance(dispatch, AssignmentDispatch):
+        message = "Modal assignments require a local AssignmentDispatch"
+        raise TypeError(message)
+    _require_local_root(dispatch.admissions_root, "admissions root")
+    _require_local_root(dispatch.files_root, "files root")
+    _require_local_root(dispatch.staging_root, "staging root")
+    _require_local_root(dispatch.working_root, "working root")
     if dispatch.application_modules != software.application_modules:
         message = "Modal dispatch differs from the qualified application initializers"
         raise ValueError(message)
 
 
 def sensitive_values(dispatch: AssignmentDispatch) -> tuple[str, ...]:
-    """Capture explicit injected/storage values before writing any worker reply."""
-
-    return (
-        *dispatch.runtime_env.values(),
-        *sensitive_strings(dispatch.storage.options),
-        *dispatch.storage.delta_options.values(),
-    )
+    """Capture explicit injected runtime values before writing any worker reply."""
+    return tuple(dispatch.runtime_env.values())
 
 
 def prepare_call(
-    admitted: AdmittedAssignment | AdmittedCurator,
+    admitted: AdmittedAssignment,
     software: ModalSoftware,
-    dispatch: AssignmentDispatch,
+    context: WorkerExecutionContext,
+    *,
+    sensitive: tuple[str, ...] = (),
 ) -> ModalCall:
-    """Serialize within retained controller ownership; every worker entry is fresh."""
-    validate_dispatch(dispatch, software)
-    function: Callable[..., object]
-    if isinstance(admitted, AdmittedAssignment):
-        if (
-            admitted.attempt.software_digest != software.software_digest
-            or admitted.attempt.software_cacheable != software.software_cacheable
-        ):
-            message = "Modal assignment differs from its admitted software"
-            raise ValueError(message)
-        function = execute_admitted_assignment
-    else:
-        function = execute_admitted_curator
+    """Serialize one admitted store-blind assignment for Modal invocation."""
+    if not isinstance(admitted, AdmittedAssignment):
+        message = "Modal execution requires an admitted assignment"
+        raise TypeError(message)
+    if (
+        admitted.attempt.software_digest != software.software_digest
+        or admitted.attempt.software_cacheable != software.software_cacheable
+    ):
+        message = "Modal assignment differs from its admitted software"
+        raise ValueError(message)
+    if context.application_modules != software.application_modules:
+        message = "Modal execution context differs from the qualified application initializers"
+        raise ValueError(message)
     prepared = serialize_worker_call(
-        function,
+        execute_staged_assignment,
         compatibility=software.compatibility,
-        args=(admitted, software, dispatch),
+        args=(admitted, software, context),
         application_modules=software.application_modules,
     )
-    context: AssignmentReplyContext | CuratorReplyContext
-    if isinstance(admitted, AdmittedAssignment):
-        context = AssignmentReplyContext(
-            attempt=admitted.attempt,
-            payload_sha256=prepared.header.payload_sha256,
-            sensitive_values=sensitive_values(dispatch),
-        )
-    else:
-        context = CuratorReplyContext(
-            admission=admitted.admission,
-            payload_sha256=prepared.header.payload_sha256,
-            sensitive_values=sensitive_values(dispatch),
-        )
+    redacted = tuple(dict.fromkeys((*sensitive, *context.runtime_env.values())))
+    reply_context = AssignmentReplyContext(
+        attempt=admitted.attempt,
+        payload_sha256=prepared.header.payload_sha256,
+        sensitive_values=redacted,
+    )
     return ModalCall(
         function=software.function,
         runtime=software.image.startup.runtime,
         gpu=software.gpu,
         header=prepared.header,
         payload=prepared.payload,
-        reply_context=context.model_dump_json().encode(),
-        preserve_working=dispatch.preserve_working,
+        reply_context=reply_context.model_dump_json().encode(),
+        preserve_working=context.preserve_working,
     )

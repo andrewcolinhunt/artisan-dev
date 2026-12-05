@@ -1,0 +1,1019 @@
+"""Single-unit Modal worker: lease enforcement, transfer staging, tamper detection, and cleanup."""
+
+from __future__ import annotations
+
+import hashlib
+import threading
+from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+from conftest import InMemoryVolume
+from pydantic import ValidationError
+
+from artisan.modal import transport, unit_worker
+from artisan.modal.bindings import ModalFunctionRuntime, PreparedModalImage
+from artisan.modal.gpu import GPUProbe, GPUProbeReply
+from artisan.modal.transport import ModalCall
+from artisan.modal.unit_worker import ModalUnitCall, invoke_unit
+from artisan.operations.examples.data_generator import DataGenerator
+from artisan.orchestration.runner_api import (
+    AssignmentAttempt,
+    AssignmentReply,
+    AssignmentReplyContext,
+    CommandOwnershipError,
+    CuratorAdmissionReference,
+    CuratorReplyContext,
+    Environment,
+    InertCallResult,
+    NativeGPUAllocation,
+    OwnershipState,
+    SealedDelivery,
+    WorkerTransportHeader,
+    compile_definition,
+    load_staged_admission,
+)
+from artisan.schemas.artifact.csv import CSVArtifact
+from artisan.schemas.artifact.external_descriptor import (
+    ExternalFile,
+    ExternalFilesDescriptor,
+    PreparedExternalFiles,
+    expected_receipt_digest,
+)
+from artisan.schemas.execution.admission import (
+    AdmissionRecord,
+    AdmissionReference,
+    ManagedCarrier,
+)
+from artisan.schemas.execution.assignment import (
+    DeliveryIdentity,
+    SuccessfulDelivery,
+)
+from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
+from artisan.schemas.execution.external_access import (
+    ExternalAccessBinding,
+    ExternalAccessMount,
+    ExternalAccessRecord,
+)
+from artisan.schemas.execution.retained_result import (
+    ExternalCarrier,
+    RetainedTableFile,
+    StagedResultManifest,
+)
+from artisan.schemas.provenance.occurrence import OccurrenceAddress
+from artisan.schemas.provenance.projection import BoundaryProjection
+from artisan.storage.core.store_format import initialize_retained_store
+from artisan.storage.io.admission import admission_directory, publish_admission
+from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
+from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
+
+
+def _make_call(
+    image: PreparedModalImage,
+    attempt: AssignmentAttempt,
+    *,
+    preserve_working: bool = False,
+    sensitive_values: tuple[str, ...] = (),
+) -> ModalCall:
+    payload = b"opaque unit payload"
+    header = WorkerTransportHeader(
+        compatibility=image.startup.worker.compatibility,
+        payload_sha256=hashlib.sha256(payload).hexdigest(),
+    )
+    context = AssignmentReplyContext(
+        attempt=attempt,
+        payload_sha256=header.payload_sha256,
+        sensitive_values=sensitive_values,
+    )
+    return ModalCall(
+        function=ModalFunctionRuntime(
+            image_id="im-qualified",
+            milli_cpu=1000,
+            memory_mb=1024,
+            gpu_count=0,
+            gpu_type="",
+            max_inputs=1,
+            timeout_seconds=60,
+        ),
+        runtime=image.startup.runtime,
+        header=header,
+        payload=payload,
+        reply_context=context.model_dump_json().encode(),
+        preserve_working=preserve_working,
+    )
+
+
+def _empty_boundary() -> BoundaryProjection:
+    return BoundaryProjection(
+        boundary_inputs=(),
+        input_attribution=(),
+        occurrences=(),
+        exports=(),
+    )
+
+
+def _seed_empty_admission(
+    volume: InMemoryVolume,
+    attempt: AssignmentAttempt,
+    *,
+    unit_index: int = 0,
+) -> AdmissionReference:
+    plan = compile_definition(DataGenerator, params={"count": 1})
+    boundary = _empty_boundary()
+    record = AdmissionRecord(
+        attempt=attempt,
+        step_number=0,
+        recipe=plan.recipe,
+        boundary=boundary,
+        tables=(),
+    )
+    encoded = canonical_json_bytes(record.model_dump(mode="json"))
+    volume.files[f"/inputs/unit-{unit_index}/admission.json"] = encoded
+    return AdmissionReference(
+        attempt=attempt, record_digest=compute_content_digest(encoded)
+    )
+
+
+def _stage_synthetic_delivery(
+    staged_root: Path, attempt: AssignmentAttempt, *, include_carrier: bool = True
+) -> tuple[SealedDelivery, DeliveryDiagnostics, dict[str, bytes]]:
+    delivery = DeliveryIdentity(attempt=attempt, delivery_id=uuid4().hex)
+    delivery_dir = staged_root / delivery.delivery_id
+    delivery_dir.mkdir(parents=True, exist_ok=True)
+    table_bytes = b"synthetic-parquet-payload"
+    table_path = delivery_dir / "exports.parquet"
+    table_path.write_bytes(table_bytes)
+    files = {"exports.parquet": table_bytes}
+    carriers: tuple[ExternalCarrier, ...] = ()
+    if include_carrier:
+        carrier_bytes = b"external-carrier-content"
+        carrier_digest = compute_content_digest(carrier_bytes)
+        carrier_name = f"carrier-{carrier_digest}.bin"
+        (delivery_dir / carrier_name).write_bytes(carrier_bytes)
+        files[carrier_name] = carrier_bytes
+        carriers = (
+            ExternalCarrier(
+                filename=carrier_name,
+                digest=carrier_digest,
+                size_bytes=len(carrier_bytes),
+            ),
+        )
+    bindings = (
+        ()
+        if not carriers
+        else ({"artifact_id": "a" * 32, "filename": carriers[0].filename},)
+    )
+    manifest = StagedResultManifest.model_validate(
+        {
+            "completion": SuccessfulDelivery(
+                delivery=delivery,
+                computation_complete=True,
+                cleanup_complete=True,
+            ),
+            "projection_digest": "b" * 32,
+            "tables": (
+                RetainedTableFile(
+                    table_path="exports",
+                    filename="exports.parquet",
+                    digest=compute_content_digest(table_bytes),
+                    size_bytes=len(table_bytes),
+                    row_count=1,
+                ),
+            ),
+            "carriers": carriers,
+            "external_bindings": bindings,
+        }
+    )
+    seal_bytes = canonical_json_bytes(manifest.model_dump(mode="json"))
+    (delivery_dir / RETAINED_SEAL_FILENAME).write_bytes(seal_bytes)
+    files[RETAINED_SEAL_FILENAME] = seal_bytes
+    seal_digest = compute_content_digest(seal_bytes)
+    receipt = SealedDelivery(
+        delivery=delivery,
+        seal_uri=str(delivery_dir / RETAINED_SEAL_FILENAME),
+        seal_digest=seal_digest,
+    )
+    diagnostics = DeliveryDiagnostics(
+        delivery=delivery,
+        timestamp_start=datetime(2026, 1, 1, tzinfo=UTC),
+        seal_digest=seal_digest,
+        outcome="success",
+        cleanup="closed",
+        duration_seconds=0.1,
+        invocations=(),
+        omitted_invocations=0,
+        phase=None,
+        call_path=(),
+        error=None,
+    )
+    return receipt, diagnostics, files
+
+
+def _make_attempt(recipe_digest: str, input_context_digest: str) -> AssignmentAttempt:
+    return AssignmentAttempt.model_validate(
+        {
+            "assignment": {"step_run_id": "1" * 32, "unit_index": 0},
+            "attempt": 0,
+            "generation": 0,
+            "recipe_digest": recipe_digest,
+            "software_digest": "3" * 64,
+            "input_context_digest": input_context_digest,
+        }
+    )
+
+
+def test_modal_unit_call_rejects_curator_reply_context(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+) -> None:
+    image, _, _ = prepared
+    payload = b"curator payload"
+    header = WorkerTransportHeader(
+        compatibility=image.startup.worker.compatibility,
+        payload_sha256=hashlib.sha256(payload).hexdigest(),
+    )
+    curator_context = CuratorReplyContext(
+        admission=CuratorAdmissionReference(
+            step_run_id="1" * 32, admission_digest="a" * 32
+        ),
+        payload_sha256=header.payload_sha256,
+        sensitive_values=(),
+    )
+    call = ModalCall(
+        function=ModalFunctionRuntime(
+            image_id="im-qualified",
+            milli_cpu=1000,
+            memory_mb=1024,
+            gpu_count=0,
+            gpu_type="",
+            max_inputs=1,
+            timeout_seconds=60,
+        ),
+        runtime=image.startup.runtime,
+        header=header,
+        payload=payload,
+        reply_context=curator_context.model_dump_json().encode(),
+    )
+    with pytest.raises(ValidationError):
+        ModalUnitCall(
+            nonce=uuid4(),
+            transfer_volume_id="vo-test",
+            unit_index=0,
+            call=call,
+        )
+
+
+@pytest.mark.usefixtures("unit_runtime")
+@pytest.mark.parametrize("preserve_working", [False, True])
+def test_invoke_unit_downloads_inputs_uploads_outputs_and_manages_unit_root(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    preserve_working: bool,
+) -> None:
+    from fsspec.implementations.local import LocalFileSystem
+
+    from artisan.operations.examples.data_transformer import DataTransformer
+    from artisan.schemas.provenance.projection import (
+        BoundaryInputAttribution,
+        ProjectedOccurrence,
+        RoleOccurrences,
+    )
+
+    image, _, _ = prepared
+    fs = LocalFileSystem()
+    delta_root = str(tmp_path / "delta")
+    files_root = str(tmp_path / "files")
+    initialize_retained_store(delta_root, fs=fs)
+
+    # Publish a real admission with a Parquet input table
+    plan = compile_definition(DataTransformer)
+    csv_artifact = CSVArtifact.draft(b"id,x,y,z,score\na,1,2,3,4\n", "in.csv")
+    csv_artifact.finalize()
+
+    addr_csv = OccurrenceAddress(invocation_id="boundary", role="dataset", index=0)
+    boundary = BoundaryProjection(
+        boundary_inputs=(RoleOccurrences(role="dataset", occurrences=(addr_csv,)),),
+        occurrences=(
+            ProjectedOccurrence(
+                address=addr_csv,
+                artifact_id=csv_artifact.artifact_id,
+                artifact_type=csv_artifact.artifact_type,
+            ),
+        ),
+        input_attribution=(BoundaryInputAttribution(boundary=addr_csv, producer=None),),
+        exports=(),
+    )
+    attempt = _make_attempt(plan.recipe.digest, boundary.input_context_digest)
+    ref = publish_admission(
+        attempt,
+        plan.recipe,
+        boundary,
+        {addr_csv: csv_artifact},
+        step_number=1,
+        delta_root=delta_root,
+        files_root=files_root,
+        fs=fs,
+    )
+
+    # Also test carrier + external-access download by adding them to the volume directly
+    adm_dir = Path(admission_directory(delta_root, attempt))
+    volume = InMemoryVolume("vo-transfer-1")
+    for local_file in sorted(adm_dir.iterdir()):
+        volume.files[f"/inputs/unit-2/{local_file.name}"] = local_file.read_bytes()
+
+    nonce = uuid4()
+    unit_root = transport.WORKING_ROOT / f"unit-{nonce}"
+    uploaded_delivery_id: list[str] = []
+    expected_outputs: dict[str, bytes] = {}
+
+    def fake_execute_call(call: ModalCall, _control: object) -> InertCallResult:
+        # Verify inputs were downloaded cleanly and pass load_staged_admission
+        with load_staged_admission(
+            ref,
+            admission_dir=unit_root / "inputs",
+            carriers_root=unit_root / "files",
+        ) as captured:
+            assert captured.artifacts[addr_csv].artifact_id == csv_artifact.artifact_id
+
+        receipt, diagnostics, files = _stage_synthetic_delivery(
+            unit_root / "staged", attempt, include_carrier=True
+        )
+        uploaded_delivery_id.append(receipt.delivery.delivery_id)
+        expected_outputs.update(files)
+        reply = AssignmentReply(
+            attempt=attempt, kind="success", receipt=receipt, diagnostics=diagnostics
+        )
+        return InertCallResult(
+            entry_id=uuid4(),
+            ownership=OwnershipState.CLOSED,
+            reply=reply.model_dump_json().encode(),
+            retained_working=preserve_working,
+        )
+
+    monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
+    monkeypatch.setattr(unit_worker, "execute_call", fake_execute_call)
+
+    request = ModalUnitCall(
+        nonce=nonce,
+        transfer_volume_id=volume.object_id,
+        unit_index=2,
+        call=_make_call(image, attempt, preserve_working=preserve_working),
+    )
+    raw = invoke_unit(request.model_dump_json().encode())
+    outcome = InertCallResult.model_validate_json(raw)
+    assert outcome.ownership == OwnershipState.CLOSED
+    assert outcome.reply is not None
+    reply = AssignmentReply.model_validate_json(outcome.reply)
+    assert reply.kind == "success"
+
+    # Verify every staged file was uploaded to /outputs/unit-2/{delivery_id}/{filename}
+    delivery_id = uploaded_delivery_id[0]
+    for name, content in expected_outputs.items():
+        assert volume.files[f"/outputs/unit-2/{delivery_id}/{name}"] == content
+
+    # Verify unit_root cleanup policy and lease release
+    assert unit_root.exists() is preserve_working
+    assert unit_worker._lease.acquire(blocking=False)
+    unit_worker._lease.release()
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_invoke_unit_downloads_sharded_carriers_and_external_access(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from artisan.schemas.execution.admission import (
+        AdmissionRecordWithAccess,
+        ManagedArtifactBinding,
+    )
+
+    image, _, _ = prepared
+    plan = compile_definition(DataGenerator, params={"count": 1})
+    boundary = _empty_boundary()
+    attempt = _make_attempt(plan.recipe.digest, boundary.input_context_digest)
+    carrier_bytes = b"sharded-carrier-data"
+    carrier_digest = compute_content_digest(carrier_bytes)
+    carrier = ManagedCarrier(digest=carrier_digest, size_bytes=len(carrier_bytes))
+
+    # Build a synthetic AdmissionRecordWithAccess (version 2)
+    access = ExternalAccessRecord(
+        attempt=attempt,
+        provider="modal",
+        mounts=(
+            ExternalAccessMount(
+                source_id="vo-weights", target=Path("/mnt/artisan-external/models")
+            ),
+        ),
+        bindings=(
+            ExternalAccessBinding(
+                artifact_id="d" * 32,
+                prepared=PreparedExternalFiles(
+                    root=Path("/mnt/artisan-external/models/v1"),
+                    descriptor=ExternalFilesDescriptor(
+                        files=(
+                            ExternalFile(
+                                path="weights.bin",
+                                content_hash="e" * 32,
+                                size_bytes=4,
+                            ),
+                        )
+                    ),
+                    receipt_digest=expected_receipt_digest(
+                        ExternalFilesDescriptor(
+                            files=(
+                                ExternalFile(
+                                    path="weights.bin",
+                                    content_hash="e" * 32,
+                                    size_bytes=4,
+                                ),
+                            )
+                        )
+                    ),
+                ),
+            ),
+        ),
+    )
+    access_bytes = canonical_json_bytes(access.model_dump(mode="json"))
+    record = AdmissionRecordWithAccess(
+        attempt=attempt,
+        step_number=0,
+        recipe=plan.recipe,
+        boundary=boundary,
+        tables=(),
+        carriers=(carrier,),
+        external_bindings=(
+            ManagedArtifactBinding(artifact_id="c" * 32, carrier_digest=carrier_digest),
+        ),
+        access_digest=access.digest,
+        access_artifact_ids=("d" * 32,),
+    )
+    record_bytes = canonical_json_bytes(record.model_dump(mode="json"))
+
+    volume = InMemoryVolume("vo-transfer-2")
+    volume.files["/inputs/unit-0/admission.json"] = record_bytes
+    volume.files["/inputs/unit-0/external-access.json"] = access_bytes
+    volume.files[f"/inputs/carriers/{carrier_digest}.bin"] = carrier_bytes
+
+    nonce = uuid4()
+    unit_root = transport.WORKING_ROOT / f"unit-{nonce}"
+    observed_files: dict[str, bytes] = {}
+
+    def fake_execute_call(_call: ModalCall, _control: object) -> InertCallResult:
+        observed_files["admission"] = (
+            unit_root / "inputs" / "admission.json"
+        ).read_bytes()
+        observed_files["access"] = (
+            unit_root / "inputs" / "external-access.json"
+        ).read_bytes()
+        observed_files["carrier"] = (
+            unit_root / "files" / carrier.relative_path
+        ).read_bytes()
+        reply = AssignmentReply(
+            attempt=attempt, kind="infrastructure", message="stop-after-check"
+        )
+        return InertCallResult(
+            entry_id=uuid4(),
+            ownership=OwnershipState.CLOSED,
+            reply=reply.model_dump_json().encode(),
+            retained_working=False,
+        )
+
+    monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
+    monkeypatch.setattr(unit_worker, "execute_call", fake_execute_call)
+
+    request = ModalUnitCall(
+        nonce=nonce,
+        transfer_volume_id=volume.object_id,
+        unit_index=0,
+        call=_make_call(image, attempt),
+    )
+    raw = invoke_unit(request.model_dump_json().encode())
+    assert InertCallResult.model_validate_json(raw).ownership == OwnershipState.CLOSED
+    assert observed_files["admission"] == record_bytes
+    assert observed_files["access"] == access_bytes
+    assert observed_files["carrier"] == carrier_bytes
+    assert not unit_root.exists()
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_invoke_unit_enforces_single_lease_and_poisons_on_unknown(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image, _, _ = prepared
+    plan = compile_definition(DataGenerator, params={"count": 1})
+    attempt = _make_attempt(plan.recipe.digest, _empty_boundary().input_context_digest)
+    volume = InMemoryVolume()
+    _seed_empty_admission(volume, attempt)
+    monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_unknown(_call: ModalCall, _control: object) -> InertCallResult:
+        entered.set()
+        assert release.wait(3)
+        return InertCallResult(
+            entry_id=uuid4(),
+            ownership=OwnershipState.UNKNOWN,
+            error="subprocess leaked",
+            retained_working=True,
+        )
+
+    monkeypatch.setattr(unit_worker, "execute_call", slow_unknown)
+
+    nonce_1 = uuid4()
+    request_1 = ModalUnitCall(
+        nonce=nonce_1,
+        transfer_volume_id=volume.object_id,
+        unit_index=0,
+        call=_make_call(image, attempt),
+    )
+    results: list[bytes] = []
+    worker_thread = threading.Thread(
+        target=lambda: results.append(
+            invoke_unit(request_1.model_dump_json().encode())
+        ),
+        daemon=True,
+    )
+    worker_thread.start()
+    try:
+        assert entered.wait(2)
+        # Concurrent call while first is active MUST fail immediately with CommandOwnershipError
+        request_2 = ModalUnitCall(
+            nonce=uuid4(),
+            transfer_volume_id=volume.object_id,
+            unit_index=0,
+            call=_make_call(image, attempt),
+        )
+        with pytest.raises(CommandOwnershipError, match="active or unresolved"):
+            invoke_unit(request_2.model_dump_json().encode())
+    finally:
+        release.set()
+        worker_thread.join(2)
+
+    outcome = InertCallResult.model_validate_json(results[0])
+    assert outcome.ownership == OwnershipState.UNKNOWN
+    # unit_root retained on UNKNOWN
+    assert (transport.WORKING_ROOT / f"unit-{nonce_1}").exists()
+    # Container stays permanently poisoned after UNKNOWN
+    with pytest.raises(CommandOwnershipError, match="active or unresolved"):
+        invoke_unit(request_1.model_dump_json().encode())
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_invoke_unit_converts_upload_failure_into_closed_infrastructure_reply(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image, _, _ = prepared
+    plan = compile_definition(DataGenerator, params={"count": 1})
+    attempt = _make_attempt(plan.recipe.digest, _empty_boundary().input_context_digest)
+
+    def fail_upload(remote_path: str) -> None:
+        if remote_path.startswith("/outputs/"):
+            msg = "volume quota exceeded secret-token"
+            raise OSError(msg)
+
+    volume = InMemoryVolume(on_upload=fail_upload)
+    _seed_empty_admission(volume, attempt)
+    monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
+
+    nonce = uuid4()
+    unit_root = transport.WORKING_ROOT / f"unit-{nonce}"
+
+    def fake_execute_call(_call: ModalCall, _control: object) -> InertCallResult:
+        receipt, diagnostics, _ = _stage_synthetic_delivery(
+            unit_root / "staged", attempt
+        )
+        reply = AssignmentReply(
+            attempt=attempt, kind="success", receipt=receipt, diagnostics=diagnostics
+        )
+        return InertCallResult(
+            entry_id=uuid4(),
+            ownership=OwnershipState.CLOSED,
+            reply=reply.model_dump_json().encode(),
+            retained_working=False,
+        )
+
+    monkeypatch.setattr(unit_worker, "execute_call", fake_execute_call)
+
+    request = ModalUnitCall(
+        nonce=nonce,
+        transfer_volume_id=volume.object_id,
+        unit_index=0,
+        call=_make_call(image, attempt, sensitive_values=("secret-token",)),
+    )
+    raw = invoke_unit(request.model_dump_json().encode())
+    outcome = InertCallResult.model_validate_json(raw)
+    assert outcome.ownership == OwnershipState.CLOSED
+    assert outcome.reply is not None
+    reply = AssignmentReply.model_validate_json(outcome.reply)
+    assert reply.kind == "infrastructure"
+    assert reply.receipt is None
+    assert reply.diagnostics is None
+    assert reply.message is not None
+    assert "Modal output upload failed" in reply.message
+    assert "secret-token" not in reply.message
+    assert not unit_root.exists()
+    assert unit_worker._lease.acquire(blocking=False)
+    unit_worker._lease.release()
+
+
+@pytest.mark.usefixtures("unit_runtime")
+@pytest.mark.parametrize(
+    "tamper_target", ["admission_digest", "admission_json", "parquet"]
+)
+def test_invoke_unit_detects_tampered_inputs_before_science(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    tamper_target: str,
+) -> None:
+    from fsspec.implementations.local import LocalFileSystem
+
+    from artisan.operations.examples.data_transformer import DataTransformer
+    from artisan.schemas.provenance.projection import (
+        BoundaryInputAttribution,
+        ProjectedOccurrence,
+        RoleOccurrences,
+    )
+
+    image, _, _ = prepared
+    fs = LocalFileSystem()
+    delta_root = str(tmp_path / "delta")
+    files_root = str(tmp_path / "files")
+    initialize_retained_store(delta_root, fs=fs)
+
+    plan = compile_definition(DataTransformer)
+    csv_artifact = CSVArtifact.draft(b"id,x,y,z,score\na,1,2,3,4\n", "in.csv")
+    csv_artifact.finalize()
+    addr = OccurrenceAddress(invocation_id="boundary", role="dataset", index=0)
+    boundary = BoundaryProjection(
+        boundary_inputs=(RoleOccurrences(role="dataset", occurrences=(addr,)),),
+        occurrences=(
+            ProjectedOccurrence(
+                address=addr,
+                artifact_id=csv_artifact.artifact_id,
+                artifact_type=csv_artifact.artifact_type,
+            ),
+        ),
+        input_attribution=(BoundaryInputAttribution(boundary=addr, producer=None),),
+        exports=(),
+    )
+    attempt = _make_attempt(plan.recipe.digest, boundary.input_context_digest)
+    ref = publish_admission(
+        attempt,
+        plan.recipe,
+        boundary,
+        {addr: csv_artifact},
+        step_number=1,
+        delta_root=delta_root,
+        files_root=files_root,
+        fs=fs,
+    )
+    adm_dir = Path(admission_directory(delta_root, attempt))
+    volume = InMemoryVolume()
+    for local_file in sorted(adm_dir.iterdir()):
+        volume.files[f"/inputs/unit-0/{local_file.name}"] = local_file.read_bytes()
+
+    if tamper_target == "admission_digest":
+        # Append trailing whitespace so JSON parses cleanly but digest fails
+        volume.files["/inputs/unit-0/admission.json"] += b" "
+    elif tamper_target == "admission_json":
+        # Corrupt admission.json into invalid JSON to test pre-execution rejection too
+        volume.files["/inputs/unit-0/admission.json"] = b"{not-valid-json"
+    else:
+        # Tamper the input parquet table bytes on the volume
+        parquet_key = next(key for key in volume.files if key.endswith(".parquet"))
+        volume.files[parquet_key] = b"corrupted-parquet-bytes"
+
+    nonce = uuid4()
+    unit_root = transport.WORKING_ROOT / f"unit-{nonce}"
+    science_entered = Mock()
+
+    def run_staged_loader(_call: ModalCall, _control: object) -> InertCallResult:
+        try:
+            with load_staged_admission(
+                ref,
+                admission_dir=unit_root / "inputs",
+                carriers_root=unit_root / "files",
+            ):
+                science_entered()
+        except Exception as error:
+            reply = AssignmentReply.failed(attempt, error)
+            return InertCallResult(
+                entry_id=uuid4(),
+                ownership=OwnershipState.CLOSED,
+                reply=reply.model_dump_json().encode(),
+                retained_working=False,
+            )
+        msg = "Expected tamper detection to fail"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
+    monkeypatch.setattr(unit_worker, "execute_call", run_staged_loader)
+
+    request = ModalUnitCall(
+        nonce=nonce,
+        transfer_volume_id=volume.object_id,
+        unit_index=0,
+        call=_make_call(image, attempt),
+    )
+    raw = invoke_unit(request.model_dump_json().encode())
+    outcome = InertCallResult.model_validate_json(raw)
+    assert outcome.ownership == OwnershipState.CLOSED
+    assert outcome.reply is not None
+    reply = AssignmentReply.model_validate_json(outcome.reply)
+    assert reply.kind == "infrastructure"
+    science_entered.assert_not_called()
+    assert not unit_root.exists()
+    assert unit_worker._lease.acquire(blocking=False)
+    unit_worker._lease.release()
+
+
+@pytest.mark.usefixtures("unit_runtime")
+@pytest.mark.parametrize("tamper_target", ["external_access", "carrier"])
+def test_invoke_unit_detects_tampered_external_access_and_carrier_before_science(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    tamper_target: str,
+) -> None:
+    from fsspec.implementations.local import LocalFileSystem
+
+    from artisan.operations.examples.data_transformer import DataTransformer
+    from artisan.schemas.execution.admission import (
+        AdmissionRecordWithAccess,
+        ManagedArtifactBinding,
+    )
+    from artisan.schemas.provenance.projection import (
+        BoundaryInputAttribution,
+        ProjectedOccurrence,
+        RoleOccurrences,
+    )
+
+    image, _, _ = prepared
+    fs = LocalFileSystem()
+    delta_root = str(tmp_path / "delta")
+    files_root = str(tmp_path / "files")
+    initialize_retained_store(delta_root, fs=fs)
+
+    plan = compile_definition(DataTransformer)
+    csv_artifact = CSVArtifact.draft(b"id,x,y,z,score\na,1,2,3,4\n", "in.csv")
+    csv_artifact.finalize()
+    addr = OccurrenceAddress(invocation_id="boundary", role="dataset", index=0)
+    boundary = BoundaryProjection(
+        boundary_inputs=(RoleOccurrences(role="dataset", occurrences=(addr,)),),
+        occurrences=(
+            ProjectedOccurrence(
+                address=addr,
+                artifact_id=csv_artifact.artifact_id,
+                artifact_type=csv_artifact.artifact_type,
+            ),
+        ),
+        input_attribution=(BoundaryInputAttribution(boundary=addr, producer=None),),
+        exports=(),
+    )
+    attempt = _make_attempt(plan.recipe.digest, boundary.input_context_digest)
+    ref = publish_admission(
+        attempt,
+        plan.recipe,
+        boundary,
+        {addr: csv_artifact},
+        step_number=1,
+        delta_root=delta_root,
+        files_root=files_root,
+        fs=fs,
+    )
+    adm_dir = Path(admission_directory(delta_root, attempt))
+    base_record = AdmissionRecord.model_validate_json(
+        (adm_dir / "admission.json").read_bytes()
+    )
+    volume = InMemoryVolume()
+    for local_file in sorted(adm_dir.iterdir()):
+        if local_file.name != "admission.json":
+            volume.files[f"/inputs/unit-0/{local_file.name}"] = local_file.read_bytes()
+
+    if tamper_target == "external_access":
+        descriptor = ExternalFilesDescriptor(
+            files=(
+                ExternalFile(path="weights.bin", content_hash="e" * 32, size_bytes=4),
+            )
+        )
+        access = ExternalAccessRecord(
+            attempt=attempt,
+            provider="modal",
+            mounts=(
+                ExternalAccessMount(
+                    source_id="vo-weights",
+                    target=Path("/mnt/artisan-external/models"),
+                ),
+            ),
+            bindings=(
+                ExternalAccessBinding(
+                    artifact_id="d" * 32,
+                    prepared=PreparedExternalFiles(
+                        root=Path("/mnt/artisan-external/models/v1"),
+                        descriptor=descriptor,
+                        receipt_digest=expected_receipt_digest(descriptor),
+                    ),
+                ),
+            ),
+        )
+        access_bytes = canonical_json_bytes(access.model_dump(mode="json"))
+        record = AdmissionRecordWithAccess(
+            **base_record.model_dump(exclude={"schema_version"}),
+            access_digest=access.digest,
+            access_artifact_ids=("d" * 32,),
+        )
+        encoded_record = canonical_json_bytes(record.model_dump(mode="json"))
+        ref = AdmissionReference(
+            attempt=attempt, record_digest=compute_content_digest(encoded_record)
+        )
+        volume.files["/inputs/unit-0/admission.json"] = encoded_record
+        # Tamper external-access.json on the transfer volume
+        volume.files["/inputs/unit-0/external-access.json"] = access_bytes + b" "
+    else:
+        carrier_bytes = b"authentic-managed-carrier"
+        carrier_digest = compute_content_digest(carrier_bytes)
+        carrier = ManagedCarrier(digest=carrier_digest, size_bytes=len(carrier_bytes))
+        record = base_record.model_copy(
+            update={
+                "carriers": (carrier,),
+                "external_bindings": (
+                    ManagedArtifactBinding(
+                        artifact_id="c" * 32, carrier_digest=carrier_digest
+                    ),
+                ),
+            }
+        )
+        encoded_record = canonical_json_bytes(record.model_dump(mode="json"))
+        ref = AdmissionReference(
+            attempt=attempt, record_digest=compute_content_digest(encoded_record)
+        )
+        volume.files["/inputs/unit-0/admission.json"] = encoded_record
+        # Tamper carrier bytes on the transfer volume
+        volume.files[f"/inputs/carriers/{carrier_digest}.bin"] = (
+            b"tampered-carrier-bytes"
+        )
+
+    nonce = uuid4()
+    unit_root = transport.WORKING_ROOT / f"unit-{nonce}"
+    science_entered = Mock()
+
+    def run_staged_loader(_call: ModalCall, _control: object) -> InertCallResult:
+        try:
+            with load_staged_admission(
+                ref,
+                admission_dir=unit_root / "inputs",
+                carriers_root=unit_root / "files",
+            ):
+                science_entered()
+        except Exception as error:
+            reply = AssignmentReply.failed(attempt, error)
+            return InertCallResult(
+                entry_id=uuid4(),
+                ownership=OwnershipState.CLOSED,
+                reply=reply.model_dump_json().encode(),
+                retained_working=False,
+            )
+        msg = "Expected tamper detection to fail"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
+    monkeypatch.setattr(unit_worker, "execute_call", run_staged_loader)
+
+    request = ModalUnitCall(
+        nonce=nonce,
+        transfer_volume_id=volume.object_id,
+        unit_index=0,
+        call=_make_call(image, attempt),
+    )
+    raw = invoke_unit(request.model_dump_json().encode())
+    outcome = InertCallResult.model_validate_json(raw)
+    assert outcome.ownership == OwnershipState.CLOSED
+    assert outcome.reply is not None
+    reply = AssignmentReply.model_validate_json(outcome.reply)
+    assert reply.kind == "infrastructure"
+    assert reply.message is not None
+    if tamper_target == "external_access":
+        assert "external access" in reply.message.lower()
+    else:
+        assert "carrier bytes changed" in reply.message.lower()
+    science_entered.assert_not_called()
+    assert not unit_root.exists()
+    assert unit_worker._lease.acquire(blocking=False)
+    unit_worker._lease.release()
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_invoke_unit_gpu_probe_releases_lease(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image, _, _ = prepared
+    gpu_profile = ModalFunctionRuntime(
+        image_id=image.image_id,
+        milli_cpu=1000,
+        memory_mb=1024,
+        gpu_count=1,
+        gpu_type="A10G",
+        max_inputs=1,
+        timeout_seconds=60,
+    )
+    probe = GPUProbe(
+        nonce=uuid4(),
+        function=gpu_profile,
+        runtime=image.startup.runtime,
+        compatibility=image.startup.worker.compatibility,
+    )
+    gpu_software = NativeGPUAllocation.model_validate(
+        {
+            "devices": ["GPU-00000000-0000-0000-0000-000000000001"],
+            "driver": {
+                "driver_version": "test-driver",
+                "device_models": ["test-model"],
+                "libcuda_sha256": "a" * 64,
+                "nvidia_smi_sha256": "b" * 64,
+            },
+            "libraries": [
+                {
+                    "name": "libcuda.so.1",
+                    "path": "/driver/libcuda.so.1",
+                    "sha256": "a" * 64,
+                },
+                {
+                    "name": "libnvidia-ptxjitcompiler.so.1",
+                    "path": "/driver/libnvidia-ptxjitcompiler.so.1",
+                    "sha256": "c" * 64,
+                },
+            ],
+            "shell_sha256": "d" * 64,
+        }
+    ).software_profile()
+    expected = GPUProbeReply(
+        nonce=probe.nonce,
+        request_sha256=probe.digest,
+        entry_id=uuid4(),
+        software=gpu_software,
+    )
+    monkeypatch.setattr(unit_worker, "probe_gpu", lambda _req: expected)
+    raw = invoke_unit(probe.model_dump_json().encode())
+    assert GPUProbeReply.model_validate_json(raw) == expected
+    assert unit_worker._lease.acquire(blocking=False)
+    unit_worker._lease.release()
+
+
+@pytest.mark.parametrize(
+    "bad_name", ["", ".", "..", "a/b", "a\\b", "../escape", "/abs"]
+)
+def test_worker_flat_filename_rejects_traversal_and_separators(bad_name: str) -> None:
+    with pytest.raises(ValueError, match="single path segment"):
+        unit_worker._validate_flat_filename(bad_name)
+
+
+@pytest.mark.parametrize(
+    "bad_rel",
+    ["", ".", "..", "../escape.bin", "sub/../../escape.bin", "/etc/passwd", "a\\b.bin"],
+)
+def test_worker_confined_path_rejects_escaping_and_absolute_paths(
+    tmp_path: Path, bad_rel: str
+) -> None:
+    with pytest.raises(ValueError, match="relative|escapes"):
+        unit_worker._confined_path(tmp_path, bad_rel)
+
+
+@pytest.mark.parametrize("symlink_kind", ["internal_dir", "external_dir", "file"])
+def test_upload_outputs_rejects_symlinked_delivery_dirs_and_files(
+    tmp_path: Path, symlink_kind: str
+) -> None:
+    staged_root = tmp_path / "staged"
+    staged_root.mkdir()
+    delivery_id = "a" * 32
+    volume = InMemoryVolume()
+
+    if symlink_kind == "internal_dir":
+        real_dir = staged_root / "real"
+        real_dir.mkdir()
+        (real_dir / RETAINED_SEAL_FILENAME).write_bytes(b"{}")
+        (staged_root / delivery_id).symlink_to(real_dir)
+    elif symlink_kind == "external_dir":
+        outside_dir = tmp_path / "outside"
+        outside_dir.mkdir()
+        (outside_dir / RETAINED_SEAL_FILENAME).write_bytes(b"{}")
+        (staged_root / delivery_id).symlink_to(outside_dir)
+    else:
+        delivery_dir = staged_root / delivery_id
+        delivery_dir.mkdir()
+        (delivery_dir / RETAINED_SEAL_FILENAME).write_bytes(b"{}")
+        outside_file = tmp_path / "secret.bin"
+        outside_file.write_bytes(b"secret")
+        (delivery_dir / "exports.parquet").symlink_to(outside_file)
+
+    with pytest.raises(ValueError, match="symlink"):
+        unit_worker._upload_outputs(volume, 0, staged_root, delivery_id)
+    assert volume.files == {}
