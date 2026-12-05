@@ -74,6 +74,53 @@ class GPUProbeReply(BaseModel):
             raise ValueError(msg)
 
 
+_GPU_MISMATCH_PREFIX = "Modal GPU software changed after current qualification"
+_MAX_GPU_MISMATCH_LENGTH = 512
+
+
+class GPUProfileMismatchError(ValueError):
+    """Modal GPU software profile differed from qualification."""
+
+
+def _gpu_profile_diff(expected: NativeGPUSoftware, actual: NativeGPUSoftware) -> str:
+    diffs: list[str] = []
+    if expected.device_count != actual.device_count:
+        diffs.append(f"device_count({expected.device_count}->{actual.device_count})")
+    if expected.driver.driver_version != actual.driver.driver_version:
+        diffs.append(
+            f"driver_version({expected.driver.driver_version!r}->{actual.driver.driver_version!r})"
+        )
+    if expected.driver.device_models != actual.driver.device_models:
+        diffs.append(
+            f"device_models({expected.driver.device_models!r}->{actual.driver.device_models!r})"
+        )
+    if expected.driver.libcuda_sha256 != actual.driver.libcuda_sha256:
+        diffs.append(
+            f"libcuda_sha256({expected.driver.libcuda_sha256[:12]}->{actual.driver.libcuda_sha256[:12]})"
+        )
+    if expected.driver.nvidia_smi_sha256 != actual.driver.nvidia_smi_sha256:
+        diffs.append(
+            f"nvidia_smi_sha256({expected.driver.nvidia_smi_sha256[:12]}->{actual.driver.nvidia_smi_sha256[:12]})"
+        )
+    if expected.libraries[1].sha256 != actual.libraries[1].sha256:
+        diffs.append(
+            f"ptxjit_sha256({expected.libraries[1].sha256[:12]}->{actual.libraries[1].sha256[:12]})"
+        )
+    if expected.shell_sha256 != actual.shell_sha256:
+        diffs.append(
+            f"shell_sha256({expected.shell_sha256[:12]}->{actual.shell_sha256[:12]})"
+        )
+    return ", ".join(diffs)
+
+
+def _format_gpu_mismatch(expected: NativeGPUSoftware, actual: NativeGPUSoftware) -> str:
+    diff = _gpu_profile_diff(expected, actual)
+    message = f"{_GPU_MISMATCH_PREFIX}: {diff}" if diff else _GPU_MISMATCH_PREFIX
+    if len(message) > _MAX_GPU_MISMATCH_LENGTH:
+        return message[: _MAX_GPU_MISMATCH_LENGTH - 3] + "..."
+    return message
+
+
 def capture_worker_gpu(
     count: int, expected: NativeGPUSoftware | None = None
 ) -> NativeGPUAllocation | None:
@@ -84,9 +131,10 @@ def capture_worker_gpu(
             msg = "GPU software was supplied for a CPU-only worker"
             raise ValueError(msg)
         return None
-    if expected is not None and allocation.software_profile() != expected:
-        msg = "Modal GPU software changed after current qualification"
-        raise ValueError(msg)
+    if expected is not None:
+        actual = allocation.software_profile()
+        if actual != expected:
+            raise GPUProfileMismatchError(_format_gpu_mismatch(expected, actual))
     verify_native_gpu_loader(allocation)
     return allocation
 

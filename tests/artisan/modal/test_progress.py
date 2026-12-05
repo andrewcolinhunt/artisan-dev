@@ -19,6 +19,7 @@ from artisan.modal.bindings import PreparedModalImage
 from artisan.modal.image_store import ImageSelection
 from artisan.modal.resolution import bind_software
 from artisan.modal.unit_owner import ModalGroupOwner
+from artisan.modal.unit_worker import ModalUnitResult
 from artisan.operations.examples.data_generator import DataGenerator
 from artisan.orchestration.runner_api import (
     AdmittedAssignment,
@@ -127,7 +128,11 @@ def test_checkpoint_contains_sanitized_sdk_phase_before_interaction(
         events = next(iter(saved["owners"].values()))
         assert any(event["phase"] == "submit" for event in events.values())
         result_future: Future[bytes] = Future()
-        result_future.set_result(outcome.model_dump_json().encode())
+        result_future.set_result(
+            ModalUnitResult(outcome=outcome, task_id="ta-example456")
+            .model_dump_json()
+            .encode()
+        )
         return SimpleNamespace(
             object_id="fc-example123",
             get=result_future.result,
@@ -156,6 +161,7 @@ def test_checkpoint_contains_sanitized_sdk_phase_before_interaction(
         encoded = path.read_text()
         assert "request-secret" not in encoded
         assert "fc-example123" in encoded
+        assert "ta-example456" in encoded
         assert path.stat().st_mode & 0o777 == 0o600
     finally:
         progress.close()
