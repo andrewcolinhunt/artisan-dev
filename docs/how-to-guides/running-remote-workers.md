@@ -33,7 +33,9 @@ runner.prepare(Align)
 Preparation can build an image and deploy an assignment entrypoint, so perform
 it deliberately as setup. It is separate from pipeline execution. Pass the same
 scientific parameters and hardware choices to preparation and submission when
-they affect the selected software or deployed worker.
+they affect the selected software or deployed worker. Custom `base_image`
+overrides must provide `git` if any locked worker or tool environment contains
+`git+` PyPI dependencies.
 
 For [configuration-selected calls](writing-creator-operations.md#select-calls-through-run-configuration)
 on Modal, pass the same `called_operations` mapping to preparation and submission.
