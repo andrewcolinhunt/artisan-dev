@@ -33,11 +33,9 @@ Build operations, run them directly or in tracked pipelines, configure compute a
 - [Use External Artifacts Without Copying Their Files](external-artifact-access.md) --
   Bind prepared weights or reference bundles and inspect explicit model defaults
 - [Run Remote Workers](running-remote-workers.md) -- Prepare a provider worker
-  and configure shared result storage
+  and run remote compute against a local pipeline store
 - [Prepare Tool Container Images](op-container-images.md) -- Build OCI or SIF
   tool images from a locked Pixi project
-- [Configuring S3-Compatible Storage](configuring-s3.md) -- Point Delta
-  Lake, staging, and inputs at S3, MinIO, or any S3-compatible backend
 
 ## Results
 

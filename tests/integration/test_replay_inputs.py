@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 import pytest
 from fixtures.pipeline_store import pipeline_store
 
 from artisan.operations.curator import Merge
-from artisan.operations.examples import CsvPair, DataGenerator, FileGenerator
-from artisan.orchestration import PipelineManager, StepStatus, replay_execution
+from artisan.operations.examples import CsvPair, DataGenerator
+from artisan.orchestration import StepStatus, replay_execution
 from artisan.orchestration.engine.retained_execution_query import (
     read_retained_execution_membership,
 )
@@ -102,58 +101,4 @@ def test_replay_keeps_paired_inputs_in_one_scientific_unit(tmp_path: Path) -> No
     ] == [
         item.artifact.artifact_id
         for item in reader.read(source.plan.receipt).output("pair")
-    ]
-
-
-@pytest.mark.s3
-def test_replay_preserves_cloud_files_binding_and_separate_staging(
-    tmp_path: Path, s3_pipeline_env: dict[str, Any]
-) -> None:
-    env = s3_pipeline_env
-    with PipelineManager.create(
-        "replay-cloud",
-        delta_root=env["delta_root"],
-        staging_root=env["staging_root"],
-        files_root=env["files_root"],
-        working_root=env["working_root"],
-        storage=env["storage"],
-    ) as manager:
-        generated = manager.run(
-            FileGenerator, params={"count": 1, "file_size_bytes": 128, "seed": 40}
-        )
-        assert generated.status is StepStatus.SUCCEEDED, generated.error
-        source = _scientific_source(manager, generated.step_run_id)
-    original = {
-        path: env["fs"].cat_file(path)
-        for path in env["fs"].find(env["files_root"])
-        if env["fs"].isfile(path)
-    }
-    assert original
-    diagnostic_staging = env["uri_prefix"] + "/debug/staging"
-    result = replay_execution(
-        source.plan.receipt.delivery.delivery_id,
-        delta_root=env["delta_root"],
-        files_root=env["files_root"],
-        storage=env["storage"],
-        operation=FileGenerator,
-        working_root=tmp_path / "debug",
-        staging_root=diagnostic_staging,
-    )
-    assert result.step_result.status is StepStatus.SUCCEEDED, result.step_result.error
-    assert result.diagnostic_status == "complete", result.diagnostic_errors
-    assert result.diagnostic_roots["files_root"] == env["files_root"]
-    assert result.diagnostic_roots["staging_root"].startswith(diagnostic_staging + "/")
-    assert all(
-        env["fs"].cat_file(path) == content for path, content in original.items()
-    )
-    diagnostic = read_execution_source(pipeline_store(manager), result.execution_run_id)
-    assert isinstance(diagnostic, ScientificExecutionSource)
-    assert env["fs"].isfile(diagnostic.plan.receipt.seal_uri)
-    reader = RetainedReader(pipeline_store(manager))
-    assert [
-        item.artifact.artifact_id
-        for item in reader.read(diagnostic.plan.receipt).output("files")
-    ] == [
-        item.artifact.artifact_id
-        for item in reader.read(source.plan.receipt).output("files")
     ]

@@ -9,7 +9,6 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -123,18 +122,11 @@ def test_pipeline_closes_before_sdk_worker_stop(
     events = []
     report = {}
     progress = Mock()
-    store = Mock()
-    store.root.side_effect = lambda name: "s3://fixture/" + name
     pipeline = Mock()
     pipeline.config.pipeline_run_id = "run"
     pipeline.ownership_state.return_value = OwnershipState.CLOSED
     pipeline.cancel.side_effect = lambda: events.append("cancel")
     pipeline.close.side_effect = lambda: events.append("close")
-
-    @contextlib.contextmanager
-    def shared(*_args):
-        yield store
-        events.append("store-stop")
 
     @contextlib.contextmanager
     def named(*_args):
@@ -148,38 +140,20 @@ def test_pipeline_closes_before_sdk_worker_stop(
             message = "original body"
             raise ValueError(message)
 
-    monkeypatch.setattr(harness, "shared_store", shared)
     monkeypatch.setattr(harness, "named_runner", named)
     monkeypatch.setattr(harness.PipelineManager, "create", Mock(return_value=pipeline))
     monkeypatch.setattr(harness, "_exercise", exercise)
-    monkeypatch.setattr(
-        harness,
-        "_finish_store",
-        lambda *_args, **_kwargs: events.append("store-retain"),
-    )
     if failed:
         with pytest.raises(ValueError, match="original body"):
             harness.run_group(
                 "cpu", prepared[0], tmp_path, tmp_path, tmp_path, report, progress
             )
-        assert events == ["cancel", "close", "worker-stop", "store-retain"]
+        assert events == ["cancel", "close", "worker-stop"]
     else:
         harness.run_group(
             "cpu", prepared[0], tmp_path, tmp_path, tmp_path, report, progress
         )
-        assert events == ["close", "worker-stop", "store-retain", "store-stop"]
-
-
-def test_expected_unknown_does_not_hide_store_preservation_failure(
-    harness, tmp_path: Path
-) -> None:
-    report = {"expected_unknown_retained": True, "pipeline_ownership": "unknown"}
-    store = Mock()
-    store.storage.filesystem.side_effect = OSError("sensitive credential")
-    with pytest.raises(OSError, match="sensitive credential"):
-        harness._finish_store(store, tmp_path, report, Mock(), failed=False)
-    assert report["store_retention_error"] == "OSError"
-    assert "sensitive credential" not in json.dumps(report)
+        assert events == ["close", "worker-stop"]
 
 
 def test_pipeline_body_error_survives_cleanup_error(harness) -> None:
@@ -210,11 +184,6 @@ def test_inventory_failure_cannot_skip_cleanup_or_remove_unknown_scratch(
         "passed": True,
         "pipeline_ownership": "unknown" if unknown else "closed",
         "worker_app_cleanup": {"tasks": 0},
-        "store_app_cleanup": {"tasks": 0},
-        "bucket_removed": True,
-        "tunnel_closed": True,
-        "queue_context_closed": True,
-        "server_cleanup": {"server_closed": True, "tunnel_context_closed": True},
     }
     harness.finish_report(scratch, {}, report, Mock())
     assert report["passed"] is False
@@ -234,29 +203,11 @@ def test_scratch_cleanup_failure_is_recorded_separately(
         "body_error": "ValueError",
         "pipeline_ownership": "closed",
         "worker_app_cleanup": {"tasks": 0},
-        "store_app_cleanup": {"tasks": 0},
-        "bucket_removed": True,
-        "tunnel_closed": True,
-        "queue_context_closed": True,
-        "server_cleanup": {"server_closed": True, "tunnel_context_closed": True},
     }
     harness.finish_report(tmp_path, {}, report, Mock())
     assert report["body_error"] == "ValueError"
     assert report["scratch_cleanup_error"] == "OSError"
     assert report["passed"] is False
-
-
-def test_quarantine_rejects_path_escape_before_local_write(
-    harness, tmp_path: Path
-) -> None:
-    fs = Mock()
-    fs.find.return_value = {"bucket/../escape": {"size": 1}}
-    store = SimpleNamespace(
-        bucket="bucket", storage=SimpleNamespace(filesystem=lambda: fs)
-    )
-    with pytest.raises(AssertionError):
-        harness._quarantine(store, tmp_path, {})
-    fs.open.assert_not_called()
 
 
 def test_stop_application_observes_only_exact_id(
@@ -413,83 +364,6 @@ def test_application_composite_runs_native_then_both_real_commands(
         assert values == [2, 4]
 
 
-@pytest.mark.parametrize("body_fails", [False, True])
-def test_shared_store_cleanup_validation_preserves_body_error(
-    harness,
-    monkeypatch,
-    body_fails: bool,
-) -> None:
-    assert harness is not None
-    import deltalake
-
-    environment = importlib.import_module("final_environment")
-    control = Mock()
-    control.get.return_value = {
-        "url": "https://owned.example.invalid",
-        "region": "us-east",
-        "cloud": "test-cloud",
-    }
-    call = Mock()
-    call.get.return_value = {"server_closed": False, "tunnel_context_closed": True}
-    function = Mock()
-    function.spawn.return_value = call
-    app = Mock(app_id="ap-store")
-    app.function.return_value = lambda _function: function
-    app.run.return_value = contextlib.nullcontext()
-    monkeypatch.setattr(environment.modal, "App", lambda: app)
-    monkeypatch.setattr(environment.modal.Secret, "from_dict", Mock())
-    monkeypatch.setattr(environment.modal.Image, "from_registry", Mock())
-    monkeypatch.setattr(
-        environment.modal.Queue, "ephemeral", lambda: contextlib.nullcontext(control)
-    )
-    monkeypatch.setattr(environment, "_check_tunnel_closed", Mock())
-    monkeypatch.setattr(
-        environment, "stop_application", lambda app_id: {"app_id": app_id, "tasks": 0}
-    )
-    content = {}
-    fs = Mock()
-
-    def pipe(path, value, *, mode="overwrite"):
-        if mode == "create" and path in content:
-            from botocore.exceptions import ClientError
-            from s3fs.errors import translate_boto_error
-
-            source = ClientError(
-                {
-                    "Error": {"Code": "PreconditionFailed"},
-                    "ResponseMetadata": {"HTTPStatusCode": 412},
-                },
-                "PutObject",
-            )
-            raise translate_boto_error(source)
-        content[path] = value
-
-    fs.pipe_file.side_effect = pipe
-    fs.cat_file.side_effect = content.__getitem__
-    storage = SimpleNamespace(filesystem=lambda: fs, delta_storage_options=dict)
-    monkeypatch.setattr(environment, "StorageConfig", lambda **_kwargs: storage)
-    monkeypatch.setattr(deltalake, "write_deltalake", Mock())
-    table = Mock()
-    table.to_pyarrow_table.return_value.to_pydict.return_value = {"value": [42]}
-    monkeypatch.setattr(deltalake, "DeltaTable", Mock(return_value=table))
-    report = {}
-    error = ValueError if body_fails else RuntimeError
-    match = "original body" if body_fails else "Store did not confirm"
-
-    def execute():
-        with environment.shared_store(report, Mock()):
-            if body_fails:
-                message = "original body"
-                raise ValueError(message)
-
-    with pytest.raises(error, match=match):
-        execute()
-    assert report["server_cleanup_validation_error"] == "RuntimeError"
-    assert report["store_app_cleanup"]["tasks"] == 0
-    assert report["tunnel_closed"] is True
-    assert report["conditional_create_verified"] is True
-
-
 def test_stop_application_requires_recorded_scope_before_rpc(
     harness, monkeypatch
 ) -> None:
@@ -500,126 +374,3 @@ def test_stop_application_requires_recorded_scope_before_rpc(
     with pytest.raises(ValueError, match="active recorded ownership"):
         environment.stop_application("ap-unrecorded")
     control.assert_not_called()
-
-
-def test_shared_store_uses_actual_sdk_us_east_placement(harness, monkeypatch) -> None:
-    assert harness is not None
-    environment = importlib.import_module("final_environment")
-    app = environment.modal.App()
-    original = app.function
-    captured = []
-
-    def decorate(**kwargs):
-        def apply(function):
-            selected = original(**kwargs)(function)
-            captured.append(selected)
-            return selected
-
-        return apply
-
-    @contextlib.contextmanager
-    def stop_before_launch():
-        message = "offline definition boundary"
-        raise RuntimeError(message)
-        yield
-
-    monkeypatch.setattr(app, "function", decorate)
-    monkeypatch.setattr(app, "run", stop_before_launch)
-    monkeypatch.setattr(environment.modal, "App", lambda: app)
-    monkeypatch.setattr(
-        environment.modal.Queue,
-        "ephemeral",
-        lambda: contextlib.nullcontext(object()),
-    )
-    with (
-        pytest.raises(RuntimeError, match="offline definition boundary"),
-        environment.shared_store({}, Mock()),
-    ):
-        pytest.fail("No store should be entered")
-    assert len(captured) == 1
-    assert list(captured[0].spec.scheduler_placement.regions) == ["us-east"]
-    assert captured[0].spec.cpu == 1
-    assert captured[0].spec.memory == 1024
-    assert app.app_id is None
-
-
-@pytest.mark.parametrize("region", ["us-east", "eu-west", None])
-def test_store_placement_is_recorded_before_storage_and_cleanup_survives_mismatch(
-    harness, tmp_path, monkeypatch, region
-) -> None:
-    assert harness is not None
-    environment = importlib.import_module("final_environment")
-    progress_type = importlib.import_module("progress").Progress
-    ready = {
-        "url": "https://synthetic.invalid",
-        "region": region,
-        "cloud": "test-cloud",
-    }
-    control = SimpleNamespace(get=lambda **_kwargs: ready)
-    function = SimpleNamespace(spawn=lambda: SimpleNamespace(object_id="fc-synthetic"))
-    app = SimpleNamespace(
-        app_id="ap-synthetic",
-        run=lambda: contextlib.nullcontext(),
-        function=lambda **_kwargs: lambda _fn: function,
-    )
-    image = SimpleNamespace(entrypoint=lambda _args: object())
-    monkeypatch.setattr(environment.modal, "App", lambda: app)
-    monkeypatch.setattr(
-        environment.modal.Image, "from_registry", lambda *_a, **_k: image
-    )
-    monkeypatch.setattr(environment.modal.Secret, "from_dict", lambda _values: object())
-    monkeypatch.setattr(
-        environment.modal.Queue, "ephemeral", lambda: contextlib.nullcontext(control)
-    )
-    storage = Mock(side_effect=RuntimeError("storage initialization failed"))
-    monkeypatch.setattr(environment, "StorageConfig", storage)
-
-    def stop(_control, _call, row, _progress):
-        row["server_cleanup"] = {"server_closed": True, "tunnel_context_closed": True}
-
-    monkeypatch.setattr(environment, "_stop_store", stop)
-    tunnel_closed = Mock()
-    monkeypatch.setattr(environment, "_check_tunnel_closed", tunnel_closed)
-    monkeypatch.setattr(
-        environment,
-        "stop_application",
-        lambda app_id: {"app_id": app_id, "state": "stopped", "tasks": 0},
-    )
-    progress = progress_type(tmp_path / "placement.progress.json")
-    row = {}
-    try:
-        error = RuntimeError if region == "us-east" else AssertionError
-        with pytest.raises(error), environment.shared_store(row, progress):
-            pytest.fail("No store should be entered")
-    finally:
-        progress.close()
-    saved = json.loads(progress.path.read_bytes())
-    assert saved["requested_region"] == "us-east"
-    assert saved["store_placement"] == {"region": region, "cloud": "test-cloud"}
-    assert saved["store_app_id"] == "ap-synthetic"
-    assert "synthetic.invalid" not in progress.path.read_text()
-    if region == "us-east":
-        options = storage.call_args.kwargs["options"]
-        assert options["client_kwargs"] == {
-            "endpoint_url": ready["url"],
-            "region_name": "us-east-1",
-        }
-        assert options["config_kwargs"] == {
-            "s3": {"addressing_style": "path"},
-            "retries": {"max_attempts": 2},
-            "connect_timeout": 10,
-            "read_timeout": 30,
-        }
-    else:
-        storage.assert_not_called()
-    tunnel_closed.assert_called_once_with(ready["url"])
-    assert row["server_cleanup"] == {
-        "server_closed": True,
-        "tunnel_context_closed": True,
-    }
-    assert row["tunnel_closed"] is True
-    assert row["store_app_cleanup"] == {
-        "app_id": "ap-synthetic",
-        "state": "stopped",
-        "tasks": 0,
-    }

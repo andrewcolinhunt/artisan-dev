@@ -167,36 +167,23 @@ def run_operation_lifecycle(
     return operation.postprocess(postprocess_input)
 
 
-@pytest.fixture(
-    params=[
-        pytest.param("local"),
-        pytest.param("s3", marks=pytest.mark.s3),
-    ]
-)
+@pytest.fixture
 def backend_env(
-    request: pytest.FixtureRequest, tmp_path: Path
+    tmp_path: Path,
 ) -> tuple[AbstractFileSystem, StorageConfig, str, str, str]:
-    """Return (fs, storage, delta_root, files_root, working_root).
-
-    Resolve the S3 fixture only for S3 cases so local tests need no service.
-    """
+    """Return (fs, storage, delta_root, files_root, working_root)."""
     working = tmp_path / "working"
     working.mkdir()
-    if request.param == "local":
-        files_root = tmp_path / "files_root"
-        files_root.mkdir()
-        fs = LocalFileSystem()
-        storage = StorageConfig(protocol="file")
-        delta_root = str(tmp_path / "delta")
-        publish_test_store(delta_root, fs, storage.delta_storage_options())
-        return (
-            fs,
-            storage,
-            delta_root,
-            str(files_root),
-            str(working),
-        )
-    fs, storage, uri_prefix = request.getfixturevalue("s3_fs")
-    delta_root = f"{uri_prefix}/delta"
+    files_root = tmp_path / "files_root"
+    files_root.mkdir()
+    fs = LocalFileSystem()
+    storage = StorageConfig(protocol="file")
+    delta_root = str(tmp_path / "delta")
     publish_test_store(delta_root, fs, storage.delta_storage_options())
-    return fs, storage, delta_root, f"{uri_prefix}/files", str(working)
+    return (
+        fs,
+        storage,
+        delta_root,
+        str(files_root),
+        str(working),
+    )

@@ -204,12 +204,7 @@
     "science_input_seconds": 180,
     "science_containers": 1,
     "retries": 0,
-    "gpu": "one A10G in GPU group only",
-    "shared_store_cpus": 1,
-    "shared_store_memory_MiB": 1024,
-    "shared_store_input_seconds": 1200,
-    "shared_store_internal_seconds": 1080,
-    "shared_store_data_MiB": 32
+    "gpu": "one A10G in GPU group only"
   },
   "remote_inputs": {
     "callbacks": {
@@ -235,7 +230,7 @@
       "queued_units": 2
     }
   },
-  "completion": "Actual core unit/shared closure, output collection, independently stopped exact Apps with zero tasks, tunnel/queue/server cleanup and unchanged source are separate assertions. SDK stop alone never upgrades UNKNOWN. Expected UNKNOWN groups retain scratch; any unexpected failure stops qualification.",
+  "completion": "Actual core unit/shared closure, output collection, independently stopped exact Apps with zero tasks, and unchanged source are separate assertions. SDK stop alone never upgrades UNKNOWN. Expected UNKNOWN groups retain scratch; any unexpected failure stops qualification.",
   "canonical_manifest": {
     "source": "final_profile.toml",
     "destination": "${PROFILE}/pixi.toml",

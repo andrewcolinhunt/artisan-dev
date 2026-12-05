@@ -83,11 +83,9 @@ from artisan.storage.io.retained_store import create_retained_store
 from artisan.utils.hashing import compute_content_digest
 
 
-@pytest.fixture(params=["local", pytest.param("s3", marks=pytest.mark.s3)])
-def backend_fs(request: pytest.FixtureRequest, tmp_path: Path) -> Backend:
-    if request.param == "local":
-        return LocalFileSystem(), StorageConfig(), str(tmp_path)
-    return request.getfixturevalue("s3_fs")
+@pytest.fixture
+def backend_fs(tmp_path: Path) -> Backend:
+    return LocalFileSystem(), StorageConfig(), str(tmp_path)
 
 
 class _RuntimeCheckedFile(OperationDefinition):

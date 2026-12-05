@@ -388,10 +388,10 @@ class TestPassthroughStagedRowsGolden:
 
 
 class TestStagingRecorderBackendParametrized:
-    """Smoke round-trip of failure recording against both [local, s3] backends."""
+    """Smoke round-trip of failure recording against the local filesystem backend."""
 
     def test_record_execution_failure_round_trip(self, backend_fs):
-        """Failure record stages to executions.parquet on both backends."""
+        """Failure record stages to executions.parquet."""
         fs, root = backend_fs
         staging_root = f"{root}/staging"
         fs.makedirs(staging_root, exist_ok=True)

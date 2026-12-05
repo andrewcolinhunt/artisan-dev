@@ -15,7 +15,6 @@ ARTISAN_MODAL_WORKER = "canonical-worker"
 
 [feature.tool-a.pypi-dependencies]
 packaging = "==24.2"
-s3fs = "==2026.2.0"
 
 [feature.tool-a.activation.env]
 ARTISAN_MODAL_TOOL = "alpha"
@@ -23,7 +22,6 @@ PROBE_ACTIVATION = "alpha"
 
 [feature.tool-b.pypi-dependencies]
 packaging = "==25.0"
-s3fs = "==2026.2.0"
 
 [feature.tool-b.activation.env]
 ARTISAN_MODAL_TOOL = "beta"

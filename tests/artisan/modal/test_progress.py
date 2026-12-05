@@ -237,18 +237,10 @@ def test_pipeline_body_and_cleanup_failures_remain_separate(
     assert spec.loader is not None
     driver = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(driver)
-    fs = Mock()
-    storage = SimpleNamespace(
-        filesystem=lambda: fs,
-        delta_storage_options=dict,
-        options={"secret": "selected-password"},
-        delta_options={},
-    )
-    monkeypatch.setattr(driver, "StorageConfig", lambda **_kwargs: storage)
     pipeline = Mock()
     pipeline.config.pipeline_run_id = "test-diagnostic-run"
-    pipeline.cancel.side_effect = OSError("cancel selected-password")
-    pipeline.close.side_effect = CommandOwnershipError("close selected-password")
+    pipeline.cancel.side_effect = OSError("cancel injected-runner-secret")
+    pipeline.close.side_effect = CommandOwnershipError("close injected-runner-secret")
     pipeline.ownership_state.return_value = OwnershipState.UNKNOWN
     handle = Mock()
     handle.done.return_value = True
@@ -268,7 +260,7 @@ def test_pipeline_body_and_cleanup_failures_remain_separate(
     def create(*, default_step_runner: driver.ObservedRunner, **kwargs: Any) -> Mock:
         def run(*args: Any, **kwargs: Any) -> None:
             default_step_runner.launch((Mock(),), software=Mock(), dispatch=dispatch)
-            msg = "body selected-password injected-runner-secret"
+            msg = "body injected-runner-secret"
             raise ValueError(msg)
 
         pipeline.run.side_effect = run
@@ -282,28 +274,15 @@ def test_pipeline_body_and_cleanup_failures_remain_separate(
     progress = progress_class()(tmp_path / "checkpoint.json")
     try:
         with pytest.raises(ValueError, match="body"):
-            driver._pipeline(
-                "https://example.test",
-                {
-                    "MINIO_ROOT_USER": "selected-key",
-                    "MINIO_ROOT_PASSWORD": "selected-password",
-                },
-                runner,
-                scratch,
-                report,
-                progress,
-            )
+            driver._pipeline(runner, scratch, report, progress)
         assert report["pipeline_error"]["type"] == "ValueError"
         assert report["pipeline_cleanup_error"]["type"] == "CommandOwnershipError"
         assert report["pipeline_cancel_error"]["type"] == "OSError"
         assert report["handle_outcomes"][0]["ownership"] == "unknown"
         assert report["unresolved_scratch_retained"] is True
-        assert "selected-password" not in json.dumps(report)
-        assert "selected-password" not in progress.path.read_text()
         assert "injected-runner-secret" not in json.dumps(report)
         assert "injected-runner-secret" not in progress.path.read_text()
         assert scratch.exists()
-        fs.rm.assert_not_called()
     finally:
         progress.close()
 
@@ -327,8 +306,8 @@ def test_checkpoint_error_formatter_cannot_replace_original_failure(
 
 
 @pytest.mark.parametrize("formatter_failure", [False, True])
-def test_gate_error_and_store_cleanup_formatting_is_safe(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, formatter_failure: bool
+def test_gate_error_formatting_is_safe(
+    monkeypatch: pytest.MonkeyPatch, formatter_failure: bool
 ) -> None:
     monkeypatch.syspath_prepend(str(QUALIFICATION))
     spec = importlib.util.spec_from_file_location(
@@ -349,19 +328,3 @@ def test_gate_error_and_store_cleanup_formatting_is_safe(
     assert "selected-token" not in json.dumps(detail)
     if formatter_failure:
         assert detail["type"] == "diagnostic_failure"
-    control, call = Mock(), Mock()
-    control.put.side_effect = error
-    call.get.side_effect = TimeoutError("selected-token")
-    call.cancel.side_effect = OSError("selected-token")
-    report = {}
-    progress = progress_class()(tmp_path / "checkpoint.json")
-    progress.learn(("selected-token",))
-    try:
-        assert driver._stop_store(control, call, report, progress) is error
-        assert report["server_cleanup"] == {"ownership": "unknown"}
-        assert len(report["server_cleanup_errors"]) == 3
-        assert "selected-token" not in json.dumps(report)
-        assert "selected-token" not in progress.path.read_text()
-        call.cancel.assert_called_once_with(terminate_containers=True)
-    finally:
-        progress.close()

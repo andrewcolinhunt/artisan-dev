@@ -60,11 +60,9 @@ name. `resume()` selects an existing run. Both methods build the manager's
 configuration, which you can read as `pipeline.config`. Pass the defaults you
 want for new steps when resuming, including any custom cache or failure policy.
 
-For local storage, `files_root` defaults to a sibling `files` directory beside
-`delta_root`. Cloud configurations need an explicit external-file root. Filesystem
-and Delta clients have separate option dictionaries because their credential
-and endpoint settings use different names. See
-[Configure S3-Compatible Storage](../how-to-guides/configuring-s3.md) for an example.
+Pipeline stores use the local filesystem. When `files_root` is omitted, it
+defaults to a sibling `files` directory beside `delta_root`. Pass an explicit
+`files_root` when managed external files should live in another local directory.
 
 ## Related pages
 

@@ -60,13 +60,11 @@ class IngestFileMetrics(IngestFiles):
         )
 
 
-@pytest.fixture(params=["local", pytest.param("s3", marks=pytest.mark.s3)])
-def file_pipeline_env(request: pytest.FixtureRequest, tmp_path: Path) -> dict[str, Any]:
-    """Use the shared pipeline environments without requiring S3 for local cases."""
-    if request.param == "s3":
-        return request.getfixturevalue("s3_pipeline_env")
+@pytest.fixture
+def file_pipeline_env(pipeline_env: dict[str, str], tmp_path: Path) -> dict[str, Any]:
+    """Use the shared local pipeline environment with explicit files_root."""
     return {
-        **request.getfixturevalue("pipeline_env"),
+        **pipeline_env,
         "files_root": str(tmp_path / "files"),
         "storage": StorageConfig(protocol="file"),
         "fs": LocalFileSystem(),
