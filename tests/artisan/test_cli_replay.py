@@ -18,7 +18,7 @@ def test_replay_help_exposes_unit_and_diagnostic_options(capsys):
         assert flag in output
 
 
-def test_replay_cloud_requires_explicit_remote_roots(tmp_path, capsys):
+def test_replay_rejects_remote_store_roots_with_config_envelope(tmp_path, capsys):
     code = main(
         [
             "execution",
@@ -35,8 +35,10 @@ def test_replay_cloud_requires_explicit_remote_roots(tmp_path, capsys):
     )
     assert code == 1
     payload = json.loads(capsys.readouterr().out)
-    assert payload["code"] == "replay_configuration_invalid"
-    assert "--files-root" in payload["message"]
+    assert payload["code"] == "incompatible_store"
+    assert payload["error_type"] == "config"
+    assert payload["recovery_hint"] == "CHECK_INPUT"
+    assert "Remote pipeline stores are currently unsupported" in payload["message"]
 
 
 @pytest.mark.parametrize("supply", ["token=ENV", "/params/token", "/params/token="])

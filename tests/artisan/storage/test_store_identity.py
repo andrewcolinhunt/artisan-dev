@@ -8,14 +8,11 @@ from pathlib import Path
 import polars as pl
 import pytest
 from deltalake import DeltaTable
-from fixtures.output_references import output_reference
 from fsspec import AbstractFileSystem
 from fsspec.implementations.local import LocalFileSystem
 
-from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.enums import TablePath
-from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.storage.core.table_schemas import get_physical_schema_for_path
 from artisan.storage.io.retained_commit import RetainedCommitter, _identity_root
@@ -124,58 +121,3 @@ def test_remote_identity_preserves_object_key_components() -> None:
     assert _identity_root("s3://bucket/prefix//", fs) != _identity_root(
         "s3://bucket/prefix/", fs
     )
-
-
-@pytest.mark.s3
-def test_same_s3_roots_on_distinct_endpoints_reject_foreign_reference(
-    s3_fs: tuple[AbstractFileSystem, StorageConfig, str], minio_image: str
-) -> None:
-    from s3fs import S3FileSystem
-    from testcontainers.minio import MinioContainer
-
-    first_fs, storage, root = s3_fs
-    delta_root, files_root = f"{root}/delta", f"{root}/files"
-    first = create_retained_store(
-        delta_root,
-        files_root,
-        fs=first_fs,
-        storage_options=storage.delta_storage_options(),
-    )
-    with MinioContainer(image=minio_image) as second_endpoint:
-        endpoint_url = (
-            f"http://{second_endpoint.get_container_host_ip()}:"
-            f"{second_endpoint.get_exposed_port(9000)}"
-        )
-        second_fs = S3FileSystem(
-            key=second_endpoint.access_key,
-            secret=second_endpoint.secret_key,
-            client_kwargs={"endpoint_url": endpoint_url},
-            use_ssl=False,
-        )
-        bucket = root.removeprefix("s3://")
-        second_fs.mkdir(bucket)
-        try:
-            second = create_retained_store(
-                delta_root,
-                files_root,
-                fs=second_fs,
-                storage_options={
-                    **storage.delta_storage_options(),
-                    "AWS_ENDPOINT_URL": endpoint_url,
-                    "AWS_ACCESS_KEY_ID": second_endpoint.access_key,
-                    "AWS_SECRET_ACCESS_KEY": second_endpoint.secret_key,
-                },
-            )
-            assert first.store_identity.delta_root == second.store_identity.delta_root
-            assert first.store_identity.files_root == second.store_identity.files_root
-            assert (
-                first.store_identity.steps_table_id
-                != second.store_identity.steps_table_id
-            )
-            reference = output_reference("a" * 32, store=first.store_identity)
-            with pytest.raises(ValueError, match="different store"):
-                normalize_pipeline_inputs(
-                    {"data": reference}, store_identity=second.store_identity
-                )
-        finally:
-            second_fs.rm(bucket, recursive=True)

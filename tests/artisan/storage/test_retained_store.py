@@ -66,14 +66,39 @@ def test_configured_open_uses_local_default_or_explicit_files_without_writes(
 @pytest.mark.parametrize(
     ("root", "files", "protocol", "message"),
     [
-        ("memory://test/delta", None, "memory", "explicit files_root"),
-        ("memory://test/delta", "/local/files", "memory", "protocol differs"),
-        ("/local/delta", "memory://test/files", "file", "protocol differs"),
+        (
+            "memory://test/delta",
+            None,
+            "memory",
+            "Remote pipeline stores are currently unsupported",
+        ),
+        (
+            "memory://test/delta",
+            "/local/files",
+            "memory",
+            "Remote pipeline stores are currently unsupported",
+        ),
+        (
+            "/local/delta",
+            "memory://test/files",
+            "file",
+            "Remote pipeline store roots are currently unsupported",
+        ),
         (" ", None, "file", "nonempty"),
         ("/local/delta", " ", "file", "nonempty"),
         ("file:///local/delta?token=synthetic", None, "file", "credentials"),
-        ("s3://user:secret@bucket", "s3://bucket/files", "s3", "credentials"),
-        ("s3://bucket?token=synthetic", "s3://bucket/files", "s3", "credentials"),
+        (
+            "s3://user:secret@bucket",
+            "s3://bucket/files",
+            "s3",
+            "Remote pipeline stores are currently unsupported",
+        ),
+        (
+            "s3://bucket?token=synthetic",
+            "s3://bucket/files",
+            "s3",
+            "Remote pipeline stores are currently unsupported",
+        ),
     ],
 )
 def test_configured_open_rejects_invalid_binding_before_filesystem_creation(

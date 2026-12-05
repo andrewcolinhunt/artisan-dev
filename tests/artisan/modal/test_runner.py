@@ -83,7 +83,7 @@ import sys
 from pathlib import Path
 class BlockOptionalDependencies(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.partition(".")[0] in {"modal", "botocore", "s3fs"}:
+        if fullname.partition(".")[0] == "modal":
             raise AssertionError(f"{fullname} imported before explicit provider use")
 sys.meta_path.insert(0, BlockOptionalDependencies())
 from artisan.modal import ModalRunner

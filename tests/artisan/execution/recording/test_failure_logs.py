@@ -180,20 +180,14 @@ def test_failure_log_write_error_is_best_effort(tmp_path: Path) -> None:
     )
 
 
-@pytest.mark.parametrize("backend", ["local", pytest.param("s3", marks=pytest.mark.s3)])
 def test_shared_failure_log_is_bounded_utf8_and_first_write_immutable(
     tmp_path: Path,
-    request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
-    backend: str,
 ) -> None:
     from artisan.execution.recording import recorder
     from artisan.utils.path import uri_join
 
     fs, root = LocalFileSystem(), str(tmp_path / "failure-logs")
-    if backend == "s3":
-        fs, _, prefix = request.getfixturevalue("s3_fs")
-        root = uri_join(prefix, "failure-logs")
     monkeypatch.setattr(recorder, "MAX_DIAGNOSTIC_BYTES", 1024)
     arguments = {
         "fs": fs,

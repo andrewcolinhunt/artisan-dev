@@ -179,11 +179,9 @@ class Case:
     execution_id: str
 
 
-@pytest.fixture(params=["local", pytest.param("s3", marks=pytest.mark.s3)])
-def backend_fs(request: pytest.FixtureRequest, tmp_path: Path) -> Backend:
-    if request.param == "local":
-        return LocalFileSystem(), StorageConfig(), str(tmp_path)
-    return request.getfixturevalue("s3_fs")
+@pytest.fixture
+def backend_fs(tmp_path: Path) -> Backend:
+    return LocalFileSystem(), StorageConfig(), str(tmp_path)
 
 
 @pytest.fixture

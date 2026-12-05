@@ -406,12 +406,6 @@ def _execution_replay(args: argparse.Namespace) -> int:
     def payload() -> Any:
         nonlocal outcome
         storage = _storage_config(args)
-        if not storage.is_local and args.files_root is None:
-            raise ArtisanError(
-                ErrorCode.REPLAY_CONFIGURATION_INVALID,
-                "Nonlocal replay requires --files-root",
-                error_type="config",
-            )
         replacements = _replay_replacements(args.supply, pointers=True)
         runtime = _replay_replacements(args.runtime, pointers=False)
         try:
@@ -487,12 +481,35 @@ def _replay_replacements(values: Sequence[str], *, pointers: bool) -> dict[str, 
 def _storage_config(args: argparse.Namespace) -> StorageConfig:
     from fsspec.utils import get_protocol
 
+    from artisan.errors import ArtisanError, ErrorCode
     from artisan.schemas.execution.storage_config import StorageConfig
+    from artisan.storage.io.retained_store import require_local_storage
 
+    delta_root = _require_delta_root(args)
     if args.storage_config is not None:
-        return StorageConfig.model_validate_json(args.storage_config.read_text())
-    protocol = get_protocol(_require_delta_root(args))
-    return StorageConfig(protocol="file" if protocol == "local" else protocol)
+        storage = StorageConfig.model_validate_json(args.storage_config.read_text())
+    else:
+        protocol = get_protocol(delta_root)
+        storage = StorageConfig(protocol="file" if protocol == "local" else protocol)
+    roots = tuple(
+        root
+        for root in (
+            delta_root,
+            getattr(args, "files_root", None),
+            getattr(args, "staging_root", None),
+        )
+        if root is not None
+    )
+    try:
+        require_local_storage(storage, roots=roots)
+    except ValueError as error:
+        raise ArtisanError(
+            ErrorCode.INCOMPATIBLE_STORE,
+            str(error),
+            error_type="config",
+            recovery_hint="CHECK_INPUT",
+        ) from error
+    return storage
 
 
 def _store_repair(args: argparse.Namespace) -> int:

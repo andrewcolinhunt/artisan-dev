@@ -12,7 +12,6 @@ from typing import Any, ClassVar, Literal
 
 import polars as pl
 import pytest
-from botocore.exceptions import EndpointConnectionError
 from fixtures.retained_acceptance import open_committer
 from fixtures.retained_inspection import commit_inspection_attempt
 from fixtures.retained_results import retained_case
@@ -79,11 +78,9 @@ from artisan.utils.path import uri_join, uri_parent
 type Backend = tuple[AbstractFileSystem, StorageConfig, str]
 
 
-@pytest.fixture(params=["local", pytest.param("s3", marks=pytest.mark.s3)])
-def backend_fs(request: pytest.FixtureRequest, tmp_path: Path) -> Backend:
-    if request.param == "local":
-        return LocalFileSystem(), StorageConfig(), str(tmp_path)
-    return request.getfixturevalue("s3_fs")
+@pytest.fixture
+def backend_fs(tmp_path: Path) -> Backend:
+    return LocalFileSystem(), StorageConfig(), str(tmp_path)
 
 
 def _path(artifact: Artifact) -> Path:
@@ -496,7 +493,7 @@ def test_optional_replay_capture_keeps_private_values_out_of_persistent_results(
 
         def fail_publication(*args: object, **kwargs: object) -> None:
             if failure == "connection":
-                raise EndpointConnectionError(endpoint_url=secret)
+                raise ConnectionError(secret)
             raise OSError(secret)
 
         monkeypatch.setattr(

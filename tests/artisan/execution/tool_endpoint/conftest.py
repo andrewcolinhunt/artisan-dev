@@ -1,14 +1,12 @@
-"""Share endpoint workspace and worker-style storage setup."""
+"""Share endpoint workspace setup."""
 
 from __future__ import annotations
 
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from typing import Any
 
 import pytest
-
-from artisan.schemas.execution.storage_config import StorageConfig
 
 
 @pytest.fixture
@@ -28,22 +26,3 @@ def capture_tempdirs(monkeypatch: pytest.MonkeyPatch) -> Callable[[], list[str]]
         return created
 
     return capture
-
-
-@pytest.fixture
-def configure_ambient_s3(
-    monkeypatch: pytest.MonkeyPatch,
-) -> Iterator[Callable[[StorageConfig], None]]:
-    """Configure storage credentials as the worker receives them via secrets."""
-    import s3fs
-
-    def configure(storage: StorageConfig) -> None:
-        monkeypatch.setenv("AWS_ACCESS_KEY_ID", storage.options["key"])
-        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", storage.options["secret"])
-        monkeypatch.setenv(
-            "AWS_ENDPOINT_URL", storage.options["client_kwargs"]["endpoint_url"]
-        )
-        s3fs.S3FileSystem.clear_instance_cache()
-
-    yield configure
-    s3fs.S3FileSystem.clear_instance_cache()

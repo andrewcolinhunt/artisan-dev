@@ -84,13 +84,10 @@ def case(tmp_path: Path) -> CuratorCase:
     )
 
 
-@pytest.mark.parametrize("backend", ["local", pytest.param("s3", marks=pytest.mark.s3)])
 def test_closed_curator_failure_publishes_log_on_configured_filesystem(
-    tmp_path: Path, request: pytest.FixtureRequest, backend: str
+    tmp_path: Path,
 ) -> None:
     fs, storage, root = LocalFileSystem(), StorageConfig(), str(tmp_path / "case")
-    if backend == "s3":
-        fs, storage, root = request.getfixturevalue("s3_fs")
     committer = open_committer(root, fs, storage, initialize=True)
     operation = DynamicCurator(params=DynamicCurator.Params(fail=True))
     coordinator, admission, reference = admit_curator(

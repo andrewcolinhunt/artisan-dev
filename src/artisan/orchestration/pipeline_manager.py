@@ -19,7 +19,7 @@ from typing import Literal, TypedDict, overload
 from uuid import uuid4
 
 import polars as pl
-from fsspec.registry import get_filesystem_class
+from fsspec.implementations.local import LocalFileSystem
 from fsspec.utils import get_protocol
 
 from artisan.composites.base.called_operations import CalledOperation
@@ -86,7 +86,11 @@ from artisan.storage.core.step_history import (
     select_named_step,
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_store import create_retained_store, open_retained_store
+from artisan.storage.io.retained_store import (
+    create_retained_store,
+    open_retained_store,
+    require_local_storage,
+)
 from artisan.utils.application_modules import (
     require_application_modules,
     resolve_application_modules,
@@ -1044,7 +1048,15 @@ def _factory_dispatch(config: PipelineConfig) -> CuratorDispatch:
     if not config.name.strip():
         msg = "Pipeline name must be nonempty"
         raise ValueError(msg)
-    backend_protocol = get_filesystem_class(config.storage.protocol).protocol
+    require_local_storage(
+        config.storage,
+        roots=tuple(
+            root
+            for root in (config.delta_root, config.staging_root, config.files_root)
+            if root is not None
+        ),
+    )
+    backend_protocol = LocalFileSystem.protocol
     protocols = (
         (backend_protocol,) if isinstance(backend_protocol, str) else backend_protocol
     )

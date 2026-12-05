@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "artisan-modal-qualification"
 version = "1.0.0"
 requires-python = ">=3.12"
-dependencies = ["dexterity-artisan==0.2.0.dev0", "s3fs==2026.2.0"]
+dependencies = ["dexterity-artisan==0.2.0.dev0"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/modal_qualification_app"]

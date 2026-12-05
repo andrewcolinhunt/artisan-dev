@@ -537,10 +537,10 @@ class TestToolOutputColumns:
 
 
 class TestParquetWriterBackendParametrized:
-    """Smoke round-trip of staging writes against both [local, s3] backends."""
+    """Smoke round-trip of staging writes against the local filesystem backend."""
 
     def test_stage_artifact_edges_round_trip(self, backend_fs):
-        """Edges write to Parquet and read back identically on both backends."""
+        """Edges write to Parquet and read back identically."""
         fs, root = backend_fs
         edges = [
             ArtifactProvenanceEdge(

@@ -81,8 +81,7 @@ class PipelineConfig(BaseModel):
         default=None,
         description=(
             "Root for Artisan-managed external files. "
-            "Auto-derived for local deployments; must be set "
-            "explicitly for cloud deployments."
+            "Auto-derived beside delta_root when omitted."
         ),
     )
     storage: StorageConfig = Field(
@@ -94,12 +93,18 @@ class PipelineConfig(BaseModel):
 
     @model_validator(mode="after")
     def _default_files_root(self) -> PipelineConfig:
-        """Derive files_root from delta_root when not explicitly set.
+        """Validate local storage and derive files_root when not explicitly set."""
+        from artisan.storage.io.retained_store import require_local_storage
 
-        Only derives for local delta_root values. Cloud deployments
-        must set files_root explicitly.
-        """
-        if self.files_root is None and self.storage.is_local:
+        require_local_storage(
+            self.storage,
+            roots=tuple(
+                root
+                for root in (self.delta_root, self.staging_root, self.files_root)
+                if root is not None
+            ),
+        )
+        if self.files_root is None:
             object.__setattr__(
                 self, "files_root", uri_join(uri_parent(self.delta_root), "files")
             )

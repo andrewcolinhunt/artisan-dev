@@ -271,19 +271,7 @@ def test_external_association_and_generic_hydration_remain_unqualified(
     validate_curator_cache_proof(recorder.proof, view, admission=admission)
 
 
-@pytest.mark.parametrize(
-    ("raw_backend_fs", "action"),
-    [
-        pytest.param("local", "bypass"),
-        pytest.param("local", "exists"),
-        pytest.param("local", "listing"),
-        pytest.param("local", "write"),
-        pytest.param("s3", "exists", marks=pytest.mark.s3),
-        pytest.param("s3", "listing", marks=pytest.mark.s3),
-        pytest.param("s3", "write", marks=pytest.mark.s3),
-    ],
-    indirect=["raw_backend_fs"],
-)
+@pytest.mark.parametrize("action", ["bypass", "exists", "listing", "write"])
 def test_unsupported_ingestion_reads_keep_behavior_and_exclude_cache(
     raw_backend_fs: Backend,
     tmp_path: Path,

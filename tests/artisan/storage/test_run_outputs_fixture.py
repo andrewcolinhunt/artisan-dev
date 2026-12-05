@@ -59,3 +59,9 @@ def test_fixture_rejects_unknown_ids_and_wrong_store_binding(tmp_path: Path) -> 
         commit_inspection_attempt(str(tmp_path / "other"), committer=committer)
     with pytest.raises(ValueError, match="explicit files root"):
         commit_outputs("memory://store", fs=MemoryFileSystem())
+    with pytest.raises(
+        ValueError, match="Remote pipeline stores are currently unsupported"
+    ):
+        commit_outputs(
+            "memory://store", files_root="memory://files", fs=MemoryFileSystem()
+        )
