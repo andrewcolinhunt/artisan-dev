@@ -16,7 +16,7 @@ from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.utils.application_modules import validate_application_modules
 
 
-def _require_absolute_path(path: Path, label: str) -> None:
+def _require_absolute_path(path: object, label: str) -> None:
     if not isinstance(path, Path) or not path.is_absolute() or ".." in path.parts:
         msg = f"{label} must be an explicit normalized absolute path"
         raise ValueError(msg)

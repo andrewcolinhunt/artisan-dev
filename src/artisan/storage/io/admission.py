@@ -202,14 +202,14 @@ def load_staged_admission(
     local disk. Store-root and producer-winner checks remain controller-owned.
     """
     if (
-        not isinstance(admission_dir, Path)
+        not isinstance(cast(object, admission_dir), Path)
         or not admission_dir.is_absolute()
         or ".." in admission_dir.parts
     ):
         msg = "Admission directory must be an explicit normalized absolute local path"
         raise ValueError(msg)
     if (
-        not isinstance(carriers_root, Path)
+        not isinstance(cast(object, carriers_root), Path)
         or not carriers_root.is_absolute()
         or ".." in carriers_root.parts
     ):

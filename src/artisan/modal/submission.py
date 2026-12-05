@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import cast
 
 from artisan.modal.software import ModalSoftware
 from artisan.modal.transport import ModalCall
@@ -24,7 +25,7 @@ def _require_local_root(path: object, label: str) -> None:
 
 def validate_dispatch(dispatch: AssignmentDispatch, software: ModalSoftware) -> None:
     """Require local normalized dispatch roots and matching application modules."""
-    if not isinstance(dispatch, AssignmentDispatch):
+    if not isinstance(cast(object, dispatch), AssignmentDispatch):
         message = "Modal assignments require a local AssignmentDispatch"
         raise TypeError(message)
     _require_local_root(dispatch.admissions_root, "admissions root")
@@ -49,7 +50,7 @@ def prepare_call(
     sensitive: tuple[str, ...] = (),
 ) -> ModalCall:
     """Serialize one admitted store-blind assignment for Modal invocation."""
-    if not isinstance(admitted, AdmittedAssignment):
+    if not isinstance(cast(object, admitted), AdmittedAssignment):
         message = "Modal execution requires an admitted assignment"
         raise TypeError(message)
     if (

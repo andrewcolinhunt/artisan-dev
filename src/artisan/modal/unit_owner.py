@@ -513,17 +513,25 @@ class ModalGroupOwner:
                 all_joined &= not thread.is_alive()
         return all_joined
 
+    def _is_group_stopped_locked(self) -> bool:
+        """Read mutable cross-thread stop flag without stale local narrowing."""
+        return self._group_stopped
+
+    def _is_unit_stop_requested_locked(self, unit: ModalUnitOwner) -> bool:
+        """Read mutable cross-thread stop or unit-cancel flags."""
+        return self._group_stopped or unit._cancel_requested
+
     def _run(self) -> None:
         closed = True
         submitted_any = False
         try:
             with self._lock:
-                if self._group_stopped:
+                if self._is_group_stopped_locked():
                     self._skip_queued_units_locked()
                     return
             with self._volume_factory() as vol:
                 with self._lock:
-                    if self._group_stopped:
+                    if self._is_group_stopped_locked():
                         self._skip_queued_units_locked()
                         return
                 try:
@@ -704,7 +712,7 @@ class ModalGroupOwner:
             encoded = unit_call.model_dump_json().encode()
 
             with self._lock:
-                if self._group_stopped or unit._cancel_requested:
+                if self._is_unit_stop_requested_locked(unit):
                     unit._status = "skipped"
                     unit._cancel_status = CancellationStatus.CONFIRMED
                     self._active_index = None
@@ -718,7 +726,7 @@ class ModalGroupOwner:
             with self._lock:
                 self._active_call = call
                 unit._set_call_id(getattr(call, "object_id", None))
-                needs_cancel = self._group_stopped or unit._cancel_requested
+                needs_cancel = self._is_unit_stop_requested_locked(unit)
             if needs_cancel:
                 self._start_sdk_cancel(unit, call)
 
