@@ -11,8 +11,6 @@ Public API:
 from __future__ import annotations
 
 import logging
-import os
-from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
@@ -46,8 +44,6 @@ if TYPE_CHECKING:
 from artisan.utils.log_paths import failure_log_relative_path
 
 logger = logging.getLogger(__name__)
-
-_MAX_TOOL_OUTPUT_CHARS = 500_000
 
 
 def curator_carrier_stager(
@@ -114,32 +110,6 @@ def error_envelope_dict(exc: BaseException) -> dict[str, Any] | None:
     if isinstance(exc.__cause__, ArtisanError):
         return exc.__cause__.to_dict()
     return None
-
-
-def _read_tool_output(log_path: str | None) -> str | None:
-    """Read up to the last 500K log characters, or None if absent or unreadable."""
-    if log_path is None or not os.path.exists(log_path):
-        return None
-    try:
-        with open(log_path, errors="replace") as f:
-            chunks: deque[str] = deque()
-            retained = 0
-            truncated = False
-            while chunk := f.read(64 * 1024):
-                chunks.append(chunk)
-                retained += len(chunk)
-                while retained > _MAX_TOOL_OUTPUT_CHARS:
-                    excess = retained - _MAX_TOOL_OUTPUT_CHARS
-                    first = chunks.popleft()
-                    removed = min(excess, len(first))
-                    if removed < len(first):
-                        chunks.appendleft(first[removed:])
-                    retained -= removed
-                    truncated = True
-    except OSError:
-        return None
-    content = "".join(chunks)
-    return "[truncated]\n" + content if truncated else content
 
 
 def build_execution_edges(

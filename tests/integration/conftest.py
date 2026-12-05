@@ -25,11 +25,12 @@ from fsspec import AbstractFileSystem
 from pydantic import BaseModel, Field
 
 from artisan.composites.base.compiled import CompiledPlan
-from artisan.execution.admitted_worker import execute_admitted_assignment
+from artisan.execution.admitted_worker import execute_staged_assignment
 from artisan.execution.assignment import Assignment
 from artisan.execution.assignment_transport import (
     AdmittedAssignment,
     AssignmentDispatch,
+    WorkerExecutionContext,
 )
 from artisan.execution.composition import ExecuteAdapter
 from artisan.execution.runtime_compatibility import capture_runtime_compatibility
@@ -705,7 +706,7 @@ class _SerialNativePipelineRunner(NativePipelineRunner):
         self, assignment: AdmittedAssignment, dispatch: AssignmentDispatch
     ) -> SealedDelivery:
         with self._science_lock:
-            return execute_admitted_assignment(
+            return execute_staged_assignment(
                 assignment,
                 _DirectNativeSoftware(
                     software_digest=_native_software_digest(
@@ -713,7 +714,7 @@ class _SerialNativePipelineRunner(NativePipelineRunner):
                     ),
                     application_modules=dispatch.application_modules,
                 ),
-                dispatch,
+                WorkerExecutionContext.from_dispatch(assignment, dispatch),
                 working_root=Path(dispatch.working_root),
             )
 

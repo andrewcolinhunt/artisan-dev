@@ -7,7 +7,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 
 from artisan.composites.base.compiled import CompiledPlan
-from artisan.execution.assignment_transport import AssignmentDispatch
+from artisan.execution.assignment_transport import CuratorDispatch
 from artisan.execution.curator_worker import AdmittedCurator, execute_admitted_curator
 from artisan.execution.recording.parquet_writer import StagingResult
 from artisan.operations.base.operation_definition import OperationDefinition
@@ -91,7 +91,7 @@ class NativePipelineRunner(NativeRunner):
         curator: AdmittedCurator,
         *,
         software: AssignmentSoftware,
-        dispatch: AssignmentDispatch,
+        dispatch: CuratorDispatch,
     ) -> _CuratorHandle:
         self.curator_launches += 1
         assert isinstance(software, NativeCuratorSoftware)

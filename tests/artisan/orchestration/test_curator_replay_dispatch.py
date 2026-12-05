@@ -17,7 +17,7 @@ from fsspec.implementations.local import LocalFileSystem
 from pydantic import BaseModel
 
 from artisan.errors import ArtisanError, StoreIntegrityError
-from artisan.execution.assignment_transport import AssignmentDispatch
+from artisan.execution.assignment_transport import CuratorDispatch
 from artisan.execution.curator_worker import (
     AdmittedCurator,
     PreparedCuratorSoftware,
@@ -155,7 +155,7 @@ class DirectRunner:
         curator: AdmittedCurator,
         *,
         software: PreparedCuratorSoftware,
-        dispatch: AssignmentDispatch,
+        dispatch: CuratorDispatch,
     ) -> Mock:
         self.launched.append(curator)
         staged = execute_admitted_curator(
@@ -173,7 +173,7 @@ class DirectRunner:
 @dataclass
 class Case:
     committer: RetainedCommitter
-    dispatch: AssignmentDispatch
+    dispatch: CuratorDispatch
     runner: DirectRunner
     source: CuratorExecutionSource
     execution_id: str
@@ -198,7 +198,7 @@ def case(backend_fs: Backend, tmp_path: Path) -> Case:
     _, receipt = admit_case(committer, tmp_path, kind="alias")
     committer.accept(receipt)
     inputs = RetainedReader(committer).read(receipt).output("data")
-    dispatch = AssignmentDispatch(
+    dispatch = CuratorDispatch(
         committer.delta_root,
         committer.files_root,
         f"{root}/staging",
@@ -486,9 +486,6 @@ def test_public_replay_uses_curator_controller_and_fresh_diagnostic_owner(
     case: Case,
     tmp_path: Path,
 ) -> None:
-    from typing import cast
-
-    from artisan.orchestration.pipeline_manager import PipelineRunner
     from artisan.orchestration.replay import replay_execution
 
     result = replay_execution(
@@ -497,7 +494,7 @@ def test_public_replay_uses_curator_controller_and_fresh_diagnostic_owner(
         files_root=case.committer.files_root,
         storage=case.dispatch.storage,
         operation=ReplayCurator,
-        step_runner=cast(PipelineRunner, case.runner),
+        step_runner=case.runner,
         configuration_replacements=_CONFIGURATION_REPLACEMENTS,
         runtime_replacements={"SYNTHETIC_RUNTIME": "replacement-runtime-private"},
         working_root=tmp_path / "diagnostics",

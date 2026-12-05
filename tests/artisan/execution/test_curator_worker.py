@@ -15,7 +15,7 @@ from fixtures.retained_curators import admit_curator
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.errors import StoreIntegrityError
-from artisan.execution.assignment_transport import AssignmentDispatch
+from artisan.execution.assignment_transport import CuratorDispatch
 from artisan.execution.curator_worker import (
     AdmittedCurator,
     PreparedCuratorSoftware,
@@ -44,7 +44,7 @@ class CuratorCase:
     curator: AdmittedCurator
     admission: CuratorAdmission
     software: PreparedCuratorSoftware
-    dispatch: AssignmentDispatch
+    dispatch: CuratorDispatch
     coordinator: CuratorResults
 
 
@@ -67,7 +67,7 @@ def case(tmp_path: Path) -> CuratorCase:
     software.software_digest = admission.software_digest
     software.software_cacheable = False
     software.application_modules = ()
-    dispatch = AssignmentDispatch(
+    dispatch = CuratorDispatch(
         committer.delta_root,
         committer.files_root,
         coordinator.staging.staging_dir,
@@ -105,7 +105,7 @@ def test_closed_curator_failure_publishes_log_on_configured_filesystem(
     software.software_digest = admission.software_digest
     software.software_cacheable = False
     software.application_modules = ()
-    dispatch = AssignmentDispatch(
+    dispatch = CuratorDispatch(
         committer.delta_root,
         committer.files_root,
         coordinator.staging.staging_dir,

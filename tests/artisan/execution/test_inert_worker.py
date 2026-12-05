@@ -17,7 +17,7 @@ from fixtures.commands import IdentityCommandEnvironment
 from pydantic import ValidationError
 
 from artisan.execution import inert_worker
-from artisan.execution.admitted_worker import execute_admitted_assignment
+from artisan.execution.admitted_worker import execute_staged_assignment
 from artisan.execution.curator_reply import CuratorReply, CuratorReplyContext
 from artisan.execution.curator_worker import execute_admitted_curator
 from artisan.execution.inert_worker import (
@@ -304,7 +304,7 @@ def test_overlapping_warm_entry_rejects_before_science(
 def test_worker_directory_requires_scope_for_both_admitted_entries(
     tmp_path: Path,
 ) -> None:
-    for execute in (execute_admitted_assignment, execute_admitted_curator):
+    for execute in (execute_staged_assignment, execute_admitted_curator):
         with pytest.raises(RuntimeError, match="active worker-owned"):
             execute(Mock(), Mock(), Mock())
     with worker_directory_scope(tmp_path):
@@ -399,17 +399,13 @@ def test_admitted_preservation_must_match_worker_scope_before_entry(
     outer: bool,
     inner: bool,
 ) -> None:
-    from artisan.execution.assignment_transport import AssignmentDispatch
+    from artisan.execution.assignment_transport import (
+        CuratorDispatch,
+        WorkerExecutionContext,
+    )
     from artisan.schemas.execution.storage_config import StorageConfig
 
-    dispatch = AssignmentDispatch(
-        str(tmp_path / "delta"),
-        str(tmp_path / "files"),
-        str(tmp_path / "staging"),
-        StorageConfig(),
-        tmp_path,
-        preserve_working=inner,
-    )
+    context: WorkerExecutionContext | CuratorDispatch
     reached = []
 
     class EntryReached(Exception):
@@ -423,18 +419,33 @@ def test_admitted_preservation_must_match_worker_scope_before_entry(
         monkeypatch.setattr(
             "artisan.execution.admitted_worker.verify_assignment", enter
         )
-        execute = execute_admitted_assignment
+        context = WorkerExecutionContext(
+            tmp_path / "admission",
+            tmp_path / "files",
+            tmp_path / "staging",
+            tmp_path,
+            preserve_working=inner,
+        )
+        execute = execute_staged_assignment
     else:
         monkeypatch.setattr("artisan.execution.curator_worker._capture_entry", enter)
+        context = CuratorDispatch(
+            str(tmp_path / "delta"),
+            str(tmp_path / "files"),
+            str(tmp_path / "staging"),
+            StorageConfig(),
+            tmp_path,
+            preserve_working=inner,
+        )
         execute = execute_admitted_curator
     with worker_directory_scope(tmp_path / "worker", preserve_working=outer):
         if outer != inner:
             with pytest.raises(ValueError, match="preservation policy differs"):
-                execute(Mock(), Mock(), dispatch)
+                execute(Mock(), Mock(), context)
             assert not reached
         else:
             with pytest.raises(EntryReached):
-                execute(Mock(), Mock(), dispatch)
+                execute(Mock(), Mock(), context)
             assert reached == [tmp_path / "worker"]
 
 

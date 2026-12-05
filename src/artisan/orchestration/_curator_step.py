@@ -9,7 +9,7 @@ from concurrent.futures import CancelledError, Future
 from functools import partial
 from typing import TYPE_CHECKING, cast
 
-from artisan.execution.assignment_transport import AssignmentDispatch
+from artisan.execution.assignment_transport import CuratorDispatch
 from artisan.execution.curator_worker import AdmittedCurator
 from artisan.execution.recording.durable import configuration_recorder
 from artisan.execution.recording.parquet_writer import StagingResult
@@ -155,7 +155,7 @@ class CuratorStep:
         source: CapturedStepRequest | CuratorReplayPreparation,
         tracker: RetainedStepTracker,
         runner: CuratorRunner,
-        dispatch: AssignmentDispatch,
+        dispatch: CuratorDispatch,
         replay_resources: RunnerResources | None = None,
     ) -> None:
         self.progress: StepProgress | None = None

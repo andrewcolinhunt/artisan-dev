@@ -129,13 +129,13 @@ def _execution(
         tracker=tracker,
         runner=runner,
         dispatch=AssignmentDispatch(
-            committer.delta_root,
-            committer.files_root,
-            str(root / "staging"),
-            storage,
+            Path(committer.delta_root) / "_artisan" / "admissions",
+            Path(committer.files_root),
+            root / "staging",
             root / "workers",
             preserve_staging=preserve_staging,
         ),
+        storage=storage,
     )
 
 
@@ -851,6 +851,9 @@ class _DelayedDoneHandle:
         self.reads += 1
         return self.handle.result(timeout)
 
+    def delivery_diagnostics(self) -> object:
+        return self.handle.delivery_diagnostics()
+
     def done(self) -> bool:
         self.polls += 1
         return self.polls > 1
@@ -1490,15 +1493,16 @@ class _AdmittedFailureRunner(NativeRunner):
     ) -> SealedDelivery:
         from typing import cast
 
-        from artisan.execution.admitted_worker import execute_admitted_assignment
+        from artisan.execution.admitted_worker import execute_staged_assignment
         from artisan.execution.assignment import PreparedAssignmentSoftware
         from artisan.execution.assignment_reply import AssignmentReply
+        from artisan.execution.assignment_transport import WorkerExecutionContext
 
         try:
-            return execute_admitted_assignment(
+            return execute_staged_assignment(
                 assignment,
                 cast(PreparedAssignmentSoftware, _AdmittedFailureSoftware()),
-                dispatch,
+                WorkerExecutionContext.from_dispatch(assignment, dispatch),
                 working_root=dispatch.working_root,
             )
         except AssignmentExecutionError as error:
