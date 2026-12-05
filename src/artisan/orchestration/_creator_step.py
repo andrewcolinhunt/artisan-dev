@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from collections import deque
 from collections.abc import Iterator, Sequence
 from concurrent.futures import CancelledError, Future
+from contextlib import suppress
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
@@ -21,7 +23,11 @@ from artisan.execution.assignment_transport import (
 from artisan.execution.exceptions import AssignmentExecutionError
 from artisan.execution.external_access import capture_external_access
 from artisan.execution.recording.commands import CommandRecorder
+from artisan.execution.recording.delivery_diagnostics import (
+    publish_delivery_diagnostics,
+)
 from artisan.execution.recording.retained_replay import (
+    record_replay_configuration,
     record_replay_diagnostic,
     record_selected_failed_replay_diagnostic,
 )
@@ -47,6 +53,7 @@ from artisan.schemas.execution.assignment import AssignmentAttempt
 from artisan.schemas.execution.batch_strategy import BatchStrategy
 from artisan.schemas.execution.retained_replay import RetainedReplayDiagnostic
 from artisan.schemas.execution.step_admission import StepAdmission
+from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_ownership import (
     OwnershipState,
     WorkerOwner,
@@ -71,13 +78,17 @@ from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.admission import publish_admission
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
 from artisan.storage.io.step_result_plan import StepUnitFailure
 from artisan.utils._command_supervisor import CLEANUP_SECONDS
 from artisan.utils.command_supervisor import CommandOwnershipError
 from artisan.utils.external_tools import redact_values
+from artisan.utils.path import uri_join
 
 if TYPE_CHECKING:
     from artisan.orchestration._step_queue import RunSteps
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class CreatorStep:
@@ -99,7 +110,7 @@ class CreatorStep:
                     source.inputs,
                     record=self.record,
                     committer=self.tracker.committer,
-                    storage=self.dispatch.storage,
+                    storage=self.storage,
                     check_cancelled=partial(run.check_cancellation, self),
                     input_specs=source.definition.inputs,
                 )
@@ -206,6 +217,7 @@ class CreatorStep:
         tracker: RetainedStepTracker,
         runner: AssignmentRunner,
         dispatch: AssignmentDispatch,
+        storage: StorageConfig | None = None,
         replay_resources: RunnerResources | None = None,
     ) -> None:
         self.progress: StepProgress | None = None
@@ -216,6 +228,7 @@ class CreatorStep:
         self.reader = self.results.reader
         self.runner = runner
         self.dispatch = dispatch
+        self.storage = StorageConfig() if storage is None else storage
         if isinstance(source, CapturedStepRequest):
             self.runner_resources = source.resources
             self.batch_strategy = source.batch_strategy
@@ -241,11 +254,12 @@ class CreatorStep:
         ):
             msg = "Diagnostic execution requires its exact fresh replay owner"
             raise ValueError(msg)
-        self.recorder._learn_json(dispatch.storage)
+        self.recorder._learn_json(self.storage)
         self.recorder.add_sensitive_data(dict(dispatch.runtime_env))
         self.lock = threading.RLock()
         self._stop = threading.Event()
         self._admissions: list[AdmissionReference] = []
+        self._admission_by_attempt: dict[AssignmentAttempt, AdmissionReference] = {}
         self._launching: tuple[AssignmentAttempt, ...] = ()
         self._handles: list[AssignmentHandle] = []
         self._unit_decisions: dict[AssignmentAttempt, threading.RLock] = {}
@@ -267,6 +281,7 @@ class CreatorStep:
         committer: RetainedCommitter,
         runner: AssignmentRunner,
         dispatch: AssignmentDispatch,
+        storage: StorageConfig | None = None,
         runner_resources: RunnerResources | None = None,
     ) -> CreatorStep:
         """Run one frozen unit under a fresh, isolated diagnostic pipeline owner."""
@@ -292,6 +307,7 @@ class CreatorStep:
             tracker=RetainedStepTracker(committer, f"replay-{uuid4().hex}"),
             runner=runner,
             dispatch=replace(dispatch, runtime_env=replay.runtime_env),
+            storage=storage,
             replay_resources=runner_resources,
         )
 
@@ -313,6 +329,7 @@ class CreatorStep:
             )
             with self.lock:
                 self._admissions.append(reference)
+                self._admission_by_attempt[reference.attempt] = reference
             references.append(reference)
         self.check_cancelled()
         return tuple(references)
@@ -494,15 +511,39 @@ class CreatorStep:
                 ):
                     self._worker_owners.append(owner)
 
+    def _publish_handle_diagnostics(self, handle: AssignmentHandle) -> None:
+        """Persist optional inline worker diagnostics without affecting result authority."""
+        committer = self.tracker.committer
+        try:
+            diagnostics = handle.delivery_diagnostics()
+            if diagnostics is None:
+                return
+            if diagnostics.delivery.attempt != handle.attempt:
+                return
+            publish_delivery_diagnostics(
+                diagnostics, delta_root=committer.delta_root, fs=committer.fs
+            )
+        except Exception as error:
+            with suppress(Exception):
+                _LOGGER.warning(
+                    "Execution diagnostics unavailable for assignment %s (%s)",
+                    handle.attempt.assignment.assignment_id,
+                    type(error).__name__,
+                )
+
     def _accept_finished_unit(
         self, handle: AssignmentHandle, failures: dict[int, StepUnitFailure]
     ) -> None:
+        committer = self.tracker.committer
+        admission_ref = self._admission_by_attempt.get(handle.attempt)
         try:
             receipt = handle.result(timeout=0)
         except CommandOwnershipError:
+            self._publish_handle_diagnostics(handle)
             self._closure_unknown = True
             raise
         except (AssignmentExecutionError, CancelledError) as error:
+            self._publish_handle_diagnostics(handle)
             with self._unit_decisions[handle.attempt]:
                 if (
                     isinstance(error, CancelledError)
@@ -520,6 +561,14 @@ class CreatorStep:
             if delivery is not None and delivery.attempt != handle.attempt:
                 msg = "Runner returned a failed delivery for another assignment attempt"
                 raise ValueError(msg) from error
+            if delivery is not None and admission_ref is not None:
+                record_replay_configuration(
+                    delivery,
+                    self.dispatch.runtime_env,
+                    admission=admission_ref,
+                    delta_root=committer.delta_root,
+                    fs=committer.fs,
+                )
             failure = StepUnitFailure(
                 error=self._diagnostic(error), failed_delivery=delivery
             )
@@ -528,32 +577,64 @@ class CreatorStep:
                 self._observed_failures[index] = handle, failure
                 if self.progress:
                     self.progress.failure(failure.error, index, delivery)
-            self.tracker.committer.journal.cancel(handle.attempt)
+            committer.journal.cancel(handle.attempt)
             failures[index] = StepUnitFailure(error=failure.error)
             if self.failure_policy == FailurePolicy.FAIL_FAST:
                 self._stop.set()
             return
+        except Exception:
+            self._publish_handle_diagnostics(handle)
+            raise
         if receipt.delivery.attempt != handle.attempt:
             msg = "Runner returned a delivery for another assignment attempt"
             raise ValueError(msg)
+        expected_seal_uri = uri_join(
+            str(self.dispatch.staging_root),
+            receipt.delivery.delivery_id,
+            RETAINED_SEAL_FILENAME,
+        )
+        delivery_dir = self.dispatch.staging_root / receipt.delivery.delivery_id
+        seal_path = delivery_dir / RETAINED_SEAL_FILENAME
+        resolved_expected = (
+            self.dispatch.staging_root.resolve()
+            / receipt.delivery.delivery_id
+            / RETAINED_SEAL_FILENAME
+        )
+        if (
+            receipt.seal_uri != expected_seal_uri
+            or delivery_dir.is_symlink()
+            or seal_path.is_symlink()
+            or seal_path.resolve() != resolved_expected
+        ):
+            msg = (
+                "Runner returned a sealed delivery outside the configured staging root"
+            )
+            raise ValueError(msg)
+        self._publish_handle_diagnostics(handle)
         with self._unit_decisions[handle.attempt]:
-            state = self.tracker.committer.journal.state(handle.attempt.assignment)
+            state = committer.journal.state(handle.attempt.assignment)
             if state is not None and state.cancelled and state.winner is None:
                 failures[handle.attempt.assignment.unit_index] = StepUnitFailure(
                     error="Assignment was fenced before controller acceptance"
                 )
                 return
-            self.tracker.committer.accept(
-                receipt, preserve_staging=self.dispatch.preserve_staging
-            )
+            if admission_ref is not None:
+                record_replay_configuration(
+                    receipt,
+                    self.dispatch.runtime_env,
+                    admission=admission_ref,
+                    delta_root=committer.delta_root,
+                    fs=committer.fs,
+                )
+            committer.accept(receipt, preserve_staging=self.dispatch.preserve_staging)
         if self.progress:
             self.progress.observe(handle.attempt.assignment.unit_index, "accepted")
         if self.replay_diagnostic is not None:
             record_replay_diagnostic(
                 receipt,
                 self.replay_diagnostic,
-                delta_root=self.tracker.committer.delta_root,
-                fs=self.tracker.committer.fs,
+                delta_root=committer.delta_root,
+                fs=committer.fs,
             )
 
     @property

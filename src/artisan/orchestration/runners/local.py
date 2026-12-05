@@ -12,12 +12,14 @@ from typing import ClassVar, Literal, cast
 from artisan.composites.base.called_operations import CalledOperation
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.composites.base.compiler import Definition, Parameters, compile_definition
-from artisan.execution.admitted_worker import execute_admitted_assignment
+from artisan.execution.admitted_worker import execute_staged_assignment
 from artisan.execution.application_bootstrap import validate_worker_applications
 from artisan.execution.assignment import verify_assignment
 from artisan.execution.assignment_transport import (
     AdmittedAssignment,
     AssignmentDispatch,
+    CuratorDispatch,
+    WorkerExecutionContext,
 )
 from artisan.execution.curator_definition import capture_curator_definition
 from artisan.execution.curator_worker import (
@@ -265,7 +267,7 @@ class LocalRunner:
         curator: AdmittedCurator,
         *,
         software: AssignmentSoftware,
-        dispatch: AssignmentDispatch,
+        dispatch: CuratorDispatch,
     ) -> CuratorHandle:
         """Launch one whole curator stream without fabricating a creator attempt."""
         if not isinstance(software, PreparedLocalBindings):
@@ -402,7 +404,10 @@ class LocalRunner:
                 assignment=assignment,
                 bindings=software,
                 worker_call=partial(
-                    execute_admitted_assignment, assignment, software, dispatch
+                    execute_staged_assignment,
+                    assignment,
+                    software,
+                    WorkerExecutionContext.from_dispatch(assignment, dispatch),
                 ),
                 runtime_env=dispatch.runtime_env,
                 preserve_working=dispatch.preserve_working,

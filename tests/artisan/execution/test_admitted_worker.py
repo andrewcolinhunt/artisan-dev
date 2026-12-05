@@ -23,18 +23,26 @@ from artisan.composites.base.compiled import CompiledPlan
 from artisan.composites.base.compiler import compile_definition
 from artisan.errors import ArtifactIntegrityError, StoreIntegrityError
 from artisan.execution.admission_localization import localize_admission
-from artisan.execution.admitted_worker import execute_admitted_assignment
+from artisan.execution.admitted_worker import execute_staged_assignment
 from artisan.execution.assignment import Assignment
 from artisan.execution.assignment_transport import (
     AdmittedAssignment,
     AssignmentDispatch,
+    WorkerExecutionContext,
 )
 from artisan.execution.composition import ExecuteAdapter
 from artisan.execution.compute.local import LocalExecuteRouter
 from artisan.execution.exceptions import AssignmentExecutionError
 from artisan.execution.lineage.graph import OccurrenceGraph
-from artisan.execution.recording.delivery_diagnostics import read_delivery_diagnostics
-from artisan.execution.recording.retained_replay import read_replay_configuration
+from artisan.execution.recording.delivery_diagnostics import (
+    publish_delivery_diagnostics,
+    read_delivery_diagnostics,
+)
+from artisan.execution.recording.retained_replay import (
+    read_replay_configuration,
+    record_replay_configuration,
+)
+from artisan.execution.worker_reply import capture_delivery_diagnostics_slot
 from artisan.operations.base import OperationDefinition
 from artisan.schemas import (
     Artifact,
@@ -58,6 +66,7 @@ from artisan.storage import ArtifactStore
 from artisan.storage.io.admission import (
     CapturedAdmission,
     capture_admission,
+    load_staged_admission,
     publish_admission,
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
@@ -218,7 +227,7 @@ def extension_artifact(monkeypatch: pytest.MonkeyPatch) -> type[_ExtensionArtifa
 
 def _admitted(
     backend_fs: Backend, tmp_path: Path, kind: str
-) -> tuple[AdmittedAssignment, AssignmentDispatch, RetainedCommitter, bytes]:
+) -> tuple[AdmittedAssignment, AssignmentDispatch | None, RetainedCommitter, bytes]:
     fs, storage, root = backend_fs
     committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
     scratch = tmp_path / "original"
@@ -229,13 +238,25 @@ def _admitted(
     content = _path(artifacts[0]).read_bytes()
     admitted = _admit_carriers(committer, artifacts)
     shutil.rmtree(scratch)
-    dispatch = AssignmentDispatch(
-        committer.delta_root,
-        committer.files_root,
-        f"{root}/staging",
-        storage,
-        tmp_path / "worker",
+    dispatch = (
+        AssignmentDispatch(
+            Path(committer.delta_root) / "_artisan" / "admissions",
+            Path(committer.files_root),
+            Path(root) / "staging",
+            tmp_path / "worker",
+        )
+        if storage.is_local
+        else None
     )
+    return admitted, dispatch, committer, content
+
+
+def _local_admitted(
+    tmp_path: Path, kind: str
+) -> tuple[AdmittedAssignment, AssignmentDispatch, RetainedCommitter, bytes]:
+    backend = LocalFileSystem(), StorageConfig(), str(tmp_path)
+    admitted, dispatch, committer, content = _admitted(backend, tmp_path, kind)
+    assert dispatch is not None
     return admitted, dispatch, committer, content
 
 
@@ -363,12 +384,12 @@ def test_registered_extension_carrier_preserves_identity_through_localization(
 def test_localized_carriers_preserve_protected_rows_and_full_shared_bytes(
     backend_fs: Backend, tmp_path: Path, kind: str
 ) -> None:
-    admitted, dispatch, committer, content = _admitted(backend_fs, tmp_path, kind)
-    fs = dispatch.storage.filesystem()
+    admitted, _dispatch, committer, content = _admitted(backend_fs, tmp_path, kind)
+    fs = committer.fs
     with capture_admission(
         admitted.admission,
-        delta_root=dispatch.delta_root,
-        files_root=dispatch.files_root,
+        delta_root=committer.delta_root,
+        files_root=committer.files_root,
         fs=fs,
         verify_producer=committer._verify_producer,
     ) as captured:
@@ -383,7 +404,7 @@ def test_localized_carriers_preserve_protected_rows_and_full_shared_bytes(
         assignment = localize_admission(
             admitted,
             captured,
-            files_root=dispatch.files_root,
+            files_root=committer.files_root,
             directory=tmp_path / "localized",
             fs=fs,
         )
@@ -402,26 +423,45 @@ def test_localized_carriers_preserve_protected_rows_and_full_shared_bytes(
 @pytest.mark.parametrize("kind", ["file", "appendable"])
 @pytest.mark.parametrize("preserve", [False, True])
 def test_admitted_worker_seals_before_scratch_cleanup_and_accepts_after_exit(
-    backend_fs: Backend, tmp_path: Path, kind: str, preserve: bool
+    tmp_path: Path, kind: str, preserve: bool
 ) -> None:
-    admitted, dispatch, committer, content = _admitted(backend_fs, tmp_path, kind)
+    admitted, dispatch, committer, content = _local_admitted(tmp_path, kind)
     dispatch = replace(dispatch, preserve_working=preserve)
+    context = WorkerExecutionContext.from_dispatch(admitted, dispatch)
     _CopyCarrier.observed.clear()
-    receipt = execute_admitted_assignment(
-        admitted, _DirectSoftware(), dispatch, working_root=dispatch.working_root
+    with capture_delivery_diagnostics_slot() as slot:
+        receipt = execute_staged_assignment(
+            admitted, _DirectSoftware(), context, working_root=dispatch.working_root
+        )
+    assert len(slot) == 1
+    assert (
+        read_delivery_diagnostics(
+            receipt.delivery, delta_root=committer.delta_root, fs=committer.fs
+        )
+        is None
+    )
+    publish_delivery_diagnostics(
+        slot[0], delta_root=committer.delta_root, fs=committer.fs
+    )
+    record_replay_configuration(
+        receipt,
+        dispatch.runtime_env,
+        admission=admitted.admission,
+        delta_root=committer.delta_root,
+        fs=committer.fs,
     )
     configuration = read_replay_configuration(
         receipt,
         admission=admitted.admission,
-        delta_root=dispatch.delta_root,
-        fs=dispatch.storage.filesystem(),
+        delta_root=committer.delta_root,
+        fs=committer.fs,
     )
     assert configuration.status == "available"
     assert configuration.required_runtime_keys == ()
     diagnostic = read_delivery_diagnostics(
         receipt.delivery,
-        delta_root=dispatch.delta_root,
-        fs=dispatch.storage.filesystem(),
+        delta_root=committer.delta_root,
+        fs=committer.fs,
         expected_seal_digest=receipt.seal_digest,
     )
     assert diagnostic is not None
@@ -434,9 +474,8 @@ def test_admitted_worker_seals_before_scratch_cleanup_and_accepts_after_exit(
     assert bool(list(dispatch.working_root.rglob("copied.bin"))) == preserve
     plan = committer.accept(receipt)
     assert len(plan.carriers) == 1
-    fs = dispatch.storage.filesystem()
-    with fs.open(
-        f"{dispatch.files_root}/{plan.carriers[0].relative_path}", "rb"
+    with committer.fs.open(
+        f"{committer.files_root}/{plan.carriers[0].relative_path}", "rb"
     ) as stream:
         assert stream.read() == content
     assert committer.accepted_projection(receipt).exports[0].role == "files"
@@ -444,15 +483,15 @@ def test_admitted_worker_seals_before_scratch_cleanup_and_accepts_after_exit(
 
 @pytest.mark.parametrize("failure", ["none", "storage", "logger", "connection"])
 def test_optional_replay_capture_keeps_private_values_out_of_persistent_results(
-    backend_fs: Backend,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     failure: Literal["none", "storage", "logger", "connection"],
 ) -> None:
-    admitted, dispatch, committer, _ = _admitted(backend_fs, tmp_path, "file")
+    admitted, dispatch, committer, _ = _local_admitted(tmp_path, "file")
     secret = "synthetic-runtime-value"
     dispatch = replace(dispatch, runtime_env={"SYNTHETIC_RUNTIME": secret})
+    context = WorkerExecutionContext.from_dispatch(admitted, dispatch)
     if failure != "none":
 
         def fail_publication(*args: object, **kwargs: object) -> None:
@@ -469,14 +508,21 @@ def test_optional_replay_capture_keeps_private_values_out_of_persistent_results(
                 "artisan.execution.recording.retained_replay._LOGGER.warning",
                 fail_publication,
             )
-    receipt = execute_admitted_assignment(
-        admitted, _DirectSoftware(), dispatch, working_root=dispatch.working_root
+    receipt = execute_staged_assignment(
+        admitted, _DirectSoftware(), context, working_root=dispatch.working_root
+    )
+    record_replay_configuration(
+        receipt,
+        dispatch.runtime_env,
+        admission=admitted.admission,
+        delta_root=committer.delta_root,
+        fs=committer.fs,
     )
     committer.accept(receipt)
     configuration = read_replay_configuration(
         receipt,
         admission=admitted.admission,
-        delta_root=dispatch.delta_root,
+        delta_root=committer.delta_root,
         fs=committer.fs,
     )
     assert configuration.status == ("available" if failure == "none" else "unavailable")
@@ -491,14 +537,14 @@ def test_optional_replay_capture_keeps_private_values_out_of_persistent_results(
 
 @pytest.mark.parametrize("unavailable", [False, True])
 def test_authored_failure_captures_runtime_keys_without_a_seal_or_acceptance(
-    backend_fs: Backend,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     unavailable: bool,
 ) -> None:
-    admitted, dispatch, committer, _ = _admitted(backend_fs, tmp_path, "file")
+    admitted, dispatch, committer, _ = _local_admitted(tmp_path, "file")
     secret = "synthetic-failure-private-value"
     dispatch = replace(dispatch, runtime_env={"SYNTHETIC_RUNTIME": secret})
+    context = WorkerExecutionContext.from_dispatch(admitted, dispatch)
 
     def fail_science(*args: object) -> None:
         raise ValueError(secret)
@@ -512,15 +558,29 @@ def test_authored_failure_captures_runtime_keys_without_a_seal_or_acceptance(
             "artisan.execution.recording.retained_replay.publish_replay_configuration",
             fail_capture,
         )
-    with pytest.raises(AssignmentExecutionError) as caught:
-        execute_admitted_assignment(
-            admitted, _DirectSoftware(), dispatch, working_root=dispatch.working_root
+    with (
+        capture_delivery_diagnostics_slot() as slot,
+        pytest.raises(AssignmentExecutionError) as caught,
+    ):
+        execute_staged_assignment(
+            admitted, _DirectSoftware(), context, working_root=dispatch.working_root
         )
     assert caught.value.delivery is not None
+    assert len(slot) == 1
+    publish_delivery_diagnostics(
+        slot[0], delta_root=committer.delta_root, fs=committer.fs
+    )
+    record_replay_configuration(
+        caught.value.delivery,
+        dispatch.runtime_env,
+        admission=admitted.admission,
+        delta_root=committer.delta_root,
+        fs=committer.fs,
+    )
     configuration = read_replay_configuration(
         caught.value.delivery,
         admission=admitted.admission,
-        delta_root=dispatch.delta_root,
+        delta_root=committer.delta_root,
         fs=committer.fs,
     )
     assert configuration.delivery == caught.value.delivery
@@ -533,11 +593,11 @@ def test_authored_failure_captures_runtime_keys_without_a_seal_or_acceptance(
     assert secret not in configuration.model_dump_json()
     assert secret not in str(caught.value)
     diagnostic = read_delivery_diagnostics(
-        caught.value.delivery, delta_root=dispatch.delta_root, fs=committer.fs
+        caught.value.delivery, delta_root=committer.delta_root, fs=committer.fs
     )
     assert diagnostic is not None
     log = uri_join(
-        uri_parent(dispatch.delta_root),
+        uri_parent(committer.delta_root),
         "logs",
         "failures",
         failure_log_relative_path(
@@ -557,42 +617,29 @@ def test_authored_failure_captures_runtime_keys_without_a_seal_or_acceptance(
 
 
 def test_optional_delivery_diagnostic_publication_failure_preserves_acceptance(
-    backend_fs: Backend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    admitted, dispatch, committer, _ = _admitted(backend_fs, tmp_path, "file")
-
-    def fail_publication(*args: object, **kwargs: object) -> None:
-        msg = "diagnostic storage unavailable"
-        raise OSError(msg)
-
-    monkeypatch.setattr(
-        "artisan.execution.admitted_worker.publish_delivery_diagnostics",
-        fail_publication,
-    )
-    receipt = execute_admitted_assignment(
-        admitted, _DirectSoftware(), dispatch, working_root=dispatch.working_root
+    admitted, dispatch, committer, _ = _local_admitted(tmp_path, "file")
+    context = WorkerExecutionContext.from_dispatch(admitted, dispatch)
+    receipt = execute_staged_assignment(
+        admitted, _DirectSoftware(), context, working_root=dispatch.working_root
     )
     assert committer.accept(receipt).receipt == receipt
     assert (
         read_delivery_diagnostics(
-            receipt.delivery, delta_root=dispatch.delta_root, fs=committer.fs
+            receipt.delivery, delta_root=committer.delta_root, fs=committer.fs
         )
         is None
     )
 
 
-def test_direct_admitted_diagnostics_redact_storage_values_without_transport(
-    backend_fs: Backend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_direct_staged_diagnostics_redact_runtime_values_without_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    admitted, dispatch, committer, _ = _admitted(backend_fs, tmp_path, "file")
-    secret = "synthetic-storage-option-value"
-    dispatch = replace(
-        dispatch,
-        storage=dispatch.storage.model_copy(
-            update={"options": {**dispatch.storage.options, "neutral_option": secret}}
-        ),
-    )
-    monkeypatch.setattr(StorageConfig, "filesystem", lambda _: committer.fs)
+    admitted, dispatch, committer, _ = _local_admitted(tmp_path, "file")
+    secret = "synthetic-runtime-secret-value"
+    dispatch = replace(dispatch, runtime_env={"NEUTRAL_SECRET": secret})
+    context = WorkerExecutionContext.from_dispatch(admitted, dispatch)
 
     def fail_sealing(*args: object, **kwargs: object) -> None:
         raise OSError(secret)
@@ -600,16 +647,15 @@ def test_direct_admitted_diagnostics_redact_storage_values_without_transport(
     monkeypatch.setattr(
         "artisan.execution.admitted_worker.stage_retained_result", fail_sealing
     )
-    with pytest.raises(OSError, match=secret):
-        execute_admitted_assignment(
-            admitted, _DirectSoftware(), dispatch, working_root=dispatch.working_root
+    with (
+        capture_delivery_diagnostics_slot() as slot,
+        pytest.raises(OSError, match=secret),
+    ):
+        execute_staged_assignment(
+            admitted, _DirectSoftware(), context, working_root=dispatch.working_root
         )
-    paths = committer.fs.glob(
-        f"{dispatch.delta_root}/_artisan/diagnostics/*/*/*/*/execution.json"
-    )
-    assert len(paths) == 1
-    with committer.fs.open(paths[0], "rb") as stream:
-        encoded = stream.read()
+    assert len(slot) == 1
+    encoded = slot[0].model_dump_json().encode()
     assert secret.encode() not in encoded
     diagnostic = DeliveryDiagnostics.model_validate_json(encoded)
     assert diagnostic.outcome == "infrastructure"
@@ -617,14 +663,17 @@ def test_direct_admitted_diagnostics_redact_storage_values_without_transport(
     assert diagnostic.error is not None
     assert "<redacted>" in diagnostic.error
     assert not list(dispatch.working_root.glob("admitted-inputs-*"))
+    assert not committer.fs.glob(
+        f"{committer.delta_root}/_artisan/diagnostics/*/*/*/*/execution.json"
+    )
 
 
 @pytest.mark.parametrize("unresolved", [False, True])
 def test_admitted_worker_retains_input_carriers_only_for_unresolved_ownership(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unresolved: bool
 ) -> None:
-    backend = LocalFileSystem(), StorageConfig(), str(tmp_path)
-    admitted, dispatch, _, content = _admitted(backend, tmp_path, "file")
+    admitted, dispatch, _, content = _local_admitted(tmp_path, "file")
+    context = WorkerExecutionContext.from_dispatch(admitted, dispatch)
     observed: list[Path] = []
     failure = CommandOwnershipError() if unresolved else RuntimeError("closed failure")
 
@@ -635,8 +684,8 @@ def test_admitted_worker_retains_input_carriers_only_for_unresolved_ownership(
 
     monkeypatch.setattr("artisan.execution.admitted_worker.execute_assignment", fail)
     with pytest.raises(type(failure)) as raised:
-        execute_admitted_assignment(
-            admitted, _DirectSoftware(), dispatch, working_root=dispatch.working_root
+        execute_staged_assignment(
+            admitted, _DirectSoftware(), context, working_root=dispatch.working_root
         )
     assert raised.value is failure
     assert observed
@@ -650,12 +699,12 @@ def test_admitted_worker_retains_input_carriers_only_for_unresolved_ownership(
 def test_admitted_worker_closes_metadata_capture_before_scientific_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    backend = LocalFileSystem(), StorageConfig(), str(tmp_path)
-    admitted, dispatch, _, _ = _admitted(backend, tmp_path, "file")
+    admitted, dispatch, _, _ = _local_admitted(tmp_path, "file")
+    context = WorkerExecutionContext.from_dispatch(admitted, dispatch)
 
     @contextmanager
     def failing_capture(*args: Any, **kwargs: Any) -> Iterator[CapturedAdmission]:
-        with capture_admission(*args, **kwargs) as captured:
+        with load_staged_admission(*args, **kwargs) as captured:
             yield captured
             message = "metadata cleanup failed"
             raise OSError(message)
@@ -664,50 +713,60 @@ def test_admitted_worker_closes_metadata_capture_before_scientific_entry(
         pytest.fail("Scientific execution began before metadata capture closed")
 
     monkeypatch.setattr(
-        "artisan.execution.admitted_worker.capture_admission", failing_capture
+        "artisan.execution.admitted_worker.load_staged_admission", failing_capture
     )
     monkeypatch.setattr(
         "artisan.execution.admitted_worker.execute_assignment", unexpected_execution
     )
     with pytest.raises(OSError, match="metadata cleanup failed"):
-        execute_admitted_assignment(
-            admitted, _DirectSoftware(), dispatch, working_root=dispatch.working_root
+        execute_staged_assignment(
+            admitted, _DirectSoftware(), context, working_root=dispatch.working_root
         )
     assert not list(dispatch.working_root.glob("admitted-inputs-*"))
 
 
-@pytest.mark.parametrize("change", ["cancel", "generation", "admission", "carrier"])
-def test_worker_rejects_obsolete_or_corrupt_admission_before_science(
-    backend_fs: Backend, tmp_path: Path, change: str
+@pytest.mark.parametrize("change", ["admission", "carrier"])
+def test_worker_rejects_corrupt_staged_admission_before_science(
+    tmp_path: Path, change: str
 ) -> None:
-    admitted, dispatch, committer, _ = _admitted(backend_fs, tmp_path, "file")
-    if change == "cancel":
-        committer.journal.cancel(admitted.attempt)
-    elif change == "generation":
-        committer.journal.admit(
-            admitted.attempt.model_copy(update={"generation": 1, "attempt": 1}),
-            admission_digest="b" * 32,
-        )
-    elif change == "admission":
+    admitted, dispatch, _, _ = _local_admitted(tmp_path, "file")
+    context = WorkerExecutionContext.from_dispatch(admitted, dispatch)
+    if change == "admission":
         admitted = AdmittedAssignment(
             admitted.plan,
             admitted.admission.model_copy(update={"record_digest": "b" * 32}),
         )
     else:
-        fs = dispatch.storage.filesystem()
-        with capture_admission(
+        with load_staged_admission(
             admitted.admission,
-            delta_root=dispatch.delta_root,
-            files_root=dispatch.files_root,
-            fs=fs,
-            verify_producer=committer._verify_producer,
+            admission_dir=context.admission_dir,
+            carriers_root=context.carriers_root,
         ) as captured:
-            path = f"{dispatch.files_root}/{captured.record.carriers[0].relative_path}"
-        with fs.open(path, "wb") as stream:
-            stream.write(b"changed")
+            path = dispatch.files_root / captured.record.carriers[0].relative_path
+        path.write_bytes(b"changed")
     _CopyCarrier.observed.clear()
     with pytest.raises(StoreIntegrityError):
-        execute_admitted_assignment(
-            admitted, _DirectSoftware(), dispatch, working_root=dispatch.working_root
+        execute_staged_assignment(
+            admitted, _DirectSoftware(), context, working_root=dispatch.working_root
         )
     assert _CopyCarrier.observed == []
+
+
+@pytest.mark.parametrize("change", ["cancel", "generation"])
+def test_controller_acceptance_rejects_obsolete_attempt_from_store_blind_worker(
+    tmp_path: Path, change: str
+) -> None:
+    admitted, dispatch, committer, _ = _local_admitted(tmp_path, "file")
+    context = WorkerExecutionContext.from_dispatch(admitted, dispatch)
+    receipt = execute_staged_assignment(
+        admitted, _DirectSoftware(), context, working_root=dispatch.working_root
+    )
+    if change == "cancel":
+        committer.journal.cancel(admitted.attempt)
+    else:
+        committer.journal.admit(
+            admitted.attempt.model_copy(update={"generation": 1, "attempt": 1}),
+            admission_digest="b" * 32,
+        )
+    with pytest.raises(StoreIntegrityError):
+        committer.accept(receipt)

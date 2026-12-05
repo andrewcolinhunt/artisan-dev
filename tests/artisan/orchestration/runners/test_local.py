@@ -12,10 +12,12 @@ from fixtures.composition_operations import Transform
 
 from artisan.composites.base.compiler import compile_definition
 from artisan.composites.examples import GenerateAndScore
-from artisan.execution.admitted_worker import execute_admitted_assignment
+from artisan.execution.admitted_worker import execute_staged_assignment
 from artisan.execution.assignment_transport import (
     AdmittedAssignment,
     AssignmentDispatch,
+    CuratorDispatch,
+    WorkerExecutionContext,
 )
 from artisan.execution.curator_worker import execute_admitted_curator
 from artisan.execution.environments.requirements import ToolEnvironmentSelection
@@ -326,10 +328,9 @@ def test_launch_submits_one_exact_pack_and_retains_startup_evidence(
     monkeypatch.setattr(f"{MODULE}.launch_local_assignments", launch)
     assignments = _admissions()
     dispatch = AssignmentDispatch(
-        "store",
-        "files",
-        "staging",
-        StorageConfig(),
+        tmp_path / "store" / "_artisan" / "admissions",
+        tmp_path / "files",
+        tmp_path / "staging",
         tmp_path / "workers",
         {"SELECTED": "literal value"},
     )
@@ -354,8 +355,13 @@ def test_launch_submits_one_exact_pack_and_retains_startup_evidence(
     requests = launch.call_args.args[0]
     assert tuple(request.assignment for request in requests) == assignments
     assert all(
-        request.worker_call.func is execute_admitted_assignment
-        and request.worker_call.args == (request.assignment, software, dispatch)
+        request.worker_call.func is execute_staged_assignment
+        and request.worker_call.args
+        == (
+            request.assignment,
+            software,
+            WorkerExecutionContext.from_dispatch(request.assignment, dispatch),
+        )
         and request.runtime_env is dispatch.runtime_env
         and request.preserve_working == dispatch.preserve_working
         for request in requests
@@ -380,23 +386,30 @@ def test_launch_uses_resolved_application_selection_without_reopening_sources(
         "artisan.execution.application_bootstrap.observed_editable_sources",
         lambda *_args: pytest.fail("Launch reopened controller sources"),
     )
-    dispatch = AssignmentDispatch(
-        "store",
-        "files",
-        "staging",
-        StorageConfig(),
-        tmp_path / "workers",
-        application_modules=() if mismatched else modules,
-    )
     runner = _runner(tmp_path)
     handle = Mock()
     if kind == "creator":
+        dispatch = AssignmentDispatch(
+            tmp_path / "store" / "_artisan" / "admissions",
+            tmp_path / "files",
+            tmp_path / "staging",
+            tmp_path / "workers",
+            application_modules=() if mismatched else modules,
+        )
         launch = Mock(return_value=(handle,))
         monkeypatch.setattr(f"{MODULE}.launch_local_assignments", launch)
         execute = partial(
             runner.launch, _admissions(), software=software, dispatch=dispatch
         )
     else:
+        curator_dispatch = CuratorDispatch(
+            str(tmp_path / "store"),
+            str(tmp_path / "files"),
+            str(tmp_path / "staging"),
+            StorageConfig(),
+            tmp_path / "workers",
+            application_modules=() if mismatched else modules,
+        )
         launch = Mock(return_value=handle)
         monkeypatch.setattr(f"{MODULE}.LocalCuratorHandle", launch)
         admitted = AdmittedCurator(
@@ -404,7 +417,10 @@ def test_launch_uses_resolved_application_selection_without_reopening_sources(
             CuratorAdmissionReference(step_run_id="a" * 32, admission_digest="b" * 32),
         )
         execute = partial(
-            runner.launch_curator, admitted, software=software, dispatch=dispatch
+            runner.launch_curator,
+            admitted,
+            software=software,
+            dispatch=curator_dispatch,
         )
     if mismatched:
         with pytest.raises(ValueError, match="qualified software selection"):
@@ -441,7 +457,7 @@ def test_curator_startup_failure_retains_exact_handle(
         f"{MODULE}.LocalCuratorHandle",
         Mock(side_effect=LocalCallStartupError(handle, OwnershipOutcome(closure))),
     )
-    dispatch = AssignmentDispatch(
+    dispatch = CuratorDispatch(
         str(tmp_path / "delta"),
         str(tmp_path / "files"),
         str(tmp_path / "staging"),

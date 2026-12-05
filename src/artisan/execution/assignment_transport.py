@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Self
 
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.execution.compute.prepared import freeze_runtime_injections
@@ -12,6 +14,12 @@ from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import AssignmentAttempt
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.utils.application_modules import validate_application_modules
+
+
+def _require_absolute_path(path: Path, label: str) -> None:
+    if not isinstance(path, Path) or not path.is_absolute() or ".." in path.parts:
+        msg = f"{label} must be an explicit normalized absolute path"
+        raise ValueError(msg)
 
 
 @dataclass(frozen=True)
@@ -41,7 +49,35 @@ class AdmittedAssignment:
 
 @dataclass(frozen=True)
 class AssignmentDispatch:
-    """Explicit transport storage and worker-local scratch, separate from software."""
+    """Local staged-admission roots and worker scratch for creator/composite dispatch."""
+
+    admissions_root: Path
+    files_root: Path
+    staging_root: Path
+    working_root: Path
+    runtime_env: Mapping[str, str] = field(default_factory=dict, repr=False)
+    application_modules: tuple[str, ...] = ()
+    preserve_working: bool = False
+    preserve_staging: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "application_modules",
+            validate_application_modules(self.application_modules),
+        )
+        _require_absolute_path(self.admissions_root, "Admissions root")
+        _require_absolute_path(self.files_root, "Files root")
+        _require_absolute_path(self.staging_root, "Staging root")
+        _require_absolute_path(self.working_root, "Worker scratch")
+        object.__setattr__(
+            self, "runtime_env", freeze_runtime_injections(self.runtime_env)
+        )
+
+
+@dataclass(frozen=True)
+class CuratorDispatch:
+    """Store-bound transport roots and local worker scratch for curator execution."""
 
     delta_root: str
     files_root: str
@@ -59,9 +95,74 @@ class AssignmentDispatch:
             "application_modules",
             validate_application_modules(self.application_modules),
         )
-        if not self.working_root.is_absolute():
-            msg = "Worker scratch must be an explicit absolute path"
-            raise ValueError(msg)
+        _require_absolute_path(self.working_root, "Worker scratch")
         object.__setattr__(
             self, "runtime_env", freeze_runtime_injections(self.runtime_env)
+        )
+
+    def for_assignments(self) -> AssignmentDispatch:
+        """Derive local creator/composite dispatch roots from this store dispatch."""
+        if not self.storage.is_local:
+            msg = "Creator assignment dispatch requires a local filesystem store"
+            raise ValueError(msg)
+        fs = self.storage.filesystem()
+        delta = Path(os.path.abspath(fs._strip_protocol(self.delta_root)))
+        files = Path(os.path.abspath(fs._strip_protocol(self.files_root)))
+        staging = Path(os.path.abspath(fs._strip_protocol(self.staging_root)))
+        return AssignmentDispatch(
+            admissions_root=delta / "_artisan" / "admissions",
+            files_root=files,
+            staging_root=staging,
+            working_root=self.working_root,
+            runtime_env=self.runtime_env,
+            application_modules=self.application_modules,
+            preserve_working=self.preserve_working,
+            preserve_staging=self.preserve_staging,
+        )
+
+
+@dataclass(frozen=True)
+class WorkerExecutionContext:
+    """Store-blind local paths and runtime context serialized into a worker."""
+
+    admission_dir: Path
+    carriers_root: Path
+    output_staging_root: Path
+    working_root: Path
+    runtime_env: Mapping[str, str] = field(default_factory=dict, repr=False)
+    application_modules: tuple[str, ...] = ()
+    preserve_working: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "application_modules",
+            validate_application_modules(self.application_modules),
+        )
+        _require_absolute_path(self.admission_dir, "Admission directory")
+        _require_absolute_path(self.carriers_root, "Carriers root")
+        _require_absolute_path(self.output_staging_root, "Output staging root")
+        _require_absolute_path(self.working_root, "Worker scratch")
+        object.__setattr__(
+            self, "runtime_env", freeze_runtime_injections(self.runtime_env)
+        )
+
+    @classmethod
+    def from_dispatch(
+        cls, admitted: AdmittedAssignment, dispatch: AssignmentDispatch
+    ) -> Self:
+        """Build local store-blind execution paths for one admitted unit."""
+        attempt = admitted.attempt
+        return cls(
+            admission_dir=(
+                dispatch.admissions_root
+                / attempt.assignment.assignment_id
+                / str(attempt.generation)
+            ),
+            carriers_root=dispatch.files_root,
+            output_staging_root=dispatch.staging_root,
+            working_root=dispatch.working_root,
+            runtime_env=dispatch.runtime_env,
+            application_modules=dispatch.application_modules,
+            preserve_working=dispatch.preserve_working,
         )

@@ -168,10 +168,127 @@ def capture_admission(
     verify_producer: ProducerVerifier | None = None,
 ) -> Iterator[CapturedAdmission]:
     """Reload the exact journal-bound admission without importing recorded code."""
+    assert_retained_store(delta_root, fs)
     reference = AdmissionReference.model_validate(reference)
-    record = read_admission_record(reference, delta_root=delta_root, fs=fs)
     directory = admission_directory(delta_root, reference.attempt)
+    record, external_access = _read_admission_record_at(
+        reference, directory=directory, fs=fs
+    )
+    with _hydrate_admission(
+        reference,
+        record,
+        external_access,
+        directory=directory,
+        files_root=files_root,
+        fs=fs,
+        verify_producer=verify_producer,
+        check_producers=True,
+    ) as captured:
+        yield captured
+
+
+@contextmanager
+def load_staged_admission(
+    reference: AdmissionReference,
+    *,
+    admission_dir: Path,
+    carriers_root: Path,
+) -> Iterator[CapturedAdmission]:
+    """Load and verify a locally staged admission without opening any Delta store.
+
+    Verifies canonical ``admission.json`` digest, input contracts, optional
+    ``external-access.json`` digest and bindings, every managed carrier's
+    ``xxh3_128`` digest and byte size, and exact boundary membership against
+    local disk. Store-root and producer-winner checks remain controller-owned.
+    """
+    if (
+        not isinstance(admission_dir, Path)
+        or not admission_dir.is_absolute()
+        or ".." in admission_dir.parts
+    ):
+        msg = "Admission directory must be an explicit normalized absolute local path"
+        raise ValueError(msg)
+    if (
+        not isinstance(carriers_root, Path)
+        or not carriers_root.is_absolute()
+        or ".." in carriers_root.parts
+    ):
+        msg = "Carriers root must be an explicit normalized absolute local path"
+        raise ValueError(msg)
+    fs = LocalFileSystem()
+    reference = AdmissionReference.model_validate(reference)
+    directory = str(admission_dir)
+    record, external_access = _read_admission_record_at(
+        reference, directory=directory, fs=fs
+    )
+    with _hydrate_admission(
+        reference,
+        record,
+        external_access,
+        directory=directory,
+        files_root=str(carriers_root),
+        fs=fs,
+        verify_producer=None,
+        check_producers=False,
+    ) as captured:
+        yield captured
+
+
+def read_admission_record(
+    reference: AdmissionReference,
+    *,
+    delta_root: str,
+    fs: AbstractFileSystem,
+) -> AnyAdmissionRecord:
+    """Read exact admitted metadata without granting content or reuse authority.
+
+    This checks the immutable record and input contract only. Acceptance, replay
+    or cache use must independently capture content and verify selected producers.
+    """
+    assert_retained_store(delta_root, fs)
+    reference = AdmissionReference.model_validate(reference)
+    directory = admission_directory(delta_root, reference.attempt)
+    record, _ = _read_admission_record_at(reference, directory=directory, fs=fs)
+    return record
+
+
+def _read_admission_record_at(
+    reference: AdmissionReference,
+    *,
+    directory: str,
+    fs: AbstractFileSystem,
+) -> tuple[AnyAdmissionRecord, ExternalAccessRecord | None]:
+    with fs.open(
+        uri_join(directory, "admission.json"), "rb", cache_type="none"
+    ) as stream:
+        encoded = stream.read()
+    if compute_content_digest(encoded) != reference.record_digest:
+        msg = "Admitted input record digest changed"
+        raise StoreIntegrityError(msg)
+    record = parse_admission_record(encoded)
+    if (
+        record.attempt != reference.attempt
+        or canonical_json_bytes(record.model_dump(mode="json")) != encoded
+    ):
+        msg = "Admitted input record has changed ownership or noncanonical encoding"
+        raise StoreIntegrityError(msg)
+    _validate_input_contract(record.recipe, record.boundary)
     external_access = _read_external_access(record, directory, fs)
+    return record, external_access
+
+
+@contextmanager
+def _hydrate_admission(
+    reference: AdmissionReference,
+    record: AnyAdmissionRecord,
+    external_access: ExternalAccessRecord | None,
+    *,
+    directory: str,
+    files_root: str,
+    fs: AbstractFileSystem,
+    verify_producer: ProducerVerifier | None,
+    check_producers: bool,
+) -> Iterator[CapturedAdmission]:
     locations = {}
     for carrier in record.carriers:
         location = uri_join(files_root, carrier.relative_path)
@@ -194,7 +311,8 @@ def capture_admission(
         _validate_input_contract(record.recipe, record.boundary)
         validate_retained_membership(record.boundary, {}, artifacts, artifact_fs=fs)
         _validate_external_content(record.attempt, content, external_access)
-        _verify_producers(record.boundary, verify_producer)
+        if check_producers:
+            _verify_producers(record.boundary, verify_producer)
         by_digest = {item.digest: item for item in record.carriers}
         yield CapturedAdmission(
             record,
@@ -208,39 +326,6 @@ def capture_admission(
             ),
             external_access,
         )
-
-
-def read_admission_record(
-    reference: AdmissionReference,
-    *,
-    delta_root: str,
-    fs: AbstractFileSystem,
-) -> AnyAdmissionRecord:
-    """Read exact admitted metadata without granting content or reuse authority.
-
-    This checks the immutable record and input contract only. Acceptance, replay
-    or cache use must independently capture content and verify selected producers.
-    """
-    assert_retained_store(delta_root, fs)
-    reference = AdmissionReference.model_validate(reference)
-    directory = admission_directory(delta_root, reference.attempt)
-    with fs.open(
-        uri_join(directory, "admission.json"), "rb", cache_type="none"
-    ) as stream:
-        encoded = stream.read()
-    if compute_content_digest(encoded) != reference.record_digest:
-        msg = "Admitted input record digest changed"
-        raise StoreIntegrityError(msg)
-    record = parse_admission_record(encoded)
-    if (
-        record.attempt != reference.attempt
-        or canonical_json_bytes(record.model_dump(mode="json")) != encoded
-    ):
-        msg = "Admitted input record has changed ownership or noncanonical encoding"
-        raise StoreIntegrityError(msg)
-    _validate_input_contract(record.recipe, record.boundary)
-    _read_external_access(record, directory, fs)
-    return record
 
 
 def _read_external_access(

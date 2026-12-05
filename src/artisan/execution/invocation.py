@@ -25,7 +25,7 @@ from artisan.execution.lineage.validation import (
     validate_lineage_integrity,
 )
 from artisan.execution.recording.commands import sanitize_diagnostic
-from artisan.execution.recording.recorder import _read_tool_output
+from artisan.execution.recording.tool_output import _read_tool_output
 from artisan.execution.scientific_failure import scientific_phase
 from artisan.execution.transport.log_constants import TOOL_OUTPUT_FILENAME
 from artisan.execution.utils import finalize_artifacts

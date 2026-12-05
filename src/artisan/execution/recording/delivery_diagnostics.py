@@ -21,7 +21,7 @@ from artisan.execution.recording.durable import (
     configuration_recorder,
     sanitize_error_envelope,
 )
-from artisan.execution.recording.recorder import _read_tool_output
+from artisan.execution.recording.tool_output import _read_tool_output
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.execution.assignment import DeliveryIdentity, SealedDelivery
 from artisan.schemas.execution.command_record import CommandRecording

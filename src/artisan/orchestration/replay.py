@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import posixpath
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from tempfile import gettempdir
 from typing import Literal
@@ -14,7 +15,7 @@ from pydantic import JsonValue
 
 from artisan.composites.base.composite_definition import CompositeDefinition
 from artisan.errors import ArtisanError, ErrorCode, StoreIntegrityError
-from artisan.execution.assignment_transport import AssignmentDispatch
+from artisan.execution.assignment_transport import CuratorDispatch
 from artisan.execution.recording.retained_replay import read_replay_diagnostic
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.orchestration._creator_step import CreatorStep
@@ -29,8 +30,10 @@ from artisan.orchestration.engine.retained_execution_query import (
     read_retained_execution_membership,
 )
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
-from artisan.orchestration.pipeline_manager import PipelineManager, PipelineRunner
+from artisan.orchestration.pipeline_manager import PipelineManager, StepRunner
 from artisan.orchestration.retained_replay import Definition, prepare_retained_replay
+from artisan.orchestration.runners.assignment import AssignmentRunner
+from artisan.orchestration.runners.curator import CuratorRunner
 from artisan.orchestration.runners.local import LocalRunner
 from artisan.schemas.artifact.external import validate_persistable_uri
 from artisan.schemas.execution.replay import ReplaySnapshot
@@ -65,7 +68,7 @@ def replay_execution(
     application_modules: Sequence[str] = (),
     files_root: str | None = None,
     storage: StorageConfig | None = None,
-    step_runner: PipelineRunner | None = None,
+    step_runner: StepRunner | None = None,
     runtime_replacements: Mapping[str, str] | None = None,
     configuration_replacements: Mapping[str, JsonValue] | None = None,
     allow_code_change: bool = False,
@@ -133,6 +136,11 @@ def replay_execution(
     )
     resources = runner_resources or RunnerResources.model_validate({})
     if isinstance(source, CuratorExecutionSource):
+        if not isinstance(runner, CuratorRunner):
+            msg = (
+                f"Curator replay requires a CuratorRunner; got {type(runner).__name__}"
+            )
+            raise TypeError(msg)
         if definitions or not issubclass(operation, OperationDefinition):
             raise _error(
                 ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
@@ -154,7 +162,14 @@ def replay_execution(
             dispatch=dispatch,
             replay_resources=resources,
         )
+        manager_dispatch = dispatch
     else:
+        if not isinstance(runner, AssignmentRunner):
+            msg = (
+                "Scientific replay requires an AssignmentRunner; "
+                f"got {type(runner).__name__}"
+            )
+            raise TypeError(msg)
         if configuration_replacements:
             raise _error(
                 ErrorCode.REPLAY_CONFIGURATION_INVALID,
@@ -176,9 +191,11 @@ def replay_execution(
             captured,
             committer=committer,
             runner=runner,
-            dispatch=dispatch,
+            dispatch=dispatch.for_assignments(),
+            storage=storage,
             runner_resources=resources,
         )
+        manager_dispatch = replace(dispatch, runtime_env=captured.runtime_env)
     run_id = execution.tracker._pipeline_run_id
     config = PipelineConfig(
         name=run_id,
@@ -195,7 +212,7 @@ def replay_execution(
         preserve_staging=dispatch.preserve_staging,
         preserve_working=dispatch.preserve_working,
     )
-    manager = PipelineManager._open_run(committer, execution.dispatch, config, runner)
+    manager = PipelineManager._open_run(committer, manager_dispatch, config, runner)
     try:
         with manager:
             result = manager._queue_step(execution).result()
@@ -256,10 +273,26 @@ def _registered_definitions(
 def _select_runner(
     committer: RetainedCommitter,
     source: ExecutionSource,
-    supplied: PipelineRunner | None,
-) -> PipelineRunner:
+    supplied: StepRunner | None,
+) -> StepRunner:
     if supplied is not None:
-        if isinstance(supplied, str) or not supplied.name.strip():
+        if isinstance(supplied, str):
+            msg = "Replay providers require an explicit configured instance"
+            raise ValueError(msg)
+        if isinstance(source, CuratorExecutionSource):
+            if not isinstance(supplied, CuratorRunner):
+                msg = (
+                    "Curator replay requires a CuratorRunner; "
+                    f"got {type(supplied).__name__}"
+                )
+                raise TypeError(msg)
+        elif not isinstance(supplied, AssignmentRunner):
+            msg = (
+                "Scientific replay requires an AssignmentRunner; "
+                f"got {type(supplied).__name__}"
+            )
+            raise TypeError(msg)
+        if not supplied.name.strip():
             msg = "Replay providers require an explicit configured instance"
             raise ValueError(msg)
         return supplied
@@ -293,7 +326,7 @@ def _diagnostic_dispatch(
     working_root: Path | None,
     staging_root: str | None,
     application_modules: tuple[str, ...],
-) -> AssignmentDispatch:
+) -> CuratorDispatch:
     identity = f"replay-{uuid4().hex}"
     parent = (
         working_root if working_root is not None else Path(gettempdir()) / "artisan"
@@ -321,7 +354,7 @@ def _diagnostic_dispatch(
     if working.exists() or committer.fs.exists(staging):
         msg = "Replay diagnostics require fresh scratch and staging paths"
         raise ValueError(msg)
-    return AssignmentDispatch(
+    return CuratorDispatch(
         committer.delta_root,
         committer.files_root,
         staging,

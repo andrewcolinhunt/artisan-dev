@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.execution.assignment_transport import (
@@ -11,6 +11,7 @@ from artisan.execution.assignment_transport import (
     AssignmentDispatch,
 )
 from artisan.schemas.execution.assignment import AssignmentAttempt, SealedDelivery
+from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.worker_ownership import OwnershipState, WorkerOwner
 from artisan.schemas.operation_config.runner_resources import RunnerResources
 from artisan.schemas.orchestration.step_lifecycle import CancellationAcknowledgement
@@ -41,6 +42,10 @@ class AssignmentHandle(Protocol):
         """Return the receipt the controller uses to verify and accept this delivery."""
         ...
 
+    def delivery_diagnostics(self) -> DeliveryDiagnostics | None:
+        """Return inline worker diagnostics captured from the decoded reply, if any."""
+        ...
+
     def done(self) -> bool: ...
 
     def ownership_state(self) -> OwnershipState:
@@ -67,6 +72,7 @@ class AssignmentLaunchError(RuntimeError):
         self.worker_owners = tuple(worker_owners)
 
 
+@runtime_checkable
 class AssignmentRunner(Protocol):
     """Resolve prepared software and launch one ordered process pack.
 
