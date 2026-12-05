@@ -335,15 +335,16 @@ def test_completed_history_reads_each_active_steps_file_once(
     }
     assert len(active) > 1
     opened: Counter[str] = Counter()
-    open_file = fs.open
+    fs_type = type(fs)
+    open_file = fs_type.open
 
-    def track(path: str, *args: Any, **kwargs: Any) -> Any:
-        normalized = fs._strip_protocol(path)
+    def track(self: Any, path: str, *args: Any, **kwargs: Any) -> Any:
+        normalized = self._strip_protocol(path)
         if normalized in active:
             opened[normalized] += 1
-        return open_file(path, *args, **kwargs)
+        return open_file(self, path, *args, **kwargs)
 
-    monkeypatch.setattr(fs, "open", track)
+    monkeypatch.setattr(fs_type, "open", track)
     expected = list_runs(committer.delta_root)
     assert opened == Counter(dict.fromkeys(active, 1))
     assert expected["step_count"].to_list() == [3]

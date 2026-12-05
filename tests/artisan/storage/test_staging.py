@@ -14,7 +14,7 @@ class TestStagingManager:
     def test_cleanup_hashing_disables_remote_readahead(self, tmp_path, monkeypatch):
         from fsspec.implementations.local import LocalFileSystem
 
-        fs = LocalFileSystem()
+        fs = LocalFileSystem(skip_instance_cache=True)
         path = tmp_path / "payload.parquet"
         payload = b"payload"
         path.write_bytes(payload)
