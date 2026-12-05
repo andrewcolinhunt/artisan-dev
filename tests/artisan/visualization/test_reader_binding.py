@@ -40,28 +40,49 @@ def test_configured_open_rejects_two_storage_spellings_before_io(
     opened.assert_not_called()
 
 
-def test_nonlocal_reader_requires_explicit_files_root_before_io() -> None:
-    with pytest.raises(ValueError, match="explicit files_root"):
+def test_nonlocal_reader_rejects_before_io() -> None:
+    with pytest.raises(
+        ValueError, match="Remote pipeline stores are currently unsupported"
+    ):
         inspect_pipeline("s3://synthetic/delta", fs=UnopenedCloud())
 
 
-def test_configured_open_preserves_exact_fs_options_and_custom_root() -> None:
-    fs = UnopenedCloud()
-    options = {"AWS_REGION": "synthetic-region"}
+def test_configured_open_preserves_exact_fs_options_and_custom_root(
+    tmp_path: Path,
+) -> None:
+    fs = LocalFileSystem()
+    options = {"CUSTOM_OPTION": "synthetic"}
+    delta_root = str(tmp_path / "delta")
+    files_root = str(tmp_path / "carriers")
     with (
         patch("artisan.storage.io.retained_store._bind_retained_store") as opened,
         patch("artisan.storage.io.retained_store._validate_required_tables") as checked,
     ):
         open_configured_store(
-            "s3://synthetic/delta",
-            files_root="s3://carriers/root",
+            delta_root,
+            files_root=files_root,
             fs=fs,
             storage_options=options,
         )
     opened.assert_called_once_with(
-        "s3://synthetic/delta", "s3://carriers/root", fs=fs, storage_options=options
+        delta_root, files_root, fs=fs, storage_options=options
     )
     checked.assert_called_once_with(opened.return_value)
+
+
+def test_configured_open_rejects_nonlocal_fs_before_binding() -> None:
+    with (
+        patch("artisan.storage.io.retained_store._bind_retained_store") as opened,
+        pytest.raises(
+            ValueError, match="Remote pipeline stores are currently unsupported"
+        ),
+    ):
+        open_configured_store(
+            "s3://synthetic/delta",
+            files_root="s3://carriers/root",
+            fs=UnopenedCloud(),
+        )
+    opened.assert_not_called()
 
 
 def test_bounded_inspection_forwards_storage_as_call_context(tmp_path: Path) -> None:

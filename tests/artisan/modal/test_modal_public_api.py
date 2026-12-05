@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import is_dataclass
+from pathlib import Path
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -12,10 +13,26 @@ from pydantic import ValidationError
 
 from artisan import modal
 from artisan.modal import CallObservation, ModalSoftware, modal_owner_observations
-from artisan.modal.pack_control import ModalPack
-from artisan.modal.pack_owner import ModalPackOwner
 from artisan.modal.software import ModalSoftware as InternalModalSoftware
-from artisan.orchestration.runner_api import InertCallResult, OwnershipState
+from artisan.modal.unit_owner import ModalGroupOwner, ModalUnitOwner
+from artisan.orchestration.runner_api import (
+    AssignmentDispatch,
+    InertCallResult,
+    OwnershipState,
+)
+
+
+def _group_owner(
+    tmp_path: Path, *, runtime_env: dict[str, str] | None = None
+) -> ModalGroupOwner:
+    dispatch = AssignmentDispatch(
+        admissions_root=tmp_path / "admissions",
+        files_root=tmp_path / "files",
+        staging_root=tmp_path / "staging",
+        working_root=tmp_path / "work",
+        runtime_env=runtime_env or {},
+    )
+    return ModalGroupOwner((Mock(), Mock()), Mock(), dispatch, Mock())
 
 
 def test_public_facade_exposes_records_without_mutable_owner() -> None:
@@ -23,8 +40,9 @@ def test_public_facade_exposes_records_without_mutable_owner() -> None:
     assert is_dataclass(ModalSoftware)
     assert ModalSoftware.__dataclass_params__.frozen
     assert CallObservation.model_config["frozen"]
-    assert "ModalPackOwner" not in modal.__all__
-    assert not hasattr(modal, "ModalPackOwner")
+    for hidden in ("ModalPackOwner", "ModalGroupOwner", "ModalUnitOwner"):
+        assert hidden not in modal.__all__
+        assert not hasattr(modal, hidden)
 
 
 def test_modal_owner_observations_rejects_foreign_owner() -> None:
@@ -46,11 +64,12 @@ def test_modal_owner_observations_rejects_foreign_owner() -> None:
 
 
 def test_modal_owner_observations_returns_immutable_bounded_snapshot(
-    pack_request: ModalPack,
+    tmp_path: Path,
 ) -> None:
-    function, prepare = Mock(), Mock(return_value=pack_request)
-    owner = ModalPackOwner(function, prepare, count=3)
+    group = _group_owner(tmp_path)
+    owner: ModalUnitOwner = group.units[0]
     assert modal_owner_observations(owner) == ()
+    assert modal_owner_observations(group) == ()
     owner._observe("start")
     snapshot = modal_owner_observations(owner)
     assert isinstance(snapshot, tuple)
@@ -67,18 +86,16 @@ def test_modal_owner_observations_returns_immutable_bounded_snapshot(
     assert [event.sequence for event in current] == list(range(64))
     assert all(len(event.message) == 1024 for event in current[1:])
     assert {event.owner_id for event in current} == {snapshot[0].owner_id}
-    function.spawn.assert_not_called()
-    prepare.assert_not_called()
+    group._function.spawn.assert_not_called()
 
 
 def test_modal_owner_observations_preserves_redaction_and_call_identity(
-    pack_request: ModalPack,
+    tmp_path: Path,
 ) -> None:
     secret = "quoted ' value \\ token"
-    owner = ModalPackOwner(
-        Mock(), lambda: pack_request, count=3, sensitive_values=(secret,)
-    )
-    owner._call_id = "fc-example123"
+    group = _group_owner(tmp_path, runtime_env={"SECRET": secret})
+    owner = group.units[0]
+    owner._set_call_id("fc-example123")
     owner._observe(
         "failed",
         error=ValueError(
@@ -96,9 +113,10 @@ def test_modal_owner_observations_preserves_redaction_and_call_identity(
 
 
 def test_modal_owner_observations_does_not_establish_worker_closure(
-    pack_request: ModalPack,
+    tmp_path: Path,
 ) -> None:
-    owner = ModalPackOwner(Mock(), lambda: pack_request, count=3)
+    group = _group_owner(tmp_path)
+    owner = group.units[0]
     owner._observe(
         "core_result",
         outcome=InertCallResult(

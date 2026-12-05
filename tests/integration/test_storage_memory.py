@@ -54,9 +54,6 @@ def _prepare_inputs(configuration):
     root = Path(configuration["root"])
     root.mkdir(parents=True)
     count = configuration["count"]
-    storage = StorageConfig.model_validate(configuration["storage"])
-    fs = storage.filesystem()
-    prefix = configuration.get("prefix", str(root))
     files = []
     for index in range(count):
         path = root / f"source_{index:03}.csv"
@@ -65,12 +62,7 @@ def _prepare_inputs(configuration):
             stream.write(b"value\n")
             for _ in range(64):
                 stream.write(random_source.randbytes(32768).hex().encode() + b"\n")
-        if storage.protocol == "s3":
-            target = f"{prefix}/inputs/{path.name}"
-            fs.put_file(str(path), target)
-            files.append(target)
-        else:
-            files.append(str(path))
+        files.append(str(path))
     (root / "inputs.json").write_text(json.dumps(files))
 
 
@@ -126,18 +118,12 @@ def _probe(configuration):
     )
 
 
-@pytest.mark.parametrize("backend", ["local", pytest.param("s3", marks=pytest.mark.s3)])
-def test_ingestion_records_worker_and_driver_rss(tmp_path, request, backend):
+def test_ingestion_records_worker_and_driver_rss(tmp_path, request):
     storage = StorageConfig()
-    prefix = None
-    if backend == "s3":
-        _fs, storage, prefix = request.getfixturevalue("s3_fs")
     for count in (4, 64):
         root = tmp_path / f"count-{count}"
         config = tmp_path / f"probe-{count}.json"
         values = {"root": str(root), "count": count, "storage": storage.model_dump()}
-        if prefix:
-            values["prefix"] = f"{prefix}/count-{count}"
         config.write_text(json.dumps(values))
         config.chmod(0o600)
         for phase in ("prepare", "measure"):
@@ -164,7 +150,7 @@ def test_ingestion_records_worker_and_driver_rss(tmp_path, request, backend):
         measurement = json.loads((root / "measurement.json").read_text())
         request.node.user_properties.append(
             (
-                f"{backend}_rss_{count}_files_json",
+                f"local_rss_{count}_files_json",
                 json.dumps(measurement, sort_keys=True),
             )
         )

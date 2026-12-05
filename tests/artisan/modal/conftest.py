@@ -1,35 +1,157 @@
-"""Synthetic canonical image bindings shared by provider unit checks."""
+"""Synthetic canonical image bindings and mocked transfer volumes for Modal unit tests."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import BinaryIO
 
 import pytest
-from fsspec import AbstractFileSystem
 
+from artisan.modal import transport, unit_worker
 from artisan.modal.bindings import (
     ImageEnvironment,
     ImageLayout,
     ImageStartup,
+    ModalFunctionRuntime,
     ModalRuntimePayload,
     PreparedModalImage,
-)
-from artisan.modal.pack_control import (
-    ModalPack,
 )
 from artisan.modal.preparation import BASE_IMAGE
 from artisan.modal.transport import ModalCall
 from artisan.orchestration.runner_api import (
+    AssignmentAttempt,
+    AssignmentReplyContext,
     Environment,
     EnvironmentSource,
     LocalLauncherIdentity,
     PreparedNativeEnvironment,
     RuntimeCompatibility,
+    WorkerTransportHeader,
 )
+
+
+class InMemoryVolume:
+    """In-memory mock of modal.Volume(version=2) for deterministic unit tests."""
+
+    def __init__(
+        self,
+        object_id: str = "vo-ephemeral-test",
+        *,
+        on_read: Callable[[str], None] | None = None,
+        on_upload: Callable[[str], None] | None = None,
+    ) -> None:
+        self.object_id = object_id
+        self.files: dict[str, bytes] = {}
+        self.upload_batches: list[list[str]] = []
+        self.removed_paths: list[tuple[str, bool]] = []
+        self.entered = False
+        self.exited = False
+        self.removed_before_exit: list[tuple[str, bool]] = []
+        self._lock = threading.RLock()
+        self._on_read = on_read
+        self._on_upload = on_upload
+
+    def __enter__(self) -> InMemoryVolume:
+        self.entered = True
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.exited = True
+
+    @staticmethod
+    def _normalize(path: str) -> str:
+        cleaned = "/" + path.lstrip("/")
+        if cleaned != "/" and cleaned.endswith("/"):
+            cleaned = cleaned.rstrip("/")
+        return cleaned
+
+    @contextmanager
+    def batch_upload(self, *, force: bool = False) -> Iterator[object]:
+        staged: list[tuple[str, bytes]] = []
+
+        class _Batch:
+            def put_file(_self, local_path: str, remote_path: str) -> None:
+                remote = self._normalize(remote_path)
+                if self._on_upload is not None:
+                    self._on_upload(remote)
+                staged.append((remote, Path(local_path).read_bytes()))
+
+        yield _Batch()
+        with self._lock:
+            seen_in_batch: set[str] = set()
+            for remote, _data in staged:
+                if not force and (remote in self.files or remote in seen_in_batch):
+                    msg = f"Destination path already exists in volume: {remote}"
+                    raise FileExistsError(msg)
+                seen_in_batch.add(remote)
+            batch_paths: list[str] = []
+            for remote, data in staged:
+                self.files[remote] = data
+                batch_paths.append(remote)
+            self.upload_batches.append(batch_paths)
+
+    def read_file_into_fileobj(self, path: str, fileobj: BinaryIO) -> int:
+        remote = self._normalize(path)
+        if self._on_read is not None:
+            self._on_read(remote)
+        with self._lock:
+            if remote not in self.files:
+                raise FileNotFoundError(remote)
+            data = self.files[remote]
+        fileobj.write(data)
+        return len(data)
+
+    def listdir(self, path: str, *, recursive: bool = False) -> list[SimpleNamespace]:
+        remote = self._normalize(path)
+        prefix = "/" if remote == "/" else remote + "/"
+        with self._lock:
+            entries: list[SimpleNamespace] = []
+            seen_dirs: set[str] = set()
+            for key, data in sorted(self.files.items()):
+                if not key.startswith(prefix):
+                    continue
+                rel = key[len(prefix) :]
+                if "/" in rel and not recursive:
+                    top_dir = prefix + rel.split("/", 1)[0]
+                    if top_dir not in seen_dirs:
+                        seen_dirs.add(top_dir)
+                        entries.append(
+                            SimpleNamespace(
+                                path=top_dir.lstrip("/"), type=2, mtime=0, size=0
+                            )
+                        )
+                    continue
+                entries.append(
+                    SimpleNamespace(
+                        path=key.lstrip("/"), type=1, mtime=0, size=len(data)
+                    )
+                )
+            return entries
+
+    def remove_file(self, path: str, *, recursive: bool = False) -> None:
+        remote = self._normalize(path)
+        with self._lock:
+            self.removed_paths.append((remote, recursive))
+            if not self.exited:
+                self.removed_before_exit.append((remote, recursive))
+            if remote in self.files:
+                del self.files[remote]
+                return
+            prefix = remote + "/"
+            matching = [key for key in self.files if key.startswith(prefix)]
+            if not matching:
+                raise FileNotFoundError(remote)
+            if not recursive:
+                msg = f"Cannot remove directory without recursive=True: {remote}"
+                raise IsADirectoryError(msg)
+            for key in matching:
+                del self.files[key]
 
 
 @pytest.fixture
@@ -137,110 +259,49 @@ def prepared(tmp_path: Path) -> tuple[PreparedModalImage, Environment, Environme
 
 
 @pytest.fixture
-def pack_request(prepared):
-    from uuid import uuid4
-
-    from artisan.modal.bindings import ModalFunctionRuntime
-    from artisan.orchestration.runner_api import (
-        CuratorAdmissionReference,
-        CuratorReplyContext,
-        StorageConfig,
-        WorkerTransportHeader,
-    )
-
+def modal_call(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+) -> ModalCall:
     image, _, _ = prepared
-    calls = []
-    for index in range(3):
-        payload = f"opaque call {index}".encode()
-        header = WorkerTransportHeader(
-            compatibility=image.startup.worker.compatibility,
-            payload_sha256=hashlib.sha256(payload).hexdigest(),
-        )
-        context = CuratorReplyContext(
-            admission=CuratorAdmissionReference(
-                step_run_id=f"{index + 1:032x}", admission_digest="b" * 32
-            ),
-            payload_sha256=header.payload_sha256,
-            sensitive_values=(),
-        )
-        calls.append(
-            ModalCall(
-                function=ModalFunctionRuntime(
-                    image_id="im-qualified",
-                    milli_cpu=1000,
-                    memory_mb=1024,
-                    gpu_count=0,
-                    gpu_type="",
-                    max_inputs=1,
-                    timeout_seconds=60,
-                ),
-                runtime=image.startup.runtime,
-                header=header,
-                payload=payload,
-                reply_context=context.model_dump_json().encode(),
-            )
-        )
-    return ModalPack(
-        pack_id=uuid4(),
-        staging_root="s3://example/staging",
-        storage=StorageConfig(
-            protocol="s3", options={"key": "selected-key", "secret": "selected-secret"}
+    payload = b"opaque assignment call"
+    header = WorkerTransportHeader(
+        compatibility=image.startup.worker.compatibility,
+        payload_sha256=hashlib.sha256(payload).hexdigest(),
+    )
+    attempt = AssignmentAttempt.model_validate(
+        {
+            "assignment": {"step_run_id": "1" * 32, "unit_index": 0},
+            "attempt": 0,
+            "generation": 0,
+            "recipe_digest": "2" * 32,
+            "software_digest": "3" * 64,
+            "input_context_digest": "4" * 32,
+        }
+    )
+    context = AssignmentReplyContext(
+        attempt=attempt,
+        payload_sha256=header.payload_sha256,
+        sensitive_values=(),
+    )
+    return ModalCall(
+        function=ModalFunctionRuntime(
+            image_id="im-qualified",
+            milli_cpu=1000,
+            memory_mb=1024,
+            gpu_count=0,
+            gpu_type="",
+            max_inputs=1,
+            timeout_seconds=60,
         ),
-        calls=tuple(calls),
+        runtime=image.startup.runtime,
+        header=header,
+        payload=payload,
+        reply_context=context.model_dump_json().encode(),
     )
 
 
 @pytest.fixture
-def control_fs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AbstractFileSystem:
-    import os
-    import tempfile
-
-    from fsspec.implementations.local import LocalFileSystem
-
-    from artisan.orchestration.runner_api import StorageConfig
-
-    class ControlFS(LocalFileSystem):
-        def _path(self, path: str) -> str:
-            relative = path.removeprefix("s3://")
-            assert not relative.startswith("/")
-            assert ".." not in relative.split("/")
-            return str(tmp_path / "channel" / relative)
-
-        def pipe_file(
-            self, path: str, value: bytes, mode: str = "overwrite", **_kwargs: object
-        ) -> None:
-            target = Path(self._path(path))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            fd, temporary = tempfile.mkstemp(dir=target.parent)
-            try:
-                with os.fdopen(fd, "wb") as stream:
-                    stream.write(value)
-                if mode == "create":
-                    os.link(temporary, target)
-                else:
-                    os.replace(temporary, target)
-            finally:
-                Path(temporary).unlink(missing_ok=True)
-
-        def open(self, path: str, mode: str = "rb", **kwargs: object) -> BinaryIO:
-            return super().open(self._path(path), mode, **kwargs)
-
-        def rm(self, path: str, **kwargs: object) -> None:
-            return super().rm(self._path(path), **kwargs)
-
-    fs = ControlFS(skip_instance_cache=True)
-    monkeypatch.setattr(StorageConfig, "filesystem", lambda _self: fs)
-    return fs
-
-
-@pytest.fixture
-def pack_runtime(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-    import threading
-
-    from artisan.modal import pack_owner, pack_worker
-
-    monkeypatch.setattr(pack_worker, "_lease", threading.Lock())
-    monkeypatch.setattr(pack_worker, "_retained", [])
-    monkeypatch.setattr(pack_worker, "_POLL_SECONDS", 0.01)
-    monkeypatch.setattr(pack_owner, "_POLL_SECONDS", 0.01)
-    return pack_worker
+def unit_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    monkeypatch.setattr(unit_worker, "_lease", threading.Lock())
+    monkeypatch.setattr(transport, "WORKING_ROOT", tmp_path / "modal-calls")
+    return unit_worker

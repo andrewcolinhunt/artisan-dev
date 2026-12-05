@@ -18,7 +18,7 @@ from fixtures.retained_acceptance import open_committer
 from fixtures.retained_curators import admit_curator, stage_curator
 from fixtures.retained_results import retained_case
 from fsspec import AbstractFileSystem
-from fsspec.implementations.memory import MemoryFileSystem
+from fsspec.implementations.local import LocalFileSystem
 
 from artisan.errors import (
     ArtifactIntegrityError,
@@ -87,42 +87,19 @@ def _source(
     return source
 
 
-@pytest.mark.parametrize(
-    "direction",
-    [
-        "local",
-        pytest.param("local-s3", marks=pytest.mark.s3),
-        pytest.param("s3-local", marks=pytest.mark.s3),
-        pytest.param("s3-s3", marks=pytest.mark.s3),
-    ],
-)
 @pytest.mark.parametrize("appendable", [False, True])
 def test_import_seals_independent_destination_bytes_before_source_deletion(
-    request: pytest.FixtureRequest,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    direction: str,
     appendable: bool,
 ) -> None:
     local = StorageConfig()
-    remote, remote_root = local, str(tmp_path / "unused")
-    if direction != "local":
-        _, remote, remote_root = request.getfixturevalue("s3_fs")
-    source_storage = remote if direction.startswith("s3") else local
-    source_storage = source_storage.model_copy(
-        update={"options": {**source_storage.options, "skip_instance_cache": True}}
+    source_storage = local.model_copy(
+        update={"options": {**local.options, "skip_instance_cache": True}}
     )
-    destination_storage = remote if direction.endswith("s3") else local
-    source_root = (
-        f"{remote_root}/source"
-        if direction.startswith("s3")
-        else str(tmp_path / "source")
-    )
-    destination_root = (
-        f"{remote_root}/destination"
-        if direction.endswith("s3")
-        else str(tmp_path / "destination")
-    )
+    destination_storage = local
+    source_root = str(tmp_path / "source")
+    destination_root = str(tmp_path / "destination")
     source = _source(
         source_root, source_storage, tmp_path / "original", appendable=appendable
     )
@@ -375,9 +352,24 @@ def test_configured_import_does_not_infer_a_custom_root_from_locations(
 @pytest.mark.parametrize(
     ("delta_root", "files_root", "protocol", "message"),
     [
-        ("s3://source/delta", None, "s3", "explicit source_files_root"),
-        ("s3://source/delta", "/local/files", "file", "protocol differs"),
-        ("/local/delta", "s3://source/files", "file", "protocol differs"),
+        (
+            "s3://source/delta",
+            None,
+            "s3",
+            "Remote pipeline stores are currently unsupported",
+        ),
+        (
+            "s3://source/delta",
+            "/local/files",
+            "file",
+            "Remote pipeline store roots are currently unsupported",
+        ),
+        (
+            "/local/delta",
+            "s3://source/files",
+            "file",
+            "Remote pipeline store roots are currently unsupported",
+        ),
         (" ", "/local/files", "file", "nonempty"),
         ("/local/delta", " ", "file", "nonempty"),
         ("/local/delta", "file:///local/files?token=secret", "file", "credentials"),
@@ -411,13 +403,13 @@ def test_configured_import_rejects_invalid_roots_before_filesystem_creation(
 def test_configured_import_keeps_source_filesystem_and_delta_options_separate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = f"memory://{tmp_path.name}/delta"
-    files = f"memory://{tmp_path.name}/custom-files"
-    filesystem = MemoryFileSystem()
-    filesystem.makedirs(root)
+    root = str(tmp_path / "delta")
+    files = str(tmp_path / "custom-files")
+    filesystem = LocalFileSystem()
+    filesystem.makedirs(root, exist_ok=True)
     storage = StorageConfig(
-        protocol="memory",
-        options={"source_option": "synthetic"},
+        protocol="file",
+        options={"auto_mkdir": True},
         delta_options={"SOURCE_DELTA_OPTION": "synthetic-delta"},
     )
     operation = IngestPipelineStep(
@@ -453,7 +445,7 @@ def test_configured_import_keeps_source_filesystem_and_delta_options_separate(
     monkeypatch.setattr(source_import, "open_retained_store", opened)
     with pytest.raises(RuntimeError, match="source opener observed"):
         source_import.import_configured_outputs(operation, step_number=1)
-    assert calls == [("memory", {"source_option": "synthetic"})]
+    assert calls == [("file", {"auto_mkdir": True})]
 
 
 def test_configured_import_missing_root_returns_failure_without_initializing(

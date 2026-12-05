@@ -14,6 +14,7 @@ from artisan.execution.local_call import InertWorkerCall, LocalCallHandle
 from artisan.execution.unit_command_gate import PackedUnitGate
 from artisan.execution.worker_bootstrap import serialize_worker_call
 from artisan.schemas.execution.assignment import AssignmentAttempt, SealedDelivery
+from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.worker_ownership import WorkerOwner
 from artisan.utils.command_supervisor import reject_nested_native_scope
 
@@ -75,6 +76,7 @@ class LocalAssignmentHandle(LocalCallHandle[SealedDelivery]):
         gate: PackedUnitGate | None = None,
     ) -> None:
         self._request = request
+        self._diagnostics: DeliveryDiagnostics | None = None
         super().__init__(
             request.bindings.worker_profile,
             working_root=working_root,
@@ -90,15 +92,20 @@ class LocalAssignmentHandle(LocalCallHandle[SealedDelivery]):
         """Expose the exact admitted unit for provider-neutral controller ownership."""
         return self._request.assignment.attempt
 
+    def delivery_diagnostics(self) -> DeliveryDiagnostics | None:
+        """Return inline worker diagnostics captured from the decoded reply."""
+        return self._diagnostics
+
     def _preflight(self) -> None:
         from artisan.execution.assignment import verify_assignment
 
         verify_assignment(self._request.assignment, self._request.bindings)
 
     def _decode_reply(self, encoded: bytes) -> SealedDelivery:
-        return AssignmentReply.model_validate_json(encoded).result(
-            self.attempt, sensitive_values=self.sensitive_values
-        )
+        reply = AssignmentReply.model_validate_json(encoded)
+        if reply.attempt == self.attempt:
+            self._diagnostics = reply.diagnostics
+        return reply.result(self.attempt, sensitive_values=self.sensitive_values)
 
     def _write_payload(self, directory: Path) -> None:
         request = self._request

@@ -57,12 +57,31 @@ class TestPipelineConfigFilesRoot:
         )
         assert config.files_root == uri_join(uri_parent(delta_root), "files")
 
-    def test_files_root_not_derived_for_cloud(self) -> None:
-        """files_root remains None when storage is non-local (e.g. S3)."""
-        config = PipelineConfig(
-            name="test",
-            delta_root="s3://bucket/pipeline/delta",
-            staging_root="s3://bucket/staging",
-            storage=StorageConfig(protocol="s3"),
-        )
-        assert config.files_root is None
+    def test_remote_storage_and_roots_are_rejected(self) -> None:
+        """PipelineConfig rejects non-local storage configs and non-local roots."""
+        with pytest.raises(
+            ValueError, match="Remote pipeline stores are currently unsupported"
+        ):
+            PipelineConfig(
+                name="test",
+                delta_root="s3://bucket/pipeline/delta",
+                staging_root="s3://bucket/staging",
+                storage=StorageConfig(protocol="s3"),
+            )
+        with pytest.raises(
+            ValueError, match="Remote pipeline store roots are currently unsupported"
+        ):
+            PipelineConfig(
+                name="test",
+                delta_root="s3://bucket/pipeline/delta",
+                staging_root="/local/staging",
+            )
+        with pytest.raises(
+            ValueError, match="Remote pipeline store roots are currently unsupported"
+        ):
+            PipelineConfig(
+                name="test",
+                delta_root="/local/delta",
+                staging_root="/local/staging",
+                files_root="memory://bucket/files",
+            )

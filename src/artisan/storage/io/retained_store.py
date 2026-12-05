@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import polars as pl
-from fsspec import AbstractFileSystem, get_filesystem_class
+from fsspec import AbstractFileSystem
+from fsspec.implementations.local import LocalFileSystem
 from fsspec.utils import get_protocol
 
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.artifact.external import validate_persistable_uri
 from artisan.schemas.execution.storage_config import StorageConfig
+from artisan.storage._publication_filesystem import _PublicationFileSystem
 from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_PATH
 from artisan.storage.core.store_format import (
     assert_writable_store,
@@ -23,6 +27,49 @@ from artisan.storage.io.delta_files import DeltaSnapshot
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_plan import retained_table_paths
 from artisan.utils.path import uri_join, uri_parent
+
+
+def require_local_storage(
+    storage: StorageConfig | None = None,
+    *,
+    fs: AbstractFileSystem | None = None,
+    roots: Sequence[str] = (),
+) -> None:
+    """Reject non-local pipeline store configurations before backend resolution.
+
+    Args:
+        storage: Optional storage configuration to validate.
+        fs: Optional filesystem instance to validate.
+        roots: Optional store root paths or URIs to validate.
+
+    Raises:
+        ValueError: When storage, filesystem, or any non-empty root is not local.
+    """
+    if storage is not None and not storage.is_local:
+        msg = (
+            "Remote pipeline stores are currently unsupported; configure a "
+            "local filesystem store (StorageConfig(protocol='file'))."
+        )
+        raise ValueError(msg)
+    # Permit read-only local publication views so callers still hit
+    # assert_writable_store and receive IncompatibleStoreError.
+    if (
+        fs is not None
+        and not isinstance(fs, LocalFileSystem)
+        and not isinstance(fs, _PublicationFileSystem)
+    ):
+        msg = (
+            "Remote pipeline stores are currently unsupported; configure a "
+            "local filesystem store (StorageConfig(protocol='file'))."
+        )
+        raise ValueError(msg)
+    for root in roots:
+        if root and get_protocol(root) not in {"file", "local"}:
+            msg = (
+                "Remote pipeline store roots are currently unsupported; "
+                "use local filesystem paths."
+            )
+            raise ValueError(msg)
 
 
 def resolve_store_files_root(
@@ -91,12 +138,15 @@ def bind_configured_store(
     delta_root = str(delta_root)
     files_root = None if files_root is None else str(files_root)
     storage = StorageConfig() if storage is None else storage
+    require_local_storage(
+        storage,
+        fs=fs,
+        roots=(delta_root,) if files_root is None else (delta_root, files_root),
+    )
     files_root = resolve_store_files_root(
         delta_root,
         files_root,
-        protocols=fs.protocol
-        if fs is not None
-        else get_filesystem_class(storage.protocol).protocol,
+        protocols=LocalFileSystem.protocol,
     )
     return _bind_retained_store(
         delta_root,
@@ -207,6 +257,7 @@ def _has_rows(table: DeltaSnapshot) -> bool:
 
 
 def _validate_roots(delta_root: str, files_root: str, fs: AbstractFileSystem) -> None:
+    require_local_storage(fs=fs, roots=(delta_root, files_root))
     if not delta_root.strip() or not files_root.strip():
         msg = "Retained stores require explicit nonempty Delta and files roots"
         raise ValueError(msg)

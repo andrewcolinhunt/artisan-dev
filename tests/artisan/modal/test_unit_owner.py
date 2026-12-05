@@ -1,0 +1,1056 @@
+"""One-call-per-unit Modal controller owner: sequential execution, diagnostics, cancellation, and volume transfer."""
+
+from __future__ import annotations
+
+import hashlib
+import threading
+import time
+from concurrent.futures import CancelledError
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+from conftest import InMemoryVolume
+
+from artisan.errors import StoreIntegrityError
+from artisan.execution.exceptions import AssignmentExecutionError
+from artisan.modal import modal_owner_observations, unit_owner
+from artisan.modal.bindings import ModalFunctionRuntime, PreparedModalImage
+from artisan.modal.handles import ModalAssignmentHandle
+from artisan.modal.image_store import ImageSelection
+from artisan.modal.resolution import bind_software
+from artisan.modal.software import ModalSoftware
+from artisan.modal.transport import ModalCall
+from artisan.modal.unit_owner import ModalGroupOwner
+from artisan.modal.unit_worker import ModalUnitCall
+from artisan.operations.examples.data_generator import DataGenerator
+from artisan.orchestration.runner_api import (
+    AdmittedAssignment,
+    AssignmentAttempt,
+    AssignmentDispatch,
+    AssignmentReply,
+    AssignmentReplyContext,
+    CancellationStatus,
+    CommandOwnershipError,
+    Environment,
+    InertCallResult,
+    OwnershipState,
+    RunnerResources,
+    SealedDelivery,
+    WorkerTransportHeader,
+    compile_definition,
+)
+from artisan.schemas.execution.admission import (
+    AdmissionRecord,
+    ManagedArtifactBinding,
+    ManagedCarrier,
+)
+from artisan.schemas.execution.assignment import (
+    DeliveryIdentity,
+    SuccessfulDelivery,
+)
+from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
+from artisan.schemas.execution.retained_result import (
+    ExternalCarrier,
+    RetainedTableFile,
+    StagedResultManifest,
+)
+from artisan.schemas.provenance.projection import BoundaryProjection
+from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
+from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
+from artisan.utils.path import uri_join
+
+
+def _setup_group(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    count: int = 2,
+    shared_carrier: bytes | None = None,
+    runtime_env: dict[str, str] | None = None,
+) -> tuple[
+    tuple[AdmittedAssignment, ...],
+    ModalSoftware,
+    AssignmentDispatch,
+    str | None,
+]:
+    image, _, _ = prepared
+    plan = compile_definition(DataGenerator, params={"count": 1})
+    software = bind_software(
+        plan,
+        ImageSelection(image, {}),
+        image.startup.worker.compatibility,
+        RunnerResources(cpus=1, memory_gb=1, gpus=0),
+        (),
+    )
+    admissions_root = tmp_path / "admissions"
+    files_root = tmp_path / "files"
+    staging_root = tmp_path / "staging"
+    working_root = tmp_path / "work"
+    admissions_root.mkdir(parents=True, exist_ok=True)
+    files_root.mkdir(parents=True, exist_ok=True)
+    staging_root.mkdir(parents=True, exist_ok=True)
+    working_root.mkdir(parents=True, exist_ok=True)
+
+    carrier_digest: str | None = None
+    carriers: tuple[ManagedCarrier, ...] = ()
+    external_bindings: tuple[ManagedArtifactBinding, ...] = ()
+    if shared_carrier is not None:
+        carrier_digest = compute_content_digest(shared_carrier)
+        carrier = ManagedCarrier(digest=carrier_digest, size_bytes=len(shared_carrier))
+        carrier_path = files_root / carrier.relative_path
+        carrier_path.parent.mkdir(parents=True, exist_ok=True)
+        carrier_path.write_bytes(shared_carrier)
+        carriers = (carrier,)
+        external_bindings = (
+            ManagedArtifactBinding(artifact_id="c" * 32, carrier_digest=carrier_digest),
+        )
+
+    boundary = BoundaryProjection(
+        boundary_inputs=(),
+        input_attribution=(),
+        occurrences=(),
+        exports=(),
+    )
+    admitted_items: list[AdmittedAssignment] = []
+    for index in range(count):
+        attempt = AssignmentAttempt.model_validate(
+            {
+                "assignment": {"step_run_id": "1" * 32, "unit_index": index},
+                "attempt": 0,
+                "generation": 0,
+                "recipe_digest": plan.recipe.digest,
+                "software_digest": software.software_digest,
+                "input_context_digest": boundary.input_context_digest,
+            }
+        )
+        record = AdmissionRecord(
+            attempt=attempt,
+            step_number=0,
+            recipe=plan.recipe,
+            boundary=boundary,
+            tables=(),
+            carriers=carriers,
+            external_bindings=external_bindings,
+        )
+        encoded = canonical_json_bytes(record.model_dump(mode="json"))
+        unit_dir = admissions_root / attempt.assignment.assignment_id / "0"
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        (unit_dir / "admission.json").write_bytes(encoded)
+        admitted_items.append(
+            AdmittedAssignment(
+                plan,
+                {
+                    "attempt": attempt,
+                    "record_digest": compute_content_digest(encoded),
+                },
+            )
+        )
+
+    dispatch = AssignmentDispatch(
+        admissions_root=admissions_root,
+        files_root=files_root,
+        staging_root=staging_root,
+        working_root=working_root,
+        runtime_env=runtime_env or {},
+    )
+
+    def fake_prepare_call(
+        admitted: AdmittedAssignment,
+        selected_software: ModalSoftware,
+        context: object,
+        *,
+        sensitive: tuple[str, ...] = (),
+    ) -> ModalCall:
+        payload = f"call-{admitted.attempt.assignment.unit_index}".encode()
+        header = WorkerTransportHeader(
+            compatibility=selected_software.compatibility,
+            payload_sha256=hashlib.sha256(payload).hexdigest(),
+        )
+        reply_context = AssignmentReplyContext(
+            attempt=admitted.attempt,
+            payload_sha256=header.payload_sha256,
+            sensitive_values=sensitive,
+        )
+        return ModalCall(
+            function=ModalFunctionRuntime(
+                image_id=selected_software.function.image_id,
+                milli_cpu=1000,
+                memory_mb=1024,
+                gpu_count=0,
+                gpu_type="",
+                max_inputs=1,
+                timeout_seconds=60,
+            ),
+            runtime=selected_software.image.startup.runtime,
+            header=header,
+            payload=payload,
+            reply_context=reply_context.model_dump_json().encode(),
+        )
+
+    monkeypatch.setattr(unit_owner, "prepare_call", fake_prepare_call)
+    return tuple(admitted_items), software, dispatch, carrier_digest
+
+
+def _write_remote_delivery(
+    volume: InMemoryVolume,
+    unit_index: int,
+    attempt: AssignmentAttempt,
+    *,
+    include_carrier: bool = False,
+) -> tuple[SealedDelivery, DeliveryDiagnostics, dict[str, bytes]]:
+    delivery = DeliveryIdentity(attempt=attempt, delivery_id=uuid4().hex)
+    table_bytes = f"parquet-unit-{unit_index}".encode()
+    files = {"exports.parquet": table_bytes}
+    carriers: tuple[ExternalCarrier, ...] = ()
+    if include_carrier:
+        carrier_bytes = f"output-carrier-{unit_index}".encode()
+        digest = compute_content_digest(carrier_bytes)
+        name = f"carrier-{digest}.bin"
+        files[name] = carrier_bytes
+        carriers = (
+            ExternalCarrier(
+                filename=name, digest=digest, size_bytes=len(carrier_bytes)
+            ),
+        )
+    bindings = (
+        ()
+        if not carriers
+        else ({"artifact_id": "a" * 32, "filename": carriers[0].filename},)
+    )
+    manifest = StagedResultManifest.model_validate(
+        {
+            "completion": SuccessfulDelivery(
+                delivery=delivery,
+                computation_complete=True,
+                cleanup_complete=True,
+            ),
+            "projection_digest": "b" * 32,
+            "tables": (
+                RetainedTableFile(
+                    table_path="exports",
+                    filename="exports.parquet",
+                    digest=compute_content_digest(table_bytes),
+                    size_bytes=len(table_bytes),
+                    row_count=1,
+                ),
+            ),
+            "carriers": carriers,
+            "external_bindings": bindings,
+        }
+    )
+    seal_bytes = canonical_json_bytes(manifest.model_dump(mode="json"))
+    files[RETAINED_SEAL_FILENAME] = seal_bytes
+    seal_digest = compute_content_digest(seal_bytes)
+    remote_prefix = f"/outputs/unit-{unit_index}/{delivery.delivery_id}"
+    for name, content in files.items():
+        volume.files[f"{remote_prefix}/{name}"] = content
+
+    receipt = SealedDelivery(
+        delivery=delivery,
+        seal_uri=f"/worker/staged/{delivery.delivery_id}/{RETAINED_SEAL_FILENAME}",
+        seal_digest=seal_digest,
+    )
+    diagnostics = DeliveryDiagnostics(
+        delivery=delivery,
+        timestamp_start=datetime(2026, 1, 1, tzinfo=UTC),
+        seal_digest=seal_digest,
+        outcome="success",
+        cleanup="closed",
+        duration_seconds=0.05,
+        invocations=(),
+        omitted_invocations=0,
+        phase=None,
+        call_path=(),
+        error=None,
+    )
+    return receipt, diagnostics, files
+
+
+def _make_failure_diagnostics(
+    attempt: AssignmentAttempt,
+    *,
+    outcome: str,
+    cleanup: str = "closed",
+    error: str = "failed",
+    phase: str | None = None,
+    call_path: tuple[str, ...] = (),
+) -> tuple[DeliveryIdentity, DeliveryDiagnostics]:
+    delivery = DeliveryIdentity(attempt=attempt, delivery_id=uuid4().hex)
+    diagnostics = DeliveryDiagnostics(
+        delivery=delivery,
+        timestamp_start=datetime(2026, 1, 1, tzinfo=UTC),
+        seal_digest=None,
+        outcome=outcome,  # type: ignore[arg-type]
+        cleanup=cleanup,  # type: ignore[arg-type]
+        duration_seconds=0.05,
+        invocations=(),
+        omitted_invocations=0,
+        phase=phase,
+        call_path=call_path,
+        error=error,
+    )
+    return delivery, diagnostics
+
+
+def _handles(
+    admitted: tuple[AdmittedAssignment, ...], group: ModalGroupOwner
+) -> tuple[ModalAssignmentHandle, ...]:
+    return tuple(
+        ModalAssignmentHandle(item.attempt, unit)
+        for item, unit in zip(admitted, group.units, strict=True)
+    )
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_sequential_two_unit_group_deduplicates_carriers_resolves_in_order_and_cleans_volume(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted, software, dispatch, carrier_digest = _setup_group(
+        prepared, tmp_path, monkeypatch, count=2, shared_carrier=b"shared-input-bytes"
+    )
+    assert carrier_digest is not None
+    volume = InMemoryVolume("vo-seq-1")
+    spawn_events: list[tuple[int, bool]] = []
+    expected_files_by_unit: dict[int, dict[str, bytes]] = {}
+    expected_diags: dict[int, DeliveryDiagnostics] = {}
+
+    handles_holder: list[tuple[ModalAssignmentHandle, ...]] = []
+
+    def spawn(encoded: bytes) -> object:
+        req = ModalUnitCall.model_validate_json(encoded)
+        # Unit 1 MUST NOT be spawned until unit 0 has already downloaded & resolved!
+        unit_0_done = handles_holder[0][0].done() if handles_holder else False
+        spawn_events.append((req.unit_index, unit_0_done))
+        receipt, diagnostics, files = _write_remote_delivery(
+            volume,
+            req.unit_index,
+            admitted[req.unit_index].attempt,
+            include_carrier=True,
+        )
+        expected_files_by_unit[req.unit_index] = files
+        expected_diags[req.unit_index] = diagnostics
+        reply = AssignmentReply(
+            attempt=admitted[req.unit_index].attempt,
+            kind="success",
+            receipt=receipt,
+            diagnostics=diagnostics,
+        )
+        outcome = InertCallResult(
+            entry_id=uuid4(),
+            ownership=OwnershipState.CLOSED,
+            reply=reply.model_dump_json().encode(),
+            retained_working=False,
+        )
+        return SimpleNamespace(
+            object_id=f"fc-unit{req.unit_index}call",
+            get=lambda: outcome.model_dump_json().encode(),
+            cancel=Mock(),
+        )
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    handles = _handles(admitted, group)
+    handles_holder.append(handles)
+    group.start()
+
+    receipts = [handle.result(timeout=5) for handle in handles]
+    group._thread.join(timeout=5)
+
+    # Sequential execution: unit 0 was already done before unit 1 was spawned
+    assert spawn_events == [(0, False), (1, True)]
+
+    # Single batch_upload(force=False) deduplicated the shared carrier
+    assert len(volume.upload_batches) == 1
+    assert volume.upload_batches[0].count(f"/inputs/carriers/{carrier_digest}.bin") == 1
+
+    # Local staging files published and SealedDelivery bound to local staging_root
+    for index, (handle, receipt) in enumerate(zip(handles, receipts, strict=True)):
+        delivery_id = receipt.delivery.delivery_id
+        assert receipt.seal_uri == uri_join(
+            str(dispatch.staging_root), delivery_id, RETAINED_SEAL_FILENAME
+        )
+        local_dir = dispatch.staging_root / delivery_id
+        for name, expected_bytes in expected_files_by_unit[index].items():
+            assert (local_dir / name).read_bytes() == expected_bytes
+        assert handle.delivery_diagnostics() == expected_diags[index]
+
+    # Each ModalUnitOwner has strictly 1 call_id and distinct observations
+    assert handles[0].worker_owner is not handles[1].worker_owner
+    for index, handle in enumerate(handles):
+        obs = modal_owner_observations(handle.worker_owner)
+        call_ids = {event.call_id for event in obs if event.call_id is not None}
+        assert call_ids == {f"fc-unit{index}call"}
+
+    # Volume /inputs and /outputs cleared BEFORE volume __exit__ on CLOSED group
+    assert group.ownership_state() == OwnershipState.CLOSED
+    assert all(h.ownership_state() == OwnershipState.CLOSED for h in handles)
+    assert volume.entered
+    assert volume.exited
+    assert volume.removed_before_exit == [("/inputs", True), ("/outputs", True)]
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_closed_science_failure_on_unit_0_preserves_diagnostics_and_runs_unit_1(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=2
+    )
+    volume = InMemoryVolume()
+    failed_delivery, failed_diags = _make_failure_diagnostics(
+        admitted[0].attempt,
+        outcome="science",
+        error="operation raised ValueError",
+        phase="execute",
+        call_path=("root",),
+    )
+
+    def spawn(encoded: bytes) -> object:
+        req = ModalUnitCall.model_validate_json(encoded)
+        if req.unit_index == 0:
+            reply = AssignmentReply(
+                attempt=admitted[0].attempt,
+                kind="science",
+                failed_delivery=failed_delivery,
+                message="operation raised ValueError",
+                phase="execute",
+                call_path=("root",),
+                diagnostics=failed_diags,
+            )
+        else:
+            receipt, diagnostics, _ = _write_remote_delivery(
+                volume, 1, admitted[1].attempt
+            )
+            reply = AssignmentReply(
+                attempt=admitted[1].attempt,
+                kind="success",
+                receipt=receipt,
+                diagnostics=diagnostics,
+            )
+        outcome = InertCallResult(
+            entry_id=uuid4(),
+            ownership=OwnershipState.CLOSED,
+            reply=reply.model_dump_json().encode(),
+            retained_working=False,
+        )
+        return SimpleNamespace(
+            object_id=f"fc-sci{req.unit_index}",
+            get=lambda: outcome.model_dump_json().encode(),
+            cancel=Mock(),
+        )
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    handles = _handles(admitted, group)
+    group.start()
+
+    with pytest.raises(
+        AssignmentExecutionError, match="operation raised ValueError"
+    ) as exc:
+        handles[0].result(timeout=5)
+    assert exc.value.delivery == failed_delivery
+    assert exc.value.phase == "execute"
+    assert exc.value.call_path == ("root",)
+    assert handles[0].delivery_diagnostics() == failed_diags
+
+    # Unit 1 still ran and succeeded (FailurePolicy.CONTINUE parity)
+    receipt_1 = handles[1].result(timeout=5)
+    assert receipt_1.delivery.attempt == admitted[1].attempt
+    group._thread.join(timeout=5)
+    assert group.ownership_state() == OwnershipState.CLOSED
+    assert volume.removed_before_exit == [("/inputs", True), ("/outputs", True)]
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_infrastructure_failure_on_unit_0_preserves_diagnostics_and_stops_unit_1(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=2
+    )
+    volume = InMemoryVolume()
+    _, infra_diags = _make_failure_diagnostics(
+        admitted[0].attempt,
+        outcome="infrastructure",
+        error="disk full",
+    )
+    spawned: list[int] = []
+
+    def spawn(encoded: bytes) -> object:
+        req = ModalUnitCall.model_validate_json(encoded)
+        spawned.append(req.unit_index)
+        reply = AssignmentReply(
+            attempt=admitted[0].attempt,
+            kind="infrastructure",
+            message="disk full",
+            diagnostics=infra_diags,
+        )
+        outcome = InertCallResult(
+            entry_id=uuid4(),
+            ownership=OwnershipState.CLOSED,
+            reply=reply.model_dump_json().encode(),
+            retained_working=False,
+        )
+        return SimpleNamespace(
+            object_id="fc-infra0",
+            get=lambda: outcome.model_dump_json().encode(),
+            cancel=Mock(),
+        )
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    handles = _handles(admitted, group)
+    group.start()
+
+    with pytest.raises(RuntimeError, match="disk full"):
+        handles[0].result(timeout=5)
+    assert handles[0].delivery_diagnostics() == infra_diags
+
+    with pytest.raises(CancelledError):
+        handles[1].result(timeout=5)
+    assert spawned == [0]
+    group._thread.join(timeout=5)
+    assert group.ownership_state() == OwnershipState.CLOSED
+    assert volume.removed_before_exit == [("/inputs", True), ("/outputs", True)]
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_ownership_failure_on_unit_0_preserves_diagnostics_and_retains_volume(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=2
+    )
+    volume = InMemoryVolume()
+    _, ownership_diags = _make_failure_diagnostics(
+        admitted[0].attempt,
+        outcome="ownership",
+        cleanup="unknown",
+        error="child process survived",
+    )
+    spawned: list[int] = []
+
+    def spawn(encoded: bytes) -> object:
+        req = ModalUnitCall.model_validate_json(encoded)
+        spawned.append(req.unit_index)
+        outcome = InertCallResult(
+            entry_id=uuid4(),
+            ownership=OwnershipState.UNKNOWN,
+            error="cleanup unresolved",
+            retained_working=True,
+            diagnostics=ownership_diags,
+        )
+        return SimpleNamespace(
+            object_id="fc-own0",
+            get=lambda: outcome.model_dump_json().encode(),
+            cancel=Mock(),
+        )
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    handles = _handles(admitted, group)
+    group.start()
+
+    with pytest.raises(CommandOwnershipError, match="cleanup unresolved"):
+        handles[0].result(timeout=5)
+    assert handles[0].delivery_diagnostics() == ownership_diags
+
+    with pytest.raises(CommandOwnershipError):
+        handles[1].result(timeout=5)
+    assert spawned == [0]
+    group._thread.join(timeout=5)
+    assert group.ownership_state() == OwnershipState.UNKNOWN
+    assert volume.removed_paths == []
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_cancel_queued_unit_skips_it_and_cancel_finished_or_downloading_is_rejected(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=2
+    )
+    unit_0_entered = threading.Event()
+    unit_0_release = threading.Event()
+    download_entered = threading.Event()
+    download_release = threading.Event()
+    spawned: list[int] = []
+
+    def on_read(remote_path: str) -> None:
+        if remote_path.startswith("/outputs/unit-0/"):
+            download_entered.set()
+            assert download_release.wait(5)
+
+    volume = InMemoryVolume(on_read=on_read)
+
+    def spawn(encoded: bytes) -> object:
+        req = ModalUnitCall.model_validate_json(encoded)
+        spawned.append(req.unit_index)
+
+        def get() -> bytes:
+            unit_0_entered.set()
+            assert unit_0_release.wait(5)
+            receipt, diagnostics, _ = _write_remote_delivery(
+                volume, 0, admitted[0].attempt
+            )
+            reply = AssignmentReply(
+                attempt=admitted[0].attempt,
+                kind="success",
+                receipt=receipt,
+                diagnostics=diagnostics,
+            )
+            outcome = InertCallResult(
+                entry_id=uuid4(),
+                ownership=OwnershipState.CLOSED,
+                reply=reply.model_dump_json().encode(),
+                retained_working=False,
+            )
+            return outcome.model_dump_json().encode()
+
+        return SimpleNamespace(object_id="fc-unit0", get=get, cancel=Mock())
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    handles = _handles(admitted, group)
+    group.start()
+
+    try:
+        assert unit_0_entered.wait(5)
+        # Cancel queued unit 1 -> CONFIRMED immediately
+        ack_1 = handles[1].cancel()
+        assert ack_1.status == CancellationStatus.CONFIRMED
+        with pytest.raises(CancelledError):
+            handles[1].result(timeout=1)
+
+        # Allow unit 0 to enter download phase and cancel during download -> REJECTED!
+        unit_0_release.set()
+        assert download_entered.wait(5)
+        assert handles[0].cancel().status == CancellationStatus.REJECTED
+    finally:
+        unit_0_release.set()
+        download_release.set()
+
+    receipt_0 = handles[0].result(timeout=5)
+    assert receipt_0.delivery.attempt == admitted[0].attempt
+    # Cancel after completion -> REJECTED
+    assert handles[0].cancel().status == CancellationStatus.REJECTED
+    group._thread.join(timeout=5)
+    assert spawned == [0]
+    assert group.ownership_state() == OwnershipState.CLOSED
+    assert volume.removed_before_exit == [("/inputs", True), ("/outputs", True)]
+
+
+@pytest.mark.usefixtures("unit_runtime")
+@pytest.mark.parametrize("worker_closes_cleanly", [True, False])
+def test_cancel_active_unit_calls_sdk_cancel_on_background_thread(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    worker_closes_cleanly: bool,
+) -> None:
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=2
+    )
+    volume = InMemoryVolume()
+    monkeypatch.setattr(unit_owner, "_CLEANUP_SECONDS", 0.3)
+
+    entered = threading.Event()
+    cancel_called = threading.Event()
+    cancel_thread_id: list[int] = []
+    release_get = threading.Event()
+    release_cancel = threading.Event()
+    spawned: list[int] = []
+
+    def spawn(encoded: bytes) -> object:
+        req = ModalUnitCall.model_validate_json(encoded)
+        spawned.append(req.unit_index)
+
+        def cancel(*, terminate_containers: bool = False) -> None:
+            assert terminate_containers is False
+            cancel_thread_id.append(threading.get_ident())
+            cancel_called.set()
+            if worker_closes_cleanly:
+                release_get.set()
+            else:
+                assert release_cancel.wait(5)
+
+        def get() -> bytes:
+            entered.set()
+            assert release_get.wait(5)
+            if worker_closes_cleanly:
+                outcome = InertCallResult(
+                    entry_id=uuid4(),
+                    ownership=OwnershipState.CLOSED,
+                    reply=None,
+                    error="Worker call cancelled after confirmed cleanup",
+                    retained_working=False,
+                    cancelled=True,
+                )
+                return outcome.model_dump_json().encode()
+            msg = "Modal InputCancellation"
+            raise RuntimeError(msg)
+
+        return SimpleNamespace(object_id="fc-active0", get=get, cancel=cancel)
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    handles = _handles(admitted, group)
+    group.start()
+
+    try:
+        assert entered.wait(5)
+        caller_thread_id = threading.get_ident()
+        ack = handles[0].cancel()
+        assert cancel_called.wait(5)
+        assert cancel_thread_id[0] != caller_thread_id
+        if worker_closes_cleanly:
+            assert ack.status == CancellationStatus.CONFIRMED
+        else:
+            assert ack.status == CancellationStatus.UNKNOWN
+            assert group.ownership_state() == OwnershipState.UNKNOWN
+    finally:
+        release_get.set()
+        release_cancel.set()
+        group._thread.join(timeout=5)
+        for thread in group._cancel_threads:
+            thread.join(timeout=5)
+
+    if worker_closes_cleanly:
+        with pytest.raises(CancelledError):
+            handles[0].result(timeout=1)
+        assert group.ownership_state() == OwnershipState.CLOSED
+    else:
+        with pytest.raises(CommandOwnershipError):
+            handles[0].result(timeout=1)
+        assert spawned == [0]
+        assert group.ownership_state() == OwnershipState.UNKNOWN
+        assert volume.removed_paths == []
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_transient_download_error_retries_into_fresh_temp_dir(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=1
+    )
+    monkeypatch.setattr(unit_owner, "_DOWNLOAD_BACKOFF_SECONDS", 0.01)
+
+    read_attempts = 0
+    saw_partial_final_dir = False
+    delivery_id_holder: list[str] = []
+
+    def on_read(remote_path: str) -> None:
+        nonlocal read_attempts, saw_partial_final_dir
+        if remote_path.endswith("exports.parquet"):
+            read_attempts += 1
+            if read_attempts <= 2:
+                if (
+                    delivery_id_holder
+                    and (dispatch.staging_root / delivery_id_holder[0]).exists()
+                ):
+                    saw_partial_final_dir = True
+                msg = "transient volume read timeout"
+                raise OSError(msg)
+
+    volume = InMemoryVolume(on_read=on_read)
+
+    def spawn(encoded: bytes) -> object:
+        req = ModalUnitCall.model_validate_json(encoded)
+        receipt, diagnostics, _ = _write_remote_delivery(
+            volume, req.unit_index, admitted[0].attempt
+        )
+        delivery_id_holder.append(receipt.delivery.delivery_id)
+        reply = AssignmentReply(
+            attempt=admitted[0].attempt,
+            kind="success",
+            receipt=receipt,
+            diagnostics=diagnostics,
+        )
+        outcome = InertCallResult(
+            entry_id=uuid4(),
+            ownership=OwnershipState.CLOSED,
+            reply=reply.model_dump_json().encode(),
+            retained_working=False,
+        )
+        return SimpleNamespace(
+            object_id="fc-retry0",
+            get=lambda: outcome.model_dump_json().encode(),
+            cancel=Mock(),
+        )
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    (handle,) = _handles(admitted, group)
+    group.start()
+
+    receipt = handle.result(timeout=5)
+    group._thread.join(timeout=5)
+    assert read_attempts == 3
+    assert not saw_partial_final_dir
+    assert (
+        dispatch.staging_root / receipt.delivery.delivery_id / RETAINED_SEAL_FILENAME
+    ).is_file()
+    # Zero leftover temp download dirs in staging_root
+    leftover = [
+        p for p in dispatch.staging_root.iterdir() if p.name.startswith(".download-")
+    ]
+    assert leftover == []
+    assert group.ownership_state() == OwnershipState.CLOSED
+
+
+@pytest.mark.usefixtures("unit_runtime")
+@pytest.mark.parametrize("tamper", ["seal", "parquet", "extra_file", "missing_file"])
+def test_output_tamper_fails_verification_before_publishing(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tamper: str,
+) -> None:
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=1
+    )
+    volume = InMemoryVolume()
+    delivery_id_holder: list[str] = []
+
+    def spawn(encoded: bytes) -> object:
+        req = ModalUnitCall.model_validate_json(encoded)
+        receipt, diagnostics, _ = _write_remote_delivery(
+            volume, req.unit_index, admitted[0].attempt
+        )
+        delivery_id = receipt.delivery.delivery_id
+        delivery_id_holder.append(delivery_id)
+        prefix = f"/outputs/unit-0/{delivery_id}"
+        if tamper == "seal":
+            volume.files[f"{prefix}/{RETAINED_SEAL_FILENAME}"] += b" "
+        elif tamper == "parquet":
+            volume.files[f"{prefix}/exports.parquet"] = b"tampered-parquet-bytes"
+        elif tamper == "missing_file":
+            del volume.files[f"{prefix}/exports.parquet"]
+        else:
+            volume.files[f"{prefix}/unexpected.bin"] = b"injected-file"
+
+        reply = AssignmentReply(
+            attempt=admitted[0].attempt,
+            kind="success",
+            receipt=receipt,
+            diagnostics=diagnostics,
+        )
+        outcome = InertCallResult(
+            entry_id=uuid4(),
+            ownership=OwnershipState.CLOSED,
+            reply=reply.model_dump_json().encode(),
+            retained_working=False,
+        )
+        return SimpleNamespace(
+            object_id="fc-tamper0",
+            get=lambda: outcome.model_dump_json().encode(),
+            cancel=Mock(),
+        )
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    (handle,) = _handles(admitted, group)
+    group.start()
+
+    with pytest.raises(StoreIntegrityError):
+        handle.result(timeout=5)
+    group._thread.join(timeout=5)
+
+    # Delivery directory must NOT have been published into staging_root!
+    assert not (dispatch.staging_root / delivery_id_holder[0]).exists()
+    leftover = [
+        p for p in dispatch.staging_root.iterdir() if p.name.startswith(".download-")
+    ]
+    assert leftover == []
+    assert group.ownership_state() == OwnershipState.CLOSED
+
+
+@pytest.mark.parametrize(
+    "bad_name", ["", ".", "..", "a/b", "a\\b", "../escape", "/abs"]
+)
+def test_owner_flat_filename_rejects_traversal_and_separators(bad_name: str) -> None:
+    with pytest.raises(ValueError, match="single path segment"):
+        unit_owner._validate_flat_filename(bad_name)
+
+
+@pytest.mark.parametrize(
+    "bad_rel",
+    ["", ".", "..", "../escape.bin", "sub/../../escape.bin", "/abs", "a\\b"],
+)
+def test_owner_confined_path_rejects_escaping_and_absolute_paths(
+    tmp_path: Path, bad_rel: str
+) -> None:
+    with pytest.raises(ValueError, match="relative|escapes"):
+        unit_owner._confined_path(tmp_path, bad_rel)
+
+
+@pytest.mark.parametrize(
+    ("entry_path", "entry_type", "error_type"),
+    [
+        ("outputs/unit-0/deliv/link.parquet", 3, StoreIntegrityError),
+        ("outputs/unit-0/deliv/../escape.parquet", 1, ValueError),
+        ("outputs/unit-0/other/exports.parquet", 1, StoreIntegrityError),
+        ("outputs/unit-0/deliv/sub\\escape.parquet", 1, ValueError),
+    ],
+)
+def test_list_remote_files_rejects_symlinks_and_traversal_entries(
+    tmp_path: Path,
+    entry_path: str,
+    entry_type: int,
+    error_type: type[Exception],
+) -> None:
+    volume = SimpleNamespace(
+        listdir=lambda _path, recursive=False: [
+            SimpleNamespace(path=entry_path, type=entry_type, mtime=0, size=1)
+        ]
+    )
+    with pytest.raises(error_type):
+        unit_owner._list_remote_files(volume, "/outputs/unit-0/deliv", tmp_path)
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_request_close_returns_near_deadline_with_blocked_sdk_cancel_and_skips_queued(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=2
+    )
+    volume = InMemoryVolume()
+    entered = threading.Event()
+    cancel_started = threading.Event()
+    release_cancel = threading.Event()
+    release_get = threading.Event()
+    spawned: list[int] = []
+
+    def spawn(encoded: bytes) -> object:
+        req = ModalUnitCall.model_validate_json(encoded)
+        spawned.append(req.unit_index)
+
+        def cancel(*, terminate_containers: bool = False) -> None:
+            assert terminate_containers is False
+            cancel_started.set()
+            assert release_cancel.wait(5)
+
+        def get() -> bytes:
+            entered.set()
+            assert release_get.wait(5)
+            msg = "Modal call aborted"
+            raise RuntimeError(msg)
+
+        return SimpleNamespace(object_id="fc-close0", get=get, cancel=cancel)
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    handles = _handles(admitted, group)
+    group.start()
+
+    try:
+        assert entered.wait(5)
+        started = time.monotonic()
+        deadline = started + 0.15
+        handles[0].worker_owner.request_close(deadline)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0
+        assert cancel_started.wait(2)
+        assert group.ownership_state() == OwnershipState.UNKNOWN
+        assert handles[0].ownership_state() == OwnershipState.UNKNOWN
+        assert handles[1].done()
+        with pytest.raises(CancelledError):
+            handles[1].result(timeout=1)
+        assert handles[1].cancel().status == CancellationStatus.UNKNOWN
+    finally:
+        release_get.set()
+        release_cancel.set()
+        group._thread.join(timeout=5)
+        for thread in group._cancel_threads:
+            thread.join(timeout=5)
+
+    assert spawned == [0]
+    with pytest.raises(CommandOwnershipError):
+        handles[0].result(timeout=1)
+    assert group.ownership_state() == OwnershipState.UNKNOWN
+    assert volume.removed_paths == []
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_cancel_queued_unit_after_unknown_returns_unknown_and_ownership_error(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=2
+    )
+    group = ModalGroupOwner(admitted, software, dispatch, Mock())
+    handles = _handles(admitted, group)
+    with group._lock:
+        group._unknown = True
+    ack = handles[1].cancel()
+    assert ack.status == CancellationStatus.UNKNOWN
+    with pytest.raises(CommandOwnershipError):
+        handles[1].result(timeout=0)

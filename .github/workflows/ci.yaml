@@ -59,19 +59,6 @@ jobs:
           environments: dev
           locked: true
 
-      - name: Verify required S3 test service is pullable
-        run: |
-          ~/.pixi/bin/pixi run --locked -e dev python - <<'PY'
-          import runpy
-          import subprocess
-          import sys
-
-          sys.path.insert(0, "tests")
-          image = runpy.run_path("tests/conftest.py")["_MINIO_IMAGE"]
-          subprocess.run(["docker", "pull", image], check=True)
-          subprocess.run(["docker", "run", "--rm", image, "--version"], check=True)
-          PY
-
       - name: Prepare required Docker tests
         run: ~/.pixi/bin/pixi run --locked -e dev prepare-docker-tests
 
@@ -81,10 +68,7 @@ jobs:
       - name: Run integration tests
         run: >-
           ~/.pixi/bin/pixi run --locked -e dev test-integration
-          -m 'integration and not s3 and not large_deposit'
-
-      - name: Run S3 tests
-        run: ~/.pixi/bin/pixi run --locked -e dev test-s3
+          -m 'integration and not large_deposit'
 
   test-notebooks:
     runs-on: ubuntu-latest
@@ -142,7 +126,7 @@ jobs:
           locked: true
       - name: Qualify bounded Parquet, Delta transactions, and native RSS
         run: >-
-          ~/.pixi/bin/pixi run --locked -e dev pytest -v -m 'not s3'
+          ~/.pixi/bin/pixi run --locked -e dev pytest -v
           tests/artisan/storage/test_bounded_io.py
           tests/artisan/storage/test_bounded_evidence.py
           tests/artisan/storage/test_delta_files.py
@@ -425,7 +409,7 @@ jobs:
           origin, expected_path, source = sys.argv[1:]
           expected = json.loads(Path(expected_path).read_text())
           assert all(importlib.util.find_spec(name) is None for name in
-                     ("mcp", "fastmcp", "typer", "pydantic_settings", "modal", "botocore", "s3fs"))
+                     ("mcp", "fastmcp", "typer", "pydantic_settings", "modal"))
           assert ModalRunner.__module__ == "artisan.modal.runner"
           assert importlib.resources.files("artisan.modal").joinpath("_worker_entrypoint.py").is_file()
           catalog = list_operating_guides()

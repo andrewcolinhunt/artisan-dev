@@ -124,19 +124,3 @@ def test_repair_and_new_pipeline_preserve_cancelled_unclaimed_worker(
         storage=StorageConfig(),
         preserve=preserve,
     )
-
-
-@pytest.mark.parametrize("preserve", [False, True])
-def test_s3_repair_preserves_cancelled_unclaimed_worker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, s3_fs, preserve: bool
-) -> None:
-    _fs, storage, root = s3_fs
-    _cancel_before_selection(
-        tmp_path,
-        monkeypatch,
-        delta_root=f"{root}/delta",
-        staging_root=f"{root}/staging",
-        files_root=f"{root}/files",
-        storage=storage,
-        preserve=preserve,
-    )

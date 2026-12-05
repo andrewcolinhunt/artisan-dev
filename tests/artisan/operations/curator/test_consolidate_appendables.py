@@ -18,17 +18,10 @@ from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.utils.hashing import compute_content_digest
 
 
-@pytest.fixture(
-    params=[
-        pytest.param("local"),
-        pytest.param("s3", marks=pytest.mark.s3),
-    ]
-)
-def backend_fs(request, tmp_path):
-    """Return the backend and root; resolve S3 only for S3-marked cases."""
-    if request.param == "local":
-        return LocalFileSystem(), StorageConfig(), str(tmp_path)
-    return request.getfixturevalue("s3_fs")
+@pytest.fixture
+def backend_fs(tmp_path):
+    """Return the local filesystem, storage config, and root."""
+    return LocalFileSystem(), StorageConfig(), str(tmp_path)
 
 
 def _df(artifact_ids: list[str]) -> pl.DataFrame:
@@ -56,7 +49,7 @@ def _make_appendable_artifact(
 
 
 def _write_jsonl(fs: AbstractFileSystem, path: str, records: list[dict]) -> None:
-    """Write a JSONL file via fsspec (works for both local + s3)."""
+    """Write a JSONL file via fsspec."""
     with fs.open(path, "w") as f:
         for rec in records:
             f.write(json.dumps(rec, sort_keys=True) + "\n")
@@ -77,13 +70,7 @@ def _mock_store_with_appendables(
 
 
 class TestConsolidateBasicExecution:
-    """Tests for basic consolidation behavior.
-
-    Runs against both local and s3 backends via the module-level
-    ``backend_fs`` fixture — verifies the consolidation codepath
-    (worker-file read, combined-file write via ``fs.open``) works on
-    both filesystems.
-    """
+    """Tests for basic consolidation behavior."""
 
     def test_concatenates_worker_files(self, backend_fs) -> None:
         fs, _storage, root = backend_fs

@@ -8,7 +8,7 @@ import polars as pl
 import pyarrow.parquet as pq
 from fsspec.implementations.local import LocalFileSystem
 
-from artisan.execution.recording import parquet_writer, recorder
+from artisan.execution.recording import parquet_writer, tool_output
 from artisan.schemas import CSVArtifact
 
 
@@ -34,8 +34,8 @@ def test_tool_output_reads_chunks_and_preserves_unicode_tail(tmp_path, monkeypat
             calls.append(size)
             return self.stream.read(size)
 
-    monkeypatch.setattr(recorder, "open", Reader, raising=False)
-    result = recorder._read_tool_output(str(path))
+    monkeypatch.setattr(tool_output, "open", Reader, raising=False)
+    result = tool_output._read_tool_output(str(path))
     assert result == "[truncated]\n" + text[-500_000:]
     assert len(calls) > 1
 

@@ -1,4 +1,4 @@
-"""Shared local/S3 fixtures with explicit store initialization.
+"""Shared local fixtures with explicit store initialization.
 
 ``raw_backend_fs`` provides an isolated filesystem location. ``backend_fs``
 initializes a complete store there for tests that need one. Tests creating their
@@ -22,25 +22,10 @@ from artisan.utils.path import uri_join, uri_parent
 type Backend = tuple[AbstractFileSystem, StorageConfig, str]
 
 
-@pytest.fixture(
-    params=[
-        pytest.param("local"),
-        pytest.param("s3", marks=pytest.mark.s3),
-    ]
-)
-def raw_backend_fs(request: pytest.FixtureRequest, tmp_path: Path) -> Backend:
-    """Provide an isolated backend location without creating a store.
-
-    The S3 parameter is explicitly marked because lazy fixture resolution is
-    invisible to the fixture-closure marker hook. Unit selection therefore
-    collects only the local parameter and never starts MinIO.
-    """
-    result: Backend
-    if request.param == "local":
-        result = LocalFileSystem(), StorageConfig(), str(tmp_path)
-    else:
-        result = request.getfixturevalue("s3_fs")
-    return result
+@pytest.fixture
+def raw_backend_fs(tmp_path: Path) -> Backend:
+    """Provide an isolated local backend location without creating a store."""
+    return LocalFileSystem(), StorageConfig(), str(tmp_path)
 
 
 @pytest.fixture

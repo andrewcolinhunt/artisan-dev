@@ -18,12 +18,13 @@ from fsspec.implementations.local import LocalFileSystem
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.composites.base.compiler import compile_definition
 from artisan.errors import ArtisanError
-from artisan.execution.admitted_worker import execute_admitted_assignment
+from artisan.execution.admitted_worker import execute_staged_assignment
 from artisan.execution.assignment import Assignment, PreparedAssignmentSoftware
 from artisan.execution.assignment_reply import AssignmentReply
 from artisan.execution.assignment_transport import (
     AdmittedAssignment,
     AssignmentDispatch,
+    WorkerExecutionContext,
 )
 from artisan.execution.composition import ExecuteAdapter
 from artisan.execution.compute.local import LocalExecuteRouter
@@ -40,7 +41,6 @@ from artisan.orchestration.engine.pipeline_submission import (
     freeze_submission,
 )
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
-from artisan.orchestration.pipeline_manager import PipelineRunner
 from artisan.orchestration.replay import replay_execution
 from artisan.orchestration.retained_replay import (
     RetainedReplayPreparation,
@@ -83,11 +83,9 @@ from artisan.storage.io.retained_store import create_retained_store
 from artisan.utils.hashing import compute_content_digest
 
 
-@pytest.fixture(params=["local", pytest.param("s3", marks=pytest.mark.s3)])
-def backend_fs(request: pytest.FixtureRequest, tmp_path: Path) -> Backend:
-    if request.param == "local":
-        return LocalFileSystem(), StorageConfig(), str(tmp_path)
-    return request.getfixturevalue("s3_fs")
+@pytest.fixture
+def backend_fs(tmp_path: Path) -> Backend:
+    return LocalFileSystem(), StorageConfig(), str(tmp_path)
 
 
 class _RuntimeCheckedFile(OperationDefinition):
@@ -194,10 +192,10 @@ class _WorkerRunner(NativeRunner):
         self, assignment: AdmittedAssignment, dispatch: AssignmentDispatch
     ) -> SealedDelivery:
         try:
-            return execute_admitted_assignment(
+            return execute_staged_assignment(
                 assignment,
                 cast(PreparedAssignmentSoftware, self.software),
-                dispatch,
+                WorkerExecutionContext.from_dispatch(assignment, dispatch),
                 working_root=dispatch.working_root,
             )
         except AssignmentExecutionError as error:
@@ -238,10 +236,9 @@ def _failed_source(
         output_types_json='{"metrics":"metric"}',
     )
     dispatch = AssignmentDispatch(
-        committer.delta_root,
-        committer.files_root,
-        f"{root}/staging",
-        storage,
+        Path(committer.delta_root) / "_artisan" / "admissions",
+        Path(committer.files_root),
+        Path(root) / "staging",
         scratch / "worker",
         runtime_env={"REPLAY_TOKEN": "original-private-value"},
     )
@@ -600,10 +597,10 @@ def test_public_replay_keeps_frozen_inputs_and_reports_persisted_coverage(
         files_root=committer.files_root,
         storage=backend_fs[1],
         operation=_RuntimeCheckedFile,
-        step_runner=cast(PipelineRunner, _WorkerRunner(committer)),
+        step_runner=_WorkerRunner(committer),
         runtime_replacements={"REPLAY_TOKEN": "replacement-value"},
         working_root=tmp_path / "diagnostics",
-        staging_root=first.dispatch.staging_root,
+        staging_root=str(first.dispatch.staging_root),
     )
     assert result.step_result.status == StepStatus.SUCCEEDED
     assert result.execution_run_id is not None

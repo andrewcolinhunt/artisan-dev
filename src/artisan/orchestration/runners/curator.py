@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from artisan.execution.assignment_transport import AssignmentDispatch
+from artisan.execution.assignment_transport import CuratorDispatch
 from artisan.execution.recording.parquet_writer import StagingResult
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.orchestration.runners.assignment import AssignmentSoftware
@@ -57,6 +57,7 @@ class CuratorLaunchError(RuntimeError):
         self.worker_owners = tuple(worker_owners)
 
 
+@runtime_checkable
 class CuratorRunner(Protocol):
     """Resolve installed software and execute a complete curator stream once.
 
@@ -81,5 +82,5 @@ class CuratorRunner(Protocol):
         curator: AdmittedCurator,
         *,
         software: AssignmentSoftware,
-        dispatch: AssignmentDispatch,
+        dispatch: CuratorDispatch,
     ) -> CuratorHandle: ...

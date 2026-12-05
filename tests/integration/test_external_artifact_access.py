@@ -18,10 +18,11 @@ from pydantic import BaseModel, Field
 from artisan.composites import CompositeContext
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.composites.base.composite_definition import CompositeDefinition
-from artisan.execution.admitted_worker import execute_admitted_assignment
+from artisan.execution.admitted_worker import execute_staged_assignment
 from artisan.execution.assignment_transport import (
     AdmittedAssignment,
     AssignmentDispatch,
+    WorkerExecutionContext,
 )
 from artisan.execution.external_access import freeze_external_files
 from artisan.operations.base.operation_definition import OperationDefinition
@@ -123,10 +124,10 @@ class _ExternalRunner(_SerialNativePipelineRunner):
         self, assignment: AdmittedAssignment, dispatch: AssignmentDispatch
     ) -> SealedDelivery:
         with self._science_lock:
-            return execute_admitted_assignment(
+            return execute_staged_assignment(
                 assignment,
                 self._software(dispatch.application_modules),
-                dispatch,
+                WorkerExecutionContext.from_dispatch(assignment, dispatch),
                 working_root=Path(dispatch.working_root),
             )
 

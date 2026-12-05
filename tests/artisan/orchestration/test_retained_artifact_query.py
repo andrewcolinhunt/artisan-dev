@@ -11,7 +11,6 @@ from deltalake.exceptions import TableNotFoundError
 from fixtures.candidate_outputs import external_case, prepare_scientific
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
 from fixtures.retained_curators import admit_curator
-from fixtures.retained_readers import Backend
 from fixtures.retained_results import (
     RetainedCase,
     _derive,
@@ -410,14 +409,3 @@ def test_metadata_rejects_changed_exact_evidence(
     ).write_delta(path, mode="overwrite", storage_options=committer.storage_options)
     with pytest.raises((StoreIntegrityError, PersistenceIntegrityError)):
         _query(committer)
-
-
-def test_metadata_external_boundary_on_s3(s3_fs: Backend, tmp_path: Path) -> None:
-    fs, storage, root = s3_fs
-    committer = create_retained_store(
-        f"{root}/candidate",
-        f"{root}/files",
-        fs=fs,
-        storage_options=storage.delta_storage_options(),
-    )
-    _unavailable_payload(committer, tmp_path, "bytes")

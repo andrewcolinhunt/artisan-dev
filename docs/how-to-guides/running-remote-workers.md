@@ -44,7 +44,7 @@ adapter in that environment.
 For an Apple Silicon Mac controller, prepare the Modal worker image on
 Linux x86-64. Give the controller the same locked worker project, local source files
 referenced by that lock, prepared Modal image binding in the runner cache,
-and access to the deployment and shared store. Image lookup verifies the
+and access to the deployment. Image lookup verifies the
 lock for the Linux worker platform. Keep the controller running until it has
 collected the results.
 
@@ -64,12 +64,12 @@ Pass the configured runner to `pipeline.run(..., step_runner=runner)` or to
 composites use the same submission interface. No Modal fields belong on the
 operation and no execute-only HTTP endpoint is required.
 
-Remote workers need explicit shared storage for staged results and accepted
-external files. The Modal provider uses an S3-compatible shared store; supply
-its roots and storage configuration to the pipeline. Do not pass local controller
-paths as remote storage or embed credentials in operation parameters. Provider
-credentials and mounted datasets are runtime configuration, not dependencies in
-the Pixi project.
+The controller owns pipeline state, staging, and accepted results on the local
+filesystem. The Modal runner transfers each unit's frozen inputs and staged
+outputs through an ephemeral Modal volume without requiring object storage or
+S3 credentials. Provider credentials and read-only mounted datasets are runtime
+configuration, not dependencies in the Pixi project. Do not embed credentials
+in operation parameters.
 
 For Slurm, configure the matching scheduler runner from `artisan-submitit`.
 The runner owns partition selection, allocations, and node launch. The site's
@@ -84,10 +84,10 @@ different tool environments without submitting another remote worker for each
 child. `batch_strategy.units_per_worker` groups compatible units into an ordered
 worker assignment. Each unit retains its own persistence and cache result.
 
-The Modal runner can deliver a completed unit while later units in the pack
-are still running. The controller can accept that unit's verified result then.
-If the final Modal response is lost, the controller can recover unit replies
-verified against the original dispatch through shared storage.
+The Modal runner runs one remote function call per unit in order, downloading,
+verifying, and publishing each completed unit to the local store before
+starting the next unit in the group. Modal reuses warm containers across
+sequential units automatically.
 Publishing the step's outputs also requires worker closure. If closure
 remains unresolved, the step fails and exposes no outputs. Previously accepted
 results retain their acceptance records.

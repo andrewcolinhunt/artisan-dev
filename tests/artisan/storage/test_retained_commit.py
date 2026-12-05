@@ -343,10 +343,11 @@ def test_selected_producer_uses_fresh_controls_with_stale_directory_listing(
     worker = open_committer(writer.delta_root, fs, storage)
     pattern = f"{worker.delta_root}/_artisan/retained-commits/*/plan.json"
     cached_paths = fs.glob(pattern)
-    original_glob = fs.glob
+    fs_type = type(fs)
+    original_glob = fs_type.glob
 
-    def stale_glob(path: str, **kwargs: object) -> list[str]:
-        return cached_paths if path == pattern else original_glob(path, **kwargs)
+    def stale_glob(self: object, path: str, **kwargs: object) -> list[str]:
+        return cached_paths if path == pattern else original_glob(self, path, **kwargs)
 
     with worker._read_snapshot() as old_read:
         case, second = admit_case(
@@ -359,7 +360,7 @@ def test_selected_producer_uses_fresh_controls_with_stale_directory_listing(
             seal_digest=second.seal_digest,
             address=occurrence.address,
         )
-        monkeypatch.setattr(fs, "glob", stale_glob)
+        monkeypatch.setattr(fs_type, "glob", stale_glob)
         with pytest.raises(StoreIntegrityError, match="no unique completed"):
             worker._verify_producer(producer, occurrence, _read=old_read)
         worker._verify_producer(producer, occurrence)

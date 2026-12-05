@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from artisan.execution.assignment_transport import AssignmentDispatch
+from artisan.execution.assignment_transport import CuratorDispatch
 from artisan.execution.curator_worker import AdmittedCurator
 from artisan.operations.curator import Filter
 from artisan.operations.examples import DataGeneratorWithMetrics
@@ -41,7 +41,7 @@ def test_filter_closes_local_worker_owner(
         curator: AdmittedCurator,
         *,
         software: AssignmentSoftware,
-        dispatch: AssignmentDispatch,
+        dispatch: CuratorDispatch,
     ) -> CuratorHandle:
         handle = launch(runner, curator, software=software, dispatch=dispatch)
         handles.append(handle)

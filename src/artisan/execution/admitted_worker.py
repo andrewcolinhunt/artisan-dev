@@ -1,4 +1,4 @@
-"""Execute exact persisted admissions without transporting controller temporary files."""
+"""Execute locally staged admissions without touching the pipeline Delta store."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from tempfile import mkdtemp
 
 from fsspec.implementations.local import LocalFileSystem
 
-from artisan.errors import StoreIntegrityError
 from artisan.execution.admission_localization import localize_admission
 from artisan.execution.application_bootstrap import bootstrap_worker_applications
 from artisan.execution.assignment import (
@@ -18,128 +17,79 @@ from artisan.execution.assignment import (
 )
 from artisan.execution.assignment_transport import (
     AdmittedAssignment,
-    AssignmentDispatch,
+    WorkerExecutionContext,
 )
 from artisan.execution.composition import PlanExecution
-from artisan.execution.exceptions import AssignmentExecutionError
-from artisan.execution.recording.delivery_diagnostics import (
-    publish_delivery_diagnostics,
-)
-from artisan.execution.recording.retained_replay import record_replay_configuration
 from artisan.execution.worker_directory import resolve_worker_directory
+from artisan.execution.worker_reply import record_worker_diagnostics
 from artisan.schemas.execution.assignment import SealedDelivery, SuccessfulDelivery
-from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
-from artisan.storage.io.admission import capture_admission
-from artisan.storage.io.assignment_journal import AssignmentJournal
-from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.schemas.execution.storage_config import StorageConfig
+from artisan.storage.io.admission import load_staged_admission
 from artisan.storage.io.retained_seal import stage_retained_result
 from artisan.utils.command_supervisor import CommandOwnershipError
 
 
-def execute_admitted_assignment(
+def execute_staged_assignment(
     admitted: AdmittedAssignment,
     software: PreparedAssignmentSoftware,
-    dispatch: AssignmentDispatch,
+    context: WorkerExecutionContext,
     *,
     working_root: Path | None = None,
 ) -> SealedDelivery:
-    """Verify the unit inputs, run it, and return a receipt for controller acceptance.
+    """Verify locally staged inputs, run science, and return a staged receipt.
 
-    Keep its working directory if worker closure is unknown.
+    Reads only the local admission directory and managed carriers, writes only
+    to local scratch and output staging, and records delivery diagnostics in
+    the active worker reply slot. Preserves input scratch when command closure
+    is unknown or working preservation is enabled.
     """
     working_root = resolve_worker_directory(
-        working_root, preserve_working=dispatch.preserve_working
+        working_root, preserve_working=context.preserve_working
     )
     verify_assignment(admitted, software)
     bootstrap_worker_applications(
-        dispatch.application_modules,
+        context.application_modules,
         qualified_modules=software.application_modules,
-        compatibility=software.compatibility if dispatch.application_modules else None,
+        compatibility=software.compatibility if context.application_modules else None,
     )
-    fs = dispatch.storage.filesystem()
-    journal = AssignmentJournal(
-        dispatch.delta_root,
-        fs=fs,
-        storage_options=dispatch.storage.delta_storage_options(),
-    )
-    state = journal.state(admitted.attempt.assignment)
-    if (
-        state is None
-        or state.attempt != admitted.attempt
-        or state.admission_digest != admitted.admission.record_digest
-        or state.cancelled
-        or state.winner is not None
-        or state.reuse is not None
-    ):
-        msg = "Worker entry requires the exact active persisted admission"
-        raise StoreIntegrityError(msg)
-    committer = RetainedCommitter(
-        dispatch.delta_root,
-        dispatch.files_root,
-        journal,
-        fs=fs,
-        storage_options=dispatch.storage.delta_storage_options(),
-    )
+    local_fs = LocalFileSystem()
 
     def seal(successful: SuccessfulDelivery, result: PlanExecution) -> SealedDelivery:
         return stage_retained_result(
-            dispatch.staging_root,
+            str(context.output_staging_root),
             successful,
             result.projection,
             result.retained_artifacts,
-            fs=fs,
-            artifact_fs=LocalFileSystem(),
+            fs=local_fs,
+            artifact_fs=local_fs,
         )
-
-    def record_diagnostics(diagnostic: DeliveryDiagnostics) -> None:
-        publish_delivery_diagnostics(diagnostic, delta_root=dispatch.delta_root, fs=fs)
 
     working_root.mkdir(parents=True, exist_ok=True)
     temporary = Path(mkdtemp(prefix="admitted-inputs-", dir=working_root))
-    preserve_inputs = dispatch.preserve_working
+    preserve_inputs = context.preserve_working
     try:
-        with capture_admission(
+        with load_staged_admission(
             admitted.admission,
-            delta_root=dispatch.delta_root,
-            files_root=dispatch.files_root,
-            fs=fs,
-            verify_producer=committer._verify_producer,
+            admission_dir=context.admission_dir,
+            carriers_root=context.carriers_root,
         ) as captured:
             assignment = localize_admission(
                 admitted,
                 captured,
-                files_root=dispatch.files_root,
+                files_root=str(context.carriers_root),
                 directory=temporary / "carriers",
-                fs=fs,
+                fs=local_fs,
             )
-        receipt = execute_assignment(
+        return execute_assignment(
             assignment,
             software,
             seal,
             working_root=working_root,
-            runtime_env=dispatch.runtime_env,
-            preserve_working=dispatch.preserve_working,
-            diagnostic_sink=record_diagnostics,
-            diagnostic_storage=dispatch.storage,
+            runtime_env=context.runtime_env,
+            preserve_working=context.preserve_working,
+            diagnostic_sink=record_worker_diagnostics,
+            diagnostic_storage=StorageConfig(),
         )
-        record_replay_configuration(
-            receipt,
-            dispatch.runtime_env,
-            admission=admitted.admission,
-            delta_root=dispatch.delta_root,
-            fs=fs,
-        )
-        return receipt
-    except AssignmentExecutionError as error:
-        if error.delivery is not None:
-            record_replay_configuration(
-                error.delivery,
-                dispatch.runtime_env,
-                admission=admitted.admission,
-                delta_root=dispatch.delta_root,
-                fs=fs,
-            )
-        raise
     except CommandOwnershipError:
         preserve_inputs = True
         raise

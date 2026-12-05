@@ -153,8 +153,8 @@ import json
 from pathlib import Path
 from artisan.registry import bootstrap_applications
 from artisan.composites.base.compiler import compile_definition
-from artisan.execution.admitted_worker import execute_admitted_assignment
-from artisan.execution.assignment_transport import AdmittedAssignment, AssignmentDispatch
+from artisan.execution.admitted_worker import execute_staged_assignment
+from artisan.execution.assignment_transport import AdmittedAssignment, CuratorDispatch, WorkerExecutionContext
 from artisan.execution.curator_worker import AdmittedCurator, execute_admitted_curator
 from artisan.execution.environments.observed_sources import observed_editable_sources
 from artisan.execution.lineage.graph import OccurrenceGraph
@@ -186,11 +186,13 @@ boundary = graph.project({}, {})
 attempt = AssignmentAttempt(assignment=AssignmentIdentity(step_run_id="a" * 32, unit_index=0), attempt=0, generation=0, recipe_digest=plan.recipe.digest, software_digest=software.software_digest, software_cacheable=False, input_context_digest=boundary.input_context_digest)
 reference = publish_admission(attempt, plan.recipe, boundary, {address: graph.nodes[address].artifact for address in boundary.boundary_addresses()}, step_number=0, delta_root=committer.delta_root, files_root=committer.files_root, fs=committer.fs)
 committer.journal.admit(attempt, admission_digest=reference.record_digest)
-dispatch = AssignmentDispatch(committer.delta_root, committer.files_root, str(root / "staging"), StorageConfig(), root / "worker", application_modules=("bootstrap_application",))
+dispatch = CuratorDispatch(committer.delta_root, committer.files_root, str(root / "staging"), StorageConfig(), root / "worker", application_modules=("bootstrap_application",))
 admitted = AdmittedAssignment(plan, reference)
-function = execute_admitted_assignment
+context = WorkerExecutionContext.from_dispatch(admitted, dispatch.for_assignments())
+function = execute_staged_assignment
+call_arg = context
 if kind == "curator":
-    receipt = execute_admitted_assignment(admitted, software, dispatch, working_root=dispatch.working_root)
+    receipt = execute_staged_assignment(admitted, software, context, working_root=dispatch.working_root)
     committer.accept(receipt)
     result = RetainedReader(committer).read(receipt)
     coordinator, admission, reference = admit_curator(committer, Merge(), {"notes": result.output("notes")}, step_run_id="b" * 32, software_digest=software.software_digest, software_cacheable=False)
@@ -198,7 +200,8 @@ if kind == "curator":
     dispatch = replace(dispatch, staging_root=coordinator.staging.staging_dir)
     admitted = AdmittedCurator(Merge(), reference)
     function = execute_admitted_curator
-call = serialize_worker_call(function, compatibility=compatibility, args=(admitted, software, dispatch), kwargs={"working_root": dispatch.working_root}, application_modules=dispatch.application_modules)
+    call_arg = dispatch
+call = serialize_worker_call(function, compatibility=compatibility, args=(admitted, software, call_arg), kwargs={"working_root": dispatch.working_root}, application_modules=dispatch.application_modules)
 (root / "header.json").write_text(call.header.model_dump_json())
 (root / "payload.bin").write_bytes(call.payload)
 """

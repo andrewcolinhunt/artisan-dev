@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from artisan.execution.assignment_transport import AssignmentDispatch
+from artisan.execution.assignment_transport import CuratorDispatch
 from artisan.execution.worker_requirements import observed_definition_sources
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.operations.curator.ingest_csv import IngestCSV
@@ -73,7 +73,7 @@ def _run_step(
     *,
     committer: RetainedCommitter,
     runner: LocalRunner,
-    dispatch: AssignmentDispatch,
+    dispatch: CuratorDispatch,
     pool: ThreadPoolExecutor,
     expected: StepStatus = StepStatus.SUCCEEDED,
 ) -> tuple[AcceptedCuratorResult, dict[str, object]]:
@@ -138,7 +138,7 @@ def run() -> dict[str, object]:
         fs = storage.filesystem()
         committer = create_retained_store(delta_root, files_root, fs=fs)
         runner = LocalRunner(cache_root=root / "no-install-cache")
-        dispatch = AssignmentDispatch(
+        dispatch = CuratorDispatch(
             delta_root,
             files_root,
             str(root / "staging"),

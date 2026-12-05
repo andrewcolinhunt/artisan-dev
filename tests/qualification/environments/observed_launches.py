@@ -11,6 +11,7 @@ from artisan.orchestration.runner_api import (
     AssignmentDispatch,
     AssignmentHandle,
     AssignmentSoftware,
+    CuratorDispatch,
     CuratorHandle,
     LocalRunner,
 )
@@ -27,7 +28,9 @@ class ObservedLaunches:
         self.environment = environment or {}
         self.packs: list[tuple[AssignmentHandle | CuratorHandle, ...]] = []
 
-    def _dispatch(self, dispatch: AssignmentDispatch) -> AssignmentDispatch:
+    def _dispatch[DispatchT: (AssignmentDispatch, CuratorDispatch)](
+        self, dispatch: DispatchT
+    ) -> DispatchT:
         return replace(
             dispatch, runtime_env={**dispatch.runtime_env, **self.environment}
         )
@@ -50,7 +53,7 @@ class ObservedLaunches:
         curator: AdmittedCurator,
         *,
         software: AssignmentSoftware,
-        dispatch: AssignmentDispatch,
+        dispatch: CuratorDispatch,
     ) -> CuratorHandle:
         handle = self.runner.launch_curator(
             curator, software=software, dispatch=self._dispatch(dispatch)

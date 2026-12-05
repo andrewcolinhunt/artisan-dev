@@ -19,6 +19,7 @@ from artisan.execution.local_call import InertWorkerCall
 from artisan.execution.unit_command_gate import UnitCommandGate
 from artisan.execution.worker_directory import worker_directory_scope
 from artisan.execution.worker_reply import execute_call_directory, parse_reply_context
+from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.utils._command_supervisor import CLEANUP_SECONDS
 from artisan.utils.command_supervisor import (
@@ -127,6 +128,7 @@ class InertCallResult(BaseModel):
     error: str | None = Field(default=None, min_length=1, max_length=512)
     retained_working: bool = Field(strict=True)
     cancelled: bool = Field(default=False, strict=True)
+    diagnostics: DeliveryDiagnostics | None = None
 
     @model_validator(mode="after")
     def _outcome(self) -> Self:
@@ -134,6 +136,9 @@ class InertCallResult(BaseModel):
             if self.reply is not None or not self.error or self.cancelled:
                 message = "Unknown ownership requires an error and no usable reply"
                 raise ValueError(message)
+        elif self.diagnostics is not None:
+            message = "Closed inert calls carry diagnostics inside their typed reply"
+            raise ValueError(message)
         elif self.cancelled and (self.reply is not None or self.error != _CANCELLED):
             message = (
                 "Confirmed cancellation requires no reply and its fixed diagnostic"
@@ -176,6 +181,7 @@ def execute_inert_call(
     reply: bytes | None = None
     error: BaseException | None = None
     unknown = False
+    ownership_diagnostics: DeliveryDiagnostics | None = None
     try:
         if control._start():
             working_root.mkdir(parents=True, exist_ok=True)
@@ -191,7 +197,9 @@ def execute_inert_call(
                     if not control._cancelled():
                         reply = execute_call_directory(transport, attachment=gate)
             if reply is not None:
-                unknown = _reply_unknown(reply, call.reply_context)
+                unknown, ownership_diagnostics = _reply_unknown(
+                    reply, call.reply_context
+                )
     except BaseException as failure:
         error = failure
         unknown = isinstance(failure, CommandOwnershipError)
@@ -238,6 +246,7 @@ def execute_inert_call(
             ownership=OwnershipState.UNKNOWN,
             error=_UNKNOWN,
             retained_working=retained,
+            diagnostics=ownership_diagnostics,
         )
     return InertCallResult(
         entry_id=entry_id,
@@ -278,16 +287,20 @@ def _remove_transport(directory: Path, *, preserve_working: bool) -> None:
         shutil.rmtree(directory)
 
 
-def _reply_unknown(reply: bytes, encoded_context: bytes) -> bool:
+def _reply_unknown(
+    reply: bytes, encoded_context: bytes
+) -> tuple[bool, DeliveryDiagnostics | None]:
     context = parse_reply_context(encoded_context)
     if isinstance(context, AssignmentReplyContext):
         assignment = AssignmentReply.model_validate_json(reply)
         if assignment.attempt != context.attempt:
             message = "Worker reply belongs to a different admitted assignment"
             raise ValueError(message)
-        return assignment.kind == "ownership"
+        if assignment.kind == "ownership":
+            return True, assignment.diagnostics
+        return False, None
     curator = CuratorReply.model_validate_json(reply)
     if curator.admission != context.admission:
         message = "Worker reply belongs to a different admitted curator"
         raise ValueError(message)
-    return curator.kind == "ownership"
+    return curator.kind == "ownership", None
