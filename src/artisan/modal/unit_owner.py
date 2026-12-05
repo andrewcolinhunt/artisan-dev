@@ -24,7 +24,7 @@ from artisan.modal import transport
 from artisan.modal.diagnostics import CallObservation, CallPhase, redacted_message
 from artisan.modal.software import ModalSoftware
 from artisan.modal.submission import prepare_call, sensitive_values
-from artisan.modal.unit_worker import ModalUnitCall
+from artisan.modal.unit_worker import ModalUnitCall, ModalUnitResult
 from artisan.orchestration.runner_api import (
     AdmittedAssignment,
     AssignmentDispatch,
@@ -59,6 +59,7 @@ _CLEANUP_SECONDS = 5.0
 _DOWNLOAD_ATTEMPTS = 3
 _DOWNLOAD_BACKOFF_SECONDS = 0.1
 _CALL_ID_PATTERN = re.compile(r"^fc-[A-Za-z0-9]+$")
+_TASK_ID_PATTERN = re.compile(r"^ta-[A-Za-z0-9]+$")
 
 
 class ModalFunctionCall(Protocol):
@@ -158,6 +159,7 @@ class ModalUnitOwner:
         self._lock = threading.RLock()
         self._observations: list[CallObservation] = []
         self._call_id: str | None = None
+        self._task_id: str | None = None
         self._diagnostic_write_error: str | None = None
         self._future: Future[SealedDelivery] = Future()
         self._diagnostics: DeliveryDiagnostics | None = None
@@ -216,6 +218,15 @@ class ModalUnitOwner:
             with self._lock:
                 self._call_id = call_id
 
+    def _set_task_id(self, task_id: str | None) -> None:
+        if (
+            isinstance(task_id, str)
+            and len(task_id) <= 128
+            and _TASK_ID_PATTERN.fullmatch(task_id)
+        ):
+            with self._lock:
+                self._task_id = task_id
+
     def _observe(
         self,
         phase: CallPhase,
@@ -245,6 +256,7 @@ class ModalUnitOwner:
                 phase=phase,
                 elapsed_seconds=time.monotonic() - self._started,
                 call_id=self._call_id,
+                task_id=self._task_id,
                 error_type=(
                     redacted_message(type(error).__name__, self._sensitive_values)[:128]
                     if error is not None
@@ -737,7 +749,9 @@ class ModalGroupOwner:
             if not isinstance(received, bytes):
                 msg = "Modal worker returned a non-bytes exchange"
                 raise TypeError(msg)
-            outcome = InertCallResult.model_validate_json(received)
+            unit_result = ModalUnitResult.model_validate_json(received)
+            outcome = unit_result.outcome
+            unit._set_task_id(unit_result.task_id)
             unit._observe("core_result", outcome=outcome)
             with self._lock:
                 self._active_call = None
