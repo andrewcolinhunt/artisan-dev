@@ -6,6 +6,7 @@ import hashlib
 import os
 import platform
 import subprocess
+import threading
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -26,6 +27,31 @@ from artisan.execution.environments.observed_worker import (
 from artisan.schemas.execution.gpu import NativeGPUAllocation
 from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
 from artisan.schemas.execution.worker_transport import RuntimeCompatibility
+
+_REAL_CHECK_OUTPUT = subprocess.check_output
+_LAUNCHER_CACHE_LOCK = threading.Lock()
+_LAUNCHER_CACHE: dict[
+    tuple[
+        str,
+        tuple[int, int, int, int, int, int],
+        str,
+        tuple[int, int, int, int, int, int],
+    ],
+    LocalLauncherIdentity,
+] = {}
+_MAX_LAUNCHER_CACHE = 128
+
+
+def _launcher_stat(path: Path) -> tuple[int, int, int, int, int, int]:
+    info = path.stat()
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+        info.st_size,
+        info.st_mode,
+    )
 
 
 @dataclass(frozen=True)
@@ -51,15 +77,36 @@ class LocalLauncherIdentity:
             ):
                 msg = "Local launchers must be explicit executable paths"
                 raise ValueError(msg)
+        use_cache = subprocess.check_output is _REAL_CHECK_OUTPUT
+        cache_key = None
+        if use_cache:
+            resolved_pixi = pixi.resolve()
+            resolved_env = system_env.resolve()
+            cache_key = (
+                str(resolved_pixi),
+                _launcher_stat(resolved_pixi),
+                str(resolved_env),
+                _launcher_stat(resolved_env),
+            )
+            with _LAUNCHER_CACHE_LOCK:
+                cached = _LAUNCHER_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
         version = subprocess.check_output(
             [str(pixi), "--version"], text=True, timeout=5
         ).strip()
         if version != "pixi 0.83.0":
             msg = "Prepared local launch requires qualified Pixi 0.83.0"
             raise ValueError(msg)
-        return cls(
+        identity = cls(
             version, _file_digest(pixi), _file_digest(system_env), platform.libc_ver()
         )
+        if cache_key is not None:
+            with _LAUNCHER_CACHE_LOCK:
+                if len(_LAUNCHER_CACHE) >= _MAX_LAUNCHER_CACHE:
+                    _LAUNCHER_CACHE.clear()
+                _LAUNCHER_CACHE[cache_key] = identity
+        return identity
 
     def descriptor(self) -> dict[str, object]:
         """Describe only measured launcher identity, without physical locators."""

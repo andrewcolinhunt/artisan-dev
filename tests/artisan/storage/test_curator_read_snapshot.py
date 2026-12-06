@@ -11,13 +11,20 @@ from fixtures.retained_acceptance import open_committer
 from fixtures.retained_curators import admit_curator
 from fixtures.retained_readers import Backend
 
-from artisan.errors import StoreIntegrityError
+from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
+from artisan.orchestration.engine.curator_inputs import prepare_curator_inputs
+from artisan.orchestration.engine.retained_curator import CuratorResults
+from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
+from artisan.schemas.orchestration.step_start_record import StepStartRecord
+from artisan.schemas.provenance.projection import AcceptedCuratorOccurrence
 from artisan.storage.cache.curator_lookup import lookup_curator
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
+from artisan.storage.core.retained_reader import AcceptedArtifact
 from artisan.storage.io import retained_read
+from artisan.storage.io.curator_admission import publish_curator_admission
 from artisan.storage.io.curator_control import CandidatePlan
 from artisan.storage.io.curator_plan import CuratorPlan, read_curator_plan
 from artisan.storage.io.delta_files import DeltaSnapshot
@@ -228,3 +235,97 @@ def test_curator_view_private_proof_requires_the_same_store_binding(
             capture_curator_view(other, _read=read)
         with pytest.raises(StoreIntegrityError, match="another store binding"):
             CuratorView(other, captured, _read=read)
+
+
+def test_prepare_and_publish_curator_admission_share_one_control_proof(
+    raw_backend_fs: Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    committer, plan = _completed(raw_backend_fs)
+    reader = CuratorReader(committer)
+    completed = reader.read_result(plan.step_run_id, plan.plan_digest)
+    address, artifact = next(iter(completed.artifacts.items()))
+    accepted = AcceptedArtifact(
+        reference=AcceptedCuratorOccurrence(
+            step_run_id=plan.step_run_id,
+            plan_digest=plan.plan_digest,
+            address=address,
+        ),
+        artifact=artifact,
+    )
+    from artisan.operations.curator import Merge
+
+    operation = Merge()
+    record = StepStartRecord(
+        step_run_id="c" * 32,
+        step_number=9,
+        step_name=operation.name,
+        operation_class=f"{type(operation).__module__}.{type(operation).__qualname__}",
+        params_json="{}",
+        input_refs_json="{}",
+        compute_backend="local",
+        compute_options_json="{}",
+        output_roles_json='["merged"]',
+        output_types_json='{"merged": "any"}',
+    )
+    proofs = 0
+    control_proof = committer._control_proof
+
+    def count_proof() -> RetainedControlProof:
+        nonlocal proofs
+        proofs += 1
+        return control_proof()
+
+    monkeypatch.setattr(committer, "_control_proof", count_proof)
+    admission = prepare_curator_inputs(
+        operation,
+        record,
+        {"streams": (accepted,)},
+        software_digest=STAMPS["software_digest"],
+        software_cacheable=True,
+        committer=committer,
+    )
+    assert proofs == 1
+
+    proofs = 0
+    publish_curator_admission(admission, committer)
+    assert proofs == 1
+
+
+def test_curator_admit_rejects_conflicting_pending_record_without_extra_create_attempt(
+    raw_backend_fs: Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    committer, _ = _completed(raw_backend_fs)
+    operation = DynamicCurator()
+    tracker = RetainedStepTracker(committer, "synthetic-pipeline")
+    coordinator = CuratorResults(tracker, f"{committer.delta_root}/curator-staging")
+    record = StepStartRecord(
+        step_run_id="d" * 32,
+        step_number=10,
+        step_name=operation.name,
+        operation_class=f"{type(operation).__module__}.{type(operation).__qualname__}",
+        params_json="{}",
+        input_refs_json="{}",
+        compute_backend="local",
+        compute_options_json='{"dynamic_output_roles": true}',
+        output_roles_json="[]",
+        output_types_json="{}",
+    )
+    tracker.create_attempt(record)
+    conflicting = record.model_copy(update={"step_name": "different_name"})
+    admission = prepare_curator_inputs(
+        operation,
+        conflicting,
+        {},
+        software_digest=STAMPS["software_digest"],
+        software_cacheable=True,
+        committer=committer,
+    )
+    monkeypatch.setattr(
+        tracker,
+        "create_attempt",
+        lambda *_args, **_kwargs: pytest.fail(
+            "admit should validate pending history without calling create_attempt"
+        ),
+    )
+    with pytest.raises(PersistenceIntegrityError, match="Conflicting create_attempt"):
+        coordinator.admit(admission)
