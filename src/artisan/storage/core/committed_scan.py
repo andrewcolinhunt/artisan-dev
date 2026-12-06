@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import tempfile
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -299,6 +299,36 @@ def _require_key_owner(
         raise StoreIntegrityError(msg)
 
 
+_SMALL_EFFECT_MAX_ROWS = 256
+_SMALL_EFFECT_MAX_BYTES = 1_048_576
+
+
+def _try_verify_small_effect(
+    plan: LogicalEffect,
+    table_path: str,
+    table: TableEffect,
+    snapshot: DeltaSnapshot,
+    eligible: Mapping[str, set[int]],
+    schema: dict[str, Any],
+) -> bool:
+    columns = list(schema)
+    frames: list[pl.DataFrame] = []
+    decoded_bytes = 0
+    for frame in snapshot.iter_frames(columns=columns, rows_by_file=dict(eligible)):
+        decoded_bytes += int(frame.estimated_size())
+        if decoded_bytes > _SMALL_EFFECT_MAX_BYTES:
+            return False
+        frames.append(frame)
+    effect_frame = pl.concat(frames) if frames else pl.DataFrame(schema=schema)
+    if (
+        canonical_table_plan_key(plan.logical_commit_id, table_path, effect_frame)
+        != table.table_plan_key
+    ):
+        msg = f"Complete commit {plan.logical_commit_id} has conflicting {table_path} rows"
+        raise StoreIntegrityError(msg)
+    return True
+
+
 def verify_snapshot_effect(
     plan: LogicalEffect,
     table_path: str,
@@ -327,6 +357,19 @@ def verify_snapshot_effect(
         for name, dtype in snapshot.schema.items()
         if name != "logical_commit_id"
     }
+    foreign = {
+        filename: positions
+        for filename, matched in selection.matched.items()
+        if (positions := matched - selection.eligible.get(filename, set()))
+    }
+    if (
+        not foreign
+        and table.row_count <= _SMALL_EFFECT_MAX_ROWS
+        and _try_verify_small_effect(
+            plan, table_path, table, snapshot, selection.eligible, schema
+        )
+    ):
+        return
     with tempfile.TemporaryDirectory(prefix="artisan-verify-") as scratch:
         path = os.path.join(scratch, "effect.parquet")
         rows = (
@@ -339,10 +382,6 @@ def verify_snapshot_effect(
         if effect.canonical_key(plan.logical_commit_id) != table.table_plan_key:
             msg = f"Complete commit {plan.logical_commit_id} has conflicting {table_path} rows"
             raise StoreIntegrityError(msg)
-        foreign = {
-            filename: positions - selection.eligible.get(filename, set())
-            for filename, positions in selection.matched.items()
-        }
         for frame in snapshot.iter_frames(rows_by_file=foreign):
             for row in frame.iter_rows(named=True):
                 key = tuple(row[name] for name in table.natural_key)
