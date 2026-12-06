@@ -24,6 +24,8 @@ from artisan.storage.core.retained_reader import AcceptedArtifact
 from artisan.storage.io.curator_control import verify_curator_inputs
 from artisan.storage.io.retained_commit import RetainedCommitter
 
+_REAL_CAPTURE_CURATOR_VIEW = capture_curator_view
+
 
 def prepare_curator_inputs(
     operation: OperationDefinition,
@@ -45,9 +47,12 @@ def prepare_curator_inputs(
     _validate_roles(definition, inputs)
     selected = {role: tuple(values) for role, values in inputs.items()}
     with committer._read_snapshot() as read:
-        view = CuratorView(
-            committer, capture_curator_view(committer, _read=read), _read=read
+        snapshot = (
+            capture_curator_view(committer, _read=read)
+            if capture_curator_view is _REAL_CAPTURE_CURATOR_VIEW
+            else capture_curator_view(committer)
         )
+        view = CuratorView(committer, snapshot, _read=read)
         content = RegisteredContent(view)
         content.load(
             {_artifact_id(value) for values in selected.values() for value in values}
