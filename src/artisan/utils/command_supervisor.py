@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from artisan.errors import ArtisanError, ErrorCode
+from artisan.utils._attachment_env import COMMAND_ATTACHMENT_ENV as ATTACHMENT_ENV
 from artisan.utils._command_supervisor import (
     CLEANUP_SECONDS,
     POLL_SECONDS,
@@ -37,7 +38,6 @@ from artisan.utils._command_supervisor import (
     receive,
     send,
 )
-from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV as ATTACHMENT_ENV
 
 _UNKNOWN = "Managed command cleanup could not be confirmed; workspace retained"
 _INVALID = "Managed command attachment is invalid or unavailable"

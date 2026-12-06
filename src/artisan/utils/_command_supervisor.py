@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from artisan.utils._command_tree import CommandTree
 
-from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV as ATTACHMENT_ENV
+from artisan.utils._attachment_env import COMMAND_ATTACHMENT_ENV as ATTACHMENT_ENV
 
 FRAME_LIMIT = 65536
 POLL_SECONDS = 0.01

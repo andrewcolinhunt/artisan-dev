@@ -13,24 +13,18 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal
 
-from artisan.execution.compute.prepared import freeze_runtime_injections
-from artisan.execution.environments.command_witness import WitnessInvocation
-from artisan.execution.environments.native_gpu import (
-    native_gpu_command,
-    native_gpu_environment,
-)
-from artisan.execution.local_software import LOCAL_SOFTWARE_ENV, LocalSoftware
 from artisan.execution.runtime_compatibility import (
     capture_runtime_compatibility,
     verify_runtime_compatibility,
 )
-from artisan.schemas.execution.gpu import NativeGPUAllocation
-from artisan.schemas.execution.worker_transport import RuntimeCompatibility
-from artisan.utils.command_supervisor import strip_internal_attachment
-from artisan.utils.configuration_secrets import credential_name, credential_url
-from artisan.utils.hashing import canonical_json_bytes
+
+if TYPE_CHECKING:
+    from artisan.execution.environments.command_witness import WitnessInvocation
+    from artisan.execution.local_software import LocalSoftware
+    from artisan.schemas.execution.gpu import NativeGPUAllocation
+    from artisan.schemas.execution.worker_transport import RuntimeCompatibility
 
 
 def _file_digest(path: Path) -> str:
@@ -65,6 +59,8 @@ class ObservedWorker:
     @property
     def digest(self) -> str:
         """Bind observed execution integrity without claiming a canonical build."""
+        from artisan.utils.hashing import canonical_json_bytes
+
         return hashlib.sha256(
             b"artisan.observed-worker-v1\0"
             + canonical_json_bytes(
@@ -98,6 +94,8 @@ class ObservedWorker:
     @property
     def sensitive_values(self) -> tuple[str, ...]:
         """Keep observed credential values out of command and worker diagnostics."""
+        from artisan.utils.configuration_secrets import credential_name, credential_url
+
         return tuple(
             value
             for name, value in self.environment.items()
@@ -107,6 +105,9 @@ class ObservedWorker:
 
 def observe_current_worker(names: Sequence[str]) -> ObservedWorker:
     """Measure this interpreter and selected packages without qualifying a child."""
+    from artisan.execution.local_software import LOCAL_SOFTWARE_ENV
+    from artisan.utils.command_supervisor import strip_internal_attachment
+
     _require_observed_worker_platform()
     executable = Path(sys.executable).absolute()
     if not executable.is_file() or not os.access(executable, os.X_OK):
@@ -169,6 +170,9 @@ class ObservedCommandEnvironment:
     public_env: ClassVar[tuple[str, ...]] = ()
 
     def __post_init__(self) -> None:
+        from artisan.execution.compute.prepared import freeze_runtime_injections
+        from artisan.execution.environments.native_gpu import native_gpu_environment
+
         object.__setattr__(self, "env", freeze_runtime_injections(self.env))
         native_gpu_environment(self.gpu, self.env)
 
@@ -201,10 +205,14 @@ class ObservedCommandEnvironment:
         resolved = [str(executable), *command[1:]]
         if self.witness is not None:
             resolved = self.witness.wrap(resolved)
+        from artisan.execution.environments.native_gpu import native_gpu_command
+
         return native_gpu_command(self.gpu, resolved, self.scratch)
 
     def prepare_env(self) -> dict[str, str]:
         """Preserve observed activation while replacing owned scratch and injections."""
+        from artisan.execution.environments.native_gpu import native_gpu_environment
+
         home, temporary = self.scratch / "home", self.scratch / "tmp"
         home.mkdir(parents=True, exist_ok=True)
         temporary.mkdir(parents=True, exist_ok=True)
