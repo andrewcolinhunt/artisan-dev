@@ -11,12 +11,18 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
-COMMAND_ATTACHMENT_ENV = (
-    "_ARTISAN_COMMAND_SOCKET",
-    "_ARTISAN_COMMAND_SECRET",
-    "_ARTISAN_COMMAND_SCOPE",
-    "_ARTISAN_PARENT_COMMAND",
-)
+from artisan.utils._attachment_env import COMMAND_ATTACHMENT_ENV
+
+__all__ = [
+    "COMMAND_ATTACHMENT_ENV",
+    "credential_name",
+    "credential_url",
+    "safe_text",
+    "safe_uri_display",
+    "sensitive_environment",
+    "strip_command_attachment",
+    "validate_public_env",
+]
 
 
 def strip_command_attachment(value: Any) -> Any:
