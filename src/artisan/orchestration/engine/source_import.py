@@ -112,13 +112,14 @@ def import_candidate_outputs(
                 )
             ),
         )
-    view = CuratorView(source, capture_curator_view(source))
     drafts: dict[str, list[Artifact]] = {}
-    for (artifact_type, _), artifact in sorted(content.items()):
-        localized = _localize(view, artifact)
-        drafts.setdefault(artifact_type, []).append(
-            operation._to_draft(localized, step_number)
-        )
+    with source._read_snapshot() as read:
+        view = CuratorView(source, capture_curator_view(source, _read=read), _read=read)
+        for (artifact_type, _), artifact in sorted(content.items()):
+            localized = _localize(view, artifact)
+            drafts.setdefault(artifact_type, []).append(
+                operation._to_draft(localized, step_number)
+            )
     return ArtifactResult(
         artifacts=drafts,
         lineage={role: [] for role in drafts},

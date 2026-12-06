@@ -19,6 +19,7 @@ from artisan.utils.path import uri_join
 
 if TYPE_CHECKING:
     from artisan.storage.io.retained_commit import RetainedCommitter
+    from artisan.storage.io.retained_read import RetainedReadSnapshot
 
 
 def curator_admission_path(delta_root: str, step_run_id: str) -> str:
@@ -29,16 +30,24 @@ def curator_admission_path(delta_root: str, step_run_id: str) -> str:
 
 
 def publish_curator_admission(
-    admission: CuratorAdmission, committer: RetainedCommitter
+    admission: CuratorAdmission,
+    committer: RetainedCommitter,
+    *,
+    _read: RetainedReadSnapshot | None = None,
 ) -> CuratorAdmissionReference:
     """Verify selected content and exact source owners before freezing the view."""
+    if _read is None:
+        with committer._read_snapshot() as read:
+            return publish_curator_admission(admission, committer, _read=read)
+
     from artisan.storage.core.artifact_store import ArtifactStore
     from artisan.storage.core.curator_view import CuratorView
     from artisan.storage.io.curator_control import verify_curator_inputs
 
+    _read.require_committer(committer)
     admission = CuratorAdmission.model_validate(admission)
-    verify_curator_inputs(admission, committer)
-    view = CuratorView(committer, admission.view)
+    verify_curator_inputs(admission, committer, _read=_read)
+    view = CuratorView(committer, admission.view, _read=_read)
     store = ArtifactStore(
         committer.delta_root,
         fs=committer.fs,
@@ -71,7 +80,7 @@ def publish_curator_admission(
                 artifact_type=member.artifact_type,
             )
             for producer in member.producers:
-                committer._verify_producer(producer, occurrence)
+                committer._verify_producer(producer, occurrence, _read=_read)
     reference = CuratorAdmissionReference(
         step_run_id=admission.record.step_run_id, admission_digest=admission.digest
     )
