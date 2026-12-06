@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from artisan.modal.bindings import (
@@ -13,6 +14,7 @@ from artisan.modal.bindings import (
 from artisan.modal.volumes import ModalVolumeMount, validate_volume_mounts
 
 RUNTIME_ROOT = Path("/pkg")
+_TASK_ID_PATTERN = re.compile(r"^ta-[A-Za-z0-9]+$")
 
 
 def capture_modal_runtime() -> ModalRuntimePayload:
@@ -80,3 +82,29 @@ def verify_modal_function(expected: ModalFunctionProfile) -> None:
             "Modal function differs from its admitted image/resources or volume mounts"
         )
         raise ValueError(message)
+
+
+def try_capture_modal_task_id(expected: ModalRuntimePayload) -> str | None:
+    """Read the active worker task_id from the qualified SDK singleton, or None.
+
+    Returns None when running outside an active Modal container, when runtime
+    verification fails, or when the reported task_id is missing or malformed so
+    diagnostic capture never disrupts a completed unit.
+    """
+    try:
+        from modal._runtime.container_io_manager import _ContainerIOManager
+
+        manager = _ContainerIOManager._singleton
+        if manager is None:
+            return None
+        verify_modal_runtime(expected)
+        raw = getattr(manager, "task_id", None)
+    except Exception:
+        return None
+    if (
+        isinstance(raw, str)
+        and len(raw) <= 128
+        and _TASK_ID_PATTERN.fullmatch(raw) is not None
+    ):
+        return raw
+    return None

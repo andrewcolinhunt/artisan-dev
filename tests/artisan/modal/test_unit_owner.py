@@ -14,10 +14,11 @@ from uuid import uuid4
 
 import pytest
 from conftest import InMemoryVolume
+from pydantic import ValidationError
 
 from artisan.errors import StoreIntegrityError
 from artisan.execution.exceptions import AssignmentExecutionError
-from artisan.modal import modal_owner_observations, unit_owner
+from artisan.modal import CallObservation, modal_owner_observations, unit_owner
 from artisan.modal.bindings import ModalFunctionRuntime, PreparedModalImage
 from artisan.modal.handles import ModalAssignmentHandle
 from artisan.modal.image_store import ImageSelection
@@ -25,7 +26,7 @@ from artisan.modal.resolution import bind_software
 from artisan.modal.software import ModalSoftware
 from artisan.modal.transport import ModalCall
 from artisan.modal.unit_owner import ModalGroupOwner
-from artisan.modal.unit_worker import ModalUnitCall
+from artisan.modal.unit_worker import ModalUnitCall, ModalUnitResult
 from artisan.operations.examples.data_generator import DataGenerator
 from artisan.orchestration.runner_api import (
     AdmittedAssignment,
@@ -350,7 +351,11 @@ def test_sequential_two_unit_group_deduplicates_carriers_resolves_in_order_and_c
         )
         return SimpleNamespace(
             object_id=f"fc-unit{req.unit_index}call",
-            get=lambda: outcome.model_dump_json().encode(),
+            get=lambda: (
+                ModalUnitResult(outcome=outcome, task_id=f"ta-unit{req.unit_index}task")
+                .model_dump_json()
+                .encode()
+            ),
             cancel=Mock(),
         )
 
@@ -386,12 +391,18 @@ def test_sequential_two_unit_group_deduplicates_carriers_resolves_in_order_and_c
             assert (local_dir / name).read_bytes() == expected_bytes
         assert handle.delivery_diagnostics() == expected_diags[index]
 
-    # Each ModalUnitOwner has strictly 1 call_id and distinct observations
+    # Each ModalUnitOwner has strictly 1 call_id, task_id, and distinct observations
     assert handles[0].worker_owner is not handles[1].worker_owner
     for index, handle in enumerate(handles):
         obs = modal_owner_observations(handle.worker_owner)
         call_ids = {event.call_id for event in obs if event.call_id is not None}
         assert call_ids == {f"fc-unit{index}call"}
+        task_ids = {event.task_id for event in obs if event.task_id is not None}
+        assert task_ids == {f"ta-unit{index}task"}
+        by_phase = {event.phase: event for event in obs}
+        assert by_phase["decode"].task_id is None
+        assert by_phase["core_result"].task_id == f"ta-unit{index}task"
+        assert by_phase["complete"].task_id == f"ta-unit{index}task"
 
     # Volume /inputs and /outputs cleared BEFORE volume __exit__ on CLOSED group
     assert group.ownership_state() == OwnershipState.CLOSED
@@ -449,7 +460,7 @@ def test_closed_science_failure_on_unit_0_preserves_diagnostics_and_runs_unit_1(
         )
         return SimpleNamespace(
             object_id=f"fc-sci{req.unit_index}",
-            get=lambda: outcome.model_dump_json().encode(),
+            get=lambda: ModalUnitResult(outcome=outcome).model_dump_json().encode(),
             cancel=Mock(),
         )
 
@@ -514,7 +525,7 @@ def test_infrastructure_failure_on_unit_0_preserves_diagnostics_and_stops_unit_1
         )
         return SimpleNamespace(
             object_id="fc-infra0",
-            get=lambda: outcome.model_dump_json().encode(),
+            get=lambda: ModalUnitResult(outcome=outcome).model_dump_json().encode(),
             cancel=Mock(),
         )
 
@@ -570,7 +581,7 @@ def test_ownership_failure_on_unit_0_preserves_diagnostics_and_retains_volume(
         )
         return SimpleNamespace(
             object_id="fc-own0",
-            get=lambda: outcome.model_dump_json().encode(),
+            get=lambda: ModalUnitResult(outcome=outcome).model_dump_json().encode(),
             cancel=Mock(),
         )
 
@@ -640,7 +651,7 @@ def test_cancel_queued_unit_skips_it_and_cancel_finished_or_downloading_is_rejec
                 reply=reply.model_dump_json().encode(),
                 retained_working=False,
             )
-            return outcome.model_dump_json().encode()
+            return ModalUnitResult(outcome=outcome).model_dump_json().encode()
 
         return SimpleNamespace(object_id="fc-unit0", get=get, cancel=Mock())
 
@@ -726,7 +737,7 @@ def test_cancel_active_unit_calls_sdk_cancel_on_background_thread(
                     retained_working=False,
                     cancelled=True,
                 )
-                return outcome.model_dump_json().encode()
+                return ModalUnitResult(outcome=outcome).model_dump_json().encode()
             msg = "Modal InputCancellation"
             raise RuntimeError(msg)
 
@@ -822,7 +833,7 @@ def test_transient_download_error_retries_into_fresh_temp_dir(
         )
         return SimpleNamespace(
             object_id="fc-retry0",
-            get=lambda: outcome.model_dump_json().encode(),
+            get=lambda: ModalUnitResult(outcome=outcome).model_dump_json().encode(),
             cancel=Mock(),
         )
 
@@ -896,7 +907,7 @@ def test_output_tamper_fails_verification_before_publishing(
         )
         return SimpleNamespace(
             object_id="fc-tamper0",
-            get=lambda: outcome.model_dump_json().encode(),
+            get=lambda: ModalUnitResult(outcome=outcome).model_dump_json().encode(),
             cancel=Mock(),
         )
 
@@ -1054,3 +1065,42 @@ def test_cancel_queued_unit_after_unknown_returns_unknown_and_ownership_error(
     assert ack.status == CancellationStatus.UNKNOWN
     with pytest.raises(CommandOwnershipError):
         handles[1].result(timeout=0)
+
+
+def test_call_observation_task_id_validation_and_owner_propagation(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    valid = CallObservation(
+        owner_id=uuid4(),
+        sequence=0,
+        phase="core_result",
+        elapsed_seconds=0.1,
+        call_id="fc-01ABC",
+        task_id="ta-01XYZ",
+    )
+    assert valid.task_id == "ta-01XYZ"
+
+    for invalid_task_id in ("", "fc-01ABC", "ta-bad_id!", "ta-" + "x" * 126):
+        with pytest.raises(ValidationError):
+            CallObservation(
+                owner_id=uuid4(),
+                sequence=0,
+                phase="core_result",
+                elapsed_seconds=0.1,
+                task_id=invalid_task_id,
+            )
+
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=1
+    )
+    group = ModalGroupOwner(admitted, software, dispatch, Mock())
+    owner = group.units[0]
+    owner._set_task_id(None)
+    owner._set_task_id("not-a-task-id")
+    owner._observe("decode")
+    owner._set_task_id("ta-01OWNER99")
+    owner._observe("core_result")
+    obs = modal_owner_observations(owner)
+    assert [event.task_id for event in obs] == [None, "ta-01OWNER99"]
