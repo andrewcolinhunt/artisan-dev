@@ -288,3 +288,34 @@ def test_worker_revalidates_replay_selection_before_authored_entry(
             case.dispatch,
             working_root=case.dispatch.working_root,
         )
+
+
+def test_local_curator_preflight_validates_selection_without_worker_bootstrap(
+    case: CuratorCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from artisan.execution.curator_worker import _capture_entry
+
+    monkeypatch.setattr(
+        f"{MODULE}.bootstrap_worker_applications",
+        lambda *args, **kwargs: pytest.fail(
+            "Controller preflight ran worker application bootstrap"
+        ),
+    )
+    case.software.application_modules = ("selected_application",)
+    dispatch = replace(case.dispatch, application_modules=("selected_application",))
+
+    _capture_entry(
+        case.curator,
+        case.software,
+        dispatch,
+        bootstrap_applications_in_process=False,
+    )
+
+    mismatched = replace(case.dispatch, application_modules=())
+    with pytest.raises(ValueError, match="qualified software selection"):
+        _capture_entry(
+            case.curator,
+            case.software,
+            mismatched,
+            bootstrap_applications_in_process=False,
+        )

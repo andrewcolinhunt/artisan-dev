@@ -5,12 +5,18 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.metadata
 import json
-from collections.abc import Iterator, Sequence
+import os
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from types import ModuleType
 from urllib.parse import unquote, urlparse
 
 from packaging.utils import canonicalize_name
+
+from artisan.execution.environments._distribution_index import (
+    distribution_metadata_is_unpatched,
+    distribution_top_levels,
+)
 
 
 def observed_editable_owners(modules: Sequence[ModuleType]) -> tuple[str, ...]:
@@ -47,28 +53,43 @@ def observed_editable_owners(modules: Sequence[ModuleType]) -> tuple[str, ...]:
     return tuple(sorted(names))
 
 
-def observed_editable_sources(names: Sequence[str]) -> dict[str, dict[str, Path]]:
+def observed_editable_sources(
+    names: Sequence[str],
+    *,
+    owners: Mapping[str, Sequence[str]] | None = None,
+) -> dict[str, dict[str, Path]]:
     """Measure literal path-based editables from their installed import metadata.
 
     These are observations of the existing interpreter, not canonical package
     selections or a promise of equivalence to a built wheel. Executable import
     hooks and source paths outside their declared project are unsupported.
     """
-    owners = importlib.metadata.packages_distributions()
-    sources: dict[str, dict[str, Path]] = {}
+    editable: list[tuple[str, importlib.metadata.Distribution, dict[str, object]]] = []
     for name in names:
-        normalized = canonicalize_name(name)
+        normalized: str = canonicalize_name(name)
         distribution = importlib.metadata.distribution(normalized)
         direct = json.loads(distribution.read_text("direct_url.json") or "{}")
-        if not direct.get("dir_info", {}).get("editable", False):
-            continue
-        modules = tuple(
-            sorted(
-                module
-                for module, packages in owners.items()
-                if normalized in {canonicalize_name(item) for item in packages}
+        if direct.get("dir_info", {}).get("editable", False):
+            editable.append((normalized, distribution, direct))
+    if not editable:
+        return {}
+
+    resolved_owners = owners
+    if resolved_owners is None and not distribution_metadata_is_unpatched():
+        resolved_owners = importlib.metadata.packages_distributions()
+
+    sources: dict[str, dict[str, Path]] = {}
+    for normalized, distribution, direct in editable:
+        if resolved_owners is not None:
+            modules = tuple(
+                sorted(
+                    module
+                    for module, packages in resolved_owners.items()
+                    if normalized in {canonicalize_name(item) for item in packages}
+                )
             )
-        )
+        else:
+            modules = tuple(sorted(distribution_top_levels(distribution)))
         sources[normalized] = _editable_files(distribution, direct, modules)
     return sources
 
@@ -92,11 +113,17 @@ def _editable_files(
             if not module.isidentifier():
                 msg = "Observed editable import root must be a module name"
                 raise ValueError(msg)
+            if module == "__pycache__":
+                continue
             directory = root / module
+            if directory.is_symlink():
+                msg = "Observed editable imports cannot contain symbolic links"
+                raise ValueError(msg)
             if directory.is_dir():
-                for path in sorted(directory.rglob("*")):
-                    if "__pycache__" not in path.relative_to(root).parts:
-                        _include(payload, root, path)
+                if directory.resolve() != directory:
+                    msg = "Observed editable imports cannot contain symbolic links"
+                    raise ValueError(msg)
+                _scan_editable_directory(directory, module, payload)
             for suffix in importlib.machinery.all_suffixes():
                 path = root / f"{module}{suffix}"
                 if path.exists() or path.is_symlink():
@@ -105,6 +132,31 @@ def _editable_files(
         msg = "Observed editable import payload is empty"
         raise ValueError(msg)
     return payload
+
+
+def _scan_editable_directory(
+    directory: Path, prefix: str, payload: dict[str, Path]
+) -> None:
+    with os.scandir(directory) as entries:
+        ordered = sorted(entries, key=lambda item: item.name)
+    for entry in ordered:
+        if entry.name == "__pycache__":
+            continue
+        if entry.is_symlink():
+            msg = "Observed editable imports cannot contain symbolic links"
+            raise ValueError(msg)
+        relative = f"{prefix}/{entry.name}"
+        path = Path(entry.path)
+        if entry.is_dir(follow_symlinks=False):
+            _scan_editable_directory(path, relative, payload)
+        elif entry.is_file(follow_symlinks=False):
+            if relative in payload and payload[relative] != path:
+                msg = "Observed editable import mappings overlap"
+                raise ValueError(msg)
+            payload[relative] = path
+        else:
+            msg = "Observed editable imports must be regular files"
+            raise ValueError(msg)
 
 
 def _path_lines(distribution: importlib.metadata.Distribution) -> Iterator[str]:
