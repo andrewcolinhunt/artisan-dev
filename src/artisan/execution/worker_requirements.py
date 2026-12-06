@@ -72,6 +72,7 @@ def observed_definition_sources(
         provider_types,
         editable_sources=sources,
         application_modules=application_modules,
+        owners=owners,
     )
     return names, {name: paths for name, paths in sources.items() if name in names}
 
@@ -98,6 +99,7 @@ def collect_definition_packages(
     *,
     editable_sources: Mapping[str, Mapping[str, Path]] | None = None,
     application_modules: Sequence[str] = (),
+    owners: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[str, ...]:
     """Derive required code packages without importing recorded names.
 
@@ -114,11 +116,18 @@ def collect_definition_packages(
     worker header.
     """
     modules = _required_modules(definitions, provider_types, application_modules)
-    owners = importlib.metadata.packages_distributions()
+    distribution_owners = (
+        importlib.metadata.packages_distributions() if owners is None else owners
+    )
     selections: dict[str, Mapping[str, Path]] = {
         canonicalize_name(name): files
         for name, files in (editable_sources or {}).items()
     }
+    selection_paths: dict[str, frozenset[Path]] = {
+        name: frozenset(source.resolve() for source in files.values())
+        for name, files in selections.items()
+    }
+    distribution_paths: dict[str, frozenset[Path]] = {}
     packages = set(TRANSPORT_PACKAGES)
     for name in sorted(modules):
         module = sys.modules.get(name)
@@ -127,11 +136,14 @@ def collect_definition_packages(
             raise ValueError(msg)
         if _standard_library(module):
             continue
-        candidates = {*owners.get(name.partition(".")[0], ()), *selections}
+        filename = getattr(module, "__file__", None)
+        resolved = None if filename is None else Path(filename).resolve()
+        candidates = {*distribution_owners.get(name.partition(".")[0], ()), *selections}
         matches = {
             canonicalize_name(candidate)
             for candidate in candidates
-            if _owns_module(module, candidate, selections)
+            if resolved is not None
+            and resolved in _owned_paths(candidate, selection_paths, distribution_paths)
         }
         if len(matches) != 1:
             msg = f"Worker module {name!r} has no unique qualified distribution owner"
@@ -256,6 +268,28 @@ def _standard_library(module: ModuleType) -> bool:
     return path.is_relative_to(sysconfig.get_path("stdlib")) and not any(
         path.is_relative_to(sysconfig.get_path(key)) for key in ("purelib", "platlib")
     )
+
+
+def _owned_paths(
+    name: str,
+    selection_paths: Mapping[str, frozenset[Path]],
+    distribution_paths: dict[str, frozenset[Path]],
+) -> frozenset[Path]:
+    canonical = canonicalize_name(name)
+    selected = selection_paths.get(canonical)
+    if selected is not None:
+        return selected
+    cached = distribution_paths.get(canonical)
+    if cached is not None:
+        return cached
+    distribution = importlib.metadata.distribution(name)
+    paths = frozenset(
+        Path(str(distribution.locate_file(item))).resolve()
+        for item in distribution.files or ()
+        if ".." not in item.parts
+    )
+    distribution_paths[canonical] = paths
+    return paths
 
 
 def _owns_module(

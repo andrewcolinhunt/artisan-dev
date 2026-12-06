@@ -525,3 +525,29 @@ def test_application_initializer_is_qualified_even_without_registered_classes(
             editable_sources=core_sources,
             application_modules=("initializer_only",),
         )
+
+
+def test_observed_definition_sources_scans_packages_distributions_once(
+    core_sources: dict[str, dict[str, Path]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_scan = importlib.metadata.packages_distributions
+    calls = 0
+
+    def counting_scan() -> dict[str, list[str]]:
+        nonlocal calls
+        calls += 1
+        return real_scan()
+
+    monkeypatch.setattr(
+        "artisan.execution.worker_requirements.importlib.metadata.packages_distributions",
+        counting_scan,
+    )
+    monkeypatch.setattr(
+        "artisan.execution.worker_requirements.observed_editable_sources",
+        lambda _names: core_sources,
+    )
+    names, sources = observed_definition_sources((Merge,), (Merge,))
+    assert "dexterity-artisan" in names
+    assert sources == core_sources
+    assert calls == 1
