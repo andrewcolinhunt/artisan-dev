@@ -165,3 +165,50 @@ def test_profile_requires_explicit_wire_domain_and_version(
     del payload[missing]
     with pytest.raises(ValueError, match="Field required"):
         LocalWorkerProfile.from_json(json.dumps(payload))
+
+
+def test_launcher_identity_caches_by_stat_and_validates_guards_outside_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    if sys.platform != "linux":
+        pytest.skip("Prepared local launchers require Linux")
+
+    counter = tmp_path / "calls.txt"
+    pixi = tmp_path / "pixi"
+    pixi.write_text(
+        f'#!/bin/sh\necho x >> "{counter}"\necho "pixi 0.83.0"\n',
+        encoding="utf-8",
+    )
+    pixi.chmod(0o755)
+    system_env = tmp_path / "env"
+    system_env.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    system_env.chmod(0o755)
+
+    first = LocalLauncherIdentity.capture(pixi, system_env)
+    second = LocalLauncherIdentity.capture(pixi, system_env)
+    assert second == first
+    assert len(counter.read_text(encoding="utf-8").splitlines()) == 1
+
+    # Editing the binary invalidates the stat-keyed cache and recomputes sha256.
+    pixi.write_text(
+        f'#!/bin/sh\n# updated\necho x >> "{counter}"\necho "pixi 0.83.0"\n',
+        encoding="utf-8",
+    )
+    pixi.chmod(0o755)
+    updated = LocalLauncherIdentity.capture(pixi, system_env)
+    assert updated.pixi_sha256 != first.pixi_sha256
+    assert len(counter.read_text(encoding="utf-8").splitlines()) == 2
+
+    # Platform and executable guards run outside the cache.
+    pixi.chmod(0o644)
+    with pytest.raises(ValueError, match="explicit executable paths"):
+        LocalLauncherIdentity.capture(pixi, system_env)
+    pixi.chmod(0o755)
+
+    monkeypatch.setattr(
+        "artisan.execution.local_profile.platform.system", lambda: "Darwin"
+    )
+    with pytest.raises(ValueError, match="require Linux"):
+        LocalLauncherIdentity.capture(pixi, system_env)

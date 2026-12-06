@@ -217,3 +217,82 @@ def test_observed_binding_is_cache_ineligible_without_requiring_pixi(
     assert isinstance(
         bindings.worker_environment(tmp_path, {}), ObservedCommandEnvironment
     )
+
+
+def test_observe_current_worker_reflects_live_environment_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OBSERVED_LIVE_VAR", "first")
+    monkeypatch.setenv("OBSERVED_API_TOKEN", "secret-one")
+    first = observe_current_worker(TRANSPORT_PACKAGES)
+    qualified_first = qualify_observed_worker(TRANSPORT_PACKAGES)
+
+    monkeypatch.setenv("OBSERVED_LIVE_VAR", "second")
+    monkeypatch.setenv("OBSERVED_API_TOKEN", "secret-two")
+    second = observe_current_worker(TRANSPORT_PACKAGES)
+    qualified_second = qualify_observed_worker(TRANSPORT_PACKAGES)
+
+    assert first.environment["OBSERVED_LIVE_VAR"] == "first"
+    assert second.environment["OBSERVED_LIVE_VAR"] == "second"
+    assert first.digest != second.digest
+    assert "secret-one" in first.sensitive_values
+    assert "secret-two" in second.sensitive_values
+    assert qualified_first.environment["OBSERVED_LIVE_VAR"] == "first"
+    assert qualified_second.environment["OBSERVED_LIVE_VAR"] == "second"
+    assert qualified_first.digest != qualified_second.digest
+    assert "secret-two" in qualified_second.sensitive_values
+
+
+def test_qualify_observed_worker_caches_probe_bypasses_monkeypatch_and_invalidates_pth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from artisan.execution.environments import observed_worker
+
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with observed_worker._QUALIFIED_WORKERS_LOCK:
+        observed_worker._QUALIFIED_WORKERS.clear()
+
+    first = qualify_observed_worker(TRANSPORT_PACKAGES)
+    with observed_worker._QUALIFIED_WORKERS_LOCK:
+        first_keys = set(observed_worker._QUALIFIED_WORKERS)
+    assert len(first_keys) == 1
+
+    second = qualify_observed_worker(TRANSPORT_PACKAGES)
+    assert second.compatibility == first.compatibility
+    with observed_worker._QUALIFIED_WORKERS_LOCK:
+        assert set(observed_worker._QUALIFIED_WORKERS) == first_keys
+
+    # Adding and modifying a .pth file on sys.path invalidates the fingerprint.
+    pth = tmp_path / "dynamic_probe.pth"
+    pth.write_text("# empty\n")
+    qualify_observed_worker(TRANSPORT_PACKAGES)
+    with observed_worker._QUALIFIED_WORKERS_LOCK:
+        after_add_keys = set(observed_worker._QUALIFIED_WORKERS)
+    assert len(after_add_keys) == 2
+
+    pth.write_text("# modified pth content\n")
+    qualify_observed_worker(TRANSPORT_PACKAGES)
+    with observed_worker._QUALIFIED_WORKERS_LOCK:
+        after_edit_keys = set(observed_worker._QUALIFIED_WORKERS)
+    assert len(after_edit_keys) == 3
+
+    # Monkeypatching subprocess.run always bypasses the child-probe cache.
+    calls: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        calls.append(command)
+        return SimpleNamespace(
+            stdout=json.dumps(
+                {
+                    "executable": str(first.executable),
+                    "prefix": str(first.prefix),
+                    "base_prefix": str(first.base_prefix),
+                    "executable_sha256": first.executable_sha256,
+                    "compatibility": first.compatibility.model_dump(mode="json"),
+                }
+            )
+        )
+
+    monkeypatch.setattr(f"{MODULE}.subprocess.run", fake_run)
+    qualify_observed_worker(TRANSPORT_PACKAGES)
+    assert len(calls) == 1
