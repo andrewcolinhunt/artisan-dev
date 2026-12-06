@@ -44,32 +44,35 @@ def prepare_curator_inputs(
     definition = capture_curator_definition(operation)
     _validate_roles(definition, inputs)
     selected = {role: tuple(values) for role, values in inputs.items()}
-    view = CuratorView(committer, capture_curator_view(committer))
-    content = RegisteredContent(view)
-    content.load(
-        {_artifact_id(value) for values in selected.values() for value in values}
-    )
-    roles = tuple(
-        CuratorInputRole(
-            role=role, members=tuple(_member(value, content) for value in values)
+    with committer._read_snapshot() as read:
+        view = CuratorView(
+            committer, capture_curator_view(committer, _read=read), _read=read
         )
-        for role, values in selected.items()
-    )
-    _validate_types(definition, roles)
-    associations = _capture_associations(definition, roles, content)
-    admission = CuratorAdmission(
-        record=record,
-        operation_name=definition.name,
-        operation_version=definition.version,
-        definition=definition,
-        software_digest=software_digest,
-        software_cacheable=software_cacheable,
-        cacheable=definition.cacheable,
-        inputs=roles,
-        associations=associations,
-        view=view.snapshot,
-    )
-    verify_curator_inputs(admission, committer)
+        content = RegisteredContent(view)
+        content.load(
+            {_artifact_id(value) for values in selected.values() for value in values}
+        )
+        roles = tuple(
+            CuratorInputRole(
+                role=role, members=tuple(_member(value, content) for value in values)
+            )
+            for role, values in selected.items()
+        )
+        _validate_types(definition, roles)
+        associations = _capture_associations(definition, roles, content)
+        admission = CuratorAdmission(
+            record=record,
+            operation_name=definition.name,
+            operation_version=definition.version,
+            definition=definition,
+            software_digest=software_digest,
+            software_cacheable=software_cacheable,
+            cacheable=definition.cacheable,
+            inputs=roles,
+            associations=associations,
+            view=view.snapshot,
+        )
+        verify_curator_inputs(admission, committer, _read=read)
     return admission
 
 

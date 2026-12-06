@@ -103,14 +103,15 @@ class CuratorView:
             _read.require_committer(committer)
         self._read = _read
         current = committer._controls() if _read is None else _read.controls
+        by_id: dict[str, list[dict[str, object]]] = {}
+        for row in current.iter_rows(named=True):
+            by_id.setdefault(row["logical_commit_id"], []).append(row)
         for owner in self.snapshot.controls:
-            found = current.filter(
-                pl.col("logical_commit_id") == owner.logical_commit_id
-            )
-            if found.height != 1:
+            found = by_id.get(owner.logical_commit_id, ())
+            if len(found) != 1:
                 msg = "Frozen curator owner is no longer present"
                 raise StoreIntegrityError(msg)
-            row = found.row(0, named=True)
+            row = found[0]
             if row["state"] != "complete" or any(
                 row[name] != value for name, value in owner.model_dump().items()
             ):

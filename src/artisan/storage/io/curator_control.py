@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import polars as pl
 
@@ -34,7 +34,9 @@ from artisan.storage.io.retained_plan import RetainedCommitPlan
 from artisan.storage.io.step_result_plan import StepResultPlan
 
 if TYPE_CHECKING:
+    from artisan.storage.io.delta_files import DeltaSnapshot
     from artisan.storage.io.retained_commit import RetainedCommitter
+    from artisan.storage.io.retained_read import RetainedReadSnapshot
 
 type CandidatePlan = (
     RetainedCommitPlan | StepResultPlan | CuratorPlan | InputRegistrationPlan
@@ -42,16 +44,25 @@ type CandidatePlan = (
 
 
 def verify_curator_inputs(
-    admission: CuratorAdmission, committer: RetainedCommitter
+    admission: CuratorAdmission,
+    committer: RetainedCommitter,
+    *,
+    _read: RetainedReadSnapshot | None = None,
 ) -> None:
     """Reject producer references outside the exact admitted view before dispatch."""
-    controls = committer._controls()
-    owners = {
-        row["logical_commit_id"]: committer._control_plan(row)
-        for row in controls.iter_rows(named=True)
-    }
-    _verify_view(admission, controls)
-    _verify_inputs(admission, owners, {}, committer, controls)
+    if _read is not None:
+        _read.require_committer(committer)
+        controls = _read.controls
+        owners: Mapping[str, CandidatePlan] = {
+            plan.logical_commit_id: plan for plan in _read.control_plans()
+        }
+    else:
+        proof = committer._control_proof()
+        controls = proof.controls
+        owners = proof.plans
+    controls_by_id = _index_controls(controls)
+    _verify_view(admission, controls, controls_by_id=controls_by_id)
+    _verify_inputs(admission, owners, {}, committer, controls, _read=_read)
 
 
 def _verify_inputs(
@@ -60,6 +71,9 @@ def _verify_inputs(
     projections: dict[tuple[str, str], BoundaryProjection],
     committer: RetainedCommitter,
     controls: pl.DataFrame,
+    *,
+    _read: RetainedReadSnapshot | None = None,
+    _snapshots: dict[tuple[str, int], DeltaSnapshot] | None = None,
 ) -> None:
     for role in admission.inputs:
         for member in role.members:
@@ -76,6 +90,8 @@ def _verify_inputs(
                     projections,
                     committer,
                     controls,
+                    _read=_read,
+                    _snapshots=_snapshots,
                 )
 
 
@@ -84,6 +100,7 @@ def verify_curator_controls(
 ) -> None:
     """Use an acyclic prior-owner proof without recursively rereading controls."""
     owners = {plan.logical_commit_id: plan for plan in plans}
+    controls_by_id = _index_controls(controls)
     admissions = {
         plan.logical_commit_id: read_curator_admission(
             plan.admission, delta_root=committer.delta_root, fs=committer.fs
@@ -93,6 +110,7 @@ def verify_curator_controls(
     }
     _acyclic(admissions)
     projections: dict[tuple[str, str], BoundaryProjection] = {}
+    snapshots: dict[tuple[str, int], DeltaSnapshot] = {}
     for plan in plans:
         if not isinstance(plan, (CuratorCommitPlan, CuratorReusePlan)):
             continue
@@ -103,10 +121,17 @@ def verify_curator_controls(
         ):
             msg = "Curator plan changed its admitted operation or step number"
             raise StoreIntegrityError(msg)
-        _verify_view(admission, controls)
+        _verify_view(admission, controls, controls_by_id=controls_by_id)
         if isinstance(plan, CuratorReusePlan):
             _verify_reuse(plan, admission, owners, controls, committer)
-            _verify_inputs(admission, owners, projections, committer, controls)
+            _verify_inputs(
+                admission,
+                owners,
+                projections,
+                committer,
+                controls,
+                _snapshots=snapshots,
+            )
             continue
         for item in plan.projection.occurrences:
             for source in item.sources:
@@ -118,19 +143,38 @@ def verify_curator_controls(
                     projections,
                     committer,
                     controls,
+                    _snapshots=snapshots,
                 )
-        _verify_inputs(admission, owners, projections, committer, controls)
-
-
-def _verify_view(admission: CuratorAdmission, controls: pl.DataFrame) -> None:
-    for captured in admission.view.controls:
-        found = controls.filter(
-            pl.col("logical_commit_id") == captured.logical_commit_id
+        _verify_inputs(
+            admission,
+            owners,
+            projections,
+            committer,
+            controls,
+            _snapshots=snapshots,
         )
-        if found.height != 1:
+
+
+def _index_controls(controls: pl.DataFrame) -> dict[str, list[dict[str, Any]]]:
+    indexed: dict[str, list[dict[str, Any]]] = {}
+    for row in controls.iter_rows(named=True):
+        indexed.setdefault(row["logical_commit_id"], []).append(row)
+    return indexed
+
+
+def _verify_view(
+    admission: CuratorAdmission,
+    controls: pl.DataFrame,
+    *,
+    controls_by_id: Mapping[str, list[dict[str, Any]]] | None = None,
+) -> None:
+    indexed = _index_controls(controls) if controls_by_id is None else controls_by_id
+    for captured in admission.view.controls:
+        found = indexed.get(captured.logical_commit_id, ())
+        if len(found) != 1:
             msg = "Curator admitted view has a missing completed owner"
             raise StoreIntegrityError(msg)
-        row = found.row(0, named=True)
+        row = found[0]
         if row["state"] != "complete" or any(
             row[name] != value for name, value in captured.model_dump().items()
         ):
@@ -167,6 +211,9 @@ def _verify_source(
     projections: dict[tuple[str, str], BoundaryProjection],
     committer: RetainedCommitter,
     controls: pl.DataFrame,
+    *,
+    _read: RetainedReadSnapshot | None = None,
+    _snapshots: dict[tuple[str, int], DeltaSnapshot] | None = None,
 ) -> None:
     captured = {item.logical_commit_id: item for item in admission.view.controls}
     selected = None
@@ -203,7 +250,12 @@ def _verify_source(
             key = admission.view.digest, source.delivery_id
             if key not in projections:
                 projections[key] = _retained_projection(
-                    plan, admission, committer, controls
+                    plan,
+                    admission,
+                    committer,
+                    controls,
+                    _read=_read,
+                    _snapshots=_snapshots,
                 )
             selected = next(
                 (
@@ -226,6 +278,9 @@ def _retained_projection(
     admission: CuratorAdmission,
     committer: RetainedCommitter,
     controls: pl.DataFrame,
+    *,
+    _read: RetainedReadSnapshot | None = None,
+    _snapshots: dict[tuple[str, int], DeltaSnapshot] | None = None,
 ) -> BoundaryProjection:
     tables = {}
     for table in PROJECTION_TABLES:
@@ -233,7 +288,21 @@ def _retained_projection(
         if version is None:
             msg = "Curator source has no captured projection version"
             raise StoreIntegrityError(msg)
-        snapshot = committer._table_snapshot(table.table_path, version=version.version)
+        if _read is not None:
+            snapshot = _read.snapshot(table.table_path, version=version.version)
+        elif _snapshots is not None:
+            snap_key = (table.table_path, version.version)
+            cached = _snapshots.get(snap_key)
+            if cached is None:
+                cached = committer._table_snapshot(
+                    table.table_path, version=version.version
+                )
+                _snapshots[snap_key] = cached
+            snapshot = cached
+        else:
+            snapshot = committer._table_snapshot(
+                table.table_path, version=version.version
+            )
         physical = pl.read_delta(snapshot.delta)
         verify_plan_effect(plan, table.table_path, physical, controls)
         tables[table.name] = physical.filter(

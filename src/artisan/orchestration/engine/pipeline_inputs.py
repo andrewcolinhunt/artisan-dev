@@ -197,11 +197,15 @@ def resolve_creator_inputs(
     raw_ids = {
         value for values in roles.values() for value in values if isinstance(value, str)
     }
-    content = _registered(committer, raw_ids)
-    _hydrate_external(content, raw_ids)
+    artifacts: dict[str, Artifact] = {}
+    if raw_ids:
+        with committer._read_snapshot() as read:
+            content = _registered(committer, raw_ids, _read=read)
+            _hydrate_external(content, raw_ids)
+            artifacts = content.artifacts
     result = {
         role: tuple(
-            content.artifacts[value] if isinstance(value, str) else _finalized(value)
+            artifacts[value] if isinstance(value, str) else _finalized(value)
             for value in values
         )
         for role, values in roles.items()
@@ -222,11 +226,15 @@ def resolve_curator_inputs(
     """Require existing registration for bare artifacts without reading carriers."""
     roles = _resolve(inputs, record, committer, storage, check_cancelled, input_specs)
     ids = {_artifact_id(value) for values in roles.values() for value in values}
-    content = _registered(committer, ids)
-    result = {
-        role: tuple(_curator_member(value, content) for value in values)
-        for role, values in roles.items()
-    }
+    if ids:
+        with committer._read_snapshot() as read:
+            content = _registered(committer, ids, _read=read)
+        result = {
+            role: tuple(_curator_member(value, content) for value in values)
+            for role, values in roles.items()
+        }
+    else:
+        result = dict.fromkeys(roles, ())
     check_cancelled()
     return result
 
@@ -364,8 +372,19 @@ def _output_members(
     raise ValueError(msg)
 
 
-def _registered(committer: RetainedCommitter, ids: set[str]) -> RegisteredContent:
-    content = RegisteredContent(CuratorView(committer, capture_curator_view(committer)))
+def _registered(
+    committer: RetainedCommitter,
+    ids: set[str],
+    *,
+    _read: RetainedReadSnapshot | None = None,
+) -> RegisteredContent:
+    content = RegisteredContent(
+        CuratorView(
+            committer,
+            capture_curator_view(committer, _read=_read),
+            _read=_read,
+        )
+    )
     content.load(ids)
     return content
 
