@@ -35,6 +35,7 @@ from artisan.schemas.execution.worker_transport import RuntimeCompatibility
 from artisan.schemas.orchestration.step_lifecycle import CancellationStatus, StepStatus
 from artisan.storage.cache.curator_dependencies import CuratorReadRecorder
 from artisan.storage.core.curator_view import CuratorView
+from artisan.storage.core.step_history import read_step_attempt
 from artisan.storage.io.assignment_journal import AssignmentJournal
 from artisan.storage.io.curator_admission import read_curator_admission
 from artisan.storage.io.curator_control import verify_curator_inputs
@@ -125,17 +126,18 @@ def _capture_entry(
         fs=fs,
         storage_options=dispatch.storage.delta_storage_options(),
     )
-    tracker = RetainedStepTracker(committer, pipeline_run_id="")
-    state = tracker.current_state(curator.admission.step_run_id)
-    if (
-        state.status != StepStatus.RUNNING
-        or state.step_spec_id != admission.digest
-        or state.cancellation_status not in {None, CancellationStatus.REJECTED}
-        or read_curator_plan(dispatch.delta_root, state.step_run_id, fs) is not None
-    ):
-        msg = "Curator worker requires the exact active persisted admission"
-        raise StoreIntegrityError(msg)
-    verify_curator_inputs(admission, committer)
+    RetainedStepTracker(committer, pipeline_run_id="")
+    with committer._read_snapshot() as read:
+        state = read_step_attempt(read, curator.admission.step_run_id).state
+        if (
+            state.status != StepStatus.RUNNING
+            or state.step_spec_id != admission.digest
+            or state.cancellation_status not in {None, CancellationStatus.REJECTED}
+            or read_curator_plan(dispatch.delta_root, state.step_run_id, fs) is not None
+        ):
+            msg = "Curator worker requires the exact active persisted admission"
+            raise StoreIntegrityError(msg)
+        verify_curator_inputs(admission, committer, _read=read)
     return admission, committer
 
 

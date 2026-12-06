@@ -22,6 +22,8 @@ from artisan.schemas.execution.prepared_environment import (
 )
 from artisan.schemas.operation_config.environment import Environment
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
 
 @dataclass(frozen=True)
 class LocalPackageInput:
@@ -122,7 +124,7 @@ def read_environment_inputs(
     for section in sections:
         activation = _table(section.get("activation", {}), "activation")
         paths.update(_strings(activation.get("scripts", []), "activation scripts"))
-    lock = yaml.safe_load(source_entry(root, "pixi.lock").read_bytes())
+    lock = yaml.load(source_entry(root, "pixi.lock").read_bytes(), Loader=_YAML_LOADER)
     local_files, packages = _locked_local_inputs(lock, declaration.name, platform)
     _validate_unselected_metadata(root, local_files)
     paths.update(local_files)

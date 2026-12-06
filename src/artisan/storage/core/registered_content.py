@@ -62,17 +62,25 @@ class RegisteredContent:
                 msg = "Registered input lacks a completed physical owner in its captured view"
                 raise StoreIntegrityError(msg)
             if owner not in self._plans:
-                self._plans[owner] = committer._control_plan(control.row(0, named=True))
+                self._plans[owner] = (
+                    committer._control_plan(control.row(0, named=True))
+                    if self.view._read is None
+                    else self.view._read.completed_control_plan(owner)
+                )
             if (owner, path) not in self._verified:
                 if path not in self._snapshots:
                     captured = self.view.snapshot.table(path)
                     assert captured is not None
-                    self._snapshots[path] = DeltaSnapshot(
-                        uri_join(committer.delta_root, path),
-                        get_physical_schema_for_path(path),
-                        fs=committer.fs,
-                        storage_options=committer.storage_options,
-                        version=captured.version,
+                    self._snapshots[path] = (
+                        DeltaSnapshot(
+                            uri_join(committer.delta_root, path),
+                            get_physical_schema_for_path(path),
+                            fs=committer.fs,
+                            storage_options=committer.storage_options,
+                            version=captured.version,
+                        )
+                        if self.view._read is None
+                        else self.view._read.snapshot(path, version=captured.version)
                     )
                 verify_snapshot_effect(
                     self._plans[owner],

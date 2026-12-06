@@ -7,30 +7,27 @@ import json
 import os
 import platform
 import shutil
+import site
+import stat
 import subprocess
 import sys
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from artisan.execution.compute.prepared import freeze_runtime_injections
-from artisan.execution.environments.command_witness import WitnessInvocation
-from artisan.execution.environments.native_gpu import (
-    native_gpu_command,
-    native_gpu_environment,
-)
-from artisan.execution.local_software import LOCAL_SOFTWARE_ENV, LocalSoftware
 from artisan.execution.runtime_compatibility import (
     capture_runtime_compatibility,
     verify_runtime_compatibility,
 )
-from artisan.schemas.execution.gpu import NativeGPUAllocation
-from artisan.schemas.execution.worker_transport import RuntimeCompatibility
-from artisan.utils.command_supervisor import strip_internal_attachment
-from artisan.utils.configuration_secrets import credential_name, credential_url
-from artisan.utils.hashing import canonical_json_bytes
+
+if TYPE_CHECKING:
+    from artisan.execution.environments.command_witness import WitnessInvocation
+    from artisan.execution.local_software import LocalSoftware
+    from artisan.schemas.execution.gpu import NativeGPUAllocation
+    from artisan.schemas.execution.worker_transport import RuntimeCompatibility
 
 
 def _file_digest(path: Path) -> str:
@@ -65,6 +62,8 @@ class ObservedWorker:
     @property
     def digest(self) -> str:
         """Bind observed execution integrity without claiming a canonical build."""
+        from artisan.utils.hashing import canonical_json_bytes
+
         return hashlib.sha256(
             b"artisan.observed-worker-v1\0"
             + canonical_json_bytes(
@@ -98,6 +97,8 @@ class ObservedWorker:
     @property
     def sensitive_values(self) -> tuple[str, ...]:
         """Keep observed credential values out of command and worker diagnostics."""
+        from artisan.utils.configuration_secrets import credential_name, credential_url
+
         return tuple(
             value
             for name, value in self.environment.items()
@@ -107,6 +108,9 @@ class ObservedWorker:
 
 def observe_current_worker(names: Sequence[str]) -> ObservedWorker:
     """Measure this interpreter and selected packages without qualifying a child."""
+    from artisan.execution.local_software import LOCAL_SOFTWARE_ENV
+    from artisan.utils.command_supervisor import strip_internal_attachment
+
     _require_observed_worker_platform()
     executable = Path(sys.executable).absolute()
     if not executable.is_file() or not os.access(executable, os.X_OK):
@@ -128,10 +132,119 @@ def observe_current_worker(names: Sequence[str]) -> ObservedWorker:
     return worker
 
 
+_REAL_SUBPROCESS_RUN = subprocess.run
+_QUALIFIED_WORKERS_LOCK = threading.Lock()
+_QUALIFIED_WORKERS: dict[
+    tuple[str, str, tuple[str, ...], tuple[Any, ...]], dict[str, Any]
+] = {}
+_MAX_QUALIFIED_WORKERS = 64
+
+
+def _site_pth_fingerprint() -> tuple[Any, ...]:
+    """Snapshot site-packages and sys.path directories and their .pth files."""
+    directories: list[str] = []
+    seen: set[str] = set()
+    user_site = site.getusersitepackages()
+    candidates = [
+        *site.getsitepackages(),
+        *([user_site] if user_site else ()),
+        *sys.path,
+    ]
+    for entry in candidates:
+        if entry and entry not in seen:
+            seen.add(entry)
+            directories.append(entry)
+    entries: list[Any] = [tuple(sys.path)]
+    for directory in sorted(directories):
+        try:
+            dir_stat = os.stat(directory)
+        except OSError:
+            entries.append((directory, None, ()))
+            continue
+        if not stat.S_ISDIR(dir_stat.st_mode):
+            entries.append(
+                (
+                    directory,
+                    (
+                        dir_stat.st_dev,
+                        dir_stat.st_ino,
+                        dir_stat.st_mtime_ns,
+                        dir_stat.st_ctime_ns,
+                        dir_stat.st_size,
+                    ),
+                    (),
+                )
+            )
+            continue
+        pth_entries: list[tuple[str, tuple[int, int, int, int, int] | None]] = []
+        try:
+            with os.scandir(directory) as scan:
+                for item in scan:
+                    if not item.name.endswith(".pth"):
+                        continue
+                    try:
+                        item_stat = item.stat()
+                    except OSError:
+                        pth_entries.append((item.name, None))
+                    else:
+                        pth_entries.append(
+                            (
+                                item.name,
+                                (
+                                    item_stat.st_dev,
+                                    item_stat.st_ino,
+                                    item_stat.st_mtime_ns,
+                                    item_stat.st_ctime_ns,
+                                    item_stat.st_size,
+                                ),
+                            )
+                        )
+        except OSError:
+            entries.append((directory, None, ()))
+            continue
+        pth_entries.sort()
+        entries.append(
+            (
+                directory,
+                (
+                    dir_stat.st_dev,
+                    dir_stat.st_ino,
+                    dir_stat.st_mtime_ns,
+                    dir_stat.st_ctime_ns,
+                ),
+                tuple(pth_entries),
+            )
+        )
+    return tuple(entries)
+
+
 def qualify_observed_worker(names: Sequence[str]) -> ObservedWorker:
     """Measure current and child interpreters without installing or building."""
     worker = observe_current_worker(names)
     executable = worker.executable
+    expected = {
+        "executable": str(worker.executable),
+        "prefix": str(worker.prefix),
+        "base_prefix": str(worker.base_prefix),
+        "executable_sha256": worker.executable_sha256,
+        "compatibility": worker.compatibility.model_dump(mode="json"),
+    }
+    cache_key = (
+        (
+            str(executable),
+            worker.executable_sha256,
+            tuple(sorted(names)),
+            _site_pth_fingerprint(),
+        )
+        if subprocess.run is _REAL_SUBPROCESS_RUN
+        else None
+    )
+    if cache_key is not None:
+        with _QUALIFIED_WORKERS_LOCK:
+            cached = _QUALIFIED_WORKERS.get(cache_key)
+        if cached == expected:
+            worker.verify()
+            return worker
     result = subprocess.run(
         [str(executable), "-I", "-m", __name__, json.dumps(list(names))],
         env=dict(worker.environment),
@@ -141,17 +254,15 @@ def qualify_observed_worker(names: Sequence[str]) -> ObservedWorker:
         timeout=60,
     )
     measured = json.loads(result.stdout)
-    expected = {
-        "executable": str(worker.executable),
-        "prefix": str(worker.prefix),
-        "base_prefix": str(worker.base_prefix),
-        "executable_sha256": worker.executable_sha256,
-        "compatibility": worker.compatibility.model_dump(mode="json"),
-    }
     if measured != expected:
         msg = "The current interpreter cannot reproduce qualified worker imports"
         raise ValueError(msg)
     worker.verify()
+    if cache_key is not None:
+        with _QUALIFIED_WORKERS_LOCK:
+            if len(_QUALIFIED_WORKERS) >= _MAX_QUALIFIED_WORKERS:
+                _QUALIFIED_WORKERS.clear()
+            _QUALIFIED_WORKERS[cache_key] = measured
     return worker
 
 
@@ -169,6 +280,9 @@ class ObservedCommandEnvironment:
     public_env: ClassVar[tuple[str, ...]] = ()
 
     def __post_init__(self) -> None:
+        from artisan.execution.compute.prepared import freeze_runtime_injections
+        from artisan.execution.environments.native_gpu import native_gpu_environment
+
         object.__setattr__(self, "env", freeze_runtime_injections(self.env))
         native_gpu_environment(self.gpu, self.env)
 
@@ -201,10 +315,14 @@ class ObservedCommandEnvironment:
         resolved = [str(executable), *command[1:]]
         if self.witness is not None:
             resolved = self.witness.wrap(resolved)
+        from artisan.execution.environments.native_gpu import native_gpu_command
+
         return native_gpu_command(self.gpu, resolved, self.scratch)
 
     def prepare_env(self) -> dict[str, str]:
         """Preserve observed activation while replacing owned scratch and injections."""
+        from artisan.execution.environments.native_gpu import native_gpu_environment
+
         home, temporary = self.scratch / "home", self.scratch / "tmp"
         home.mkdir(parents=True, exist_ok=True)
         temporary.mkdir(parents=True, exist_ok=True)

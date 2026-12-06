@@ -8,7 +8,7 @@ from typing import Any
 
 import polars as pl
 
-from artisan.errors import StoreIntegrityError
+from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
 from artisan.orchestration.engine.curator_reuse import (
     recover_curator_reuse,
     reuse_curator_result,
@@ -108,33 +108,38 @@ class CuratorResults:
         """Bind exact source visibility before an ordinary curator may execute."""
         admission = CuratorAdmission.model_validate(admission)
         with self.committer._lock, self.tracker._lock:
-            with self.committer._read_snapshot() as read:
-                history = find_step_attempt(read, admission.record.step_run_id)
-            state = (
-                self.tracker.create_attempt(admission.record)
-                if history is None
-                else history.state
-            )
             reference = CuratorAdmissionReference(
                 step_run_id=admission.record.step_run_id,
                 admission_digest=admission.digest,
             )
-            if (
-                state.status == StepStatus.RUNNING
-                and state.step_spec_id == admission.digest
-                and read_curator_admission(
-                    reference,
-                    delta_root=self.committer.delta_root,
-                    fs=self.committer.fs,
-                )
-                == admission
-            ):
-                return reference
-            if state.status != StepStatus.PENDING:
-                msg = "Only a pending curator may bind its input view"
-                raise StoreIntegrityError(msg)
-            self.tracker.create_attempt(admission.record)
-            publish_curator_admission(admission, self.committer)
+            with self.committer._read_snapshot() as read:
+                history = find_step_attempt(read, admission.record.step_run_id)
+                if history is not None:
+                    state = history.state
+                    if (
+                        state.status == StepStatus.RUNNING
+                        and state.step_spec_id == admission.digest
+                        and read_curator_admission(
+                            reference,
+                            delta_root=self.committer.delta_root,
+                            fs=self.committer.fs,
+                        )
+                        == admission
+                    ):
+                        return reference
+                    if state.status != StepStatus.PENDING:
+                        msg = "Only a pending curator may bind its input view"
+                        raise StoreIntegrityError(msg)
+                    if not self.tracker._record_matches(state, admission.record):
+                        msg = (
+                            f"Conflicting create_attempt retry for "
+                            f"{admission.record.step_run_id}"
+                        )
+                        raise PersistenceIntegrityError(msg)
+                    publish_curator_admission(admission, self.committer, _read=read)
+            if history is None:
+                self.tracker.create_attempt(admission.record)
+                publish_curator_admission(admission, self.committer)
             self.tracker.transition(
                 reference.step_run_id,
                 StepStatus.PENDING,

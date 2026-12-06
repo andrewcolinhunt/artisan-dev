@@ -117,3 +117,87 @@ def test_recognizes_only_publisher_temporary_pattern(name):
     assert publication.is_publication_temporary(name)
     assert not publication.is_publication_temporary(name[:-1])
     assert not publication.is_publication_temporary("../" + name)
+
+
+def test_local_publication_caches_unchanged_ancestors_and_resyncs_modified_parents(
+    tmp_path, monkeypatch
+):
+    with publication._SYNCED_DIR_LOCK:
+        publication._SYNCED_DIR_INODES.clear()
+
+    fsync = os.fsync
+    flushed: list[tuple[int, int]] = []
+
+    def observe(fd: int) -> None:
+        status = os.fstat(fd)
+        flushed.append((status.st_dev, status.st_ino))
+        fsync(fd)
+
+    monkeypatch.setattr(publication.os, "fsync", observe)
+    fs = LocalFileSystem()
+    shard = tmp_path / "tree" / "shard_a"
+
+    # First publish flushes file + full ancestor chain.
+    publication.publish_immutable_bytes(fs, str(shard / "first.json"), b"one")
+    first_dirs = [
+        (p.stat().st_dev, p.stat().st_ino) for p in (shard, shard.parent, tmp_path)
+    ]
+    assert flushed[1:4] == first_dirs
+    assert len(flushed) > 4
+
+    # Second publish in the same directory flushes only the file and immediate parent.
+    flushed.clear()
+    publication.publish_immutable_bytes(fs, str(shard / "second.json"), b"two")
+    assert len(flushed) == 2
+    assert flushed[1] == (shard.stat().st_dev, shard.stat().st_ino)
+
+    # Creating a new sibling subdirectory under shard.parent flushes both the new
+    # directory and shard.parent, then stops at the unchanged tmp_path.
+    flushed.clear()
+    sibling = tmp_path / "tree" / "shard_b"
+    publication.publish_immutable_bytes(fs, str(sibling / "third.json"), b"three")
+    assert flushed[1:] == [
+        (sibling.stat().st_dev, sibling.stat().st_ino),
+        (shard.parent.stat().st_dev, shard.parent.stat().st_ino),
+    ]
+
+
+def test_local_publication_midchain_fsync_failure_caches_nothing_before_retry(
+    tmp_path, monkeypatch
+):
+    with publication._SYNCED_DIR_LOCK:
+        publication._SYNCED_DIR_INODES.clear()
+
+    fsync = os.fsync
+    parent = tmp_path / "retry_tree" / "nested" / "leaf"
+    parent.mkdir(parents=True)
+    fail_target = (parent.parent.stat().st_dev, parent.parent.stat().st_ino)
+    flushed: list[tuple[int, int]] = []
+    should_fail = True
+
+    def fail_on_ancestor(fd: int) -> None:
+        status = os.fstat(fd)
+        key = (status.st_dev, status.st_ino)
+        flushed.append(key)
+        if should_fail and key == fail_target:
+            msg = "ancestor fsync failed"
+            raise OSError(msg)
+        fsync(fd)
+
+    monkeypatch.setattr(publication.os, "fsync", fail_on_ancestor)
+    fs = LocalFileSystem()
+    target = str(parent / "seal.json")
+
+    with pytest.raises(OSError, match="ancestor fsync failed"):
+        publication.publish_immutable_bytes(fs, target, b"sealed")
+    with publication._SYNCED_DIR_LOCK:
+        assert not publication._SYNCED_DIR_INODES
+
+    should_fail = False
+    flushed.clear()
+    publication.publish_immutable_bytes(fs, target, b"sealed")
+    expected_dirs = [
+        (p.stat().st_dev, p.stat().st_ino)
+        for p in (parent, parent.parent, parent.parent.parent, tmp_path)
+    ]
+    assert flushed[1:5] == expected_dirs

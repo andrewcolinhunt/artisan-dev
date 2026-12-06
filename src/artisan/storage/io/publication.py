@@ -6,6 +6,7 @@ import errno
 import os
 import posixpath
 import re
+import threading
 import uuid
 from contextlib import suppress
 
@@ -178,16 +179,47 @@ def _sync_existing_local(fs: LocalFileSystem, path: str) -> None:
     _sync_directory_chain(os.path.dirname(local))
 
 
+_SYNCED_DIR_LOCK = threading.Lock()
+_SYNCED_DIR_INODES: set[tuple[int, int, int, int, int, int]] = set()
+_MAX_SYNCED_DIR_INODES = 4096
+
+
+def _dir_sync_key(status: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (
+        status.st_dev,
+        status.st_ino,
+        status.st_mtime_ns,
+        status.st_ctime_ns,
+        status.st_nlink,
+        status.st_size,
+    )
+
+
+def _fsync_directory(directory: str) -> tuple[int, int, int, int, int, int]:
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        key = _dir_sync_key(os.fstat(descriptor))
+        os.fsync(descriptor)
+        return key
+    finally:
+        os.close(descriptor)
+
+
 def _sync_directory_chain(directory: str) -> None:
     """Persist new ancestor entries as well as the final publication link."""
-    directory = os.path.abspath(directory)
+    current = os.path.abspath(directory)
+    synced: list[tuple[int, int, int, int, int, int]] = [_fsync_directory(current)]
     while True:
-        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-        parent = os.path.dirname(directory)
-        if parent == directory:
-            return
-        directory = parent
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+        parent_key = _dir_sync_key(os.stat(current))
+        with _SYNCED_DIR_LOCK:
+            if parent_key in _SYNCED_DIR_INODES:
+                break
+        synced.append(_fsync_directory(current))
+    with _SYNCED_DIR_LOCK:
+        if len(_SYNCED_DIR_INODES) + len(synced) > _MAX_SYNCED_DIR_INODES:
+            _SYNCED_DIR_INODES.clear()
+        _SYNCED_DIR_INODES.update(synced)
