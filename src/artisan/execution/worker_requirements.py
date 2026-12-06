@@ -18,6 +18,9 @@ from pydantic import BaseModel
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.composites.base.composite_definition import CompositeDefinition
 from artisan.composites.base.snapshots import parameter_class
+from artisan.execution.environments._distribution_index import (
+    installed_packages_distributions,
+)
 from artisan.execution.environments.observed_sources import (
     observed_editable_owners,
     observed_editable_sources,
@@ -29,6 +32,8 @@ from artisan.schemas.execution.prepared_environment import PreparedNativeEnviron
 from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
 from artisan.schemas.operation_config.environment import Environment
 from artisan.utils.application_modules import validate_application_modules
+
+_REAL_OBSERVED_EDITABLE_SOURCES = observed_editable_sources
 
 
 def observed_controller_sources(
@@ -50,7 +55,7 @@ def observed_definition_sources(
     application_modules: Sequence[str] = (),
 ) -> tuple[tuple[str, ...], dict[str, dict[str, Path]]]:
     """Collect observed import ownership for trusted live definition roots."""
-    owners = importlib.metadata.packages_distributions()
+    owners = installed_packages_distributions()
     candidates = set(TRANSPORT_PACKAGES)
     modules = _required_modules(definitions, provider_types, application_modules)
     for module in modules:
@@ -66,7 +71,11 @@ def observed_definition_sources(
             )
         )
     )
-    sources = observed_editable_sources(tuple(sorted(candidates)))
+    candidate_names = tuple(sorted(candidates))
+    if observed_editable_sources is _REAL_OBSERVED_EDITABLE_SOURCES:
+        sources = observed_editable_sources(candidate_names, owners=owners)
+    else:
+        sources = observed_editable_sources(candidate_names)
     names = collect_definition_packages(
         definitions,
         provider_types,
@@ -117,7 +126,7 @@ def collect_definition_packages(
     """
     modules = _required_modules(definitions, provider_types, application_modules)
     distribution_owners = (
-        importlib.metadata.packages_distributions() if owners is None else owners
+        installed_packages_distributions() if owners is None else owners
     )
     selections: dict[str, Mapping[str, Path]] = {
         canonicalize_name(name): files
@@ -290,23 +299,3 @@ def _owned_paths(
     )
     distribution_paths[canonical] = paths
     return paths
-
-
-def _owns_module(
-    module: ModuleType,
-    name: str,
-    selections: Mapping[str, Mapping[str, Path]],
-) -> bool:
-    filename = getattr(module, "__file__", None)
-    if filename is None:
-        return False
-    path = Path(filename).resolve()
-    selected = selections.get(canonicalize_name(name))
-    if selected is not None:
-        return path in {source.resolve() for source in selected.values()}
-    distribution = importlib.metadata.distribution(name)
-    return any(
-        path == Path(str(distribution.locate_file(item))).resolve()
-        for item in distribution.files or ()
-        if ".." not in item.parts
-    )
