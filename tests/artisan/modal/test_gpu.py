@@ -13,7 +13,7 @@ from test_software import binding
 
 from artisan.modal import gpu, runner, software, transport, unit_worker
 from artisan.modal.bindings import PreparedModalImage
-from artisan.modal.gpu import GPUProbe, GPUProbeReply
+from artisan.modal.gpu import GPUProbe, GPUProbeReply, GPUProfileMismatchError
 from artisan.modal.image_store import publish_image
 from artisan.modal.resolution import function_profile
 from artisan.modal.software import ModalSoftware
@@ -196,12 +196,158 @@ def test_worker_rejects_driver_drift_and_invalid_loader(
     loader = Mock()
     monkeypatch.setattr(gpu, "verify_native_gpu_loader", loader)
     changed = current.software_profile().model_copy(update={"shell_sha256": "e" * 64})
-    with pytest.raises(ValueError, match="changed after"):
+    with pytest.raises(GPUProfileMismatchError, match="changed after") as caught:
         gpu.capture_worker_gpu(1, changed)
+    assert isinstance(caught.value, ValueError)
+    assert "shell_sha256(eeeeeeeeeeee->dddddddddddd)" in str(caught.value)
     loader.assert_not_called()
     loader.side_effect = ValueError("foreign libcuda")
     with pytest.raises(ValueError, match="foreign libcuda"):
         gpu.capture_worker_gpu(1, current.software_profile())
+
+
+@pytest.mark.parametrize(
+    ("field_name", "expected_fragment"),
+    [
+        ("device_count", "device_count(2->1)"),
+        ("driver_version", "driver_version('550.54.15'->'test-driver')"),
+        (
+            "device_models",
+            "device_models(('NVIDIA A100',)->('test-model',))",
+        ),
+        ("libcuda_sha256", "libcuda_sha256(111111111111->aaaaaaaaaaaa)"),
+        ("nvidia_smi_sha256", "nvidia_smi_sha256(222222222222->bbbbbbbbbbbb)"),
+        ("ptxjit_sha256", "ptxjit_sha256(333333333333->cccccccccccc)"),
+        ("shell_sha256", "shell_sha256(444444444444->dddddddddddd)"),
+    ],
+)
+def test_gpu_profile_mismatch_reports_exact_drifted_field(
+    monkeypatch: pytest.MonkeyPatch,
+    field_name: str,
+    expected_fragment: str,
+) -> None:
+    current = allocation()
+    monkeypatch.setattr(gpu, "capture_native_gpu", lambda _: current)
+    loader = Mock()
+    monkeypatch.setattr(gpu, "verify_native_gpu_loader", loader)
+
+    payload = current.software_profile().model_dump(mode="python")
+    if field_name == "device_count":
+        payload["device_count"] = 2
+    elif field_name == "driver_version":
+        payload["driver"]["driver_version"] = "550.54.15"
+    elif field_name == "device_models":
+        payload["driver"]["device_models"] = ("NVIDIA A100",)
+    elif field_name == "libcuda_sha256":
+        payload["driver"]["libcuda_sha256"] = "1" * 64
+        payload["libraries"] = (
+            {"name": "libcuda.so.1", "sha256": "1" * 64},
+            payload["libraries"][1],
+        )
+    elif field_name == "nvidia_smi_sha256":
+        payload["driver"]["nvidia_smi_sha256"] = "2" * 64
+    elif field_name == "ptxjit_sha256":
+        payload["libraries"] = (
+            payload["libraries"][0],
+            {"name": "libnvidia-ptxjitcompiler.so.1", "sha256": "3" * 64},
+        )
+    else:
+        payload["shell_sha256"] = "4" * 64
+
+    expected = NativeGPUSoftware.model_validate(payload)
+    with pytest.raises(GPUProfileMismatchError) as caught:
+        gpu.capture_worker_gpu(1, expected)
+
+    message = str(caught.value)
+    assert isinstance(caught.value, ValueError)
+    assert message.startswith(
+        "Modal GPU software changed after current qualification: "
+    )
+    assert expected_fragment in message
+    # Unchanged fields are omitted
+    all_fields = {
+        "device_count",
+        "driver_version",
+        "device_models",
+        "libcuda_sha256",
+        "nvidia_smi_sha256",
+        "ptxjit_sha256",
+        "shell_sha256",
+    }
+    for unchanged in all_fields - {field_name}:
+        assert unchanged not in message
+    assert "GPU-" not in message
+    assert "/driver/" not in message
+    assert len(message) <= 512
+    loader.assert_not_called()
+
+
+def test_gpu_profile_mismatch_all_fields_differ_and_length_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import artisan.modal as modal_pkg
+
+    assert "GPUProfileMismatchError" not in modal_pkg.__all__
+
+    current = allocation()
+    monkeypatch.setattr(gpu, "capture_native_gpu", lambda _: current)
+    monkeypatch.setattr(gpu, "verify_native_gpu_loader", Mock())
+
+    expected = NativeGPUSoftware.model_validate(
+        {
+            "device_count": 2,
+            "driver": {
+                "driver_version": "550.54.15",
+                "device_models": ("NVIDIA A100-SXM4-80GB",),
+                "libcuda_sha256": "1" * 64,
+                "nvidia_smi_sha256": "2" * 64,
+            },
+            "libraries": (
+                {"name": "libcuda.so.1", "sha256": "1" * 64},
+                {"name": "libnvidia-ptxjitcompiler.so.1", "sha256": "3" * 64},
+            ),
+            "shell_sha256": "4" * 64,
+        }
+    )
+    with pytest.raises(GPUProfileMismatchError) as caught:
+        gpu.capture_worker_gpu(1, expected)
+
+    message = str(caught.value)
+    assert len(message) <= 512
+    assert "GPU-" not in message
+    assert "/driver/" not in message
+    for token in (
+        "device_count(2->1)",
+        "driver_version('550.54.15'->'test-driver')",
+        "device_models(('NVIDIA A100-SXM4-80GB',)->('test-model',))",
+        "libcuda_sha256(111111111111->aaaaaaaaaaaa)",
+        "nvidia_smi_sha256(222222222222->bbbbbbbbbbbb)",
+        "ptxjit_sha256(333333333333->cccccccccccc)",
+        "shell_sha256(444444444444->dddddddddddd)",
+    ):
+        assert token in message
+
+    # Extremely long model/driver strings still stay capped at <= 512 chars
+    huge_expected = NativeGPUSoftware.model_validate(
+        {
+            "device_count": 2,
+            "driver": {
+                "driver_version": "v" * 300,
+                "device_models": ("m" * 300,),
+                "libcuda_sha256": "1" * 64,
+                "nvidia_smi_sha256": "2" * 64,
+            },
+            "libraries": (
+                {"name": "libcuda.so.1", "sha256": "1" * 64},
+                {"name": "libnvidia-ptxjitcompiler.so.1", "sha256": "3" * 64},
+            ),
+            "shell_sha256": "4" * 64,
+        }
+    )
+    with pytest.raises(GPUProfileMismatchError) as huge_caught:
+        gpu.capture_worker_gpu(1, huge_expected)
+    assert len(str(huge_caught.value)) == 512
+    assert str(huge_caught.value).endswith("...")
 
 
 @pytest.mark.usefixtures("unit_runtime")

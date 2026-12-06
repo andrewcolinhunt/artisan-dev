@@ -13,11 +13,11 @@ import pytest
 from conftest import InMemoryVolume
 from pydantic import ValidationError
 
-from artisan.modal import transport, unit_worker
+from artisan.modal import gpu, runtime, transport, unit_worker
 from artisan.modal.bindings import ModalFunctionRuntime, PreparedModalImage
 from artisan.modal.gpu import GPUProbe, GPUProbeReply
 from artisan.modal.transport import ModalCall
-from artisan.modal.unit_worker import ModalUnitCall, invoke_unit
+from artisan.modal.unit_worker import ModalUnitCall, ModalUnitResult, invoke_unit
 from artisan.operations.examples.data_generator import DataGenerator
 from artisan.orchestration.runner_api import (
     AssignmentAttempt,
@@ -362,7 +362,7 @@ def test_invoke_unit_downloads_inputs_uploads_outputs_and_manages_unit_root(
         call=_make_call(image, attempt, preserve_working=preserve_working),
     )
     raw = invoke_unit(request.model_dump_json().encode())
-    outcome = InertCallResult.model_validate_json(raw)
+    outcome = ModalUnitResult.model_validate_json(raw).outcome
     assert outcome.ownership == OwnershipState.CLOSED
     assert outcome.reply is not None
     reply = AssignmentReply.model_validate_json(outcome.reply)
@@ -491,7 +491,10 @@ def test_invoke_unit_downloads_sharded_carriers_and_external_access(
         call=_make_call(image, attempt),
     )
     raw = invoke_unit(request.model_dump_json().encode())
-    assert InertCallResult.model_validate_json(raw).ownership == OwnershipState.CLOSED
+    assert (
+        ModalUnitResult.model_validate_json(raw).outcome.ownership
+        == OwnershipState.CLOSED
+    )
     assert observed_files["admission"] == record_bytes
     assert observed_files["access"] == access_bytes
     assert observed_files["carrier"] == carrier_bytes
@@ -555,7 +558,7 @@ def test_invoke_unit_enforces_single_lease_and_poisons_on_unknown(
         release.set()
         worker_thread.join(2)
 
-    outcome = InertCallResult.model_validate_json(results[0])
+    outcome = ModalUnitResult.model_validate_json(results[0]).outcome
     assert outcome.ownership == OwnershipState.UNKNOWN
     # unit_root retained on UNKNOWN
     assert (transport.WORKING_ROOT / f"unit-{nonce_1}").exists()
@@ -608,7 +611,7 @@ def test_invoke_unit_converts_upload_failure_into_closed_infrastructure_reply(
         call=_make_call(image, attempt, sensitive_values=("secret-token",)),
     )
     raw = invoke_unit(request.model_dump_json().encode())
-    outcome = InertCallResult.model_validate_json(raw)
+    outcome = ModalUnitResult.model_validate_json(raw).outcome
     assert outcome.ownership == OwnershipState.CLOSED
     assert outcome.reply is not None
     reply = AssignmentReply.model_validate_json(outcome.reply)
@@ -724,7 +727,7 @@ def test_invoke_unit_detects_tampered_inputs_before_science(
         call=_make_call(image, attempt),
     )
     raw = invoke_unit(request.model_dump_json().encode())
-    outcome = InertCallResult.model_validate_json(raw)
+    outcome = ModalUnitResult.model_validate_json(raw).outcome
     assert outcome.ownership == OwnershipState.CLOSED
     assert outcome.reply is not None
     reply = AssignmentReply.model_validate_json(outcome.reply)
@@ -894,7 +897,7 @@ def test_invoke_unit_detects_tampered_external_access_and_carrier_before_science
         call=_make_call(image, attempt),
     )
     raw = invoke_unit(request.model_dump_json().encode())
-    outcome = InertCallResult.model_validate_json(raw)
+    outcome = ModalUnitResult.model_validate_json(raw).outcome
     assert outcome.ownership == OwnershipState.CLOSED
     assert outcome.reply is not None
     reply = AssignmentReply.model_validate_json(outcome.reply)
@@ -1017,3 +1020,315 @@ def test_upload_outputs_rejects_symlinked_delivery_dirs_and_files(
     with pytest.raises(ValueError, match="symlink"):
         unit_worker._upload_outputs(volume, 0, staged_root, delivery_id)
     assert volume.files == {}
+
+
+def test_modal_unit_result_round_trip_and_strict_validation() -> None:
+    outcome = InertCallResult(
+        entry_id=uuid4(),
+        ownership=OwnershipState.CLOSED,
+        reply=b"reply",
+        retained_working=False,
+    )
+    with_task = ModalUnitResult(outcome=outcome, task_id="ta-01ABC123XYZ")
+    assert ModalUnitResult.model_validate_json(with_task.model_dump_json()) == with_task
+
+    without_task = ModalUnitResult(outcome=outcome, task_id=None)
+    assert (
+        ModalUnitResult.model_validate_json(without_task.model_dump_json())
+        == without_task
+    )
+
+    for bad_task in ("", "fc-01ABC", "ta-bad_id!", "ta-" + "a" * 126):
+        with pytest.raises(ValidationError):
+            ModalUnitResult(outcome=outcome, task_id=bad_task)
+
+    for bad_version in (True, "1", 2):
+        with pytest.raises(ValidationError):
+            ModalUnitResult.model_validate(
+                {
+                    "domain": "artisan.modal-unit-result",
+                    "schema_version": bad_version,
+                    "outcome": outcome.model_dump(),
+                    "task_id": None,
+                }
+            )
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_invoke_unit_input_staging_failure_wraps_in_modal_unit_result_without_task_id(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image, _, _ = prepared
+    plan = compile_definition(DataGenerator, params={"count": 1})
+    attempt = _make_attempt(plan.recipe.digest, _empty_boundary().input_context_digest)
+    capture = Mock(side_effect=AssertionError("must not inspect SDK singleton"))
+    monkeypatch.setattr(unit_worker, "try_capture_modal_task_id", capture)
+    monkeypatch.setattr(
+        unit_worker,
+        "_open_transfer_volume",
+        Mock(side_effect=OSError("volume unavailable")),
+    )
+
+    nonce = uuid4()
+    unit_root = transport.WORKING_ROOT / f"unit-{nonce}"
+    request = ModalUnitCall(
+        nonce=nonce,
+        transfer_volume_id="vo-missing",
+        unit_index=0,
+        call=_make_call(image, attempt),
+    )
+    raw = invoke_unit(request.model_dump_json().encode())
+    result = ModalUnitResult.model_validate_json(raw)
+    assert result.task_id is None
+    assert result.outcome.ownership == OwnershipState.CLOSED
+    assert result.outcome.reply is not None
+    reply = AssignmentReply.model_validate_json(result.outcome.reply)
+    assert reply.kind == "infrastructure"
+    assert reply.message is not None
+    assert "Modal input staging failed" in reply.message
+    capture.assert_not_called()
+    assert not unit_root.exists()
+    assert unit_worker._lease.acquire(blocking=False)
+    unit_worker._lease.release()
+
+
+def _gpu_allocation() -> NativeGPUAllocation:
+    return NativeGPUAllocation.model_validate(
+        {
+            "devices": ["GPU-00000000-0000-0000-0000-000000000001"],
+            "driver": {
+                "driver_version": "550.90.07",
+                "device_models": ["NVIDIA A10G"],
+                "libcuda_sha256": "a" * 64,
+                "nvidia_smi_sha256": "b" * 64,
+            },
+            "libraries": [
+                {
+                    "name": "libcuda.so.1",
+                    "path": "/driver/libcuda.so.1",
+                    "sha256": "a" * 64,
+                },
+                {
+                    "name": "libnvidia-ptxjitcompiler.so.1",
+                    "path": "/driver/libnvidia-ptxjitcompiler.so.1",
+                    "sha256": "c" * 64,
+                },
+            ],
+            "shell_sha256": "d" * 64,
+        }
+    )
+
+
+def _make_gpu_call(
+    image: PreparedModalImage, attempt: AssignmentAttempt, expected_gpu: object
+) -> ModalCall:
+    base = _make_call(image, attempt)
+    return ModalCall.model_validate(
+        {
+            **base.model_dump(),
+            "function": base.function.model_copy(
+                update={"gpu_count": 1, "gpu_type": "A10G"}
+            ),
+            "gpu": expected_gpu,
+        }
+    )
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_invoke_unit_gpu_profile_mismatch_returns_closed_infrastructure_and_releases_lease(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from modal._runtime.container_io_manager import _ContainerIOManager
+
+    image, _, _ = prepared
+    plan = compile_definition(DataGenerator, params={"count": 1})
+    attempt = _make_attempt(plan.recipe.digest, _empty_boundary().input_context_digest)
+    volume = InMemoryVolume()
+    _seed_empty_admission(volume, attempt)
+    monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
+
+    actual = _gpu_allocation()
+    expected = actual.software_profile().model_copy(update={"shell_sha256": "e" * 64})
+    for name in (
+        "verify_worker_activation",
+        "verify_modal_runtime",
+        "verify_modal_function",
+        "verify_runtime_compatibility",
+    ):
+        monkeypatch.setattr(transport, name, Mock())
+    monkeypatch.setattr(gpu, "capture_native_gpu", lambda _count: actual)
+    loader = Mock()
+    monkeypatch.setattr(gpu, "verify_native_gpu_loader", loader)
+    execute_inert = Mock()
+    monkeypatch.setattr(transport, "execute_inert_call", execute_inert)
+    monkeypatch.setattr(runtime, "verify_modal_runtime", lambda _exp: None)
+    monkeypatch.setattr(
+        _ContainerIOManager,
+        "_singleton",
+        SimpleNamespace(task_id="ta-01GPUMISMATCH"),
+    )
+
+    nonce = uuid4()
+    unit_root = transport.WORKING_ROOT / f"unit-{nonce}"
+    request = ModalUnitCall(
+        nonce=nonce,
+        transfer_volume_id=volume.object_id,
+        unit_index=0,
+        call=_make_gpu_call(image, attempt, expected),
+    )
+    raw = invoke_unit(request.model_dump_json().encode())
+    result = ModalUnitResult.model_validate_json(raw)
+    assert result.task_id == "ta-01GPUMISMATCH"
+    assert result.outcome.ownership == OwnershipState.CLOSED
+    assert result.outcome.reply is not None
+    reply = AssignmentReply.model_validate_json(result.outcome.reply)
+    assert reply.kind == "infrastructure"
+    assert reply.message is not None
+    assert "GPUProfileMismatchError" in reply.message
+    assert "Modal GPU software changed after current qualification" in reply.message
+    assert "shell_sha256(eeeeeeeeeeee->dddddddddddd)" in reply.message
+    loader.assert_not_called()
+    execute_inert.assert_not_called()
+    assert not unit_root.exists()
+    assert unit_worker._lease.acquire(blocking=False)
+    unit_worker._lease.release()
+
+
+@pytest.mark.usefixtures("unit_runtime")
+@pytest.mark.parametrize(
+    "failure_kind",
+    ["verify_modal_function", "verify_native_gpu_loader", "base_exception"],
+)
+def test_invoke_unit_non_profile_preflight_and_base_exceptions_poison_lease(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    failure_kind: str,
+) -> None:
+    class SyntheticCancellation(BaseException):
+        pass
+
+    image, _, _ = prepared
+    plan = compile_definition(DataGenerator, params={"count": 1})
+    attempt = _make_attempt(plan.recipe.digest, _empty_boundary().input_context_digest)
+    volume = InMemoryVolume()
+    _seed_empty_admission(volume, attempt)
+    monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
+
+    actual = _gpu_allocation()
+    for name in (
+        "verify_worker_activation",
+        "verify_modal_runtime",
+        "verify_modal_function",
+        "verify_runtime_compatibility",
+    ):
+        monkeypatch.setattr(transport, name, Mock())
+    monkeypatch.setattr(gpu, "capture_native_gpu", lambda _count: actual)
+    monkeypatch.setattr(gpu, "verify_native_gpu_loader", Mock())
+
+    expected_exc: type[BaseException]
+    if failure_kind == "verify_modal_function":
+        monkeypatch.setattr(
+            transport,
+            "verify_modal_function",
+            Mock(side_effect=ValueError("wrong function")),
+        )
+        expected_exc = ValueError
+    elif failure_kind == "verify_native_gpu_loader":
+        monkeypatch.setattr(
+            gpu,
+            "verify_native_gpu_loader",
+            Mock(side_effect=ValueError("foreign libcuda")),
+        )
+        expected_exc = ValueError
+    else:
+        monkeypatch.setattr(
+            transport,
+            "execute_inert_call",
+            Mock(side_effect=SyntheticCancellation("cancelled")),
+        )
+        expected_exc = SyntheticCancellation
+
+    nonce = uuid4()
+    unit_root = transport.WORKING_ROOT / f"unit-{nonce}"
+    request = ModalUnitCall(
+        nonce=nonce,
+        transfer_volume_id=volume.object_id,
+        unit_index=0,
+        call=_make_gpu_call(image, attempt, actual.software_profile()),
+    )
+    with pytest.raises(expected_exc):
+        invoke_unit(request.model_dump_json().encode())
+    assert unit_root.exists()
+    assert not unit_worker._lease.acquire(blocking=False)
+
+
+@pytest.mark.usefixtures("unit_runtime")
+@pytest.mark.parametrize(
+    ("raw_task_id", "expected_task_id"),
+    [
+        ("ta-01VALIDTASK99", "ta-01VALIDTASK99"),
+        ("malformed-task-id!", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_invoke_unit_captures_valid_task_id_and_ignores_malformed_without_failing(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    raw_task_id: str | None,
+    expected_task_id: str | None,
+) -> None:
+    from types import SimpleNamespace
+
+    from modal._runtime.container_io_manager import _ContainerIOManager
+
+    image, _, _ = prepared
+    plan = compile_definition(DataGenerator, params={"count": 1})
+    attempt = _make_attempt(plan.recipe.digest, _empty_boundary().input_context_digest)
+    volume = InMemoryVolume()
+    _seed_empty_admission(volume, attempt)
+    monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
+    monkeypatch.setattr(runtime, "verify_modal_runtime", lambda _exp: None)
+    monkeypatch.setattr(
+        _ContainerIOManager,
+        "_singleton",
+        SimpleNamespace(task_id=raw_task_id),
+    )
+
+    nonce = uuid4()
+    unit_root = transport.WORKING_ROOT / f"unit-{nonce}"
+
+    def fake_execute_call(_call: ModalCall, _control: object) -> InertCallResult:
+        receipt, diagnostics, _ = _stage_synthetic_delivery(
+            unit_root / "staged", attempt, include_carrier=False
+        )
+        reply = AssignmentReply(
+            attempt=attempt, kind="success", receipt=receipt, diagnostics=diagnostics
+        )
+        return InertCallResult(
+            entry_id=uuid4(),
+            ownership=OwnershipState.CLOSED,
+            reply=reply.model_dump_json().encode(),
+            retained_working=False,
+        )
+
+    monkeypatch.setattr(unit_worker, "execute_call", fake_execute_call)
+    request = ModalUnitCall(
+        nonce=nonce,
+        transfer_volume_id=volume.object_id,
+        unit_index=0,
+        call=_make_call(image, attempt),
+    )
+    raw = invoke_unit(request.model_dump_json().encode())
+    result = ModalUnitResult.model_validate_json(raw)
+    assert result.task_id == expected_task_id
+    assert result.outcome.ownership == OwnershipState.CLOSED
+    assert result.outcome.reply is not None
+    assert AssignmentReply.model_validate_json(result.outcome.reply).kind == "success"
+    assert not unit_root.exists()
+    assert unit_worker._lease.acquire(blocking=False)
+    unit_worker._lease.release()

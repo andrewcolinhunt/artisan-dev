@@ -96,7 +96,7 @@ def _exercise(
         progress.update(phase="gpu_stale_negative")
         results["stale_profile"] = stale_gpu(pipeline, runner, resources)
     report["pipeline_ownership"] = pipeline.ownership_state().value
-    if group in {"cpu", "callbacks"}:
+    if group in {"cpu", "callbacks", "gpu"}:
         assert pipeline.ownership_state() == OwnershipState.CLOSED
     else:
         assert pipeline.ownership_state() == OwnershipState.UNKNOWN

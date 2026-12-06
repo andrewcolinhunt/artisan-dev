@@ -36,8 +36,8 @@ if TYPE_CHECKING:
     import modal
 
 BASE_IMAGE = (
-    "python:3.12.12-slim-bookworm@"
-    "sha256:593bd06efe90efa80dc4eee3948be7c0fde4134606dd40d8dd8dbcade98e669c"
+    "python:3.12.12-bookworm@"
+    "sha256:c0abd0758831ad99b7a29e0c1a875da9c4abb9a2e3f21e2eeb585dbcadfb6cd0"
 )
 INPUT_ROOT = Path("/opt/artisan/image-inputs")
 INSTALL_PROGRAM = '''"""Install only captured canonical image inputs at their final paths."""

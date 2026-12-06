@@ -19,7 +19,8 @@ from pydantic import (
 
 from artisan.modal import transport
 from artisan.modal.diagnostics import redacted_message
-from artisan.modal.gpu import GPUProbe, probe_gpu
+from artisan.modal.gpu import GPUProbe, GPUProfileMismatchError, probe_gpu
+from artisan.modal.runtime import try_capture_modal_task_id
 from artisan.modal.transport import ModalCall, execute_call
 from artisan.orchestration.runner_api import (
     AssignmentReply,
@@ -62,6 +63,27 @@ class ModalUnitCall(BaseModel):
     def _assignment_call_only(self) -> Self:
         AssignmentReplyContext.model_validate_json(self.call.reply_context)
         return self
+
+
+class ModalUnitResult(BaseModel):
+    """One Modal unit invocation outcome with optional worker-captured task identity."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    domain: Literal["artisan.modal-unit-result"] = "artisan.modal-unit-result"
+    schema_version: Literal[1] = 1
+    outcome: InertCallResult
+    task_id: str | None = Field(
+        default=None, pattern=r"^ta-[A-Za-z0-9]+$", max_length=128
+    )
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _strict_version(cls, value: object) -> object:
+        if type(value) is not int:
+            msg = "Modal unit result schema version must be an integer"
+            raise ValueError(msg)
+        return value
 
 
 _REQUEST: TypeAdapter[ModalUnitCall | GPUProbe] = TypeAdapter(ModalUnitCall | GPUProbe)
@@ -238,9 +260,28 @@ def invoke_unit(encoded: bytes) -> bytes:
                 retained_working=preserve_working,
             )
             closed = True
-            return outcome.model_dump_json().encode()
+            return (
+                ModalUnitResult(outcome=outcome, task_id=None)
+                .model_dump_json()
+                .encode()
+            )
 
-        outcome = execute_call(request.call, InertCallControl())
+        try:
+            outcome = execute_call(request.call, InertCallControl())
+        except GPUProfileMismatchError as gpu_error:
+            outcome = _closed_infrastructure_outcome(
+                reply_context,
+                f"{type(gpu_error).__name__}: {gpu_error}",
+                retained_working=preserve_working,
+            )
+            closed = True
+            task_id = try_capture_modal_task_id(request.call.runtime)
+            return (
+                ModalUnitResult(outcome=outcome, task_id=task_id)
+                .model_dump_json()
+                .encode()
+            )
+
         if outcome.ownership == OwnershipState.CLOSED and outcome.reply is not None:
             assignment_reply = AssignmentReply.model_validate_json(outcome.reply)
             if assignment_reply.kind == "success":
@@ -260,7 +301,10 @@ def invoke_unit(encoded: bytes) -> bytes:
                         retained_working=outcome.retained_working,
                     )
         closed = outcome.ownership == OwnershipState.CLOSED
-        return outcome.model_dump_json().encode()
+        task_id = try_capture_modal_task_id(request.call.runtime)
+        return (
+            ModalUnitResult(outcome=outcome, task_id=task_id).model_dump_json().encode()
+        )
     finally:
         if unit_root is not None and closed and not preserve_working:
             try:

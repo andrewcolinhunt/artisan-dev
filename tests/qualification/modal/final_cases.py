@@ -229,11 +229,12 @@ def stale_gpu(
     assert len(handles) == 2
     owner = handles[0].worker_owner
     assert isinstance(owner, ModalUnitOwner)
-    assert owner.ownership_state() == OwnershipState.UNKNOWN
+    assert owner.ownership_state() == OwnershipState.CLOSED
     diagnostics = " ".join(event.message or "" for event in owner.observations)
     assert "Modal GPU software changed after current qualification" in diagnostics
+    assert "shell_sha256" in diagnostics
     return {
         "worker_rejected_before_inert_entry": True,
         "controller_failure": failure,
-        "unknown_retained": True,
+        "unknown_retained": False,
     }

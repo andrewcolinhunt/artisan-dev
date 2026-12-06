@@ -37,6 +37,9 @@ class CallObservation(BaseModel):
     call_id: str | None = Field(
         default=None, pattern=r"^fc-[A-Za-z0-9]+$", max_length=128
     )
+    task_id: str | None = Field(
+        default=None, pattern=r"^ta-[A-Za-z0-9]+$", max_length=128
+    )
     error_type: str | None = Field(default=None, max_length=128)
     message: str | None = Field(default=None, max_length=1024)
     core_ownership: OwnershipState | None = None

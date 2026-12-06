@@ -76,3 +76,45 @@ def test_function_identity_requires_active_exact_image_resources_and_one_input(
     definition.max_concurrent_inputs = 2
     with pytest.raises(ValidationError, match="max_inputs"):
         runtime.capture_modal_function()
+
+
+def test_try_capture_modal_task_id_requires_verified_runtime_and_valid_pattern(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from modal._runtime.container_io_manager import _ContainerIOManager
+
+    from artisan.modal.bindings import ModalRuntimePayload
+
+    expected = ModalRuntimePayload(sdk_version="1.4.1")
+
+    # Outside an active Modal worker singleton returns None without verifying runtime
+    monkeypatch.setattr(_ContainerIOManager, "_singleton", None)
+    assert runtime.try_capture_modal_task_id(expected) is None
+
+    # Active singleton with unverified runtime returns None
+    monkeypatch.setattr(
+        _ContainerIOManager,
+        "_singleton",
+        SimpleNamespace(task_id="ta-01ABC123XYZ"),
+    )
+    monkeypatch.setattr(
+        runtime,
+        "verify_modal_runtime",
+        lambda _exp: (_ for _ in ()).throw(ValueError("unverified")),
+    )
+    assert runtime.try_capture_modal_task_id(expected) is None
+
+    # Active singleton with verified runtime returns valid task_id
+    monkeypatch.setattr(runtime, "verify_modal_runtime", lambda _exp: None)
+    assert runtime.try_capture_modal_task_id(expected) == "ta-01ABC123XYZ"
+
+    # Missing, empty, non-string, malformed, or overly long task_id returns None
+    for invalid in (None, "", 12345, "fc-01ABC123", "ta-bad_id!", "ta-" + "a" * 126):
+        monkeypatch.setattr(
+            _ContainerIOManager,
+            "_singleton",
+            SimpleNamespace(task_id=invalid),
+        )
+        assert runtime.try_capture_modal_task_id(expected) is None
