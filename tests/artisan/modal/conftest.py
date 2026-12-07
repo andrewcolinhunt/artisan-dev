@@ -13,6 +13,22 @@ from typing import BinaryIO
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _isolate_modal_credentials(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Prevent offline Modal tests from reading live cloud credentials."""
+    if request.node.get_closest_marker("modal") is not None:
+        return
+    monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
+    monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
+    monkeypatch.delenv("MODAL_PROFILE", raising=False)
+    monkeypatch.setenv("MODAL_CONFIG_PATH", str(tmp_path / "no-modal.toml"))
+
+
 from artisan.modal import transport, unit_worker
 from artisan.modal.bindings import (
     ImageEnvironment,
