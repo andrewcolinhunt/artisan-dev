@@ -107,6 +107,16 @@ software coverage before decoding live calls; a driver-only import or a stored
 module name is insufficient authorization. See
 [application loading](../../docs/how-to-guides/configuring-execution.md#load-application-definitions-in-every-process).
 
+Make every user-facing operation discoverable through the application's single
+catalog contract: list its module path in `__artisan_operations__` on the
+application package (sourced from a plain-string catalog module, never eager
+imports in `<app>/__init__.py` or `<app>/operations/__init__.py`), keep heavy
+or optional runtime dependencies out of module top-level imports, and keep a
+static completeness test so new operations cannot drift out of discovery.
+Verify discovery with `artisan op list --load-module <app>` or
+`artisan.registry.discover(["<app>"], include_environment=False)`. See
+[Make the operation discoverable](../../docs/how-to-guides/writing-creator-operations.md#make-the-operation-discoverable).
+
 Test pure scientific logic directly when useful, then check the actual lifecycle.
 Use `run_operation` or `Executor.run` for local creator/composite execution and
 verification without a store, or a small pipeline for curator and durable

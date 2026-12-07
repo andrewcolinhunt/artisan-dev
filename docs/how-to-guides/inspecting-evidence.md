@@ -34,9 +34,12 @@ assessment. Its version, origin, and digest identify the installed distribution
 or editable checkout. Read it before reusing instructions from another version.
 
 These commands do not import application modules or read a store. To discover
-registered operations, load the application's trusted modules explicitly:
+registered operations, load the application's trusted modules explicitly (any
+`__artisan_operations__` catalog declared on an authorized module is expanded
+automatically):
 
 ```bash
+artisan op list --load-module artisan.operations.examples
 artisan inspect run list_operations --load-module artisan.operations.examples --json
 artisan inspect run capabilities --load-module artisan.operations.examples --json
 ```
@@ -65,9 +68,10 @@ an empty object. Invalid JSON, duplicate keys, non-finite numbers, undeclared
 fields and incorrect field types fail before querying the store.
 
 Use repeated `--load-module` flags for trusted installed applications whose
-operations or artifact types you need. Explicit flags replace the comma-separated
-`ARTISAN_LOAD_MODULES` list. `--delta-root` takes precedence over
-`ARTISAN_DELTA_ROOT`.
+operations or artifact types you need. Explicit flags merge after the
+comma-separated `ARTISAN_LOAD_MODULES` list (deduplicated in order); clear
+`ARTISAN_LOAD_MODULES=` in the shell to ignore an inherited environment value.
+`--delta-root` takes precedence over `ARTISAN_DELTA_ROOT`.
 Application imports can run code; use only modules you trust. Discovery queries
 expose import failures, while store queries stop when required application
 registration fails.

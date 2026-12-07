@@ -1302,6 +1302,54 @@ recorded keys and fixed settings.
 
 ---
 
+(make-the-operation-discoverable)=
+## Make the operation discoverable
+
+Expose user-facing operations through a single package-level catalog so
+`artisan op list`, `artisan inspect run list_operations`, `artisan-mcp`, and
+`artisan.registry.discover()` find them when a caller authorizes your
+application package:
+
+1. Put your operation module paths (plain dotted strings, not imported classes)
+   in a dedicated non-ancestor module such as `my_app/_operations_catalog.py`.
+2. Re-export that sequence as `__artisan_operations__` from `my_app/__init__.py`.
+   Keep `my_app/__init__.py` limited to schema registrations and string
+   declarations, and keep `my_app/operations/__init__.py` free of eager
+   operation imports—Python executes ancestor `__init__.py` files whenever a
+   worker imports a single operation.
+3. Keep operation modules import-cheap: defer heavy or optional runtime
+   libraries (`torch`, native toolkits, optional extras) inside phase methods
+   or isolated tool commands so discovery succeeds with base dependencies only.
+4. Guard the catalog with a fast AST unit test that scans your operations tree
+   without importing modules and asserts every concrete `OperationDefinition`
+   module is listed (or explicitly excluded).
+
+```python
+# my_app/_operations_catalog.py
+OPERATION_MODULES: tuple[str, ...] = (
+    "my_app.operations.scale_data",
+)
+
+# my_app/__init__.py
+from my_app import schemas as _schemas  # noqa: F401
+from my_app._operations_catalog import (
+    OPERATION_MODULES as __artisan_operations__,
+)
+```
+
+`bootstrap_applications(("my_app",))` imports only `my_app` (registering
+artifact types without importing operation modules), whereas
+`discover(["my_app"])` validates every declared module is within `my_app` and
+imports each one individually for attribution and error isolation. Verify from
+the shell:
+
+```bash
+artisan op list --load-module my_app
+artisan op describe scale_data --load-module my_app --json
+```
+
+---
+
 ## Verify
 
 Use `run_operation` or `Executor` from [Call without a pipeline](#call-operation-directly)

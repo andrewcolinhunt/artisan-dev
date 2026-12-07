@@ -5,10 +5,13 @@ description: Write or update an Artisan pipeline script that submits operations 
 
 # Write an Artisan Pipeline
 
-Build the requested workflow from existing operations where possible. If an
-operation catalog is available, inspect names, input/output roles, and parameter
-contracts there; otherwise use installed definitions and examples. Do not infer
-role names from class names.
+Build the requested workflow from existing operations where possible. Inspect
+available operations, input/output roles, and parameter contracts through the
+operation catalog (`artisan op list --load-module <app>` and
+`artisan op describe <name> --load-module <app>`, or
+`artisan inspect run list_operations --load-module <app> --json`); otherwise
+use installed definitions and examples. Do not infer role names from class
+names.
 
 Use [Build a Pipeline](../../docs/how-to-guides/building-a-pipeline.md) for maintained
 examples and [Configure Execution](../../docs/how-to-guides/configuring-execution.md)
