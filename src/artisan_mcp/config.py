@@ -1,8 +1,8 @@
 """Server configuration for the Artisan MCP server.
 
 Env names are pinned per field with ``validation_alias``. The ``artisan-mcp``
-CLI sets these same env vars from its flags, so the CLI and a client-launched
-server share one resolution path.
+CLI resolves ``--delta-root`` and repeatable ``--load-module`` flags against
+the same environment variables before constructing ``ArtisanMCPConfig``.
 """
 
 from __future__ import annotations

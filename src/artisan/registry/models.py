@@ -102,13 +102,15 @@ class DiscoverySource(BaseModel):
 
     Attributes:
         kind: Origin category — ``"builtin"`` for Artisan's own ops,
-            ``"manual"`` for kwarg/env-var modules.
+            ``"manual"`` for kwarg/env-var modules, ``"application"`` for
+            operation modules declared via ``__artisan_operations__`` on an
+            authorized module.
         module: Dotted Python module path.
         classes_registered: Names of ``OperationDefinition`` subclasses
             that were registered by importing this module.
     """
 
-    kind: Literal["builtin", "manual"]
+    kind: Literal["builtin", "manual", "application"]
     module: str
     classes_registered: list[str] = []
 

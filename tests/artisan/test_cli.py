@@ -609,3 +609,57 @@ def test_removed_operation_deployment_commands_reject_during_parsing(command, ca
         main(command)
     assert caught.value.code == 2
     assert "invalid choice" in capsys.readouterr().err
+
+
+def test_op_list_and_describe_accept_load_module_and_expand_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    pkg = tmp_path / "cli_catalog_app"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text(
+        '__artisan_operations__ = ("cli_catalog_app.sample_op",)\n'
+    )
+    (pkg / "sample_op.py").write_text(
+        "from artisan.operations.base import OperationDefinition\n"
+        "class CliCatalogSampleOp(OperationDefinition):\n"
+        "    name = 'cli_catalog_sample'\n"
+        "    description = 'Discovered via --load-module'\n"
+        "    def execute_function(self, inputs):\n"
+        "        return None\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delenv("ARTISAN_LOAD_MODULES", raising=False)
+
+    assert (
+        main(
+            [
+                "op",
+                "list",
+                "--load-module",
+                "cli_catalog_app",
+                "--query",
+                "cli_catalog_sample",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    listed = json.loads(capfd.readouterr().out)
+    assert [item["name"] for item in listed["items"]] == ["cli_catalog_sample"]
+
+    assert (
+        main(
+            [
+                "op",
+                "describe",
+                "cli_catalog_sample",
+                "--load-module",
+                "cli_catalog_app",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    described = json.loads(capfd.readouterr().out)
+    assert described["name"] == "cli_catalog_sample"
+    assert described["source_module"] == "cli_catalog_app.sample_op"

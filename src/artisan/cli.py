@@ -54,6 +54,10 @@ def _build_parser() -> argparse.ArgumentParser:
     op_list.add_argument(
         "--query", help="Substring match on name or description (case-insensitive)"
     )
+    _add_load_module_arg(
+        op_list,
+        help_text="Load an installed trusted application or operation module (repeatable)",
+    )
     op_list.add_argument("--json", action="store_true", help="Emit JSON")
     op_list.set_defaults(func=_op_list)
 
@@ -61,6 +65,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "describe", help="Full metadata for one operation (schemas, examples)"
     )
     describe.add_argument("operation", help="Registered operation name")
+    _add_load_module_arg(
+        describe,
+        help_text="Load an installed trusted application or operation module (repeatable)",
+    )
     describe.add_argument("--json", action="store_true", help="Emit JSON")
     describe.set_defaults(func=_op_describe)
 
@@ -205,6 +213,17 @@ def _inspection_command(args: argparse.Namespace) -> int:
     return run_command(args)
 
 
+def _add_load_module_arg(parser: argparse.ArgumentParser, *, help_text: str) -> None:
+    """Add repeatable ``--load-module`` authorization flag."""
+    parser.add_argument(
+        "--load-module",
+        action="append",
+        default=[],
+        metavar="MODULE",
+        help=help_text,
+    )
+
+
 def _add_store_args(parser: argparse.ArgumentParser) -> None:
     """Add shared store-location and JSON-output flags."""
     parser.add_argument(
@@ -215,16 +234,18 @@ def _add_store_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json", action="store_true", help="Emit JSON")
     parser.add_argument("--files-root", help="Configured managed artifact carrier root")
     parser.add_argument("--storage-config", type=Path, help="StorageConfig JSON file")
-    parser.add_argument(
-        "--load-module",
-        action="append",
-        default=[],
-        metavar="MODULE",
-        help="Load an installed trusted application before reading the store (repeatable)",
+    _add_load_module_arg(
+        parser,
+        help_text="Load an installed trusted application before reading the store (repeatable)",
     )
 
 
-def _emit(args: argparse.Namespace, payload_fn: Callable[[], Any]) -> int:
+def _emit(
+    args: argparse.Namespace,
+    payload_fn: Callable[[], Any],
+    *,
+    bootstrap_store: bool = True,
+) -> int:
     """Run a command body; serialize the result, or the error envelope.
 
     ``FileNotFoundError`` from store-reading bodies wraps into a
@@ -236,7 +257,7 @@ def _emit(args: argparse.Namespace, payload_fn: Callable[[], Any]) -> int:
 
     try:
         with _diagnostics_to_stderr():
-            if hasattr(args, "load_module"):
+            if bootstrap_store and hasattr(args, "load_module"):
                 from artisan.registry.discovery import bootstrap_applications
                 from artisan.utils.application_modules import (
                     resolve_application_modules,
@@ -322,11 +343,13 @@ def _op_list(args: argparse.Namespace) -> int:
 
     def payload() -> Any:
         from artisan import registry
+        from artisan.utils.application_modules import resolve_application_modules
 
-        registry.discover()
+        modules = resolve_application_modules(args.load_module)
+        registry.discover(modules, include_environment=False)
         return registry.list_operations(kind=args.kind, query=args.query)
 
-    return _emit(args, payload)
+    return _emit(args, payload, bootstrap_store=False)
 
 
 def _op_describe(args: argparse.Namespace) -> int:
@@ -334,11 +357,13 @@ def _op_describe(args: argparse.Namespace) -> int:
 
     def payload() -> Any:
         from artisan import registry
+        from artisan.utils.application_modules import resolve_application_modules
 
-        registry.discover()
+        modules = resolve_application_modules(args.load_module)
+        registry.discover(modules, include_environment=False)
         return registry.describe(args.operation)
 
-    return _emit(args, payload)
+    return _emit(args, payload, bootstrap_store=False)
 
 
 def _runs(args: argparse.Namespace) -> int:
