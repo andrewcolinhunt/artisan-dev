@@ -8,7 +8,10 @@ from pathlib import Path
 from typing import Protocol
 
 from artisan.errors import StoreIntegrityError
-from artisan.execution.application_bootstrap import bootstrap_worker_applications
+from artisan.execution.application_bootstrap import (
+    bootstrap_worker_applications,
+    validate_worker_applications,
+)
 from artisan.execution.assignment_transport import CuratorDispatch
 from artisan.execution.curator_definition import verify_curator_definition
 from artisan.execution.executors.curator import run_curator_flow
@@ -79,6 +82,8 @@ def _capture_entry(
     curator: AdmittedCurator,
     software: PreparedCuratorSoftware,
     dispatch: CuratorDispatch,
+    *,
+    bootstrap_applications_in_process: bool = True,
 ) -> tuple[CuratorAdmission, RetainedCommitter]:
     fs = dispatch.storage.filesystem()
     admission = read_curator_admission(
@@ -109,11 +114,19 @@ def _capture_entry(
         msg = "Curator replay selection differs from its admitted worker"
         raise StoreIntegrityError(msg)
     software.verify_worker()
-    bootstrap_worker_applications(
-        dispatch.application_modules,
-        qualified_modules=software.application_modules,
-        compatibility=software.compatibility if dispatch.application_modules else None,
-    )
+    if bootstrap_applications_in_process:
+        bootstrap_worker_applications(
+            dispatch.application_modules,
+            qualified_modules=software.application_modules,
+            compatibility=software.compatibility
+            if dispatch.application_modules
+            else None,
+        )
+    else:
+        validate_worker_applications(
+            dispatch.application_modules,
+            qualified_modules=software.application_modules,
+        )
     journal = AssignmentJournal(
         dispatch.delta_root,
         fs=fs,
@@ -258,7 +271,12 @@ class LocalCuratorHandle(LocalCallHandle[StagingResult]):
         return self._curator.admission
 
     def _preflight(self) -> None:
-        _capture_entry(self._curator, self._software, self._storage_dispatch)
+        _capture_entry(
+            self._curator,
+            self._software,
+            self._storage_dispatch,
+            bootstrap_applications_in_process=False,
+        )
 
     def _write_payload(self, directory: Path) -> None:
         from artisan.execution.curator_reply import CuratorReplyContext
