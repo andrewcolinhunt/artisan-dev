@@ -29,7 +29,7 @@ to your client, replacing both absolute paths:
   "args": [
     "--transport", "stdio",
     "--delta-root", "/absolute/path/to/runs/delta",
-    "--load", "artisan.operations.examples"
+    "--load-module", "artisan.operations.examples"
   ]
 }
 ```
@@ -63,15 +63,16 @@ Check the resolved configuration without starting a session:
 ```bash
 /absolute/path/to/.venv/bin/artisan-mcp \
   --delta-root /absolute/path/to/runs/delta \
-  --load artisan.operations.examples \
+  --load-module artisan.operations.examples \
   --print-config
 ```
 
 This prints JSON and exits. Curator builtins load automatically. Use repeated
-`--load` options for additional trusted, installed operation modules; this
-option imports modules and does not install packages. Include modules that
-register custom artifact types used by the store as well as the operations you
-want to discover.
+`--load-module` options for additional trusted, installed application or
+operation modules; this option imports modules and does not install packages.
+Include modules that register custom artifact types used by the store as well
+as the applications whose operations you want to discover (packages declaring
+`__artisan_operations__` expand their declared operations automatically).
 
 You can provide the same settings through the server entry's environment:
 
@@ -86,9 +87,9 @@ You can provide the same settings through the server entry's environment:
 }
 ```
 
-`ARTISAN_LOAD_MODULES` accepts a comma-separated module list. Explicit
-`--delta-root` and `--load` flags replace their corresponding environment
-settings, so choose one source for each setting when configuring your client.
+`ARTISAN_LOAD_MODULES` accepts a comma-separated module list. `--delta-root`
+overrides `ARTISAN_DELTA_ROOT`, while repeated `--load-module` flags merge
+after `ARTISAN_LOAD_MODULES` (deduplicated in order).
 The server discovers modules at startup. Restart it after changing its module
 configuration. Discovery reports import failures; store-reading calls fail until
 the configured application definitions load successfully.
@@ -291,7 +292,7 @@ prove that its read thread stopped and never cancels a pipeline run.
 | The executable is missing or reports missing MCP dependencies | Install `'dexterity-artisan[mcp]'` into the environment named in `command`. |
 | The server waits when launched manually | Stdio waits for protocol messages from a client. Use `--print-config` for a check that exits. |
 | Store calls return `delta_root_unset` | Supply `--delta-root` or `ARTISAN_DELTA_ROOT`. Catalog discovery remains available without a root. |
-| An operation is absent | Inspect the capabilities discovery views, install its package into the server environment, and add its trusted module with `--load`. |
+| An operation is absent | Inspect the capabilities discovery views, install its package into the server environment, and add its trusted module with `--load-module`. |
 | Failure logs are empty | Confirm the step failed and its local log files remain under the standard runs directory. Successful-step output is not served by this tool. |
 
 ## Cross-references
