@@ -130,3 +130,14 @@ def test_modal_owner_observations_does_not_establish_worker_closure(
     )
     assert modal_owner_observations(owner)[0].core_ownership == OwnershipState.CLOSED
     assert owner.ownership_state() == OwnershipState.PENDING
+
+
+def test_offline_modal_tests_isolate_live_credentials() -> None:
+    import os
+
+    assert "MODAL_TOKEN_ID" not in os.environ
+    assert "MODAL_TOKEN_SECRET" not in os.environ
+    assert "MODAL_PROFILE" not in os.environ
+    config_path = os.environ.get("MODAL_CONFIG_PATH")
+    assert config_path is not None
+    assert not Path(config_path).exists()

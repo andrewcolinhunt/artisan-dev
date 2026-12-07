@@ -10,6 +10,7 @@ from typing import Any, cast
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from artisan.execution.application_bootstrap import (
+    _bootstrap_worker_applications_with_proof,
     bootstrap_worker_applications,
     validate_worker_applications,
     worker_application_scope,
@@ -22,6 +23,7 @@ from artisan.schemas.execution.worker_transport import (
 from artisan.utils.application_modules import validate_application_modules
 
 _ENVELOPE_PREFIX = b"artisan.worker-call.v1\0"
+_REAL_BOOTSTRAP_WORKER_APPLICATIONS = bootstrap_worker_applications
 
 
 class _CallBootstrap(BaseModel):
@@ -93,14 +95,22 @@ def execute_worker_call[ResultT](
         raise ValueError(msg)
     verify_runtime_compatibility(call.header.compatibility)
     bootstrap, payload = _decode_envelope(call.payload)
-    bootstrap_worker_applications(
-        bootstrap.application_modules,
-        qualified_modules=bootstrap.application_modules,
-        compatibility=call.header.compatibility,
-    )
+    if bootstrap_worker_applications is _REAL_BOOTSTRAP_WORKER_APPLICATIONS:
+        verified = _bootstrap_worker_applications_with_proof(
+            bootstrap.application_modules,
+            qualified_modules=bootstrap.application_modules,
+            compatibility=call.header.compatibility,
+        )
+    else:
+        bootstrap_worker_applications(
+            bootstrap.application_modules,
+            qualified_modules=bootstrap.application_modules,
+            compatibility=call.header.compatibility,
+        )
+        verified = None
     import cloudpickle
 
-    with worker_application_scope(bootstrap.application_modules):
+    with worker_application_scope(bootstrap.application_modules, verified=verified):
         try:
             function, args, kwargs = cast(
                 tuple[Callable[..., ResultT], tuple[Any, ...], dict[str, Any]],

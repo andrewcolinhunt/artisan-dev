@@ -551,3 +551,70 @@ def test_observed_definition_sources_scans_packages_distributions_once(
     assert "dexterity-artisan" in names
     assert sources == core_sources
     assert calls == 1
+
+
+def test_installed_packages_distributions_stat_cache_invalidates_on_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from artisan.execution.environments import _distribution_index
+
+    site = tmp_path / "site"
+    site.mkdir()
+    monkeypatch.syspath_prepend(str(site))
+
+    dist = site / "cached_demo-1.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Name: cached-demo\nVersion: 1.0\n")
+    (dist / "RECORD").write_text("cached_mod/__init__.py,,\n")
+
+    first = _distribution_index.installed_packages_distributions()
+    assert first.get("cached_mod") == ["cached-demo"]
+
+    dist_parse_calls = 0
+    real_top_levels = _distribution_index.distribution_top_levels
+
+    def counting_top_levels(
+        distribution: importlib.metadata.Distribution,
+    ) -> tuple[str, ...]:
+        nonlocal dist_parse_calls
+        if getattr(distribution, "_path", None) == dist:
+            dist_parse_calls += 1
+        return real_top_levels(distribution)
+
+    monkeypatch.setattr(
+        _distribution_index, "distribution_top_levels", counting_top_levels
+    )
+
+    second = _distribution_index.installed_packages_distributions()
+    assert second.get("cached_mod") == ["cached-demo"]
+    assert dist_parse_calls == 0
+
+    (dist / "RECORD").write_text("cached_mod/__init__.py,,\nadded_mod/__init__.py,,\n")
+    third = _distribution_index.installed_packages_distributions()
+    assert third.get("added_mod") == ["cached-demo"]
+    assert dist_parse_calls == 1
+
+    (dist / "top_level.txt").write_text("declared_mod\n")
+    fourth = _distribution_index.installed_packages_distributions()
+    assert fourth.get("declared_mod") == ["cached-demo"]
+    assert "added_mod" not in fourth
+
+    (dist / "METADATA").write_text("Name: renamed-cached-demo\nVersion: 1.0\n")
+    fifth = _distribution_index.installed_packages_distributions()
+    assert fifth.get("declared_mod") == ["renamed-cached-demo"]
+
+    egg_mod = site / "egg_mod"
+    egg_mod.mkdir()
+    (egg_mod / "__init__.py").write_text("V = 1\n")
+    egg_mod_v2 = site / "egg_mod_v2"
+    egg_mod_v2.mkdir()
+    (egg_mod_v2 / "__init__.py").write_text("V = 2\n")
+    egg = site / "dynamic_egg-1.0.egg-info"
+    egg.mkdir()
+    (egg / "PKG-INFO").write_text("Name: dynamic-egg\nVersion: 1.0\n")
+    (egg / "installed-files.txt").write_text("../egg_mod/__init__.py\n")
+    sixth = _distribution_index.installed_packages_distributions()
+    assert sixth.get("egg_mod") == ["dynamic-egg"]
+    (egg / "installed-files.txt").write_text("../egg_mod_v2/__init__.py\n")
+    seventh = _distribution_index.installed_packages_distributions()
+    assert seventh.get("egg_mod_v2") == ["dynamic-egg"]

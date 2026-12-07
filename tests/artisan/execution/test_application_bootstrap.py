@@ -406,3 +406,134 @@ def test_custom_role_types_are_registered_before_operation_module_unpickling(
     completed = _run(EXECUTE, site, tmp_path)
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "custom row succeeded" in completed.stdout
+
+
+@pytest.mark.parametrize("kind", ["creator", "curator"])
+def test_worker_reuses_verified_bootstrap_without_packages_distributions(
+    tmp_path: Path, site: Path, kind: str
+) -> None:
+    prepared = _run(PREPARE, site, tmp_path, kind)
+    assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    instrumented = (
+        """
+import importlib.metadata
+import artisan.execution.application_bootstrap as app_bootstrap
+import artisan.execution.environments._distribution_index as dist_index
+editable_calls = 0
+real_editable = app_bootstrap.observed_editable_sources
+def counting_editable(*args, **kwargs):
+    global editable_calls
+    editable_calls += 1
+    return real_editable(*args, **kwargs)
+app_bootstrap.observed_editable_sources = counting_editable
+scan_calls = 0
+real_scan = importlib.metadata.packages_distributions
+def counting_scan():
+    global scan_calls
+    scan_calls += 1
+    return real_scan()
+# Replace both the module attribute and original reference to confirm zero calls
+# along the unpatched fast path.
+importlib.metadata.packages_distributions = counting_scan
+dist_index._REAL_PACKAGES_DISTRIBUTIONS = counting_scan
+"""
+        + EXECUTE
+        + """
+assert editable_calls == 1, f"expected 1 editable scan, got {editable_calls}"
+assert scan_calls == 0, f"expected 0 packages_distributions scans, got {scan_calls}"
+"""
+    )
+    completed = _run(instrumented, site, tmp_path)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "custom row succeeded" in completed.stdout
+
+
+@pytest.mark.parametrize("mutation", ["sys_path", "unload", "file", "nested_scope"])
+def test_verified_bootstrap_rechecks_mutations_and_nested_scopes(
+    tmp_path: Path, site: Path, mutation: str
+) -> None:
+    shadow = tmp_path / "shadow" / "bootstrap_application"
+    shadow.mkdir(parents=True)
+    (shadow / "__init__.py").write_text("SHADOW = True\n")
+    source = f"""
+        import sys
+        from pathlib import Path
+        from artisan.execution.application_bootstrap import (
+            _bootstrap_worker_applications_with_proof,
+            bootstrap_worker_applications,
+            worker_application_scope,
+        )
+        import artisan.execution.application_bootstrap as app_bootstrap
+        from artisan.execution.runtime_compatibility import capture_runtime_compatibility
+        from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
+        root = Path(sys.argv[3])
+        names = (*TRANSPORT_PACKAGES, "bootstrap-application", "bootstrap-models")
+        compatibility = capture_runtime_compatibility(names)
+        modules = ("bootstrap_application",)
+        verified = _bootstrap_worker_applications_with_proof(
+            modules, qualified_modules=modules, compatibility=compatibility
+        )
+        verify_calls = 0
+        real_verify = app_bootstrap._verify_imports
+        def counting_verify(*args, **kwargs):
+            global verify_calls
+            verify_calls += 1
+            return real_verify(*args, **kwargs)
+        app_bootstrap._verify_imports = counting_verify
+        bootstrap_calls = 0
+        real_bootstrap = app_bootstrap.bootstrap_applications
+        def counting_bootstrap(*args, **kwargs):
+            global bootstrap_calls
+            bootstrap_calls += 1
+            return real_bootstrap(*args, **kwargs)
+        app_bootstrap.bootstrap_applications = counting_bootstrap
+        with worker_application_scope(modules, verified=verified):
+            bootstrap_worker_applications(
+                modules, qualified_modules=modules, compatibility=compatibility
+            )
+            assert verify_calls == 0, f"unexpected re-verify: {{verify_calls}}"
+            assert bootstrap_calls == 1, f"expected post-unpickle bootstrap check: {{bootstrap_calls}}"
+            if {mutation!r} == "nested_scope":
+                with worker_application_scope(modules):
+                    bootstrap_worker_applications(
+                        modules, qualified_modules=modules, compatibility=compatibility
+                    )
+                assert verify_calls == 1, f"nested scope inherited proof: {{verify_calls}}"
+            elif {mutation!r} == "sys_path":
+                sys.path.insert(0, str(root / "shadow"))
+                try:
+                    bootstrap_worker_applications(
+                        modules, qualified_modules=modules, compatibility=compatibility
+                    )
+                except ValueError as exc:
+                    assert "differs from its import path" in str(exc) or "outside qualified worker code" in str(exc)
+                    assert verify_calls == 1
+                else:
+                    raise AssertionError("sys.path mutation was not rejected")
+            elif {mutation!r} == "unload":
+                from artisan.errors import ApplicationRegistrationError
+
+                del sys.modules["bootstrap_application"]
+                try:
+                    bootstrap_worker_applications(
+                        modules, qualified_modules=modules, compatibility=compatibility
+                    )
+                except ApplicationRegistrationError:
+                    pass
+                assert verify_calls == 1
+            elif {mutation!r} == "file":
+                sys.modules["bootstrap_application"].__file__ = str(root / "shadow" / "bootstrap_application" / "__init__.py")
+                try:
+                    bootstrap_worker_applications(
+                        modules, qualified_modules=modules, compatibility=compatibility
+                    )
+                except ValueError as exc:
+                    assert "differs from its import path" in str(exc)
+                    assert verify_calls == 1
+                else:
+                    raise AssertionError("__file__ mutation was not rejected")
+        print("mutation check passed")
+    """
+    completed = _run(source, site, tmp_path)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "mutation check passed" in completed.stdout
