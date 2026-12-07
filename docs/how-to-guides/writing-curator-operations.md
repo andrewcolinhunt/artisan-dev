@@ -660,6 +660,16 @@ etc.).
 
 ---
 
+## Make the operation discoverable
+
+List the curator's module path in your application package's
+`__artisan_operations__` catalog so `artisan op list --load-module <app>` and
+`artisan.registry.discover()` find it automatically while
+`bootstrap_applications()` keeps worker startup lightweight. See
+[Make the operation discoverable](writing-creator-operations.md#make-the-operation-discoverable).
+
+---
+
 ## Verify
 
 Run `SimpleMerge` from your installed application package in a temporary store.

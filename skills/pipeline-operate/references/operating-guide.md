@@ -29,10 +29,14 @@ discovery is not a store health check, and version alone cannot prove support.
 
 Missing operations or artifact registrations can indicate application setup
 problems. Use explicit trusted registration modules from project/user
-configuration. Local Python callers use `artisan.registry.bootstrap_applications`;
-it does not automatically merge environment module names. CLI callers use the
-adapter's established module and root configuration. Diagnose import failures
-in a fresh interpreter; stored module names do not authorize imports.
+configuration. Local Python store readers use
+`artisan.registry.bootstrap_applications` (which loads only the authorized root
+modules for artifact types without expanding operation catalogs); operation
+catalog inspection uses `artisan.registry.discover`, which expands any
+`__artisan_operations__` declarations inside each authorized module. CLI and
+MCP callers pass repeatable `--load-module` flags, which merge with
+`ARTISAN_LOAD_MODULES`. Diagnose import failures in a fresh interpreter; stored
+module names do not authorize imports.
 
 ## Resolve the exact selection
 
