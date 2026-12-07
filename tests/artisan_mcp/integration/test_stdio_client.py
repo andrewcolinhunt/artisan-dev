@@ -244,10 +244,10 @@ def test_stdio_inspects_real_run_without_modifying_store(mode: str) -> None:
         expected = _create_run(work_root)
         delta_root = str(work_root / "runs" / "delta")
         if mode == "flags":
-            args = ["--delta-root", delta_root, "--load", _EXAMPLES]
+            args = ["--delta-root", delta_root, "--load-module", _EXAMPLES]
             env = {
                 "ARTISAN_DELTA_ROOT": str(work_root / "wrong-root"),
-                "ARTISAN_LOAD_MODULES": "mcp_smoke_module_that_does_not_exist",
+                "ARTISAN_LOAD_MODULES": "artisan.operations.curator",
             }
         else:
             args = []

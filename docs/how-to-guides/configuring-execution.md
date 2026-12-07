@@ -54,8 +54,12 @@ require importable code covered by their installed software; classes defined in
 
 If your package registers artifact types, pass its trusted registration module
 through `PipelineManager.create(..., application_modules=("my_application",))`.
-`ARTISAN_LOAD_MODULES` also selects trusted application modules. These choices
-travel to the workers. Store readers need the same registrations:
+`ARTISAN_LOAD_MODULES` also selects trusted application modules; environment
+entries merge ahead of explicit arguments. These choices travel to the
+workers. `bootstrap_applications()` loads only the authorized root modules
+(without expanding `__artisan_operations__`), keeping worker and store startup
+lightweight while `artisan.registry.discover()` uses the same module name to
+discover all declared operations. Store readers need the same registrations:
 
 ```python
 from artisan.registry import bootstrap_applications

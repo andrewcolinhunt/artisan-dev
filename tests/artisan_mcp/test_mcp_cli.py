@@ -39,7 +39,13 @@ class TestCLI:
     def test_print_config_contains_only_live_settings(self, app) -> None:
         result = runner.invoke(
             app,
-            ["--delta-root", "/tmp/example", "--load", "example.ops", "--print-config"],
+            [
+                "--delta-root",
+                "/tmp/example",
+                "--load-module",
+                "example.ops",
+                "--print-config",
+            ],
             env={"ARTISAN_DELTA_ROOT": None, "ARTISAN_LOAD_MODULES": None},
         )
 
@@ -48,6 +54,31 @@ class TestCLI:
             "delta_root": "/tmp/example",
             "load_modules": ["example.ops"],
         }
+
+    def test_load_module_merges_with_env_without_mutating_environ(
+        self, app, monkeypatch
+    ) -> None:
+        import os
+
+        monkeypatch.setenv("ARTISAN_LOAD_MODULES", "env.first,shared.mod")
+        result = runner.invoke(
+            app,
+            [
+                "--load-module",
+                "shared.mod",
+                "--load-module",
+                "flag.second",
+                "--print-config",
+            ],
+        )
+
+        assert result.exit_code == 0
+        assert json.loads(result.stdout)["load_modules"] == [
+            "env.first",
+            "shared.mod",
+            "flag.second",
+        ]
+        assert os.environ["ARTISAN_LOAD_MODULES"] == "env.first,shared.mod"
 
     @pytest.mark.parametrize("transport", ["stdio", "http"])
     def test_passes_supported_transport_to_server(

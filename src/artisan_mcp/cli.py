@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 from enum import Enum
 from typing import TYPE_CHECKING, Any
@@ -36,13 +35,16 @@ def _build_app() -> Any:
             None,
             "--delta-root",
             help=(
-                "Delta Lake root the store-reading tools read. Sets ARTISAN_DELTA_ROOT."
+                "Delta Lake root the store-reading tools read. Overrides ARTISAN_DELTA_ROOT."
             ),
         ),
-        load: list[str] | None = typer.Option(
+        load_module: list[str] | None = typer.Option(
             None,
-            "--load",
-            help="Extra op module to import (repeatable). Sets ARTISAN_LOAD_MODULES.",
+            "--load-module",
+            help=(
+                "Installed trusted application or operation module to load "
+                "(repeatable). Merges with ARTISAN_LOAD_MODULES."
+            ),
         ),
         transport: Transport = typer.Option(
             Transport.STDIO,
@@ -56,15 +58,15 @@ def _build_app() -> Any:
         ),
     ) -> None:
         """Resolve configuration from flags and environment, then run."""
-        if delta_root is not None:
-            os.environ["ARTISAN_DELTA_ROOT"] = delta_root
-        if load:
-            os.environ["ARTISAN_LOAD_MODULES"] = ",".join(load)
-
+        from artisan.utils.application_modules import resolve_application_modules
         from artisan_mcp.config import ArtisanMCPConfig
         from artisan_mcp.server import build_mcp_app
 
-        config = ArtisanMCPConfig()
+        resolved_modules = list(resolve_application_modules(load_module))
+        overrides: dict[str, Any] = {"ARTISAN_LOAD_MODULES": resolved_modules}
+        if delta_root is not None:
+            overrides["ARTISAN_DELTA_ROOT"] = delta_root
+        config = ArtisanMCPConfig(**overrides)
         if print_config:
             typer.echo(json.dumps(config.model_dump(), indent=2))
             return

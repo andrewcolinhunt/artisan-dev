@@ -274,12 +274,23 @@ Every concrete operation (non-empty `name`) is automatically registered in a
 global registry at class definition time. The registry maps operation names to
 their classes, enabling lookup by name via `OperationDefinition.get("name")`.
 Operation names must be unique across the applications loaded into a process.
+
+To make an application package's operations discoverable without slowing down
+worker startup, declare `__artisan_operations__` on the application package as
+a sequence of dotted module paths within that package. `bootstrap_applications()`
+(used by pipelines, workers, replay, and store readers) imports only the
+authorized root modules to register artifact types, while `discover()` (used by
+`artisan op list`, `artisan inspect`, and `artisan-mcp`) expands
+`__artisan_operations__` and imports each declared operation module
+individually.
+
 Trusted application loading rejects registration conflicts or failed imports
 before execution. If an application import fails during discovery, Artisan
 discards its pending registrations. Correct the import failure and restart the
 interpreter before retrying startup. Use the same application modules for
 workers, inspection, repair, and replay. See
-[application loading](../how-to-guides/configuring-execution.md#load-application-definitions-in-every-process).
+[application loading](../how-to-guides/configuring-execution.md#load-application-definitions-in-every-process)
+and [Make the operation discoverable](../how-to-guides/writing-creator-operations.md#make-the-operation-discoverable).
 
 ---
 

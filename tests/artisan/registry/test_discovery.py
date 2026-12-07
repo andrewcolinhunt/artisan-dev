@@ -11,7 +11,7 @@ import pytest
 
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.registry import discover
-from artisan.registry.discovery import _manual_modules
+from artisan.utils.application_modules import resolve_application_modules
 
 
 class TestDiscoverBuiltIn:
@@ -55,26 +55,26 @@ class TestManualModules:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         monkeypatch.setenv("ARTISAN_LOAD_MODULES", "a.b,c.d")
-        result = _manual_modules(["c.d", "e.f"])
-        assert result == ["a.b", "c.d", "e.f"]
+        result = resolve_application_modules(["c.d", "e.f"])
+        assert result == ("a.b", "c.d", "e.f")
 
     def test_env_var_empty_returns_kwarg_only(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         monkeypatch.delenv("ARTISAN_LOAD_MODULES", raising=False)
-        assert _manual_modules(["a.b"]) == ["a.b"]
+        assert resolve_application_modules(["a.b"]) == ("a.b",)
 
     def test_no_input_returns_empty(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("ARTISAN_LOAD_MODULES", raising=False)
-        assert _manual_modules(None) == []
+        assert resolve_application_modules(None) == ()
 
     def test_env_var_whitespace_stripped(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         monkeypatch.setenv("ARTISAN_LOAD_MODULES", " a.b , , c.d ")
-        assert _manual_modules(None) == ["a.b", "c.d"]
+        assert resolve_application_modules(None) == ("a.b", "c.d")
 
 
 class TestNameCollision:
@@ -355,3 +355,253 @@ def _run_fresh(script: str, tmp_path: Path, *args: str) -> None:
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _write_demo_app(tmp_path: Path) -> None:
+    """Create a synthetic application package declaring ``__artisan_operations__``."""
+    pkg = tmp_path / "demo_app"
+    ops = pkg / "ops"
+    sub = ops / "sub"
+    sub.mkdir(parents=True)
+    (pkg / "schemas.py").write_text(
+        dedent("""
+        from artisan.schemas import ArtifactTypeDef, CSVArtifact
+
+
+        class DemoArtifact(CSVArtifact):
+            artifact_type: str = "demo_artifact"
+
+
+        class DemoArtifactTypeDef(ArtifactTypeDef):
+            key = "demo_artifact"
+            table_path = "artifacts/demo"
+            model = DemoArtifact
+        """)
+    )
+    (pkg / "__init__.py").write_text(
+        dedent("""
+        from demo_app import schemas as _schemas  # noqa: F401
+
+        __artisan_operations__ = (
+            "demo_app.ops.alpha",
+            "demo_app.ops.beta",
+            "demo_app.ops.sub",
+        )
+        """)
+    )
+    (ops / "__init__.py").write_text("")
+    # alpha transitively imports beta to verify attribution across sibling imports.
+    (ops / "alpha.py").write_text(
+        dedent("""
+        from artisan.operations.base import OperationDefinition
+        from demo_app.ops import beta as _beta  # noqa: F401
+
+
+        class AlphaOp(OperationDefinition):
+            name = "demo_alpha"
+            description = "Alpha op."
+
+            def execute_function(self, inputs):
+                return None
+        """)
+    )
+    (ops / "beta.py").write_text(
+        dedent("""
+        from artisan.operations.base import OperationDefinition
+
+
+        class BetaOp(OperationDefinition):
+            name = "demo_beta"
+            description = "Beta op."
+
+            def execute_function(self, inputs):
+                return None
+        """)
+    )
+    # Nested declaration with a cycle back to itself to test cycle safety.
+    (sub / "__init__.py").write_text(
+        dedent("""
+        __artisan_operations__ = (
+            "demo_app.ops.sub",
+            "demo_app.ops.sub.gamma",
+        )
+        """)
+    )
+    (sub / "gamma.py").write_text(
+        dedent("""
+        from artisan.operations.base import OperationDefinition
+
+
+        class GammaOp(OperationDefinition):
+            name = "demo_gamma"
+            description = "Gamma op."
+
+            def execute_function(self, inputs):
+                return None
+        """)
+    )
+
+
+class TestDeclaredOperations:
+    def test_discover_expands_declared_operations_and_is_idempotent(
+        self, tmp_path: Path
+    ) -> None:
+        _write_demo_app(tmp_path)
+        script = dedent("""
+            import sys
+            from artisan.operations.base import OperationDefinition
+            from artisan.registry import discover
+
+            sys.path.insert(0, sys.argv[1])
+            first = discover(["demo_app"], include_environment=False)
+            assert first.errors == []
+            assert first.name_collisions == []
+            by_mod = {s.module: s for s in first.sources}
+            assert by_mod["demo_app"].kind == "manual"
+            assert by_mod["demo_app"].classes_registered == []
+            assert by_mod["demo_app.ops.alpha"].kind == "application"
+            assert by_mod["demo_app.ops.alpha"].classes_registered == ["demo_alpha"]
+            assert by_mod["demo_app.ops.beta"].kind == "application"
+            assert by_mod["demo_app.ops.beta"].classes_registered == ["demo_beta"]
+            assert by_mod["demo_app.ops.sub"].kind == "application"
+            assert by_mod["demo_app.ops.sub.gamma"].kind == "application"
+            assert by_mod["demo_app.ops.sub.gamma"].classes_registered == ["demo_gamma"]
+            assert {"demo_alpha", "demo_beta", "demo_gamma"} <= set(
+                OperationDefinition.get_all()
+            )
+
+            second = discover(["demo_app"], include_environment=False)
+            assert second.operations_count == first.operations_count
+            assert [s.module for s in second.sources] == [s.module for s in first.sources]
+            assert [s.kind for s in second.sources] == [s.kind for s in first.sources]
+        """)
+        _run_fresh(script, tmp_path)
+
+    def test_bootstrap_does_not_expand_declared_operations(
+        self, tmp_path: Path
+    ) -> None:
+        _write_demo_app(tmp_path)
+        script = dedent("""
+            import sys
+            from artisan.operations.base import OperationDefinition
+            from artisan.registry import bootstrap_applications
+            from artisan.schemas import ArtifactTypeDef
+
+            sys.path.insert(0, sys.argv[1])
+            bootstrap_applications(("demo_app",))
+            assert ArtifactTypeDef.get("demo_artifact").key == "demo_artifact"
+            assert "demo_app.ops.alpha" not in sys.modules
+            assert "demo_app.ops.beta" not in sys.modules
+            assert "demo_app.ops.sub.gamma" not in sys.modules
+            assert "demo_alpha" not in OperationDefinition.get_all()
+        """)
+        _run_fresh(script, tmp_path)
+
+    def test_out_of_scope_and_invalid_declarations_are_rejected(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "outside_pkg.py").write_text(
+            "raise AssertionError('must never be imported')\n"
+        )
+        pkg = tmp_path / "scoped_app"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text(
+            dedent("""
+            __artisan_operations__ = ("outside_pkg", "scoped_app.good_op")
+            """)
+        )
+        (pkg / "good_op.py").write_text(
+            dedent("""
+            from artisan.operations.base import OperationDefinition
+
+
+            class GoodOp(OperationDefinition):
+                name = "scoped_good"
+                description = "Good op."
+
+                def execute_function(self, inputs):
+                    return None
+            """)
+        )
+        (tmp_path / "bad_shape_app.py").write_text(
+            '__artisan_operations__ = "bad_shape_app.not_a_sequence"\n'
+        )
+        script = dedent("""
+            import sys
+            from artisan.operations.base import OperationDefinition
+            from artisan.registry import discover
+
+            sys.path.insert(0, sys.argv[1])
+            report = discover(["scoped_app", "bad_shape_app"], include_environment=False)
+            assert "outside_pkg" not in sys.modules
+            assert "scoped_good" in OperationDefinition.get_all()
+            assert any(
+                e.module == "scoped_app" and "outside" in e.error_message
+                for e in report.errors
+            )
+            assert any(
+                e.module == "bad_shape_app"
+                and e.error_type == "ApplicationRegistrationError"
+                for e in report.errors
+            )
+        """)
+        _run_fresh(script, tmp_path)
+
+    def test_failed_declared_op_is_isolated_and_blocks_strict_bootstrap(
+        self, tmp_path: Path
+    ) -> None:
+        pkg = tmp_path / "partial_app"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text(
+            '__artisan_operations__ = ("partial_app.broken", "partial_app.working")\n'
+        )
+        (pkg / "broken.py").write_text(
+            dedent("""
+            from artisan.operations.base import OperationDefinition
+
+
+            class HalfRegisteredOp(OperationDefinition):
+                name = "partial_half"
+                description = "Rolls back on error."
+
+                def execute_function(self, inputs):
+                    return None
+
+
+            raise RuntimeError("missing optional runtime")
+            """)
+        )
+        (pkg / "working.py").write_text(
+            dedent("""
+            from artisan.operations.base import OperationDefinition
+
+
+            class WorkingOp(OperationDefinition):
+                name = "partial_working"
+                description = "Still loads."
+
+                def execute_function(self, inputs):
+                    return None
+            """)
+        )
+        script = dedent("""
+            import sys
+            from artisan.errors import ApplicationRegistrationError
+            from artisan.operations.base import OperationDefinition
+            from artisan.registry import bootstrap_applications, discover
+
+            sys.path.insert(0, sys.argv[1])
+            report = discover(["partial_app"], include_environment=False)
+            assert "partial_half" not in OperationDefinition.get_all()
+            assert "partial_working" in OperationDefinition.get_all()
+            assert [(e.module, e.error_type) for e in report.errors] == [
+                ("partial_app.broken", "RuntimeError")
+            ]
+            try:
+                bootstrap_applications(("partial_app",), purpose="worker startup")
+            except ApplicationRegistrationError as exc:
+                assert "restart" in str(exc)
+            else:
+                raise AssertionError("Poisoned application was accepted by bootstrap")
+        """)
+        _run_fresh(script, tmp_path)
