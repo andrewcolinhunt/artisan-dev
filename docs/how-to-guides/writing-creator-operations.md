@@ -1326,9 +1326,7 @@ application package:
 
 ```python
 # my_app/_operations_catalog.py
-OPERATION_MODULES: tuple[str, ...] = (
-    "my_app.operations.scale_data",
-)
+OPERATION_MODULES: tuple[str, ...] = ("my_app.operations.scale_data",)
 
 # my_app/__init__.py
 from my_app import schemas as _schemas  # noqa: F401
