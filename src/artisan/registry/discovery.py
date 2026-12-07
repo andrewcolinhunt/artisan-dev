@@ -1,19 +1,19 @@
-"""Operation discovery — import built-in + manual modules, report outcomes.
+"""Operation discovery and strict application bootstrap.
 
-``discover()`` is called explicitly by the MCP server's ``lifespan`` startup
-and by Python-side callers. We deliberately do not run it on
-``import artisan`` to keep that import cheap for non-agent users.
+``discover()`` imports built-in and caller-authorized modules, expanding any
+``__artisan_operations__`` module declarations within each authorized package
+namespace. ``bootstrap_applications()`` imports only the authorized root
+modules (without expanding operation catalogs) so workers and store readers can
+register domain artifact types cheaply and strictly.
 
 The underlying ``OperationDefinition._registry`` self-populates as a side
-effect of any import that loads a subclass (via
-``__pydantic_init_subclass__``). ``discover()`` adds attribution — which
-module each registration came from — on top of that.
+effect of importing a subclass (via ``__pydantic_init_subclass__``).
+``discover()`` adds attribution, cycle-safe expansion, and error isolation.
 """
 
 from __future__ import annotations
 
 import importlib
-import os
 import sys
 from collections.abc import Sequence
 from typing import Literal
@@ -34,24 +34,30 @@ from artisan.registry.models import (
 )
 from artisan.utils.application_modules import (
     module_is_within,
+    resolve_application_modules,
     validate_application_modules,
 )
 
+type _SourceKind = Literal["builtin", "manual", "application"]
+
 _BUILTIN_MODULES = ("artisan.operations.curator",)
-_ENV_VAR = "ARTISAN_LOAD_MODULES"
+_OPERATIONS_ATTR = "__artisan_operations__"
 _failed_imports: dict[str, str] = {}
 _rolled_back_modules: set[str] = set()
 _import_collisions: dict[str, list[tuple[str, str, str]]] = {}
 
 
 def discover(
-    extra_modules: list[str] | None = None, *, include_environment: bool = True
+    extra_modules: Sequence[str] | None = None, *, include_environment: bool = True
 ) -> DiscoveryReport:
-    """Import built-in + manual modules, returning an attribution report.
+    """Import built-in + authorized modules and expand declared operation catalogs.
 
     Idempotent: re-importing already-loaded modules is a no-op (Python's
     module cache) and ``__pydantic_init_subclass__`` does not re-fire for
-    classes already defined.
+    classes already defined. Any imported module defining
+    ``__artisan_operations__`` has its declared in-scope operation modules
+    imported individually and attributed as ``kind="application"`` (or
+    ``"builtin"`` for built-in modules).
 
     Args:
         extra_modules: Additional dotted module paths to import. Merged
@@ -62,27 +68,56 @@ def discover(
 
     Returns:
         ``DiscoveryReport`` with one ``DiscoverySource`` per imported
-        module, ``DiscoveryError`` per failed import (not raised), and
-        ``NameCollision`` per duplicate-name registration attempt.
+        module, ``DiscoveryError`` per failed import or invalid declaration
+        (not raised), and ``NameCollision`` per duplicate-name registration.
     """
+    modules = (
+        resolve_application_modules(extra_modules)
+        if include_environment
+        else validate_application_modules(
+            () if extra_modules is None else extra_modules
+        )
+    )
+    return _run_discovery(
+        builtins=_BUILTIN_MODULES, manual=modules, expand_operations=True
+    )
+
+
+def _run_discovery(
+    *,
+    builtins: Sequence[str],
+    manual: Sequence[str],
+    expand_operations: bool,
+) -> DiscoveryReport:
     collisions: list[NameCollision] = []
     sources: list[DiscoverySource] = []
     errors: list[DiscoveryError] = []
+    visited: set[str] = set()
+    unattributed: dict[str, type[OperationDefinition]] = {}
 
-    for module_path in _BUILTIN_MODULES:
-        source = _import_and_attribute(module_path, "builtin", errors, collisions)
-        if source is not None:
-            sources.append(source)
+    def visit(module_path: str, kind: _SourceKind) -> None:
+        if module_path in visited:
+            return
+        visited.add(module_path)
+        source = _import_and_attribute(
+            module_path, kind, errors, collisions, unattributed
+        )
+        if source is None:
+            return
+        sources.append(source)
+        if not expand_operations:
+            return
+        declared = getattr(sys.modules.get(module_path), _OPERATIONS_ATTR, None)
+        if declared is None:
+            return
+        child_kind: _SourceKind = "builtin" if kind == "builtin" else "application"
+        for child in _resolve_declared_operations(module_path, declared, errors):
+            visit(child, child_kind)
 
-    modules = (
-        _manual_modules(extra_modules)
-        if include_environment
-        else list(dict.fromkeys(extra_modules or []))
-    )
-    for module_path in modules:
-        source = _import_and_attribute(module_path, "manual", errors, collisions)
-        if source is not None:
-            sources.append(source)
+    for module_path in builtins:
+        visit(module_path, "builtin")
+    for module_path in manual:
+        visit(module_path, "manual")
 
     return DiscoveryReport(
         operations_count=len(OperationDefinition.get_all()),
@@ -92,31 +127,53 @@ def discover(
     )
 
 
-def _manual_modules(extra_modules: list[str] | None) -> list[str]:
-    """Merge env-var + kwarg module lists, preserving order, deduplicated."""
-    env_value = os.environ.get(_ENV_VAR, "")
-    env_modules = [m.strip() for m in env_value.split(",") if m.strip()]
-    combined = list(env_modules) + list(extra_modules or [])
-    seen: set[str] = set()
-    deduped: list[str] = []
-    for module in combined:
-        if module not in seen:
-            seen.add(module)
-            deduped.append(module)
-    return deduped
+def _resolve_declared_operations(
+    module_path: str,
+    declared: object,
+    errors: list[DiscoveryError],
+) -> tuple[str, ...]:
+    """Validate an authorized module's ``__artisan_operations__`` declaration."""
+    try:
+        candidates = validate_application_modules(declared)
+    except ApplicationRegistrationError as exc:
+        errors.append(
+            DiscoveryError(
+                module=module_path,
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+            )
+        )
+        return ()
+
+    allowed: list[str] = []
+    for child in candidates:
+        if not module_is_within(child, module_path):
+            errors.append(
+                DiscoveryError(
+                    module=module_path,
+                    error_type=ApplicationRegistrationError.__name__,
+                    error_message=(
+                        f"Declared operation module {child!r} is outside {module_path!r}"
+                    ),
+                )
+            )
+            continue
+        allowed.append(child)
+    return tuple(allowed)
 
 
 def _import_and_attribute(
     module_path: str,
-    kind: Literal["builtin", "manual"],
+    kind: _SourceKind,
     errors: list[DiscoveryError],
     collisions: list[NameCollision],
+    unattributed: dict[str, type[OperationDefinition]],
 ) -> DiscoverySource | None:
     """Import one module, capturing failures and attributing new registrations.
 
-    Attribution is by snapshot diff: any op that wasn't in the registry
-    before this import and whose ``__module__`` is ``module_path`` (or a
-    submodule) is credited to this source.
+    Attribution credits any op newly registered during this import (or
+    transitively registered earlier in the same discovery pass) whose
+    ``__module__`` is ``module_path`` or a submodule of it.
     """
     with pending_registrations() as pending:
         try:
@@ -158,24 +215,31 @@ def _import_and_attribute(
             for name, first, second in new_collisions
         )
     registry_before = committed.before(OperationDefinition._registry)
-    new_registrations = [
+    for name, cls in committed.view(OperationDefinition._registry).items():
+        if name not in registry_before:
+            unattributed[name] = cls
+
+    matched = [
         name
-        for name, cls in committed.view(OperationDefinition._registry).items()
-        if name not in registry_before
-        and (
-            cls.__module__ == module_path
-            or cls.__module__.startswith(f"{module_path}.")
-        )
+        for name, cls in unattributed.items()
+        if module_is_within(cls.__module__, module_path)
     ]
+    for name in matched:
+        unattributed.pop(name, None)
+
     return DiscoverySource(
         kind=kind,
         module=module_path,
-        classes_registered=sorted(new_registrations),
+        classes_registered=sorted(matched),
     )
 
 
 def bootstrap_applications(modules: Sequence[str], *, purpose: str = "runtime") -> None:
-    """Load already resolved trusted applications strictly, without ambient merge.
+    """Load already resolved trusted applications strictly, without catalog expansion.
+
+    Imports only built-in curators and the explicitly authorized modules so
+    workers and store readers can register domain artifact types without
+    importing operation catalogs.
 
     Args:
         modules: Installed dotted module names explicitly authorized by the caller.
@@ -188,7 +252,9 @@ def bootstrap_applications(modules: Sequence[str], *, purpose: str = "runtime") 
     resolved = validate_application_modules(modules)
     selected = (*_BUILTIN_MODULES, *resolved)
     _check_startup_state(selected, purpose)
-    report = discover(list(resolved), include_environment=False)
+    report = _run_discovery(
+        builtins=_BUILTIN_MODULES, manual=resolved, expand_operations=False
+    )
     if report.errors:
         failure = report.errors[0]
         msg = f"Application {failure.module} failed to load for {purpose} ({failure.error_type}); restart the interpreter"
