@@ -453,6 +453,17 @@ def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
 `MetricArtifact.draft()` accepts a `dict[str, Any]` for `content` (not bytes)
 and JSON-encodes it internally.
 
+### Array outputs
+
+Use `ArrayArtifact.draft_dense(...)` or `ArrayArtifact.draft_sparse(...)` with
+`ArrayAxis` descriptors when an operation emits dense or sparse n-body arrays
+(including vector-valued arrays and closed ordered categoricals). When any axis
+sets `subject_id` to an upstream artifact's ID, include that subject artifact
+occurrence in the operation's declared inputs (or direct parents) so
+`resolve_array_references` can bind exact references without disk I/O. Keep
+lightweight per-element metadata in `ArrayAxis.coords`, and emit separate
+`ArrayArtifact` outputs for large or independent tracks.
+
 ### Multiple output roles
 
 An operation can produce artifacts of different types in a single step. Declare

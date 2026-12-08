@@ -13,7 +13,7 @@ signature and docstring for arguments, defaults, return values, and exceptions.
 | Declare artifact parents | `artisan.schemas` | `ArtifactResult.add_artifact`, `LineageMapping`, `OutputSpec` |
 | Match filenames inside an operation | `artisan.operations.lineage` | `match_outputs_to_inputs_by_stem` |
 | Define an operation | `artisan.operations.base` | `OperationDefinition`, `PerArtifact` |
-| Configure operations and define artifacts | `artisan.schemas` | `BatchStrategy`, `InputSpec`, `Artifact`, `ArtifactTypeDef` |
+| Configure operations and define artifacts | `artisan.schemas` | `BatchStrategy`, `InputSpec`, `Artifact`, `ArtifactTypeDef`, `ArrayArtifact`, `ArrayAxis` |
 | Declare worker or command software | `artisan.schemas` | `Environment.from_pixi` |
 | Prepare and place local work | `artisan.orchestration.runners` | `LocalRunner`, `DockerRuntime`, `ApptainerRuntime` |
 | Invoke creators and composites inside an existing process | `artisan.execution` | `run_operation`, `Executor` |
@@ -26,7 +26,7 @@ signature and docstring for arguments, defaults, return values, and exceptions.
 | Reuse built-in operations | `artisan.operations.curator`, `artisan.operations.examples` | `Filter`, `Merge`, `DataGenerator` |
 | Compose operations | `artisan.composites` | `CompositeDefinition`, `CompositeContext`, `CompositeCall`, `CompositeRef` |
 | Read stored artifacts and export inspection copies | `artisan.storage` | `ArtifactStore`, `PublicationExport`, `export_publication` |
-| Inspect results, failures, and timing | `artisan.visualization` | `inspect_pipeline`, `inspect_csv`, `inspect_failures`, `PipelineTimings` |
+| Inspect results, failures, and timing | `artisan.visualization` | `inspect_pipeline`, `inspect_arrays`, `inspect_csv`, `inspect_failures`, `PipelineTimings` |
 | Discover and query bounded evidence | `artisan.inspection` | `list_inspections`, `describe_inspection`, `inspect_evidence` |
 | Read installed operating guidance | `artisan.inspection` | `list_operating_guides`, `read_operating_guide` |
 | Save and reload complete reports | `artisan.inspection` | `export_evidence`, `load_evidence_export` |
