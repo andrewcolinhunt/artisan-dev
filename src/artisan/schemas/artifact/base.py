@@ -396,6 +396,8 @@ def _snapshot_json_value(value: Any) -> Any:
     """Convert model state to a deterministic JSON-safe representation."""
     if isinstance(value, bytes):
         return {"$bytes": _binary_snapshot(value)}
+    if isinstance(value, BaseModel):
+        return _snapshot_json_value(value.model_dump())
     if isinstance(value, dict):
         return {str(key): _snapshot_json_value(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):

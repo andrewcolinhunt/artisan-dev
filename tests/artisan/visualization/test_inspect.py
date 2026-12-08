@@ -18,9 +18,20 @@ from fixtures.retained_inspection import commit_inspection_attempt, inspection_s
 from fixtures.retained_results import retained_case
 from fsspec.implementations.local import LocalFileSystem
 
-from artisan.errors import ArtisanError, StoreIntegrityError
+from artisan.errors import (
+    ApplicationRegistrationError,
+    ArtisanError,
+    StoreIntegrityError,
+)
 from artisan.inspection import inspect_evidence
-from artisan.schemas import CSVArtifact, FileRefArtifact, MetricArtifact
+from artisan.schemas import (
+    ArrayArtifact,
+    ArrayAxis,
+    ArtifactTypes,
+    CSVArtifact,
+    FileRefArtifact,
+    MetricArtifact,
+)
 from artisan.schemas.enums import CachePolicy, TablePath
 from artisan.schemas.execution.assignment import DeliveryIdentity
 from artisan.storage.io.publication import publish_immutable_bytes
@@ -30,6 +41,7 @@ from artisan.utils.hashing import compute_content_digest
 from artisan.utils.log_paths import worker_log_path
 from artisan.visualization.inspect import (
     _build_details,
+    inspect_arrays,
     inspect_commands,
     inspect_csv,
     inspect_failures,
@@ -123,7 +135,9 @@ def test_inspection_distinguishes_current_history_and_origin(
     assert sorted(inspect_csv(root)["value"].to_list()) == ([1, 2] if usable else [1])
 
 
-@pytest.mark.parametrize("reader", [inspect_step, inspect_metrics, inspect_csv])
+@pytest.mark.parametrize(
+    "reader", [inspect_step, inspect_metrics, inspect_csv, inspect_arrays]
+)
 @pytest.mark.parametrize("selection", ["unknown", "wrong_run", "wrong_step"])
 def test_inspection_rejects_inconsistent_explicit_attempt(
     root: Path, reader, selection: str
@@ -469,3 +483,97 @@ def test_build_details_config_params() -> None:
 
 def test_build_details_unknown_type() -> None:
     assert _build_details("unknown", {}) == "-"
+
+
+def test_build_details_array_and_inspect_arrays(root: Path) -> None:
+    row = {
+        "array_name": "pae",
+        "dtype": "float32",
+        "shape": json.dumps([128, 128]),
+        "layout": "dense",
+    }
+    assert _build_details("array", row) == "pae float32 [128, 128] dense"
+    assert _build_details("array", {}) == "-"
+
+    empty = inspect_arrays(root)
+    assert empty.is_empty()
+    assert empty.columns == [
+        "name",
+        "artifact_type",
+        "step",
+        "array_name",
+        "n_body",
+        "layout",
+        "dtype",
+        "shape",
+        "value_shape",
+        "axis_types",
+        "units",
+        "symmetry",
+        "missing_semantics",
+        "categories",
+        "artifact_id",
+    ]
+    assert empty.schema["shape"] == pl.List(pl.Int64)
+    assert empty.schema["categories"] == pl.List(pl.String)
+
+    with pytest.raises(ValueError, match="not an ArrayArtifact"):
+        inspect_arrays(root, artifact_type="metric")
+    with pytest.raises(ApplicationRegistrationError, match="Unknown artifact type"):
+        inspect_arrays(root, artifact_type="missing_type")
+
+    arr = ArrayArtifact.draft_dense(
+        "dssp",
+        ["helix", "loop"],
+        [ArrayAxis(entity_type="residue", length=2)],
+        dtype="category",
+        categories=["helix", "sheet", "loop"],
+        units="state",
+        original_name="dssp.arrow",
+        step_number=0,
+    ).finalize()
+    arr2 = ArrayArtifact.draft_sparse(
+        "contacts",
+        [(0, 1)],
+        [0.9],
+        [
+            ArrayAxis(entity_type="residue", length=2),
+            ArrayAxis(entity_type="residue", length=2),
+        ],
+        dtype="float32",
+        symmetry="unordered",
+        original_name="contacts.arrow",
+        step_number=1,
+    ).finalize()
+    commit_inspection_attempt(root, number=0, outputs={"arr": [arr]})
+    commit_inspection_attempt(root, number=1, outputs={"arr": [arr2]})
+
+    step_rows = inspect_step(root, 0, pipeline_run_id="source-run")
+    assert step_rows["details"].to_list() == ["dssp category [2] dense"]
+
+    # Verify payload is excluded from registered_rows column projection
+    with patch(
+        "artisan.visualization.inspect.registered_rows",
+        wraps=__import__(
+            "artisan.visualization._read", fromlist=["registered_rows"]
+        ).registered_rows,
+    ) as spy:
+        df = inspect_arrays(root, pipeline_run_id="source-run")
+    assert spy.call_count >= 1
+    for call in spy.call_args_list:
+        cols = call.kwargs.get("columns")
+        assert cols is not None
+        assert "payload" not in cols
+
+    assert df.height == 2
+    assert df["array_name"].to_list() == ["dssp", "contacts"]
+    assert df["categories"].to_list() == [["helix", "sheet", "loop"], None]
+    assert inspect_arrays(root, array_name="contacts")["artifact_id"].to_list() == [
+        arr2.artifact_id
+    ]
+    assert (
+        inspect_arrays(
+            root, artifact_type=ArtifactTypes.ARRAY, pipeline_run_id="source-run"
+        ).height
+        == 2
+    )
