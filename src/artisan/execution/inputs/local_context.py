@@ -81,18 +81,22 @@ def capture_local_context(
         address for binding in constants for address in binding.occurrences
     }
     supplied = {item.source for item in references}
-    for source, artifact in {**inventory, **captured}.items():
+    all_artifacts = {**inventory, **captured}
+    for source, artifact in all_artifacts.items():
         if ArtifactTypeDef.get(artifact.artifact_type).reference_policy() is None:
             continue
         if source in supplied:
             continue
-        if source in constant_addresses or source in reference_contexts:
+        if (
+            not isinstance(artifact, ExecutionConfigArtifact)
+            or source in constant_addresses
+            or source in reference_contexts
+        ):
             required = ArtifactTypeDef.get(
                 artifact.artifact_type
             ).resolve_required_references(
                 artifact,
-                reference_contexts.get(source)
-                or ReferenceContext({**inventory, **captured}),
+                reference_contexts.get(source) or ReferenceContext(all_artifacts),
             )
             references.append(
                 FrozenReferences(
@@ -100,10 +104,7 @@ def capture_local_context(
                 )
             )
             continue
-        if (
-            isinstance(artifact, ExecutionConfigArtifact)
-            and artifact.get_artifact_references()
-        ):
+        if artifact.get_artifact_references():
             msg = "Configuration references must be supplied explicitly for this input"
             raise ValueError(msg)
         references.append(FrozenReferences(source=source, members=()))

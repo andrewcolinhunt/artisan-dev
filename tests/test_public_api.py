@@ -200,6 +200,8 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
     ),
     "artisan.schemas": (
         "AppendableArtifact",
+        "ArrayArtifact",
+        "ArrayAxis",
         "Artifact",
         "ArtifactEmission",
         "ArtifactOccurrence",
@@ -236,6 +238,7 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
         "TablePath",
         "ToolSpec",
         "get_compound_extension",
+        "resolve_array_references",
     ),
     "artisan.storage": (
         "ArtifactStore",
@@ -282,6 +285,7 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
         "compare_runs",
         "display_provenance_stepper",
         "get_max_step_number",
+        "inspect_arrays",
         "inspect_commands",
         "inspect_csv",
         "inspect_failures",
@@ -339,6 +343,8 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
 _SCHEMA_SUBPACKAGE_EXPORTS: dict[str, tuple[str, ...]] = {
     "artisan.schemas.artifact": (
         "AppendableArtifact",
+        "ArrayArtifact",
+        "ArrayAxis",
         "Artifact",
         "ArtifactTypeDef",
         "ArtifactTypes",
@@ -348,6 +354,7 @@ _SCHEMA_SUBPACKAGE_EXPORTS: dict[str, tuple[str, ...]] = {
         "JsonContentMixin",
         "MetricArtifact",
         "get_compound_extension",
+        "resolve_array_references",
     ),
     "artisan.schemas.composites": (),
     "artisan.schemas.execution": (
