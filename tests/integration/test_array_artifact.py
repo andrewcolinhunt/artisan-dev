@@ -545,7 +545,7 @@ def test_array_artifact_retained_store_spawned_workers_and_inspection(
         import artisan.visualization._read as viz_read
 
         manifest = json.loads(Path({str(delta_root / "_artisan/store.json")!r}).read_text())
-        assert manifest == {{"domain": "artisan.retained-store", "schema_version": 1}}
+        assert manifest == {{"format": "artisan.store", "version": 1}}
 
         bootstrap_applications(({APP_NAME!r},))
         from {APP_NAME} import SubArrayArtifact

@@ -74,7 +74,9 @@ def test_default_stores_bind_local_carriers_and_reject_historical_manifest(
         lambda: ArtifactStore(str(historical)),
         lambda: ProvenanceStore(str(historical), fs=committer.fs),
     ):
-        with pytest.raises(IncompatibleStoreError, match="outside"):
+        with pytest.raises(
+            IncompatibleStoreError, match="Unsupported legacy store manifest"
+        ):
             reader()
     assert manifest.read_bytes() == original
     assert set(historical.rglob("*")) == {manifest.parent, manifest}

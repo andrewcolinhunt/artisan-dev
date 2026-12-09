@@ -112,8 +112,8 @@ undetected. This contract does not change artifact-content verification or
 result acceptance.
 
 Older preparation records require preparation again with the matching updated
-core and provider versions. This preparation change does not introduce another
-results-store format change.
+core and provider versions. Re-preparing software leaves the Artisan store
+format unchanged.
 
 An operation with no `environment` declaration intentionally uses its worker's
 software. `LocalRunner()` uses the current Python installation. For a separate

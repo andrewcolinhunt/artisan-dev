@@ -1,4 +1,4 @@
-"""The retained domain cannot relabel historical or unknown storage."""
+"""The Artisan store manifest rejects legacy and unlabeled storage."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ def test_retained_domain_requires_explicit_idempotent_initialization(
 ) -> None:
     fs, _, root = raw_backend_fs
     candidate = f"{root}/candidate"
-    with pytest.raises(IncompatibleStoreError, match="no domain manifest"):
+    with pytest.raises(IncompatibleStoreError, match="no manifest"):
         assert_retained_store(candidate, fs)
     assert not fs.exists(candidate)
     initialize_retained_store(candidate, fs)
@@ -30,7 +30,9 @@ def test_retained_domain_rejects_legacy_and_unlabeled_roots(raw_backend_fs) -> N
     fs.makedirs(f"{legacy}/_artisan", exist_ok=True)
     with fs.open(f"{legacy}/_artisan/store.json", "wb") as stream:
         stream.write(b'{"store_format":9,"artifact_identity":1,"cache_identity":3}')
-    with pytest.raises(IncompatibleStoreError, match="outside"):
+    with pytest.raises(
+        IncompatibleStoreError, match="Unsupported legacy store manifest"
+    ):
         initialize_retained_store(legacy, fs)
     candidate = f"{root}/unlabeled"
     fs.makedirs(candidate, exist_ok=True)

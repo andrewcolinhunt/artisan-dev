@@ -132,7 +132,7 @@ Descriptors also support `xxh3_128`, the default for existing Artisan-generated
 inventories. Keep a tool preset's trusted digest declaration consistent; two
 algorithms produce distinct descriptors even when they describe the same bytes.
 
-## Use a retained pipeline
+## Run a pipeline with an Artisan store
 
 External artifact types are optional. Import `artisan.schemas.external_artifacts`
 before creating a new store and include it in the pipeline's trusted
@@ -215,7 +215,7 @@ and rejects symlinks within the installation. Modal mounts the whole volume
 read-only, so trusted tool code can see other files in it. Only the selected
 descriptors become dependencies and receive artifact accessors. Keep completed
 version directories unchanged.
-Modal retained pipelines still require the usual shared S3-backed roots.
+Modal pipelines backed by an Artisan store still require the usual shared S3-backed roots.
 
 ## Inspect or replay a recorded run
 
