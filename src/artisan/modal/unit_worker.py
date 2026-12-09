@@ -28,6 +28,7 @@ from artisan.orchestration.runner_api import (
     CommandOwnershipError,
     InertCallControl,
     InertCallResult,
+    ObservedGPUHost,
     OwnershipState,
 )
 from artisan.schemas.execution.admission import (
@@ -76,6 +77,7 @@ class ModalUnitResult(BaseModel):
     task_id: str | None = Field(
         default=None, pattern=r"^ta-[A-Za-z0-9]+$", max_length=128
     )
+    gpu_host: ObservedGPUHost | None = None
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -277,13 +279,22 @@ def invoke_unit(encoded: bytes) -> bytes:
             closed = True
             task_id = try_capture_modal_task_id(request.call.runtime)
             return (
-                ModalUnitResult(outcome=outcome, task_id=task_id)
+                ModalUnitResult(
+                    outcome=outcome,
+                    task_id=task_id,
+                    gpu_host=gpu_error.observed_host,
+                )
                 .model_dump_json()
                 .encode()
             )
 
+        gpu_host = (
+            outcome.diagnostics.gpu_host if outcome.diagnostics is not None else None
+        )
         if outcome.ownership == OwnershipState.CLOSED and outcome.reply is not None:
             assignment_reply = AssignmentReply.model_validate_json(outcome.reply)
+            if assignment_reply.diagnostics is not None:
+                gpu_host = assignment_reply.diagnostics.gpu_host
             if assignment_reply.kind == "success":
                 assert assignment_reply.receipt is not None
                 try:
@@ -303,7 +314,13 @@ def invoke_unit(encoded: bytes) -> bytes:
         closed = outcome.ownership == OwnershipState.CLOSED
         task_id = try_capture_modal_task_id(request.call.runtime)
         return (
-            ModalUnitResult(outcome=outcome, task_id=task_id).model_dump_json().encode()
+            ModalUnitResult(
+                outcome=outcome,
+                task_id=task_id,
+                gpu_host=gpu_host,
+            )
+            .model_dump_json()
+            .encode()
         )
     finally:
         if unit_root is not None and closed and not preserve_working:

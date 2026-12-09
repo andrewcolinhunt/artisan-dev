@@ -33,6 +33,7 @@ from artisan.schemas.execution.assignment import (
 )
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.external_access import ExternalAccessRecord
+from artisan.schemas.execution.gpu import ObservedGPUHost
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_transport import RuntimeCompatibility
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
@@ -145,12 +146,15 @@ def execute_assignment(
     adapter = bindings.create_adapter(
         assignment, working_root=working_root, runtime_env=runtime_env
     )
+    raw_host = getattr(adapter, "observed_gpu_host", None)
+    gpu_host = raw_host if isinstance(raw_host, ObservedGPUHost) else None
     with (
         capture_delivery_diagnostics(
             delivery,
             diagnostic_sink,
             sensitive_values=tuple(runtime_env.values()),
             storage=diagnostic_storage,
+            gpu_host=gpu_host,
         ) as diagnostics,
         runtime_injections(runtime_env),
     ):

@@ -8,7 +8,11 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from artisan.orchestration.runner_api import CommandRecorder, OwnershipState
+from artisan.orchestration.runner_api import (
+    CommandRecorder,
+    ObservedGPUHost,
+    OwnershipState,
+)
 
 CallPhase = Literal[
     "start",
@@ -45,6 +49,7 @@ class CallObservation(BaseModel):
     core_ownership: OwnershipState | None = None
     core_entry_id: UUID | None = None
     core_retained_working: bool | None = None
+    gpu_host: ObservedGPUHost | None = None
 
 
 def redacted_message(message: str, sensitive_values: tuple[str, ...]) -> str:

@@ -27,8 +27,10 @@ from artisan.orchestration.runner_api import (
     CuratorAdmissionReference,
     CuratorReplyContext,
     Environment,
+    GPUCompatibilityProfile,
     InertCallResult,
     NativeGPUAllocation,
+    ObservedGPUHost,
     OwnershipState,
     SealedDelivery,
     WorkerTransportHeader,
@@ -1038,6 +1040,20 @@ def test_modal_unit_result_round_trip_and_strict_validation() -> None:
         == without_task
     )
 
+    host = ObservedGPUHost(
+        device_count=1,
+        driver_version="570.133.20",
+        device_models=("NVIDIA A100-SXM4-80GB",),
+        libcuda_sha256="a" * 64,
+        nvidia_smi_sha256="b" * 64,
+        ptxjit_sha256="c" * 64,
+        shell_sha256="d" * 64,
+    )
+    with_host = ModalUnitResult(
+        outcome=outcome, task_id="ta-01ABC123XYZ", gpu_host=host
+    )
+    assert ModalUnitResult.model_validate_json(with_host.model_dump_json()) == with_host
+
     for bad_task in ("", "fc-01ABC", "ta-bad_id!", "ta-" + "a" * 126):
         with pytest.raises(ValidationError):
             ModalUnitResult(outcome=outcome, task_id=bad_task)
@@ -1152,7 +1168,7 @@ def test_invoke_unit_gpu_profile_mismatch_returns_closed_infrastructure_and_rele
     monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
 
     actual = _gpu_allocation()
-    expected = actual.software_profile().model_copy(update={"shell_sha256": "e" * 64})
+    expected = GPUCompatibilityProfile(device_count=1, device_classes=("NVIDIA L4",))
     for name in (
         "verify_worker_activation",
         "verify_modal_runtime",
@@ -1183,6 +1199,9 @@ def test_invoke_unit_gpu_profile_mismatch_returns_closed_infrastructure_and_rele
     raw = invoke_unit(request.model_dump_json().encode())
     result = ModalUnitResult.model_validate_json(raw)
     assert result.task_id == "ta-01GPUMISMATCH"
+    assert result.gpu_host == actual.observed_host()
+    assert "GPU-" not in raw.decode()
+    assert "/driver/" not in raw.decode()
     assert result.outcome.ownership == OwnershipState.CLOSED
     assert result.outcome.reply is not None
     reply = AssignmentReply.model_validate_json(result.outcome.reply)
@@ -1190,7 +1209,7 @@ def test_invoke_unit_gpu_profile_mismatch_returns_closed_infrastructure_and_rele
     assert reply.message is not None
     assert "GPUProfileMismatchError" in reply.message
     assert "Modal GPU software changed after current qualification" in reply.message
-    assert "shell_sha256(eeeeeeeeeeee->dddddddddddd)" in reply.message
+    assert "device_classes(('NVIDIA L4',)->('NVIDIA A10G',))" in reply.message
     loader.assert_not_called()
     execute_inert.assert_not_called()
     assert not unit_root.exists()
@@ -1258,7 +1277,7 @@ def test_invoke_unit_non_profile_preflight_and_base_exceptions_poison_lease(
         nonce=nonce,
         transfer_volume_id=volume.object_id,
         unit_index=0,
-        call=_make_gpu_call(image, attempt, actual.software_profile()),
+        call=_make_gpu_call(image, attempt, actual.compatibility_profile()),
     )
     with pytest.raises(expected_exc):
         invoke_unit(request.model_dump_json().encode())
@@ -1332,3 +1351,86 @@ def test_invoke_unit_captures_valid_task_id_and_ignores_malformed_without_failin
     assert not unit_root.exists()
     assert unit_worker._lease.acquire(blocking=False)
     unit_worker._lease.release()
+
+
+@pytest.mark.usefixtures("unit_runtime")
+@pytest.mark.parametrize("case", ["success", "upload_failure", "unknown_ownership"])
+def test_invoke_unit_preserves_observed_gpu_host_across_outcomes(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    image, _, _ = prepared
+    plan = compile_definition(DataGenerator, params={"count": 1})
+    attempt = _make_attempt(plan.recipe.digest, _empty_boundary().input_context_digest)
+    volume = InMemoryVolume()
+    _seed_empty_admission(volume, attempt)
+    monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
+    monkeypatch.setattr(runtime, "verify_modal_runtime", lambda _exp: None)
+
+    host = _gpu_allocation().observed_host()
+    nonce = uuid4()
+    unit_root = transport.WORKING_ROOT / f"unit-{nonce}"
+
+    def fake_execute_call(_call: ModalCall, _control: object) -> InertCallResult:
+        receipt, diagnostics, _ = _stage_synthetic_delivery(
+            unit_root / "staged", attempt, include_carrier=False
+        )
+        host_diag = diagnostics.model_copy(update={"gpu_host": host})
+        if case == "unknown_ownership":
+            unknown_diag = host_diag.model_copy(
+                update={
+                    "seal_digest": None,
+                    "outcome": "ownership",
+                    "cleanup": "unknown",
+                    "error": "command ownership lost",
+                }
+            )
+            return InertCallResult(
+                entry_id=uuid4(),
+                ownership=OwnershipState.UNKNOWN,
+                error="Worker cleanup could not be confirmed",
+                retained_working=True,
+                diagnostics=unknown_diag,
+            )
+        reply = AssignmentReply(
+            attempt=attempt, kind="success", receipt=receipt, diagnostics=host_diag
+        )
+        return InertCallResult(
+            entry_id=uuid4(),
+            ownership=OwnershipState.CLOSED,
+            reply=reply.model_dump_json().encode(),
+            retained_working=False,
+        )
+
+    monkeypatch.setattr(unit_worker, "execute_call", fake_execute_call)
+    if case == "upload_failure":
+        monkeypatch.setattr(
+            unit_worker,
+            "_upload_outputs",
+            Mock(side_effect=OSError("volume upload failed")),
+        )
+
+    request = ModalUnitCall(
+        nonce=nonce,
+        transfer_volume_id=volume.object_id,
+        unit_index=0,
+        call=_make_call(image, attempt),
+    )
+    raw = invoke_unit(request.model_dump_json().encode())
+    result = ModalUnitResult.model_validate_json(raw)
+    assert result.gpu_host == host
+    if case == "upload_failure":
+        assert result.outcome.ownership == OwnershipState.CLOSED
+        assert result.outcome.reply is not None
+        reply = AssignmentReply.model_validate_json(result.outcome.reply)
+        assert reply.kind == "infrastructure"
+        assert reply.diagnostics is None
+        assert unit_worker._lease.acquire(blocking=False)
+        unit_worker._lease.release()
+    elif case == "unknown_ownership":
+        assert result.outcome.ownership == OwnershipState.UNKNOWN
+        assert not unit_worker._lease.acquire(blocking=False)
+    else:
+        assert unit_worker._lease.acquire(blocking=False)
+        unit_worker._lease.release()

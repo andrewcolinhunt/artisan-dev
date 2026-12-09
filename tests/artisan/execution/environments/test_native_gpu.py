@@ -401,3 +401,170 @@ def test_shared_native_router_keeps_gpu_and_witness(
         assert environment.gpu is allocation
         assert environment.witness is invocation
         assert environment.prepare_env()["CUDA_VISIBLE_DEVICES"] == UUID_A
+
+
+@pytest.mark.parametrize(
+    ("raw_name", "expected_class"),
+    [
+        ("NVIDIA A100 80GB PCIe", "NVIDIA A100-80GB"),
+        ("NVIDIA A100-SXM4-80GB", "NVIDIA A100-80GB"),
+        ("NVIDIA A100-PCIE-80GB", "NVIDIA A100-80GB"),
+        ("NVIDIA A100-PCIE-40GB", "NVIDIA A100-40GB"),
+        ("NVIDIA A100-SXM4-40GB", "NVIDIA A100-40GB"),
+        ("NVIDIA H100 80GB HBM3", "NVIDIA H100-80GB"),
+        ("NVIDIA H100 PCIe", "NVIDIA H100-80GB"),
+        ("NVIDIA H100-SXM5-80GB", "NVIDIA H100-80GB"),
+        ("NVIDIA H100 SXM5 80GB", "NVIDIA H100-80GB"),
+        ("NVIDIA H100 NVL", "NVIDIA H100-NVL"),
+        ("NVIDIA H200", "NVIDIA H200-141GB"),
+        ("NVIDIA H200 141GB HBM3", "NVIDIA H200-141GB"),
+        ("NVIDIA H200 141GB HBM3e", "NVIDIA H200-141GB"),
+        ("NVIDIA H200 NVL", "NVIDIA H200-NVL"),
+        ("NVIDIA B200", "NVIDIA B200-180GB"),
+        ("NVIDIA B200 180GB HBM3e", "NVIDIA B200-180GB"),
+        ("Tesla T4", "NVIDIA T4"),
+        ("NVIDIA Tesla T4", "NVIDIA T4"),
+        ("NVIDIA T4", "NVIDIA T4"),
+        ("NVIDIA L4", "NVIDIA L4"),
+        ("NVIDIA L40S", "NVIDIA L40S"),
+        ("NVIDIA A10G", "NVIDIA A10G"),
+        ("Tesla V100-PCIE-16GB", "NVIDIA V100-16GB"),
+        ("Tesla V100-SXM2-32GB", "NVIDIA V100-32GB"),
+        ("NVIDIA RTX 4090", "NVIDIA RTX-4090"),
+        ("  test-model  ", "test-model"),
+        ("test-model", "test-model"),
+        ("synthetic-gpu", "synthetic-gpu"),
+        ("AMD Instinct MI300X OAM", "AMD Instinct MI300X OAM"),
+        ("custom-pcie-gpu", "custom-pcie-gpu"),
+        ("NVIDIA", "NVIDIA"),
+        ("NVIDIA PCIe", "NVIDIA PCIe"),
+    ],
+)
+def test_normalize_gpu_model_canonicalizes_and_is_idempotent(
+    raw_name: str, expected_class: str
+) -> None:
+    from artisan.schemas.execution.gpu import normalize_gpu_model
+
+    normalized = normalize_gpu_model(raw_name)
+    assert normalized == expected_class
+    assert normalize_gpu_model(normalized) == normalized
+
+
+def test_normalize_gpu_model_distinguishes_tiers_and_rejects_empty() -> None:
+    from artisan.schemas.execution.gpu import normalize_gpu_model, normalize_gpu_models
+
+    assert normalize_gpu_model("NVIDIA A100-PCIE-40GB") != normalize_gpu_model(
+        "NVIDIA A100 80GB PCIe"
+    )
+    assert normalize_gpu_model("NVIDIA H100 PCIe") != normalize_gpu_model(
+        "NVIDIA H100 NVL"
+    )
+    assert normalize_gpu_model("NVIDIA H200") != normalize_gpu_model("NVIDIA H200 NVL")
+    assert normalize_gpu_model("Tesla V100-PCIE-16GB") != normalize_gpu_model(
+        "Tesla V100-SXM2-32GB"
+    )
+    assert (
+        len(
+            {
+                normalize_gpu_model("NVIDIA L4"),
+                normalize_gpu_model("NVIDIA T4"),
+                normalize_gpu_model("NVIDIA A10G"),
+                normalize_gpu_model("NVIDIA L40S"),
+            }
+        )
+        == 4
+    )
+    assert normalize_gpu_models(
+        ("NVIDIA A100-SXM4-80GB", "NVIDIA A100 80GB PCIe", "NVIDIA L4")
+    ) == ("NVIDIA A100-80GB", "NVIDIA L4")
+
+    for empty in ("", "   ", "\t\n"):
+        with pytest.raises(ValueError, match="empty"):
+            normalize_gpu_model(empty)
+
+
+def test_gpu_compatibility_and_observed_host_round_trip_and_strict_validation(
+    hardware: Path,
+) -> None:
+    from artisan.schemas.execution.gpu import (
+        GPUCompatibilityProfile,
+        NativeGPUSoftware,
+        ObservedGPUHost,
+    )
+
+    compat = GPUCompatibilityProfile(
+        device_count=2, device_classes=("NVIDIA A100-80GB", "NVIDIA L4")
+    )
+    assert (
+        GPUCompatibilityProfile.model_validate(compat.model_dump(mode="json")) == compat
+    )
+    assert (
+        GPUCompatibilityProfile.model_validate_json(compat.model_dump_json()) == compat
+    )
+
+    for bad_compat in (
+        {"device_count": True, "device_classes": ("NVIDIA L4",)},
+        {"device_count": "1", "device_classes": ("NVIDIA L4",)},
+        {"device_count": 0, "device_classes": ("NVIDIA L4",)},
+        {"device_count": 1, "device_classes": ()},
+        {"device_count": 1, "device_classes": ("   ",)},
+        {"device_count": 1, "device_classes": (123,)},
+        {"device_count": 2, "device_classes": ("NVIDIA L4", "NVIDIA A100-80GB")},
+        {"device_count": 2, "device_classes": ("NVIDIA L4", "NVIDIA L4")},
+        {"device_count": 1, "device_classes": ("NVIDIA A100-80GB", "NVIDIA L4")},
+        {"device_count": 1, "device_classes": ("NVIDIA L4",), "extra": 1},
+    ):
+        with pytest.raises(ValueError):
+            GPUCompatibilityProfile.model_validate(bad_compat)
+
+    host = ObservedGPUHost(
+        device_count=2,
+        driver_version="570.133.20",
+        device_models=("NVIDIA A100-SXM4-80GB", "NVIDIA L4"),
+        libcuda_sha256="a" * 64,
+        nvidia_smi_sha256="b" * 64,
+        ptxjit_sha256="c" * 64,
+        shell_sha256="d" * 64,
+    )
+    assert ObservedGPUHost.model_validate(host.model_dump(mode="json")) == host
+    assert ObservedGPUHost.model_validate_json(host.model_dump_json()) == host
+
+    for bad_host in (
+        {**host.model_dump(), "device_count": True},
+        {**host.model_dump(), "device_count": "2"},
+        {**host.model_dump(), "driver_version": "   "},
+        {**host.model_dump(), "device_models": ()},
+        {**host.model_dump(), "device_models": ("NVIDIA L4", "NVIDIA A100-SXM4-80GB")},
+        {**host.model_dump(), "device_models": ("NVIDIA L4", "NVIDIA L4")},
+        {**host.model_dump(), "device_count": 1},
+        {**host.model_dump(), "libcuda_sha256": "bad"},
+        {**host.model_dump(), "devices": [UUID_A]},
+    ):
+        with pytest.raises(ValueError):
+            ObservedGPUHost.model_validate(bad_host)
+
+    allocation = native_gpu.capture_native_gpu(2)
+    assert allocation is not None
+    mixed = allocation.model_copy(
+        update={
+            "driver": allocation.driver.model_copy(
+                update={
+                    "device_models": ("NVIDIA A100-SXM4-80GB", "NVIDIA A100 80GB PCIe")
+                }
+            )
+        }
+    )
+    software = mixed.software_profile()
+    assert isinstance(software, NativeGPUSoftware)
+    assert mixed.compatibility_profile() == software.compatibility_profile()
+    assert mixed.compatibility_profile() == GPUCompatibilityProfile(
+        device_count=2, device_classes=("NVIDIA A100-80GB",)
+    )
+    assert mixed.observed_host() == software.observed_host()
+    assert mixed.observed_host().device_models == (
+        "NVIDIA A100 80GB PCIe",
+        "NVIDIA A100-SXM4-80GB",
+    )
+    assert UUID_A not in mixed.compatibility_profile().model_dump_json()
+    assert UUID_A not in mixed.observed_host().model_dump_json()
+    assert str(hardware) not in mixed.observed_host().model_dump_json()
