@@ -16,6 +16,7 @@ from pydantic import (
 from artisan.errors import ArtisanErrorEnvelope
 from artisan.schemas.execution.assignment import ContentDigest, DeliveryIdentity
 from artisan.schemas.execution.command_record import CommandRecording
+from artisan.schemas.execution.gpu import ObservedGPUHost
 from artisan.utils.hashing import canonical_json_bytes
 
 MAX_DIAGNOSTIC_BYTES = 8 * 1024**2
@@ -84,7 +85,7 @@ class DeliveryDiagnostics(_DiagnosticModel):
     """Bounded worker observations; only independent acceptance selects a result."""
 
     domain: Literal["artisan.delivery-diagnostics"] = "artisan.delivery-diagnostics"
-    schema_version: Literal[1] = 1
+    schema_version: Literal[2] = 2
     delivery: DeliveryIdentity
     timestamp_start: AwareDatetime
     seal_digest: ContentDigest | None
@@ -96,6 +97,7 @@ class DeliveryDiagnostics(_DiagnosticModel):
     phase: str | None
     call_path: tuple[str, ...]
     error: str | None = Field(max_length=MAX_DIAGNOSTIC_MESSAGE)
+    gpu_host: ObservedGPUHost | None = None
 
     @field_validator("schema_version", mode="before")
     @classmethod

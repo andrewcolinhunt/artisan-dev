@@ -88,7 +88,12 @@ from artisan.schemas.execution.container_environment import (
 )
 from artisan.schemas.execution.curator_admission import CuratorAdmissionReference
 from artisan.schemas.execution.external_access import ExternalAccessMount
-from artisan.schemas.execution.gpu import NativeGPUAllocation, NativeGPUSoftware
+from artisan.schemas.execution.gpu import (
+    GPUCompatibilityProfile,
+    NativeGPUAllocation,
+    NativeGPUSoftware,
+    ObservedGPUHost,
+)
 from artisan.schemas.execution.prepared_environment import (
     DerivedWheel,
     EnvironmentSource,
@@ -143,6 +148,7 @@ __all__ = [
     "EnvironmentSource",
     "ExecuteAdapter",
     "ExternalAccessMount",
+    "GPUCompatibilityProfile",
     "InertCallControl",
     "InertCallResult",
     "InertWorkerCall",
@@ -152,6 +158,7 @@ __all__ = [
     "LocalWorkerProfile",
     "NativeGPUAllocation",
     "NativeGPUSoftware",
+    "ObservedGPUHost",
     "OperationDefinition",
     "OwnershipState",
     "Parameters",

@@ -14,6 +14,7 @@ from artisan.errors import StoreIntegrityError
 from artisan.execution.recording import delivery_diagnostics as recording
 from artisan.schemas.execution.assignment import DeliveryIdentity
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
+from artisan.schemas.execution.gpu import ObservedGPUHost
 from artisan.storage.core.store_format import initialize_retained_store
 from artisan.utils.hashing import canonical_json_bytes
 
@@ -68,7 +69,8 @@ def test_delivery_sidecar_requires_exact_owner_and_seal(
 
 
 @pytest.mark.parametrize(
-    "mutation", ["owner", "encoding", "schema", "bool_version", "field", "size"]
+    "mutation",
+    ["owner", "encoding", "schema", "legacy_v1", "bool_version", "field", "size"],
 )
 def test_delivery_sidecar_rejects_changed_or_malformed_evidence(
     backend_fs: Backend,
@@ -87,7 +89,10 @@ def test_delivery_sidecar_rejects_changed_or_malformed_evidence(
             diagnostic.delivery.attempt
         ).model_dump(mode="json")
     elif mutation == "schema":
-        value["schema_version"] = 2
+        value["schema_version"] = 3
+    elif mutation == "legacy_v1":
+        value["schema_version"] = 1
+        value.pop("gpu_host", None)
     elif mutation == "bool_version":
         value["schema_version"] = True
     elif mutation == "field":
@@ -219,3 +224,34 @@ def test_failure_log_cap_preserves_utf8(
     content = recording._failure_log(diagnostic)
     assert len(content) <= 301
     assert content.decode("utf-8").endswith("[truncated]")
+
+
+def test_delivery_sidecar_preserves_observed_gpu_host_round_trip(
+    backend_fs: Backend, tmp_path: Path
+) -> None:
+    fs, _, root = backend_fs
+    root = f"{root}/diagnostic-store"
+    initialize_retained_store(root, fs)
+    host = ObservedGPUHost(
+        device_count=1,
+        driver_version="570.133.20",
+        device_models=("NVIDIA A100-SXM4-80GB",),
+        libcuda_sha256="a" * 64,
+        nvidia_smi_sha256="b" * 64,
+        ptxjit_sha256="c" * 64,
+        shell_sha256="d" * 64,
+    )
+    diagnostic = _diagnostic(tmp_path).model_copy(update={"gpu_host": host})
+    assert diagnostic.schema_version == 2
+    recording.publish_delivery_diagnostics(diagnostic, delta_root=root, fs=fs)
+    restored = recording.read_delivery_diagnostics(
+        diagnostic.delivery,
+        delta_root=root,
+        fs=fs,
+        expected_seal_digest=diagnostic.seal_digest,
+    )
+    assert restored == diagnostic
+    assert restored is not None
+    assert restored.gpu_host == host
+    persisted = fs.open(recording._path(root, diagnostic.delivery), "rb").read()
+    assert b"GPU-" not in persisted
