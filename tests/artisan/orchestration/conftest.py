@@ -1,4 +1,4 @@
-"""Shared release-format fixtures for orchestration tests."""
+"""Shared fixtures for orchestration tests."""
 
 from __future__ import annotations
 
@@ -10,12 +10,12 @@ from fixtures.store_format import publish_test_store
 from fsspec.implementations.local import LocalFileSystem
 
 
-@pytest.fixture(autouse=True)
-def _format_common_delta_root(tmp_path: Path) -> None:
-    """Initialize both conventional orchestration-test roots with the supported format."""
-    fs = LocalFileSystem()
-    publish_test_store(str(tmp_path), fs)
-    publish_test_store(str(tmp_path / "delta"), fs)
+@pytest.fixture
+def delta_root(tmp_path: Path) -> Path:
+    """Initialize a conventional orchestration-test Delta root with the supported format."""
+    root = tmp_path / "delta"
+    publish_test_store(str(root), LocalFileSystem())
+    return root
 
 
 @pytest.fixture

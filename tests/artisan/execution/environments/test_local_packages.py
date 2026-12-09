@@ -21,6 +21,7 @@ from artisan.execution.environments.native import (
     lookup_native_environment,
     prepare_native_environment,
 )
+from artisan.execution.environments.native_activation import NativeActivation
 from artisan.execution.environments.native_target import verify_native_environment
 from artisan.execution.environments.source import (
     LocalPackageInput,
@@ -267,6 +268,20 @@ def test_lookup_rejects_changed_builder_without_invalidating_admitted_target(
     assert record.read_bytes() == completed
 
 
+def _dynamic_activation(
+    target: PreparedNativeEnvironment, **_kwargs: object
+) -> NativeActivation:
+    return NativeActivation(
+        activation_mode="dynamic_pixi_run",
+        env={},
+        env_sha256=hashlib.sha256(b"{}").hexdigest(),
+        target_digest=target.digest,
+        workspace=target.workspace,
+        prefix=target.prefix,
+        pixi_version=target.pixi_version,
+    )
+
+
 def test_explicit_prepare_reuses_local_source_then_prepares_changed_builder(
     local_source: Path,
     selected: LocalPackageSelection,
@@ -306,11 +321,16 @@ def test_explicit_prepare_reuses_local_source_then_prepares_changed_builder(
             "artisan.execution.environments.native._install_wheels"
         ) as wheel_installer,
         patch("artisan.execution.environments.native.verify_wheel_installation"),
+        patch(
+            "artisan.execution.environments.native.capture_native_activation",
+            side_effect=_dynamic_activation,
+        ) as capturer,
     ):
         assert prepare_native_environment(declaration, cache_root=cache_root) == target
         assert prepare_native_environment(declaration, cache_root=cache_root) == target
         build.assert_not_called()
         installer.assert_not_called()
+        assert capturer.call_count == 1
         backend = tmp_path / "changed_backend.py"
         backend.write_text("# changed wheel builder\n")
         monkeypatch.setattr(
@@ -328,6 +348,7 @@ def test_explicit_prepare_reuses_local_source_then_prepares_changed_builder(
         assert (
             build.call_count == installer.call_count == wheel_installer.call_count == 1
         )
+        assert capturer.call_count == 2
     verify_native_environment(target)
     verify_native_environment(changed)
 
@@ -376,6 +397,7 @@ def test_native_and_container_preparation_bind_same_source_and_wheels(
     monkeypatch.setattr(_wheel_builder, "verify_wheel_metadata", Mock())
     monkeypatch.setattr(native, "_validate_manifest", Mock())
     monkeypatch.setattr(native, "install_locked", install)
+    monkeypatch.setattr(native, "capture_native_activation", _dynamic_activation)
     monkeypatch.setattr(native, "_install_wheels", Mock())
     monkeypatch.setattr(native, "verify_wheel_installation", Mock())
     monkeypatch.setattr(container_source, "native_platform", native.native_platform)

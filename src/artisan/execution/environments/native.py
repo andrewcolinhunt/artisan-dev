@@ -5,11 +5,22 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import stat
 import subprocess
+import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 
 from artisan.execution.environments import _wheel_builder
+from artisan.execution.environments.native_activation import (
+    capture_native_activation,
+    load_native_activation,
+    write_native_activation,
+)
 from artisan.execution.environments.native_target import (
+    NATIVE_ACTIVATION_FILENAME,
     native_executable,
     publish_native_environment,
     read_native_binding,
@@ -24,6 +35,7 @@ from artisan.execution.environments.pixi import (
 from artisan.execution.environments.preparation_lock import preparation_lock
 from artisan.execution.environments.source import read_environment_inputs
 from artisan.execution.environments.source_membership import (
+    MembershipCache,
     source_matches,
     verify_current_source,
 )
@@ -37,9 +49,93 @@ from artisan.schemas.operation_config.environment import Environment
 
 BINDING_FILENAME = NATIVE_BINDING_FILENAME
 
+_StatStamp = tuple[int, int, int, int, int, int]
+_RACY_WINDOW_NS = 50_000_000
+_MAX_LOOKUP_CACHE = 128
+
+_NATIVE_LOOKUP_CACHE_LOCK = threading.RLock()
+_NATIVE_LOOKUP_CACHE: OrderedDict[
+    tuple[str, str, str, str, str, str], _CachedLookup
+] = OrderedDict()
+
+
+@dataclass(frozen=True)
+class _LookupValidationSnapshot:
+    source_root: Path
+    regular_files: tuple[tuple[str, _StatStamp], ...]
+    directories: tuple[tuple[str, _StatStamp], ...]
+    absent_paths: tuple[str, ...]
+    absent_parent_ignores: tuple[str, ...]
+    racy_files: tuple[tuple[str, str], ...]
+    racy_directories: tuple[tuple[str, tuple[tuple[str, str], ...]], ...]
+    backend_script: str
+    backend_stat: _StatStamp
+    hatch_version: str
+
+    def is_valid(self) -> bool:
+        lstat = os.lstat
+        stat_fn = os.stat
+        is_reg = stat.S_ISREG
+        is_dir = stat.S_ISDIR
+        try:
+            if self.source_root.resolve() != self.source_root:
+                return False
+            current_script, current_hatch = _wheel_builder.builder_recipe_key()
+            if (
+                self.backend_script != current_script
+                or self.hatch_version != current_hatch
+            ):
+                return False
+            info = lstat(self.backend_script)
+            if not is_reg(info.st_mode) or _stat_stamp(info) != self.backend_stat:
+                return False
+            for path, expected in self.regular_files:
+                info = lstat(path)
+                if not is_reg(info.st_mode) or _stat_stamp(info) != expected:
+                    return False
+            for path, expected in self.directories:
+                info = lstat(path)
+                if not is_dir(info.st_mode) or _stat_stamp(info) != expected:
+                    return False
+            for path in self.absent_paths:
+                try:
+                    lstat(path)
+                except FileNotFoundError:
+                    continue
+                return False
+            for path in self.absent_parent_ignores:
+                try:
+                    stat_fn(path)
+                except FileNotFoundError:
+                    continue
+                return False
+            for path, expected_sha in self.racy_files:
+                with open(path, "rb") as stream:
+                    if (
+                        hashlib.file_digest(stream, "sha256").hexdigest()
+                        != expected_sha
+                    ):
+                        return False
+            for path, expected_entries in self.racy_directories:
+                if _dir_entries(path) != expected_entries:
+                    return False
+        except OSError:
+            return False
+        return True
+
+
+@dataclass(frozen=True)
+class _CachedLookup:
+    target: PreparedNativeEnvironment
+    snapshot: _LookupValidationSnapshot
+
 
 def prepare_native_environment(
-    declaration: Environment, *, cache_root: Path
+    declaration: Environment,
+    *,
+    cache_root: Path,
+    pixi: Path | None = None,
+    system_env: Path | None = None,
 ) -> PreparedNativeEnvironment:
     """Install a bounded snapshot once at its final path, then publish evidence.
 
@@ -58,39 +154,57 @@ def prepare_native_environment(
     workspace = _workspace(cache_root, captured.source, selected_platform)
     with preparation_lock(workspace):
         if (workspace / BINDING_FILENAME).exists():
-            return _verify_binding(workspace, captured.source, selected_platform)
-        captured.write(workspace)
-        try:
-            _validate_manifest(workspace / captured.source.manifest_name)
-            wheels, paths = _wheel_builder.build_wheels(build_source, workspace)
-            install_locked(
-                workspace / captured.source.manifest_name,
-                declaration.name,
-                skip=tuple(package.name for package in inputs.packages),
-            )
-            prefix = workspace / ".pixi/envs" / declaration.name
-            if paths:
-                assert builder is not None
-                _install_wheels(
-                    native_executable(builder, "python"),
-                    prefix / "bin/python",
-                    paths,
+            target = _verify_binding(workspace, captured.source, selected_platform)
+        else:
+            captured.write(workspace)
+            try:
+                _validate_manifest(workspace / captured.source.manifest_name)
+                wheels, paths = _wheel_builder.build_wheels(build_source, workspace)
+                install_locked(
+                    workspace / captured.source.manifest_name,
+                    declaration.name,
+                    skip=tuple(package.name for package in inputs.packages),
                 )
-                verify_wheel_installation(paths, interpreter=prefix / "bin/python")
-            target = PreparedNativeEnvironment(
-                source=captured.source,
-                platform=selected_platform,
-                wheels=wheels,
-                workspace=workspace,
-                prefix=prefix,
-            )
-            verify_current_source(declaration, target.source, selected_platform)
-            publish_native_environment(target)
-            verify_native_environment(target)
-            return target
-        except Exception:
-            shutil.rmtree(workspace)
-            raise
+                prefix = workspace / ".pixi/envs" / declaration.name
+                if paths:
+                    assert builder is not None
+                    _install_wheels(
+                        native_executable(builder, "python"),
+                        prefix / "bin/python",
+                        paths,
+                    )
+                    verify_wheel_installation(paths, interpreter=prefix / "bin/python")
+                target = PreparedNativeEnvironment(
+                    source=captured.source,
+                    platform=selected_platform,
+                    wheels=wheels,
+                    workspace=workspace,
+                    prefix=prefix,
+                )
+                verify_current_source(declaration, target.source, selected_platform)
+                publish_native_environment(target)
+                verify_native_environment(target)
+            except Exception:
+                shutil.rmtree(workspace)
+                raise
+        _ensure_native_activation(target, pixi=pixi, system_env=system_env)
+        return target
+
+
+def _ensure_native_activation(
+    target: PreparedNativeEnvironment,
+    *,
+    pixi: Path | None = None,
+    system_env: Path | None = None,
+) -> None:
+    activation_path = target.workspace / NATIVE_ACTIVATION_FILENAME
+    try:
+        os.lstat(activation_path)
+    except FileNotFoundError:
+        activation = capture_native_activation(target, pixi=pixi, system_env=system_env)
+        write_native_activation(target, activation)
+        return
+    load_native_activation(target)
 
 
 def lookup_native_environment(
@@ -103,20 +217,396 @@ def lookup_native_environment(
     interpreter caches do not. No missing target falls back to host software.
     """
     selected_platform = native_platform()
+    resolved_cache = cache_root.resolve()
+    backend_script, hatch_version = _wheel_builder.builder_recipe_key()
+    cache_key: tuple[str, str, str, str, str, str] | None = None
+    if isinstance(declaration.manifest, Path):
+        cache_key = (
+            str(resolved_cache),
+            str(declaration.manifest),
+            declaration.name,
+            selected_platform,
+            hatch_version,
+            backend_script,
+        )
+        with _NATIVE_LOOKUP_CACHE_LOCK:
+            cached = _NATIVE_LOOKUP_CACHE.get(cache_key)
+        if cached is not None:
+            if cached.snapshot.is_valid():
+                with _NATIVE_LOOKUP_CACHE_LOCK:
+                    if _NATIVE_LOOKUP_CACHE.get(cache_key) is cached:
+                        _NATIVE_LOOKUP_CACHE.move_to_end(cache_key)
+                return cached.target
+            with _NATIVE_LOOKUP_CACHE_LOCK:
+                if _NATIVE_LOOKUP_CACHE.get(cache_key) is cached:
+                    del _NATIVE_LOOKUP_CACHE[cache_key]
+
     inputs = read_environment_inputs(declaration, platform=selected_platform)
-    root = cache_root.resolve() / "native-v2"
-    for path in sorted(root.glob(f"*/{BINDING_FILENAME}")):
-        target = PreparedNativeEnvironment.model_validate_json(path.read_bytes())
-        if (
-            target.platform != selected_platform
-            or target.source.name != declaration.name
-            or not _wheel_builder.wheel_builders_match(target)
+    builder_digest = _wheel_builder.wheel_builder_digest(selected_platform)
+    membership_cache: MembershipCache = {}
+    root = resolved_cache / "native-v2"
+    for path in _iter_binding_paths(root):
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            continue
+        target = PreparedNativeEnvironment.model_validate_json(raw)
+        if not _candidate_matches_header(
+            target,
+            declaration=declaration,
+            selected_platform=selected_platform,
+            builder_digest=builder_digest,
+            manifest_sha256=inputs.manifest_sha256,
+            lock_sha256=inputs.lock_sha256,
         ):
             continue
-        if source_matches(inputs, target.source):
-            return _verify_binding(path.parent, target.source, selected_platform)
+        if source_matches(inputs, target.source, _membership_cache=membership_cache):
+            verified = _verify_binding(path.parent, target.source, selected_platform)
+            if cache_key is not None:
+                snapshot = _capture_lookup_snapshot(
+                    declaration,
+                    verified,
+                    backend_script=backend_script,
+                    hatch_version=hatch_version,
+                )
+                if snapshot is not None:
+                    entry = _CachedLookup(verified, snapshot)
+                    with _NATIVE_LOOKUP_CACHE_LOCK:
+                        if len(_NATIVE_LOOKUP_CACHE) >= _MAX_LOOKUP_CACHE:
+                            _NATIVE_LOOKUP_CACHE.popitem(last=False)
+                        _NATIVE_LOOKUP_CACHE[cache_key] = entry
+            return verified
     msg = "No compatible prepared native environment; call prepare explicitly"
     raise ValueError(msg)
+
+
+def _iter_binding_paths(root: Path) -> list[Path]:
+    try:
+        with os.scandir(root) as scan:
+            dirs = sorted(
+                entry.path for entry in scan if entry.is_dir(follow_symlinks=False)
+            )
+    except FileNotFoundError:
+        return []
+    return [Path(directory) / BINDING_FILENAME for directory in dirs]
+
+
+def _candidate_matches_header(
+    target: PreparedNativeEnvironment,
+    *,
+    declaration: Environment,
+    selected_platform: str,
+    builder_digest: str,
+    manifest_sha256: str,
+    lock_sha256: str,
+) -> bool:
+    if (
+        target.platform != selected_platform
+        or target.source.name != declaration.name
+        or target.source.manifest_name != declaration.manifest.name
+    ):
+        return False
+    if target.wheels and any(
+        wheel.builder_digest != builder_digest for wheel in target.wheels
+    ):
+        return False
+    if manifest_sha256 and lock_sha256:
+        files_by_path = {item.path: item.sha256 for item in target.source.files}
+        if (
+            files_by_path.get(target.source.manifest_name) != manifest_sha256
+            or files_by_path.get("pixi.lock") != lock_sha256
+        ):
+            return False
+    return True
+
+
+def _stat_stamp(info: os.stat_result) -> _StatStamp:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+        info.st_size,
+        info.st_mode,
+    )
+
+
+def _lstat_reg_stamp(path: Path) -> _StatStamp:
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode):
+        msg = f"Expected regular non-symlink file: {path}"
+        raise ValueError(msg)
+    return _stat_stamp(info)
+
+
+def _record_reg(
+    reg_map: dict[str, _StatStamp],
+    path: Path,
+    *,
+    capture_ns: int,
+    racy_files: dict[str, str],
+) -> None:
+    key = str(path)
+    if key in reg_map:
+        return
+    stamp = _lstat_reg_stamp(path)
+    reg_map[key] = stamp
+    if max(stamp[2], stamp[3]) >= capture_ns - _RACY_WINDOW_NS:
+        with open(path, "rb") as stream:
+            racy_files[key] = hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _dir_entries(path: str | Path) -> tuple[tuple[str, str], ...]:
+    with os.scandir(path) as scan:
+        entries = []
+        for item in scan:
+            kind = (
+                "s"
+                if item.is_symlink()
+                else "d"
+                if item.is_dir(follow_symlinks=False)
+                else "f"
+                if item.is_file(follow_symlinks=False)
+                else "o"
+            )
+            entries.append((item.name, kind))
+    entries.sort()
+    return tuple(entries)
+
+
+def _record_dir(
+    dir_map: dict[str, _StatStamp],
+    path: Path,
+    *,
+    capture_ns: int,
+    racy_dirs: dict[str, tuple[tuple[str, str], ...]] | None,
+) -> None:
+    key = str(path)
+    if key in dir_map:
+        return
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode):
+        msg = f"Expected non-symlink directory: {path}"
+        raise ValueError(msg)
+    stamp = _stat_stamp(info)
+    dir_map[key] = stamp
+    if (
+        racy_dirs is not None
+        and max(stamp[2], stamp[3]) >= capture_ns - _RACY_WINDOW_NS
+    ):
+        racy_dirs[key] = _dir_entries(path)
+
+
+def _record_dir_chain(
+    base: Path,
+    relative: str,
+    *,
+    dir_map: dict[str, _StatStamp],
+    capture_ns: int,
+    racy_dirs: dict[str, tuple[tuple[str, str], ...]],
+    include_leaf: bool = True,
+) -> Path:
+    current = base
+    parts = relative.split("/")
+    limit = len(parts) if include_leaf else len(parts) - 1
+    for part in parts[:limit]:
+        current = current / part
+        _record_dir(dir_map, current, capture_ns=capture_ns, racy_dirs=racy_dirs)
+    return base / relative
+
+
+def _record_path_components_and_file(
+    base: Path,
+    relative: str,
+    *,
+    reg_map: dict[str, _StatStamp],
+    dir_map: dict[str, _StatStamp],
+    capture_ns: int,
+    racy_files: dict[str, str],
+    racy_dirs: dict[str, tuple[tuple[str, str], ...]],
+) -> None:
+    leaf = _record_dir_chain(
+        base,
+        relative,
+        dir_map=dir_map,
+        capture_ns=capture_ns,
+        racy_dirs=racy_dirs,
+        include_leaf=False,
+    )
+    _record_reg(reg_map, leaf, capture_ns=capture_ns, racy_files=racy_files)
+
+
+def _record_scan_root(
+    pkg_root: Path,
+    scan_root: str,
+    *,
+    reg_map: dict[str, _StatStamp],
+    dir_map: dict[str, _StatStamp],
+    capture_ns: int,
+    racy_files: dict[str, str],
+    racy_dirs: dict[str, tuple[tuple[str, str], ...]],
+) -> None:
+    entry = _record_dir_chain(
+        pkg_root,
+        scan_root,
+        dir_map=dir_map,
+        capture_ns=capture_ns,
+        racy_dirs=racy_dirs,
+        include_leaf=False,
+    )
+    info = os.lstat(entry)
+    if stat.S_ISREG(info.st_mode):
+        _record_reg(reg_map, entry, capture_ns=capture_ns, racy_files=racy_files)
+        return
+    if not stat.S_ISDIR(info.st_mode):
+        msg = f"Expected regular file or directory in scan root: {entry}"
+        raise ValueError(msg)
+    _record_dir(dir_map, entry, capture_ns=capture_ns, racy_dirs=racy_dirs)
+    stack: list[Path] = [entry]
+    while stack:
+        current = stack.pop()
+        with os.scandir(current) as scan:
+            for item in scan:
+                if item.is_symlink():
+                    msg = "Bounded local source trees cannot contain symbolic links"
+                    raise ValueError(msg)
+                if item.is_dir(follow_symlinks=False):
+                    if item.name == "__pycache__":
+                        continue
+                    child = Path(item.path)
+                    _record_dir(
+                        dir_map, child, capture_ns=capture_ns, racy_dirs=racy_dirs
+                    )
+                    stack.append(child)
+
+
+def _capture_lookup_snapshot(
+    declaration: Environment,
+    target: PreparedNativeEnvironment,
+    *,
+    backend_script: str,
+    hatch_version: str,
+) -> _LookupValidationSnapshot | None:
+    manifest = declaration.manifest
+    if not isinstance(manifest, Path):
+        return None
+    source_root = manifest.parent
+    if source_root.resolve() != source_root:
+        return None
+    capture_ns = time.time_ns()
+    reg_map: dict[str, _StatStamp] = {}
+    dir_map: dict[str, _StatStamp] = {}
+    absent_lstat: set[str] = set()
+    absent_parent_ignores: set[str] = set()
+    racy_files: dict[str, str] = {}
+    racy_dirs: dict[str, tuple[tuple[str, str], ...]] = {}
+
+    try:
+        _record_dir(dir_map, source_root, capture_ns=capture_ns, racy_dirs=racy_dirs)
+        _record_reg(reg_map, manifest, capture_ns=capture_ns, racy_files=racy_files)
+        _record_reg(
+            reg_map,
+            source_root / "pixi.lock",
+            capture_ns=capture_ns,
+            racy_files=racy_files,
+        )
+        for item in target.source.files:
+            _record_path_components_and_file(
+                source_root,
+                item.path,
+                reg_map=reg_map,
+                dir_map=dir_map,
+                capture_ns=capture_ns,
+                racy_files=racy_files,
+                racy_dirs=racy_dirs,
+            )
+        for package in target.source.packages:
+            pkg_root = (
+                source_root
+                if package.root == "."
+                else _record_dir_chain(
+                    source_root,
+                    package.root,
+                    dir_map=dir_map,
+                    capture_ns=capture_ns,
+                    racy_dirs=racy_dirs,
+                )
+            )
+            _record_dir(dir_map, pkg_root, capture_ns=capture_ns, racy_dirs=racy_dirs)
+            for scan_root in package.scan_roots:
+                _record_scan_root(
+                    pkg_root,
+                    scan_root,
+                    reg_map=reg_map,
+                    dir_map=dir_map,
+                    capture_ns=capture_ns,
+                    racy_files=racy_files,
+                    racy_dirs=racy_dirs,
+                )
+            for ignore_name in (".gitignore", ".hgignore"):
+                ignore_path = pkg_root / ignore_name
+                if ignore_path.exists() or ignore_path.is_symlink():
+                    _record_reg(
+                        reg_map,
+                        ignore_path,
+                        capture_ns=capture_ns,
+                        racy_files=racy_files,
+                    )
+                else:
+                    absent_lstat.add(str(ignore_path))
+                    for parent in pkg_root.parents:
+                        absent_parent_ignores.add(str(parent / ignore_name))
+
+        for workspace_dir in (
+            target.workspace.parent,
+            target.workspace,
+            target.workspace / ".pixi",
+            target.workspace / ".pixi/envs",
+            target.prefix,
+        ):
+            _record_dir(
+                dir_map,
+                workspace_dir,
+                capture_ns=capture_ns,
+                racy_dirs=None,
+            )
+        _record_reg(
+            reg_map,
+            target.workspace / BINDING_FILENAME,
+            capture_ns=capture_ns,
+            racy_files=racy_files,
+        )
+        _record_reg(
+            reg_map,
+            target.workspace / target.source.manifest_name,
+            capture_ns=capture_ns,
+            racy_files=racy_files,
+        )
+        activation_path = target.workspace / NATIVE_ACTIVATION_FILENAME
+        try:
+            _record_reg(
+                reg_map,
+                activation_path,
+                capture_ns=capture_ns,
+                racy_files=racy_files,
+            )
+        except FileNotFoundError:
+            absent_lstat.add(str(activation_path))
+        backend_stat = _lstat_reg_stamp(Path(backend_script))
+    except (OSError, ValueError):
+        return None
+    return _LookupValidationSnapshot(
+        source_root=source_root,
+        regular_files=tuple(reg_map.items()),
+        directories=tuple(dir_map.items()),
+        absent_paths=tuple(sorted(absent_lstat)),
+        absent_parent_ignores=tuple(sorted(absent_parent_ignores)),
+        racy_files=tuple(racy_files.items()),
+        racy_directories=tuple(racy_dirs.items()),
+        backend_script=backend_script,
+        backend_stat=backend_stat,
+        hatch_version=hatch_version,
+    )
 
 
 def _workspace(

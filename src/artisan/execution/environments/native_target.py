@@ -11,6 +11,8 @@ from artisan.schemas.execution.prepared_environment import (
     PreparedNativeEnvironment,
 )
 
+NATIVE_ACTIVATION_FILENAME = ".artisan-activation.json"
+
 
 def verify_native_environment(target: PreparedNativeEnvironment) -> None:
     """Require the admitted completion record and usable installation paths."""

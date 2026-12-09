@@ -110,18 +110,14 @@ def reuse_curator_result(
                 {**payload, "plan_digest": curator_reuse_digest(payload)}
             )
             _validate_terminal(coordinator, staged, admission, result)
-            controls = coordinator.committer._controls()
-            verify_curator_controls(
-                coordinator.committer,
-                controls,
-                [
-                    *(
-                        coordinator.committer._control_plan(row)
-                        for row in controls.iter_rows(named=True)
-                    ),
-                    plan,
-                ],
-            )
+            with coordinator.committer._read_snapshot() as read:
+                verify_curator_controls(
+                    coordinator.committer,
+                    read.controls,
+                    [*read.control_plans(), plan],
+                    target_ids={plan.logical_commit_id},
+                    view_graph=read.curator_view_graph,
+                )
             publish_curator_plan(
                 plan,
                 delta_root=coordinator.committer.delta_root,

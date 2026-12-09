@@ -161,7 +161,7 @@ class TestBuildExecutionEdges:
 class TestRecordExecutionSuccess:
     """Tests for record_execution_success()."""
 
-    def test_records_success_with_artifacts(self, tmp_path):
+    def test_records_success_with_artifacts(self, tmp_path, delta_root):
         """Records successful execution with artifacts."""
 
         from artisan.schemas.execution.execution_context import ExecutionContext
@@ -169,8 +169,6 @@ class TestRecordExecutionSuccess:
 
         staging_root = tmp_path / "staging"
         staging_root.mkdir(parents=True, exist_ok=True)
-        delta_root = tmp_path / "delta"
-        delta_root.mkdir(parents=True, exist_ok=True)
 
         execution_context = ExecutionContext(
             execution_run_id="run" + "0" * 29,
@@ -203,7 +201,7 @@ class TestRecordExecutionSuccess:
         assert Path(result.staging_path).exists()
         assert (Path(result.staging_path) / "executions.parquet").exists()
 
-    def test_records_input_provenance(self, tmp_path):
+    def test_records_input_provenance(self, tmp_path, delta_root):
         """Records input provenance for debugging."""
         import polars as pl
 
@@ -212,8 +210,6 @@ class TestRecordExecutionSuccess:
 
         staging_root = tmp_path / "staging"
         staging_root.mkdir(parents=True, exist_ok=True)
-        delta_root = tmp_path / "delta"
-        delta_root.mkdir(parents=True, exist_ok=True)
 
         execution_context = ExecutionContext(
             execution_run_id="run" + "0" * 29,
@@ -250,7 +246,7 @@ class TestRecordExecutionSuccess:
 class TestRecordExecutionFailure:
     """Tests for record_execution_failure()."""
 
-    def test_records_failure_with_error(self, tmp_path):
+    def test_records_failure_with_error(self, tmp_path, delta_root):
         """Records failed execution with error message."""
         import polars as pl
 
@@ -259,8 +255,6 @@ class TestRecordExecutionFailure:
 
         staging_root = tmp_path / "staging"
         staging_root.mkdir(parents=True, exist_ok=True)
-        delta_root = tmp_path / "delta"
-        delta_root.mkdir(parents=True, exist_ok=True)
 
         execution_context = ExecutionContext(
             execution_run_id="run" + "0" * 29,
@@ -295,7 +289,7 @@ class TestRecordExecutionFailure:
         assert df["success"][0] is False
         assert df["error"][0] == "Test error message"
 
-    def test_records_input_provenance_on_failure(self, tmp_path):
+    def test_records_input_provenance_on_failure(self, tmp_path, delta_root):
         """Records input provenance even on failure (aids debugging)."""
         import polars as pl
 
@@ -304,8 +298,6 @@ class TestRecordExecutionFailure:
 
         staging_root = tmp_path / "staging"
         staging_root.mkdir(parents=True, exist_ok=True)
-        delta_root = tmp_path / "delta"
-        delta_root.mkdir(parents=True, exist_ok=True)
 
         execution_context = ExecutionContext(
             execution_run_id="run" + "0" * 29,

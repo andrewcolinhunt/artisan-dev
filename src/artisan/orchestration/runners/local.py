@@ -178,7 +178,10 @@ class LocalRunner:
             prepare_command_witness(self.cache_root)
         if self.environment is not None:
             worker = prepare_native_environment(
-                self.environment, cache_root=self.cache_root
+                self.environment,
+                cache_root=self.cache_root,
+                pixi=self.pixi,
+                system_env=self.system_env,
             )
             names, _ = controller_worker_sources(
                 plan,
@@ -222,7 +225,10 @@ class LocalRunner:
         capture_native_gpu(resources.gpus)
         if self.environment is not None:
             worker = prepare_native_environment(
-                self.environment, cache_root=self.cache_root
+                self.environment,
+                cache_root=self.cache_root,
+                pixi=self.pixi,
+                system_env=self.system_env,
             )
             names, _ = controller_definition_sources(
                 (type(operation),),
@@ -307,7 +313,12 @@ class LocalRunner:
     def _prepare_tool(self, declaration: Environment) -> None:
         if self.tool_backend == "pixi":
             if declaration != self.environment:
-                prepare_native_environment(declaration, cache_root=self.cache_root)
+                prepare_native_environment(
+                    declaration,
+                    cache_root=self.cache_root,
+                    pixi=self.pixi,
+                    system_env=self.system_env,
+                )
             return
         assert self.docker is not None
         assert self.base_image is not None

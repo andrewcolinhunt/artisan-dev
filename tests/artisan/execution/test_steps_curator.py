@@ -29,10 +29,10 @@ _PARQUET_MODULE = "artisan.execution.recording.parquet_writer"
 
 @pytest.mark.parametrize("failure", [None, "result", "exception"])
 def test_curator_records_runtime_worker_identity(
-    tmp_path: Path, failure: str | None
+    tmp_path: Path, delta_root: Path, failure: str | None
 ) -> None:
     runtime = WorkerConfig(
-        delta_root=str(tmp_path / "delta"),
+        delta_root=str(delta_root),
         staging_root=str(tmp_path / "staging"),
         worker_id=-7,
     )
@@ -171,7 +171,9 @@ class TestPassthroughResultArtifactIds:
 
 
 @pytest.mark.parametrize("failure", [None, "result", "exception"])
-def test_curator_command_evidence_survives_every_result(tmp_path, monkeypatch, failure):
+def test_curator_command_evidence_survives_every_result(
+    tmp_path, delta_root, monkeypatch, failure
+):
     import sys
 
     from fixtures.commands import IdentityCommandEnvironment
@@ -192,7 +194,7 @@ def test_curator_command_evidence_survives_every_result(tmp_path, monkeypatch, f
 
     monkeypatch.setattr(Merge, "execute_curator", execute)
     runtime = WorkerConfig(
-        delta_root=str(tmp_path / "delta"), staging_root=str(tmp_path / "staging")
+        delta_root=str(delta_root), staging_root=str(tmp_path / "staging")
     )
     result = run_curator_flow(
         ExecutionUnit(operation=Merge(), inputs={"source": ["a" * 32]}, step_number=1),

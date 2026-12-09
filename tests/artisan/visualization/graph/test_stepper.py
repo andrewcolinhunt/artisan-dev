@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -17,11 +18,16 @@ except ImportError:
     HAS_IPYWIDGETS = False
 
 
-@pytest.fixture
-def delta_root_with_steps(tmp_path: Path, monkeypatch) -> Path:
-    """Create three completed attempts with real artifact membership."""
+@pytest.fixture(autouse=True)
+def _isolate_ipython_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep IPython state isolated per test when widgets render."""
     monkeypatch.setenv("IPYTHONDIR", str(tmp_path / "ipython"))
-    delta_root = tmp_path / "delta"
+
+
+@pytest.fixture(scope="module")
+def delta_root_with_steps(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Create three completed attempts with real artifact membership."""
+    delta_root = tmp_path_factory.mktemp("stepper-steps") / "delta"
     previous = None
     for number, name in enumerate(("ingest", "creator", "calculate")):
         artifact = CSVArtifact.draft(
@@ -38,11 +44,10 @@ def delta_root_with_steps(tmp_path: Path, monkeypatch) -> Path:
     return delta_root
 
 
-@pytest.fixture
-def empty_delta_root(tmp_path: Path, monkeypatch) -> Path:
+@pytest.fixture(scope="module")
+def empty_delta_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Create empty Delta Lake root directory."""
-    monkeypatch.setenv("IPYTHONDIR", str(tmp_path / "ipython"))
-    delta_root = tmp_path / "delta_empty"
+    delta_root = tmp_path_factory.mktemp("stepper-empty") / "delta"
     inspection_store(delta_root)
     return delta_root
 
@@ -51,11 +56,15 @@ def empty_delta_root(tmp_path: Path, monkeypatch) -> Path:
 class TestDisplayProvenanceStepper:
     """Tests for display_provenance_stepper function."""
 
-    def test_returns_vbox_widget(self, delta_root_with_steps: Path) -> None:
+    def test_returns_vbox_widget(
+        self, delta_root_with_steps: Path, tmp_path: Path
+    ) -> None:
         """Returns an ipywidgets VBox."""
         from artisan.visualization.graph import display_provenance_stepper
 
-        widget = display_provenance_stepper(delta_root_with_steps)
+        widget = display_provenance_stepper(
+            delta_root_with_steps, output_dir=tmp_path / "images"
+        )
 
         assert isinstance(widget, ipywidgets.VBox)
 
@@ -74,34 +83,46 @@ class TestDisplayProvenanceStepper:
         assert len(svg_files) == 3
 
     def test_default_output_dir_is_sibling_of_delta(
-        self, delta_root_with_steps: Path
+        self, delta_root_with_steps: Path, tmp_path: Path
     ) -> None:
         """Default output_dir is {delta_root}/../images."""
         from artisan.visualization.graph import display_provenance_stepper
 
-        display_provenance_stepper(delta_root_with_steps)
+        workspace = tmp_path / "workspace"
+        shutil.copytree(delta_root_with_steps.parent, workspace)
+        copied_delta = workspace / delta_root_with_steps.name
 
-        expected_output_dir = delta_root_with_steps.parent / "images"
+        display_provenance_stepper(copied_delta)
+
+        expected_output_dir = workspace / "images"
         assert expected_output_dir.exists()
         svg_files = list(expected_output_dir.glob("step_*.svg"))
         assert len(svg_files) == 3
 
-    def test_empty_pipeline_shows_message(self, empty_delta_root: Path) -> None:
+    def test_empty_pipeline_shows_message(
+        self, empty_delta_root: Path, tmp_path: Path
+    ) -> None:
         """Empty pipeline shows a message instead of slider."""
         from artisan.visualization.graph import display_provenance_stepper
 
-        widget = display_provenance_stepper(empty_delta_root)
+        widget = display_provenance_stepper(
+            empty_delta_root, output_dir=tmp_path / "images"
+        )
 
         assert isinstance(widget, ipywidgets.VBox)
         assert len(widget.children) == 1
         assert isinstance(widget.children[0], ipywidgets.Label)
         assert "No pipeline" in widget.children[0].value
 
-    def test_widget_contains_slider(self, delta_root_with_steps: Path) -> None:
+    def test_widget_contains_slider(
+        self, delta_root_with_steps: Path, tmp_path: Path
+    ) -> None:
         """Widget contains an IntSlider for navigation."""
         from artisan.visualization.graph import display_provenance_stepper
 
-        widget = display_provenance_stepper(delta_root_with_steps)
+        widget = display_provenance_stepper(
+            delta_root_with_steps, output_dir=tmp_path / "images"
+        )
 
         slider = None
         for child in widget.children:

@@ -20,7 +20,8 @@ defines the commands.
 | `install-hooks` | Install this repository's Git hooks |
 | `test` | Run unit, integration, and local tutorials together in one worker pool; requires local Docker |
 | `test-unit` | Unit tests with automatic workers capped at 16; no external services |
-| `test-integration` | End-to-end local pipelines and container checks; requires local Docker |
+| `test-integration` | End-to-end local pipelines and container checks (excludes `large_deposit`); requires local Docker |
+| `test-large-deposit` | Over-1-GiB deposit RSS qualification on Linux; requires local Docker |
 | `test-docker` | Container cancellation and working-directory checks; requires local Docker |
 | `prepare-docker-tests` | Check the selected Docker engine and prepare or reuse the pinned test image |
 | `test-notebook` | CI-runnable tutorial notebooks; excludes Modal notebooks |
@@ -54,7 +55,7 @@ CPU detection can report the host's count inside a restricted container or
 scheduled allocation. Set an explicit worker count to match the allocated CPUs
 there. Modal tasks retain their separate worker settings.
 
-The `test`, `test-integration`, `test-docker`, and `test-seq` tasks require a
+The `test`, `test-integration`, `test-large-deposit`, `test-docker`, and `test-seq` tasks require a
 reachable local Linux Docker engine, including Docker Desktop on macOS. The
 full `test` task checks Docker before collecting tests. Start Docker or select
 a working local context if setup reports an unavailable socket or access denied.

@@ -77,9 +77,12 @@ class DiskTable:
         self._selected: dict[str, set[int]] = {path: set() for path in self.paths}
         self._spool_path = str(Path(scratch_dir) / f"canonical-{uuid4().hex}.json")
         self._index()
-        key_schema = {name: self.schema[name] for name in self.natural_key}
-        key_frame = pl.DataFrame(list(self._rows), schema=key_schema, orient="row")
-        self.keys = tuple(key_frame.sort(list(self.natural_key)).iter_rows())
+        if len(self._rows) <= 1:
+            self.keys = tuple(self._rows)
+        else:
+            key_schema = {name: self.schema[name] for name in self.natural_key}
+            key_frame = pl.DataFrame(list(self._rows), schema=key_schema, orient="row")
+            self.keys = tuple(key_frame.sort(list(self.natural_key)).iter_rows())
 
     @property
     def row_count(self) -> int:
