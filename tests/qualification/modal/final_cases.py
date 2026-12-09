@@ -201,7 +201,10 @@ class StaleGPU(ObservedRunner):
         assert isinstance(selected, ModalSoftware)
         assert selected.gpu is not None
         return replace(
-            selected, gpu=selected.gpu.model_copy(update={"shell_sha256": "0" * 64})
+            selected,
+            gpu=selected.gpu.model_copy(
+                update={"device_classes": ("stale-gpu-class",)}
+            ),
         )
 
 
@@ -232,7 +235,8 @@ def stale_gpu(
     assert owner.ownership_state() == OwnershipState.CLOSED
     diagnostics = " ".join(event.message or "" for event in owner.observations)
     assert "Modal GPU software changed after current qualification" in diagnostics
-    assert "shell_sha256" in diagnostics
+    assert "device_classes" in diagnostics
+    assert any(event.gpu_host is not None for event in owner.observations)
     return {
         "worker_rejected_before_inert_entry": True,
         "controller_failure": failure,

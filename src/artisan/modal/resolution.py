@@ -18,7 +18,7 @@ from artisan.modal.volumes import ModalVolumeMount
 from artisan.orchestration.runner_api import (
     CompiledPlan,
     Environment,
-    NativeGPUSoftware,
+    GPUCompatibilityProfile,
     PreparedCalledOperation,
     PreparedExternalFiles,
     PreparedLocalBindings,
@@ -116,7 +116,7 @@ def bind_software(
     compatibility: RuntimeCompatibility,
     resources: RunnerResources,
     applications: tuple[str, ...],
-    gpu: NativeGPUSoftware | None = None,
+    gpu: GPUCompatibilityProfile | None = None,
     *,
     external_files: Mapping[str, PreparedExternalFiles] | None = None,
     volumes: tuple[ModalVolumeMount, ...] = (),

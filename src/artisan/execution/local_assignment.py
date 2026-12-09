@@ -68,13 +68,41 @@ from artisan.schemas.execution.container_environment import (
     PreparedSIFEnvironment,
 )
 from artisan.schemas.execution.external_access import ExternalAccessMount
-from artisan.schemas.execution.gpu import GPUDriverIdentity, NativeGPUAllocation
+from artisan.schemas.execution.gpu import (
+    GPUDriverIdentity,
+    NativeGPUAllocation,
+    ObservedGPUHost,
+)
 from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
 from artisan.schemas.execution.worker_transport import RuntimeCompatibility
 from artisan.schemas.operation_config.environment import Environment
 from artisan.utils.application_modules import validate_application_modules
 from artisan.utils.external_tools import run_command
 from artisan.utils.hashing import canonical_json_bytes
+
+
+@dataclass(frozen=True)
+class _PreparedExecuteAdapter:
+    """Bind per-assignment execution routing alongside observed host GPU telemetry."""
+
+    bindings: PreparedLocalBindings
+    runtime_env: Mapping[str, str]
+    input_files: tuple[Path, ...]
+    external_files: tuple[PreparedExternalFiles, ...]
+    step_number: int | None
+    observed_gpu_host: ObservedGPUHost | None
+
+    def __call__(
+        self, operation: OperationDefinition, path: tuple[str, ...]
+    ) -> PreparedExecuteRouter:
+        return self.bindings.adapter(
+            operation,
+            path,
+            runtime_env=self.runtime_env,
+            input_files=self.input_files,
+            external_files=self.external_files,
+            step_number=self.step_number,
+        )
 
 
 @dataclass(frozen=True)
@@ -379,13 +407,15 @@ class PreparedLocalBindings:
                 *(item.root for item in external_files),
             ):
                 validate_container_bind_path(path, self.container_runtime)
-        return lambda operation, path: self.adapter(
-            operation,
-            path,
+        return _PreparedExecuteAdapter(
+            bindings=self,
             runtime_env=runtime_env,
             input_files=input_files,
             external_files=external_files,
             step_number=assignment.step_number,
+            observed_gpu_host=(
+                self.native_gpu.observed_host() if self.native_gpu is not None else None
+            ),
         )
 
     def adapter(

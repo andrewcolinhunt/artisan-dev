@@ -38,6 +38,7 @@ from artisan.orchestration.runner_api import (
     CommandOwnershipError,
     Environment,
     InertCallResult,
+    ObservedGPUHost,
     OwnershipState,
     RunnerResources,
     SealedDelivery,
@@ -1104,3 +1105,153 @@ def test_call_observation_task_id_validation_and_owner_propagation(
     owner._observe("core_result")
     obs = modal_owner_observations(owner)
     assert [event.task_id for event in obs] == [None, "ta-01OWNER99"]
+
+
+@pytest.mark.usefixtures("unit_runtime")
+@pytest.mark.parametrize(
+    "case", ["success", "upload_failure", "unknown_ownership", "gpu_mismatch"]
+)
+def test_call_observation_propagates_gpu_host_across_unit_outcomes(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    host = ObservedGPUHost(
+        device_count=1,
+        driver_version="570.133.20",
+        device_models=("NVIDIA A100-SXM4-80GB",),
+        libcuda_sha256="a" * 64,
+        nvidia_smi_sha256="b" * 64,
+        ptxjit_sha256="c" * 64,
+        shell_sha256="d" * 64,
+    )
+    plain = CallObservation(
+        owner_id=uuid4(),
+        sequence=0,
+        phase="start",
+        elapsed_seconds=0.0,
+    )
+    assert "gpu_host" not in plain.model_dump(mode="json", exclude_none=True)
+    with_host = CallObservation(
+        owner_id=uuid4(),
+        sequence=0,
+        phase="core_result",
+        elapsed_seconds=0.1,
+        gpu_host=host,
+    )
+    assert with_host.model_dump(mode="json", exclude_none=True)[
+        "gpu_host"
+    ] == host.model_dump(mode="json")
+
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=1
+    )
+    volume = InMemoryVolume("vo-gpu-host")
+
+    def spawn(encoded: bytes) -> object:
+        ModalUnitCall.model_validate_json(encoded)
+        attempt = admitted[0].attempt
+        if case == "success":
+            receipt, diagnostics, _ = _write_remote_delivery(volume, 0, attempt)
+            diagnostics = diagnostics.model_copy(update={"gpu_host": host})
+            reply = AssignmentReply(
+                attempt=attempt,
+                kind="success",
+                receipt=receipt,
+                diagnostics=diagnostics,
+            )
+            outcome = InertCallResult(
+                entry_id=uuid4(),
+                ownership=OwnershipState.CLOSED,
+                reply=reply.model_dump_json().encode(),
+                retained_working=False,
+            )
+        elif case == "upload_failure":
+            reply = AssignmentReply(
+                attempt=attempt,
+                kind="infrastructure",
+                message="Modal output upload failed: OSError: failed",
+                diagnostics=None,
+            )
+            outcome = InertCallResult(
+                entry_id=uuid4(),
+                ownership=OwnershipState.CLOSED,
+                reply=reply.model_dump_json().encode(),
+                retained_working=False,
+            )
+        elif case == "gpu_mismatch":
+            reply = AssignmentReply(
+                attempt=attempt,
+                kind="infrastructure",
+                message=(
+                    "GPUProfileMismatchError: Modal GPU software changed after "
+                    "current qualification: device_classes(('NVIDIA A100-40GB',)->"
+                    "('NVIDIA A100-80GB',))"
+                ),
+                diagnostics=None,
+            )
+            outcome = InertCallResult(
+                entry_id=uuid4(),
+                ownership=OwnershipState.CLOSED,
+                reply=reply.model_dump_json().encode(),
+                retained_working=False,
+            )
+        else:
+            _, unknown_diag = _make_failure_diagnostics(
+                attempt,
+                outcome="ownership",
+                cleanup="unknown",
+                error="command ownership lost",
+            )
+            unknown_diag = unknown_diag.model_copy(update={"gpu_host": host})
+            outcome = InertCallResult(
+                entry_id=uuid4(),
+                ownership=OwnershipState.UNKNOWN,
+                error="Worker cleanup could not be confirmed",
+                retained_working=True,
+                diagnostics=unknown_diag,
+            )
+
+        unit_result = ModalUnitResult(
+            outcome=outcome, task_id="ta-01GPUHOST99", gpu_host=host
+        )
+        return SimpleNamespace(
+            object_id="fc-gpuhost0",
+            get=lambda: unit_result.model_dump_json().encode(),
+            cancel=Mock(),
+        )
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    (handle,) = _handles(admitted, group)
+    group.start()
+    if case == "success":
+        handle.result(timeout=5)
+    elif case == "unknown_ownership":
+        with pytest.raises(CommandOwnershipError):
+            handle.result(timeout=5)
+    else:
+        with pytest.raises(RuntimeError):
+            handle.result(timeout=5)
+    group._thread.join(timeout=5)
+
+    obs = modal_owner_observations(handle.worker_owner)
+    core_and_after = [
+        event for event in obs if event.phase in {"core_result", "complete", "failed"}
+    ]
+    assert core_and_after
+    assert all(event.gpu_host == host for event in core_and_after)
+    assert all(event.task_id == "ta-01GPUHOST99" for event in core_and_after)
+    if case in {"success", "unknown_ownership"}:
+        diag = handle.delivery_diagnostics()
+        assert diag is not None
+        assert diag.gpu_host == host
+    encoded_obs = "\n".join(event.model_dump_json() for event in obs)
+    assert "GPU-" not in encoded_obs
+    assert "/driver/" not in encoded_obs

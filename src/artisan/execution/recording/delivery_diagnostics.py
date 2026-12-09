@@ -32,6 +32,7 @@ from artisan.schemas.execution.delivery_diagnostics import (
     DiagnosticOutcome,
     InvocationDiagnostic,
 )
+from artisan.schemas.execution.gpu import ObservedGPUHost
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.storage.core.store_format import assert_retained_store
 from artisan.storage.io.publication import publish_immutable_bytes
@@ -63,6 +64,7 @@ class DeliveryRecorder:
         *,
         sensitive_values: tuple[str, ...],
         storage: StorageConfig | None = None,
+        gpu_host: ObservedGPUHost | None = None,
     ) -> None:
         self.timestamp_start = datetime.now(UTC)
         self.redactor = CommandRecorder()
@@ -70,6 +72,7 @@ class DeliveryRecorder:
         if storage is not None:
             self.redactor.add_sensitive_data(storage.options)
             self.redactor.add_sensitive_data(storage.delta_options)
+        self.gpu_host = gpu_host
         self.invocations: list[InvocationDiagnostic] = []
         self.receipt: SealedDelivery | None = None
         self.cleanup: Literal["closed", "unknown"] = "unknown"
@@ -226,6 +229,7 @@ class DeliveryRecorder:
             error_envelope=_bounded_envelope(science.error_envelope, self.redactor)
             if science is not None
             else None,
+            gpu_host=self.gpu_host,
         )
 
 
@@ -301,13 +305,16 @@ def capture_delivery_diagnostics(
     *,
     sensitive_values: tuple[str, ...],
     storage: StorageConfig | None = None,
+    gpu_host: ObservedGPUHost | None = None,
 ) -> Iterator[DeliveryRecorder | None]:
     """Keep optional observation/publishing failures from replacing the real outcome."""
     if sink is None:
         yield None
         return
     try:
-        recorder = DeliveryRecorder(sensitive_values=sensitive_values, storage=storage)
+        recorder = DeliveryRecorder(
+            sensitive_values=sensitive_values, storage=storage, gpu_host=gpu_host
+        )
     except Exception as error:
         _unavailable(delivery, error)
         yield None

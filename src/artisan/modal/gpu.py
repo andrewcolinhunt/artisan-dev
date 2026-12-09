@@ -14,8 +14,10 @@ from artisan.modal.runtime import verify_modal_function, verify_modal_runtime
 from artisan.modal.worker import verify_worker_activation
 from artisan.orchestration.runner_api import (
     CommandOwnershipError,
+    GPUCompatibilityProfile,
     NativeGPUAllocation,
     NativeGPUSoftware,
+    ObservedGPUHost,
     RuntimeCompatibility,
     capture_native_gpu,
     verify_native_gpu_loader,
@@ -66,12 +68,11 @@ class GPUProbeReply(BaseModel):
         if self.nonce != request.nonce or self.request_sha256 != request.digest:
             msg = "GPU measurement does not match its fresh request"
             raise ValueError(msg)
-        if (
-            self.software is not None
-            and self.software.device_count != request.function.gpu_count
-        ):
-            msg = "GPU measurement count differs from the assigned resources"
-            raise ValueError(msg)
+        if self.software is not None:
+            if self.software.device_count != request.function.gpu_count:
+                msg = "GPU measurement count differs from the assigned resources"
+                raise ValueError(msg)
+            self.software.compatibility_profile()
 
 
 _GPU_MISMATCH_PREFIX = "Modal GPU software changed after current qualification"
@@ -79,41 +80,34 @@ _MAX_GPU_MISMATCH_LENGTH = 512
 
 
 class GPUProfileMismatchError(ValueError):
-    """Modal GPU software profile differed from qualification."""
+    """Modal GPU compatibility profile differed from qualification."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        observed_host: ObservedGPUHost | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.observed_host = observed_host
 
 
-def _gpu_profile_diff(expected: NativeGPUSoftware, actual: NativeGPUSoftware) -> str:
+def _gpu_profile_diff(
+    expected: GPUCompatibilityProfile, actual: GPUCompatibilityProfile
+) -> str:
     diffs: list[str] = []
     if expected.device_count != actual.device_count:
         diffs.append(f"device_count({expected.device_count}->{actual.device_count})")
-    if expected.driver.driver_version != actual.driver.driver_version:
+    if expected.device_classes != actual.device_classes:
         diffs.append(
-            f"driver_version({expected.driver.driver_version!r}->{actual.driver.driver_version!r})"
-        )
-    if expected.driver.device_models != actual.driver.device_models:
-        diffs.append(
-            f"device_models({expected.driver.device_models!r}->{actual.driver.device_models!r})"
-        )
-    if expected.driver.libcuda_sha256 != actual.driver.libcuda_sha256:
-        diffs.append(
-            f"libcuda_sha256({expected.driver.libcuda_sha256[:12]}->{actual.driver.libcuda_sha256[:12]})"
-        )
-    if expected.driver.nvidia_smi_sha256 != actual.driver.nvidia_smi_sha256:
-        diffs.append(
-            f"nvidia_smi_sha256({expected.driver.nvidia_smi_sha256[:12]}->{actual.driver.nvidia_smi_sha256[:12]})"
-        )
-    if expected.libraries[1].sha256 != actual.libraries[1].sha256:
-        diffs.append(
-            f"ptxjit_sha256({expected.libraries[1].sha256[:12]}->{actual.libraries[1].sha256[:12]})"
-        )
-    if expected.shell_sha256 != actual.shell_sha256:
-        diffs.append(
-            f"shell_sha256({expected.shell_sha256[:12]}->{actual.shell_sha256[:12]})"
+            f"device_classes({expected.device_classes!r}->{actual.device_classes!r})"
         )
     return ", ".join(diffs)
 
 
-def _format_gpu_mismatch(expected: NativeGPUSoftware, actual: NativeGPUSoftware) -> str:
+def _format_gpu_mismatch(
+    expected: GPUCompatibilityProfile, actual: GPUCompatibilityProfile
+) -> str:
     diff = _gpu_profile_diff(expected, actual)
     message = f"{_GPU_MISMATCH_PREFIX}: {diff}" if diff else _GPU_MISMATCH_PREFIX
     if len(message) > _MAX_GPU_MISMATCH_LENGTH:
@@ -122,7 +116,7 @@ def _format_gpu_mismatch(expected: NativeGPUSoftware, actual: NativeGPUSoftware)
 
 
 def capture_worker_gpu(
-    count: int, expected: NativeGPUSoftware | None = None
+    count: int, expected: GPUCompatibilityProfile | None = None
 ) -> NativeGPUAllocation | None:
     """Measure the actual visible allocation and loader before authored entry."""
     allocation = capture_native_gpu(count)
@@ -132,9 +126,12 @@ def capture_worker_gpu(
             raise ValueError(msg)
         return None
     if expected is not None:
-        actual = allocation.software_profile()
+        actual = allocation.compatibility_profile()
         if actual != expected:
-            raise GPUProfileMismatchError(_format_gpu_mismatch(expected, actual))
+            raise GPUProfileMismatchError(
+                _format_gpu_mismatch(expected, actual),
+                observed_host=allocation.observed_host(),
+            )
     verify_native_gpu_loader(allocation)
     return allocation
 
@@ -155,7 +152,9 @@ def probe_gpu(request: GPUProbe) -> GPUProbeReply:
         verify_runtime_compatibility(request.compatibility)
         allocation = capture_worker_gpu(request.function.gpu_count)
         assert allocation is not None
-        software = allocation.software_profile()
+        measured = allocation.software_profile()
+        measured.compatibility_profile()
+        software = measured
     except CommandOwnershipError:
         raise
     except Exception as failure:

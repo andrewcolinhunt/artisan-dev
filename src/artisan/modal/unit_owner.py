@@ -33,6 +33,7 @@ from artisan.orchestration.runner_api import (
     CancellationStatus,
     CommandOwnershipError,
     InertCallResult,
+    ObservedGPUHost,
     OwnershipState,
     SealedDelivery,
     WorkerExecutionContext,
@@ -160,6 +161,7 @@ class ModalUnitOwner:
         self._observations: list[CallObservation] = []
         self._call_id: str | None = None
         self._task_id: str | None = None
+        self._gpu_host: ObservedGPUHost | None = None
         self._diagnostic_write_error: str | None = None
         self._future: Future[SealedDelivery] = Future()
         self._diagnostics: DeliveryDiagnostics | None = None
@@ -227,6 +229,11 @@ class ModalUnitOwner:
             with self._lock:
                 self._task_id = task_id
 
+    def _set_gpu_host(self, gpu_host: ObservedGPUHost | None) -> None:
+        if isinstance(gpu_host, ObservedGPUHost):
+            with self._lock:
+                self._gpu_host = gpu_host
+
     def _observe(
         self,
         phase: CallPhase,
@@ -274,6 +281,7 @@ class ModalUnitOwner:
                 core_retained_working=outcome.retained_working
                 if outcome is not None
                 else None,
+                gpu_host=self._gpu_host,
             )
             self._observations.append(event)
             log_context = self._log_context
@@ -752,6 +760,7 @@ class ModalGroupOwner:
             unit_result = ModalUnitResult.model_validate_json(received)
             outcome = unit_result.outcome
             unit._set_task_id(unit_result.task_id)
+            unit._set_gpu_host(unit_result.gpu_host)
             unit._observe("core_result", outcome=outcome)
             with self._lock:
                 self._active_call = None
