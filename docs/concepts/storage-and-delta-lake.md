@@ -8,14 +8,13 @@ records when the complete result is safe to read.
 
 ## The store format is explicit
 
-Every supported Delta root contains `_artisan/store.json` with the exact domain
-contract:
+Every Artisan store contains `_artisan/store.json` with the exact manifest:
 
 ```json
-{"domain":"artisan.retained-store","schema_version":1}
+{"format":"artisan.store","version":1}
 ```
 
-This domain records retained output occurrences, their lineage and associations,
+The Artisan store records output occurrences, their lineage and associations,
 explicit input snapshots, and acceptance decisions. Content-addressed artifacts
 can deduplicate while distinct output occurrences keep their original identities.
 The built-in CSV type uses `artifacts/csvs`. `FileRefArtifact` metadata uses
@@ -27,10 +26,11 @@ Run history and status queries validate the manifest and the tables they need
 to verify the current lifecycle and control evidence. These reads raise an
 integrity error if a required table is missing.
 
-Historical numeric formats, unlabeled nonempty roots, and unknown versions reject
-without modification. There is no automatic migration or manifest-edit upgrade.
-Use fresh Delta and staging roots; inspect older stores with their matching Artisan
-version before exporting data for a deliberate import.
+Missing or incompatible `_artisan/store.json` manifests, unsupported store
+versions, unlabeled nonempty roots, and read-only inspection bundles raise
+`IncompatibleStoreError` without modifying files on disk. There is no automatic
+migration or manifest-edit upgrade; start a new Artisan store root rather than
+editing `_artisan/store.json`.
 
 ---
 
@@ -58,7 +58,7 @@ The store separates artifact content, provenance, and orchestration history:
 ```
 delta_root/
 ├── _artisan/
-│   ├── store.json          Exact store and identity format contract
+│   ├── store.json          Store format and version manifest
 │   ├── ...                Immutable admissions, seals, and commit plans
 │   └── worker_logs/        Provider logs keyed by execution run ID
 ├── artifacts/              Content and metadata for every artifact
@@ -357,7 +357,7 @@ Only one controller or offline repair process may mutate a store at a time.
 Confirm that the previous writer has stopped before recovery. Use
 [explicit store repair](../how-to-guides/configuring-execution.md#recovering-from-crashes)
 to inspect evidence read-only, then apply eligible recovery deliberately. The
-supported repair path does not relabel old stores or fabricate missing decisions.
+supported repair path does not modify incompatible store manifests or fabricate missing decisions.
 
 ---
 

@@ -276,18 +276,25 @@ def test_foreign_and_inspection_roots_reject_without_mutation(
         fs.makedirs(uri_join(root, "_artisan"), exist_ok=True)
         with fs.open(uri_join(root, "_artisan/store.json"), "wb") as stream:
             stream.write(b'{"store_format":9,"artifact_identity":1,"cache_identity":3}')
+        expected_match = "Unsupported legacy store manifest"
     elif kind == "publication":
         initialize_retained_store(root, fs)
         with fs.open(uri_join(root, "_artisan/publication.json"), "wb") as stream:
             stream.write(b'{"purpose":"sanitized_inspection"}')
+        expected_match = "Inspection stores are read-only"
     else:
         fs.makedirs(root, exist_ok=True)
         filename = "inspection.json" if kind == "inspection" else "existing.bin"
         with fs.open(uri_join(root, filename), "wb") as stream:
             stream.write(b"existing bytes")
+        expected_match = (
+            "Inspection stores are read-only"
+            if kind == "inspection"
+            else "no manifest|nonempty"
+        )
     before = _objects(fs, root)
     for action in (open_retained_store, create_retained_store):
-        with pytest.raises(IncompatibleStoreError):
+        with pytest.raises(IncompatibleStoreError, match=expected_match):
             action(
                 root,
                 f"{base}/managed",
