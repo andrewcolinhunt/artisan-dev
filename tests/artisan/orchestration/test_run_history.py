@@ -24,9 +24,9 @@ def pipeline_env(tmp_path):
 class TestListRuns:
     """Tests for the module-level list_runs() function."""
 
-    def test_list_runs_empty(self, pipeline_env):
+    def test_list_runs_empty(self, delta_root: Path):
         """Empty Delta root returns empty DataFrame."""
-        runs = list_runs(pipeline_env["delta"])
+        runs = list_runs(str(delta_root))
         assert isinstance(runs, pl.DataFrame)
         assert len(runs) == 0
 
@@ -40,10 +40,10 @@ class TestListRuns:
         assert len(runs) == 1
         assert runs["pipeline_run_id"].to_list() == ["single-run"]
 
-    def test_list_runs_with_custom_storage(self, pipeline_env):
+    def test_list_runs_with_custom_storage(self, delta_root: Path):
         """Custom StorageConfig is plumbed through correctly."""
         storage = StorageConfig()
-        runs = list_runs(pipeline_env["delta"], storage=storage)
+        runs = list_runs(str(delta_root), storage=storage)
         assert isinstance(runs, pl.DataFrame)
         assert len(runs) == 0
 

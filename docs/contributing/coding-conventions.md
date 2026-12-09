@@ -208,8 +208,9 @@ Apple Silicon macOS.
 The `large_deposit` marker identifies the over-1-GiB deposit memory qualification:
 the `bounded-storage` job owns it on supported Linux platforms, and the ordinary
 CI integration stage excludes it. Keep that marker limited to tests with an
-explicit CI owner. The local `test` and `test-integration` tasks still include it;
-its existing Linux-only requirement is unchanged.
+explicit CI owner. The local `test` task still includes it, while
+`test-integration` excludes it by default to match CI (`test-large-deposit`
+runs it directly); its existing Linux-only requirement is unchanged.
 
 ### Qualify Docker commands
 

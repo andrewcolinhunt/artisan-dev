@@ -16,10 +16,12 @@ from artisan.storage.core.table_schemas import ARTIFACT_INDEX_SCHEMA
 from artisan.utils.hashing import compute_content_digest
 
 
-@pytest.fixture(autouse=True)
-def _format_common_delta_root(tmp_path: Path) -> None:
-    """Publish the execution-test Delta root with the current store format."""
-    publish_test_store(str(tmp_path / "delta"), LocalFileSystem())
+@pytest.fixture
+def delta_root(tmp_path: Path) -> Path:
+    """Publish an execution-test Delta root with the current store format."""
+    root = tmp_path / "delta"
+    publish_test_store(str(root), LocalFileSystem())
+    return root
 
 
 def _setup_delta_tables(
