@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import time
 from collections.abc import Mapping, Sequence
@@ -45,7 +46,7 @@ from artisan.orchestration.runner_api import (
     CompiledPlan,
     Definition,
     Environment,
-    NativeGPUSoftware,
+    GPUCompatibilityProfile,
     OwnershipState,
     Parameters,
     PreparedExternalFiles,
@@ -56,6 +57,7 @@ from artisan.orchestration.runner_api import (
 )
 from artisan.registry import bootstrap_applications
 
+_LOGGER = logging.getLogger("artisan.modal.runner")
 _STARTUP_TIMEOUT_SECONDS = 300
 
 
@@ -260,7 +262,7 @@ class ModalRunner:
         self,
         image: PreparedModalImage,
         profile: ModalFunctionProfile,
-    ) -> NativeGPUSoftware | None:
+    ) -> GPUCompatibilityProfile | None:
         if not profile.gpu_count:
             return None
         compatibility = image.startup.worker.compatibility
@@ -278,11 +280,18 @@ class ModalRunner:
         )
         try:
             owner.start()
-            result = owner.result(max(0.0, deadline - time.monotonic()))
+            measured = owner.result(max(0.0, deadline - time.monotonic()))
             if owner.ownership_state() != OwnershipState.CLOSED:
                 message = "GPU measurement owner did not close"
                 raise RuntimeError(message)
-            return result
+            host = measured.observed_host()
+            gpu_profile = measured.compatibility_profile()
+            _LOGGER.info(
+                "Modal GPU probe measured host: %s",
+                host.model_dump_json(),
+                extra={"gpu_host": host, "gpu_profile": gpu_profile},
+            )
+            return gpu_profile
         except BaseException as error:
             owner.request_close(deadline)
             message = "Modal GPU qualification failed"

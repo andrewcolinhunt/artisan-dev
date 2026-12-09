@@ -654,3 +654,216 @@ def test_late_redaction_covers_secrets_across_log_and_error_cuts(
     assert "private-middle" not in encoded
     assert "private-suffix" not in encoded
     assert "[truncated]" in encoded
+
+
+@pytest.mark.parametrize("science_failure", [False, True])
+def test_execute_assignment_records_and_persists_observed_gpu_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    science_failure: bool,
+) -> None:
+    from unittest.mock import Mock
+
+    from artisan.execution.local_assignment import PreparedLocalBindings
+    from artisan.execution.local_profile import LocalLauncherIdentity
+    from artisan.schemas.execution.gpu import NativeGPUAllocation, ObservedGPUHost
+    from artisan.schemas.execution.prepared_environment import (
+        EnvironmentFile,
+        EnvironmentSource,
+        PreparedNativeEnvironment,
+    )
+    from artisan.schemas.execution.worker_transport import (
+        TRANSPORT_PACKAGES,
+        DistributionMetadata,
+        RuntimeCompatibility,
+    )
+    from artisan.storage.core.store_format import initialize_retained_store
+
+    allocation = NativeGPUAllocation.model_validate(
+        {
+            "devices": ["GPU-00000000-0000-0000-0000-000000000001"],
+            "driver": {
+                "driver_version": "570.133.20",
+                "device_models": ["NVIDIA A100-SXM4-80GB"],
+                "libcuda_sha256": "a" * 64,
+                "nvidia_smi_sha256": "b" * 64,
+            },
+            "libraries": [
+                {
+                    "name": "libcuda.so.1",
+                    "path": "/driver/libcuda.so.1",
+                    "sha256": "a" * 64,
+                },
+                {
+                    "name": "libnvidia-ptxjitcompiler.so.1",
+                    "path": "/driver/libnvidia-ptxjitcompiler.so.1",
+                    "sha256": "c" * 64,
+                },
+            ],
+            "shell_sha256": "d" * 64,
+        }
+    )
+    pixi = tmp_path / "pixi"
+    pixi.write_text("#!/bin/sh\n")
+    pixi.chmod(0o755)
+    workspace = tmp_path / "env"
+    prefix = workspace / ".pixi/envs/default"
+    prefix.mkdir(parents=True)
+    worker = PreparedNativeEnvironment(
+        source=EnvironmentSource(
+            manifest_name="pixi.toml",
+            name="default",
+            files=(
+                EnvironmentFile(path="pixi.lock", sha256="0" * 64),
+                EnvironmentFile(path="pixi.toml", sha256="0" * 64),
+            ),
+        ),
+        platform="linux-64",
+        compatibility=RuntimeCompatibility(
+            python_implementation="CPython",
+            python_version="3.12.12",
+            cache_tag="cpython-312",
+            packages=tuple(
+                DistributionMetadata(name=name, version="1")
+                for name in sorted(TRANSPORT_PACKAGES)
+            ),
+        ),
+        workspace=workspace,
+        prefix=prefix,
+    )
+    bindings = PreparedLocalBindings(
+        worker=worker,
+        tools=(),
+        pixi=pixi,
+        system_env=Path("/usr/bin/env"),
+        launcher=LocalLauncherIdentity(
+            "pixi 0.83.0", "1" * 64, "2" * 64, ("glibc", "2.35")
+        ),
+        native_gpu=allocation,
+    )
+    monkeypatch.setattr(
+        "artisan.execution.local_assignment.verify_native_gpu_loader", Mock()
+    )
+    monkeypatch.setattr(PreparedLocalBindings, "verify", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        PreparedLocalBindings,
+        "adapter",
+        lambda self, *_a, **_kw: PreparedExecuteRouter(
+            None,
+            pixi=pixi,
+            system_env=Path("/usr/bin/env"),
+            runtime_env={},
+            command_environment=lambda _root, _witness: IdentityCommandEnvironment(),
+            gpu=self.native_gpu,
+        ),
+    )
+
+    base = _assignment(params={"failure": "preprocess" if science_failure else "none"})
+    assignment = Assignment(
+        base.attempt.model_copy(
+            update={
+                "software_digest": bindings.software_digest,
+                "software_cacheable": bindings.software_cacheable,
+            }
+        ),
+        base.plan,
+        base.inputs,
+    )
+    captured: list[DeliveryDiagnostics] = []
+
+    def seal(success: SuccessfulDelivery, result: PlanExecution) -> SealedDelivery:
+        return stage_retained_result(
+            str(tmp_path / "staging"),
+            success,
+            result.projection,
+            result.retained_artifacts,
+            fs=LocalFileSystem(),
+        )
+
+    if science_failure:
+        with pytest.raises(AssignmentExecutionError):
+            execute_assignment(
+                assignment,
+                bindings,
+                seal,
+                working_root=tmp_path / "work",
+                runtime_env={},
+                diagnostic_sink=captured.append,
+            )
+    else:
+        execute_assignment(
+            assignment,
+            bindings,
+            seal,
+            working_root=tmp_path / "work",
+            runtime_env={},
+            diagnostic_sink=captured.append,
+        )
+
+    assert len(captured) == 1
+    diagnostic = captured[0]
+    assert diagnostic.schema_version == 2
+    assert diagnostic.gpu_host == allocation.observed_host()
+    assert isinstance(diagnostic.gpu_host, ObservedGPUHost)
+
+    fs = LocalFileSystem()
+    delta_root = str(tmp_path / "delta")
+    initialize_retained_store(delta_root, fs)
+    recording.publish_delivery_diagnostics(diagnostic, delta_root=delta_root, fs=fs)
+    persisted = recording.read_delivery_diagnostics(
+        diagnostic.delivery,
+        delta_root=delta_root,
+        fs=fs,
+        expected_seal_digest=diagnostic.seal_digest,
+    )
+    assert persisted == diagnostic
+
+
+def test_execute_assignment_ignores_non_observed_gpu_host_attribute(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import Mock
+
+    class _MockAdapterSoftware(_DirectSoftware):
+        def create_adapter(
+            self,
+            assignment: Assignment,
+            *,
+            working_root: Path,
+            runtime_env: Mapping[str, str],
+        ) -> ExecuteAdapter:
+            router = super().create_adapter(
+                assignment, working_root=working_root, runtime_env=runtime_env
+            )
+
+            class _Adapter:
+                observed_gpu_host = Mock()
+
+                def __call__(
+                    self, operation: OperationDefinition, path: tuple[str, ...]
+                ) -> PreparedExecuteRouter:
+                    return router(operation, path)
+
+            return _Adapter()
+
+    captured: list[DeliveryDiagnostics] = []
+
+    def seal(success: SuccessfulDelivery, result: PlanExecution) -> SealedDelivery:
+        return stage_retained_result(
+            str(tmp_path / "staging"),
+            success,
+            result.projection,
+            result.retained_artifacts,
+            fs=LocalFileSystem(),
+        )
+
+    execute_assignment(
+        _assignment(),
+        _MockAdapterSoftware(),
+        seal,
+        working_root=tmp_path / "work",
+        runtime_env={},
+        diagnostic_sink=captured.append,
+    )
+    assert len(captured) == 1
+    assert captured[0].gpu_host is None

@@ -12,10 +12,10 @@ from artisan.modal.gpu import capture_worker_gpu
 from artisan.modal.runtime import verify_modal_function, verify_modal_runtime
 from artisan.modal.worker import verify_worker_activation
 from artisan.orchestration.runner_api import (
+    GPUCompatibilityProfile,
     InertCallControl,
     InertCallResult,
     InertWorkerCall,
-    NativeGPUSoftware,
     WorkerTransportHeader,
     execute_inert_call,
     verify_runtime_compatibility,
@@ -35,7 +35,7 @@ class ModalCall(BaseModel):
     schema_version: Literal[1] = 1
     function: ModalFunctionProfile
     runtime: ModalRuntimePayload
-    gpu: NativeGPUSoftware | None = None
+    gpu: GPUCompatibilityProfile | None = None
     header: WorkerTransportHeader
     payload: bytes = Field(min_length=1)
     reply_context: bytes = Field(min_length=1)

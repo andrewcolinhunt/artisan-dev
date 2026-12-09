@@ -18,7 +18,7 @@ from artisan.orchestration.runner_api import (
     CompiledPlan,
     ExecuteAdapter,
     ExternalAccessMount,
-    NativeGPUSoftware,
+    GPUCompatibilityProfile,
     PreparedExternalFiles,
     PreparedLocalBindings,
     PreparedNativeEnvironment,
@@ -35,7 +35,7 @@ class ModalSoftware:
     image: PreparedModalImage
     local: PreparedLocalBindings
     function: ModalFunctionProfile
-    gpu: NativeGPUSoftware | None = None
+    gpu: GPUCompatibilityProfile | None = None
 
     def __post_init__(self) -> None:
         validate_external_roots(

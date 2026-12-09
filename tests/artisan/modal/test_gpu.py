@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +14,7 @@ from uuid import uuid4
 import pytest
 from test_software import binding
 
+from artisan.errors import ArtisanError, ErrorCode
 from artisan.modal import gpu, runner, software, transport, unit_worker
 from artisan.modal.bindings import PreparedModalImage
 from artisan.modal.gpu import GPUProbe, GPUProbeReply, GPUProfileMismatchError
@@ -20,9 +24,11 @@ from artisan.modal.software import ModalSoftware
 from artisan.modal.transport import ModalCall
 from artisan.operations.examples.data_transformer import DataTransformer
 from artisan.orchestration.runner_api import (
+    AssignmentAttempt,
     AssignmentLaunchError,
     CancellationStatus,
     CommandOwnershipError,
+    GPUCompatibilityProfile,
     NativeGPUAllocation,
     NativeGPUSoftware,
     OwnershipState,
@@ -30,33 +36,44 @@ from artisan.orchestration.runner_api import (
     RunnerResources,
     compile_definition,
 )
+from artisan.schemas.execution.assignment import AssignmentIdentity
+from artisan.schemas.provenance.projection import BoundaryProjection
+from artisan.storage.cache.retained_identity import retained_cache_key
 
 
 def allocation(
     device: str = "00000000-0000-0000-0000-000000000001",
+    *,
+    devices: tuple[str, ...] | None = None,
+    driver_version: str = "test-driver",
+    device_models: tuple[str, ...] = ("test-model",),
+    libcuda_sha256: str = "a" * 64,
+    nvidia_smi_sha256: str = "b" * 64,
+    ptxjit_sha256: str = "c" * 64,
+    shell_sha256: str = "d" * 64,
 ) -> NativeGPUAllocation:
     return NativeGPUAllocation.model_validate(
         {
-            "devices": ["GPU-" + device],
+            "devices": list(devices) if devices is not None else ["GPU-" + device],
             "driver": {
-                "driver_version": "test-driver",
-                "device_models": ["test-model"],
-                "libcuda_sha256": "a" * 64,
-                "nvidia_smi_sha256": "b" * 64,
+                "driver_version": driver_version,
+                "device_models": list(device_models),
+                "libcuda_sha256": libcuda_sha256,
+                "nvidia_smi_sha256": nvidia_smi_sha256,
             },
             "libraries": [
                 {
                     "name": "libcuda.so.1",
                     "path": "/driver/libcuda.so.1",
-                    "sha256": "a" * 64,
+                    "sha256": libcuda_sha256,
                 },
                 {
                     "name": "libnvidia-ptxjitcompiler.so.1",
                     "path": "/driver/libnvidia-ptxjitcompiler.so.1",
-                    "sha256": "c" * 64,
+                    "sha256": ptxjit_sha256,
                 },
             ],
-            "shell_sha256": "d" * 64,
+            "shell_sha256": shell_sha256,
         }
     )
 
@@ -68,7 +85,7 @@ def selected(image: PreparedModalImage) -> ModalSoftware:
         function=current.function.model_copy(
             update={"gpu_count": 1, "gpu_type": "A10G"}
         ),
-        gpu=allocation().software_profile(),
+        gpu=allocation().compatibility_profile(),
     )
 
 
@@ -113,26 +130,63 @@ def test_live_allocation_is_not_in_scientific_identity(
     prepared: tuple, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     current = selected(prepared[0])
-    first = allocation()
-    second = allocation("00000000-0000-0000-0000-000000000002")
+    first = allocation(
+        driver_version="570.124.06",
+        device_models=("NVIDIA A100 80GB PCIe",),
+    )
+    second = allocation(
+        "00000000-0000-0000-0000-000000000002",
+        driver_version="570.133.20",
+        device_models=("NVIDIA A100-SXM4-80GB",),
+        libcuda_sha256="1" * 64,
+        nvidia_smi_sha256="2" * 64,
+        ptxjit_sha256="3" * 64,
+        shell_sha256="4" * 64,
+    )
     assert first != second
-    assert first.software_profile() == second.software_profile()
+    assert first.compatibility_profile() == second.compatibility_profile()
+    a100_software = replace(current, gpu=first.compatibility_profile())
     assert (
-        current.software_digest
-        == replace(current, gpu=second.software_profile()).software_digest
+        a100_software.software_digest
+        == replace(current, gpu=second.compatibility_profile()).software_digest
     )
     seen = []
     monkeypatch.setattr(software, "capture_worker_gpu", lambda *_: second)
+    original_create = PreparedLocalBindings.create_adapter
+
+    def capture_local_create(
+        local: PreparedLocalBindings, *args: object, **kwargs: object
+    ) -> object:
+        seen.append(local)
+        return original_create(local, *args, **kwargs)
+
+    monkeypatch.setattr(gpu, "verify_native_gpu_loader", Mock())
     monkeypatch.setattr(
-        PreparedLocalBindings,
-        "create_adapter",
-        lambda local, *_args, **_kwargs: seen.append(local),
+        "artisan.execution.local_assignment.verify_native_gpu_loader", Mock()
     )
-    current.create_adapter(Mock(), working_root=Path("/worker"), runtime_env={})
+    monkeypatch.setattr(PreparedLocalBindings, "create_adapter", capture_local_create)
+    assignment = SimpleNamespace(inputs={}, context_artifacts={}, step_number=None)
+    adapter = current.create_adapter(
+        assignment, working_root=Path("/worker"), runtime_env={}
+    )
     assert seen[0].native_gpu == second
+    assert getattr(adapter, "observed_gpu_host", None) == second.observed_host()
     assert current.local.native_gpu is None
-    changed = current.gpu.model_copy(update={"shell_sha256": "e" * 64})
-    assert current.software_digest != replace(current, gpu=changed).software_digest
+    changed_class = a100_software.gpu.model_copy(
+        update={"device_classes": ("NVIDIA A100-40GB",)}
+    )
+    assert (
+        a100_software.software_digest
+        != replace(a100_software, gpu=changed_class).software_digest
+    )
+    changed_count = replace(
+        a100_software,
+        function=a100_software.function.model_copy(update={"gpu_count": 2}),
+        gpu=GPUCompatibilityProfile(
+            device_count=2, device_classes=a100_software.gpu.device_classes
+        ),
+    )
+    assert a100_software.software_digest != changed_count.software_digest
 
 
 def test_gpu_probe_verifies_qualified_code_before_measurement(
@@ -164,6 +218,16 @@ def test_gpu_probe_verifies_qualified_code_before_measurement(
     assert "/driver/" not in reply.model_dump_json()
     with pytest.raises(ValueError, match="fresh request"):
         reply.verify(probe.model_copy(update={"nonce": uuid4()}))
+    invalid_model = allocation(device_models=("   ",))
+    monkeypatch.setattr(gpu, "capture_worker_gpu", lambda *_: invalid_model)
+    failed_reply = gpu.probe_gpu(probe)
+    assert failed_reply.software is None
+    assert failed_reply.error is not None
+    assert "empty" in failed_reply.error
+    with pytest.raises(ValueError, match="empty"):
+        reply.model_copy(update={"software": invalid_model.software_profile()}).verify(
+            probe
+        )
 
 
 def test_probe_compatibility_failure_never_measures_gpu(
@@ -188,37 +252,40 @@ def test_probe_compatibility_failure_never_measures_gpu(
     measure.assert_not_called()
 
 
-def test_worker_rejects_driver_drift_and_invalid_loader(
+def test_worker_rejects_incompatible_profile_and_invalid_loader(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    current = allocation()
+    current = allocation(
+        driver_version="570.133.20",
+        device_models=("NVIDIA A100-SXM4-80GB",),
+    )
     monkeypatch.setattr(gpu, "capture_native_gpu", lambda _: current)
     loader = Mock()
     monkeypatch.setattr(gpu, "verify_native_gpu_loader", loader)
-    changed = current.software_profile().model_copy(update={"shell_sha256": "e" * 64})
+    changed = GPUCompatibilityProfile(
+        device_count=1, device_classes=("NVIDIA A100-40GB",)
+    )
     with pytest.raises(GPUProfileMismatchError, match="changed after") as caught:
         gpu.capture_worker_gpu(1, changed)
     assert isinstance(caught.value, ValueError)
-    assert "shell_sha256(eeeeeeeeeeee->dddddddddddd)" in str(caught.value)
+    assert caught.value.observed_host == current.observed_host()
+    assert "device_classes(('NVIDIA A100-40GB',)->('NVIDIA A100-80GB',))" in str(
+        caught.value
+    )
     loader.assert_not_called()
     loader.side_effect = ValueError("foreign libcuda")
     with pytest.raises(ValueError, match="foreign libcuda"):
-        gpu.capture_worker_gpu(1, current.software_profile())
+        gpu.capture_worker_gpu(1, current.compatibility_profile())
 
 
 @pytest.mark.parametrize(
     ("field_name", "expected_fragment"),
     [
         ("device_count", "device_count(2->1)"),
-        ("driver_version", "driver_version('550.54.15'->'test-driver')"),
         (
-            "device_models",
-            "device_models(('NVIDIA A100',)->('test-model',))",
+            "device_classes",
+            "device_classes(('NVIDIA A100-80GB',)->('test-model',))",
         ),
-        ("libcuda_sha256", "libcuda_sha256(111111111111->aaaaaaaaaaaa)"),
-        ("nvidia_smi_sha256", "nvidia_smi_sha256(222222222222->bbbbbbbbbbbb)"),
-        ("ptxjit_sha256", "ptxjit_sha256(333333333333->cccccccccccc)"),
-        ("shell_sha256", "shell_sha256(444444444444->dddddddddddd)"),
     ],
 )
 def test_gpu_profile_mismatch_reports_exact_drifted_field(
@@ -231,49 +298,24 @@ def test_gpu_profile_mismatch_reports_exact_drifted_field(
     loader = Mock()
     monkeypatch.setattr(gpu, "verify_native_gpu_loader", loader)
 
-    payload = current.software_profile().model_dump(mode="python")
+    payload = current.compatibility_profile().model_dump(mode="python")
     if field_name == "device_count":
         payload["device_count"] = 2
-    elif field_name == "driver_version":
-        payload["driver"]["driver_version"] = "550.54.15"
-    elif field_name == "device_models":
-        payload["driver"]["device_models"] = ("NVIDIA A100",)
-    elif field_name == "libcuda_sha256":
-        payload["driver"]["libcuda_sha256"] = "1" * 64
-        payload["libraries"] = (
-            {"name": "libcuda.so.1", "sha256": "1" * 64},
-            payload["libraries"][1],
-        )
-    elif field_name == "nvidia_smi_sha256":
-        payload["driver"]["nvidia_smi_sha256"] = "2" * 64
-    elif field_name == "ptxjit_sha256":
-        payload["libraries"] = (
-            payload["libraries"][0],
-            {"name": "libnvidia-ptxjitcompiler.so.1", "sha256": "3" * 64},
-        )
     else:
-        payload["shell_sha256"] = "4" * 64
+        payload["device_classes"] = ("NVIDIA A100-80GB",)
 
-    expected = NativeGPUSoftware.model_validate(payload)
+    expected = GPUCompatibilityProfile.model_validate(payload)
     with pytest.raises(GPUProfileMismatchError) as caught:
         gpu.capture_worker_gpu(1, expected)
 
     message = str(caught.value)
     assert isinstance(caught.value, ValueError)
+    assert caught.value.observed_host == current.observed_host()
     assert message.startswith(
         "Modal GPU software changed after current qualification: "
     )
     assert expected_fragment in message
-    # Unchanged fields are omitted
-    all_fields = {
-        "device_count",
-        "driver_version",
-        "device_models",
-        "libcuda_sha256",
-        "nvidia_smi_sha256",
-        "ptxjit_sha256",
-        "shell_sha256",
-    }
+    all_fields = {"device_count", "device_classes"}
     for unchanged in all_fields - {field_name}:
         assert unchanged not in message
     assert "GPU-" not in message
@@ -288,62 +330,30 @@ def test_gpu_profile_mismatch_all_fields_differ_and_length_bounded(
     import artisan.modal as modal_pkg
 
     assert "GPUProfileMismatchError" not in modal_pkg.__all__
+    assert GPUProfileMismatchError("plain message").observed_host is None
 
     current = allocation()
     monkeypatch.setattr(gpu, "capture_native_gpu", lambda _: current)
     monkeypatch.setattr(gpu, "verify_native_gpu_loader", Mock())
 
-    expected = NativeGPUSoftware.model_validate(
-        {
-            "device_count": 2,
-            "driver": {
-                "driver_version": "550.54.15",
-                "device_models": ("NVIDIA A100-SXM4-80GB",),
-                "libcuda_sha256": "1" * 64,
-                "nvidia_smi_sha256": "2" * 64,
-            },
-            "libraries": (
-                {"name": "libcuda.so.1", "sha256": "1" * 64},
-                {"name": "libnvidia-ptxjitcompiler.so.1", "sha256": "3" * 64},
-            ),
-            "shell_sha256": "4" * 64,
-        }
+    expected = GPUCompatibilityProfile(
+        device_count=2, device_classes=("NVIDIA A100-80GB",)
     )
     with pytest.raises(GPUProfileMismatchError) as caught:
         gpu.capture_worker_gpu(1, expected)
 
     message = str(caught.value)
+    assert caught.value.observed_host == current.observed_host()
     assert len(message) <= 512
     assert "GPU-" not in message
     assert "/driver/" not in message
     for token in (
         "device_count(2->1)",
-        "driver_version('550.54.15'->'test-driver')",
-        "device_models(('NVIDIA A100-SXM4-80GB',)->('test-model',))",
-        "libcuda_sha256(111111111111->aaaaaaaaaaaa)",
-        "nvidia_smi_sha256(222222222222->bbbbbbbbbbbb)",
-        "ptxjit_sha256(333333333333->cccccccccccc)",
-        "shell_sha256(444444444444->dddddddddddd)",
+        "device_classes(('NVIDIA A100-80GB',)->('test-model',))",
     ):
         assert token in message
 
-    # Extremely long model/driver strings still stay capped at <= 512 chars
-    huge_expected = NativeGPUSoftware.model_validate(
-        {
-            "device_count": 2,
-            "driver": {
-                "driver_version": "v" * 300,
-                "device_models": ("m" * 300,),
-                "libcuda_sha256": "1" * 64,
-                "nvidia_smi_sha256": "2" * 64,
-            },
-            "libraries": (
-                {"name": "libcuda.so.1", "sha256": "1" * 64},
-                {"name": "libnvidia-ptxjitcompiler.so.1", "sha256": "3" * 64},
-            ),
-            "shell_sha256": "4" * 64,
-        }
-    )
+    huge_expected = GPUCompatibilityProfile(device_count=2, device_classes=("m" * 500,))
     with pytest.raises(GPUProfileMismatchError) as huge_caught:
         gpu.capture_worker_gpu(1, huge_expected)
     assert len(str(huge_caught.value)) == 512
@@ -442,6 +452,7 @@ def test_resolve_remeasures_before_each_cache_decision(
 def test_gpu_probe_uses_bounded_startup_budget(
     prepared: tuple,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     profile_timeout: int,
     ready_after: int,
     budget: int,
@@ -470,7 +481,12 @@ def test_gpu_probe_uses_bounded_startup_budget(
         update={"timeout_seconds": profile_timeout}
     )
     if ready_after < budget:
-        assert provider._measure_gpu(image, profile) == measured
+        with caplog.at_level(logging.INFO, logger="artisan.modal.runner"):
+            assert (
+                provider._measure_gpu(image, profile)
+                == measured.compatibility_profile()
+            )
+        assert measured.observed_host().model_dump_json() in caplog.text
         owner.request_close.assert_not_called()
     else:
         with pytest.raises(AssignmentLaunchError) as caught:
@@ -509,7 +525,7 @@ def test_gpu_preflight_rejects_before_any_unpickle(
             "function": modal_call.function.model_copy(
                 update={"gpu_count": 1, "gpu_type": "A10G"}
             ),
-            "gpu": allocation().software_profile(),
+            "gpu": allocation().compatibility_profile(),
         }
     )
     for name in (
@@ -572,3 +588,274 @@ def test_assignment_function_uses_exact_gpu_resource_string(
     assert seen[0]["gpu"] == "A10G:2"
     assert seen[0]["retries"] == 0
     assert seen[0]["max_containers"] == 1
+
+
+@pytest.mark.parametrize(
+    ("probe_model", "worker_model"),
+    [
+        ("NVIDIA A100 80GB PCIe", "NVIDIA A100-SXM4-80GB"),
+        ("NVIDIA A100-PCIE-80GB", "NVIDIA A100-SXM4-80GB"),
+        ("NVIDIA H100 PCIe", "NVIDIA H100 80GB HBM3"),
+        ("NVIDIA H100 80GB HBM3", "NVIDIA H100-SXM5-80GB"),
+        ("NVIDIA A100-PCIE-40GB", "NVIDIA A100-SXM4-40GB"),
+        ("NVIDIA H200", "NVIDIA H200 141GB HBM3"),
+        ("NVIDIA B200", "NVIDIA B200 180GB HBM3e"),
+        ("Tesla T4", "NVIDIA T4"),
+        ("NVIDIA L4", "NVIDIA L4"),
+        ("NVIDIA L40S", "NVIDIA L40S"),
+    ],
+)
+def test_worker_tolerates_form_factor_and_driver_rollout_and_binds_host_allocation(
+    prepared: tuple,
+    monkeypatch: pytest.MonkeyPatch,
+    probe_model: str,
+    worker_model: str,
+) -> None:
+    probe_alloc = allocation(
+        driver_version="570.124.06",
+        device_models=(probe_model,),
+        libcuda_sha256="1" * 64,
+        nvidia_smi_sha256="2" * 64,
+        ptxjit_sha256="3" * 64,
+        shell_sha256="4" * 64,
+    )
+    worker_alloc = allocation(
+        "00000000-0000-0000-0000-000000000002",
+        driver_version="570.133.20",
+        device_models=(worker_model,),
+        libcuda_sha256="a" * 64,
+        nvidia_smi_sha256="b" * 64,
+        ptxjit_sha256="c" * 64,
+        shell_sha256="d" * 64,
+    )
+    monkeypatch.setattr(gpu, "capture_native_gpu", lambda _: worker_alloc)
+    loader = Mock()
+    monkeypatch.setattr(gpu, "verify_native_gpu_loader", loader)
+    monkeypatch.setattr(
+        "artisan.execution.local_assignment.verify_native_gpu_loader", Mock()
+    )
+
+    expected_profile = probe_alloc.compatibility_profile()
+    assert gpu.capture_worker_gpu(1, expected_profile) == worker_alloc
+    loader.assert_called_once_with(worker_alloc)
+
+    modal_software = replace(
+        selected(prepared[0]),
+        gpu=expected_profile,
+    )
+    assignment = SimpleNamespace(inputs={}, context_artifacts={}, step_number=None)
+    adapter = modal_software.create_adapter(
+        assignment, working_root=Path("/worker"), runtime_env={}
+    )
+    assert getattr(adapter, "observed_gpu_host", None) == worker_alloc.observed_host()
+    assert getattr(adapter, "bindings", None).native_gpu == worker_alloc
+
+
+@pytest.mark.parametrize(
+    ("expected_models", "actual_models", "expected_count", "actual_count"),
+    [
+        (("NVIDIA A100 80GB PCIe",), ("NVIDIA A100-PCIE-40GB",), 1, 1),
+        (("NVIDIA H100 80GB HBM3",), ("NVIDIA H100 NVL",), 1, 1),
+        (("NVIDIA A100 80GB PCIe",), ("NVIDIA L4",), 1, 1),
+        (("NVIDIA A100-SXM4-80GB",), ("NVIDIA A100-SXM4-80GB",), 2, 1),
+    ],
+)
+def test_worker_rejects_incompatible_gpu_tier_or_count(
+    monkeypatch: pytest.MonkeyPatch,
+    expected_models: tuple[str, ...],
+    actual_models: tuple[str, ...],
+    expected_count: int,
+    actual_count: int,
+) -> None:
+    expected_devices = tuple(
+        f"GPU-00000000-0000-0000-0000-00000000000{i}"
+        for i in range(1, expected_count + 1)
+    )
+    actual_devices = tuple(
+        f"GPU-00000000-0000-0000-0000-00000000000{i}"
+        for i in range(1, actual_count + 1)
+    )
+    expected_alloc = allocation(devices=expected_devices, device_models=expected_models)
+    actual_alloc = allocation(devices=actual_devices, device_models=actual_models)
+    monkeypatch.setattr(gpu, "capture_native_gpu", lambda _: actual_alloc)
+    loader = Mock()
+    monkeypatch.setattr(gpu, "verify_native_gpu_loader", loader)
+
+    with pytest.raises(GPUProfileMismatchError) as caught:
+        gpu.capture_worker_gpu(expected_count, expected_alloc.compatibility_profile())
+
+    assert caught.value.observed_host == actual_alloc.observed_host()
+    assert "GPU-" not in str(caught.value)
+    assert "/driver/" not in str(caught.value)
+    loader.assert_not_called()
+
+
+def test_modal_cache_key_and_replay_stable_across_form_factors_and_driver_rollout(
+    prepared: tuple,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from artisan.orchestration.retained_replay import RetainedReplayPreparation
+
+    image, worker, _ = prepared
+    publish_image(image, cache_root=tmp_path)
+    names = tuple(
+        package.name for package in image.startup.worker.compatibility.packages
+    )
+    monkeypatch.setattr(runner.ModalRunner, "_providers", lambda _: ())
+    monkeypatch.setattr(runner, "requirements", lambda *_: (names, ()))
+    monkeypatch.setattr(
+        runner,
+        "controller_compatibility",
+        lambda *_: image.startup.worker.compatibility,
+    )
+
+    probes = iter(
+        [
+            allocation(
+                driver_version="570.124.06",
+                device_models=("NVIDIA A100 80GB PCIe",),
+                libcuda_sha256="1" * 64,
+                nvidia_smi_sha256="2" * 64,
+                ptxjit_sha256="3" * 64,
+                shell_sha256="4" * 64,
+            ).software_profile(),
+            allocation(
+                driver_version="570.133.20",
+                device_models=("NVIDIA A100-SXM4-80GB",),
+                libcuda_sha256="a" * 64,
+                nvidia_smi_sha256="b" * 64,
+                ptxjit_sha256="c" * 64,
+                shell_sha256="d" * 64,
+            ).software_profile(),
+            allocation(
+                driver_version="570.133.20",
+                device_models=("NVIDIA A100-PCIE-40GB",),
+            ).software_profile(),
+            allocation(
+                driver_version="570.133.20",
+                device_models=("NVIDIA L4",),
+            ).software_profile(),
+        ]
+    )
+
+    def spawn(encoded: bytes) -> Mock:
+        probe = GPUProbe.model_validate_json(encoded)
+        reply = GPUProbeReply(
+            nonce=probe.nonce,
+            request_sha256=probe.digest,
+            entry_id=uuid4(),
+            software=next(probes),
+        )
+        return Mock(get=lambda: reply.model_dump_json().encode())
+
+    monkeypatch.setattr(
+        runner.ModalRunner, "_lookup_profile", lambda *_: Mock(spawn=spawn)
+    )
+    provider = runner.ModalRunner(worker, "sample", cache_root=tmp_path)
+    plan = compile_definition(DataTransformer)
+
+    a100_resources = RunnerResources(gpus=1, extra={"gpu_type": "A100-80GB"})
+    pcie_software = provider.resolve(plan, a100_resources)
+    sxm4_software = provider.resolve(plan, a100_resources)
+    a100_40gb_software = provider.resolve(
+        plan, RunnerResources(gpus=1, extra={"gpu_type": "A100-40GB"})
+    )
+    l4_software = provider.resolve(
+        plan, RunnerResources(gpus=1, extra={"gpu_type": "L4"})
+    )
+    cpu_software = provider.resolve(plan, RunnerResources(gpus=0))
+
+    assert pcie_software.software_digest == sxm4_software.software_digest
+    assert a100_40gb_software.software_digest != pcie_software.software_digest
+    assert l4_software.software_digest != pcie_software.software_digest
+
+    expected_cpu_payload = json.dumps(
+        {
+            "image": cpu_software.image.digest,
+            "selection": cpu_software.local.software_digest,
+            "function": cpu_software.function.scientific_profile(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    assert (
+        cpu_software.software_digest
+        == hashlib.sha256(
+            b"artisan.modal-software-v2\0" + expected_cpu_payload
+        ).hexdigest()
+    )
+
+    boundary = BoundaryProjection(
+        boundary_inputs=(),
+        input_attribution=(),
+        occurrences=(),
+        exports=(),
+    )
+    pcie_attempt = AssignmentAttempt(
+        assignment=AssignmentIdentity(step_run_id="a" * 32, unit_index=0),
+        attempt=0,
+        generation=0,
+        recipe_digest=plan.recipe.digest,
+        software_digest=pcie_software.software_digest,
+        input_context_digest=boundary.input_context_digest,
+    )
+    sxm4_attempt = pcie_attempt.model_copy(
+        update={"software_digest": sxm4_software.software_digest}
+    )
+    l4_attempt = pcie_attempt.model_copy(
+        update={"software_digest": l4_software.software_digest}
+    )
+    assert retained_cache_key(
+        plan.recipe, pcie_attempt, boundary
+    ) == retained_cache_key(plan.recipe, sxm4_attempt, boundary)
+    assert retained_cache_key(
+        plan.recipe, pcie_attempt, boundary
+    ) != retained_cache_key(plan.recipe, l4_attempt, boundary)
+
+    from artisan.schemas.execution.admission import AdmissionReference
+    from artisan.schemas.execution.assignment import DeliveryIdentity, SealedDelivery
+    from artisan.schemas.execution.retained_replay import RetainedReplayConfiguration
+    from artisan.storage.core.execution_source import ScientificExecutionSource
+    from artisan.storage.core.retained_reader import RetainedReader
+
+    receipt = SealedDelivery(
+        delivery=DeliveryIdentity.new(pcie_attempt),
+        seal_uri="memory://seal.json",
+        seal_digest="e" * 32,
+    )
+    admission = AdmissionReference(attempt=pcie_attempt, record_digest="f" * 32)
+    source = ScientificExecutionSource(
+        plan=SimpleNamespace(receipt=receipt, admission=admission),
+        admission=Mock(),
+    )
+    monkeypatch.setattr(
+        "artisan.orchestration.retained_replay.read_execution_source",
+        lambda *_a, **_kw: source,
+    )
+    prep = RetainedReplayPreparation(
+        identity=AssignmentIdentity(step_run_id="b" * 32, unit_index=0),
+        source=source,
+        plan=plan,
+        boundary=boundary,
+        artifacts={},
+        runtime_env={},
+        allow_code_change=False,
+    )
+    monkeypatch.setattr(RetainedReader, "read", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        "artisan.orchestration.retained_replay.read_replay_configuration",
+        lambda *_a, **_kw: RetainedReplayConfiguration(
+            delivery=receipt.delivery,
+            admission_digest=admission.record_digest,
+            seal_digest=receipt.seal_digest,
+            status="available",
+            required_runtime_keys=(),
+        ),
+    )
+    committer = SimpleNamespace(delta_root="memory://delta", fs=Mock())
+    diagnostic = prep.validate_selection(committer, sxm4_software.software_digest)
+    assert diagnostic.selected_software_digest == pcie_software.software_digest
+    with pytest.raises(ArtisanError) as replay_err:
+        prep.validate_selection(committer, l4_software.software_digest)
+    assert replay_err.value.code == ErrorCode.REPLAY_CODE_CHANGED
