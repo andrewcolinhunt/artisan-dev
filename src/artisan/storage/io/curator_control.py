@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
@@ -24,7 +26,10 @@ from artisan.storage.cache.curator_identity import (
 )
 from artisan.storage.core.committed_scan import verify_plan_effect
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
-from artisan.storage.io.curator_admission import read_curator_admission
+from artisan.storage.io.curator_admission import (
+    curator_admission_path,
+    read_curator_admission,
+)
 from artisan.storage.io.curator_plan import CuratorCommitPlan, CuratorPlan
 from artisan.storage.io.curator_reuse_plan import CuratorReusePlan
 from artisan.storage.io.input_registration_plan import InputRegistrationPlan
@@ -95,26 +100,77 @@ def _verify_inputs(
                 )
 
 
+@dataclass(frozen=True)
+class _CuratorProofMetadata:
+    """Verified curator dependency graph and filesystem evidence."""
+
+    view_graph: dict[str, frozenset[str]]
+    admission_paths: dict[str, tuple[str, ...]]
+    pinned_snapshots: dict[tuple[str, int], DeltaSnapshot]
+
+
 def verify_curator_controls(
-    committer: RetainedCommitter, controls: pl.DataFrame, plans: Sequence[CandidatePlan]
+    committer: RetainedCommitter,
+    controls: pl.DataFrame,
+    plans: Sequence[CandidatePlan],
+    *,
+    target_ids: AbstractSet[str] | None = None,
+    view_graph: Mapping[str, frozenset[str]] | None = None,
 ) -> None:
     """Use an acyclic prior-owner proof without recursively rereading controls."""
+    _verify_curator_controls_incremental(
+        committer,
+        controls,
+        plans,
+        target_ids=target_ids,
+        view_graph=view_graph,
+    )
+
+
+def _verify_curator_controls_incremental(
+    committer: RetainedCommitter,
+    controls: pl.DataFrame,
+    plans: Sequence[CandidatePlan],
+    *,
+    target_ids: AbstractSet[str] | None = None,
+    view_graph: Mapping[str, frozenset[str]] | None = None,
+) -> _CuratorProofMetadata:
     owners = {plan.logical_commit_id: plan for plan in plans}
     controls_by_id = _index_controls(controls)
-    admissions = {
-        plan.logical_commit_id: read_curator_admission(
-            plan.admission, delta_root=committer.delta_root, fs=committer.fs
-        )
+    curator_plans = [
+        plan
         for plan in plans
         if isinstance(plan, (CuratorCommitPlan, CuratorReusePlan))
-    }
-    _acyclic(admissions)
+    ]
+    active_ids = {plan.logical_commit_id for plan in curator_plans}
+    read_ids = (
+        active_ids
+        if target_ids is None or view_graph is None
+        else active_ids & set(target_ids)
+    )
+    admissions: dict[str, CuratorAdmission] = {}
+    merged_graph: dict[str, frozenset[str]] = {}
+    for plan in curator_plans:
+        cid = plan.logical_commit_id
+        if cid in read_ids or view_graph is None or cid not in view_graph:
+            admission = read_curator_admission(
+                plan.admission, delta_root=committer.delta_root, fs=committer.fs
+            )
+            admissions[cid] = admission
+            merged_graph[cid] = frozenset(
+                item.logical_commit_id for item in admission.view.controls
+            )
+        else:
+            merged_graph[cid] = view_graph[cid]
+    _acyclic_graph(merged_graph)
     projections: dict[tuple[str, str], BoundaryProjection] = {}
     snapshots: dict[tuple[str, int], DeltaSnapshot] = {}
-    for plan in plans:
-        if not isinstance(plan, (CuratorCommitPlan, CuratorReusePlan)):
+    admission_paths: dict[str, tuple[str, ...]] = {}
+    for plan in curator_plans:
+        cid = plan.logical_commit_id
+        if target_ids is not None and cid not in target_ids:
             continue
-        admission = admissions[plan.logical_commit_id]
+        admission = admissions[cid]
         if (plan.step_number, plan.effects.operation_name) != (
             admission.record.step_number,
             admission.operation_name,
@@ -122,8 +178,11 @@ def verify_curator_controls(
             msg = "Curator plan changed its admitted operation or step number"
             raise StoreIntegrityError(msg)
         _verify_view(admission, controls, controls_by_id=controls_by_id)
+        paths = [
+            curator_admission_path(committer.delta_root, plan.admission.step_run_id)
+        ]
         if isinstance(plan, CuratorReusePlan):
-            _verify_reuse(plan, admission, owners, controls, committer)
+            paths.append(_verify_reuse(plan, admission, owners, controls, committer))
             _verify_inputs(
                 admission,
                 owners,
@@ -132,27 +191,33 @@ def verify_curator_controls(
                 controls,
                 _snapshots=snapshots,
             )
-            continue
-        for item in plan.projection.occurrences:
-            for source in item.sources:
-                _verify_source(
-                    source,
-                    item.occurrence,
-                    admission,
-                    owners,
-                    projections,
-                    committer,
-                    controls,
-                    _snapshots=snapshots,
-                )
-        _verify_inputs(
-            admission,
-            owners,
-            projections,
-            committer,
-            controls,
-            _snapshots=snapshots,
-        )
+        else:
+            for item in plan.projection.occurrences:
+                for source in item.sources:
+                    _verify_source(
+                        source,
+                        item.occurrence,
+                        admission,
+                        owners,
+                        projections,
+                        committer,
+                        controls,
+                        _snapshots=snapshots,
+                    )
+            _verify_inputs(
+                admission,
+                owners,
+                projections,
+                committer,
+                controls,
+                _snapshots=snapshots,
+            )
+        admission_paths[cid] = tuple(dict.fromkeys(paths))
+    return _CuratorProofMetadata(
+        view_graph=merged_graph,
+        admission_paths=admission_paths,
+        pinned_snapshots=snapshots,
+    )
 
 
 def _index_controls(controls: pl.DataFrame) -> dict[str, list[dict[str, Any]]]:
@@ -182,7 +247,7 @@ def _verify_view(
             raise StoreIntegrityError(msg)
 
 
-def _acyclic(admissions: Mapping[str, CuratorAdmission]) -> None:
+def _acyclic_graph(graph: Mapping[str, frozenset[str]]) -> None:
     visiting: set[str] = set()
     visited: set[str] = set()
 
@@ -193,13 +258,13 @@ def _acyclic(admissions: Mapping[str, CuratorAdmission]) -> None:
         if owner in visited:
             return
         visiting.add(owner)
-        for item in admissions[owner].view.controls:
-            if item.logical_commit_id in admissions:
-                visit(item.logical_commit_id)
+        for dep in graph.get(owner, ()):
+            if dep in graph:
+                visit(dep)
         visiting.remove(owner)
         visited.add(owner)
 
-    for owner in admissions:
+    for owner in graph:
         visit(owner)
 
 
@@ -303,7 +368,8 @@ def _retained_projection(
             snapshot = committer._table_snapshot(
                 table.table_path, version=version.version
             )
-        physical = pl.read_delta(snapshot.delta)
+        frames = list(snapshot.iter_frames())
+        physical = pl.concat(frames) if frames else pl.DataFrame(schema=snapshot.schema)
         verify_plan_effect(plan, table.table_path, physical, controls)
         tables[table.name] = physical.filter(
             pl.col("logical_commit_id") == plan.logical_commit_id
@@ -317,7 +383,7 @@ def _verify_reuse(
     owners: Mapping[str, CandidatePlan],
     controls: pl.DataFrame,
     committer: RetainedCommitter,
-) -> None:
+) -> str:
     source = owners.get(f"step_result:{plan.source.step_run_id}")
     if (
         not isinstance(source, CuratorCommitPlan)
@@ -346,3 +412,4 @@ def _verify_reuse(
     ):
         msg = "Curator reuse source differs from its qualified current admission"
         raise StoreIntegrityError(msg)
+    return curator_admission_path(committer.delta_root, source.admission.step_run_id)

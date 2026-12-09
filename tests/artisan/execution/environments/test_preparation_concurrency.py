@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import select
@@ -127,6 +128,7 @@ def _assert_other_target_proceeds(root: Path) -> None:
 
 def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> None:
     from artisan.execution.environments import _wheel_builder, command_witness, native
+    from artisan.execution.environments.native_activation import NativeActivation
     from artisan.schemas.execution.command_witness import PreparedCommandWitness
     from artisan.schemas.execution.prepared_environment import (
         EnvironmentSource,
@@ -198,6 +200,19 @@ def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> No
         original_verify(target)
         fail()
 
+    def capture_activation(
+        target: PreparedNativeEnvironment, **_kwargs: object
+    ) -> NativeActivation:
+        return NativeActivation(
+            activation_mode="dynamic_pixi_run",
+            env={},
+            env_sha256=hashlib.sha256(b"{}").hexdigest(),
+            target_digest=target.digest,
+            workspace=target.workspace,
+            prefix=target.prefix,
+            pixi_version=target.pixi_version,
+        )
+
     target: PreparedNativeEnvironment | PreparedCommandWitness
     with ExitStack() as stack:
         for replacement in (
@@ -205,6 +220,9 @@ def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> No
             patch.object(native, "native_platform", return_value="linux-64"),
             patch.object(native, "_validate_manifest"),
             patch.object(native, "install_locked", side_effect=install),
+            patch.object(
+                native, "capture_native_activation", side_effect=capture_activation
+            ),
         ):
             stack.enter_context(replacement)
         if kind == "native":

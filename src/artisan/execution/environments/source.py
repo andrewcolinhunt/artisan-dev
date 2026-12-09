@@ -13,6 +13,7 @@ import tomli
 import yaml  # type: ignore[import-untyped]
 from packaging.utils import canonicalize_name
 
+from artisan.execution.environments.native_target import NATIVE_ACTIVATION_FILENAME
 from artisan.schemas.execution.prepared_environment import (
     NATIVE_BINDING_FILENAME,
     NATIVE_PENDING_FILENAME,
@@ -44,6 +45,8 @@ class EnvironmentInputs:
     root: Path | Traversable
     paths: tuple[str, ...]
     packages: tuple[LocalPackageInput, ...]
+    manifest_sha256: str = ""
+    lock_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -82,6 +85,7 @@ def relative_path(value: str, *, allow_root: bool = False) -> str:
             ".pixi",
             NATIVE_BINDING_FILENAME,
             NATIVE_PENDING_FILENAME,
+            NATIVE_ACTIVATION_FILENAME,
             ".artisan-wheels",
         }
         or any(character in value for character in "*?[]")
@@ -112,8 +116,8 @@ def read_environment_inputs(
     if isinstance(root, Path) and root.resolve() != root:
         msg = "Environment source root must be resolved and free of symbolic links"
         raise ValueError(msg)
-    manifest = source_entry(root, declaration.manifest.name)
-    document = tomli.loads(manifest.read_bytes().decode("utf-8"))
+    manifest_bytes = source_entry(root, declaration.manifest.name).read_bytes()
+    document = tomli.loads(manifest_bytes.decode("utf-8"))
     project = (
         document
         if declaration.manifest.name == "pixi.toml"
@@ -124,7 +128,8 @@ def read_environment_inputs(
     for section in sections:
         activation = _table(section.get("activation", {}), "activation")
         paths.update(_strings(activation.get("scripts", []), "activation scripts"))
-    lock = yaml.load(source_entry(root, "pixi.lock").read_bytes(), Loader=_YAML_LOADER)
+    lock_bytes = source_entry(root, "pixi.lock").read_bytes()
+    lock = yaml.load(lock_bytes, Loader=_YAML_LOADER)
     local_files, packages = _locked_local_inputs(lock, declaration.name, platform)
     _validate_unselected_metadata(root, local_files)
     paths.update(local_files)
@@ -133,6 +138,8 @@ def read_environment_inputs(
         root=root,
         paths=tuple(sorted(relative_path(path) for path in paths)),
         packages=packages,
+        manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+        lock_sha256=hashlib.sha256(lock_bytes).hexdigest(),
     )
 
 

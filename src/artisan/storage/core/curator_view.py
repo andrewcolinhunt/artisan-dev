@@ -73,9 +73,7 @@ def capture_curator_tables(
     controls = read.controls.filter(pl.col("state") == "complete")
     return CuratorReadSnapshot(
         tables=tuple(
-            CuratorTableVersion(
-                table_path=path, version=read.snapshot(path).delta.version()
-            )
+            CuratorTableVersion(table_path=path, version=read.snapshot(path).version)
             for path in sorted(table_paths)
         ),
         controls=tuple(
