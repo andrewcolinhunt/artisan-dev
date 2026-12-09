@@ -97,7 +97,22 @@ data = inspect_csv(delta_root, step_number=0, pipeline_run_id=run_id)
 
 Use `name="dataset_00000"` to read the first match by original name. If names
 repeat, select by artifact ID when exporting. Use `inspect_step` to check
-available names and types. See
+available names and types.
+
+Inspect `ArrayArtifact` (and registered `ArrayArtifact` subclass) shapes,
+layouts, dtypes, and axis metadata without scanning binary Arrow payloads using
+`inspect_arrays`:
+
+```python
+from artisan.storage import ArtifactStore
+from artisan.visualization import inspect_arrays
+
+arrays = inspect_arrays(delta_root, pipeline_run_id=run_id)
+array_art = ArtifactStore(delta_root).get_artifact(arrays["artifact_id"][0])
+```
+
+Use `array_art.to_numpy()` (or `.to_coo()` for sparse layouts),
+`.to_polars()`, or `.to_arrow()` after loading a specific artifact. See
 [Export Pipeline Results](exporting-results.md) to save these tables or
 materialize individual artifacts.
 

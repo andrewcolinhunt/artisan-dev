@@ -69,6 +69,7 @@ delta_root/
 │   ├── csvs/               CSV content (built-in)
 │   ├── file_refs/          Complete external files (built-in)
 │   ├── appendables/        Appendable JSONL records (built-in)
+│   ├── arrays/             Typed n-body array payloads and axis metadata (built-in)
 │   └── [custom_type]/      Domain types registered at runtime
 ├── provenance/             Derivation and execution relationships
 │   ├── assignment_decisions/ Admission, winner, cancellation, and reuse decisions

@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 from artisan.schemas.artifact.appendable import AppendableArtifact
+from artisan.schemas.artifact.array import (
+    ArrayArtifact,
+    ArrayAxis,
+    resolve_array_references,
+)
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.common import JsonContentMixin, get_compound_extension
 from artisan.schemas.artifact.csv import CSVArtifact
@@ -44,6 +49,8 @@ from artisan.schemas.specs.output_spec import OutputSpec
 
 __all__ = [
     "AppendableArtifact",
+    "ArrayArtifact",
+    "ArrayAxis",
     "Artifact",
     "ArtifactEmission",
     "ArtifactOccurrence",
@@ -80,4 +87,5 @@ __all__ = [
     "TablePath",
     "ToolSpec",
     "get_compound_extension",
+    "resolve_array_references",
 ]

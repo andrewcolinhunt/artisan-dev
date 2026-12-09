@@ -27,6 +27,7 @@ from artisan.visualization.graph import (
     render_micro_graph_steps,
 )
 from artisan.visualization.inspect import (
+    inspect_arrays,
     inspect_commands,
     inspect_csv,
     inspect_failures,
@@ -89,6 +90,7 @@ __all__ = [
     "compare_runs",
     "display_provenance_stepper",
     "get_max_step_number",
+    "inspect_arrays",
     "inspect_commands",
     "inspect_csv",
     "inspect_failures",

@@ -6,6 +6,7 @@ import polars as pl
 import pytest
 
 from artisan.schemas.artifact.appendable import AppendableArtifact
+from artisan.schemas.artifact.array import ArrayArtifact, ArrayAxis
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.csv import CSVArtifact
 from artisan.schemas.artifact.execution_config import ExecutionConfigArtifact
@@ -91,9 +92,14 @@ class TestConcreteTypeDefs:
         assert td.model is FileRefArtifact
         assert td.table_path == "artifacts/file_refs"
 
-    def test_all_four_registered(self) -> None:
+    def test_array_type_def(self) -> None:
+        td = ArtifactTypeDef.get("array")
+        assert td.model is ArrayArtifact
+        assert td.table_path == "artifacts/arrays"
+
+    def test_all_builtins_registered(self) -> None:
         all_defs = ArtifactTypeDef.get_all()
-        assert set(all_defs.keys()) >= {"csv", "metric", "config", "file_ref"}
+        assert set(all_defs.keys()) >= {"csv", "metric", "config", "file_ref", "array"}
 
 
 class TestDataFrameIntegration:
@@ -160,6 +166,15 @@ _ALL_TYPE_INSTANCES = [
         original_name="rec",
         metadata={"k": "v"},
         external_path="/ext/recs.jsonl",
+    ).finalize(),
+    ArrayArtifact.draft_dense(
+        array_name="scores",
+        values=[1.0, 2.0],
+        axes=[ArrayAxis(entity_type="residue", length=2)],
+        dtype="float32",
+        original_name="scores.arrow",
+        step_number=6,
+        metadata={"k": "v"},
     ).finalize(),
 ]
 

@@ -2,6 +2,11 @@
 
 Define a custom artifact model and register it from your application package.
 Artisan can then persist, materialize, and track instances of that type.
+Before introducing a custom type, confirm whether a built-in type fits —
+for example, `MetricArtifact` for small scalar/JSON scorebags, or
+`ArrayArtifact` (used directly or subclassed for a dedicated Delta table with
+`required_references = staticmethod(resolve_array_references)`) for typed dense
+or sparse n-body arrays aligned to entity axes.
 
 **Prerequisites:** [Artifacts and Content Addressing](../concepts/artifacts-and-content-addressing.md) (draft/finalize lifecycle, content addressing), familiarity with Pydantic models.
 
