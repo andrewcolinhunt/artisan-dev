@@ -23,7 +23,7 @@ User-facing changes are recorded here using
 - Use prepared read-only access to external artifact files. A descriptor records
   file identity, and the runner binds an existing verified installation. See
   [external artifact access](docs/how-to-guides/external-artifact-access.md).
-- Export a portable read-only copy of a retained store with explicit
+- Export a portable read-only copy of an Artisan store with explicit
   redaction of supported operational fields. See
   [publication exports](docs/how-to-guides/exporting-publication-stores.md).
 - Query direct retained provenance edges, including parents without an origin
@@ -46,7 +46,7 @@ User-facing changes are recorded here using
   `definition=` for either an operation or composite; positional calls remain
   valid. `artisan.execution.Executor` replaces `ExecutionSession`, and the
   internal `WorkerConfig` replaces `RuntimeEnvironment`. Retired names have no
-  aliases. Execution behavior and the retained-results store format are unchanged.
+  aliases. Execution behavior and the Artisan store format are unchanged.
 - Prepared environments are reusable across operations and pipelines. Each
   submission resolves shared environments once; repeated preparation reuses
   completed installations and compatible Modal deployments. Normal execution
@@ -54,7 +54,7 @@ User-facing changes are recorded here using
   without hashing installed packages or entire Apptainer images. Change declared
   inputs and prepare again instead of editing installed files. Old preparation
   records require explicit preparation with matched core/provider versions;
-  this does not change the retained-results store format.
+  this does not change the Artisan store format.
 - **Breaking: independent software and worker placement.** Command operations
   declare `environment = Environment.from_pixi(...)`. Configured runners prepare
   worker and tool software explicitly, then execute without installing or
@@ -62,19 +62,19 @@ User-facing changes are recorded here using
   commands use their prepared Pixi, OCI, or Apptainer environment. Execute-only
   endpoints and the former environment selectors and receipts are removed. See
   [execute environments](docs/how-to-guides/execute-environments.md).
-- **Breaking: composites are one retained boundary.** `compose(ctx)` declares
+- **Breaking: composites are one persistence boundary.** `compose(ctx)` declares
   creator calls with `ctx.call` and selects exports with `ctx.output`. Children
   share one worker per unit and do not create separate persisted steps or cache
   checkpoints. `Executor.run` invokes the same lifecycle without pipeline
   persistence. Output occurrences preserve order, repetition, and exact producer
   attribution even when content deduplicates. See
   [composition](docs/concepts/composites-and-composition.md).
-- **Breaking: retained store domain.** New stores use
-  `{"domain":"artisan.retained-store","schema_version":1}`. Acceptance and
-  recovery require the recorded owner and complete verified result. Historical
-  formats reject without mutation; start fresh Delta and staging roots and use
-  the matching release to inspect older stores. Publication exports are portable
-  read-only inspection bundles without writer or replay authority.
+- **Breaking: Artisan store format v1.** Stores use
+  `{"format":"artisan.store","version":1}`. Acceptance and recovery require the
+  recorded owner and complete verified result. Incompatible or unlabeled store
+  roots reject with `IncompatibleStoreError` without mutation; use fresh Delta
+  and staging roots instead of editing `_artisan/store.json`. Publication exports
+  are portable read-only inspection bundles without writer or replay authority.
 - Persistent cache reuse requires explicitly prepared, qualified worker software.
   The default `LocalRunner()` can execute in the current Python installation but
   does not claim a locked dependency closure. Replay requires an explicitly
@@ -145,7 +145,7 @@ User-facing changes are recorded here using
   [name-based pairing](docs/tutorials/02-pipeline-design/05-name-based-pairing.ipynb).
 - Removed the notebook `InteractiveFilter` and its selection operation. For new
   selections, see the [Metrics and Filtering tutorial](docs/tutorials/02-pipeline-design/03-metrics-and-filtering.ipynb).
-  Existing selections in retained stores remain readable through ordinary
+  Existing selections in an Artisan store remain readable through ordinary
   inspection. Replay of an old selection requires a matching Artisan revision
   that includes its operation definition.
 

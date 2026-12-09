@@ -259,4 +259,5 @@ artisan store repair --delta-root runs/delta --staging-root runs/staging --apply
 Supply `--files-root` for separately configured external-file storage and
 `--storage-config` for an explicit storage configuration file. Report mode is
 read-only. Apply mode finishes eligible claimed publications and reports unresolved
-evidence; it does not invent missing claims or relabel an older store format.
+evidence; it does not invent missing claims, and incompatible manifests raise
+`IncompatibleStoreError` without modifying files.

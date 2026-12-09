@@ -264,7 +264,7 @@ def test_inspection_store_cannot_mutate_files_or_reopen_live_storage(
     with pytest.raises(PermissionError, match="read-only"):
         store.filesystem.rm(str(publication.directory / "inspection.json"))
     assert not hasattr(store, "validate_staged_artifacts")
-    with pytest.raises(IncompatibleStoreError):
+    with pytest.raises(IncompatibleStoreError, match="Inspection stores are read-only"):
         ArtifactStore(str(publication.directory), fs=store.filesystem)
     carrier = publication.metadata().carriers[0]
     path = publication.directory / carrier.relative_path

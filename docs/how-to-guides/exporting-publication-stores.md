@@ -7,7 +7,7 @@ It creates a self-contained inspection manifest and verified content copies.
 
 ## Create and inspect a copy
 
-Stop writers before exporting. The source must be a current-format store with
+Stop writers before exporting. The source must be an Artisan store with
 complete logical commits and no active steps. Register your application's
 artifact types before opening its store, as you would for ordinary inspection.
 
