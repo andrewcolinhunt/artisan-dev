@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import shutil
+from pathlib import Path
 from typing import Any
 
 import pytest
-from fixtures.retained_cache_isolation_store import build_cache_isolation_store
+from fixtures.retained_cache_isolation_store import (
+    CacheIsolationStore,
+    build_cache_isolation_store,
+)
 
 from artisan.errors import IncompatibleStoreError
 from artisan.visualization.timing import PipelineTimings
@@ -308,6 +313,16 @@ class TestPipelineTimingsPlot:
         plt.close("all")
 
 
+@pytest.fixture(scope="module")
+def cache_isolation_store(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> CacheIsolationStore:
+    """Persist one read-only multi-run store per worker/module."""
+    return build_cache_isolation_store(
+        tmp_path_factory.mktemp("timing-cache-isolation")
+    )
+
+
 class TestPipelineTimingsFromDelta:
     """Tests for from_delta() loading."""
 
@@ -315,16 +330,16 @@ class TestPipelineTimingsFromDelta:
         with pytest.raises(IncompatibleStoreError, match="manifest"):
             PipelineTimings.from_delta(tmp_path)
 
-    def test_run_excludes_other_and_reused_execution_timings(self, tmp_path):
-        store = build_cache_isolation_store(tmp_path)
-
+    def test_run_excludes_other_and_reused_execution_timings(
+        self, cache_isolation_store: CacheIsolationStore
+    ):
         timings = PipelineTimings.from_delta(
-            store.root,
-            pipeline_run_id=store.current_run,
+            cache_isolation_store.root,
+            pipeline_run_id=cache_isolation_store.current_run,
         )
 
         assert timings.execution_timings(0)["execution_run_id"].to_list() == [
-            store.current_data_execution
+            cache_isolation_store.current_data_execution
         ]
         assert timings.execution_timings(5).is_empty()
         all_execution_ids = {
@@ -332,15 +347,15 @@ class TestPipelineTimingsFromDelta:
             for step in timings._data["steps"]
             for row in step["executions"]
         }
-        assert store.source_metric_execution not in all_execution_ids
-        assert store.other_data_execution not in all_execution_ids
+        assert cache_isolation_store.source_metric_execution not in all_execution_ids
+        assert cache_isolation_store.other_data_execution not in all_execution_ids
 
-    def test_latest_run_uses_lifecycle_time_not_step_number(self, tmp_path):
-        store = build_cache_isolation_store(tmp_path)
+    def test_latest_run_uses_lifecycle_time_not_step_number(
+        self, cache_isolation_store: CacheIsolationStore
+    ):
+        timings = PipelineTimings.from_delta(cache_isolation_store.root)
 
-        timings = PipelineTimings.from_delta(store.root)
-
-        assert timings.data["pipeline_run_id"] == store.other_run
+        assert timings.data["pipeline_run_id"] == cache_isolation_store.other_run
 
 
 def _timing_command(invocation=0, sequence=0, **changes):
@@ -551,40 +566,48 @@ def test_command_timings_requires_raw_evidence_and_valid_step():
         PipelineTimings(data).command_timings(99)
 
 
-def test_command_timings_from_delta_retains_only_selected_fresh_evidence(tmp_path):
-    store = build_cache_isolation_store(tmp_path)
-    timing = PipelineTimings.from_delta(store.root, pipeline_run_id=store.current_run)
+def test_command_timings_from_delta_retains_only_selected_fresh_evidence(
+    cache_isolation_store: CacheIsolationStore,
+):
+    timing = PipelineTimings.from_delta(
+        cache_isolation_store.root, pipeline_run_id=cache_isolation_store.current_run
+    )
     assert timing.command_timings(0)["execution_run_id"].to_list() == [
-        store.current_data_execution
+        cache_isolation_store.current_data_execution
     ]
     assert timing.command_timings(0)["entry_type"].to_list() == ["empty_recording"]
     assert timing.command_timings(5).is_empty()
 
 
 @pytest.mark.parametrize("invalid", [None, "not-json", "{}"])
-def test_from_delta_rejects_invalid_canonical_recording(tmp_path, monkeypatch, invalid):
+def test_from_delta_rejects_invalid_canonical_recording(
+    tmp_path: Path, cache_isolation_store: CacheIsolationStore, invalid
+):
     import json
-    from pathlib import Path
-
-    from fixtures.retained_inspection import inspection_store
 
     from artisan.errors import StoreIntegrityError
     from artisan.execution.recording.delivery_diagnostics import _path
     from artisan.storage.core.retained_reader import RetainedReader
+    from artisan.storage.io.retained_store import open_configured_store
 
-    store = build_cache_isolation_store(tmp_path)
-    committer = inspection_store(store.root)
+    workspace = tmp_path / "store"
+    shutil.copytree(cache_isolation_store.root.parent, workspace)
+    root = workspace / cache_isolation_store.root.name
+    committer = open_configured_store(str(root))
     receipt = next(
         plan.receipt
         for plan in RetainedReader(committer).completed_plans()
-        if plan.receipt.delivery.delivery_id == store.current_data_execution
+        if plan.receipt.delivery.delivery_id
+        == cache_isolation_store.current_data_execution
     )
-    path = Path(_path(str(store.root), receipt.delivery))
+    path = Path(_path(str(root), receipt.delivery))
     value = json.loads(path.read_bytes())
     value["invocations"][0]["command_recording"] = invalid
     path.write_text(json.dumps(value))
     with pytest.raises(StoreIntegrityError, match="diagnostics"):
-        PipelineTimings.from_delta(store.root, pipeline_run_id=store.current_run)
+        PipelineTimings.from_delta(
+            root, pipeline_run_id=cache_isolation_store.current_run
+        )
 
 
 @pytest.mark.parametrize(

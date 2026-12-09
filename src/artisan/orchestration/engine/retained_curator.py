@@ -354,6 +354,8 @@ class CuratorResults:
             self.committer,
             read.controls,
             [*read.control_plans(), plan],
+            target_ids={plan.logical_commit_id},
+            view_graph=read.curator_view_graph,
         )
         return plan
 

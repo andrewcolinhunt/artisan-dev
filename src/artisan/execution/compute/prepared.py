@@ -15,6 +15,10 @@ from artisan.execution.compute.base import ExecuteRouter
 from artisan.execution.compute.invoke import tool_command_inputs
 from artisan.execution.compute.local import LocalExecuteRouter
 from artisan.execution.environments.command_witness import WitnessInvocation
+from artisan.execution.environments.native_activation import (
+    GPU_PASSTHROUGH_ENVIRONMENT as _GPU_ENVIRONMENT,
+)
+from artisan.execution.environments.native_activation import load_static_activation_env
 from artisan.execution.environments.native_gpu import (
     native_gpu_command,
     native_gpu_environment,
@@ -35,12 +39,6 @@ from artisan.schemas.execution.prepared_environment import PreparedNativeEnviron
 from artisan.schemas.specs.input_models import ExecuteInput
 from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
 from artisan.utils.external_tools import ExternalToolError, run_command
-
-_GPU_ENVIRONMENT = (
-    "CUDA_VISIBLE_DEVICES",
-    "NVIDIA_VISIBLE_DEVICES",
-    "NVIDIA_DRIVER_CAPABILITIES",
-)
 
 
 class CommandEnvironment(Protocol):
@@ -95,12 +93,18 @@ class PreparedCommandEnvironment:
     witness: WitnessInvocation | None = None
     gpu: NativeGPUAllocation | None = None
     local_software: LocalSoftware | None = None
+    _activation_env: Mapping[str, str] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     public_env: ClassVar[tuple[str, ...]] = ()
     cancellation_scope: ClassVar[Literal["process_group"]] = "process_group"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "env", freeze_runtime_injections(self.env))
         native_gpu_environment(self.gpu, self.env)
+        object.__setattr__(
+            self, "_activation_env", load_static_activation_env(self.target)
+        )
 
     def wrap_command(self, command: list[str], _cwd: str | None = None) -> list[str]:
         """Resolve the first executable inside the exact prepared target only."""
@@ -112,6 +116,8 @@ class PreparedCommandEnvironment:
         if self.witness is not None:
             resolved = self.witness.wrap(resolved)
         resolved = native_gpu_command(self.gpu, resolved, self.scratch)
+        if self._activation_env is not None:
+            return resolved
         overrides = {
             "HOME": str(self.scratch / "home"),
             "TMPDIR": str(self.scratch / "tmp"),
@@ -141,6 +147,21 @@ class PreparedCommandEnvironment:
         home, temporary = self.scratch / "home", self.scratch / "tmp"
         home.mkdir(parents=True, exist_ok=True)
         temporary.mkdir(parents=True, exist_ok=True)
+        if self._activation_env is not None:
+            return {
+                "LANG": "C.UTF-8",
+                **self._activation_env,
+                "HOME": str(home),
+                "TMPDIR": str(temporary),
+                **{
+                    key: os.environ[key]
+                    for key in _GPU_ENVIRONMENT
+                    if key in os.environ
+                },
+                **self.env,
+                **native_gpu_environment(self.gpu, self.env),
+                **(self.local_software.environment() if self.local_software else {}),
+            }
         return {
             "PATH": os.defpath,
             "HOME": str(home),

@@ -11,9 +11,11 @@ from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_config import WorkerConfig
 
 
-def test_build_execution_context_snapshots_runtime(tmp_path: Path) -> None:
+def test_build_execution_context_snapshots_runtime(
+    tmp_path: Path, delta_root: Path
+) -> None:
     runtime = WorkerConfig(
-        delta_root=str(tmp_path / "delta"),
+        delta_root=str(delta_root),
         staging_root=str(tmp_path / "staging"),
         files_root=str(tmp_path / "files"),
         worker_id=42,

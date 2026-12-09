@@ -41,7 +41,7 @@ def apply_table_effect(
             snapshot, frames, step_number=plan.step_number, statistics_columns=stats
         )
         snapshot = read_snapshot(table.table_path)
-    verify_snapshot_effect(plan, table.table_path, snapshot, controls)
+        verify_snapshot_effect(plan, table.table_path, snapshot, controls)
     return written
 
 

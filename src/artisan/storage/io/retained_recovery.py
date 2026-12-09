@@ -59,6 +59,10 @@ def apply_retained_repair(
     Abandoned selections and uncertain worker ownership remain unchanged.
     """
     with committer._lock:
+        committer._verified_proof = None
+        committer._verified_steps = None
+        committer._table_indices.clear()
+        committer.journal._verified_journal = None
         before = inspect_retained_store(committer, staging_root=staging_root)
         if before.blocking:
             return before
@@ -79,7 +83,7 @@ def apply_retained_repair(
 def _capture_selections(
     committer: RetainedCommitter,
 ) -> tuple[tuple[_Selection, ...], dict[str, StepState]]:
-    with committer._read_snapshot() as snapshot:
+    with committer._read_snapshot(use_watermark=False) as snapshot:
         _, history = read_step_history(snapshot)
         states = {state.step_run_id: state for state in history}
         findings: list[RepairItem] = []
@@ -174,7 +178,9 @@ def _recover(
     preserve_staging: bool,
 ) -> None:
     if isinstance(selection, AssignmentState):
-        current = committer.journal.state(selection.attempt.assignment)
+        current = committer.journal.state(
+            selection.attempt.assignment, use_watermark=False
+        )
         if current is None or (
             current.attempt,
             current.admission_digest,

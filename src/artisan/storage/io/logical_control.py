@@ -15,38 +15,54 @@ from artisan.storage.io.commit_contract import LogicalEffect
 _CONTROL_STATES = frozenset({"planned", "complete", "abandoned"})
 
 
+_REQUIRED_CONTROL_FIELDS = (
+    "logical_commit_id",
+    "commit_kind",
+    "step_run_id",
+    "state",
+    "plan_digest",
+    "created_at",
+)
+
+
 def validate_control_rows(controls: pl.DataFrame) -> None:
     """Reject malformed journal state; each store domain validates owner identity."""
-    required = (
-        "logical_commit_id",
-        "commit_kind",
-        "step_run_id",
-        "state",
-        "plan_digest",
-        "created_at",
-    )
-    invalid = controls.filter(
-        ~pl.col("state").is_in(_CONTROL_STATES)
-        | pl.any_horizontal(pl.col(name).is_null() for name in required)
-    )
-    duplicates = controls.group_by("logical_commit_id").len().filter(pl.col("len") != 1)
-    malformed = controls.filter(
-        ((pl.col("state") == "complete") & pl.col("completed_at").is_null())
-        | ((pl.col("state") != "complete") & pl.col("completed_at").is_not_null())
-        | ((pl.col("state") == "abandoned") & pl.col("abandon_reason").is_null())
-        | ((pl.col("state") != "abandoned") & pl.col("abandon_reason").is_not_null())
-    )
-    if not invalid.is_empty() or not duplicates.is_empty() or not malformed.is_empty():
-        msg = "Logical commit control rows are inconsistent"
-        raise StoreIntegrityError(msg)
+    if controls.is_empty():
+        return
+    seen_ids: set[str] = set()
+    for row in controls.iter_rows(named=True):
+        state = row["state"]
+        if state not in _CONTROL_STATES or any(
+            row[name] is None for name in _REQUIRED_CONTROL_FIELDS
+        ):
+            msg = "Logical commit control rows are inconsistent"
+            raise StoreIntegrityError(msg)
+        cid = row["logical_commit_id"]
+        if cid in seen_ids:
+            msg = "Logical commit control rows are inconsistent"
+            raise StoreIntegrityError(msg)
+        seen_ids.add(cid)
+        completed_at = row["completed_at"]
+        abandon_reason = row["abandon_reason"]
+        if (
+            (state == "complete" and completed_at is None)
+            or (state != "complete" and completed_at is not None)
+            or (state == "abandoned" and abandon_reason is None)
+            or (state != "abandoned" and abandon_reason is not None)
+        ):
+            msg = "Logical commit control rows are inconsistent"
+            raise StoreIntegrityError(msg)
 
 
 def control_for(plan: LogicalEffect, controls: pl.DataFrame) -> dict[str, Any] | None:
     """Require an existing decision to bind this exact immutable plan."""
-    matches = controls.filter(pl.col("logical_commit_id") == plan.logical_commit_id)
-    if matches.is_empty():
+    if controls.is_empty():
         return None
-    row = matches.row(0, named=True)
+    try:
+        idx = controls["logical_commit_id"].to_list().index(plan.logical_commit_id)
+    except ValueError:
+        return None
+    row = controls.row(idx, named=True)
     if (
         row["commit_kind"] != plan.commit_kind
         or row["step_run_id"] != plan.step_run_id

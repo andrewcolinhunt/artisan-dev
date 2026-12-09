@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import polars as pl
@@ -17,7 +16,6 @@ from artisan.errors import StoreIntegrityError
 from artisan.execution.lineage.graph import OccurrenceGraph
 from artisan.schemas.artifact.csv import CSVArtifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
-from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import (
     BoundaryInputAttribution,
@@ -27,7 +25,6 @@ from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.cache.retained_lookup import lookup_assignment, lookup_step
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReader
-from artisan.storage.io.assignment_journal import WinningDelivery
 from artisan.storage.io.curator_plan import read_curator_plan
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_read import RetainedControlProof
@@ -93,7 +90,7 @@ def test_cache_lookup_shares_one_proof_for_current_and_selected_input_producers(
         for index in range(2)
     )
     control_proof = committer._control_proof
-    require_winners = committer.journal.require_winners
+    verify_incremental = committer.journal._verify_incremental
     proofs = 0
     winner_batches = 0
 
@@ -102,15 +99,13 @@ def test_cache_lookup_shares_one_proof_for_current_and_selected_input_producers(
         proofs += 1
         return control_proof()
 
-    def count_winners(
-        receipts: Sequence[SealedDelivery],
-    ) -> Mapping[SealedDelivery, WinningDelivery]:
+    def count_winners(*args: object, **kwargs: object) -> object:
         nonlocal winner_batches
         winner_batches += 1
-        return require_winners(receipts)
+        return verify_incremental(*args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(committer, "_control_proof", count_proof)
-    monkeypatch.setattr(committer.journal, "require_winners", count_winners)
+    monkeypatch.setattr(committer.journal, "_verify_incremental", count_winners)
     hits = lookup_step(current, reader=reader)
     assert hits is not None
     assert tuple(hit.receipt for hit in hits) == (source, source)

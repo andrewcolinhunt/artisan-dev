@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
@@ -12,12 +13,17 @@ from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.provenance.projection import BoundaryProjection
-from artisan.storage.core.committed_scan import scan_plan_keys, verify_snapshot_effect
+from artisan.storage.core.committed_scan import (
+    TableKeyIndex,
+    scan_plan_keys,
+    verify_snapshot_effect,
+)
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.io.curator_control import CandidatePlan
 from artisan.storage.io.delta_files import DeltaSnapshot
 from artisan.storage.io.logical_control import control_for
 from artisan.storage.io.projection_encoding import decode_projection
+from artisan.storage.io.retained_effects import read_retained_plan
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 
 if TYPE_CHECKING:
@@ -31,6 +37,11 @@ class RetainedControlProof:
     controls: pl.DataFrame
     plans: Mapping[str, CandidatePlan]
     control_snapshot: DeltaSnapshot | None = None
+    fresh_plans: frozenset[str] = frozenset()
+    curator_view_graph: Mapping[str, frozenset[str]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    use_watermark: bool = True
 
 
 class RetainedReadSnapshot:
@@ -48,12 +59,15 @@ class RetainedReadSnapshot:
         self.committer = committer
         self.controls = proof.controls
         self._plans = proof.plans
+        self._fresh_plans = proof.fresh_plans
+        self.curator_view_graph = proof.curator_view_graph
+        self._use_watermark = proof.use_watermark
         self._snapshots: dict[tuple[str, int | None], DeltaSnapshot] = {}
         control_snapshot = proof.control_snapshot
         if control_snapshot is not None:
             path = TablePath.LOGICAL_COMMITS.value
             self._snapshots[path, None] = control_snapshot
-            self._snapshots[path, control_snapshot.delta.version()] = control_snapshot
+            self._snapshots[path, control_snapshot.version] = control_snapshot
         self._effects: set[tuple[str, str, int]] = set()
         self._effect_rows: dict[tuple[str, str, int], dict[str, Any]] = {}
         self._verified: set[SealedDelivery] = set()
@@ -80,9 +94,13 @@ class RetainedReadSnapshot:
             snapshot = (
                 self.committer._snapshot(table_path)
                 if version is None
-                else self.committer._table_snapshot(table_path, version=version)
+                else self.committer._table_snapshot(
+                    table_path, version=version, allow_log_advance=self._use_watermark
+                )
             )
-            captured_key = table_path, snapshot.delta.version()
+            if not self._use_watermark:
+                snapshot._key_index = None
+            captured_key = table_path, snapshot.version
             self._snapshots[key] = self._snapshots.setdefault(captured_key, snapshot)
         return self._snapshots[key]
 
@@ -94,7 +112,7 @@ class RetainedReadSnapshot:
             msg = "Effect differs from its validated immutable owner plan"
             raise StoreIntegrityError(msg)
         snapshot = self.snapshot(table_path, version=version)
-        key = plan.logical_commit_id, table_path, snapshot.delta.version()
+        key = plan.logical_commit_id, table_path, snapshot.version
         if key not in self._effects:
             verify_snapshot_effect(plan, table_path, snapshot, self.controls)
             self._effects.add(key)
@@ -103,7 +121,7 @@ class RetainedReadSnapshot:
     def effect_row(self, plan: CandidatePlan, table_path: str) -> dict[str, Any]:
         """Read one verified execution/terminal row once without caching tables."""
         snapshot = self.verify_effect(plan, table_path)
-        key = plan.logical_commit_id, table_path, snapshot.delta.version()
+        key = plan.logical_commit_id, table_path, snapshot.version
         if key not in self._effect_rows:
             table = plan.table(table_path)
             if table is None or table.row_count != 1:
@@ -130,6 +148,15 @@ class RetainedReadSnapshot:
             msg = "Accepted delivery has no matching immutable control plan"
             raise StoreIntegrityError(msg)
         if receipt not in self._verified:
+            if owner not in self._fresh_plans:
+                fresh = read_retained_plan(
+                    self.committer.delta_root,
+                    receipt.delivery.attempt.assignment,
+                    self.committer.fs,
+                )
+                if fresh != plan:
+                    msg = "Accepted delivery has no matching immutable control plan"
+                    raise StoreIntegrityError(msg)
             self.committer._verify_complete_effects(
                 plan, self.controls, read_snapshot=self.snapshot
             )
@@ -179,19 +206,42 @@ class RetainedReadSnapshot:
         if receipt not in self._projections:
             tables = {}
             for table in PROJECTION_TABLES:
+                snapshot = self.snapshot(table.table_path)
                 if receipt not in self._verified:
                     verify_snapshot_effect(
                         plan,
                         table.table_path,
-                        self.snapshot(table.table_path),
+                        snapshot,
                         self.controls,
                     )
-                frames = [
-                    frame.filter(
-                        pl.col("logical_commit_id") == plan.logical_commit_id
-                    ).drop("logical_commit_id")
-                    for frame in self.snapshot(table.table_path).iter_frames()
-                ]
+                frames: list[pl.DataFrame] = []
+                index = getattr(snapshot, "_key_index", None)
+                rows_by_file = (
+                    index.owner_positions(
+                        snapshot, table.table_path, plan.logical_commit_id
+                    )
+                    if isinstance(index, TableKeyIndex)
+                    else None
+                )
+                row_iter = (
+                    ()
+                    if rows_by_file == {}
+                    else snapshot.iter_frames(rows_by_file=rows_by_file)
+                )
+                for frame in row_iter:
+                    if frame.is_empty():
+                        continue
+                    owners = frame["logical_commit_id"].to_list()
+                    indices = [
+                        i
+                        for i, value in enumerate(owners)
+                        if value == plan.logical_commit_id
+                    ]
+                    if not indices:
+                        continue
+                    selected = frame[indices]
+                    selected.drop_in_place("logical_commit_id")
+                    frames.append(selected)
                 tables[table.name] = (
                     pl.concat(frames)
                     if frames

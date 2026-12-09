@@ -21,6 +21,7 @@ from artisan.storage.core.step_history import read_step_attempt
 from artisan.storage.io.commit_contract import LogicalEffect
 from artisan.storage.io.delta_files import DeltaSnapshot, append_table_files
 from artisan.storage.io.retained_read import RetainedControlProof
+from artisan.storage.io.step_result_plan import StepUnitFailure
 from artisan.utils.path import uri_join
 
 from .test_step_results import _committer, _prepare
@@ -74,8 +75,35 @@ def test_terminal_reads_share_proof_until_the_next_write(
             else results.publish_step_result(admission.step_run_id)
         )
     assert result.status == StepStatus.SUCCEEDED
-    assert len(proofs) == (1 if complete else 6)
+    assert len(proofs) == (1 if complete else 4)
     assert len(results.outputs(admission.step_run_id)[0].occurrences) == 4
+
+
+def test_terminal_reads_reopen_proof_only_when_resolve_cancels_a_unit(
+    raw_backend_fs: Backend,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    committer = _committer(raw_backend_fs)
+    results, admission, receipts = _prepare(committer, tmp_path, count=2)
+    committer.accept(receipts[0])
+    original = committer._control_proof
+    proofs = []
+
+    def counted() -> RetainedControlProof:
+        proof = original()
+        proofs.append(proof)
+        return proof
+
+    with monkeypatch.context() as scope:
+        scope.setattr(committer, "_control_proof", counted)
+        result = results.publish_step_result(
+            admission.step_run_id,
+            failures={1: StepUnitFailure(error="unit failed")},
+        )
+    assert result.status == StepStatus.PARTIAL
+    assert len(proofs) == 5
+    assert len(results.outputs(admission.step_run_id)[0].occurrences) == 2
 
 
 @pytest.mark.parametrize("boundary", ["plan", "planned", "terminal"])
