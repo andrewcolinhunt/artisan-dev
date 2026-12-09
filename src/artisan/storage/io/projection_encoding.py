@@ -164,34 +164,60 @@ def decode_projection(
     """Validate and reconstruct all evidence, rejecting any discarded table row."""
     delivery = DeliveryIdentity.model_validate(delivery)
     _validate_tables(tables, delivery)
-    occurrences = tables["occurrences"].sort("position")
+    occ_rows = sorted(
+        tables["occurrences"].iter_rows(named=True), key=lambda row: row["position"]
+    )
+    role_rows = tables["roles"].to_dicts()
+    membership_rows = tables["memberships"].to_dicts()
+    rel_rows = tables["relations"].to_dicts()
     projection = BoundaryProjection(
-        boundary_inputs=_decode_roles(tables, "input"),
-        exports=_decode_roles(tables, "export"),
+        boundary_inputs=_decode_roles(role_rows, membership_rows, "input"),
+        exports=_decode_roles(role_rows, membership_rows, "export"),
         occurrences=tuple(
             ProjectedOccurrence(
                 address=_address(row["occurrence_key"]),
                 artifact_id=row["artifact_id"],
                 artifact_type=row["artifact_type"],
             )
-            for row in occurrences.iter_rows(named=True)
+            for row in occ_rows
         ),
-        input_attribution=_decode_attribution(occurrences),
+        input_attribution=_decode_attribution(occ_rows),
         support=tuple(
-            _address(key)
-            for key in tables["memberships"]
-            .filter(pl.col("kind") == "support")
-            .sort("position")["occurrence_key"]
+            _address(row["occurrence_key"])
+            for row in sorted(
+                (row for row in membership_rows if row["kind"] == "support"),
+                key=lambda row: row["position"],
+            )
         ),
-        parents=_decode_relations(tables["relations"], "parents"),
-        associations=_decode_relations(tables["relations"], "associations"),
-        references=_decode_relations(tables["relations"], "references"),
+        parents=_decode_relations(rel_rows, "parents"),
+        associations=_decode_relations(rel_rows, "associations"),
+        references=_decode_relations(rel_rows, "references"),
         frozen_context=_decode_context(tables["context"]),
     )
     expected = encode_projection(projection, delivery=delivery)
     for table in PROJECTION_TABLES:
-        keys = list(table.natural_key)
-        if not expected[table.name].sort(keys).equals(tables[table.name].sort(keys)):
+        exp_df = expected[table.name]
+        act_df = tables[table.name]
+        if exp_df.height != act_df.height:
+            msg = f"Noncanonical retained projection table {table.name!r}"
+            raise StoreIntegrityError(msg)
+        if exp_df.height == 0:
+            continue
+        if exp_df.height == 1:
+            if not exp_df.equals(act_df):
+                msg = f"Noncanonical retained projection table {table.name!r}"
+                raise StoreIntegrityError(msg)
+            continue
+        keys = table.natural_key
+        exp_rows = sorted(
+            exp_df.iter_rows(named=True),
+            key=lambda row: tuple(row[name] for name in keys),
+        )
+        act_rows = sorted(
+            act_df.iter_rows(named=True),
+            key=lambda row: tuple(row[name] for name in keys),
+        )
+        if exp_rows != act_rows:
             msg = f"Noncanonical retained projection table {table.name!r}"
             raise StoreIntegrityError(msg)
     return projection
@@ -219,8 +245,9 @@ def _validate_tables(
             if table.name == "occurrences"
             else set()
         )
-        required = [name for name in table.schema if name not in nullable]
-        if any(frame.select(required).null_count().row(0)):
+        if any(
+            frame[name].null_count() for name in table.schema if name not in nullable
+        ):
             msg = f"Retained projection table {table.name!r} has null required values"
             raise StoreIntegrityError(msg)
         if frame.height and set(frame["delivery_id"]) != {delivery.delivery_id}:
@@ -229,36 +256,48 @@ def _validate_tables(
 
 
 def _decode_roles(
-    tables: Mapping[str, pl.DataFrame], kind: str
+    role_rows: list[dict[str, Any]],
+    membership_rows: list[dict[str, Any]],
+    kind: str,
 ) -> tuple[RoleOccurrences, ...]:
-    members = tables["memberships"]
+    ordered_roles = [
+        row["role"]
+        for row in sorted(
+            (row for row in role_rows if row["kind"] == kind),
+            key=lambda row: row["position"],
+        )
+    ]
+    by_role: dict[str, list[dict[str, Any]]] = {}
+    for row in membership_rows:
+        if row["kind"] == kind:
+            by_role.setdefault(row["role"], []).append(row)
     return tuple(
         RoleOccurrences(
             role=role,
             occurrences=tuple(
-                _address(key)
-                for key in members.filter(
-                    (pl.col("kind") == kind) & (pl.col("role") == role)
-                ).sort("position")["occurrence_key"]
+                _address(row["occurrence_key"])
+                for row in sorted(
+                    by_role.get(role, ()), key=lambda row: row["position"]
+                )
             ),
         )
-        for role in tables["roles"]
-        .filter(pl.col("kind") == kind)
-        .sort("position")["role"]
+        for role in ordered_roles
     )
 
 
 def _decode_attribution(
-    occurrences: pl.DataFrame,
+    occ_rows: list[dict[str, Any]],
 ) -> tuple[BoundaryInputAttribution, ...]:
+    attributed = sorted(
+        (row for row in occ_rows if row["input_position"] is not None),
+        key=lambda row: row["input_position"],
+    )
     return tuple(
         BoundaryInputAttribution(
             boundary=_address(row["occurrence_key"]),
             producer=_decode_producer(row),
         )
-        for row in occurrences.filter(pl.col("input_position").is_not_null())
-        .sort("input_position")
-        .iter_rows(named=True)
+        for row in attributed
     )
 
 
@@ -291,30 +330,41 @@ def _decode_producer(row: dict[str, Any]) -> AcceptedProducer | None:
     raise StoreIntegrityError(msg)
 
 
-def _decode_relations(frame: pl.DataFrame, kind: str) -> tuple[OccurrenceRelation, ...]:
+def _decode_relations(
+    rel_rows: list[dict[str, Any]], kind: str
+) -> tuple[OccurrenceRelation, ...]:
     return tuple(
         OccurrenceRelation(
             source=_address(row["source_key"]), target=_address(row["target_key"])
         )
-        for row in frame.filter(pl.col("kind") == kind)
-        .sort("position")
-        .iter_rows(named=True)
+        for row in sorted(
+            (row for row in rel_rows if row["kind"] == kind),
+            key=lambda row: row["position"],
+        )
     )
 
 
 def _decode_context(frame: pl.DataFrame) -> FrozenBoundaryContext:
-    references = frame.filter(pl.col("kind") == "references").sort("position")
-    parents = frame.filter(pl.col("kind") == "reference_parents").sort("position")
-    if not references.select("position", "primary_key").equals(
-        parents.select("position", "primary_key")
-    ):
+    ctx_rows = frame.to_dicts()
+    references = sorted(
+        (row for row in ctx_rows if row["kind"] == "references"),
+        key=lambda row: row["position"],
+    )
+    parents = sorted(
+        (row for row in ctx_rows if row["kind"] == "reference_parents"),
+        key=lambda row: row["position"],
+    )
+    if [(row["position"], row["primary_key"]) for row in references] != [
+        (row["position"], row["primary_key"]) for row in parents
+    ]:
         msg = "Captured references require matching original-parent evidence"
         raise StoreIntegrityError(msg)
     constants = tuple(
         _decode_constant(row)
-        for row in frame.filter(pl.col("kind") == "constants_v2")
-        .sort("position")
-        .iter_rows(named=True)
+        for row in sorted(
+            (row for row in ctx_rows if row["kind"] == "constants_v2"),
+            key=lambda row: row["position"],
+        )
     )
     return FrozenBoundaryContext(
         schema_version=2 if constants else 1,
@@ -325,19 +375,18 @@ def _decode_context(frame: pl.DataFrame) -> FrozenBoundaryContext:
                 artifact_type=row["artifact_type"],
                 members=tuple(_address(key) for key in row["members"]),
             )
-            for row in frame.filter(pl.col("kind") == "associations")
-            .sort("position")
-            .iter_rows(named=True)
+            for row in sorted(
+                (row for row in ctx_rows if row["kind"] == "associations"),
+                key=lambda row: row["position"],
+            )
         ),
         references=tuple(
             FrozenReferences(
                 source=_address(row["primary_key"]),
                 members=tuple(_address(key) for key in row["members"]),
-                direct_parents=tuple(_address(key) for key in parent_keys),
+                direct_parents=tuple(_address(key) for key in parent["members"]),
             )
-            for row, parent_keys in zip(
-                references.iter_rows(named=True), parents["members"], strict=True
-            )
+            for row, parent in zip(references, parents, strict=True)
         ),
     )
 

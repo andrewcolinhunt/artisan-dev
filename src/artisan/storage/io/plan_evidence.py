@@ -104,7 +104,9 @@ class PlannedTable(BaseModel):
 def comparable_effect_rows(table_path: str, frame: pl.DataFrame) -> pl.DataFrame:
     """Separate reusable artifact values from their first commit's origin."""
     if is_global_artifact_table(table_path) and "origin_step_number" in frame.columns:
-        return frame.drop("origin_step_number")
+        cloned = frame.clone()
+        cloned.drop_in_place("origin_step_number")
+        return cloned
     return frame
 
 
@@ -151,6 +153,8 @@ def _planned_effect_rows(
     if any(column not in frame.columns for column in natural_key):
         msg = f"Missing natural key {natural_key!r} in staged table {table_path}"
         raise StoreIntegrityError(msg)
+    if frame.height <= 1:
+        return frame
 
     unique = frame.unique(subset=list(natural_key), maintain_order=True)
     if frame.height == unique.height:

@@ -173,6 +173,11 @@ def build_wheels(
     return tuple(records), tuple(paths)
 
 
+def builder_recipe_key() -> tuple[str, str]:
+    """Return the active static builder script path and Hatch version."""
+    return str(BACKEND_SCRIPT), HATCH_VERSION
+
+
 def wheel_builder_digest(selected_platform: str) -> str:
     """Identify declared build inputs without depending on an installed builder.
 

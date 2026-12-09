@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ from typing import Any
 
 import polars as pl
 from fsspec import AbstractFileSystem
+from fsspec.implementations.local import LocalFileSystem
 from pydantic import ValidationError
 
 from artisan.errors import StoreIntegrityError
@@ -26,7 +28,13 @@ from artisan.storage.core.assignment_schema import (
     ASSIGNMENT_DECISIONS_SCHEMA,
 )
 from artisan.storage.core.store_format import assert_retained_store
-from artisan.storage.io.delta_files import DeltaSnapshot, append_table_files
+from artisan.storage.io.delta_files import (
+    DeltaSnapshot,
+    StatStamp,
+    _stat_regular_file,
+    append_table_files,
+    read_append_only_paths,
+)
 from artisan.storage.io.retained_seal import CapturedRetainedDelivery
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
 from artisan.utils.path import uri_join
@@ -60,6 +68,35 @@ class AssignmentState:
     reuse: ReusedDelivery | None = None
 
 
+@dataclass(frozen=True)
+class _IncrementalJournalResult:
+    """Verified journal subset and touched keys from one incremental or cold sync."""
+
+    states: Mapping[AssignmentIdentity, AssignmentState | None]
+    winners: Mapping[SealedDelivery, WinningDelivery]
+    touched_assignment_ids: frozenset[str]
+    touched_delivery_ids: frozenset[str]
+    full_rebuild: bool
+
+
+@dataclass
+class _VerifiedJournalState:
+    """In-memory append-only watermark for local ASSIGNMENT_DECISIONS tables."""
+
+    path: str
+    table_id: str
+    v0_stat: StatStamp
+    verified_version: int
+    version_log_stat: StatStamp
+    last_checkpoint_stat: StatStamp | None
+    checkpoint_stats: tuple[tuple[str, StatStamp], ...]
+    active_paths: set[str]
+    raw_rows_by_assignment: dict[str, list[dict[str, Any]]]
+    raw_rows_by_delivery: dict[str, list[dict[str, Any]]]
+    cached_states: dict[str, tuple[AssignmentIdentity, AssignmentState | None]]
+    deliveries_by_id: dict[str, set[SealedDelivery]]
+
+
 class AssignmentJournal:
     """Serialize decisions through one controller instance for one store.
 
@@ -81,6 +118,30 @@ class AssignmentJournal:
         self._fs = fs
         self._storage_options = storage_options or {}
         self._lock = threading.RLock()
+        self._verified_journal: _VerifiedJournalState | None = None
+
+    def _is_local_watermark(self) -> bool:
+        return (
+            os.name == "posix"
+            and isinstance(self._fs, LocalFileSystem)
+            and not self._storage_options
+        )
+
+    def _sync_or_snapshot_state(
+        self, assignment: AssignmentIdentity
+    ) -> tuple[
+        _VerifiedJournalState | None, DeltaSnapshot | None, AssignmentState | None
+    ]:
+        if self._is_local_watermark():
+            journal_state, _, _, _ = self._sync_incremental_journal()
+            if journal_state is not None:
+                return (
+                    journal_state,
+                    None,
+                    _fold_assignment_state(journal_state, assignment),
+                )
+        snapshot = self._snapshot()
+        return None, snapshot, _read_state(snapshot, assignment)
 
     def initialize(self) -> None:
         """Create the private journal schema without activating legacy stores."""
@@ -91,9 +152,15 @@ class AssignmentJournal:
                 )
             self._snapshot()
 
-    def state(self, assignment: AssignmentIdentity) -> AssignmentState | None:
+    def state(
+        self, assignment: AssignmentIdentity, *, use_watermark: bool = True
+    ) -> AssignmentState | None:
         """Read and validate one unit's complete durable decision history."""
         with self._lock:
+            if use_watermark and self._is_local_watermark():
+                journal_state, _, _, _ = self._sync_incremental_journal()
+                if journal_state is not None:
+                    return _fold_assignment_state(journal_state, assignment)
             return _read_state(self._snapshot(), assignment)
 
     def states(
@@ -127,8 +194,7 @@ class AssignmentJournal:
         """Admit frozen work or supersede an unselected generation idempotently."""
         attempt = AssignmentAttempt.model_validate(attempt)
         with self._lock:
-            snapshot = self._snapshot()
-            state = _read_state(snapshot, attempt.assignment)
+            _, snapshot, state = self._sync_or_snapshot_state(attempt.assignment)
             if state is not None and state.attempt == attempt:
                 if state.admission_digest != admission_digest:
                     msg = (
@@ -136,6 +202,8 @@ class AssignmentJournal:
                     )
                     raise StoreIntegrityError(msg)
                 return state
+            if snapshot is None:
+                snapshot = self._snapshot()
             event = AssignmentDecision(
                 sequence=0 if state is None else state.sequence + 1,
                 action="admit",
@@ -148,10 +216,12 @@ class AssignmentJournal:
         """Fence late results without revoking an existing winner or reused source."""
         attempt = AssignmentAttempt.model_validate(attempt)
         with self._lock:
-            snapshot = self._snapshot()
-            state = _require_attempt(_read_state(snapshot, attempt.assignment), attempt)
+            _, snapshot, raw = self._sync_or_snapshot_state(attempt.assignment)
+            state = _require_attempt(raw, attempt)
             if state.cancelled:
                 return state
+            if snapshot is None:
+                snapshot = self._snapshot()
             return self._append(
                 snapshot,
                 state,
@@ -176,11 +246,19 @@ class AssignmentJournal:
         _validate_capture(receipt, captured)
         attempt = receipt.delivery.attempt
         with self._lock:
-            snapshot = self._snapshot()
-            state = _require_attempt(_read_state(snapshot, attempt.assignment), attempt)
-            _require_unique_delivery(snapshot, receipt)
+            journal_state, snapshot, raw = self._sync_or_snapshot_state(
+                attempt.assignment
+            )
+            state = _require_attempt(raw, attempt)
+            if journal_state is not None:
+                _require_delivery_unclaimed(journal_state, receipt)
+            else:
+                assert snapshot is not None
+                _require_unique_delivery(snapshot, receipt)
             if state.winner is not None:
                 return _require_receipt(state.winner, receipt)
+            if snapshot is None:
+                snapshot = self._snapshot()
             result = self._append(
                 snapshot,
                 state,
@@ -221,6 +299,214 @@ class AssignmentJournal:
             _require_unique_deliveries(snapshot, receipts)
             return MappingProxyType(winners)
 
+    def _verify_incremental(
+        self,
+        assignments: Sequence[AssignmentIdentity],
+        receipts: Sequence[SealedDelivery],
+        *,
+        resolve_touched: Callable[
+            [frozenset[str], frozenset[str], bool],
+            tuple[Sequence[AssignmentIdentity], Sequence[SealedDelivery]],
+        ]
+        | None = None,
+        use_watermark: bool = True,
+    ) -> _IncrementalJournalResult:
+        """Verify queried unit histories and delivery uniqueness incrementally."""
+        with self._lock:
+            if not (use_watermark and self._is_local_watermark()):
+                if resolve_touched is not None:
+                    extra_a, extra_r = resolve_touched(frozenset(), frozenset(), True)
+                    assignments = (*assignments, *extra_a)
+                    receipts = (*receipts, *extra_r)
+                return self._verify_cold_batch(assignments, receipts)
+
+            journal_state, touched_aids, touched_dids, full_rebuild = (
+                self._sync_incremental_journal()
+            )
+            if journal_state is None:
+                if resolve_touched is not None:
+                    extra_a, extra_r = resolve_touched(frozenset(), frozenset(), True)
+                    assignments = (*assignments, *extra_a)
+                    receipts = (*receipts, *extra_r)
+                return self._verify_cold_batch(assignments, receipts)
+
+            if resolve_touched is not None and (
+                full_rebuild or touched_aids or touched_dids
+            ):
+                extra_a, extra_r = resolve_touched(
+                    touched_aids, touched_dids, full_rebuild
+                )
+                if extra_a:
+                    assignments = (*assignments, *extra_a)
+                if extra_r:
+                    receipts = (*receipts, *extra_r)
+
+            all_assignments = tuple(
+                dict.fromkeys(
+                    (
+                        *assignments,
+                        *(receipt.delivery.attempt.assignment for receipt in receipts),
+                    )
+                )
+            )
+            owners = {item.assignment_id: item for item in all_assignments}
+            if len(owners) != len(all_assignments):
+                msg = "Distinct assignment identities have the same journal key"
+                raise StoreIntegrityError(msg)
+            states = {
+                item: _fold_assignment_state(journal_state, item)
+                for item in all_assignments
+            }
+            expected_deliveries: dict[str, SealedDelivery] = {}
+            winners: dict[SealedDelivery, WinningDelivery] = {}
+            for receipt in dict.fromkeys(receipts):
+                did = receipt.delivery.delivery_id
+                previous = expected_deliveries.setdefault(did, receipt)
+                if previous != receipt:
+                    msg = "Delivery identity is already claimed by another assignment"
+                    raise StoreIntegrityError(msg)
+                state = states[receipt.delivery.attempt.assignment]
+                if state is None or state.winner is None:
+                    msg = "Retained delivery has no durable controller winner claim"
+                    raise StoreIntegrityError(msg)
+                winners[receipt] = _require_receipt(state.winner, receipt)
+                _require_delivery_matches(journal_state, receipt)
+            return _IncrementalJournalResult(
+                states=MappingProxyType(states),
+                winners=MappingProxyType(winners),
+                touched_assignment_ids=touched_aids,
+                touched_delivery_ids=touched_dids,
+                full_rebuild=full_rebuild,
+            )
+
+    def _verify_cold_batch(
+        self,
+        assignments: Sequence[AssignmentIdentity],
+        receipts: Sequence[SealedDelivery],
+    ) -> _IncrementalJournalResult:
+        snapshot = self._snapshot()
+        all_assignments = tuple(
+            dict.fromkeys(
+                (
+                    *assignments,
+                    *(receipt.delivery.attempt.assignment for receipt in receipts),
+                )
+            )
+        )
+        states = _read_states(snapshot, all_assignments)
+        winners: dict[SealedDelivery, WinningDelivery] = {}
+        for receipt in dict.fromkeys(receipts):
+            state = states[receipt.delivery.attempt.assignment]
+            if state is None or state.winner is None:
+                msg = "Retained delivery has no durable controller winner claim"
+                raise StoreIntegrityError(msg)
+            winners[receipt] = _require_receipt(state.winner, receipt)
+        _require_unique_deliveries(snapshot, receipts)
+        return _IncrementalJournalResult(
+            states=MappingProxyType(states),
+            winners=MappingProxyType(winners),
+            touched_assignment_ids=frozenset(),
+            touched_delivery_ids=frozenset(),
+            full_rebuild=True,
+        )
+
+    def _sync_incremental_journal(
+        self,
+    ) -> tuple[_VerifiedJournalState | None, frozenset[str], frozenset[str], bool]:
+        snapshot = self._snapshot(allow_log_advance=True)
+        anchors = snapshot._local_anchors
+        if anchors is None:
+            self._verified_journal = None
+            return None, frozenset(), frozenset(), True
+
+        cached = self._verified_journal
+        if cached is not None and (
+            cached.path == self._path
+            and snapshot.table_id == cached.table_id
+            and snapshot.version >= cached.verified_version
+            and anchors.v0_stat == cached.v0_stat
+            and anchors.last_checkpoint_stat == cached.last_checkpoint_stat
+            and anchors.checkpoint_stats == cached.checkpoint_stats
+            and _stat_regular_file(
+                os.path.join(
+                    anchors.table_real,
+                    "_delta_log",
+                    f"{cached.verified_version:020d}.json",
+                )
+            )
+            == cached.version_log_stat
+        ):
+            snapshot_paths = {item.path for item in snapshot.files}
+            if snapshot.version == cached.verified_version:
+                if snapshot_paths == cached.active_paths:
+                    return cached, frozenset(), frozenset(), False
+            else:
+                added_paths = read_append_only_paths(
+                    anchors.table_real,
+                    cached.verified_version + 1,
+                    snapshot.version,
+                    existing_paths=cached.active_paths,
+                )
+                if (
+                    added_paths is not None
+                    and (cached.active_paths | set(added_paths)) == snapshot_paths
+                ):
+                    new_rows: list[dict[str, Any]] = []
+                    for _, _, frame in snapshot.iter_files(added_paths):
+                        new_rows.extend(frame.iter_rows(named=True))
+                    touched_aids: set[str] = set()
+                    touched_dids: set[str] = set()
+                    for row in new_rows:
+                        aid = row.get("assignment_id")
+                        if isinstance(aid, str):
+                            cached.raw_rows_by_assignment.setdefault(aid, []).append(
+                                row
+                            )
+                            cached.cached_states.pop(aid, None)
+                            touched_aids.add(aid)
+                        did = row.get("delivery_id")
+                        if isinstance(did, str):
+                            cached.raw_rows_by_delivery.setdefault(did, []).append(row)
+                            cached.deliveries_by_id.pop(did, None)
+                            touched_dids.add(did)
+                    cached.verified_version = snapshot.version
+                    cached.version_log_stat = anchors.version_log_stat
+                    cached.active_paths = snapshot_paths
+                    return (
+                        cached,
+                        frozenset(touched_aids),
+                        frozenset(touched_dids),
+                        False,
+                    )
+
+        self._verified_journal = None
+        raw_rows_by_assignment: dict[str, list[dict[str, Any]]] = {}
+        raw_rows_by_delivery: dict[str, list[dict[str, Any]]] = {}
+        for _, _, frame in snapshot.iter_located():
+            for row in frame.iter_rows(named=True):
+                aid = row.get("assignment_id")
+                if isinstance(aid, str):
+                    raw_rows_by_assignment.setdefault(aid, []).append(row)
+                did = row.get("delivery_id")
+                if isinstance(did, str):
+                    raw_rows_by_delivery.setdefault(did, []).append(row)
+        rebuilt = _VerifiedJournalState(
+            path=self._path,
+            table_id=snapshot.table_id,
+            v0_stat=anchors.v0_stat,
+            verified_version=snapshot.version,
+            version_log_stat=anchors.version_log_stat,
+            last_checkpoint_stat=anchors.last_checkpoint_stat,
+            checkpoint_stats=anchors.checkpoint_stats,
+            active_paths={item.path for item in snapshot.files},
+            raw_rows_by_assignment=raw_rows_by_assignment,
+            raw_rows_by_delivery=raw_rows_by_delivery,
+            cached_states={},
+            deliveries_by_id={},
+        )
+        self._verified_journal = rebuilt
+        return rebuilt, frozenset(), frozenset(), True
+
     def reuse(
         self,
         admission: AdmissionReference,
@@ -238,18 +524,30 @@ class AssignmentJournal:
         receipt = SealedDelivery.model_validate(receipt)
         verify_source(admission, receipt)
         with self._lock:
-            snapshot = self._snapshot()
-            state = _require_admission(
-                _read_state(snapshot, admission.attempt.assignment), admission
+            journal_state, snapshot, raw = self._sync_or_snapshot_state(
+                admission.attempt.assignment
             )
-            source = _read_state(snapshot, receipt.delivery.attempt.assignment)
-            if source is None or source.winner is None:
-                msg = "Reuse source has no durable controller winner claim"
-                raise StoreIntegrityError(msg)
-            _require_unique_delivery(snapshot, receipt)
+            state = _require_admission(raw, admission)
+            if journal_state is not None:
+                source = _fold_assignment_state(
+                    journal_state, receipt.delivery.attempt.assignment
+                )
+                if source is None or source.winner is None:
+                    msg = "Reuse source has no durable controller winner claim"
+                    raise StoreIntegrityError(msg)
+                _require_delivery_unclaimed(journal_state, receipt)
+            else:
+                assert snapshot is not None
+                source = _read_state(snapshot, receipt.delivery.attempt.assignment)
+                if source is None or source.winner is None:
+                    msg = "Reuse source has no durable controller winner claim"
+                    raise StoreIntegrityError(msg)
+                _require_unique_delivery(snapshot, receipt)
             _require_receipt(source.winner, receipt)
             if state.reuse is not None:
                 return _require_reuse_receipt(state.reuse, receipt)
+            if snapshot is None:
+                snapshot = self._snapshot()
             result = self._append(
                 snapshot,
                 state,
@@ -284,12 +582,13 @@ class AssignmentJournal:
             self.require_winner(receipt)
             return _require_reuse_receipt(state.reuse, receipt)
 
-    def _snapshot(self) -> DeltaSnapshot:
+    def _snapshot(self, *, allow_log_advance: bool = False) -> DeltaSnapshot:
         return DeltaSnapshot(
             self._path,
             ASSIGNMENT_DECISIONS_SCHEMA,
             fs=self._fs,
             storage_options=self._storage_options,
+            allow_log_advance=allow_log_advance,
         )
 
     def _append(
@@ -470,6 +769,65 @@ def _require_unique_deliveries(
             if _row_decision(row).winner != expected[row["delivery_id"]]:
                 msg = "Delivery identity is already claimed by another assignment"
                 raise StoreIntegrityError(msg)
+
+
+def _fold_assignment_state(
+    journal_state: _VerifiedJournalState, assignment: AssignmentIdentity
+) -> AssignmentState | None:
+    aid = assignment.assignment_id
+    cached = journal_state.cached_states.get(aid)
+    if cached is not None:
+        cached_assignment, folded = cached
+        if cached_assignment != assignment:
+            msg = "Assignment journal key disagrees with its logical unit"
+            raise StoreIntegrityError(msg)
+        return folded
+    rows = journal_state.raw_rows_by_assignment.get(aid, ())
+    events = []
+    for row in rows:
+        event = _row_decision(row)
+        if event.attempt.assignment != assignment:
+            msg = "Assignment journal key disagrees with its logical unit"
+            raise StoreIntegrityError(msg)
+        events.append(event)
+    folded_state: AssignmentState | None = None
+    for event in sorted(events, key=lambda item: item.sequence):
+        folded_state = _apply_decision(folded_state, event)
+    journal_state.cached_states[aid] = (assignment, folded_state)
+    return folded_state
+
+
+def _deliveries_for_id(
+    journal_state: _VerifiedJournalState, delivery_id: str
+) -> set[SealedDelivery]:
+    claimed = journal_state.deliveries_by_id.get(delivery_id)
+    if claimed is None:
+        parsed: set[SealedDelivery] = set()
+        for row in journal_state.raw_rows_by_delivery.get(delivery_id, ()):
+            winner = _row_decision(row).winner
+            if winner is not None:
+                parsed.add(winner)
+        claimed = parsed
+        journal_state.deliveries_by_id[delivery_id] = claimed
+    return claimed
+
+
+def _require_delivery_unclaimed(
+    journal_state: _VerifiedJournalState, receipt: SealedDelivery
+) -> None:
+    claimed = _deliveries_for_id(journal_state, receipt.delivery.delivery_id)
+    if any(item != receipt for item in claimed):
+        msg = "Delivery identity is already claimed by another assignment"
+        raise StoreIntegrityError(msg)
+
+
+def _require_delivery_matches(
+    journal_state: _VerifiedJournalState, receipt: SealedDelivery
+) -> None:
+    claimed = _deliveries_for_id(journal_state, receipt.delivery.delivery_id)
+    if claimed != {receipt}:
+        msg = "Delivery identity is already claimed by another assignment"
+        raise StoreIntegrityError(msg)
 
 
 def _validate_capture(

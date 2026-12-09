@@ -90,7 +90,7 @@ def inspect_retained_store(
                 for state in states
                 if state.winner is not None
             }
-            with committer._read_snapshot() as snapshot:
+            with committer._read_snapshot(use_watermark=False) as snapshot:
                 plans = _plans(committer, snapshot, items)
                 selected_seals.update(_curator_seals(committer, staging_root, plans))
                 _audit_tables(snapshot, items)
@@ -152,7 +152,7 @@ def _read_plan(
         retained = read_retained_plan(committer.delta_root, owner, committer.fs)
         if retained is not None:
             committer._require_plan_owner(
-                retained, retained.receipt, retained.admission
+                retained, retained.receipt, retained.admission, use_watermark=False
             )
         plan: CandidatePlan | None = retained
     elif namespace == "input-registrations":

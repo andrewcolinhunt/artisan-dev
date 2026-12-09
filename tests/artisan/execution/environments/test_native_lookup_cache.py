@@ -1,0 +1,455 @@
+"""Stat-validated lookup caching, cold-path prefiltering, and invalidation."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+import threading
+from pathlib import Path
+from unittest.mock import patch
+from zipfile import Path as ZipPath
+from zipfile import ZipFile
+
+import pytest
+
+from artisan.execution.environments import native, source_membership
+from artisan.execution.environments.native import (
+    _NATIVE_LOOKUP_CACHE,
+    _workspace,
+    lookup_native_environment,
+)
+from artisan.execution.environments.native_target import (
+    NATIVE_ACTIVATION_FILENAME,
+    publish_native_environment,
+)
+from artisan.execution.environments.source import (
+    capture_environment_source,
+    read_environment_inputs,
+)
+from artisan.execution.environments.source_membership import (
+    source_matches,
+)
+from artisan.execution.environments.source_membership import (
+    source_membership as compute_source_membership,
+)
+from artisan.orchestration.runner_api import wheel_builder_digest
+from artisan.schemas.execution.prepared_environment import (
+    NATIVE_BINDING_FILENAME,
+    DerivedWheel,
+    LocalPackageSource,
+    PreparedNativeEnvironment,
+    SourcePayload,
+)
+from artisan.schemas.operation_config.environment import Environment
+
+pytestmark = pytest.mark.skipif(
+    sys.platform != "linux", reason="Native preparation requires Linux"
+)
+
+
+def _create_package_source(
+    root: Path, *, parent_dir: Path | None = None
+) -> tuple[Path, Environment, PreparedNativeEnvironment]:
+    source_dir = (parent_dir / "pkg") if parent_dir else (root / "source")
+    source_dir.mkdir(parents=True)
+    (source_dir / "pyproject.toml").write_text(
+        '[project]\nname="probe"\nversion="0.1.0"\nrequires-python=">=3.12"\n'
+        '[build-system]\nrequires=["hatchling==1.31.0"]\nbuild-backend="hatchling.build"\n'
+        '[tool.hatch.build.targets.wheel]\npackages=["src/probe"]\n'
+        '[tool.pixi.workspace]\nname="probe"\nplatforms=["linux-64"]\n'
+        '[tool.pixi.activation]\nscripts=["activate.sh"]\n',
+        encoding="utf-8",
+    )
+    (source_dir / "activate.sh").write_text("export PROBE=1\n", encoding="utf-8")
+    (source_dir / "activate.sh").chmod(0o644)
+    sub = source_dir / "src/probe/sub"
+    sub.mkdir(parents=True)
+    (source_dir / "src/probe/__init__.py").write_text("value = 1\n", encoding="utf-8")
+    (sub / "mod.py").write_text("sub = 10\n", encoding="utf-8")
+    (sub / "ignored.txt").write_text("excluded\n", encoding="utf-8")
+    (source_dir / "pixi.lock").write_text(
+        json.dumps(
+            {
+                "version": 7,
+                "environments": {
+                    "default": {"packages": {"linux-64": [{"pypi": "./"}]}}
+                },
+                "packages": [
+                    {"pypi": "./", "name": "probe", "requires_python": ">=3.12"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    declaration = Environment.from_pixi(source_dir / "pyproject.toml")
+    inputs = read_environment_inputs(declaration, platform="linux-64")
+    scan_roots = ("src/probe",)
+    membership = compute_source_membership(source_dir, scan_roots)
+    pkg = LocalPackageSource(
+        root=".",
+        name="probe",
+        version="0.1.0",
+        files=("pyproject.toml", "src/probe/__init__.py", "src/probe/sub/mod.py"),
+        payloads=(
+            SourcePayload(path="probe/__init__.py", source="src/probe/__init__.py"),
+            SourcePayload(path="probe/sub/mod.py", source="src/probe/sub/mod.py"),
+        ),
+        scan_roots=scan_roots,
+        membership_sha256=membership,
+    )
+    captured = capture_environment_source(inputs, (pkg,))
+    cache_root = root / "cache"
+    workspace = _workspace(cache_root, captured.source, "linux-64")
+    captured.write(workspace)
+    prefix = workspace / ".pixi/envs/default"
+    (prefix / "bin").mkdir(parents=True)
+    (prefix / "bin/tool").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (prefix / "bin/tool").chmod(0o755)
+    wheel_dir = workspace / ".artisan-wheels"
+    wheel_dir.mkdir()
+    wheel_bytes = b"synthetic wheel"
+    (wheel_dir / "probe.whl").write_bytes(wheel_bytes)
+    target = PreparedNativeEnvironment(
+        source=captured.source,
+        platform="linux-64",
+        workspace=workspace,
+        prefix=prefix,
+        wheels=(
+            DerivedWheel(
+                name="probe",
+                version="0.1.0",
+                source_root=".",
+                source_digest="a" * 64,
+                builder_digest=wheel_builder_digest("linux-64"),
+                filename="probe.whl",
+                sha256=hashlib.sha256(wheel_bytes).hexdigest(),
+            ),
+        ),
+    )
+    publish_native_environment(target)
+    return source_dir, declaration, target
+
+
+def test_cold_lookup_prefilters_manifest_lock_and_deduplicates_membership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _NATIVE_LOOKUP_CACHE.clear()
+    _source_dir, declaration, target = _create_package_source(tmp_path)
+    cache_root = tmp_path / "cache"
+
+    # Seed 10 stale native-v2 directories with same name/platform but different lock/manifest.
+    for index in range(10):
+        stale_ws = cache_root / "native-v2" / f"{index:064x}"
+        stale_ws.mkdir(parents=True)
+        stale_source = target.source.model_copy(
+            update={
+                "files": tuple(
+                    item.model_copy(update={"sha256": f"{index:064x}"})
+                    if item.path == "pixi.lock"
+                    else item
+                    for item in target.source.files
+                )
+            }
+        )
+        stale_target = target.model_copy(
+            update={
+                "source": stale_source,
+                "workspace": stale_ws,
+                "prefix": stale_ws / ".pixi/envs/default",
+            }
+        )
+        (stale_ws / NATIVE_BINDING_FILENAME).write_text(stale_target.model_dump_json())
+
+    # Seed 2 extra candidates that share manifest & pixi.lock hashes (different src/ files)
+    # to test source_membership deduplication across matching candidates.
+    for tag in ("0" * 63 + "a", "0" * 63 + "b"):
+        alt_ws = cache_root / "native-v2" / tag
+        alt_ws.mkdir(parents=True)
+        alt_source = target.source.model_copy(
+            update={
+                "files": tuple(
+                    item.model_copy(update={"sha256": "f" * 64})
+                    if item.path == "src/probe/__init__.py"
+                    else item
+                    for item in target.source.files
+                )
+            }
+        )
+        alt_target = target.model_copy(
+            update={
+                "source": alt_source,
+                "workspace": alt_ws,
+                "prefix": alt_ws / ".pixi/envs/default",
+            }
+        )
+        (alt_ws / NATIVE_BINDING_FILENAME).write_text(alt_target.model_dump_json())
+
+    match_calls = 0
+    membership_calls = 0
+    original_matches = native.source_matches
+    original_membership = source_membership.source_membership
+
+    def spy_matches(*args: object, **kwargs: object) -> bool:
+        nonlocal match_calls
+        match_calls += 1
+        return original_matches(*args, **kwargs)  # type: ignore[arg-type]
+
+    def spy_membership(root_arg: Path, scan_roots: tuple[str, ...]) -> str:
+        nonlocal membership_calls
+        membership_calls += 1
+        return original_membership(root_arg, scan_roots)
+
+    monkeypatch.setattr(native, "source_matches", spy_matches)
+    monkeypatch.setattr(source_membership, "source_membership", spy_membership)
+
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
+    # Only the 2 hash-matched mismatches + 1 real target reached source_matches (0 of 10 stale).
+    assert match_calls <= 3
+    # source_membership ran at most once across all candidates in the lookup!
+    assert membership_calls == 1
+
+    # Second call hits _NATIVE_LOOKUP_CACHE with zero read_environment_inputs/source_matches.
+    monkeypatch.setattr(
+        native,
+        "read_environment_inputs",
+        lambda *_a, **_kw: pytest.fail("Warm hit re-parsed manifest/lock"),
+    )
+    monkeypatch.setattr(
+        native,
+        "source_matches",
+        lambda *_a, **_kw: pytest.fail("Warm hit re-ran source_matches"),
+    )
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
+
+
+def test_lookup_cache_invalidates_on_every_source_mutation_and_preserves_pycache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _NATIVE_LOOKUP_CACHE.clear()
+    parent_dir = tmp_path / "workspace"
+    parent_dir.mkdir()
+    source_dir, declaration, target = _create_package_source(
+        tmp_path, parent_dir=parent_dir
+    )
+    cache_root = tmp_path / "cache"
+
+    # Warm the cache.
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
+
+    # 1. Creating __pycache__ misses once cleanly, then subsequent .pyc creation hits.
+    pycache = source_dir / "src/probe/__pycache__"
+    pycache.mkdir()
+    (pycache / "a.pyc").write_bytes(b"pyc-a")
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
+    (pycache / "b.pyc").write_bytes(b"pyc-b")
+    with patch.object(
+        native,
+        "read_environment_inputs",
+        side_effect=AssertionError("pyc inside existing __pycache__ missed cache"),
+    ):
+        assert lookup_native_environment(declaration, cache_root=cache_root) == target
+
+    # 2. Same-tick same-size edit to nested source file.
+    mod = source_dir / "src/probe/sub/mod.py"
+    orig_mod = mod.read_bytes()
+    mod.write_bytes(b"sub = 99\n")
+    assert len(mod.read_bytes()) == len(orig_mod)
+    with pytest.raises(ValueError, match="prepare explicitly"):
+        lookup_native_environment(declaration, cache_root=cache_root)
+    mod.write_bytes(orig_mod)
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
+
+    # 3. Adding and deleting an excluded file in a nested subdirectory.
+    added_ignored = source_dir / "src/probe/sub/ignored-added.txt"
+    added_ignored.write_text("new excluded", encoding="utf-8")
+    with pytest.raises(ValueError, match="prepare explicitly"):
+        lookup_native_environment(declaration, cache_root=cache_root)
+    added_ignored.unlink()
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
+
+    # 4. Same-tick unlink + symlink replacement of excluded file in nested subdir.
+    ignored = source_dir / "src/probe/sub/ignored.txt"
+    ignored_bytes = ignored.read_bytes()
+    ignored.unlink()
+    ignored.symlink_to(mod)
+    with pytest.raises(ValueError, match="prepare explicitly"):
+        lookup_native_environment(declaration, cache_root=cache_root)
+    ignored.unlink()
+    ignored.write_bytes(ignored_bytes)
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
+
+    # 5. Executable permission change (chmod) on activate.sh.
+    act = source_dir / "activate.sh"
+    act.chmod(0o755)
+    with pytest.raises(ValueError, match="prepare explicitly"):
+        lookup_native_environment(declaration, cache_root=cache_root)
+    act.chmod(0o644)
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
+
+    # 6. Same-tick same-size edit to pyproject.toml and pixi.lock.
+    manifest = source_dir / "pyproject.toml"
+    orig_manifest = manifest.read_bytes()
+    manifest.write_bytes(orig_manifest.replace(b'name="probe"', b'name="other"'))
+    with pytest.raises(ValueError, match="prepare explicitly"):
+        lookup_native_environment(declaration, cache_root=cache_root)
+    manifest.write_bytes(orig_manifest)
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
+
+    lockfile = source_dir / "pixi.lock"
+    orig_lock = lockfile.read_bytes()
+    lockfile.write_bytes(orig_lock.replace(b"probe", b"other"))
+    with pytest.raises(ValueError, match="prepare explicitly"):
+        lookup_native_environment(declaration, cache_root=cache_root)
+    lockfile.write_bytes(orig_lock)
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
+
+    # 7. Parent .gitignore/.hgignore creation outside package root.
+    for ignore_name in (".gitignore", ".hgignore"):
+        parent_ignore = parent_dir / ignore_name
+        parent_ignore.write_text("*.tmp\n", encoding="utf-8")
+        try:
+            with pytest.raises(ValueError, match="prepare explicitly"):
+                lookup_native_environment(declaration, cache_root=cache_root)
+        finally:
+            parent_ignore.unlink()
+        assert lookup_native_environment(declaration, cache_root=cache_root) == target
+
+    # 8. Symlink on declaration.manifest or declaration.manifest.parent must never bypass source.py:111-116.
+    manifest_bytes = manifest.read_bytes()
+    decoy_manifest = tmp_path / "decoy-pyproject.toml"
+    decoy_manifest.write_bytes(manifest_bytes)
+    manifest.unlink()
+    manifest.symlink_to(decoy_manifest)
+    with pytest.raises(ValueError, match="symbolic links"):
+        lookup_native_environment(declaration, cache_root=cache_root)
+    manifest.unlink()
+    manifest.write_bytes(manifest_bytes)
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
+
+    real_source = tmp_path / "real-source-moved"
+    source_dir.rename(real_source)
+    source_dir.symlink_to(real_source)
+    with pytest.raises(ValueError, match="resolved and free of symbolic links"):
+        lookup_native_environment(declaration, cache_root=cache_root)
+    source_dir.unlink()
+    real_source.rename(source_dir)
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
+
+    # 9. Workspace binding / activation / prefix mutations.
+    activation_sidecar = target.workspace / NATIVE_ACTIVATION_FILENAME
+    decoy_act = tmp_path / "decoy-act.json"
+    decoy_act.write_text("{}", encoding="utf-8")
+    activation_sidecar.symlink_to(decoy_act)
+    # Cache misses cleanly (lookup_native_environment still returns target; PreparedCommandEnvironment rejects symlink).
+    with patch.object(
+        native,
+        "read_environment_inputs",
+        wraps=read_environment_inputs,
+    ) as spy_read:
+        assert lookup_native_environment(declaration, cache_root=cache_root) == target
+        assert spy_read.call_count == 1
+    activation_sidecar.unlink()
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
+
+    moved_prefix = tmp_path / "moved-prefix"
+    target.prefix.rename(moved_prefix)
+    with pytest.raises(ValueError, match="unavailable|prepare explicitly"):
+        lookup_native_environment(declaration, cache_root=cache_root)
+    moved_prefix.rename(target.prefix)
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
+
+    # 10. _wheel_builder BACKEND_SCRIPT / HATCH_VERSION changes invalidate immediately.
+    custom_backend = tmp_path / "custom_backend.py"
+    custom_backend.write_text("# changed\n", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "artisan.execution.environments._wheel_builder.BACKEND_SCRIPT",
+            custom_backend,
+        )
+        with pytest.raises(ValueError, match="prepare explicitly"):
+            lookup_native_environment(declaration, cache_root=cache_root)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "artisan.execution.environments._wheel_builder.HATCH_VERSION", "9.9.9"
+        )
+        with pytest.raises(ValueError, match="prepare explicitly"):
+            lookup_native_environment(declaration, cache_root=cache_root)
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
+
+
+def test_lookup_bypasses_cache_for_traversable_resources(tmp_path: Path) -> None:
+    _NATIVE_LOOKUP_CACHE.clear()
+    src = tmp_path / "zip-src"
+    src.mkdir()
+    (src / "pixi.toml").write_text(
+        '[workspace]\nname="zip-ex"\nplatforms=["linux-64"]\n', encoding="utf-8"
+    )
+    (src / "pixi.lock").write_text(
+        json.dumps(
+            {
+                "version": 7,
+                "environments": {"default": {"packages": {"linux-64": []}}},
+                "packages": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    declaration = Environment.from_pixi(src / "pixi.toml")
+    inputs = read_environment_inputs(declaration, platform="linux-64")
+    captured = capture_environment_source(inputs)
+    cache_root = tmp_path / "cache"
+    ws = _workspace(cache_root, captured.source, "linux-64")
+    captured.write(ws)
+    prefix = ws / ".pixi/envs/default"
+    prefix.mkdir(parents=True)
+    target = PreparedNativeEnvironment(
+        source=captured.source, platform="linux-64", workspace=ws, prefix=prefix
+    )
+    publish_native_environment(target)
+
+    archive = tmp_path / "pkg.zip"
+    with ZipFile(archive, "w") as zf:
+        for fname in ("pixi.toml", "pixi.lock"):
+            zf.write(src / fname, f"bundle/{fname}")
+    with ZipFile(archive) as zf:
+        zip_decl = Environment.from_pixi(ZipPath(zf, "bundle/pixi.toml"))
+        assert lookup_native_environment(zip_decl, cache_root=cache_root) == target
+    assert len(_NATIVE_LOOKUP_CACHE) == 0
+
+
+def test_lookup_cache_is_bounded_and_thread_safe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _NATIVE_LOOKUP_CACHE.clear()
+    monkeypatch.setattr(native, "_MAX_LOOKUP_CACHE", 4)
+    targets = []
+    for idx in range(6):
+        _, decl, target = _create_package_source(tmp_path / f"case-{idx}")
+        targets.append((decl, target, tmp_path / f"case-{idx}/cache"))
+        assert (
+            lookup_native_environment(decl, cache_root=tmp_path / f"case-{idx}/cache")
+            == target
+        )
+    assert len(_NATIVE_LOOKUP_CACHE) == 4
+
+    # Concurrent multi-threaded lookups on the retained entries must succeed cleanly.
+    errors: list[BaseException] = []
+    decl, target, cache_root = targets[-1]
+
+    def worker() -> None:
+        try:
+            for _ in range(25):
+                assert lookup_native_environment(decl, cache_root=cache_root) == target
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors
+    assert source_matches is not None
+    assert os.path.isdir(target.prefix)

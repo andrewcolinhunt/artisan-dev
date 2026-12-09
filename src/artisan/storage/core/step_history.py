@@ -22,7 +22,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
     validate_step_transition,
 )
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.storage.core.committed_scan import StepTerminalRows, filter_committed_rows
+from artisan.storage.core.committed_scan import StepTerminalRows
 from artisan.storage.core.curator_result import (
     dynamic_output_roles,
     validate_dynamic_result,
@@ -60,8 +60,8 @@ def find_step_attempt(
     read: RetainedReadSnapshot, step_run_id: str
 ) -> StepAttemptHistory | None:
     """Read one exact attempt if present, retaining its staged physical rows."""
-    rows = _read_physical_rows(read, step_run_id=step_run_id)
-    _verify_completed_terminals(read, step_run_id=step_run_id)
+    rows, owner_rows = _read_physical_rows_and_owner(read, step_run_id=step_run_id)
+    _verify_completed_terminals(read, step_run_id=step_run_id, rows=owner_rows)
     if rows.is_empty():
         return None
     return StepAttemptHistory(rows, _decode_live_attempt(rows, read))
@@ -137,21 +137,59 @@ def latest_steps_by_position(states: list[StepState]) -> list[StepState]:
 def _read_physical_rows(
     read: RetainedReadSnapshot, *, step_run_id: str | None = None
 ) -> pl.DataFrame:
+    rows, _ = _read_physical_rows_and_owner(read, step_run_id=step_run_id)
+    return rows
+
+
+def _read_physical_rows_and_owner(
+    read: RetainedReadSnapshot, *, step_run_id: str | None = None
+) -> tuple[pl.DataFrame, pl.DataFrame | None]:
     try:
         physical = read.snapshot(TablePath.STEPS.value)
     except TableNotFoundError:
-        return pl.DataFrame(schema=get_physical_schema(TablePath.STEPS))
+        empty = pl.DataFrame(schema=get_physical_schema(TablePath.STEPS))
+        return empty, empty if step_run_id is not None else None
+    if read._use_watermark:
+        synced = read.committer._sync_steps_rows(physical, _validate_physical_rows)
+        if synced is not None:
+            by_step, by_owner = synced
+            if step_run_id is None:
+                frames = [frame for group in by_step.values() for frame in group]
+                full = (
+                    pl.concat(frames)
+                    if frames
+                    else pl.DataFrame(schema=physical.schema)
+                )
+                return full, full
+            step_frames = list(by_step.get(step_run_id, ()))
+            owner_only = list(by_owner.get(f"step_result:{step_run_id}", ()))
+            rows = (
+                pl.concat(step_frames)
+                if step_frames
+                else pl.DataFrame(schema=physical.schema)
+            )
+            if not owner_only or [id(f) for f in owner_only] == [
+                id(f) for f in step_frames
+            ]:
+                return rows, rows
+            # Combine step rows and any foreign-step_run_id rows claiming this owner.
+            combined = list({id(f): f for f in (*step_frames, *owner_only)}.values())
+            all_owner = combined[0] if len(combined) == 1 else pl.concat(combined)
+            return rows, all_owner
     frames = []
     for frame in physical.iter_frames():
         _validate_physical_rows(frame)
-        selected = (
-            frame
-            if step_run_id is None
-            else frame.filter(pl.col("step_run_id") == step_run_id)
-        )
-        if not selected.is_empty():
-            frames.append(selected)
-    return pl.concat(frames) if frames else pl.DataFrame(schema=physical.schema)
+        if step_run_id is None:
+            if not frame.is_empty():
+                frames.append(frame)
+            continue
+        sids = frame["step_run_id"].to_list()
+        if step_run_id not in sids:
+            continue
+        indices = [i for i, value in enumerate(sids) if value == step_run_id]
+        frames.append(frame[indices])
+    result = pl.concat(frames) if frames else pl.DataFrame(schema=physical.schema)
+    return result, None
 
 
 def _decode_live_attempt(
@@ -165,11 +203,23 @@ def _decode_live_attempt(
     if [row["state_sequence"] for row in physical] != list(range(len(physical))):
         msg = f"Step attempt {attempt} has a sequence gap"
         raise PersistenceIntegrityError(msg)
-    authoritative = filter_committed_rows(rows, TablePath.STEPS.value, read.controls)
-    if authoritative.is_empty():
+    complete_ids = _complete_control_ids(read.controls)
+    snapshots = [
+        row
+        for row in physical
+        if (
+            row["logical_commit_id"] is None
+            and row["status"]
+            in {"pending", "running", "failed", "cancelled", "skipped"}
+        )
+        or (
+            row["logical_commit_id"] == f"step_result:{row['step_run_id']}"
+            and row["logical_commit_id"] in complete_ids
+        )
+    ]
+    if not snapshots:
         msg = f"Step attempt {attempt} has no authoritative state"
         raise PersistenceIntegrityError(msg)
-    snapshots = _ordered_rows(authoritative)
     state = decode_step_history(snapshots)
     if dynamic_output_roles(state.compute_options_json) and state.status in {
         StepStatus.SUCCEEDED,
@@ -187,14 +237,33 @@ def _decode_live_attempt(
     return state
 
 
+def _complete_control_ids(controls: pl.DataFrame) -> frozenset[str]:
+    if controls.is_empty():
+        return frozenset()
+    return frozenset(
+        cid
+        for cid, state in zip(
+            controls["logical_commit_id"].to_list(),
+            controls["state"].to_list(),
+            strict=True,
+        )
+        if state == "complete"
+    )
+
+
 def _ordered_rows(rows: pl.DataFrame) -> list[dict[str, Any]]:
-    unique = rows.unique(maintain_order=True).sort("state_sequence")
-    sequences = unique["state_sequence"]
-    if sequences.n_unique() != unique.height:
-        duplicate = sequences.filter(sequences.is_duplicated())[0]
-        msg = f"Step attempt {rows['step_run_id'][0]} has conflicting snapshots at sequence {duplicate}"
-        raise PersistenceIntegrityError(msg)
-    return unique.to_dicts()
+    if rows.height <= 1:
+        return rows.to_dicts()
+    by_seq: dict[int, list[dict[str, Any]]] = {}
+    for row in rows.iter_rows(named=True):
+        seq = row["state_sequence"]
+        existing = by_seq.setdefault(seq, [])
+        if row not in existing:
+            if existing:
+                msg = f"Step attempt {rows['step_run_id'][0]} has conflicting snapshots at sequence {seq}"
+                raise PersistenceIntegrityError(msg)
+            existing.append(row)
+    return [by_seq[seq][0] for seq in sorted(by_seq)]
 
 
 def decode_step_history(rows: list[dict[str, Any]]) -> StepState:
@@ -221,13 +290,22 @@ def _verify_completed_terminals(
     from artisan.storage.io.step_result_plan import StepResultPlan
 
     controls = read.controls
-    if step_run_id is not None:
-        controls = controls.filter(
-            pl.col("logical_commit_id") == f"step_result:{step_run_id}"
-        )
-    owners = controls.filter(
-        (pl.col("commit_kind") == "step_result") & (pl.col("state") == "complete")
-    )["logical_commit_id"]
+    if controls.is_empty():
+        owners: list[str] = []
+    else:
+        target = None if step_run_id is None else f"step_result:{step_run_id}"
+        owners = [
+            lid
+            for lid, kind, state in zip(
+                controls["logical_commit_id"].to_list(),
+                controls["commit_kind"].to_list(),
+                controls["state"].to_list(),
+                strict=True,
+            )
+            if kind == "step_result"
+            and state == "complete"
+            and (target is None or lid == target)
+        ]
     plans = [read.completed_control_plan(owner) for owner in owners]
     read_terminal_row = (
         StepTerminalRows(rows, plans).effect_row if rows is not None and plans else None
@@ -247,8 +325,14 @@ def _verify_completed_terminals(
             continue
         if isinstance(plan, (CuratorCommitPlan, CuratorReusePlan)):
             read_curator_source_metadata(
-                read, plan, terminal, read_terminal_row=read_terminal_row
+                read,
+                plan,
+                terminal,
+                read_terminal_row=read_terminal_row if step_run_id is None else None,
             )
+
+
+_VALID_STEP_STATUSES = frozenset(status.value for status in StepStatus)
 
 
 def _validate_physical_rows(rows: pl.DataFrame) -> None:
@@ -259,15 +343,17 @@ def _validate_physical_rows(rows: pl.DataFrame) -> None:
     if "state_sequence" not in rows.columns or rows["state_sequence"].null_count():
         msg = "Steps table contains lifecycle rows without state_sequence"
         raise PersistenceIntegrityError(msg)
-    if not rows.filter(pl.col("status") == "completed").is_empty():
+    statuses = set(rows["status"].to_list())
+    if "completed" in statuses:
         msg = "Steps table contains unsupported legacy status 'completed'"
         raise PersistenceIntegrityError(msg)
-    try:
-        for value in rows["status"].unique().to_list():
-            StepStatus(value)
-    except (TypeError, ValueError) as exc:
-        msg = f"Steps table contains an unknown lifecycle status: {exc}"
-        raise PersistenceIntegrityError(msg) from exc
+    for value in statuses:
+        if value not in _VALID_STEP_STATUSES:
+            try:
+                StepStatus(value)
+            except (TypeError, ValueError) as exc:
+                msg = f"Steps table contains an unknown lifecycle status: {exc}"
+                raise PersistenceIntegrityError(msg) from exc
 
 
 def decode_step_state(row: dict[str, Any]) -> StepState:

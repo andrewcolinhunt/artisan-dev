@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 from collections import defaultdict
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
@@ -20,7 +21,12 @@ from artisan.storage.core.table_schemas import (
 from artisan.storage.io.bounded_evidence import DiskTable
 from artisan.storage.io.bounded_io import write_parquet_rows
 from artisan.storage.io.commit_contract import LogicalEffect, TableEffect
-from artisan.storage.io.delta_files import DeltaSnapshot
+from artisan.storage.io.delta_files import (
+    DeltaSnapshot,
+    StatStamp,
+    _relative_path,
+    _stat_regular_file,
+)
 from artisan.storage.io.plan_evidence import canonical_table_plan_key
 
 
@@ -187,7 +193,12 @@ class StepTerminalRows:
         }
         keys = get_natural_key(path)
         for position, (step_run_id, sequence, owner) in enumerate(
-            rows.select(*keys, "logical_commit_id").iter_rows()
+            zip(
+                rows[keys[0]].to_list(),
+                rows[keys[1]].to_list(),
+                rows["logical_commit_id"].to_list(),
+                strict=True,
+            )
         ):
             key = step_run_id, sequence
             if key in expected_keys:
@@ -221,10 +232,10 @@ class StepTerminalRows:
             msg = f"Complete commit {plan.logical_commit_id} is missing {path} rows"
             raise StoreIntegrityError(msg)
         selected = self._rows.slice(position, 1)
+        ownerless = selected.clone()
+        ownerless.drop_in_place("logical_commit_id")
         if (
-            canonical_table_plan_key(
-                plan.logical_commit_id, path, selected.drop("logical_commit_id")
-            )
+            canonical_table_plan_key(plan.logical_commit_id, path, ownerless)
             != table.table_plan_key
         ):
             msg = (
@@ -243,6 +254,223 @@ class EffectKeys:
     satisfied: set[tuple[Any, ...]]
 
 
+@dataclass(frozen=True)
+class _IndexedTableFile:
+    rel_path: str
+    stat: StatStamp
+    by_owner: dict[str, tuple[tuple[int, tuple[Any, ...], int | None], ...]]
+    by_key: dict[tuple[Any, ...], tuple[tuple[int, str | None], ...]]
+
+
+class TableKeyIndex:
+    """Stat-validated per-file natural-key/owner index for incremental proof verification."""
+
+    def __init__(self, table_path: str) -> None:
+        self.table_path = table_path
+        self._lock = threading.RLock()
+        self._table_id: str | None = None
+        self._natural_key: tuple[str, ...] = ()
+        self._owner_column: str = ""
+        self._has_origin: bool = False
+        self._files: dict[str, _IndexedTableFile] = {}
+        self._by_owner: dict[
+            str, list[tuple[str, int, tuple[Any, ...], int | None]]
+        ] = defaultdict(list)
+        self._by_key: dict[tuple[Any, ...], list[tuple[str, int, str | None]]] = (
+            defaultdict(list)
+        )
+
+    def _reset(self) -> None:
+        self._table_id = None
+        self._files.clear()
+        self._by_owner.clear()
+        self._by_key.clear()
+
+    def _rebuild_aggregates(self) -> None:
+        self._by_owner.clear()
+        self._by_key.clear()
+        for entry in self._files.values():
+            for owner, vals in entry.by_owner.items():
+                bucket = self._by_owner[owner]
+                for pos, key, origin in vals:
+                    bucket.append((entry.rel_path, pos, key, origin))
+            for key, kvals in entry.by_key.items():
+                kbucket = self._by_key[key]
+                for pos, key_owner in kvals:
+                    kbucket.append((entry.rel_path, pos, key_owner))
+
+    def _sync_unlocked(
+        self,
+        snapshot: DeltaSnapshot,
+        natural_key: tuple[str, ...],
+        owner_column: str,
+    ) -> bool:
+        anchors = snapshot._local_anchors
+        if anchors is None:
+            return False
+        has_origin = "origin_step_number" in snapshot.schema
+        if (
+            self._table_id != snapshot.table_id
+            or self._natural_key != natural_key
+            or self._owner_column != owner_column
+            or self._has_origin != has_origin
+        ):
+            self._reset()
+            self._table_id = snapshot.table_id
+            self._natural_key = natural_key
+            self._owner_column = owner_column
+            self._has_origin = has_origin
+
+        if not snapshot.files:
+            if self._files:
+                self._files.clear()
+                self._by_owner.clear()
+                self._by_key.clear()
+            return True
+
+        snapshot_paths = {item.path for item in snapshot.files}
+        dirty = [path for path in self._files if path not in snapshot_paths]
+        current_stats: dict[str, StatStamp] = {}
+        for item in snapshot.files:
+            full = os.path.join(
+                anchors.table_real, *_relative_path(item.path).split("/")
+            )
+            st = _stat_regular_file(full)
+            if st is None:
+                return False
+            current_stats[item.path] = st
+            existing = self._files.get(item.path)
+            if existing is not None and existing.stat != st:
+                dirty.append(item.path)
+
+        if dirty:
+            for path in dirty:
+                self._files.pop(path, None)
+            self._rebuild_aggregates()
+
+        missing_paths = [
+            item.path for item in snapshot.files if item.path not in self._files
+        ]
+        if missing_paths:
+            columns = list(dict.fromkeys([*natural_key, owner_column]))
+            if has_origin:
+                columns.append("origin_step_number")
+            staged_owner: dict[
+                str, dict[str, list[tuple[int, tuple[Any, ...], int | None]]]
+            ] = {path: defaultdict(list) for path in missing_paths}
+            staged_key: dict[
+                str, dict[tuple[Any, ...], list[tuple[int, str | None]]]
+            ] = {path: defaultdict(list) for path in missing_paths}
+            for path, positions, frame in snapshot.iter_files(
+                missing_paths, columns=columns
+            ):
+                p_owner = staged_owner[path]
+                p_key = staged_key[path]
+                for position, row in zip(
+                    positions, frame.iter_rows(named=True), strict=True
+                ):
+                    key = tuple(row[col] for col in natural_key)
+                    owner = row[owner_column]
+                    origin = row["origin_step_number"] if has_origin else None
+                    if owner is not None:
+                        p_owner[owner].append((position, key, origin))
+                    p_key[key].append((position, owner))
+            for path in missing_paths:
+                entry = _IndexedTableFile(
+                    rel_path=path,
+                    stat=current_stats[path],
+                    by_owner={k: tuple(v) for k, v in staged_owner[path].items()},
+                    by_key={k: tuple(v) for k, v in staged_key[path].items()},
+                )
+                self._files[path] = entry
+                for owner, vals in entry.by_owner.items():
+                    bucket = self._by_owner[owner]
+                    for pos, key, origin in vals:
+                        bucket.append((path, pos, key, origin))
+                for key, kvals in entry.by_key.items():
+                    kbucket = self._by_key[key]
+                    for pos, owner in kvals:
+                        kbucket.append((path, pos, owner))
+        return True
+
+    def owner_positions(
+        self, snapshot: DeltaSnapshot, table_path: str, owner: str
+    ) -> dict[str, set[int]] | None:
+        if table_path == TablePath.CACHE_REUSE.value:
+            return None
+        with self._lock:
+            if not self._sync_unlocked(
+                snapshot, get_natural_key(table_path), "logical_commit_id"
+            ):
+                return None
+            locs: dict[str, set[int]] = {}
+            for path, pos, _, _ in self._by_owner.get(owner, ()):
+                locs.setdefault(path, set()).add(pos)
+            return locs
+
+    def owns_any(
+        self, snapshot: DeltaSnapshot, plan: LogicalEffect, table_path: str
+    ) -> bool | None:
+        if (
+            table_path == TablePath.CACHE_REUSE.value
+            and plan.commit_kind != "step_result"
+        ):
+            return False
+        cache = table_path == TablePath.CACHE_REUSE.value
+        owner_column = "current_step_run_id" if cache else "logical_commit_id"
+        plan_owner = plan.step_run_id if cache else plan.logical_commit_id
+        with self._lock:
+            if not self._sync_unlocked(
+                snapshot, get_natural_key(table_path), owner_column
+            ):
+                return None
+            return bool(self._by_owner.get(plan_owner))
+
+    def scan(
+        self,
+        snapshot: DeltaSnapshot,
+        plan: LogicalEffect,
+        table: TableEffect,
+        controls: pl.DataFrame,
+    ) -> EffectKeys | None:
+        cache = table.table_path == TablePath.CACHE_REUSE.value
+        owner_column = "current_step_run_id" if cache else "logical_commit_id"
+        plan_owner = plan.step_run_id if cache else plan.logical_commit_id
+        wanted = set(table.row_keys)
+        complete = set(_complete_ids(controls))
+        global_artifacts = is_global_artifact_table(table.table_path)
+        with self._lock:
+            if not self._sync_unlocked(snapshot, table.natural_key, owner_column):
+                return None
+            for _, _, key, origin in self._by_owner.get(plan_owner, ()):
+                if key not in wanted:
+                    msg = f"Commit {plan.logical_commit_id} owns unplanned {table.table_path} rows"
+                    raise StoreIntegrityError(msg)
+                if self._has_origin and origin != plan.expected_origin(
+                    table.table_path, key
+                ):
+                    msg = f"Artifact origin disagrees with owning commit {plan.logical_commit_id}"
+                    raise StoreIntegrityError(msg)
+            result = EffectKeys({}, {}, set())
+            for key in wanted:
+                for path, position, owner in self._by_key.get(key, ()):
+                    owned = owner == plan_owner
+                    _require_key_owner(
+                        owner,
+                        table.table_path,
+                        owned=owned,
+                        global_artifacts=global_artifacts,
+                    )
+                    result.matched.setdefault(path, set()).add(position)
+                    if owned or (global_artifacts and owner in complete):
+                        if key in result.satisfied:
+                            msg = f"Duplicate natural key in table {table.table_path!r}"
+                            raise StoreIntegrityError(msg)
+                        result.satisfied.add(key)
+                        result.eligible.setdefault(path, set()).add(position)
+            return result
+
+
 def scan_plan_keys(
     plan: LogicalEffect,
     table: TableEffect,
@@ -250,6 +478,11 @@ def scan_plan_keys(
     controls: pl.DataFrame,
 ) -> EffectKeys:
     """Check owners and complete membership before reading matching payloads."""
+    index = getattr(snapshot, "_key_index", None)
+    if isinstance(index, TableKeyIndex):
+        indexed = index.scan(snapshot, plan, table, controls)
+        if indexed is not None:
+            return indexed
     wanted = set(table.row_keys)
     complete = set(_complete_ids(controls))
     cache = table.table_path == TablePath.CACHE_REUSE.value
@@ -338,6 +571,14 @@ def verify_snapshot_effect(
     """Verify a complete effect through projected keys and a bounded disk spool."""
     table = plan.table(table_path)
     if table is None:
+        index = getattr(snapshot, "_key_index", None)
+        if isinstance(index, TableKeyIndex):
+            owns = index.owns_any(snapshot, plan, table_path)
+            if owns is not None:
+                if owns:
+                    msg = f"Complete commit {plan.logical_commit_id} has unplanned {table_path} rows"
+                    raise StoreIntegrityError(msg)
+                return
         owner = (
             "current_step_run_id"
             if table_path == TablePath.CACHE_REUSE.value
@@ -393,7 +634,17 @@ def verify_snapshot_effect(
 
 
 def _complete_ids(controls: pl.DataFrame) -> list[str]:
-    return controls.filter(pl.col("state") == "complete")["logical_commit_id"].to_list()
+    if controls.is_empty():
+        return []
+    return [
+        cid
+        for cid, state in zip(
+            controls["logical_commit_id"].to_list(),
+            controls["state"].to_list(),
+            strict=True,
+        )
+        if state == "complete"
+    ]
 
 
 def _require_known_owners(
