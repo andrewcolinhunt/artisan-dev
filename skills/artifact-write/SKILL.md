@@ -7,7 +7,21 @@ description: Write, scaffold, or review a custom Artisan artifact type, includin
 
 Preserve the requested domain package and representation. First check whether
 an existing artifact type fits; a new file extension alone does not require a
-new type.
+new type:
+
+- Use **`MetricArtifact`** for lightweight scalar metrics and small JSON
+  scorebags (`dict[str, Any]`).
+- Use **`ArrayArtifact`** (via `ArrayArtifact.draft_dense(...)` or
+  `ArrayArtifact.draft_sparse(...)` and `ArrayAxis`) for typed dense or sparse
+  n-body arrays aligned with entity axes, native `null` vs. `NaN`, ordered
+  categories (`Enum`), or optional upstream `subject_id` bindings. Keep only
+  compact per-element descriptors in `ArrayAxis.coords`, and emit separate
+  `ArrayArtifact`s rather than packing large arrays into `coords`.
+- Define a **custom `Artifact`** — or subclass `ArrayArtifact` with its own
+  `ArtifactTypeDef` (`required_references = staticmethod(resolve_array_references)`
+  or stricter domain policy) when an array representation needs a dedicated
+  Delta table and type key — when the domain semantics need specialized
+  structure, validation, or independent persistence.
 
 ## Find the current contract
 
@@ -19,8 +33,9 @@ working directory:
 - [Artifact base](../../src/artisan/schemas/artifact/base.py) and
   [registry](../../src/artisan/schemas/artifact/registry.py): read before authoring.
 - [CSVArtifact](../../src/artisan/schemas/artifact/csv.py): embedded CSV bytes,
-  derived descriptors, and structured column encoding. Inspect the nearest
-  existing model for other representations.
+  derived descriptors, and structured column encoding. Inspect
+  [ArrayArtifact](../../src/artisan/schemas/artifact/array.py) when subclassing
+  or modeling typed arrays, or the nearest existing model for other representations.
 - [Identity and hydration](../../docs/concepts/artifacts-and-content-addressing.md):
   read when separating semantic content, descriptors, and locations.
 

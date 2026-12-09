@@ -24,6 +24,9 @@ class TestBuiltinTypes:
     def test_config_is_string(self) -> None:
         assert ArtifactTypes.CONFIG == "config"
 
+    def test_array_is_string(self) -> None:
+        assert ArtifactTypes.ARRAY == "array"
+
     def test_string_equality_both_directions(self) -> None:
         assert ArtifactTypes.CSV == "csv"
         assert "csv" == ArtifactTypes.CSV  # noqa: SIM300
@@ -37,6 +40,7 @@ class TestMembership:
         assert "metric" in ArtifactTypes
         assert "file_ref" in ArtifactTypes
         assert "config" in ArtifactTypes
+        assert "array" in ArtifactTypes
 
     def test_not_contains_unknown(self) -> None:
         assert "nonexistent" not in ArtifactTypes
@@ -54,6 +58,7 @@ class TestIteration:
         assert "metric" in keys
         assert "file_ref" in keys
         assert "config" in keys
+        assert "array" in keys
 
 
 class TestAll:
@@ -61,7 +66,7 @@ class TestAll:
 
     def test_all_contains_builtins(self) -> None:
         result = ArtifactTypes.all()
-        assert set(result) >= {"csv", "metric", "file_ref", "config"}
+        assert set(result) >= {"csv", "metric", "file_ref", "config", "array"}
 
 
 class TestIsRegistered:

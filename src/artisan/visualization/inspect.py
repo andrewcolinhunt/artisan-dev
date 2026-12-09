@@ -9,6 +9,7 @@ Usage::
     inspect_step(delta_root, 0)           # one row per artifact at step 0
     inspect_metrics(delta_root, 2)        # parsed metric values at step 2
     inspect_csv(delta_root, name="d0")   # actual CSV content of a CSVArtifact
+    inspect_arrays(delta_root, 2)         # array metadata without loading payloads
 """
 
 from __future__ import annotations
@@ -22,7 +23,9 @@ from fsspec import AbstractFileSystem
 from pydantic import BaseModel
 
 from artisan.errors import StoreIntegrityError
+from artisan.schemas.artifact.array import ArrayArtifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
+from artisan.schemas.artifact.types import ArtifactTypes
 from artisan.schemas.enums import TablePath
 from artisan.utils.dicts import flatten_dict
 from artisan.utils.log_paths import worker_log_path
@@ -523,7 +526,15 @@ def inspect_step(
         )
         for kind in sorted(set(membership["artifact_type"])):
             ids = set(membership.filter(pl.col("artifact_type") == kind)["artifact_id"])
-            rows = registered_rows(snapshot, ArtifactTypeDef.get_table_path(kind), ids)
+            model = ArtifactTypeDef.get_model(kind) if kind in ArtifactTypes else None
+            columns = (
+                _INSPECT_STEP_ARRAY_COLUMNS
+                if model is not None and issubclass(model, ArrayArtifact)
+                else None
+            )
+            rows = registered_rows(
+                snapshot, ArtifactTypeDef.get_table_path(kind), ids, columns=columns
+            )
             for row in rows.iter_rows(named=True):
                 all_rows.append(
                     {
@@ -721,6 +732,181 @@ def inspect_csv(
     return pl.concat(frames)
 
 
+_INSPECT_STEP_ARRAY_COLUMNS = [
+    "artifact_id",
+    "original_name",
+    "array_name",
+    "dtype",
+    "shape",
+    "layout",
+]
+
+_INSPECT_ARRAY_COLUMNS = [
+    "artifact_id",
+    "origin_step_number",
+    "original_name",
+    "array_name",
+    "n_body",
+    "layout",
+    "dtype",
+    "shape",
+    "value_shape",
+    "axis_types",
+    "units",
+    "symmetry",
+    "missing_semantics",
+    "categories",
+]
+
+_INSPECT_ARRAYS_SCHEMA: dict[str, DataType | DataTypeClass] = {
+    "name": pl.String,
+    "artifact_type": pl.String,
+    "step": pl.Int32,
+    "array_name": pl.String,
+    "n_body": pl.Int32,
+    "layout": pl.String,
+    "dtype": pl.String,
+    "shape": pl.List(pl.Int64),
+    "value_shape": pl.List(pl.Int64),
+    "axis_types": pl.List(pl.String),
+    "units": pl.String,
+    "symmetry": pl.String,
+    "missing_semantics": pl.String,
+    "categories": pl.List(pl.String),
+    "artifact_id": pl.String,
+}
+
+
+def inspect_arrays(
+    delta_root: str,
+    step_number: int | None = None,
+    *,
+    array_name: str | None = None,
+    artifact_type: str | None = None,
+    pipeline_run_id: str | None = None,
+    step_run_id: str | None = None,
+    storage_options: dict[str, str] | None = None,
+    fs: AbstractFileSystem | None = None,
+    files_root: str | None = None,
+) -> pl.DataFrame:
+    """Inspect ArrayArtifact and subclass descriptors without reading payloads.
+
+    Args:
+        delta_root: Path to Delta Lake root.
+        step_number: Origin step by default, or current logical step when a
+            run is selected. None includes all steps in the selected scope.
+        array_name: Optional filter matching ``array_name``.
+        artifact_type: Optional registered ``ArrayArtifact`` (or subclass) type
+            key. When None, discovers all registered ``ArrayArtifact`` subclasses.
+        pipeline_run_id: Exact run whose accepted array outputs to inspect.
+            None includes arrays across all runs at their origin steps.
+        step_run_id: Exact attempt, including history. Must match any supplied
+            run or step; omitted positions are inferred from this attempt.
+        storage_options: Delta-rs storage options for cloud backends.
+        fs: Filesystem for existence checks. Local if None.
+        files_root: Managed carrier root; required for nonlocal/custom storage.
+
+    Returns:
+        DataFrame with columns: name, artifact_type, step, array_name, n_body,
+        layout, dtype, shape, value_shape, axis_types, units, symmetry,
+        missing_semantics, categories, artifact_id, sorted by
+        ``("step", "name", "array_name")``.
+
+    Raises:
+        ApplicationRegistrationError: If ``artifact_type`` is unknown.
+        ValueError: If ``artifact_type`` is not an ``ArrayArtifact`` subclass
+            or an explicit attempt is unknown or conflicts with run/step.
+    """
+    target_types: tuple[str, ...]
+    if artifact_type is not None:
+        model = ArtifactTypeDef.get_model(artifact_type)
+        if not issubclass(model, ArrayArtifact):
+            msg = f"Artifact type {artifact_type!r} is not an ArrayArtifact"
+            raise ValueError(msg)
+        target_types = (str(artifact_type),)
+    else:
+        target_types = tuple(
+            sorted(
+                str(key)
+                for key, defn in ArtifactTypeDef.get_all().items()
+                if issubclass(defn.model, ArrayArtifact)
+            )
+        )
+
+    committer = open_configured_store(
+        delta_root, files_root=files_root, fs=fs, storage_options=storage_options
+    )
+    entries: list[dict[str, Any]] = []
+    with read_view(committer) as (snapshot, view):
+        membership = artifact_membership(
+            snapshot,
+            view,
+            pipeline_run_id=pipeline_run_id,
+            step_run_id=step_run_id,
+            step_number=step_number,
+            artifact_type=str(artifact_type) if artifact_type is not None else None,
+        )
+        if artifact_type is None:
+            membership = membership.filter(
+                pl.col("artifact_type").is_in(list(target_types))
+            )
+        for kind in sorted(set(membership["artifact_type"])):
+            sub = membership.filter(pl.col("artifact_type") == kind)
+            ids = set(sub["artifact_id"])
+            rows = registered_rows(
+                snapshot,
+                ArtifactTypeDef.get_table_path(kind),
+                ids,
+                columns=_INSPECT_ARRAY_COLUMNS,
+            )
+            joined = sub.select("artifact_id", "current_step_number").join(
+                rows, on="artifact_id"
+            )
+            for row in joined.iter_rows(named=True):
+                if array_name is not None and row.get("array_name") != array_name:
+                    continue
+                current_step = row.get("current_step_number")
+                display_step = (
+                    current_step
+                    if current_step is not None
+                    else row["origin_step_number"]
+                )
+                entries.append(
+                    {
+                        "name": row.get("original_name") or row["artifact_id"][:16],
+                        "artifact_type": kind,
+                        "step": display_step,
+                        "array_name": row.get("array_name"),
+                        "n_body": row.get("n_body"),
+                        "layout": row.get("layout"),
+                        "dtype": row.get("dtype"),
+                        "shape": json.loads(row["shape"])
+                        if row.get("shape") is not None
+                        else None,
+                        "value_shape": json.loads(row["value_shape"])
+                        if row.get("value_shape") is not None
+                        else None,
+                        "axis_types": json.loads(row["axis_types"])
+                        if row.get("axis_types") is not None
+                        else None,
+                        "units": row.get("units"),
+                        "symmetry": row.get("symmetry"),
+                        "missing_semantics": row.get("missing_semantics"),
+                        "categories": json.loads(row["categories"])
+                        if row.get("categories") is not None
+                        else None,
+                        "artifact_id": row["artifact_id"],
+                    }
+                )
+
+    if not entries:
+        return pl.DataFrame(schema=_INSPECT_ARRAYS_SCHEMA)
+
+    return pl.DataFrame(entries, schema=_INSPECT_ARRAYS_SCHEMA).sort(
+        "step", "name", "array_name"
+    )
+
+
 def _format_size(size: int) -> str:
     """Format a byte count as a human-readable string."""
     if size >= 1_000_000:
@@ -785,5 +971,23 @@ def _build_details(artifact_type: str, row: dict[str, Any]) -> str:
             return str(record_id)
         return "-"
 
-    else:
-        return "-"
+    if artifact_type in ArtifactTypes:
+        model = ArtifactTypeDef.get_model(artifact_type)
+        if issubclass(model, ArrayArtifact):
+            array_name = row.get("array_name")
+            dtype = row.get("dtype")
+            shape_raw = row.get("shape")
+            layout = row.get("layout")
+            if (
+                array_name is not None
+                and dtype is not None
+                and shape_raw is not None
+                and layout is not None
+            ):
+                shape = (
+                    json.loads(shape_raw) if isinstance(shape_raw, str) else shape_raw
+                )
+                return f"{array_name} {dtype} {shape} {layout}"
+            return "-"
+
+    return "-"

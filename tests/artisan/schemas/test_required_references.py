@@ -8,7 +8,12 @@ import pytest
 from pydantic import Field, ValidationError
 
 from artisan.errors import ArtifactIntegrityError
-from artisan.schemas import Artifact, ExecutionConfigArtifact, MetricArtifact
+from artisan.schemas import (
+    Artifact,
+    ExecutionConfigArtifact,
+    MetricArtifact,
+    resolve_array_references,
+)
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.artifact.types import ArtifactTypes
 from artisan.schemas.provenance.occurrence import (
@@ -65,6 +70,10 @@ def test_core_types_explicitly_declare_no_references() -> None:
             artifact, ReferenceContext({})
         )
         == ()
+    )
+    assert (
+        ArtifactTypeDef.get(ArtifactTypes.ARRAY).reference_policy()
+        is resolve_array_references
     )
 
 

@@ -72,7 +72,7 @@ embedded source-path fields and all other durable state do not.
 
 ## Artifact types
 
-The framework defines five built-in artifact types:
+The framework defines six built-in artifact types:
 
 | Type | What it stores | Content format | Why a separate type |
 |------|---------------|----------------|---------------------|
@@ -81,6 +81,7 @@ The framework defines five built-in artifact types:
 | **CSV** | CSV tabular data | Raw CSV bytes | Captures schema metadata (columns, row count) at creation |
 | **File ref** | Complete external files, including existing inputs and generated outputs | Digest and size descriptor (bytes stay at a verified location) | Keeps files of any size outside content tables |
 | **Appendable** | Individual records in a shared JSONL file | Metadata only (each record lives in the JSONL file) | Many records share one file; each is addressed by `record_id` |
+| **Array** | Typed dense and sparse n-body arrays (numeric, boolean, string, or closed ordered categories) | Arrow IPC stream + JSON axis descriptors | Preserves n-body shape, native nulls vs. `NaN`, symmetry, and optional subject bindings without schema explosion |
 
 Each type has its own Delta Lake table, so a metrics query can scan
 `artifacts/metrics` without reading unrelated artifact types.
@@ -88,6 +89,25 @@ Each type has its own Delta Lake table, so a metrics query can scan
 The global **artifact index** maps each `artifact_id` to its type and origin
 step number. Readers use it to locate content by ID without scanning every
 type's table.
+
+### Metrics vs. arrays vs. domain artifacts
+
+Choose between the built-in structured types and a custom domain type by
+what the data represents:
+
+- Use **`MetricArtifact`** (`metric`) for lightweight scalar summaries, counts,
+  and small JSON scorebags.
+- Use **`ArrayArtifact`** (`array`) for typed dense or sparse n-body arrays
+  aligned with named entity axes (`ArrayAxis`), fixed-shape value vectors,
+  explicit null vs. `NaN` semantics, closed ordered categories, or optional
+  `subject_id` bindings to upstream artifacts (validated by
+  `resolve_array_references`). Keep compact per-element labels inside
+  `ArrayAxis.coords`, and emit separate `ArrayArtifact`s for large or
+  independently computed tracks rather than packing large arrays into `coords`.
+- Define a **custom `Artifact`** — or subclass `ArrayArtifact` with its own
+  `ArtifactTypeDef` when an array representation needs a dedicated Delta table
+  and key — when the domain type requires specialized structure, custom
+  verification, or separate persistence.
 
 ### Shared fields
 

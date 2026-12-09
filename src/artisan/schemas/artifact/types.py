@@ -22,6 +22,7 @@ class _BuiltinArtifactType(StrEnum):
     FILE_REF = "file_ref"
     CONFIG = "config"
     CSV = "csv"
+    ARRAY = "array"
 
 
 class _DynamicAttributes(dict[tuple[type, str], str]):
@@ -80,6 +81,7 @@ class ArtifactTypes(metaclass=_ArtifactTypesMeta):
     FILE_REF: ClassVar[str] = _BuiltinArtifactType.FILE_REF
     CONFIG: ClassVar[str] = _BuiltinArtifactType.CONFIG
     CSV: ClassVar[str] = _BuiltinArtifactType.CSV
+    ARRAY: ClassVar[str] = _BuiltinArtifactType.ARRAY
 
     ANY: ClassVar[str] = "any"
     """Wildcard sentinel for specs: "accept/produce any concrete type."

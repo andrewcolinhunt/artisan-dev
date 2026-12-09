@@ -20,6 +20,7 @@ from artisan.execution.invocation import (
 )
 from artisan.operations.base import OperationDefinition, PerArtifact
 from artisan.schemas.artifact.appendable import AppendableArtifact
+from artisan.schemas.artifact.array import ArrayArtifact, ArrayAxis
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.csv import CSVArtifact
 from artisan.schemas.artifact.execution_config import ExecutionConfigArtifact
@@ -250,6 +251,24 @@ def test_session_keeps_file_intermediate_without_store_or_recording(
         lambda: ExecutionConfigArtifact.draft({}, "config.json"),
         lambda: FileRefArtifact.draft("file.bin", "a" * 32, 1),
         lambda: AppendableArtifact.draft("record", "a" * 32, 1, None, "records.jsonl"),
+        lambda: ArrayArtifact.draft_dense(
+            "scores",
+            [1.0, 2.0],
+            [ArrayAxis(entity_type="residue", length=2)],
+            dtype="float32",
+            original_name="scores.arrow",
+        ),
+        lambda: ArrayArtifact.draft_sparse(
+            "contacts",
+            [(0, 1)],
+            [1.0],
+            [
+                ArrayAxis(entity_type="residue", length=2),
+                ArrayAxis(entity_type="residue", length=2),
+            ],
+            dtype="float32",
+            original_name="contacts.arrow",
+        ),
     ],
 )
 def test_core_draft_factories_allow_absent_origin(

@@ -6,7 +6,13 @@ description: Write, scaffold, or review an Artisan creator or curator OperationD
 # Write an Artisan Operation
 
 Implement the requested transformation using existing artifact types and public
-interfaces where possible. Inspect a relevant installed operation or repository
+interfaces where possible: use `MetricArtifact` for lightweight scalar/JSON
+summaries, `ArrayArtifact` (`draft_dense`/`draft_sparse` + `ArrayAxis`) for
+typed dense or sparse n-body arrays, and domain artifacts for specialized
+representations. When an `ArrayAxis` binds `subject_id` to an upstream artifact,
+include that subject artifact occurrence in the operation's declared inputs or
+direct parents so `resolve_array_references` resolves exact references at
+execution time. Inspect a relevant installed operation or repository
 example before writing. Start with the maintained
 [creator guide](../../docs/how-to-guides/writing-creator-operations.md) or
 [curator guide](../../docs/how-to-guides/writing-curator-operations.md), then check

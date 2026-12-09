@@ -280,6 +280,8 @@ module = [
     "matplotlib.*",
     "modal",
     "modal.*",
+    "numpy",
+    "numpy.*",
     "IPython",
     "IPython.*",
     "pyarrow",
