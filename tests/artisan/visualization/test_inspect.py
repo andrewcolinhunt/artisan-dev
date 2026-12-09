@@ -59,6 +59,22 @@ def root(tmp_path: Path) -> Path:
     return root
 
 
+@pytest.fixture(scope="module")
+def empty_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("inspect-empty") / "delta"
+    inspection_store(root)
+    return root
+
+
+@pytest.fixture(scope="module")
+def committed_attempt_root(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, str]:
+    root = tmp_path_factory.mktemp("inspect-attempt") / "delta"
+    attempt, _ = commit_inspection_attempt(root)
+    return root, attempt
+
+
 def _data(value: int, *, step: int = 0, name: str = "data.csv") -> CSVArtifact:
     return CSVArtifact.draft(f"value\n{value}\n".encode(), name, step).finalize()
 
@@ -140,9 +156,9 @@ def test_inspection_distinguishes_current_history_and_origin(
 )
 @pytest.mark.parametrize("selection", ["unknown", "wrong_run", "wrong_step"])
 def test_inspection_rejects_inconsistent_explicit_attempt(
-    root: Path, reader, selection: str
+    committed_attempt_root: tuple[Path, str], reader, selection: str
 ) -> None:
-    attempt, _ = commit_inspection_attempt(root)
+    root, attempt = committed_attempt_root
     kwargs = {"step_number": 0, "step_run_id": attempt}
     if selection == "unknown":
         kwargs["step_run_id"] = "a" * 32
@@ -209,13 +225,15 @@ def test_inspect_pipeline_preserves_authoritative_status(
     assert row["duration"] == ("1.0s" if status in {"succeeded", "partial"} else "-")
 
 
-def test_initialized_empty_inspection_has_typed_empty_results(root: Path) -> None:
-    assert inspect_pipeline(root).is_empty()
-    assert inspect_failures(root).is_empty()
-    assert inspect_step(root, 0).is_empty()
-    assert inspect_metrics(root).is_empty()
+def test_initialized_empty_inspection_has_typed_empty_results(
+    empty_root: Path,
+) -> None:
+    assert inspect_pipeline(empty_root).is_empty()
+    assert inspect_failures(empty_root).is_empty()
+    assert inspect_step(empty_root, 0).is_empty()
+    assert inspect_metrics(empty_root).is_empty()
     with pytest.raises(ValueError, match="No matching"):
-        inspect_csv(root)
+        inspect_csv(empty_root)
 
 
 def test_inspect_failures_structured_and_plain_curator_records(root: Path) -> None:
@@ -322,18 +340,18 @@ def test_inspect_csv_name_step_and_concatenation(root: Path) -> None:
         inspect_csv(root, name="missing")
 
 
-def test_inspect_pipeline_forwards_exact_storage_binding(root: Path) -> None:
-    committer = inspection_store(root)
+def test_inspect_pipeline_forwards_exact_storage_binding(empty_root: Path) -> None:
+    committer = open_configured_store(str(empty_root))
     fs = LocalFileSystem()
     options = {"AWS_REGION": "synthetic-region"}
     with patch(
         "artisan.visualization.inspect.open_configured_store", return_value=committer
     ) as opener:
         inspect_pipeline(
-            root, files_root=committer.files_root, fs=fs, storage_options=options
+            empty_root, files_root=committer.files_root, fs=fs, storage_options=options
         )
     opener.assert_called_once_with(
-        root, files_root=committer.files_root, fs=fs, storage_options=options
+        empty_root, files_root=committer.files_root, fs=fs, storage_options=options
     )
 
 
