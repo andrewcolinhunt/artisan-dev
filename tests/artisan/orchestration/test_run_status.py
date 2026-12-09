@@ -82,7 +82,7 @@ class TestRunStatus:
         assert status.step_count == 0
 
     def test_missing_store_manifest_raises(self, tmp_path) -> None:
-        with pytest.raises(IncompatibleStoreError, match="no domain manifest"):
+        with pytest.raises(IncompatibleStoreError, match="no manifest"):
             run_status(str(tmp_path / "missing"), "run-x")
 
 

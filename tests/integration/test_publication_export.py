@@ -127,7 +127,7 @@ def test_export_reopens_after_original_store_and_external_file_removal(
         assert artifact.to_row() == row
         if artifact.EXTERNALLY_BACKED:
             artifact.verify_external_content(fs=reopened.filesystem)
-    with pytest.raises(IncompatibleStoreError):
+    with pytest.raises(IncompatibleStoreError, match="Inspection stores are read-only"):
         ArtifactStore(str(moved))
 
 

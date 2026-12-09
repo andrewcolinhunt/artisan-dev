@@ -146,11 +146,10 @@ instructions and skills for authoring code and inspecting runs.
 (before-upgrading)=
 ## Before upgrading
 
-Start **fresh Delta and staging roots for the retained store domain**. Earlier stores and
-their staging cannot be migrated or read by this release; keep each older root
-with its matching Artisan version to inspect or export its contents before
-re-ingesting into a new store. Do not edit its manifest to force an upgrade or
-attach old staging to the new Delta root. See
+Start with **fresh Delta and staging roots for the Artisan store** if
+initializing or opening an existing directory raises `IncompatibleStoreError`.
+Incompatible or unlabeled roots are rejected without modifying files; do not edit
+`_artisan/store.json` or attach earlier staging to a new Delta root. See
 [the store format contract](../concepts/storage-and-delta-lake.md#the-store-format-is-explicit).
 
 Update downstream operations, pipelines, runner providers, and inspection
