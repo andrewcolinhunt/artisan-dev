@@ -59,6 +59,44 @@ launcher extracts its SIF for each command; see
 [Prepare Execute Environments](execute-environments.md#choose-pixi-docker-or-apptainer)
 for this runtime cost.
 
+## Select Modal GPUs
+
+Request Modal GPUs with a positive `gpus` count and an explicit canonical
+`gpu_type` in `RunnerResources.extra`, passing the same resources to both
+`runner.prepare(...)` and pipeline submission:
+
+```python
+from artisan.modal import CANONICAL_MODAL_GPU_TYPES
+from artisan.schemas import RunnerResources
+
+resources = RunnerResources(
+    cpus=4,
+    memory_gb=16,
+    gpus=1,
+    extra={"gpu_type": "A100-80GB"},
+)
+```
+
+Inspect `CANONICAL_MODAL_GPU_TYPES` for the qualified set of accepted names
+(`A100-40GB`, `A100-80GB`, `A10G`, `B200`, `B300`, `H100`, `H100!`, `H200`,
+`L4`, `L40S`, `RTX-PRO-6000`, `T4`).
+
+Artisan validates `gpu_type` locally before importing the Modal SDK, building
+images, or deploying functions, and never rewrites it:
+
+- **Aliases are rejected with their canonical replacement.** Modal maps `"A100"`
+  to `"A100-40GB"` and `"A10"` to `"A10G"` on its server control plane; specify
+  `"A100-40GB"`, `"A100-80GB"`, or `"A10G"` explicitly so deployment identity,
+  cache keys, and worker attestation match exactly.
+- **Fallback and auto-upgrade specifiers are rejected.** Values such as `"ANY"`,
+  `"B200+"`, and fallback lists conflict with Artisan's single-architecture GPU
+  contract.
+- **`"H100"` vs. `"H100!"`:** Modal may opportunistically upgrade `"H100"`
+  containers to H200. Because Artisan verifies the live `nvidia-smi` hardware
+  class on each worker against the step's GPU qualification probe, an
+  opportunistic upgrade between qualification and execution fails with a GPU
+  profile mismatch. Use `"H100!"` when strict H100 placement is required.
+
 ## Submit through the same pipeline API
 
 Pass the configured runner to `pipeline.run(..., step_runner=runner)` or to
