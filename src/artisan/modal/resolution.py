@@ -14,6 +14,7 @@ from artisan.modal.bindings import (
     ModalFunctionRuntimeWithVolumes,
     PreparedModalImage,
 )
+from artisan.modal.gpu_types import validate_modal_gpu_type
 from artisan.modal.image_store import ImageSelection
 from artisan.modal.software import ModalSoftware
 from artisan.modal.volumes import ModalVolumeMount
@@ -68,16 +69,28 @@ def function_profile(
     volumes: tuple[ModalVolumeMount, ...] = (),
 ) -> ModalFunctionProfile:
     """Translate explicit portable resources without choosing an accelerator fallback."""
-    import re
-
-    gpu_type = resources.extra.get("gpu_type", "")
-    if set(resources.extra) - {"gpu_type"} or not isinstance(gpu_type, str):
-        message = "Modal accepts only the gpu_type provider resource option"
+    unknown = sorted(set(resources.extra) - {"gpu_type"})
+    if unknown:
+        keys = ", ".join(repr(key) for key in unknown)
+        message = (
+            "Modal accepts only the gpu_type provider resource option; "
+            f"unsupported keys: {keys}"
+        )
         raise ValueError(message)
-    if (resources.gpus > 0) != bool(gpu_type) or (
-        gpu_type and re.fullmatch(r"[A-Z][A-Z0-9-]{0,31}", gpu_type) is None
-    ):
-        message = "Modal GPU resources require an explicit canonical gpu_type"
+    gpu_type = resources.extra.get("gpu_type", "")
+    if not isinstance(gpu_type, str):
+        message = (
+            "Modal gpu_type must be a single canonical string, "
+            f"got {type(gpu_type).__name__}"
+        )
+        raise ValueError(message)
+    if resources.gpus > 0:
+        gpu_type = validate_modal_gpu_type(gpu_type)
+    elif gpu_type:
+        message = (
+            f"Modal gpu_type {gpu_type!r} cannot be set when gpus=0; "
+            "omit gpu_type or set gpus >= 1"
+        )
         raise ValueError(message)
     hours, minutes, seconds = (int(value) for value in resources.time_limit.split(":"))
     profile = ModalFunctionRuntime(
