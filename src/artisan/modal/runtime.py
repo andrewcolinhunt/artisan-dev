@@ -15,6 +15,19 @@ from artisan.modal.volumes import ModalVolumeMount, validate_volume_mounts
 
 RUNTIME_ROOT = Path("/pkg")
 _TASK_ID_PATTERN = re.compile(r"^ta-[A-Za-z0-9]+$")
+_FUNCTION_MISMATCH_PREFIX = (
+    "Modal function differs from its admitted image/resources or volume mounts"
+)
+_MAX_FUNCTION_MISMATCH_LENGTH = 512
+_FUNCTION_SCALAR_FIELDS = (
+    "image_id",
+    "milli_cpu",
+    "memory_mb",
+    "gpu_count",
+    "gpu_type",
+    "max_inputs",
+    "timeout_seconds",
+)
 
 
 def capture_modal_runtime() -> ModalRuntimePayload:
@@ -75,12 +88,43 @@ def capture_modal_function() -> ModalFunctionProfile:
     return profile
 
 
+def _format_function_mismatch(
+    expected: ModalFunctionProfile, actual: ModalFunctionProfile
+) -> str:
+    diffs: list[str] = []
+    for field_name in _FUNCTION_SCALAR_FIELDS:
+        expected_value = getattr(expected, field_name)
+        actual_value = getattr(actual, field_name)
+        if expected_value != actual_value:
+            diffs.append(f"{field_name}({expected_value!r}->{actual_value!r})")
+    expected_mounts = expected.mount_inventory()
+    actual_mounts = actual.mount_inventory()
+    if expected_mounts != actual_mounts:
+        if len(expected_mounts) != len(actual_mounts):
+            diffs.append(f"volumes({len(expected_mounts)}->{len(actual_mounts)})")
+        else:
+            expected_summary = tuple(
+                (mount.volume_id, str(mount.mount_path)) for mount in expected_mounts
+            )
+            actual_summary = tuple(
+                (mount.volume_id, str(mount.mount_path)) for mount in actual_mounts
+            )
+            diffs.append(f"volumes({expected_summary!r}->{actual_summary!r})")
+    message = (
+        f"{_FUNCTION_MISMATCH_PREFIX}: {', '.join(diffs)}"
+        if diffs
+        else _FUNCTION_MISMATCH_PREFIX
+    )
+    if len(message) > _MAX_FUNCTION_MISMATCH_LENGTH:
+        return message[: _MAX_FUNCTION_MISMATCH_LENGTH - 3] + "..."
+    return message
+
+
 def verify_modal_function(expected: ModalFunctionProfile) -> None:
     """Reject a different image, allocation, concurrency or volume mounts."""
-    if capture_modal_function() != expected:
-        message = (
-            "Modal function differs from its admitted image/resources or volume mounts"
-        )
+    actual = capture_modal_function()
+    if actual != expected:
+        message = _format_function_mismatch(expected, actual)
         raise ValueError(message)
 
 
