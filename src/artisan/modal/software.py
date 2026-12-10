@@ -88,23 +88,51 @@ class ModalSoftware:
         ):
             message = "Modal tool selection is outside the prepared image"
             raise ValueError(message)
-        witness = self.image.startup.layout.witness if self.local.tools else None
+        has_commands = bool(self.local.tools) or any(
+            item.contract.execution.mode != "native"
+            for item in self.local.called_operations
+        )
+        witness = self.image.startup.layout.witness if has_commands else None
+        if has_commands and witness is None:
+            message = "Modal commands require a measured command witness in the image"
+            raise ValueError(message)
         if self.local.command_witness != witness:
             message = "Modal command witness differs from its measured image input"
             raise ValueError(message)
-        if self.local.called_operations and (
-            any(
-                item.contract.execution.mode != "native"
-                or item.target is not None
-                or item.environment_key is not None
-                for item in self.local.called_operations
-            )
-            or any(tool.target != self.local.worker for tool in self.local.tools)
-        ):
+        self._validate_called_operations(targets)
+
+    def _validate_called_operations(
+        self, targets: set[PreparedNativeEnvironment]
+    ) -> None:
+        if not self.local.called_operations:
+            return
+        if any(tool.target != self.local.worker for tool in self.local.tools):
             message = (
                 "Modal configured callbacks must run in the prepared worker environment"
             )
             raise ValueError(message)
+        for item in self.local.called_operations:
+            if item.contract.execution.mode == "native":
+                if item.target is not None or item.environment_key is not None:
+                    message = "Modal configured callbacks must run in the prepared worker environment"
+                    raise ValueError(message)
+                continue
+            if item.target is None:
+                if item.environment_key is not None:
+                    message = "Modal configured command target differs from its declared environment"
+                    raise ValueError(message)
+                continue
+            if item.target.model_copy(update={"compatibility": None}) not in targets:
+                message = (
+                    "Modal configured command selection is outside the prepared image"
+                )
+                raise ValueError(message)
+            if (
+                item.contract.calls_operations
+                or item.contract.execution.mode == "python_adapter"
+            ) and item.target != self.local.worker:
+                message = "Modal configured callbacks must run in the prepared worker environment"
+                raise ValueError(message)
 
     @property
     def external_files(self) -> Mapping[str, PreparedExternalFiles]:
