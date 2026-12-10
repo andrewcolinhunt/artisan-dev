@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from artisan.composites.base.called_operations import environment_key
 from artisan.composites.examples import GenerateAndScore
 from artisan.execution import CalledOperation
-from artisan.modal import ModalRunner, runner
+from artisan.modal import ModalRunner, resolution, runner
 from artisan.modal.bindings import PreparedModalImage
-from artisan.modal.image_store import publish_image
+from artisan.modal.image_store import ImageSelection, publish_image
+from artisan.modal.resolution import bind_software, requirements
 from artisan.modal.software import ModalSoftware
 from artisan.modal.unit_owner import ModalGroupOwner, ModalUnitOwner
 from artisan.operations.examples.data_generator import DataGenerator
@@ -26,6 +30,7 @@ from artisan.orchestration.runner_api import (
     CancellationStatus,
     Environment,
     OwnershipState,
+    PreparedLocalBindings,
     RunnerResources,
     compile_definition,
 )
@@ -110,7 +115,7 @@ def test_resolve_only_reads_prepared_requirements(
     names = tuple(
         package.name for package in image.startup.worker.compatibility.packages
     )
-    monkeypatch.setattr(ModalRunner, "_providers", lambda _self: ())
+    monkeypatch.setattr(ModalRunner, "_providers", lambda _self: (ModalRunner,))
     monkeypatch.setattr(runner, "requirements", lambda *_args: (names, ()))
     monkeypatch.setattr(
         runner,
@@ -146,14 +151,147 @@ def test_resolve_only_reads_prepared_requirements(
     provision.assert_not_called()
 
 
-def test_modal_rejects_command_callbacks_before_provisioning(tmp_path: Path) -> None:
-    selected = ModalRunner(Environment.from_pixi(tmp_path / "pixi.toml"), "sample")
-    callbacks = {"tool": CalledOperation(StreamingEcho)}
-    with pytest.raises(ValueError, match="must be native Python"):
-        selected.resolve(
-            compile_definition(DataTransformer, called_operations=callbacks),
-            RunnerResources(),
+def test_requirements_collects_command_callback_environment(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+) -> None:
+    _, worker, tool = prepared
+    base_plan = compile_definition(
+        DataTransformer, called_operations={"tool": CalledOperation(StreamingEcho)}
+    )
+    names, inherited_tools = requirements(base_plan, (ModalRunner,), ())
+    assert "dexterity-artisan" in names
+    assert inherited_tools == ()
+
+    with_custom = replace(
+        base_plan,
+        called_operations=(replace(base_plan.called_operations[0], environment=tool),),
+    )
+    _, collected = requirements(with_custom, (ModalRunner,), ())
+    assert collected == (tool,)
+
+    enclosing_command = compile_definition(
+        StreamingEcho, called_operations={"tool": CalledOperation(StreamingEcho)}
+    )
+    enclosing_custom = replace(
+        enclosing_command,
+        called_operations=(
+            replace(enclosing_command.called_operations[0], environment=tool),
+        ),
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            resolution,
+            "select_tool_environments",
+            lambda _plan: (
+                SimpleNamespace(call_path=(), declaration=tool),
+                SimpleNamespace(call_path=("other",), declaration=worker),
+            ),
         )
+        _, deduplicated = requirements(enclosing_custom, (ModalRunner,), ())
+    assert deduplicated == (tool, worker)
+
+
+def test_resolve_and_bind_command_callbacks_in_worker_and_custom_environments(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    image, worker, tool = prepared
+    publish_image(image, cache_root=tmp_path)
+    names = tuple(
+        package.name for package in image.startup.worker.compatibility.packages
+    )
+    monkeypatch.setattr(ModalRunner, "_providers", lambda _self: (ModalRunner,))
+    monkeypatch.setattr(
+        runner,
+        "controller_compatibility",
+        lambda *_args: image.startup.worker.compatibility,
+    )
+    monkeypatch.setattr(
+        runner, "prepare_image", Mock(side_effect=AssertionError("lookup provisioned"))
+    )
+    selected = ModalRunner(worker, "sample", cache_root=tmp_path)
+    resources = RunnerResources(cpus=1, memory_gb=1, gpus=0, time_limit="00:01:00")
+
+    inherited_plan = compile_definition(
+        DataTransformer, called_operations={"echo": CalledOperation(StreamingEcho)}
+    )
+    inherited = selected.resolve(inherited_plan, resources)
+    assert isinstance(inherited, ModalSoftware)
+    assert inherited.local.command_witness == image.startup.layout.witness
+    (bound_inherited,) = inherited.local.called_operations
+    assert bound_inherited.contract == inherited_plan.recipe.called_operations[0]
+    assert bound_inherited.target is None
+    assert bound_inherited.environment_key is None
+
+    custom_plan = compile_definition(
+        StreamingEcho, called_operations={"echo": CalledOperation(StreamingEcho)}
+    )
+    custom_plan = replace(
+        custom_plan,
+        called_operations=(
+            replace(custom_plan.called_operations[0], environment=tool),
+        ),
+    )
+    monkeypatch.setattr(runner, "requirements", lambda *_args: (names, (tool,)))
+    image_selection = ImageSelection(
+        image,
+        {
+            worker: image.startup.worker,
+            tool: next(
+                target
+                for target in image.startup.targets
+                if target.source.name == "tool"
+            ),
+        },
+    )
+    custom = bind_software(
+        custom_plan,
+        image_selection,
+        image.startup.worker.compatibility,
+        resources,
+        (),
+    )
+    assert custom.local.command_witness == image.startup.layout.witness
+    assert custom.local.tools[0].target == custom.local.worker
+    (bound_custom,) = custom.local.called_operations
+    assert bound_custom.contract == custom_plan.recipe.called_operations[0]
+    assert bound_custom.target == image_selection.targets[tool]
+    assert bound_custom.environment_key == environment_key(StreamingEcho, tool)
+    assert custom.software_digest != inherited.software_digest
+
+    worker_declared = replace(
+        custom_plan,
+        called_operations=(
+            replace(custom_plan.called_operations[0], environment=worker),
+        ),
+    )
+    bound_worker = bind_software(
+        worker_declared,
+        image_selection,
+        image.startup.worker.compatibility,
+        resources,
+        (),
+    )
+    assert bound_worker.local.called_operations[0].target == bound_worker.local.worker
+    assert bound_worker.local.called_operations[0].environment_key == environment_key(
+        StreamingEcho, worker
+    )
+
+    monkeypatch.setattr("artisan.modal.software.verify_modal_runtime", Mock())
+    monkeypatch.setattr("artisan.modal.software.verify_modal_function", Mock())
+    monkeypatch.setattr(
+        "artisan.execution.local_assignment.LocalLauncherIdentity.capture",
+        lambda *_args: image.startup.launcher,
+    )
+    monkeypatch.setattr(
+        "artisan.execution.local_assignment.verify_command_witness", Mock()
+    )
+    monkeypatch.setattr(
+        "artisan.execution.local_assignment.verify_native_environment", Mock()
+    )
+    assert isinstance(custom.local, PreparedLocalBindings)
+    custom.verify(custom_plan)
 
 
 def test_prepare_reuses_completed_image_after_failed_deployment(
@@ -164,7 +302,7 @@ def test_prepare_reuses_completed_image_after_failed_deployment(
     import modal
 
     image, worker, _ = prepared
-    monkeypatch.setattr(ModalRunner, "_providers", lambda _self: ())
+    monkeypatch.setattr(ModalRunner, "_providers", lambda _self: (ModalRunner,))
     monkeypatch.setattr(runner, "requirements", lambda *_args: ((), ()))
     monkeypatch.setattr(
         runner,
@@ -200,7 +338,7 @@ def test_repeated_preparation_and_another_operation_reuse_image_and_deployment(
     names = tuple(
         package.name for package in image.startup.worker.compatibility.packages
     )
-    monkeypatch.setattr(ModalRunner, "_providers", lambda _self: ())
+    monkeypatch.setattr(ModalRunner, "_providers", lambda _self: (ModalRunner,))
     monkeypatch.setattr(runner, "requirements", lambda *_args: (names, (tool, tool)))
     monkeypatch.setattr(
         runner,
@@ -264,7 +402,7 @@ def test_inaccessible_or_ambiguous_preparation_does_not_build_or_deploy(
 
     image, worker, _ = prepared
     publish_image(image, cache_root=tmp_path)
-    monkeypatch.setattr(ModalRunner, "_providers", lambda _self: ())
+    monkeypatch.setattr(ModalRunner, "_providers", lambda _self: (ModalRunner,))
     monkeypatch.setattr(runner, "requirements", lambda *_args: ((), ()))
     monkeypatch.setattr(
         runner,

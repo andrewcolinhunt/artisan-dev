@@ -125,6 +125,69 @@ class TestBuildMicroGraph:
         assert participation in source
         assert source.count(f"art_{store.metric_id}") >= 1
 
+    def test_unassigned_origin_artifacts_order_before_step_zero(
+        self, tmp_path: Path
+    ) -> None:
+        """Literal artifacts with origin_step_number=None sort before step 0."""
+        root = tmp_path / "delta"
+        unassigned_input = MetricArtifact.draft(
+            {"weight": 1}, "weights.json"
+        ).finalize()
+        unassigned_late = MetricArtifact.draft(
+            {"weight": 2}, "late_weights.json"
+        ).finalize()
+        unassigned_output = MetricArtifact.draft(
+            {"extra": 3}, "unassigned_out.json"
+        ).finalize()
+        step0_out = MetricArtifact.draft({"latent": 4}, "latent.json", 0).finalize()
+        step1_out = MetricArtifact.draft({"score": 5}, "score.json", 1).finalize()
+        assert unassigned_input.origin_step_number is None
+
+        commit_inspection_attempt(
+            root,
+            number=0,
+            name="encode",
+            inputs={"weights": [unassigned_input]},
+            outputs={"latent": [step0_out]},
+        )
+        commit_inspection_attempt(
+            root,
+            number=1,
+            name="score",
+            inputs={"latent": [step0_out], "late": [unassigned_late]},
+            outputs={"score": [step1_out], "extra": [unassigned_output]},
+        )
+
+        graph_data = micro._read_graph_data(str(root), None, None, None, None)
+        assert graph_data.artifact_index.filter(
+            pl.col("artifact_id") == unassigned_input.artifact_id
+        )["origin_step_number"].to_list() == [None]
+        assert unassigned_input.artifact_id in set(
+            graph_data.exec_edges["artifact_id"].to_list()
+        )
+
+        full_source = build_micro_graph(root).source
+        assert "_anchor_art_None -> _anchor_exec_0" in full_source
+        assert f"art_{unassigned_input.artifact_id}" in full_source
+        assert f"art_{unassigned_output.artifact_id}" in full_source
+        assert "weights" in full_source
+        assert "score" in full_source
+
+        step0_source = build_micro_graph(root, max_step=0).source
+        assert "weights" in step0_source
+        assert "latent" in step0_source
+        assert "late_weights" not in step0_source
+        assert "(1) score" not in step0_source
+
+        run_source = build_micro_graph(root, pipeline_run_id="source-run").source
+        assert "weights" in run_source
+        assert "unassigned_out" in run_source
+
+        rendered = render_micro_graph_steps(str(root), tmp_path / "images")
+        assert len(rendered) == 2
+        assert "weights" in Path(rendered[0]).read_text()
+        assert "weights" in Path(rendered[1]).read_text()
+
 
 class TestRenderMicroGraph:
     """Tests for render_micro_graph function."""

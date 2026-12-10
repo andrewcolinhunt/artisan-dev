@@ -236,6 +236,11 @@ def _read_graph_data(
     )
 
 
+def _step_rank(step: int | None) -> tuple[int, int]:
+    """Order unassigned-origin artifacts ahead of step 0 in layout columns."""
+    return (0, 0) if step is None else (1, step)
+
+
 def _build_graph(data: _GraphData, max_step: int | None) -> graphviz.Digraph:
     executions = data.executions
     artifact_index = data.artifact_index
@@ -250,7 +255,11 @@ def _build_graph(data: _GraphData, max_step: int | None) -> graphviz.Digraph:
         )
         if not data.run_scoped:
             artifact_index = artifact_index.filter(
-                pl.col("origin_step_number") <= max_step
+                (pl.col("origin_step_number") <= max_step)
+                | (
+                    pl.col("origin_step_number").is_null()
+                    & pl.col("artifact_id").is_in(exec_edges["artifact_id"].to_list())
+                )
             )
         else:
             artifact_index = artifact_index.filter(
@@ -283,8 +292,8 @@ def _build_graph(data: _GraphData, max_step: int | None) -> graphviz.Digraph:
             step = exec_step_lookup.get(exec_id, 0)
             steps_with_outputs.add(step)
 
-    exec_by_step: dict[int, list[str]] = {}
-    artifacts_by_step: dict[int, list[str]] = {}
+    exec_by_step: dict[int | None, list[str]] = {}
+    artifacts_by_step: dict[int | None, list[str]] = {}
 
     for row in executions.iter_rows(named=True):
         exec_id = row["execution_run_id"]
@@ -303,12 +312,12 @@ def _build_graph(data: _GraphData, max_step: int | None) -> graphviz.Digraph:
             exec_by_step[step] = []
         exec_by_step[step].append(f"exec_{exec_id}")
 
-    artifact_origin_step: dict[str, int] = {}
+    artifact_origin_step: dict[str, int | None] = {}
     for row in artifact_index.iter_rows(named=True):
         artifact_id = row["artifact_id"]
         artifact_type_str = row["artifact_type"]
-        step = row["origin_step_number"]
-        artifact_origin_step[artifact_id] = step
+        origin_step: int | None = row["origin_step_number"]
+        artifact_origin_step[artifact_id] = origin_step
 
         shape, color = get_artifact_style(artifact_type_str)
 
@@ -320,20 +329,21 @@ def _build_graph(data: _GraphData, max_step: int | None) -> graphviz.Digraph:
             fillcolor=color,
         )
 
-        if step not in artifacts_by_step:
-            artifacts_by_step[step] = []
-        artifacts_by_step[step].append(f"art_{artifact_id}")
+        if origin_step not in artifacts_by_step:
+            artifacts_by_step[origin_step] = []
+        artifacts_by_step[origin_step].append(f"art_{artifact_id}")
 
     all_steps = sorted(
-        set(exec_by_step.keys()) | set(artifacts_by_step.keys()) | steps_with_outputs
+        set(exec_by_step.keys()) | set(artifacts_by_step.keys()) | steps_with_outputs,
+        key=_step_rank,
     )
 
     anchor_nodes: list[str] = []
-    for step in all_steps:
-        if step in exec_by_step:
-            anchor_nodes.append(f"_anchor_exec_{step}")
-        if step in artifacts_by_step or step in steps_with_outputs:
-            anchor_nodes.append(f"_anchor_art_{step}")
+    for step_key in all_steps:
+        if step_key in exec_by_step:
+            anchor_nodes.append(f"_anchor_exec_{step_key}")
+        if step_key in artifacts_by_step or step_key in steps_with_outputs:
+            anchor_nodes.append(f"_anchor_art_{step_key}")
 
     for anchor in anchor_nodes:
         graph.node(anchor, label="", width="0", height="0", style="invis")
@@ -342,20 +352,20 @@ def _build_graph(data: _GraphData, max_step: int | None) -> graphviz.Digraph:
         graph.edge(anchor_nodes[i], anchor_nodes[i + 1], style="invis")
 
     # Anchors must be in the rank=same subgraph to enforce column ordering
-    for step in all_steps:
-        step_execs = exec_by_step.get(step, [])
+    for step_key in all_steps:
+        step_execs = exec_by_step.get(step_key, [])
         if step_execs:
             with graph.subgraph() as s:
                 s.attr(rank="same")
-                s.node(f"_anchor_exec_{step}")
+                s.node(f"_anchor_exec_{step_key}")
                 for node_id in step_execs:
                     s.node(node_id)
 
-        step_artifacts = artifacts_by_step.get(step, [])
-        if step_artifacts or step in steps_with_outputs:
+        step_artifacts = artifacts_by_step.get(step_key, [])
+        if step_artifacts or step_key in steps_with_outputs:
             with graph.subgraph() as s:
                 s.attr(rank="same")
-                s.node(f"_anchor_art_{step}")
+                s.node(f"_anchor_art_{step_key}")
                 for node_id in step_artifacts:
                     s.node(node_id)
 
@@ -371,7 +381,7 @@ def _build_graph(data: _GraphData, max_step: int | None) -> graphviz.Digraph:
         art_step = artifact_origin_step.get(artifact_id, 0)
 
         if direction == "input":
-            if art_step >= exec_step:
+            if _step_rank(art_step) >= _step_rank(exec_step):
                 graph.edge(
                     art_node,
                     exec_node,
@@ -382,7 +392,7 @@ def _build_graph(data: _GraphData, max_step: int | None) -> graphviz.Digraph:
                 )
             else:
                 graph.edge(art_node, exec_node, dir="both", arrowtail="dot")
-        elif art_step < exec_step:
+        elif _step_rank(art_step) < _step_rank(exec_step):
             graph.edge(
                 exec_node,
                 art_node,
@@ -401,7 +411,7 @@ def _build_graph(data: _GraphData, max_step: int | None) -> graphviz.Digraph:
         source_step = artifact_origin_step.get(source_id, 0)
         target_step = artifact_origin_step.get(target_id, 0)
 
-        if source_step > target_step:
+        if _step_rank(source_step) > _step_rank(target_step):
             graph.edge(
                 f"art_{source_id}",
                 f"art_{target_id}",
