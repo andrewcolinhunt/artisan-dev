@@ -161,8 +161,6 @@ class ModalRunner:
         resources: RunnerResources,
         applications: tuple[str, ...],
     ) -> None:
-        import modal
-
         function_profile("im-pending", resources)
         mounts = resolve_volume_mounts(self.volumes)
         providers = self._providers()
@@ -194,6 +192,8 @@ class ModalRunner:
         profile = function_profile(image.image_id, resources, volumes=mounts)
         if self._deployment_exists(image, profile):
             return
+        import modal
+
         app = modal.App()
         _function(app, profile)
         app.deploy(name=_deployment_name(self.app_name, image, profile))

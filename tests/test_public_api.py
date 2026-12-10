@@ -50,6 +50,7 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
         "read_operating_guide",
     ),
     "artisan.modal": (
+        "CANONICAL_MODAL_GPU_TYPES",
         "CallObservation",
         "ModalRunner",
         "ModalSoftware",
