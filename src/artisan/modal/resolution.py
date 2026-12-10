@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+from artisan.composites.base.called_operations import environment_key
 from artisan.modal.bindings import (
     PIXI,
     ModalFunctionProfile,
@@ -22,6 +24,7 @@ from artisan.orchestration.runner_api import (
     PreparedCalledOperation,
     PreparedExternalFiles,
     PreparedLocalBindings,
+    PreparedNativeEnvironment,
     PreparedToolBinding,
     RunnerResources,
     RuntimeCompatibility,
@@ -32,6 +35,9 @@ from artisan.orchestration.runner_api import (
     verify_runtime_compatibility,
 )
 
+if TYPE_CHECKING:
+    from artisan.composites.base.called_operations import CapturedCalledOperation
+
 
 def requirements(
     plan: CompiledPlan,
@@ -39,20 +45,20 @@ def requirements(
     applications: tuple[str, ...],
 ) -> tuple[tuple[str, ...], tuple[Environment, ...]]:
     """Use the trusted collector and compiled command selections as the sole recipe."""
-    if any(item.contract.execution.mode != "native" for item in plan.called_operations):
-        msg = "Modal configured callbacks must be native Python operations"
-        raise ValueError(msg)
     names, _ = observed_controller_sources(
         plan, providers, application_modules=applications
     )
-    declarations = tuple(
-        dict.fromkeys(
-            selected.declaration
-            for selected in select_tool_environments(plan)
-            if selected.declaration is not None
-        )
+    declarations = [
+        selected.declaration
+        for selected in select_tool_environments(plan)
+        if selected.declaration is not None
+    ]
+    declarations.extend(
+        item.environment
+        for item in plan.called_operations
+        if item.environment is not None
     )
-    return names, declarations
+    return names, tuple(dict.fromkeys(declarations))
 
 
 def function_profile(
@@ -110,6 +116,32 @@ def controller_compatibility(
     return selected
 
 
+def _select_environment_target(
+    declaration: Environment,
+    selected: ImageSelection,
+    worker: PreparedNativeEnvironment,
+) -> PreparedNativeEnvironment:
+    target = selected.targets[declaration]
+    return worker if target.digest == worker.digest else target
+
+
+def _bind_called_operation(
+    item: CapturedCalledOperation,
+    selected: ImageSelection,
+    worker: PreparedNativeEnvironment,
+) -> PreparedCalledOperation:
+    target = (
+        None
+        if item.environment is None
+        else _select_environment_target(item.environment, selected, worker)
+    )
+    return PreparedCalledOperation(
+        contract=item.contract,
+        environment_key=environment_key(item.definition, item.environment),
+        target=target,
+    )
+
+
 def bind_software(
     plan: CompiledPlan,
     selected: ImageSelection,
@@ -129,22 +161,25 @@ def bind_software(
             selection.call_path,
             worker
             if selection.declaration is None
-            or selected.targets[selection.declaration].digest == worker.digest
-            else selected.targets[selection.declaration],
+            else _select_environment_target(selection.declaration, selected, worker),
         )
         for selection in select_tool_environments(plan)
+    )
+    called_operations = tuple(
+        _bind_called_operation(item, selected, worker)
+        for item in plan.called_operations
+    )
+    has_commands = bool(tools) or any(
+        item.contract.execution.mode != "native" for item in called_operations
     )
     local = PreparedLocalBindings(
         worker=worker,
         tools=tools,
-        called_operations=tuple(
-            PreparedCalledOperation(contract=item.contract, environment_key=None)
-            for item in plan.called_operations
-        ),
+        called_operations=called_operations,
         pixi=PIXI,
         system_env=Path("/usr/bin/env"),
         launcher=image.startup.launcher,
-        command_witness=image.startup.layout.witness if tools else None,
+        command_witness=image.startup.layout.witness if has_commands else None,
         application_modules=applications,
         external_files=external_files or {},
     )

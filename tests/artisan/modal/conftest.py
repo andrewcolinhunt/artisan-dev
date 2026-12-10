@@ -46,6 +46,7 @@ from artisan.orchestration.runner_api import (
     Environment,
     EnvironmentSource,
     LocalLauncherIdentity,
+    PreparedCommandWitness,
     PreparedNativeEnvironment,
     RuntimeCompatibility,
     WorkerTransportHeader,
@@ -220,6 +221,16 @@ def prepared(tmp_path: Path) -> tuple[PreparedModalImage, Environment, Environme
         environments=environments,
         pixi_sha256="a" * 64,
         worker_entrypoint_sha256="f" * 64,
+        witness=PreparedCommandWitness(
+            executable=Path("/opt/artisan/command-witness"),
+            architecture="x86_64",
+            source_sha256="1" * 64,
+            binary_sha256="2" * 64,
+            recipe_sha256="3" * 64,
+            builder_digest="4" * 64,
+            compiler_version="gcc 13.0.0",
+            compiler_files=(),
+        ),
     )
     compatibility = RuntimeCompatibility.model_validate(
         {
