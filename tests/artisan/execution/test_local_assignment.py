@@ -1311,19 +1311,19 @@ def test_selected_target_changes_parent_software_identity(
     from artisan.composites.base.called_operations import capture_called_operations
     from artisan.execution import CalledOperation
     from artisan.operations.examples import DataGenerator
-    from artisan.schemas.execution.called_operations import PreparedCalledOperation
+    from artisan.schemas.execution.called_operations import ExternalCalledOperation
 
     contract = capture_called_operations({"generate": CalledOperation(DataGenerator)})[
         0
     ].contract
-    selected = PreparedCalledOperation(
-        contract=contract, environment_key=None, target=bindings.worker
+    first_item = ExternalCalledOperation(
+        contract=contract, callee_software_digest="a" * 64
     )
-    first = replace(bindings, called_operations=(selected,))
-    changed = bindings.worker.model_copy(update={"platform": "osx-arm64"})
-    second = replace(
-        bindings, called_operations=(selected.model_copy(update={"target": changed}),)
+    second_item = ExternalCalledOperation(
+        contract=contract, callee_software_digest="b" * 64
     )
+    first = replace(bindings, called_operations=(first_item,))
+    second = replace(bindings, called_operations=(second_item,))
     assert first.software_digest != second.software_digest
 
 
@@ -1331,10 +1331,20 @@ def test_shared_native_router_preserves_prepared_launch_options(
     tmp_path: Path,
     bindings: PreparedLocalBindings,
 ) -> None:
+    from artisan.execution.callback_router import CallbackRouter
     from artisan.execution.compute.native_routing import native_router
 
     software = LocalSoftware(tmp_path / "cache", bindings.pixi, bindings.system_env, {})
-    context = bindings._call_scope(bindings.worker, {}, step_number=4)
+    cb_router = CallbackRouter(
+        prepared={},
+        in_process_targets={},
+        worker_target=bindings.worker,
+        pixi=bindings.pixi,
+        system_env=bindings.system_env,
+        runtime_env={},
+        working_root=tmp_path,
+        step_number=4,
+    )
     router = native_router(
         bindings.worker,
         pixi=bindings.pixi,
@@ -1344,14 +1354,12 @@ def test_shared_native_router_preserves_prepared_launch_options(
         gpu=bindings.native_gpu,
         sensitive_values=("synthetic-private",),
         local_software=software,
-        command_scope=context,
-        native_scope=context,
+        callback_router=cb_router,
     )
     assert router.target is bindings.worker
     assert router.runtime_env == {"SERVICE_TOKEN": "synthetic-selected"}
     assert router.witness is bindings.command_witness
     assert router.gpu is bindings.native_gpu
     assert router.local_software is software
-    assert router.command_scope is context
-    assert router.native_scope is context
+    assert router.callback_router is cb_router
     assert router.sensitive_values == ("synthetic-private",)

@@ -301,13 +301,13 @@ def test_missing_volume_endpoint_does_not_deploy_or_read_payloads(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    image, worker, _ = prepared
+    image, worker, tool = prepared
     publish_image(image, cache_root=tmp_path)
     names = tuple(
         package.name for package in image.startup.worker.compatibility.packages
     )
     monkeypatch.setattr(ModalRunner, "_providers", lambda _self: ())
-    monkeypatch.setattr(runner, "requirements", lambda *_args: (names, ()))
+    monkeypatch.setattr(runner, "requirements", lambda *_args: (names, (tool,)))
     monkeypatch.setattr(
         runner,
         "controller_compatibility",
