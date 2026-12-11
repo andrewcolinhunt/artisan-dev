@@ -85,7 +85,7 @@ def normalize_root_selection(
     policy = invocation_policy(instance)
     scientific = bool(_SCIENTIFIC_BATCH_FIELDS & batch_patch.keys())
     if policy.independent_input_streams and (group_by is not None or scientific):
-        msg = "Whole-stream creators reject explicit pairing or scientific batching"
+        msg = "Whole-stream definitions reject explicit pairing or scientific batching"
         raise ValueError(msg)
     batch = merge_batch_strategy(instance.batch_strategy, batch_patch)
     selected_policy = None

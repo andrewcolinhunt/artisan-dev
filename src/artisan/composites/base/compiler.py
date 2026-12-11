@@ -130,7 +130,12 @@ def _compile(
         raise ValueError(msg)
     instance = instantiate_parameters(definition, params)
     selection = RootSelection(
-        policy=InvocationPolicy() if isinstance(instance, CompositeDefinition) else None
+        policy=InvocationPolicy(
+            independent_input_streams=instance.independent_input_streams,
+            shared_input_roles=instance.shared_input_roles,
+        )
+        if isinstance(instance, CompositeDefinition)
+        else None
     )
     return _compile_instance(definition, instance, stack, selection, captured=captured)
 
@@ -153,6 +158,7 @@ def _compile_instance(
             ),
             root_selection=selection,
         )
+    _validate_composite_policy(instance)
     context = CompositeContext(recipe, (*stack, definition), captured=captured)
     instance.compose(context)
     return replace(context.finish(), root_selection=selection)
@@ -187,4 +193,10 @@ def _validate_creator_policy(instance: OperationDefinition, *, nested: bool) -> 
         or instance.is_command_op()
     ):
         msg = "Independent streams require a native whole-stream reducer without grouping or execute splitting"
+        raise ValueError(msg)
+
+
+def _validate_composite_policy(instance: CompositeDefinition) -> None:
+    if instance.independent_input_streams and instance.group_by is not None:
+        msg = "Independent streams cannot be combined with input pairing"
         raise ValueError(msg)
