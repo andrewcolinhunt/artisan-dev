@@ -206,3 +206,230 @@ def test_shared_optional_recipe_keeps_published_canonical_identity(
     assert canonical_json_bytes(recipe.model_dump(mode="json")) == encoded
     assert recipe.digest == digest
     assert compile_captured_definition(definition, recipe).recipe == recipe
+
+
+def test_composite_independent_input_streams_and_shared_roles_contracts() -> None:
+    from enum import StrEnum
+
+    from artisan.composites import CompositeContext, CompositeDefinition
+    from artisan.execution import CalledOperation
+    from artisan.operations.base.operation_definition import OperationDefinition
+    from artisan.schemas import (
+        ArtifactResult,
+        ExecuteInput,
+        OutputSpec,
+        PostprocessInput,
+    )
+    from artisan.schemas.artifact.metric import MetricArtifact
+    from artisan.schemas.specs.input_models import PreprocessInput
+
+    class _MultiStreamReducer(OperationDefinition):
+        name = "test_contract_multi_stream_reducer"
+        independent_input_streams: ClassVar[bool] = True
+        per_artifact_dispatch: ClassVar[bool] = False
+
+        class InputRole(StrEnum):
+            candidates = "candidates"
+            target = "target"
+            off_targets = "off_targets"
+
+        class OutputRole(StrEnum):
+            scores = "scores"
+
+        inputs: ClassVar = {
+            "candidates": InputSpec(artifact_type="metric", materialize=False),
+            "target": InputSpec(artifact_type="metric", materialize=False),
+            "off_targets": InputSpec(
+                artifact_type="metric", required=False, materialize=False
+            ),
+        }
+        outputs: ClassVar = {
+            "scores": OutputSpec(
+                artifact_type="metric",
+                derives_from={"inputs": ["candidates", "target", "off_targets"]},
+                optional_parent_roles=("off_targets",),
+            )
+        }
+
+        def preprocess(self, inputs: PreprocessInput) -> dict[str, object]:
+            return {
+                role: [a.values for a in artifacts]
+                for role, artifacts in inputs.input_artifacts.items()
+            }
+
+        def execute_function(self, inputs: ExecuteInput) -> dict[str, object]:
+            return dict(inputs.inputs)
+
+        def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
+            return ArtifactResult()
+
+    class _IndependentComposite(CompositeDefinition):
+        name = "test_contract_independent_composite"
+        independent_input_streams: ClassVar[bool] = True
+
+        class InputRole(StrEnum):
+            candidates = "candidates"
+            target = "target"
+            off_targets = "off_targets"
+
+        class OutputRole(StrEnum):
+            scores = "scores"
+
+        inputs: ClassVar = dict(_MultiStreamReducer.inputs)
+        outputs: ClassVar = {"scores": OutputSpec(artifact_type="metric")}
+
+        def compose(self, ctx: CompositeContext) -> None:
+            scored = ctx.call(
+                _MultiStreamReducer,
+                inputs={
+                    "candidates": ctx.input("candidates"),
+                    "target": ctx.input("target"),
+                    "off_targets": ctx.input("off_targets"),
+                },
+            )
+            ctx.output("scores", scored.output("scores"))
+
+    class _OuterWrappingIndependent(CompositeDefinition):
+        name = "test_contract_outer_wrapping_independent"
+        independent_input_streams: ClassVar[bool] = True
+
+        class InputRole(StrEnum):
+            candidates = "candidates"
+            target = "target"
+            off_targets = "off_targets"
+
+        class OutputRole(StrEnum):
+            scores = "scores"
+
+        inputs: ClassVar = dict(_MultiStreamReducer.inputs)
+        outputs: ClassVar = {"scores": OutputSpec(artifact_type="metric")}
+
+        def compose(self, ctx: CompositeContext) -> None:
+            inner = ctx.call(
+                _IndependentComposite,
+                inputs={
+                    "candidates": ctx.input("candidates"),
+                    "target": ctx.input("target"),
+                    "off_targets": ctx.input("off_targets"),
+                },
+            )
+            ctx.output("scores", inner.output("scores"))
+
+    plan = compile_definition(_IndependentComposite)
+    assert plan.recipe.policy.independent_input_streams is True
+    assert plan.recipe.policy.shared_input_roles == ()
+    assert (
+        compile_captured_definition(_IndependentComposite, plan.recipe).recipe
+        == plan.recipe
+    )
+
+    # Nested compilation preserves independent_input_streams without failing RootSelection.
+    nested_plan = compile_definition(_OuterWrappingIndependent)
+    assert nested_plan.calls[0].plan.recipe.policy.independent_input_streams is True
+
+    # CalledOperation capture preserves composite independent_input_streams policy.
+    parent_plan = compile_definition(
+        DataGenerator,
+        called_operations={"score": CalledOperation(_IndependentComposite)},
+    )
+    assert (
+        parent_plan.recipe.called_operations[0].policy.independent_input_streams is True
+    )
+
+    # Reject explicit pairing or scientific batching on whole-stream composite.
+    with pytest.raises(ValueError, match="Whole-stream"):
+        compile_definition(_IndependentComposite, group_by=GroupByStrategy.ZIP)
+    with pytest.raises(ValueError, match="Whole-stream"):
+        compile_definition(
+            _IndependentComposite, batch_strategy={"artifacts_per_unit": 2}
+        )
+
+    class _IndependentWithGroupBy(_IndependentComposite):
+        name = "test_contract_independent_with_group_by"
+        group_by: GroupByStrategy | None = GroupByStrategy.ZIP
+
+    with pytest.raises(ValueError, match="Independent streams"):
+        compile_definition(_IndependentWithGroupBy)
+
+    class _IndependentWithShared(_IndependentComposite):
+        name = "test_contract_independent_with_shared"
+        shared_input_roles: ClassVar[tuple[str, ...]] = ("target",)
+
+    with pytest.raises(ValueError, match="independent"):
+        compile_definition(_IndependentWithShared)
+
+    class _SharedComposite(CompositeDefinition):
+        name = "test_contract_shared_composite"
+        shared_input_roles: ClassVar[tuple[str, ...]] = ("offset",)
+
+        class InputRole(StrEnum):
+            source = "source"
+            offset = "offset"
+            context = "context"
+
+        class OutputRole(StrEnum):
+            metrics = "metrics"
+
+        inputs: ClassVar = dict(SharedOffset.inputs)
+        outputs: ClassVar = {"metrics": OutputSpec(artifact_type="metric")}
+
+        def compose(self, ctx: CompositeContext) -> None:
+            step = ctx.call(
+                SharedOffset,
+                inputs={
+                    "source": ctx.input("source"),
+                    "offset": ctx.input("offset"),
+                    "context": ctx.input("context"),
+                },
+            )
+            ctx.output("metrics", step.output("metrics"))
+
+    shared_plan = compile_definition(_SharedComposite)
+    assert shared_plan.recipe.schema_version == 2
+    assert shared_plan.recipe.policy.shared_input_roles == ("offset",)
+    assert (
+        compile_captured_definition(_SharedComposite, shared_plan.recipe).recipe
+        == shared_plan.recipe
+    )
+
+    class _OuterWrappingShared(_SharedComposite):
+        name = "test_contract_outer_wrapping_shared"
+
+        def compose(self, ctx: CompositeContext) -> None:
+            inner = ctx.call(
+                _SharedComposite,
+                inputs={
+                    "source": ctx.input("source"),
+                    "offset": ctx.input("offset"),
+                    "context": ctx.input("context"),
+                },
+            )
+            ctx.output("metrics", inner.output("metrics"))
+
+    outer_shared = compile_definition(_OuterWrappingShared)
+    assert outer_shared.calls[0].plan.recipe.policy.shared_input_roles == ("offset",)
+
+    # Invalid shared_input_roles on composites are rejected identically to creators.
+    for bad_roles in (("offset", "offset"), ("missing",), ("context",)):
+        bad_cls = type(
+            "InvalidCompositeSharing",
+            (_SharedComposite,),
+            {
+                "name": f"bad_comp_sharing_{len(bad_roles)}_{bad_roles[0]}",
+                "shared_input_roles": bad_roles,
+            },
+        )
+        with pytest.raises(ValueError, match="Shared"):
+            compile_definition(bad_cls)
+
+    class _AllSharedComposite(_SharedComposite):
+        name = "test_contract_all_shared_composite"
+        shared_input_roles: ClassVar[tuple[str, ...]] = ("source", "offset", "context")
+        inputs: ClassVar = {
+            role: InputSpec(artifact_type="metric", materialize=False)
+            for role in SharedOffset.inputs
+        }
+
+    with pytest.raises(ValueError, match="nonshared"):
+        compile_definition(_AllSharedComposite)
+    del MetricArtifact
