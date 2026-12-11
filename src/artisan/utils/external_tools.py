@@ -315,11 +315,6 @@ def run_command(
 
 
 @runtime_checkable
-class _ConfiguredCallHandoff(Protocol):
-    def write_call_handoff(self) -> dict[str, Any]: ...
-
-
-@runtime_checkable
 class _ContainerCommandEnvironment(Protocol):
     def prepare_container_argv(
         self, command: list[str], cwd: str | None
@@ -332,17 +327,11 @@ class _PreparedCommandLaunch:
     env: dict[str, str]
     external: bool
     docker_create: list[str] | None
-    call_context: dict[str, Any] | None
 
 
 def _prepare_command_launch(
     environment: Any, cmd: list[str], cwd: str | None
 ) -> _PreparedCommandLaunch:
-    call_context = (
-        environment.write_call_handoff()
-        if isinstance(environment, _ConfiguredCallHandoff)
-        else None
-    )
     if isinstance(environment, _ContainerCommandEnvironment):
         argv, docker_create = environment.prepare_container_argv(cmd, cwd)
     else:
@@ -354,7 +343,6 @@ def _prepare_command_launch(
         external=getattr(environment, "cancellation_scope", "external")
         != "process_group",
         docker_create=docker_create,
-        call_context=call_context,
     )
 
 
@@ -383,7 +371,6 @@ def _run_managed(
                 merged=streaming,
                 external=launch.external,
                 docker_create=launch.docker_create,
-                call_context=launch.call_context,
             )
             attempt.launch_seconds = command.launch_seconds
         except BaseException:
