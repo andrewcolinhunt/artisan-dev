@@ -14,7 +14,7 @@ import time
 import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -771,8 +771,10 @@ class CallbackServer:
         self._socket_dir = socket_dir
         self.socket_path = socket_path
         self._listener = listener
+        ctx = copy_context()
         self._thread = threading.Thread(
-            target=self._serve,
+            target=ctx.run,
+            args=(self._serve,),
             name="artisan-callback-server",
             daemon=True,
         )
