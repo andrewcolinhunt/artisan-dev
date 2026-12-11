@@ -261,15 +261,11 @@ def invocation_policy(instance: Instance) -> InvocationPolicy:
     """Capture scientific invocation defaults without transport packing."""
     return InvocationPolicy(
         group_by=instance.group_by,
-        independent_input_streams=instance.independent_input_streams
-        if isinstance(instance, OperationDefinition)
-        else False,
+        independent_input_streams=instance.independent_input_streams,
         per_artifact_dispatch=instance.per_artifact_dispatch
         if isinstance(instance, OperationDefinition)
         else True,
         artifacts_per_unit=instance.batch_strategy.artifacts_per_unit,
         max_artifacts_per_unit=instance.batch_strategy.max_artifacts_per_unit,
-        shared_input_roles=instance.shared_input_roles
-        if isinstance(instance, OperationDefinition)
-        else (),
+        shared_input_roles=instance.shared_input_roles,
     )

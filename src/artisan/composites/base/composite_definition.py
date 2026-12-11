@@ -50,6 +50,12 @@ class CompositeDefinition(BaseModel):
 
     outputs: ClassVar[dict[str, OutputSpec]] = {}
 
+    independent_input_streams: ClassVar[bool] = False
+    """If True, root input roles can have different lengths and run as one stream."""
+
+    shared_input_roles: ClassVar[tuple[str, ...]] = ()
+    """Required singleton input roles attached once to every root partition."""
+
     runner_resources: RunnerResources = Field(
         default_factory=lambda: RunnerResources.model_validate({})
     )

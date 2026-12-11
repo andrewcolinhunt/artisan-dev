@@ -205,11 +205,9 @@ class DefinitionContract(_RecipeModel):
         shared = set(self.policy.shared_input_roles)
         required = {spec.role for spec in self.inputs if spec.required}
         if shared and (
-            self.definition.kind != "creator"
-            or not shared <= required
-            or not ({spec.role for spec in self.inputs} - shared)
+            not shared <= required or not ({spec.role for spec in self.inputs} - shared)
         ):
-            msg = "Shared roles require declared required creator inputs and a nonshared role"
+            msg = "Shared roles require declared required inputs and a nonshared role"
             raise ValueError(msg)
         return self
 
