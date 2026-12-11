@@ -7,6 +7,7 @@ from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from threading import RLock
+from typing import Literal
 from uuid import uuid4
 
 from fsspec import AbstractFileSystem
@@ -46,7 +47,9 @@ _call_lock = RLock()
 
 
 def _definition_identity_dict(definition: Definition) -> dict[str, str]:
-    kind = "creator" if issubclass(definition, OperationDefinition) else "composite"
+    kind: Literal["creator", "composite"] = (
+        "creator" if issubclass(definition, OperationDefinition) else "composite"
+    )
     return DefinitionIdentity(
         kind=kind,
         name=definition.name,

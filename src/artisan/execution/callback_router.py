@@ -18,7 +18,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import uuid4
 
 from fsspec import AbstractFileSystem
@@ -153,7 +153,9 @@ class IsolatedCallbackDispatcher(Protocol):
 
 
 def _definition_identity(definition: Definition) -> DefinitionIdentity:
-    kind = "creator" if issubclass(definition, OperationDefinition) else "composite"
+    kind: Literal["creator", "composite"] = (
+        "creator" if issubclass(definition, OperationDefinition) else "composite"
+    )
     return DefinitionIdentity(
         kind=kind,
         name=definition.name,

@@ -862,8 +862,8 @@ def bind_local_software(
                 declaration, cache_root, tool_backend, docker, apptainer
             )
 
-    effective_parent_resources = parent_resources or RunnerResources(
-        gpus=native_gpu.device_count if native_gpu is not None else 0
+    effective_parent_resources = parent_resources or RunnerResources.model_validate(
+        {"gpus": len(native_gpu.devices) if native_gpu is not None else 0}
     )
     classified = classify_called_operations(
         plan,
