@@ -32,6 +32,13 @@ CONTROL_NAMES = frozenset(
         "NVIDIA_DRIVER_CAPABILITIES",
     }
 )
+STRIPPED_CALLBACK_NAMES = frozenset(
+    {
+        "ARTISAN_CALLBACK_SOCKET",
+        "ARTISAN_CALLBACK_TOKEN",
+        "ARTISAN_CALLBACK_DIR",
+    }
+)
 
 
 def _configuration(encoded: bytes) -> dict[str, Any]:
@@ -163,6 +170,8 @@ def _environment(
                 environment[key] = original[key]
             else:
                 environment.pop(key, None)
+    for key in STRIPPED_CALLBACK_NAMES:
+        environment.pop(key, None)
     return environment
 
 

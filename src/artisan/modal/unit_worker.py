@@ -18,6 +18,7 @@ from pydantic import (
 )
 
 from artisan.modal import transport
+from artisan.modal.callbacks import modal_callback_transfer_scope
 from artisan.modal.diagnostics import redacted_message
 from artisan.modal.gpu import GPUProbe, GPUProfileMismatchError, probe_gpu
 from artisan.modal.runtime import try_capture_modal_task_id
@@ -269,7 +270,11 @@ def invoke_unit(encoded: bytes) -> bytes:
             )
 
         try:
-            outcome = execute_call(request.call, InertCallControl())
+            with modal_callback_transfer_scope(
+                volume_id=request.transfer_volume_id,
+                prefix=f"/callbacks/unit-{request.unit_index}",
+            ):
+                outcome = execute_call(request.call, InertCallControl())
         except GPUProfileMismatchError as gpu_error:
             outcome = _closed_infrastructure_outcome(
                 reply_context,

@@ -13,10 +13,13 @@ from artisan.modal.volumes import ModalVolumeMount, validate_volume_mounts
 from artisan.orchestration.runner_api import (
     DerivedWheel,
     EnvironmentSource,
+    GPUCompatibilityProfile,
     LocalLauncherIdentity,
+    PreparedCalleePayload,
     PreparedCommandWitness,
     PreparedNativeEnvironment,
 )
+from artisan.schemas.composites.plan import CalledOperationContract
 
 PIXI = Path("/usr/local/bin/artisan-pixi")
 BUILDER = Path("/opt/artisan/builder")
@@ -206,3 +209,28 @@ class ModalFunctionRuntimeWithVolumes(ModalFunctionRuntime):
 
 
 type ModalFunctionProfile = ModalFunctionRuntime | ModalFunctionRuntimeWithVolumes
+
+
+class RemoteModalCalledOperation(_ClosedModel):
+    """Standalone deployed Modal callback function bound to one external callee key."""
+
+    contract: CalledOperationContract
+    app_name: str = Field(min_length=1, max_length=64)
+    function_name: Literal["callback"] = "callback"
+    image_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    function: ModalFunctionProfile
+    runtime: ModalRuntimePayload
+    gpu: GPUCompatibilityProfile | None = None
+    callee_software_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    callee_payload: PreparedCalleePayload
+
+    @model_validator(mode="after")
+    def _validate_gpu_profile(self) -> Self:
+        if bool(self.function.gpu_count) != (self.gpu is not None) or (
+            self.gpu is not None and self.gpu.device_count != self.function.gpu_count
+        ):
+            message = (
+                "Remote Modal callee GPU profile differs from its assigned resources"
+            )
+            raise ValueError(message)
+        return self
