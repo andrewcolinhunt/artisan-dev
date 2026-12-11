@@ -9,8 +9,9 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, ClassVar, Literal, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
 
+from artisan.execution.callback_client import CALLBACK_ENV
 from artisan.execution.compute.base import ExecuteRouter
 from artisan.execution.compute.invoke import tool_command_inputs
 from artisan.execution.compute.local import LocalExecuteRouter
@@ -32,13 +33,19 @@ from artisan.execution.local_software import (
 from artisan.execution.recording.commands import invocation_scope, reserve_invocations
 from artisan.execution.scientific_failure import scientific_phase
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.schemas.execution.called_operations import ConfiguredCallScope
 from artisan.schemas.execution.command_witness import PreparedCommandWitness
 from artisan.schemas.execution.gpu import NativeGPUAllocation
 from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
 from artisan.schemas.specs.input_models import ExecuteInput
 from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
-from artisan.utils.external_tools import ExternalToolError, run_command
+from artisan.utils.external_tools import (
+    ExternalToolError,
+    _ContainerCommandEnvironment,
+    run_command,
+)
+
+if TYPE_CHECKING:
+    from artisan.execution.callback_router import CallbackRouter
 
 
 class CommandEnvironment(Protocol):
@@ -59,6 +66,7 @@ def freeze_runtime_injections(environment: Mapping[str, str]) -> Mapping[str, st
         "VIRTUAL_ENV",
         LOCAL_SOFTWARE_ENV,
         *COMMAND_ATTACHMENT_ENV,
+        *CALLBACK_ENV,
     }
     if reserved & injections.keys() or any(
         key.startswith(("PYTHON", "LD_", "DYLD_", "CONDA_", "PIXI_"))
@@ -126,6 +134,9 @@ class PreparedCommandEnvironment:
             **native_gpu_environment(self.gpu, self.env),
             **(self.local_software.environment() if self.local_software else {}),
         }
+        unset_args: list[str] = []
+        for key in CALLBACK_ENV:
+            unset_args.extend(["-u", key])
         return [
             str(self.pixi),
             "run",
@@ -138,6 +149,7 @@ class PreparedCommandEnvironment:
             "-e",
             self.target.source.name,
             str(self.system_env),
+            *unset_args,
             *[f"{key}={value}" for key, value in overrides.items()],
             *resolved,
         ]
@@ -148,7 +160,7 @@ class PreparedCommandEnvironment:
         home.mkdir(parents=True, exist_ok=True)
         temporary.mkdir(parents=True, exist_ok=True)
         if self._activation_env is not None:
-            return {
+            env = {
                 "LANG": "C.UTF-8",
                 **self._activation_env,
                 "HOME": str(home),
@@ -162,6 +174,9 @@ class PreparedCommandEnvironment:
                 **native_gpu_environment(self.gpu, self.env),
                 **(self.local_software.environment() if self.local_software else {}),
             }
+            for key in CALLBACK_ENV:
+                env.pop(key, None)
+            return env
         return {
             "PATH": os.defpath,
             "HOME": str(home),
@@ -171,6 +186,60 @@ class PreparedCommandEnvironment:
             **native_gpu_environment(self.gpu, self.env),
             **(self.local_software.environment() if self.local_software else {}),
         }
+
+
+@dataclass(frozen=True)
+class CallbackCommandEnvironment:
+    """Inject ARTISAN_CALLBACK_* IPC environment variables for a calling command."""
+
+    environment: CommandEnvironment
+    callback_env: Mapping[str, str]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.environment, name)
+
+    def wrap_command(self, command: list[str], cwd: str | None = None) -> list[str]:
+        wrapped = self.environment.wrap_command(command, cwd)
+        # If the inner environment uses `pixi run ... /usr/bin/env -u ARTISAN_CALLBACK_*`,
+        # append the callback env overrides right after the unset flags.
+        if (
+            isinstance(self.environment, PreparedCommandEnvironment)
+            and self.environment._activation_env is None
+        ):
+            system_env = str(self.environment.system_env)
+            if system_env in wrapped:
+                idx = wrapped.index(system_env) + 1
+                stripped = [
+                    item
+                    for i, item in enumerate(wrapped)
+                    if not (
+                        i >= idx
+                        and (
+                            item in CALLBACK_ENV
+                            or (
+                                item == "-u"
+                                and i + 1 < len(wrapped)
+                                and wrapped[i + 1] in CALLBACK_ENV
+                            )
+                        )
+                    )
+                ]
+                insert_at = stripped.index(system_env) + 1
+                injections = [
+                    f"{key}={value}" for key, value in self.callback_env.items()
+                ]
+                return [*stripped[:insert_at], *injections, *stripped[insert_at:]]
+        return wrapped
+
+    def prepare_container_argv(
+        self, command: list[str], cwd: str | None
+    ) -> tuple[list[str], list[str] | None]:
+        if isinstance(self.environment, _ContainerCommandEnvironment):
+            return self.environment.prepare_container_argv(command, cwd)
+        return self.wrap_command(command, cwd), None
+
+    def prepare_env(self) -> dict[str, str]:
+        return {**self.environment.prepare_env(), **self.callback_env}
 
 
 class PreparedExecuteRouter(ExecuteRouter):
@@ -191,8 +260,7 @@ class PreparedExecuteRouter(ExecuteRouter):
         sensitive_values: tuple[str, ...] = (),
         gpu: NativeGPUAllocation | None = None,
         local_software: LocalSoftware | None = None,
-        native_scope: ConfiguredCallScope | None = None,
-        command_scope: ConfiguredCallScope | None = None,
+        callback_router: CallbackRouter | None = None,
     ) -> None:
         self.target = target
         self.pixi = pixi
@@ -204,19 +272,18 @@ class PreparedExecuteRouter(ExecuteRouter):
         self.witness = witness
         self.sensitive_values = sensitive_values
         self.local_software = local_software
-        self.native_scope = native_scope
-        self.command_scope = command_scope
+        self.callback_router = callback_router
 
     @contextmanager
     def context(self) -> Iterator[None]:
-        """Expose selected software and callback bindings during native phases."""
+        """Expose selected software and callback router during native phases."""
         with ExitStack() as stack:
             if self.local_software is not None:
                 stack.enter_context(local_software_scope(self.local_software))
-            if self.native_scope is not None:
-                from artisan.execution.configured_calls import configured_calls
+            if self.callback_router is not None:
+                from artisan.execution.callback_router import bind_callback_router
 
-                stack.enter_context(configured_calls(self.native_scope))
+                stack.enter_context(bind_callback_router(self.callback_router))
             yield
 
     def route_execute(
@@ -244,7 +311,9 @@ class PreparedExecuteRouter(ExecuteRouter):
                     else None
                 )
                 if self.command_environment is not None:
-                    environment = self.command_environment(Path(sandbox_root), witness)
+                    environment: CommandEnvironment = self.command_environment(
+                        Path(sandbox_root), witness
+                    )
                 else:
                     assert self.target is not None
                     environment = PreparedCommandEnvironment(
@@ -257,16 +326,6 @@ class PreparedExecuteRouter(ExecuteRouter):
                         self.gpu,
                         self.local_software,
                     )
-                if self.command_scope is not None:
-                    from artisan.execution.configured_calls import (
-                        ConfiguredCommandEnvironment,
-                    )
-
-                    environment = ConfiguredCommandEnvironment(
-                        environment,
-                        self.command_scope,
-                        Path(sandbox_root) / "command-runtime",
-                    )
                 prepared = (
                     inputs.inputs
                     if operation.run_function_as_command
@@ -274,20 +333,44 @@ class PreparedExecuteRouter(ExecuteRouter):
                 )
                 with scientific_phase("execute_command"):
                     command = operation.execute_command(prepared)
-                try:
-                    result = run_command(
-                        environment,
-                        command,
-                        cwd=inputs.execute_dir,
-                        log_path=inputs.log_path,
-                        log_mode="a",
-                        sensitive_values=self.sensitive_values,
-                    )
-                except ExternalToolError as error:
-                    if witness is not None and witness.verify_exit(error.return_code):
-                        with scientific_phase("execute"):
-                            raise
-                    raise
+                with ExitStack() as launch_stack:
+                    launch_env = environment
+                    launch_sensitive = self.sensitive_values
+                    if (
+                        self.callback_router is not None
+                        and self.callback_router.prepared
+                        and operation.calls_operations
+                    ):
+                        from artisan.execution.callback_router import CallbackServer
+
+                        server = launch_stack.enter_context(
+                            CallbackServer(
+                                self.callback_router,
+                                callback_dir=Path(sandbox_root)
+                                / "command-runtime"
+                                / "callbacks",
+                            )
+                        )
+                        launch_env = CallbackCommandEnvironment(
+                            environment, server.env_vars()
+                        )
+                        launch_sensitive = (*launch_sensitive, server.token)
+                    try:
+                        result = run_command(
+                            launch_env,
+                            command,
+                            cwd=inputs.execute_dir,
+                            log_path=inputs.log_path,
+                            log_mode="a",
+                            sensitive_values=launch_sensitive,
+                        )
+                    except ExternalToolError as error:
+                        if witness is not None and witness.verify_exit(
+                            error.return_code
+                        ):
+                            with scientific_phase("execute"):
+                                raise
+                        raise
                 if witness is not None:
                     witness.verify_exit(result.returncode)
                 results.append(None)

@@ -195,44 +195,29 @@ def test_callback_qualification_checks_actual_target_packages_without_controller
         )
 
 
-def test_callback_caller_collects_framework_and_selected_package_requirements(
+def test_in_process_called_definitions_exclude_foreign_environments(
     tmp_path: Path,
-    qualified: PreparedNativeEnvironment,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from artisan.composites.base.compiler import compile_definition
     from artisan.execution import CalledOperation
-    from artisan.execution.environments.configured_calls import resolve_callback_caller
-    from artisan.execution.worker_requirements import observed_controller_sources
-    from artisan.operations.base import OperationDefinition
-    from artisan.operations.examples import DataGenerator
+    from artisan.execution.environments.called_operations import (
+        in_process_called_definitions,
+    )
+    from artisan.operations.examples import DataGenerator, StreamingEcho
     from artisan.schemas import Environment
 
+    worker = Environment.from_pixi(tmp_path / "pixi.toml", name="worker")
+    foreign = Environment.from_pixi(tmp_path / "pixi.toml", name="foreign")
+
+    class ForeignEcho(StreamingEcho):
+        name = "foreign_echo_qualification_test"
+        environment: Environment | None = foreign
+
     plan = compile_definition(
-        DataGenerator, called_operations={"generate": CalledOperation(DataGenerator)}
+        DataGenerator,
+        called_operations={
+            "local_gen": CalledOperation(DataGenerator),
+            "foreign_echo": CalledOperation(ForeignEcho),
+        },
     )
-    names, sources = observed_controller_sources(plan, (OperationDefinition,))
-    monkeypatch.setattr(
-        "artisan.execution.environments.worker_qualification.qualified_controller_sources",
-        lambda *args: sources,
-    )
-    selected = []
-
-    def lookup(
-        target: PreparedNativeEnvironment, required: tuple[str, ...], **kwargs: object
-    ) -> PreparedNativeEnvironment:
-        selected.append(required)
-        return target
-
-    monkeypatch.setattr(
-        "artisan.execution.environments.configured_calls.lookup_worker_qualification",
-        lookup,
-    )
-    resolve_callback_caller(
-        plan,
-        Environment.from_pixi(tmp_path / "pixi.toml"),
-        qualified,
-        cache_root=tmp_path,
-        application_modules=(),
-    )
-    assert selected == [names]
+    assert in_process_called_definitions(plan, worker) == (DataGenerator,)

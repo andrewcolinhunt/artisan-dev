@@ -116,6 +116,11 @@ def _select_image(
         declaration: _select_target(binding, declaration, observed)
         for declaration in dict.fromkeys((worker, *tools))
     }
+    expected_digests = {target.source.digest for target in targets.values()}
+    actual_digests = {target.source.digest for target in binding.startup.targets}
+    if actual_digests != expected_digests:
+        message = "Prepared image targets differ from exact selection"
+        raise MissingPreparedImage(message)
     selected = targets[worker]
     compatibility = selected.compatibility
     if (

@@ -29,6 +29,13 @@ class AssignmentSoftware(Protocol):
         ...
 
 
+@runtime_checkable
+class ConfiguredCallsSoftware(Protocol):
+    """Capability marker for resolved software that supports configured callbacks."""
+
+    supports_configured_calls: bool
+
+
 class AssignmentHandle(Protocol):
     """Exact unit ownership retained until execution and cleanup have settled."""
 

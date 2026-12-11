@@ -58,7 +58,7 @@ class CompiledPlan:
         current["cacheable"] = (
             current["cacheable"]
             and all(call.plan.recipe.cacheable for call in self.calls)
-            and all(item.contract.cacheable for item in self.called_operations)
+            and all(item.cacheable for item in self.recipe.called_operations)
         )
         if current != self.recipe.model_dump(include=set(current)):
             msg = "Definition execution configuration changed; compile the plan again"

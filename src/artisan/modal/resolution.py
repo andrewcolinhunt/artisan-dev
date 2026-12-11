@@ -4,24 +4,28 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import Literal, cast
 
-from artisan.composites.base.called_operations import environment_key
+from artisan.execution.environments.requirements import ToolEnvironmentSelection
 from artisan.modal.bindings import (
     PIXI,
     ModalFunctionProfile,
     ModalFunctionRuntime,
     ModalFunctionRuntimeWithVolumes,
     PreparedModalImage,
+    RemoteModalCalledOperation,
 )
 from artisan.modal.gpu_types import validate_modal_gpu_type
 from artisan.modal.image_store import ImageSelection
 from artisan.modal.software import ModalSoftware
 from artisan.modal.volumes import ModalVolumeMount
 from artisan.orchestration.runner_api import (
+    ClassifiedCalledOperation,
     CompiledPlan,
     Environment,
+    ExternalCalledOperation,
     GPUCompatibilityProfile,
+    InProcessCalledOperation,
     PreparedCalledOperation,
     PreparedExternalFiles,
     PreparedLocalBindings,
@@ -29,37 +33,93 @@ from artisan.orchestration.runner_api import (
     PreparedToolBinding,
     RunnerResources,
     RuntimeCompatibility,
+    callee_definitions,
+    classify_called_operations,
+    contract_has_commands,
+    controller_definition_sources,
     controller_worker_sources,
     observed_controller_sources,
+    observed_definition_sources,
+    seal_callee_payload,
     select_runtime_compatibility,
     select_tool_environments,
     verify_runtime_compatibility,
 )
 
-if TYPE_CHECKING:
-    from artisan.composites.base.called_operations import CapturedCalledOperation
+
+def validate_modal_plan(
+    plan: CompiledPlan,
+    worker_environment: Environment,
+    parent_resources: RunnerResources,
+) -> tuple[ClassifiedCalledOperation, ...]:
+    """Validate parent and callback routing/resources before any image or SDK work."""
+    function_profile("im-pending", parent_resources)
+    classified = classify_called_operations(
+        plan, worker_environment, parent_resources=parent_resources
+    )
+    if plan.called_operations:
+        parent_foreign = tuple(
+            dict.fromkeys(
+                selection.declaration
+                for selection in select_tool_environments(plan)
+                if selection.declaration is not None
+                and selection.declaration != worker_environment
+            )
+        )
+        if len(parent_foreign) > 1:
+            msg = (
+                "Modal steps with called_operations support at most one distinct "
+                "foreign parent tool environment"
+            )
+            raise ValueError(msg)
+        for item in classified:
+            if item.route != "isolated":
+                continue
+            if len(item.tool_environments) > 1:
+                msg = (
+                    f"Modal callback {item.captured.contract.key!r} spans "
+                    f"{len(item.tool_environments)} distinct foreign tool environments; "
+                    "split it into separate called_operations entries"
+                )
+                raise ValueError(msg)
+            function_profile("im-pending", item.callee_resources)
+    return classified
 
 
 def requirements(
     plan: CompiledPlan,
     providers: tuple[type, ...],
     applications: tuple[str, ...],
+    worker_environment: Environment | None = None,
 ) -> tuple[tuple[str, ...], tuple[Environment, ...]]:
-    """Use the trusted collector and compiled command selections as the sole recipe."""
+    """Collect parent worker packages and parent-only command environments."""
     names, _ = observed_controller_sources(
-        plan, providers, application_modules=applications
+        plan,
+        providers,
+        application_modules=applications,
+        worker_environment=worker_environment,
     )
     declarations = [
         selected.declaration
         for selected in select_tool_environments(plan)
         if selected.declaration is not None
+        and selected.declaration != worker_environment
     ]
-    declarations.extend(
-        item.environment
-        for item in plan.called_operations
-        if item.environment is not None
-    )
     return names, tuple(dict.fromkeys(declarations))
+
+
+def callee_requirements(
+    item: ClassifiedCalledOperation,
+    providers: tuple[type, ...],
+    applications: tuple[str, ...],
+) -> tuple[tuple[str, ...], tuple[Environment, ...]]:
+    """Collect packages and foreign tool environments for one isolated callee."""
+    names, _ = observed_definition_sources(
+        callee_definitions(item.captured),
+        providers,
+        application_modules=applications,
+    )
+    return names, item.tool_environments
 
 
 def function_profile(
@@ -123,7 +183,33 @@ def controller_compatibility(
         application_modules=applications,
     )
     compatibility = image.startup.worker.compatibility
-    assert compatibility is not None
+    if compatibility is None:
+        msg = "Prepared Modal image worker lacks runtime compatibility metadata"
+        raise ValueError(msg)
+    selected = select_runtime_compatibility(compatibility, names)
+    verify_runtime_compatibility(selected)
+    return selected
+
+
+def callee_controller_compatibility(
+    item: ClassifiedCalledOperation,
+    providers: tuple[type, ...],
+    worker: Environment,
+    image: PreparedModalImage,
+    applications: tuple[str, ...],
+) -> RuntimeCompatibility:
+    """Select compatible controller packages strictly for one isolated callee."""
+    names, _sources = controller_definition_sources(
+        callee_definitions(item.captured),
+        providers,
+        worker,
+        image.startup.worker,
+        application_modules=applications,
+    )
+    compatibility = image.startup.worker.compatibility
+    if compatibility is None:
+        msg = "Prepared Modal image worker lacks runtime compatibility metadata"
+        raise ValueError(msg)
     selected = select_runtime_compatibility(compatibility, names)
     verify_runtime_compatibility(selected)
     return selected
@@ -138,20 +224,81 @@ def _select_environment_target(
     return worker if target.digest == worker.digest else target
 
 
-def _bind_called_operation(
-    item: CapturedCalledOperation,
+def bind_remote_callee(
+    item: ClassifiedCalledOperation,
+    *,
+    app_name: str,
     selected: ImageSelection,
-    worker: PreparedNativeEnvironment,
-) -> PreparedCalledOperation:
-    target = (
-        None
-        if item.environment is None
-        else _select_environment_target(item.environment, selected, worker)
+    compatibility: RuntimeCompatibility,
+    profile: ModalFunctionProfile,
+    applications: tuple[str, ...],
+    gpu: GPUCompatibilityProfile | None = None,
+    external_files: Mapping[str, PreparedExternalFiles] | None = None,
+) -> RemoteModalCalledOperation:
+    """Bind and seal one isolated callee for its standalone Modal callback app."""
+    image = selected.image
+    worker = image.startup.worker.model_copy(update={"compatibility": compatibility})
+    captured = item.captured
+    if captured.compiled_plan is not None:
+        callee_selections = sorted(
+            select_tool_environments(captured.compiled_plan),
+            key=lambda s: s.call_path,
+        )
+    elif captured.contract.execution.mode != "native":
+        callee_selections = [
+            ToolEnvironmentSelection(
+                call_path=(),
+                mode=cast(
+                    "Literal['command', 'python_adapter']",
+                    captured.contract.execution.mode,
+                ),
+                declaration=captured.environment,
+            )
+        ]
+    else:
+        callee_selections = []
+
+    tools = tuple(
+        PreparedToolBinding(
+            selection.call_path,
+            worker
+            if selection.declaration is None
+            else _select_environment_target(selection.declaration, selected, worker),
+        )
+        for selection in callee_selections
     )
-    return PreparedCalledOperation(
-        contract=item.contract,
-        environment_key=environment_key(item.definition, item.environment),
-        target=target,
+    has_commands = bool(tools)
+    witness = image.startup.layout.witness if has_commands else None
+    if has_commands and witness is None:
+        msg = "Modal callback commands require a measured command witness in the image"
+        raise ValueError(msg)
+    callee_bindings = PreparedLocalBindings(
+        worker=worker,
+        tools=tools,
+        called_operations=(),
+        pixi=PIXI,
+        system_env=Path("/usr/bin/env"),
+        launcher=image.startup.launcher,
+        command_witness=witness,
+        application_modules=applications,
+        external_files=external_files or {},
+    )
+    sealed = seal_callee_payload(
+        captured,
+        callee_bindings,
+        compatibility=compatibility,
+        application_modules=applications,
+    )
+    return RemoteModalCalledOperation(
+        contract=captured.contract,
+        app_name=app_name,
+        function_name="callback",
+        image_digest=image.digest,
+        function=profile,
+        runtime=image.startup.runtime,
+        gpu=gpu,
+        callee_software_digest=callee_bindings.software_digest,
+        callee_payload=sealed,
     )
 
 
@@ -165,8 +312,9 @@ def bind_software(
     *,
     external_files: Mapping[str, PreparedExternalFiles] | None = None,
     volumes: tuple[ModalVolumeMount, ...] = (),
+    remote_callees: tuple[RemoteModalCalledOperation, ...] = (),
 ) -> ModalSoftware:
-    """Bind call paths to already resolved targets without reopening source files."""
+    """Bind parent call paths and in-process/remote callback markers."""
     image = selected.image
     worker = image.startup.worker.model_copy(update={"compatibility": compatibility})
     tools = tuple(
@@ -178,17 +326,28 @@ def bind_software(
         )
         for selection in select_tool_environments(plan)
     )
-    called_operations = tuple(
-        _bind_called_operation(item, selected, worker)
-        for item in plan.called_operations
-    )
+    remote_by_key = {item.contract.key: item for item in remote_callees}
+    called_operations: list[PreparedCalledOperation] = []
+    for contract in plan.recipe.called_operations:
+        remote = remote_by_key.get(contract.key)
+        if remote is not None:
+            called_operations.append(
+                ExternalCalledOperation(
+                    contract=contract,
+                    callee_software_digest=remote.callee_software_digest,
+                )
+            )
+        else:
+            called_operations.append(InProcessCalledOperation(contract=contract))
     has_commands = bool(tools) or any(
-        item.contract.execution.mode != "native" for item in called_operations
+        contract_has_commands(item.contract)
+        for item in called_operations
+        if isinstance(item, InProcessCalledOperation)
     )
     local = PreparedLocalBindings(
         worker=worker,
         tools=tools,
-        called_operations=called_operations,
+        called_operations=tuple(called_operations),
         pixi=PIXI,
         system_env=Path("/usr/bin/env"),
         launcher=image.startup.launcher,
@@ -197,5 +356,9 @@ def bind_software(
         external_files=external_files or {},
     )
     return ModalSoftware(
-        image, local, function_profile(image.image_id, resources, volumes=volumes), gpu
+        image=image,
+        local=local,
+        function=function_profile(image.image_id, resources, volumes=volumes),
+        gpu=gpu,
+        remote_callees=remote_callees,
     )

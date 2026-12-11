@@ -134,7 +134,7 @@ def _list_remote_files(volume: Any, remote_dir: str, temp_dir: Path) -> set[str]
 
 
 def _clear_transfer_volume(volume: Any) -> None:
-    for path in ("/inputs", "/outputs"):
+    for path in ("/inputs", "/outputs", "/callbacks"):
         try:
             volume.remove_file(path, recursive=True)
         except FileNotFoundError:

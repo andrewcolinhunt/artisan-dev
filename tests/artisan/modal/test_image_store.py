@@ -42,13 +42,15 @@ def test_lookup_is_pure_and_call_count_does_not_require_another_image(
 
     monkeypatch.setattr(subprocess, "run", forbidden)
     monkeypatch.setattr(subprocess, "Popen", forbidden)
-    for tools in ((tool,), (tool, tool), ()):
+    for tools in ((tool,), (tool, tool)):
         assert (
             lookup_image(
                 worker, tools, package_names=("cloudpickle",), cache_root=tmp_path
             ).image
             == binding
         )
+    with pytest.raises(MissingPreparedImage, match="prepare explicitly"):
+        lookup_image(worker, (), package_names=("cloudpickle",), cache_root=tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -195,6 +197,107 @@ def test_old_binding_namespace_requires_explicit_preparation(
     with pytest.raises(MissingPreparedImage, match="prepare explicitly"):
         lookup_image(worker, (tool,), package_names=(), cache_root=tmp_path)
     assert old.is_file()
+
+
+def test_exact_target_set_matching_disambiguates_worker_and_tool_images(
+    prepared: tuple[PreparedModalImage, Environment, Environment], tmp_path: Path
+) -> None:
+    image_tool_a, worker, tool_a = prepared
+    worker_env = image_tool_a.startup.layout.worker
+    worker_layout = image_tool_a.startup.layout.model_copy(
+        update={"environments": (worker_env,)}
+    )
+    image_worker_only = image_tool_a.model_copy(
+        update={
+            "image_id": "im-workeronly",
+            "startup": image_tool_a.startup.model_copy(
+                update={
+                    "layout": worker_layout,
+                    "targets": (image_tool_a.startup.worker,),
+                    "activation_sha256": hashlib.sha256(
+                        worker_layout.activation_config()
+                    ).hexdigest(),
+                }
+            ),
+        }
+    )
+
+    # Create a second tool environment (tool_b) in a distinct manifest.
+    other_dir = tmp_path / "tool-b"
+    other_dir.mkdir()
+    (other_dir / "pixi.toml").write_text(
+        (tmp_path / "pixi.toml").read_text().replace("tool", "tool_b")
+    )
+    (other_dir / "pixi.lock").write_text(
+        (tmp_path / "pixi.lock").read_text().replace("tool", "tool_b")
+    )
+    tool_b = Environment.from_pixi(other_dir / "pixi.toml", name="tool_b")
+    source_b = EnvironmentSource.model_validate(
+        {
+            "name": "tool_b",
+            "manifest_name": "pixi.toml",
+            "files": [
+                {
+                    "path": path.name,
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                }
+                for path in (other_dir / "pixi.lock", other_dir / "pixi.toml")
+            ],
+        }
+    )
+    env_b = ImageEnvironment(source=source_b, wheels=())
+    envs_b = tuple(sorted((worker_env, env_b), key=lambda e: e.source.digest))
+    layout_b = image_tool_a.startup.layout.model_copy(update={"environments": envs_b})
+    target_b = PreparedNativeEnvironment(
+        source=env_b.source,
+        platform="linux-64",
+        workspace=env_b.workspace,
+        prefix=env_b.prefix,
+        compatibility=None,
+    )
+    targets_b = tuple(
+        image_tool_a.startup.worker
+        if item.source.digest == worker_env.source.digest
+        else target_b
+        for item in envs_b
+    )
+    image_tool_b = image_tool_a.model_copy(
+        update={
+            "image_id": "im-toolb",
+            "startup": image_tool_a.startup.model_copy(
+                update={
+                    "layout": layout_b,
+                    "targets": targets_b,
+                    "activation_sha256": hashlib.sha256(
+                        layout_b.activation_config()
+                    ).hexdigest(),
+                }
+            ),
+        }
+    )
+
+    publish_image(image_worker_only, cache_root=tmp_path)
+    publish_image(image_tool_a, cache_root=tmp_path)
+    publish_image(image_tool_b, cache_root=tmp_path)
+
+    assert (
+        lookup_image(
+            worker, (), package_names=("cloudpickle",), cache_root=tmp_path
+        ).image
+        == image_worker_only
+    )
+    assert (
+        lookup_image(
+            worker, (tool_a,), package_names=("cloudpickle",), cache_root=tmp_path
+        ).image
+        == image_tool_a
+    )
+    assert (
+        lookup_image(
+            worker, (tool_b,), package_names=("cloudpickle",), cache_root=tmp_path
+        ).image
+        == image_tool_b
+    )
 
 
 def _image_with_builder(

@@ -108,6 +108,7 @@ class ObservedWorker:
 
 def observe_current_worker(names: Sequence[str]) -> ObservedWorker:
     """Measure this interpreter and selected packages without qualifying a child."""
+    from artisan.execution.callback_client import CALLBACK_ENV
     from artisan.execution.local_software import LOCAL_SOFTWARE_ENV
     from artisan.utils.command_supervisor import strip_internal_attachment
 
@@ -116,6 +117,7 @@ def observe_current_worker(names: Sequence[str]) -> ObservedWorker:
     if not executable.is_file() or not os.access(executable, os.X_OK):
         msg = "The current Python executable is unavailable"
         raise ValueError(msg)
+    excluded = {LOCAL_SOFTWARE_ENV, *CALLBACK_ENV}
     worker = ObservedWorker(
         executable,
         Path(sys.prefix),
@@ -125,7 +127,7 @@ def observe_current_worker(names: Sequence[str]) -> ObservedWorker:
         {
             key: value
             for key, value in strip_internal_attachment(os.environ).items()
-            if key != LOCAL_SOFTWARE_ENV
+            if key not in excluded
         },
     )
     worker.verify()
@@ -321,12 +323,13 @@ class ObservedCommandEnvironment:
 
     def prepare_env(self) -> dict[str, str]:
         """Preserve observed activation while replacing owned scratch and injections."""
+        from artisan.execution.callback_client import CALLBACK_ENV
         from artisan.execution.environments.native_gpu import native_gpu_environment
 
         home, temporary = self.scratch / "home", self.scratch / "tmp"
         home.mkdir(parents=True, exist_ok=True)
         temporary.mkdir(parents=True, exist_ok=True)
-        return {
+        env = {
             **self.target.environment,
             "HOME": str(home),
             "TMPDIR": str(temporary),
@@ -334,6 +337,9 @@ class ObservedCommandEnvironment:
             **native_gpu_environment(self.gpu, self.env),
             **(self.local_software.environment() if self.local_software else {}),
         }
+        for key in CALLBACK_ENV:
+            env.pop(key, None)
+        return env
 
 
 def main() -> None:

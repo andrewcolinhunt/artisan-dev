@@ -21,6 +21,9 @@ from artisan.composites.base.snapshots import parameter_class
 from artisan.execution.environments._distribution_index import (
     installed_packages_distributions,
 )
+from artisan.execution.environments.called_operations import (
+    in_process_called_definitions,
+)
 from artisan.execution.environments.observed_sources import (
     observed_editable_owners,
     observed_editable_sources,
@@ -41,10 +44,13 @@ def observed_controller_sources(
     provider_types: Sequence[type],
     *,
     application_modules: Sequence[str] = (),
+    worker_environment: Environment | None = None,
 ) -> tuple[tuple[str, ...], dict[str, dict[str, Path]]]:
     """Qualify current installed ownership without a canonical source declaration."""
     return observed_definition_sources(
-        _plan_definitions(plan), provider_types, application_modules=application_modules
+        _plan_definitions(plan, worker_environment=worker_environment),
+        provider_types,
+        application_modules=application_modules,
     )
 
 
@@ -92,10 +98,11 @@ def collect_worker_packages(
     *,
     editable_sources: Mapping[str, Mapping[str, Path]] | None = None,
     application_modules: Sequence[str] = (),
+    worker_environment: Environment | None = None,
 ) -> tuple[str, ...]:
     """Collect a frozen creator plan's imported code and schema dependencies."""
     return collect_definition_packages(
-        _plan_definitions(plan),
+        _plan_definitions(plan, worker_environment=worker_environment),
         provider_types,
         editable_sources=editable_sources,
         application_modules=application_modules,
@@ -234,12 +241,14 @@ def _required_modules(
 
 def _plan_definitions(
     plan: CompiledPlan,
+    *,
+    worker_environment: Environment | None = None,
 ) -> tuple[type[OperationDefinition] | type[CompositeDefinition], ...]:
     definitions = []
     for node in _plans(plan):
         node.instantiate()
         definitions.append(node.definition)
-        definitions.extend(item.definition for item in node.called_operations)
+        definitions.extend(in_process_called_definitions(node, worker_environment))
     return tuple(definitions)
 
 

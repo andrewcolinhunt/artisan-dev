@@ -10,18 +10,24 @@ import pytest
 
 from artisan.execution import CalledOperation
 from artisan.modal import software
-from artisan.modal.bindings import PIXI, ModalFunctionRuntime, PreparedModalImage
+from artisan.modal.bindings import (
+    PIXI,
+    ModalFunctionRuntime,
+    PreparedModalImage,
+    RemoteModalCalledOperation,
+)
 from artisan.modal.software import ModalSoftware
-from artisan.operations.examples.csv_head import CsvHead
 from artisan.operations.examples.data_generator import DataGenerator
 from artisan.operations.examples.data_transformer import DataTransformer
 from artisan.operations.examples.streaming_echo import StreamingEcho
 from artisan.orchestration.runner_api import (
     Environment,
-    PreparedCalledOperation,
+    ExternalCalledOperation,
+    InProcessCalledOperation,
+    IsolatedLocalCalledOperation,
+    PreparedCalleePayload,
     PreparedLocalBindings,
-    PreparedNativeEnvironment,
-    PreparedToolBinding,
+    WorkerTransportHeader,
     compile_definition,
 )
 
@@ -132,13 +138,12 @@ def test_software_rejects_foreign_image_launcher_or_unqualified_gpu(
         )
 
 
-def test_software_accepts_prepared_command_callbacks_and_rejects_invalid_bindings(
+def test_software_accepts_in_process_and_remote_callbacks_and_rejects_mismatches(
     prepared: tuple[PreparedModalImage, Environment, Environment],
 ) -> None:
+    import hashlib
+
     image, _, _ = prepared
-    tool_target = next(
-        target for target in image.startup.targets if target.source.name == "tool"
-    )
     witness = image.startup.layout.witness
     assert witness is not None
     function = ModalFunctionRuntime(
@@ -156,11 +161,9 @@ def test_software_accepts_prepared_command_callbacks_and_rejects_invalid_binding
     native_contract = compile_definition(
         DataTransformer, called_operations={"gen": CalledOperation(DataGenerator)}
     ).recipe.called_operations[0]
-    adapter_contract = compile_definition(
-        DataTransformer, called_operations={"head": CalledOperation(CsvHead)}
-    ).recipe.called_operations[0]
 
-    valid_custom = ModalSoftware(
+    # In-process command callback requires command witness.
+    valid_in_process = ModalSoftware(
         image,
         PreparedLocalBindings(
             image.startup.worker,
@@ -169,65 +172,16 @@ def test_software_accepts_prepared_command_callbacks_and_rejects_invalid_binding
             Path("/usr/bin/env"),
             image.startup.launcher,
             command_witness=witness,
-            called_operations=(
-                PreparedCalledOperation(
-                    contract=command_contract,
-                    environment_key=("tool", "pixi.toml"),
-                    target=tool_target,
-                ),
-            ),
+            called_operations=(InProcessCalledOperation(contract=command_contract),),
         ),
         function,
     )
-    assert valid_custom.local.called_operations[0].target == tool_target
-
-    valid_inherited = ModalSoftware(
-        image,
-        PreparedLocalBindings(
-            image.startup.worker,
-            (),
-            PIXI,
-            Path("/usr/bin/env"),
-            image.startup.launcher,
-            command_witness=witness,
-            called_operations=(
-                PreparedCalledOperation(
-                    contract=command_contract,
-                    environment_key=None,
-                    target=None,
-                ),
-            ),
-        ),
-        function,
-    )
-    assert valid_inherited.local.called_operations[0].target is None
-
-    outside_target = PreparedNativeEnvironment(
-        source=tool_target.source,
-        platform="linux-64",
-        workspace=Path("/outside/workspace"),
-        prefix=Path("/outside/workspace/.pixi/envs/tool"),
-    )
-    with pytest.raises(ValueError, match="outside the prepared image"):
-        ModalSoftware(
-            image,
-            replace(
-                valid_custom.local,
-                called_operations=(
-                    PreparedCalledOperation(
-                        contract=command_contract,
-                        environment_key=("tool", "pixi.toml"),
-                        target=outside_target,
-                    ),
-                ),
-            ),
-            function,
-        )
+    assert valid_in_process.local.called_operations[0].route == "in_process"
 
     with pytest.raises(ValueError, match="witness differs"):
         ModalSoftware(
             image,
-            replace(valid_custom.local, command_witness=None),
+            replace(valid_in_process.local, command_witness=None),
             function,
         )
 
@@ -243,27 +197,88 @@ def test_software_accepts_prepared_command_callbacks_and_rejects_invalid_binding
     with pytest.raises(ValueError, match="measured command witness"):
         ModalSoftware(
             witnessless_image,
-            replace(valid_custom.local, command_witness=None),
+            replace(valid_in_process.local, command_witness=None),
             function,
         )
 
-    with pytest.raises(ValueError, match="declared environment"):
+    # Native in-process callback requires no command witness.
+    valid_native = ModalSoftware(
+        image,
+        PreparedLocalBindings(
+            image.startup.worker,
+            (),
+            PIXI,
+            Path("/usr/bin/env"),
+            image.startup.launcher,
+            called_operations=(InProcessCalledOperation(contract=native_contract),),
+        ),
+        function,
+    )
+    assert valid_native.local.command_witness is None
+
+    # External marker requires exact 1:1 RemoteModalCalledOperation match.
+    payload_bytes = b"sealed-callee-bytes"
+    compatibility = image.startup.worker.compatibility
+    assert compatibility is not None
+    sealed = PreparedCalleePayload(
+        header=WorkerTransportHeader(
+            compatibility=compatibility,
+            payload_sha256=hashlib.sha256(payload_bytes).hexdigest(),
+        ),
+        payload=payload_bytes,
+    )
+    callee_digest = "a" * 64
+    remote_callee = RemoteModalCalledOperation(
+        contract=command_contract,
+        app_name="sample-cb-" + "0" * 20,
+        image_digest=image.digest,
+        function=function,
+        runtime=image.startup.runtime,
+        gpu=None,
+        callee_software_digest=callee_digest,
+        callee_payload=sealed,
+    )
+    external_local = PreparedLocalBindings(
+        image.startup.worker,
+        (),
+        PIXI,
+        Path("/usr/bin/env"),
+        image.startup.launcher,
+        called_operations=(
+            ExternalCalledOperation(
+                contract=command_contract,
+                callee_software_digest=callee_digest,
+            ),
+        ),
+    )
+    valid_remote = ModalSoftware(
+        image,
+        external_local,
+        function,
+        remote_callees=(remote_callee,),
+    )
+    changed_remote = remote_callee.model_copy(
+        update={"function": function.model_copy(update={"timeout_seconds": 120})}
+    )
+    assert (
+        replace(valid_remote, remote_callees=(changed_remote,)).software_digest
+        != valid_remote.software_digest
+    )
+
+    with pytest.raises(ValueError, match="match external called_operations markers"):
+        ModalSoftware(image, external_local, function, remote_callees=())
+
+    with pytest.raises(ValueError, match="differs from its local external marker"):
         ModalSoftware(
             image,
-            replace(
-                valid_custom.local,
-                called_operations=(
-                    PreparedCalledOperation(
-                        contract=command_contract,
-                        environment_key=("tool", "pixi.toml"),
-                        target=None,
-                    ),
-                ),
-            ),
+            external_local,
             function,
+            remote_callees=(
+                remote_callee.model_copy(update={"callee_software_digest": "b" * 64}),
+            ),
         )
 
-    with pytest.raises(ValueError, match="prepared worker environment"):
+    with pytest.raises(ValueError, match="in-process or external remote callees"):
         ModalSoftware(
             image,
             PreparedLocalBindings(
@@ -273,38 +288,12 @@ def test_software_accepts_prepared_command_callbacks_and_rejects_invalid_binding
                 Path("/usr/bin/env"),
                 image.startup.launcher,
                 called_operations=(
-                    PreparedCalledOperation(
-                        contract=native_contract,
-                        environment_key=None,
-                        target=tool_target,
+                    IsolatedLocalCalledOperation(
+                        contract=command_contract,
+                        callee_software_digest=callee_digest,
+                        callee_payload=sealed,
                     ),
                 ),
-            ),
-            function,
-        )
-
-    with pytest.raises(ValueError, match="prepared worker environment"):
-        ModalSoftware(
-            image,
-            replace(
-                valid_custom.local,
-                called_operations=(
-                    PreparedCalledOperation(
-                        contract=adapter_contract,
-                        environment_key=("tool", "pixi.toml"),
-                        target=tool_target,
-                    ),
-                ),
-            ),
-            function,
-        )
-
-    with pytest.raises(ValueError, match="prepared worker environment"):
-        ModalSoftware(
-            image,
-            replace(
-                valid_custom.local,
-                tools=(PreparedToolBinding((), tool_target),),
             ),
             function,
         )

@@ -101,7 +101,7 @@ with PipelineManager.create(
     assert diagnostics.cleanup == "closed"
     (invocation,) = diagnostics.invocations
     (command,) = invocation.command_recording.commands
-    assert command.environment.type == "ConfiguredCommandEnvironment"
+    assert command.environment.type == "CallbackCommandEnvironment"
     assert command.requested_argv[:3] == ["python", "-I", "-m"]
     assert output.values["command_python"] in command.argv
     assert (command.outcome, command.returncode) == ("succeeded", 0)
