@@ -110,10 +110,17 @@ _current: _Invocation | None = None
 _bootstrap: _Invocation | None = None
 _attached_unit: _Invocation | None = None
 _invocation_lock = threading.RLock()
+_thread_invocation: ContextVar[_Invocation | None] = ContextVar(
+    "artisan_thread_invocation", default=None
+)
 _diagnostic_invocation: ContextVar[int | None] = ContextVar(
     "command_invocation", default=None
 )
 _diagnostic_tool: ContextVar[Any] = ContextVar("command_tool", default=None)
+
+
+def _active_invocation() -> _Invocation | None:
+    return _thread_invocation.get() or _current
 
 
 def strip_internal_attachment(environment: Mapping[str, str]) -> dict[str, str]:
@@ -152,8 +159,9 @@ def _inherited_attachment() -> Attachment | None:
 
 
 def _ambient_attachment() -> Attachment | None:
-    if _current is not None:
-        return dict(_current.attachment)
+    active = _active_invocation()
+    if active is not None:
+        return dict(active.attachment)
     if _bootstrap is not None:
         return dict(_bootstrap.attachment)
     return _inherited_attachment()
@@ -162,7 +170,7 @@ def _ambient_attachment() -> Attachment | None:
 def attachment_sensitive_values() -> tuple[str, ...]:
     """Return known scope secrets even when the remaining attachment is invalid."""
     values = {os.environ.get(ATTACHMENT_ENV[1], "")}
-    for invocation in (_current, _bootstrap):
+    for invocation in (_thread_invocation.get(), _current, _bootstrap):
         if invocation is not None and invocation._attachment is not None:
             values.add(invocation._attachment["secret"])
     return tuple(value for value in values if value)
@@ -171,7 +179,8 @@ def attachment_sensitive_values() -> tuple[str, ...]:
 def has_command_scope() -> bool:
     """Report an ambient or partial scope without attaching or claiming ownership."""
     return (
-        _current is not None
+        _thread_invocation.get() is not None
+        or _current is not None
         or _bootstrap is not None
         or any(key in os.environ for key in ATTACHMENT_ENV)
     )
@@ -272,7 +281,7 @@ def _record_uncertainty(
     """Latch client evidence locally and report it without extending cleanup."""
     deadlines = [d for d in (deadline, error.cleanup_deadline) if d is not None]
     error.cleanup_deadline = min(deadlines, default=None)
-    for invocation in (_current, _bootstrap):
+    for invocation in (_thread_invocation.get(), _current, _bootstrap):
         if invocation is not None and invocation._attachment == attachment:
             invocation.uncertain = True
             if error.cleanup_deadline is not None:
@@ -280,6 +289,8 @@ def _record_uncertainty(
                     invocation.deadline or error.cleanup_deadline,
                     error.cleanup_deadline,
                 )
+            if invocation._parent is not None:
+                invocation._parent.uncertain = True
     if error.scope_reported:
         return
     error.scope_reported = True
@@ -770,6 +781,10 @@ def validate_worker_attachment() -> None:
 @contextlib.contextmanager
 def managed_invocation() -> Iterator[_Invocation]:
     """Attach one unit before bootstrap; share it with joined operation threads."""
+    if _thread_invocation.get() is not None:
+        with scoped_child_invocation() as child:
+            yield child
+        return
     _check_observed_cleanup()
     observation = _observed_cleanup
     global _current  # noqa: PLW0603
@@ -832,47 +847,134 @@ def managed_invocation() -> Iterator[_Invocation]:
                 failure.add_note(_UNKNOWN)
 
 
+@contextlib.contextmanager
+def scoped_child_invocation() -> Iterator[_Invocation]:
+    """Open a thread-local child invocation without mutating the process-global scope.
+
+    Background callback threads enter this scope so their child commands stay
+    owned by the active supervisor while the main thread's global invocation
+    remains untouched. Uncertain cleanup propagates back to the parent scope.
+    """
+    _check_observed_cleanup()
+    observation = _observed_cleanup
+    with _invocation_lock:
+        parent = _active_invocation() or _bootstrap
+        source: Attachment | CommandGate | None = (
+            parent.gate
+            if parent is not None and parent.gate is not None
+            else _ambient_attachment()
+        )
+        owner = None
+        if source is None:
+            owner = CommandSupervisor.start()
+            source = owner.attachment
+        try:
+            invocation = _Invocation(source, owner=owner, parent=parent)
+        except BaseException as error:
+            if owner is not None:
+                deadline = time.monotonic() + CLEANUP_SECONDS
+                owner.request_close(deadline, immediate=True)
+                if owner.finish(deadline).state != "closed":
+                    _observe_uncertain_cleanup(observation)
+                    error.add_note(_UNKNOWN)
+            raise
+        from artisan.utils.external_tools import command_observer
+
+        invocation.observer = command_observer.get()
+        invocation.diagnostics = (
+            _diagnostic_invocation.get(),
+            _diagnostic_tool.get(),
+        )
+    token = _thread_invocation.set(invocation)
+    failure: BaseException | None = None
+    try:
+        try:
+            yield invocation
+        except BaseException as error:
+            invocation.close(error)
+            raise
+        finally:
+            if not invocation.reported:
+                invocation.close()
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        _thread_invocation.reset(token)
+        invocation.dispose()
+        if invocation.uncertain:
+            _observe_uncertain_cleanup(observation)
+            if parent is not None:
+                parent.uncertain = True
+            if failure is None:
+                raise CommandOwnershipError(_UNKNOWN)
+            if _UNKNOWN not in getattr(failure, "__notes__", ()):
+                failure.add_note(_UNKNOWN)
+
+
+def mark_active_invocation_uncertain() -> None:
+    """Latch uncertainty on the active and enclosing invocations."""
+    _observe_uncertain_cleanup(_observed_cleanup)
+    for invocation in (_thread_invocation.get(), _current, _bootstrap):
+        if invocation is not None:
+            invocation.uncertain = True
+            if invocation._parent is not None:
+                invocation._parent.uncertain = True
+
+
 def bind_scope_observer(observer: Any) -> Any:
     """Bind command evidence to this invocation, including its joined threads."""
-    if _current is None:
+    active = _active_invocation()
+    if active is None:
         return None
-    previous = _current.observer
-    _current.observer = observer
+    previous = active.observer
+    active.observer = observer
     return previous
 
 
 def scope_command_observer() -> Any:
     """Return the current invocation's observer without changing thread contexts."""
-    return None if _current is None else _current.observer
+    active = _active_invocation()
+    return None if active is None else active.observer
 
 
 def bind_scope_diagnostics(invocation: int | None, tool: Any) -> tuple[int | None, Any]:
     """Bind dispatch attribution for joined threads inside this managed unit."""
-    if _current is None:
+    active = _active_invocation()
+    if active is None:
         return None, None
-    previous = _current.diagnostics
-    _current.diagnostics = invocation, tool
+    previous = active.diagnostics
+    active.diagnostics = invocation, tool
     return previous
 
 
 def scope_command_diagnostics() -> tuple[int | None, Any]:
     """Return dispatch attribution without changing thread-local contexts."""
-    return (None, None) if _current is None else _current.diagnostics
+    active = _active_invocation()
+    return (None, None) if active is None else active.diagnostics
 
 
 def check_command_scope(*, expected: _Invocation | None = None) -> None:
     """Check current and bootstrap uncertainty without ending the invocation."""
-    if expected is not None and _current is not expected:
+    active = _active_invocation()
+    if expected is not None and active is not expected:
         msg = "Session invocation scope is not current"
         raise RuntimeError(msg)
-    if _current is not None:
-        _current.check()
+    if active is not None:
+        active.check()
+    if (
+        _thread_invocation.get() is not None
+        and _current is not None
+        and _current.uncertain
+    ):
+        raise CommandOwnershipError(_UNKNOWN)
     _check_observed_cleanup()
 
 
 def close_command_scope(error: BaseException | None = None) -> bool:
     """Close before any output collection, publication or workspace deletion."""
-    closed = _current is None or _current.close(error)
+    active = _active_invocation()
+    closed = active is None or active.close(error)
     if error is None:
         _check_observed_cleanup()
     observation = _observed_cleanup
@@ -884,7 +986,7 @@ def command_attachment() -> Iterator[Attachment]:
     """Use expected ownership, or create an invocation-local standalone owner."""
     _check_observed_cleanup()
     observation = _observed_cleanup
-    invocation = _current if _current is not None else _bootstrap
+    invocation = _active_invocation() or _bootstrap
     if invocation is not None and invocation.closed:
         invocation.check()
     attachment = _ambient_attachment()
@@ -948,7 +1050,6 @@ class ManagedCommand:
         merged: bool,
         external: bool,
         docker_create: list[str] | None = None,
-        call_context: dict[str, Any] | None = None,
     ) -> None:
         self.connection = _Connection(attachment)
         self.identity = uuid.uuid4().hex
@@ -978,7 +1079,6 @@ class ManagedCommand:
                 parent=attachment["parent"] or None,
                 external=external,
                 docker_create=docker_create,
-                call_context=call_context,
                 fds=(0, stdout_write, stderr_write),
             )
             self._update(response)
@@ -1119,28 +1219,3 @@ class ManagedCommand:
             with contextlib.suppress(OSError):
                 os.close(descriptor)
         self.readers.clear()
-
-
-def configured_call_context() -> dict[str, Any] | None:
-    """Read the running command's transient configuration from its existing owner."""
-    invocation = _current or _bootstrap
-    if invocation is not None and invocation.gate is not None:
-        return None
-    attachment = _ambient_attachment()
-    if attachment is None:
-        return None
-    connection = _Connection(attachment)
-    try:
-        response = connection.request(
-            "call_context", parent=attachment["parent"] or None
-        )
-        if response.get("state") != "attached":
-            msg = "Configured call owner is unavailable"
-            raise CommandOwnershipError(msg)
-        value = response.get("context")
-        if value is not None and not isinstance(value, dict):
-            msg = "Invalid configured call context"
-            raise CommandOwnershipError(msg)
-        return value
-    finally:
-        connection.close()
