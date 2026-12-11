@@ -228,7 +228,6 @@ class CalledOperationContract(_RecipeModel):
     """A possible runtime call, with no candidate inputs or scheduled invocation."""
 
     key: str = Field(min_length=1, pattern=r"^[A-Za-z0-9_.-]+$")
-    calls_operations: bool = False
     definition: DefinitionIdentity
     execution: ExecutionContract
     inputs: tuple[InputContract, ...]
@@ -238,7 +237,35 @@ class CalledOperationContract(_RecipeModel):
     defaults_json: str
     parameter_schema_json: str
     default_inputs: tuple[RoleBinding, ...] = ()
+    composite_recipe: ExecutionRecipe | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     cacheable: bool
+
+    @model_validator(mode="after")
+    def _validate_kind_and_recipe(self) -> CalledOperationContract:
+        if self.definition.kind == "composite":
+            if self.execution.mode != "composite" or self.composite_recipe is None:
+                msg = (
+                    "Composite called operation requires mode='composite' and "
+                    "composite_recipe"
+                )
+                raise ValueError(msg)
+            if self.composite_recipe.definition != self.definition:
+                msg = "Composite called operation recipe identity differs from contract"
+                raise ValueError(msg)
+            if self.composite_recipe.called_operations:
+                msg = (
+                    "Nested called_operations inside a composite callback are forbidden"
+                )
+                raise ValueError(msg)
+        elif self.execution.mode == "composite" or self.composite_recipe is not None:
+            msg = (
+                "Creator called operation cannot declare composite mode or "
+                "composite_recipe"
+            )
+            raise ValueError(msg)
+        return self
 
 
 class ExecutionRecipe(DefinitionContract):

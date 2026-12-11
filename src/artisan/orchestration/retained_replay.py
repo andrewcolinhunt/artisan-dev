@@ -233,7 +233,9 @@ def _registered_plan(
     for call in recipe.called_operations:
         call_key = call.definition.module, call.definition.qualname
         target = registered.get(call_key)
-        if target is None or not issubclass(target, OperationDefinition):
+        if target is None or not issubclass(
+            target, (OperationDefinition, CompositeDefinition)
+        ):
             raise _error(
                 ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
                 "Replay configured definition is not registered by the caller",
@@ -252,6 +254,14 @@ def _registered_plan(
                 "Replay nested definition is not registered by the caller",
             )
         pending.extend(call.plan for call in child.calls)
+        for called in child.called_operations:
+            if called.definition not in trusted:
+                raise _error(
+                    ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
+                    "Replay configured definition is not registered by the caller",
+                )
+            if called.compiled_plan is not None:
+                pending.append(called.compiled_plan)
     return plan
 
 
