@@ -5,20 +5,32 @@ from __future__ import annotations
 import platform
 import subprocess
 import sys
+from enum import StrEnum
 from pathlib import Path
 from threading import Event
+from typing import Any, ClassVar
 
 import pytest
 from fixtures.configured_operations import Scale
 from fixtures.pipeline_store import pipeline_store
 
+from artisan.composites import CompositeContext, CompositeDefinition
 from artisan.execution import CalledOperation, run_operation
 from artisan.execution.exceptions import AssignmentExecutionError
+from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.operations.examples.configured_generator import ConfiguredGenerator
 from artisan.operations.examples.data_generator import DataGenerator
 from artisan.orchestration import PipelineManager, StepDisposition
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.runners import LocalRunner
+from artisan.schemas import (
+    ArtifactResult,
+    InputSpec,
+    MetricArtifact,
+    OutputSpec,
+    PostprocessInput,
+    PreprocessInput,
+)
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.specs.input_models import ExecuteInput
 from artisan.storage.core.artifact_query import query_artifacts
@@ -202,9 +214,8 @@ def test_command_op_stdlib_ipc_in_process_composite_and_isolated_worker(
     import json
     import os
     from enum import StrEnum
-    from typing import ClassVar
 
-    from artisan.composites import CompositeContext, CompositeDefinition
+    from artisan.composites import CompositeDefinition
     from artisan.composites.base.compiler import compile_definition
     from artisan.composites.examples import GenerateAndScore
     from artisan.execution.callback_router import (
@@ -453,3 +464,317 @@ def test_callback_server_close_cancels_in_flight_isolated_worker_cleanly(
         assert elapsed < 8.0
         assert client_errors  # In-flight call failed/cancelled cleanly.
         assert not (server.socket_path and server.socket_path.exists())
+
+
+class _SpecificityReducer(OperationDefinition):
+    """Whole-stream reducer taking candidates (K), target (1), and optional off_targets (M)."""
+
+    name = "integration_specificity_reducer"
+    independent_input_streams: ClassVar[bool] = True
+    per_artifact_dispatch: ClassVar[bool] = False
+
+    class InputRole(StrEnum):
+        candidates = "candidates"
+        target = "target"
+        off_targets = "off_targets"
+
+    class OutputRole(StrEnum):
+        scores = "scores"
+
+    inputs: ClassVar = {
+        "candidates": InputSpec(artifact_type="metric", materialize=False),
+        "target": InputSpec(artifact_type="metric", materialize=False),
+        "off_targets": InputSpec(
+            artifact_type="metric", required=False, materialize=False
+        ),
+    }
+    outputs: ClassVar = {
+        "scores": OutputSpec(
+            artifact_type="metric",
+            derives_from={"inputs": ["candidates", "target", "off_targets"]},
+            optional_parent_roles=("off_targets",),
+        )
+    }
+
+    def preprocess(self, inputs: PreprocessInput) -> dict[str, object]:
+        return {
+            "candidates": [a.values["v"] for a in inputs.input_artifacts["candidates"]],
+            "target": [a.values["v"] for a in inputs.input_artifacts["target"]],
+            "off_targets": [
+                a.values["v"] for a in inputs.input_artifacts.get("off_targets", [])
+            ],
+        }
+
+    def execute_function(self, inputs: ExecuteInput) -> dict[str, object]:
+        cands = list(inputs.inputs["candidates"])
+        tgt = float(inputs.inputs["target"][0])
+        offs = list(inputs.inputs["off_targets"])
+        off_sum = sum(offs)
+        return {
+            "scores": [float(c) + tgt - off_sum for c in cands],
+            "off_count": len(offs),
+        }
+
+    def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
+        scores = inputs.memory_outputs["scores"]
+        off_count = int(inputs.memory_outputs["off_count"][0])
+        target_ref = inputs.ref("target", index=0)
+        off_refs = [inputs.ref("off_targets", index=i) for i in range(off_count)]
+        result = ArtifactResult()
+        for idx, score in enumerate(scores):
+            sources: dict[str, list[Any]] = {
+                "candidates": [inputs.ref("candidates", index=idx)],
+                "target": [target_ref],
+            }
+            if off_refs:
+                sources["off_targets"] = off_refs
+            result.add_artifact(
+                "scores",
+                MetricArtifact.draft(
+                    {"score": score, "off_count": off_count},
+                    f"score_{idx}",
+                    step_number=inputs.step_number,
+                ),
+                sources=sources,
+            )
+        return result
+
+
+class _IndependentSpecificityComposite(CompositeDefinition):
+    """Composite with independent_input_streams=True (unequal stream lengths)."""
+
+    name = "integration_independent_specificity_composite"
+    independent_input_streams: ClassVar[bool] = True
+
+    class InputRole(StrEnum):
+        candidates = "candidates"
+        target = "target"
+        off_targets = "off_targets"
+
+    class OutputRole(StrEnum):
+        scores = "scores"
+
+    inputs: ClassVar = dict(_SpecificityReducer.inputs)
+    outputs: ClassVar = {"scores": OutputSpec(artifact_type="metric")}
+
+    def compose(self, ctx: CompositeContext) -> None:
+        scored = ctx.call(
+            _SpecificityReducer,
+            inputs={
+                "candidates": ctx.input("candidates"),
+                "target": ctx.input("target"),
+                "off_targets": ctx.input("off_targets"),
+            },
+        )
+        ctx.output("scores", scored.output("scores"))
+
+
+class _SharedTargetScorer(OperationDefinition):
+    """Creator with shared singleton target role attached to every candidate."""
+
+    name = "integration_shared_target_scorer"
+    shared_input_roles: ClassVar[tuple[str, ...]] = ("target",)
+    per_artifact_dispatch: ClassVar[bool] = False
+
+    class InputRole(StrEnum):
+        candidates = "candidates"
+        target = "target"
+
+    class OutputRole(StrEnum):
+        scores = "scores"
+
+    inputs: ClassVar = {
+        "candidates": InputSpec(artifact_type="metric", materialize=False),
+        "target": InputSpec(artifact_type="metric", materialize=False),
+    }
+    outputs: ClassVar = {
+        "scores": OutputSpec(
+            artifact_type="metric",
+            derives_from={"inputs": ["candidates", "target"]},
+        )
+    }
+
+    def preprocess(self, inputs: PreprocessInput) -> dict[str, object]:
+        return {
+            "candidates": [a.values["v"] for a in inputs.input_artifacts["candidates"]],
+            "target": inputs.input_artifacts["target"][0].values["v"],
+        }
+
+    def execute_function(self, inputs: ExecuteInput) -> dict[str, object]:
+        tgt = float(inputs.inputs["target"])
+        return {"scores": [float(c) + tgt for c in inputs.inputs["candidates"]]}
+
+    def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
+        scores = inputs.memory_outputs["scores"]
+        target_ref = inputs.ref("target", index=0)
+        result = ArtifactResult()
+        for idx, score in enumerate(scores):
+            result.add_artifact(
+                "scores",
+                MetricArtifact.draft(
+                    {"score": score}, f"shared_{idx}", step_number=inputs.step_number
+                ),
+                sources={
+                    "candidates": [inputs.ref("candidates", index=idx)],
+                    "target": [target_ref],
+                },
+            )
+        return result
+
+
+class _SharedTargetComposite(CompositeDefinition):
+    """Composite with shared_input_roles=('target',)."""
+
+    name = "integration_shared_target_composite"
+    shared_input_roles: ClassVar[tuple[str, ...]] = ("target",)
+
+    class InputRole(StrEnum):
+        candidates = "candidates"
+        target = "target"
+
+    class OutputRole(StrEnum):
+        scores = "scores"
+
+    inputs: ClassVar = dict(_SharedTargetScorer.inputs)
+    outputs: ClassVar = {"scores": OutputSpec(artifact_type="metric")}
+
+    def compose(self, ctx: CompositeContext) -> None:
+        scored = ctx.call(
+            _SharedTargetScorer,
+            inputs={
+                "candidates": ctx.input("candidates"),
+                "target": ctx.input("target"),
+            },
+        )
+        ctx.output("scores", scored.output("scores"))
+
+
+def test_composite_independent_streams_and_shared_roles_in_pipeline_and_callback_ipc(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Composites with independent_input_streams or shared_input_roles work via pipeline.run and CallbackServer."""
+    from artisan.composites.base.called_operations import capture_called_operations
+    from artisan.execution.callback_router import CallbackRouter, CallbackServer
+    from artisan.execution.environments.observed_worker import observe_current_worker
+    from artisan.schemas.execution.called_operations import InProcessCalledOperation
+    from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
+
+    cands = [
+        MetricArtifact.draft({"v": 10}, "cand_0").finalize(),
+        MetricArtifact.draft({"v": 20}, "cand_1").finalize(),
+    ]
+    target = [MetricArtifact.draft({"v": 5}, "tgt_0").finalize()]
+    offs = [
+        MetricArtifact.draft({"v": 1}, "off_0").finalize(),
+        MetricArtifact.draft({"v": 2}, "off_1").finalize(),
+    ]
+
+    # 1. pipeline.run with independent_input_streams=True (off_targets=2 and off_targets=0)
+    with create_native_pipeline(
+        name="composite_stream_policies",
+        delta_root=tmp_path / "delta",
+        staging_root=tmp_path / "staging",
+        working_root=tmp_path / "work",
+    ) as pipeline:
+        store = pipeline_store(pipeline)
+
+        step_with_offs = pipeline.run(
+            _IndependentSpecificityComposite,
+            inputs={"candidates": cands, "target": target, "off_targets": offs},
+        )
+        assert step_with_offs.status is StepStatus.SUCCEEDED, step_with_offs.error
+        assert step_with_offs.succeeded_count == 1
+        out_with_offs = [
+            occ.artifact
+            for occ in read_current_step_outputs(store, step_with_offs.step_run_id)[
+                0
+            ].occurrences
+        ]
+        assert sorted(a.values["score"] for a in out_with_offs) == [12.0, 22.0]
+        assert all(a.values["off_count"] == 2 for a in out_with_offs)
+
+        step_no_offs = pipeline.run(
+            _IndependentSpecificityComposite,
+            inputs={"candidates": cands, "target": target, "off_targets": []},
+        )
+        assert step_no_offs.status is StepStatus.SUCCEEDED, step_no_offs.error
+        assert step_no_offs.succeeded_count == 1
+        out_no_offs = [
+            occ.artifact
+            for occ in read_current_step_outputs(store, step_no_offs.step_run_id)[
+                0
+            ].occurrences
+        ]
+        assert sorted(a.values["score"] for a in out_no_offs) == [15.0, 25.0]
+        assert all(a.values["off_count"] == 0 for a in out_no_offs)
+
+        # 2. pipeline.run with shared_input_roles=('target',) partitioned per candidate
+        step_shared = pipeline.run(
+            _SharedTargetComposite,
+            inputs={"candidates": cands, "target": target},
+            batch_strategy={"artifacts_per_unit": 1},
+        )
+        assert step_shared.status is StepStatus.SUCCEEDED, step_shared.error
+        assert step_shared.succeeded_count == 2
+        out_shared = [
+            occ.artifact
+            for occ in read_current_step_outputs(store, step_shared.step_run_id)[
+                0
+            ].occurrences
+        ]
+        assert sorted(a.values["score"] for a in out_shared) == [15.0, 25.0]
+
+    # 3. CallbackServer / run_operation IPC with both composites (K=2, target=1, off_targets=2 & 0)
+    captured = capture_called_operations(
+        {
+            "specificity": CalledOperation(_IndependentSpecificityComposite),
+            "shared": CalledOperation(_SharedTargetComposite),
+        }
+    )
+    worker = observe_current_worker(TRANSPORT_PACKAGES)
+    router = CallbackRouter(
+        prepared={
+            item.contract.key: InProcessCalledOperation(contract=item.contract)
+            for item in captured
+        },
+        in_process_targets={item.contract.key: item for item in captured},
+        worker_target=worker,
+        pixi=Path("/bin/true"),
+        system_env=Path("/usr/bin/env"),
+        runtime_env={},
+        working_root=tmp_path / "cb_work",
+    )
+    with CallbackServer(router, callback_dir=tmp_path / "cb_dir") as server:
+        for k, v in server.env_vars().items():
+            monkeypatch.setenv(k, v)
+
+        ipc_with_offs = run_operation(
+            _IndependentSpecificityComposite,
+            selection_key="specificity",
+            inputs={"candidates": cands, "target": target, "off_targets": offs},
+        )
+        assert [a.values["score"] for a in ipc_with_offs.artifacts["scores"]] == [
+            12.0,
+            22.0,
+        ]
+
+        ipc_no_offs = run_operation(
+            _IndependentSpecificityComposite,
+            selection_key="specificity",
+            inputs={"candidates": cands, "target": target, "off_targets": []},
+        )
+        assert [a.values["score"] for a in ipc_no_offs.artifacts["scores"]] == [
+            15.0,
+            25.0,
+        ]
+
+        ipc_shared = run_operation(
+            _SharedTargetComposite,
+            selection_key="shared",
+            inputs={"candidates": cands, "target": target},
+        )
+        assert [a.values["score"] for a in ipc_shared.artifacts["scores"]] == [
+            15.0,
+            25.0,
+        ]
