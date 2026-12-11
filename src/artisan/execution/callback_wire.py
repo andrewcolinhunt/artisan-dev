@@ -360,12 +360,12 @@ def serialize_inputs_to_wire(
     associations: Mapping[tuple[str, int, str], Sequence[Artifact]] | None = None,
     config_references: Mapping[tuple[str, int], Mapping[str, Artifact]] | None = None,
 ) -> tuple[
-    dict[str, tuple[TypedArtifactItem, ...]],
+    dict[str, tuple[TypedArtifactItem | FileItem, ...]],
     tuple[AssociationWireItem, ...],
     tuple[ConfigReferenceWireItem, ...],
 ]:
     """Serialize live Artifact inputs, associations, and config_references into in/ blobs."""
-    wire_inputs: dict[str, tuple[TypedArtifactItem, ...]] = {}
+    wire_inputs: dict[str, tuple[TypedArtifactItem | FileItem, ...]] = {}
     for role, items in inputs.items():
         wire_inputs[role] = tuple(
             serialize_artifact_to_wire(

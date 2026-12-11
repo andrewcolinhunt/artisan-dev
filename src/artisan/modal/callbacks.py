@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, Self
 from uuid import UUID, uuid4
@@ -23,6 +24,7 @@ from pydantic import (
     model_validator,
 )
 
+from artisan.composites.base.called_operations import CapturedCalledOperation
 from artisan.errors import ArtisanError
 from artisan.execution.callback_client import CallbackExecutionError
 from artisan.execution.callback_router import (
@@ -38,6 +40,7 @@ from artisan.execution.callback_wire import (
     serialize_result_to_response,
 )
 from artisan.execution.inputs.local_context import capture_local_context
+from artisan.execution.local_assignment import PreparedLocalBindings
 from artisan.execution.local_execution import execute_local_call, local_inputs
 from artisan.execution.unit_command_gate import UnitCommandGate
 from artisan.execution.worker_bootstrap import PreparedProcessCall, execute_worker_call
@@ -288,7 +291,9 @@ def invoke_callback(encoded: bytes) -> bytes:
             )
             with attached_worker_unit(gate), managed_invocation():
                 captured, callee_bindings = execute_worker_call(
-                    PreparedProcessCall(
+                    PreparedProcessCall[
+                        tuple[CapturedCalledOperation, PreparedLocalBindings]
+                    ](
                         request.callee_payload.header,
                         request.callee_payload.payload,
                     )
@@ -334,9 +339,7 @@ def invoke_callback(encoded: bytes) -> bytes:
                     result = execute_local_call(
                         plan,
                         context.artifacts,
-                        lambda op, ctx, **kw: _invoke_callback_creator_partition(
-                            op, ctx, root=work_root, **kw
-                        ),
+                        partial(_invoke_callback_creator_partition, root=work_root),
                         work_root,
                         identity=identity,
                         context=frozen_context,

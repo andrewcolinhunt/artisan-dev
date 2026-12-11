@@ -71,7 +71,9 @@ class CapturedCalledOperation:
     contract: CalledOperationContract
     environment: Environment | None
     compiled_plan: CompiledPlan | None = None
-    default_resources: RunnerResources = field(default_factory=RunnerResources)
+    default_resources: RunnerResources = field(
+        default_factory=lambda: RunnerResources.model_validate({})
+    )
     runner_resources: RunnerResources | None = None
 
 
@@ -94,10 +96,8 @@ def _default(definition: type[OperationDefinition], name: str) -> object:
 
 def _default_runner_resources(definition: type[OperationDefinition]) -> RunnerResources:
     field_info = definition.model_fields["runner_resources"]
-    if field_info.default_factory is not None:
-        raw = field_info.default_factory()
-    elif not field_info.is_required():
-        raw = field_info.default
+    if field_info.default_factory is not None or not field_info.is_required():
+        raw = field_info.get_default(call_default_factory=True)
     else:
         msg = "Configured calls require a concrete runner_resources declaration"
         raise ValueError(msg)
@@ -108,7 +108,7 @@ def _default_runner_resources(definition: type[OperationDefinition]) -> RunnerRe
 
 def _freeze_runner_resources(
     default_resources: RunnerResources,
-    override: RunnerResources | Mapping[str, object] | None,
+    override: object,
 ) -> RunnerResources | None:
     if override is None:
         return None
@@ -343,7 +343,7 @@ def request_parameters(
         if values:
             msg = "Composite callbacks are statically compiled and reject request parameters"
             raise ValueError(msg)
-        return json.loads(captured.contract.fixed_params_json)
+        return dict(json.loads(captured.contract.fixed_params_json))
     values = (
         params.model_dump(mode="python", exclude_unset=True, by_alias=False)
         if isinstance(params, BaseModel)

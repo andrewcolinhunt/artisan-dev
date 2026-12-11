@@ -6,9 +6,11 @@ import shutil
 import sys
 import tempfile
 import traceback
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
+from artisan.composites.base.called_operations import CapturedCalledOperation
 from artisan.errors import ArtisanError
 from artisan.execution.callback_router import (
     _compile_in_process_plan,
@@ -31,6 +33,7 @@ from artisan.execution.local_assignment import (
 from artisan.execution.local_execution import execute_local_call, local_inputs
 from artisan.execution.worker_bootstrap import PreparedProcessCall, execute_worker_call
 from artisan.schemas.artifact.base import Artifact
+from artisan.schemas.artifact.external_descriptor import PreparedExternalFiles
 from artisan.schemas.execution.callback_wire import (
     CallbackError,
     CalleeInvocationRequest,
@@ -65,7 +68,7 @@ def _callee_adapter_factory(
     step_number: int | None,
 ) -> ExecuteAdapter:
     input_files: tuple[Path, ...] = ()
-    external_files = ()
+    external_files: tuple[PreparedExternalFiles, ...] = ()
     if bindings.container_runtime is not None:
         input_files = container_input_files(inventory)
         external_files = container_external_files(inventory, bindings.external_files)
@@ -104,7 +107,9 @@ def execute_isolated_directory(isolated_dir: Path) -> None:
     try:
         with managed_invocation():
             captured, callee_bindings = execute_worker_call(
-                PreparedProcessCall(header, payload)
+                PreparedProcessCall[
+                    tuple[CapturedCalledOperation, PreparedLocalBindings]
+                ](header, payload)
             )
             plan = _compile_in_process_plan(captured, request.params)
             callee_bindings.verify(plan)
@@ -144,9 +149,7 @@ def execute_isolated_directory(isolated_dir: Path) -> None:
                 result = execute_local_call(
                     plan,
                     context.artifacts,
-                    lambda op, ctx, **kw: _invoke_callback_creator_partition(
-                        op, ctx, root=work_root, **kw
-                    ),
+                    partial(_invoke_callback_creator_partition, root=work_root),
                     work_root,
                     identity=identity,
                     context=frozen_context,
