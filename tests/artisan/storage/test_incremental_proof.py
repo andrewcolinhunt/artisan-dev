@@ -187,11 +187,16 @@ def test_logical_commits_watermark_rejects_terminal_row_update_and_recreation(
 
     logical_path = uri_join(committer.delta_root, TablePath.LOGICAL_COMMITS.value)
     table = DeltaTable(logical_path, storage_options=committer.storage_options)
-    target_id = committer._controls()["logical_commit_id"][0]
-    table.update(
-        predicate=None,
+    controls_before = committer._controls()
+    target_id = controls_before["logical_commit_id"][0]
+    # deltalake 1.4.0's update(predicate=None) only updates one DataFusion partition
+    # when active files exceed CPU count, and string predicates hit a Utf8/Utf8View
+    # mismatch on update-rewritten Parquet files; predicate on completed_at instead.
+    metrics = table.update(
+        predicate="completed_at IS NOT NULL",
         updates={"state": "'planned'", "completed_at": "CAST(NULL AS TIMESTAMP)"},
     )
+    assert metrics["num_updated_rows"] == controls_before.height
     cold_calls = 0
     orig_cold = committer._cold_control_proof
 
@@ -207,6 +212,7 @@ def test_logical_commits_watermark_rejects_terminal_row_update_and_recreation(
         proof.controls.filter(pl.col("logical_commit_id") == target_id)["state"][0]
         == "planned"
     )
+    assert proof.controls["state"].to_list() == ["planned"] * controls_before.height
 
     # Recreate LOGICAL_COMMITS at version 0 with a different table_id / v0_stat.
     import shutil
