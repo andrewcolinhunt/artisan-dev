@@ -9,7 +9,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ClassVar, Literal
 
-from artisan.modal.bindings import PIXI, ModalFunctionProfile, PreparedModalImage
+from artisan.modal.bindings import (
+    PIXI,
+    ModalFunctionProfile,
+    PreparedModalImage,
+    RemoteModalCalledOperation,
+)
+from artisan.modal.callbacks import RemoteModalCallbackDispatcher
 from artisan.modal.gpu import capture_worker_gpu
 from artisan.modal.runtime import verify_modal_function, verify_modal_runtime
 from artisan.modal.volumes import validate_external_roots
@@ -18,24 +24,28 @@ from artisan.orchestration.runner_api import (
     CompiledPlan,
     ExecuteAdapter,
     ExternalAccessMount,
+    ExternalCalledOperation,
     GPUCompatibilityProfile,
+    InProcessCalledOperation,
     PreparedExternalFiles,
     PreparedLocalBindings,
     PreparedNativeEnvironment,
     RuntimeCompatibility,
+    contract_has_commands,
     select_runtime_compatibility,
 )
 
 
 @dataclass(frozen=True)
 class ModalSoftware:
-    """Bind canonical prefixes, actual SDK/image and exact function resources."""
+    """Bind canonical prefixes, actual SDK/image, exact function resources, and remote callees."""
 
     supports_configured_calls: ClassVar[bool] = True
     image: PreparedModalImage
     local: PreparedLocalBindings
     function: ModalFunctionProfile
     gpu: GPUCompatibilityProfile | None = None
+    remote_callees: tuple[RemoteModalCalledOperation, ...] = ()
 
     def __post_init__(self) -> None:
         validate_external_roots(
@@ -70,7 +80,9 @@ class ModalSoftware:
             )
             raise ValueError(message)
         available = self.image.startup.worker.compatibility
-        assert available is not None
+        if available is None:
+            message = "Prepared Modal image lacks worker compatibility metadata"
+            raise ValueError(message)
         if self.local.compatibility != select_runtime_compatibility(
             available,
             tuple(package.name for package in self.local.compatibility.packages),
@@ -89,8 +101,9 @@ class ModalSoftware:
             message = "Modal tool selection is outside the prepared image"
             raise ValueError(message)
         has_commands = bool(self.local.tools) or any(
-            item.contract.execution.mode != "native"
+            contract_has_commands(item.contract)
             for item in self.local.called_operations
+            if isinstance(item, InProcessCalledOperation)
         )
         witness = self.image.startup.layout.witness if has_commands else None
         if has_commands and witness is None:
@@ -99,40 +112,45 @@ class ModalSoftware:
         if self.local.command_witness != witness:
             message = "Modal command witness differs from its measured image input"
             raise ValueError(message)
-        self._validate_called_operations(targets)
+        self._validate_called_operations()
 
-    def _validate_called_operations(
-        self, targets: set[PreparedNativeEnvironment]
-    ) -> None:
-        if not self.local.called_operations:
-            return
-        if any(tool.target != self.local.worker for tool in self.local.tools):
+    def _validate_called_operations(self) -> None:
+        external_markers: dict[str, ExternalCalledOperation] = {}
+        for item in self.local.called_operations:
+            if isinstance(item, InProcessCalledOperation):
+                continue
+            if isinstance(item, ExternalCalledOperation):
+                external_markers[item.contract.key] = item
+                continue
             message = (
-                "Modal configured callbacks must run in the prepared worker environment"
+                "Modal software supports only in-process or external remote callees"
             )
             raise ValueError(message)
-        for item in self.local.called_operations:
-            if item.contract.execution.mode == "native":
-                if item.target is not None or item.environment_key is not None:
-                    message = "Modal configured callbacks must run in the prepared worker environment"
-                    raise ValueError(message)
-                continue
-            if item.target is None:
-                if item.environment_key is not None:
-                    message = "Modal configured command target differs from its declared environment"
-                    raise ValueError(message)
-                continue
-            if item.target.model_copy(update={"compatibility": None}) not in targets:
+
+        remote_keys = [item.contract.key for item in self.remote_callees]
+        if remote_keys != sorted(set(remote_keys)):
+            message = "Remote Modal callees must have unique sorted keys"
+            raise ValueError(message)
+        if set(remote_keys) != set(external_markers):
+            message = (
+                "Remote Modal callees must match external called_operations markers 1:1"
+            )
+            raise ValueError(message)
+        for remote in self.remote_callees:
+            marker = external_markers[remote.contract.key]
+            if (
+                remote.contract != marker.contract
+                or remote.callee_software_digest != marker.callee_software_digest
+            ):
                 message = (
-                    "Modal configured command selection is outside the prepared image"
+                    f"Remote Modal callee {remote.contract.key!r} differs from "
+                    "its local external marker"
                 )
                 raise ValueError(message)
-            if (
-                item.contract.calls_operations
-                or item.contract.execution.mode == "python_adapter"
-            ) and item.target != self.local.worker:
-                message = "Modal configured callbacks must run in the prepared worker environment"
-                raise ValueError(message)
+            validate_external_roots(
+                self.local.external_files,
+                tuple(mount.mount_path for mount in remote.function.mount_inventory()),
+            )
 
     @property
     def external_files(self) -> Mapping[str, PreparedExternalFiles]:
@@ -163,13 +181,28 @@ class ModalSoftware:
 
     @property
     def software_digest(self) -> str:
-        descriptor = {
+        descriptor: dict[str, object] = {
             "image": self.image.digest,
             "selection": self.local.software_digest,
             "function": self.function.scientific_profile(),
         }
         if self.gpu is not None:
             descriptor["gpu"] = self.gpu.model_dump(mode="json")
+        if self.remote_callees:
+            descriptor["remote_callees"] = [
+                {
+                    "key": item.contract.key,
+                    "image": item.image_digest,
+                    "function": item.function.scientific_profile(),
+                    "callee_software_digest": item.callee_software_digest,
+                    **(
+                        {"gpu": item.gpu.model_dump(mode="json")}
+                        if item.gpu is not None
+                        else {}
+                    ),
+                }
+                for item in self.remote_callees
+            ]
         encoded = json.dumps(descriptor, sort_keys=True, separators=(",", ":")).encode()
         return hashlib.sha256(b"artisan.modal-software-v2\0" + encoded).hexdigest()
 
@@ -190,9 +223,17 @@ class ModalSoftware:
         working_root: Path,
         runtime_env: Mapping[str, str],
     ) -> ExecuteAdapter:
+        dispatcher = (
+            RemoteModalCallbackDispatcher(self.remote_callees)
+            if self.remote_callees
+            else None
+        )
         local = replace(
             self.local, native_gpu=capture_worker_gpu(self.function.gpu_count, self.gpu)
         )
         return local.create_adapter(
-            assignment, working_root=working_root, runtime_env=runtime_env
+            assignment,
+            working_root=working_root,
+            runtime_env=runtime_env,
+            isolated_dispatcher=dispatcher,
         )
