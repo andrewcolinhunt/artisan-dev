@@ -12,11 +12,7 @@ from typing import ClassVar
 
 import pytest
 
-from artisan.execution.configured_calls import ConfiguredCommandEnvironment
 from artisan.execution.environments.container_runtime import DockerRuntime
-from artisan.execution.runtime_compatibility import capture_runtime_compatibility
-from artisan.schemas.execution.called_operations import ConfiguredCallScope
-from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
 from artisan.utils.command_supervisor import (
     CommandOwnershipError,
     CommandSupervisor,
@@ -244,29 +240,12 @@ def test_remote_docker_endpoint_rejected_before_command_launch(fake_docker):
     assert not (root / "create-args").exists()
 
 
-@pytest.mark.parametrize("configured", [False, True])
 def test_control_children_keep_helper_env_without_forwarding_host_secrets_to_container(
-    fake_docker, monkeypatch, tmp_path: Path, configured: bool
+    fake_docker, monkeypatch
 ) -> None:
     root = fake_docker("natural")
     monkeypatch.setenv("UNRELATED_HOST_SECRET", "dummy-sensitive-value")
-    adapter = DockerCommandAdapter()
-    environment = (
-        ConfiguredCommandEnvironment(
-            adapter,
-            ConfiguredCallScope(
-                operations=(),
-                caller_prefix=Path(sys.prefix),
-                caller_compatibility=capture_runtime_compatibility(TRANSPORT_PACKAGES),
-                pixi=Path("/pixi"),
-                system_env=Path("/usr/bin/env"),
-                runtime_env={},
-            ),
-            tmp_path,
-        )
-        if configured
-        else adapter
-    )
+    environment = DockerCommandAdapter()
     assert run_command(environment, ["payload"]).stdout == "payload\n"
     for stage in ("create", "start", "inspect", "rm"):
         keys = set(json.loads((root / f"{stage}-environment").read_text()))

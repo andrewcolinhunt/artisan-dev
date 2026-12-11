@@ -127,15 +127,23 @@ def test_selected_declaration_is_not_reloaded_after_admission(
 
 
 @pytest.mark.parametrize(
-    ("definition", "expected"), [(DeclaredTool, ()), (AdaptedNative, (TOOL,))]
+    ("definition", "expected_route"),
+    [(DeclaredTool, "isolated"), (AdaptedNative, "isolated")],
 )
-def test_selected_python_adapters_require_framework_coverage(
-    definition: type, expected: tuple[Environment, ...]
+def test_selected_foreign_tool_and_python_adapter_route_isolated(
+    definition: type, expected_route: str
 ) -> None:
     from artisan.execution import CalledOperation
-    from artisan.execution.environments.configured_calls import callback_environments
+    from artisan.execution.environments.called_operations import (
+        classify_called_operations,
+    )
+    from artisan.schemas import RunnerResources
 
     plan = compile_definition(
         DataTransformer, called_operations={"selected": CalledOperation(definition)}
     )
-    assert callback_environments(plan) == expected
+    (classified,) = classify_called_operations(
+        plan, None, parent_resources=RunnerResources()
+    )
+    assert classified.route == expected_route
+    assert classified.tool_environments == (TOOL,)

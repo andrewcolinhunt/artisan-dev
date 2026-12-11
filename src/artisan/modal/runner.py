@@ -13,17 +13,26 @@ from typing import ClassVar, cast
 from uuid import uuid4
 
 from artisan.execution import CalledOperation
-from artisan.modal.bindings import ModalFunctionProfile, PreparedModalImage
+from artisan.modal.bindings import (
+    ModalFunctionProfile,
+    PreparedModalImage,
+    RemoteModalCalledOperation,
+)
+from artisan.modal.callbacks import invoke_callback
 from artisan.modal.gpu import GPUProbe
 from artisan.modal.gpu_owner import GPUProbeOwner
 from artisan.modal.handles import ModalAssignmentHandle
 from artisan.modal.image_store import MissingPreparedImage, lookup_image, publish_image
 from artisan.modal.preparation import BASE_IMAGE, _require_sdk, prepare_image
 from artisan.modal.resolution import (
+    bind_remote_callee,
     bind_software,
+    callee_controller_compatibility,
+    callee_requirements,
     controller_compatibility,
     function_profile,
     requirements,
+    validate_modal_plan,
 )
 from artisan.modal.software import ModalSoftware
 from artisan.modal.submission import validate_dispatch
@@ -59,6 +68,7 @@ from artisan.registry import bootstrap_applications
 
 _LOGGER = logging.getLogger("artisan.modal.runner")
 _STARTUP_TIMEOUT_SECONDS = 300
+_CALLBACK_SCALEDOWN_WINDOW_SECONDS = 60
 
 
 def _deployment_name(
@@ -67,6 +77,14 @@ def _deployment_name(
     descriptor = image.digest + "\0" + profile.model_dump_json()
     suffix = hashlib.sha256(descriptor.encode()).hexdigest()[:24]
     return f"{app_name}-{suffix}"
+
+
+def _callback_deployment_name(
+    app_name: str, image: PreparedModalImage, profile: ModalFunctionProfile
+) -> str:
+    descriptor = image.digest + "\0" + profile.model_dump_json()
+    suffix = hashlib.sha256(descriptor.encode()).hexdigest()[:20]
+    return f"{app_name}-cb-{suffix}"
 
 
 def _function(app: object, profile: ModalFunctionProfile) -> ModalFunction:
@@ -93,14 +111,46 @@ def _function(app: object, profile: ModalFunctionProfile) -> ModalFunction:
     )(invoke_unit)
 
 
+def _callback_function(app: object, profile: ModalFunctionProfile) -> ModalFunction:
+    """Register a standalone warm-reusable Modal callback function.
+
+    Omits ``max_inputs`` (which in Modal 1.4.1 forces single-use containers) so
+    default concurrency remains 1 while ``scaledown_window=60`` preserves warm
+    GPU containers across sequential checkpoints, guarded by ``_lease``.
+    """
+    import modal
+
+    if not isinstance(app, modal.App):
+        message = "Expected an explicitly owned Modal application"
+        raise TypeError(message)
+    return app.function(
+        name="callback",
+        image=modal.Image.from_id(profile.image_id),
+        cpu=profile.milli_cpu / 1000,
+        memory=profile.memory_mb,
+        gpu=f"{profile.gpu_type}:{profile.gpu_count}" if profile.gpu_count else None,
+        timeout=profile.timeout_seconds,
+        startup_timeout=_STARTUP_TIMEOUT_SECONDS,
+        scaledown_window=_CALLBACK_SCALEDOWN_WINDOW_SECONDS,
+        max_containers=None,
+        retries=0,
+        include_source=False,
+        volumes={
+            str(mount.mount_path): modal.Volume.from_id(mount.volume_id).read_only()
+            for mount in profile.mount_inventory()
+        },
+    )(invoke_callback)
+
+
 @dataclass(frozen=True)
 class ModalRunner:
     """Declare an explicit canonical worker and optional provider placement.
 
     Construction does no observation or provisioning. Explicit preparation builds
-    and deploys the assignment entrypoint. Resolution reads existing evidence;
-    launch invokes one Modal call per unit over an ephemeral transfer volume while
-    retaining independent result and cancellation handles.
+    and deploys the assignment entrypoint and any isolated callback endpoints.
+    Resolution reads existing evidence; launch invokes one Modal call per unit
+    over an ephemeral transfer volume while retaining independent result and
+    cancellation handles.
     """
 
     environment: Environment
@@ -161,10 +211,12 @@ class ModalRunner:
         resources: RunnerResources,
         applications: tuple[str, ...],
     ) -> None:
-        function_profile("im-pending", resources)
+        classified = validate_modal_plan(plan, self.environment, resources)
         mounts = resolve_volume_mounts(self.volumes)
         providers = self._providers()
-        names, tools = requirements(plan, providers, applications)
+
+        # Parent box: {worker_env} or {worker_env, parent_tool_env}.
+        names, tools = requirements(plan, providers, applications, self.environment)
         try:
             image = lookup_image(
                 self.environment,
@@ -190,27 +242,74 @@ class ModalRunner:
                 plan, providers, self.environment, image, applications
             )
         profile = function_profile(image.image_id, resources, volumes=mounts)
-        if self._deployment_exists(image, profile):
-            return
-        import modal
+        if not self._deployment_exists(image, profile):
+            import modal
 
-        app = modal.App()
-        _function(app, profile)
-        app.deploy(name=_deployment_name(self.app_name, image, profile))
+            app = modal.App()
+            _function(app, profile)
+            app.deploy(name=_deployment_name(self.app_name, image, profile))
 
-    def _deployment_exists(
-        self, image: PreparedModalImage, profile: ModalFunctionProfile
-    ) -> bool:
+        # Independent boxes for each isolated foreign-env callee.
+        for item in classified:
+            if item.route != "isolated":
+                continue
+            callee_names, callee_tools = callee_requirements(
+                item, providers, applications
+            )
+            try:
+                callee_image = lookup_image(
+                    self.environment,
+                    callee_tools,
+                    package_names=callee_names,
+                    cache_root=self.cache_root,
+                    base_image=self.base_image,
+                ).image
+            except MissingPreparedImage:
+                callee_image = prepare_image(
+                    self.environment,
+                    callee_tools,
+                    package_names=callee_names,
+                    cache_root=self.cache_root,
+                    base_image=self.base_image,
+                )
+                callee_controller_compatibility(
+                    item, providers, self.environment, callee_image, applications
+                )
+                publish_image(callee_image, cache_root=self.cache_root)
+            else:
+                callee_controller_compatibility(
+                    item, providers, self.environment, callee_image, applications
+                )
+            callee_profile = function_profile(
+                callee_image.image_id, item.callee_resources, volumes=mounts
+            )
+            cb_app_name = _callback_deployment_name(
+                self.app_name, callee_image, callee_profile
+            )
+            if not self._deployment_exists_named(cb_app_name, "callback"):
+                import modal
+
+                cb_app = modal.App()
+                _callback_function(cb_app, callee_profile)
+                cb_app.deploy(name=cb_app_name)
+
+    def _deployment_exists_named(self, app_name: str, function_name: str) -> bool:
         """Distinguish an absent deployment from an inaccessible Modal service."""
         import modal
 
         try:
-            modal.Function.from_name(
-                _deployment_name(self.app_name, image, profile), "assignment"
-            ).hydrate()
+            modal.Function.from_name(app_name, function_name).hydrate()
         except modal.exception.NotFoundError:
             return False
         return True
+
+    def _deployment_exists(
+        self, image: PreparedModalImage, profile: ModalFunctionProfile
+    ) -> bool:
+        """Distinguish an absent assignment deployment from an inaccessible service."""
+        return self._deployment_exists_named(
+            _deployment_name(self.app_name, image, profile), "assignment"
+        )
 
     def resolve(
         self,
@@ -227,10 +326,10 @@ class ModalRunner:
         resources: RunnerResources,
         applications: tuple[str, ...],
     ) -> ModalSoftware:
-        function_profile("im-pending", resources)
+        classified = validate_modal_plan(plan, self.environment, resources)
         mounts = resolve_volume_mounts(self.volumes)
         providers = self._providers()
-        names, tools = requirements(plan, providers, applications)
+        names, tools = requirements(plan, providers, applications, self.environment)
         selected = lookup_image(
             self.environment,
             tools,
@@ -247,6 +346,55 @@ class ModalRunner:
             message = "Modal endpoint with the selected volumes is not prepared"
             raise ValueError(message)
         gpu = self._measure_gpu(image, profile)
+
+        remote_callees: list[RemoteModalCalledOperation] = []
+        for item in classified:
+            if item.route != "isolated":
+                continue
+            callee_names, callee_tools = callee_requirements(
+                item, providers, applications
+            )
+            callee_selected = lookup_image(
+                self.environment,
+                callee_tools,
+                package_names=callee_names,
+                cache_root=self.cache_root,
+                base_image=self.base_image,
+            )
+            callee_image = callee_selected.image
+            callee_compat = callee_controller_compatibility(
+                item, providers, self.environment, callee_image, applications
+            )
+            callee_profile = function_profile(
+                callee_image.image_id, item.callee_resources, volumes=mounts
+            )
+            cb_app_name = _callback_deployment_name(
+                self.app_name, callee_image, callee_profile
+            )
+            if not self._deployment_exists_named(cb_app_name, "callback"):
+                message = (
+                    f"Modal callback endpoint {cb_app_name!r} for "
+                    f"{item.captured.contract.key!r} is not prepared"
+                )
+                raise ValueError(message)
+            callee_gpu = self._measure_gpu_for_function(
+                self._lookup_named(cb_app_name, "callback"),
+                callee_image,
+                callee_profile,
+            )
+            remote_callees.append(
+                bind_remote_callee(
+                    item,
+                    app_name=cb_app_name,
+                    selected=callee_selected,
+                    compatibility=callee_compat,
+                    profile=callee_profile,
+                    applications=applications,
+                    gpu=callee_gpu,
+                    external_files=self.external_files,
+                )
+            )
+
         return bind_software(
             plan,
             selected,
@@ -256,24 +404,28 @@ class ModalRunner:
             gpu,
             external_files=self.external_files,
             volumes=profile.mount_inventory(),
+            remote_callees=tuple(remote_callees),
         )
 
-    def _measure_gpu(
+    def _measure_gpu_for_function(
         self,
+        function: ModalFunction,
         image: PreparedModalImage,
         profile: ModalFunctionProfile,
     ) -> GPUCompatibilityProfile | None:
         if not profile.gpu_count:
             return None
         compatibility = image.startup.worker.compatibility
-        assert compatibility is not None
+        if compatibility is None:
+            msg = "Prepared Modal image lacks worker compatibility metadata"
+            raise ValueError(msg)
         request = GPUProbe(
             nonce=uuid4(),
             function=profile,
             runtime=image.startup.runtime,
             compatibility=compatibility,
         )
-        owner = GPUProbeOwner(self._lookup_profile(image, profile), request)
+        owner = GPUProbeOwner(function, request)
         # A fresh probe uses the deployed function and may wait for a cold worker.
         deadline = time.monotonic() + min(
             profile.timeout_seconds, _STARTUP_TIMEOUT_SECONDS
@@ -306,13 +458,27 @@ class ModalRunner:
                 ),
             ) from error
 
-    def _lookup_profile(
-        self, image: PreparedModalImage, profile: ModalFunctionProfile
-    ) -> ModalFunction:
+    def _measure_gpu(
+        self,
+        image: PreparedModalImage,
+        profile: ModalFunctionProfile,
+    ) -> GPUCompatibilityProfile | None:
+        if not profile.gpu_count:
+            return None
+        return self._measure_gpu_for_function(
+            self._lookup_profile(image, profile), image, profile
+        )
+
+    def _lookup_named(self, app_name: str, function_name: str) -> ModalFunction:
         import modal
 
         _require_sdk()
-        return modal.Function.from_name(
+        return modal.Function.from_name(app_name, function_name)
+
+    def _lookup_profile(
+        self, image: PreparedModalImage, profile: ModalFunctionProfile
+    ) -> ModalFunction:
+        return self._lookup_named(
             _deployment_name(self.app_name, image, profile), "assignment"
         )
 

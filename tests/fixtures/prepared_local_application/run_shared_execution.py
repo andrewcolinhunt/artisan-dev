@@ -19,7 +19,7 @@ from prepared_local_application.shared_execution import (
 
 from artisan.composites.base.compiler import compile_definition
 from artisan.execution import CalledOperation, Executor, run_operation
-from artisan.execution.configured_calls import configured_calls
+from artisan.execution.callback_router import CallbackRouter, bind_callback_router
 from artisan.execution.local_assignment import PreparedLocalBindings
 from artisan.orchestration import PipelineManager, StepStatus
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
@@ -67,8 +67,18 @@ def main() -> None:
     direct = run_operation(ScaleValue, inputs=inputs)
     with Executor(working_root=root / "session") as executor:
         session = executor.run(ScaleValue, inputs=inputs)
+    cb_router = CallbackRouter(
+        prepared={item.contract.key: item for item in bindings.called_operations},
+        in_process_targets={item.contract.key: item for item in plan.called_operations},
+        worker_target=bindings.worker,
+        pixi=bindings.pixi,
+        system_env=bindings.system_env,
+        runtime_env={},
+        working_root=root / "callback",
+        command_witness=bindings.command_witness,
+    )
     with (
-        configured_calls(bindings._call_scope(bindings.worker, {})),
+        bind_callback_router(cb_router),
         patch(
             "artisan.execution.local_execution.select_local_software",
             side_effect=AssertionError("callback lookup"),

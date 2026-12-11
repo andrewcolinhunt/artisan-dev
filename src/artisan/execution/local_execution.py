@@ -72,6 +72,7 @@ def execute_local_call(
     context: FrozenBoundaryContext,
     captured: Mapping[OccurrenceAddress, Artifact],
     external_files: Mapping[str, PreparedExternalFiles] | None = None,
+    verified_mounts: Sequence[Path] = (),
     adapter_factory: Callable[[], ExecuteAdapter] | None = None,
     tool_backend: Literal["pixi", "docker", "apptainer"] = "pixi",
     cache_root: Path | None = None,
@@ -91,7 +92,7 @@ def execute_local_call(
     inventory.extend(captured.values())
     _validate_local_carriers(inventory)
     selected = select_external_files(inventory, external_files or {})
-    bind_external_files(inventory, selected)
+    bind_external_files(inventory, selected, verified_mounts=verified_mounts)
     admitted = _admit_boundary(
         inputs, captured, invocation_id=identity, context=context
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -14,6 +15,7 @@ from artisan.orchestration.runner_api import (
     WorkerExecutionContext,
     execute_staged_assignment,
     serialize_worker_call,
+    strip_isolated_called_operations,
 )
 
 
@@ -62,10 +64,16 @@ def prepare_call(
     if context.application_modules != software.application_modules:
         message = "Modal execution context differs from the qualified application initializers"
         raise ValueError(message)
+    stripped = replace(
+        admitted,
+        plan=strip_isolated_called_operations(
+            admitted.plan, software.local.called_operations
+        ),
+    )
     prepared = serialize_worker_call(
         execute_staged_assignment,
         compatibility=software.compatibility,
-        args=(admitted, software, context),
+        args=(stripped, software, context),
         application_modules=software.application_modules,
     )
     redacted = tuple(dict.fromkeys((*sensitive, *context.runtime_env.values())))

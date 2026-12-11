@@ -402,13 +402,13 @@ def test_completed_probe_releases_lease_without_authored_entry(
 def test_resolve_remeasures_before_each_cache_decision(
     prepared: tuple, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    image, worker, _ = prepared
+    image, worker, tool = prepared
     publish_image(image, cache_root=tmp_path)
     names = tuple(
         package.name for package in image.startup.worker.compatibility.packages
     )
     monkeypatch.setattr(runner.ModalRunner, "_providers", lambda _: ())
-    monkeypatch.setattr(runner, "requirements", lambda *_: (names, ()))
+    monkeypatch.setattr(runner, "requirements", lambda *_: (names, (tool,)))
     monkeypatch.setattr(
         runner,
         "controller_compatibility",
@@ -697,13 +697,13 @@ def test_modal_cache_key_and_replay_stable_across_form_factors_and_driver_rollou
 ) -> None:
     from artisan.orchestration.retained_replay import RetainedReplayPreparation
 
-    image, worker, _ = prepared
+    image, worker, tool = prepared
     publish_image(image, cache_root=tmp_path)
     names = tuple(
         package.name for package in image.startup.worker.compatibility.packages
     )
     monkeypatch.setattr(runner.ModalRunner, "_providers", lambda _: ())
-    monkeypatch.setattr(runner, "requirements", lambda *_: (names, ()))
+    monkeypatch.setattr(runner, "requirements", lambda *_: (names, (tool,)))
     monkeypatch.setattr(
         runner,
         "controller_compatibility",

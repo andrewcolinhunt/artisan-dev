@@ -46,6 +46,7 @@ from artisan.orchestration.runners.assignment import (
     AssignmentLaunchError,
     AssignmentRunner,
     AssignmentSoftware,
+    ConfiguredCallsSoftware,
 )
 from artisan.schemas.enums import CachePolicy, FailurePolicy
 from artisan.schemas.execution.admission import AdmissionReference
@@ -141,8 +142,9 @@ class CreatorStep:
                 self.runner_resources,
                 application_modules=self.dispatch.application_modules,
             )
-            if plan.called_operations and not getattr(
-                software, "supports_configured_calls", False
+            if plan.called_operations and not (
+                isinstance(software, ConfiguredCallsSoftware)
+                and software.supports_configured_calls
             ):
                 msg = "Selected runner does not support configured operation calls"
                 raise ValueError(msg)

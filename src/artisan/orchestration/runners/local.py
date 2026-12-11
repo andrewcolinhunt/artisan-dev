@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import ClassVar, Literal, cast
@@ -26,6 +26,12 @@ from artisan.execution.curator_worker import (
     AdmittedCurator,
     LocalCuratorHandle,
     execute_admitted_curator,
+)
+from artisan.execution.environments.called_operations import (
+    callee_definitions,
+    classify_called_operations,
+    contract_has_commands,
+    strip_isolated_called_operations,
 )
 from artisan.execution.environments.command_witness import prepare_command_witness
 from artisan.execution.environments.container_runtime import (
@@ -153,27 +159,39 @@ class LocalRunner:
         plan = compile_definition(
             definition, params=params, called_operations=called_operations
         )
-        if plan.called_operations and self.tool_backend != "pixi":
-            msg = "Configured callbacks currently require the native Pixi backend"
-            raise ValueError(msg)
         resources = merge_runner_resources(
             plan.instantiate().runner_resources, runner_resources
         )
         _validate_resources(resources)
-        capture_native_gpu(resources.gpus)
+        classified = classify_called_operations(
+            plan, self.environment, parent_resources=resources
+        )
         selections = select_tool_environments(plan)
+        if (
+            plan.called_operations
+            and self.tool_backend != "pixi"
+            and any(selection.declaration is not None for selection in selections)
+        ):
+            msg = "Configured callbacks require native parent commands"
+            raise ValueError(msg)
+        for item in classified:
+            if item.route == "isolated":
+                _validate_resources(item.callee_resources)
+                capture_native_gpu(item.callee_resources.gpus)
+        capture_native_gpu(resources.gpus)
         declarations: list[Environment] = []
         for selection in selections:
             declaration = selection.declaration
             if declaration is not None and declaration not in declarations:
                 declarations.append(declaration)
-        for item in plan.called_operations:
-            if item.environment is not None and item.environment not in declarations:
-                declarations.append(item.environment)
+        for item in classified:
+            for declaration in item.tool_environments:
+                if declaration not in declarations:
+                    declarations.append(declaration)
         if declarations and self.tool_backend != "pixi":
             self._validate_container_preparation()
         if selections or any(
-            item.contract.execution.mode != "native" for item in plan.called_operations
+            contract_has_commands(item.contract) for item in plan.called_operations
         ):
             prepare_command_witness(self.cache_root)
         if self.environment is not None:
@@ -197,14 +215,25 @@ class LocalRunner:
                 pixi=self.pixi,
                 system_env=self.system_env,
             )
+            for item in classified:
+                if item.route != "isolated":
+                    continue
+                callee_names, _ = controller_definition_sources(
+                    callee_definitions(item.captured),
+                    self._trusted_code_roots(),
+                    self.environment,
+                    worker,
+                    application_modules=application_modules,
+                )
+                prepare_worker_qualification(
+                    worker,
+                    callee_names,
+                    cache_root=self.cache_root,
+                    pixi=self.pixi,
+                    system_env=self.system_env,
+                )
         for declaration in declarations:
             self._prepare_tool(declaration)
-        if plan.called_operations:
-            from artisan.execution.environments.configured_calls import (
-                prepare_callback_callers,
-            )
-
-            prepare_callback_callers(plan, self, application_modules)
         self.resolve(plan, resources, application_modules=application_modules)
 
     def prepare_curator(
@@ -383,6 +412,8 @@ class LocalRunner:
             native_gpu=allocation,
             application_modules=application_modules,
             external_files=self.external_files,
+            parent_resources=runner_resources,
+            worker_code_roots=self._trusted_code_roots(),
         )
 
     def launch(
@@ -410,6 +441,20 @@ class LocalRunner:
         )
         if not assignments:
             return ()
+        prepared_callbacks = getattr(software, "called_operations", ())
+        stripped_assignments = (
+            tuple(
+                replace(
+                    assignment,
+                    plan=strip_isolated_called_operations(
+                        assignment.plan, prepared_callbacks
+                    ),
+                )
+                for assignment in assignments
+            )
+            if prepared_callbacks
+            else tuple(assignments)
+        )
         requests = tuple(
             LocalAssignmentRequest(
                 assignment=assignment,
@@ -423,7 +468,7 @@ class LocalRunner:
                 runtime_env=dispatch.runtime_env,
                 preserve_working=dispatch.preserve_working,
             )
-            for assignment in assignments
+            for assignment in stripped_assignments
         )
         try:
             return launch_local_assignments(

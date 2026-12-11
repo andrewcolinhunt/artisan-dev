@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from artisan.execution.compute.prepared import PreparedExecuteRouter
 from artisan.execution.environments.observed_worker import (
@@ -11,10 +12,12 @@ from artisan.execution.environments.observed_worker import (
     ObservedWorker,
 )
 from artisan.execution.local_software import LocalSoftware
-from artisan.schemas.execution.called_operations import ConfiguredCallScope
 from artisan.schemas.execution.command_witness import PreparedCommandWitness
 from artisan.schemas.execution.gpu import NativeGPUAllocation
 from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
+
+if TYPE_CHECKING:
+    from artisan.execution.callback_router import CallbackRouter
 
 
 def native_router(
@@ -27,8 +30,7 @@ def native_router(
     sensitive_values: tuple[str, ...] = (),
     gpu: NativeGPUAllocation | None = None,
     local_software: LocalSoftware | None = None,
-    native_scope: ConfiguredCallScope | None = None,
-    command_scope: ConfiguredCallScope | None = None,
+    callback_router: CallbackRouter | None = None,
 ) -> PreparedExecuteRouter:
     """Preserve native launch settings and redact observed credentials."""
     observed = target if isinstance(target, ObservedWorker) else None
@@ -44,8 +46,7 @@ def native_router(
         ),
         gpu=gpu,
         local_software=local_software,
-        native_scope=native_scope,
-        command_scope=command_scope,
+        callback_router=callback_router,
         command_environment=(
             lambda root, invocation: ObservedCommandEnvironment(
                 observed,
