@@ -38,6 +38,7 @@ def controller_worker_sources(
         provider_types,
         editable_sources=sources,
         application_modules=application_modules,
+        worker_environment=declaration,
     )
     return names, {name: files for name, files in sources.items() if name in names}
 

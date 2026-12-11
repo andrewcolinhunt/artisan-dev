@@ -1,38 +1,68 @@
-"""Transient prepared bindings for configuration-selected operation calls."""
+"""Provider-neutral prepared bindings for configuration-selected operation calls."""
 
 from __future__ import annotations
 
-from pathlib import Path
+import hashlib
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.schemas.composites.plan import CalledOperationContract
-from artisan.schemas.execution.command_witness import PreparedCommandWitness
-from artisan.schemas.execution.gpu import NativeGPUAllocation
-from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
-from artisan.schemas.execution.worker_transport import RuntimeCompatibility
+from artisan.schemas.execution.worker_transport import WorkerTransportHeader
 
 
-class PreparedCalledOperation(BaseModel):
-    """Bind one selected definition to existing command software when declared."""
+class PreparedCalleePayload(BaseModel):
+    """Controller-sealed opaque live payload for an isolated or remote callee worker."""
+
+    model_config = ConfigDict(
+        frozen=True,
+        extra="forbid",
+        ser_json_bytes="base64",
+        val_json_bytes="base64",
+    )
+
+    header: WorkerTransportHeader
+    payload: bytes = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _verify_payload_hash(self) -> Self:
+        if hashlib.sha256(self.payload).hexdigest() != self.header.payload_sha256:
+            msg = "Prepared callee payload differs from its transport header"
+            raise ValueError(msg)
+        return self
+
+
+class InProcessCalledOperation(BaseModel):
+    """Execute directly inside the parent Artisan worker process."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
+
+    route: Literal["in_process"] = "in_process"
     contract: CalledOperationContract
-    environment_key: tuple[str, str] | None
-    target: PreparedNativeEnvironment | None = None
 
 
-class ConfiguredCallScope(BaseModel):
-    """Inert command handoff; definition names never authorize imports."""
+class IsolatedLocalCalledOperation(BaseModel):
+    """Execute in a supervised child worker subprocess on the local host."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
-    operations: tuple[PreparedCalledOperation, ...]
-    caller_prefix: Path
-    caller_compatibility: RuntimeCompatibility
-    caller_target: PreparedNativeEnvironment | None = None
-    pixi: Path
-    system_env: Path
-    witness: PreparedCommandWitness | None = None
-    gpu: NativeGPUAllocation | None = None
-    runtime_env: dict[str, str]
-    step_number: int | None = None
+
+    route: Literal["isolated_local"] = "isolated_local"
+    contract: CalledOperationContract
+    callee_software_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    callee_payload: PreparedCalleePayload
+
+
+class ExternalCalledOperation(BaseModel):
+    """Marker for a callee dispatched by an external runner callback dispatcher."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    route: Literal["external"] = "external"
+    contract: CalledOperationContract
+    callee_software_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+type PreparedCalledOperation = Annotated[
+    InProcessCalledOperation | IsolatedLocalCalledOperation | ExternalCalledOperation,
+    Field(discriminator="route"),
+]
