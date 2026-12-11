@@ -9,7 +9,7 @@ import sys
 import threading
 from enum import StrEnum
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import pytest
 
@@ -412,3 +412,82 @@ def test_scoped_child_invocation_preserves_main_thread_current_and_propagates_un
         assert not t2.is_alive()
         assert command_supervisor._current is parent_uncertain
         assert parent_uncertain.uncertain
+
+
+def test_callback_server_thread_inherits_parent_contextvars_and_modal_transfer_scope(
+    tmp_path: Path,
+) -> None:
+    """CallbackServer copies the starting thread's ContextVars (e.g. Modal transfer scope)."""
+    from contextvars import ContextVar
+
+    from artisan.composites.base.called_operations import capture_called_operations
+    from artisan.execution.callback_router import CallbackRouter
+    from artisan.execution.environments.observed_worker import observe_current_worker
+    from artisan.modal.callbacks import _transfer_scope, modal_callback_transfer_scope
+    from artisan.schemas.execution.callback_wire import (
+        CallbackResponse,
+        CalleeInvocationRequest,
+    )
+    from artisan.schemas.execution.called_operations import ExternalCalledOperation
+    from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
+
+    custom_var: ContextVar[str | None] = ContextVar("test_cb_custom", default=None)
+    observed: dict[str, object] = {}
+
+    class _InspectContextDispatcher:
+        def invoke(
+            self,
+            selection_key: str,
+            request: CalleeInvocationRequest,
+            *,
+            call_dir: Path,
+            cancel_callback: Any,
+        ) -> CallbackResponse:
+            del selection_key, call_dir, cancel_callback
+            scope = _transfer_scope.get()
+            observed["custom"] = custom_var.get()
+            observed["volume_id"] = scope.volume_id if scope is not None else None
+            observed["prefix"] = scope.prefix if scope is not None else None
+            observed["thread_name"] = threading.current_thread().name
+            return CallbackResponse(call_id=request.call_id)
+
+    captured = capture_called_operations(
+        {"remote": CalledOperation(EchoFileAndParentRef)}
+    )[0]
+    entry = ExternalCalledOperation(
+        contract=captured.contract,
+        callee_software_digest="a" * 64,
+    )
+    worker = observe_current_worker(TRANSPORT_PACKAGES)
+    router = CallbackRouter(
+        prepared={"remote": entry},
+        in_process_targets={},
+        worker_target=worker,
+        pixi=Path("/bin/true"),
+        system_env=Path("/usr/bin/env"),
+        runtime_env={},
+        working_root=tmp_path / "work",
+        isolated_dispatcher=_InspectContextDispatcher(),
+    )
+    cb_dir = tmp_path / "callbacks"
+    token = custom_var.set("inherited-value")
+    try:
+        with (
+            modal_callback_transfer_scope(
+                volume_id="vo-123456", prefix="/callbacks/unit-0"
+            ),
+            CallbackServer(router, callback_dir=cb_dir) as server,
+        ):
+            assert server.socket_path is not None
+            client = CallbackClient(server.socket_path, server.token, cb_dir)
+            reply = client.call_operation("remote")
+            assert reply["status"] == "ok"
+    finally:
+        custom_var.reset(token)
+
+    assert observed == {
+        "custom": "inherited-value",
+        "volume_id": "vo-123456",
+        "prefix": "/callbacks/unit-0",
+        "thread_name": "artisan-callback-server",
+    }
