@@ -410,7 +410,11 @@ def test_sequential_two_unit_group_deduplicates_carriers_resolves_in_order_and_c
     assert all(h.ownership_state() == OwnershipState.CLOSED for h in handles)
     assert volume.entered
     assert volume.exited
-    assert volume.removed_before_exit == [("/inputs", True), ("/outputs", True)]
+    assert volume.removed_before_exit == [
+        ("/inputs", True),
+        ("/outputs", True),
+        ("/callbacks", True),
+    ]
 
 
 @pytest.mark.usefixtures("unit_runtime")
@@ -489,7 +493,11 @@ def test_closed_science_failure_on_unit_0_preserves_diagnostics_and_runs_unit_1(
     assert receipt_1.delivery.attempt == admitted[1].attempt
     group._thread.join(timeout=5)
     assert group.ownership_state() == OwnershipState.CLOSED
-    assert volume.removed_before_exit == [("/inputs", True), ("/outputs", True)]
+    assert volume.removed_before_exit == [
+        ("/inputs", True),
+        ("/outputs", True),
+        ("/callbacks", True),
+    ]
 
 
 @pytest.mark.usefixtures("unit_runtime")
@@ -549,7 +557,11 @@ def test_infrastructure_failure_on_unit_0_preserves_diagnostics_and_stops_unit_1
     assert spawned == [0]
     group._thread.join(timeout=5)
     assert group.ownership_state() == OwnershipState.CLOSED
-    assert volume.removed_before_exit == [("/inputs", True), ("/outputs", True)]
+    assert volume.removed_before_exit == [
+        ("/inputs", True),
+        ("/outputs", True),
+        ("/callbacks", True),
+    ]
 
 
 @pytest.mark.usefixtures("unit_runtime")
@@ -689,7 +701,11 @@ def test_cancel_queued_unit_skips_it_and_cancel_finished_or_downloading_is_rejec
     group._thread.join(timeout=5)
     assert spawned == [0]
     assert group.ownership_state() == OwnershipState.CLOSED
-    assert volume.removed_before_exit == [("/inputs", True), ("/outputs", True)]
+    assert volume.removed_before_exit == [
+        ("/inputs", True),
+        ("/outputs", True),
+        ("/callbacks", True),
+    ]
 
 
 @pytest.mark.usefixtures("unit_runtime")
