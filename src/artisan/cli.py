@@ -626,8 +626,9 @@ def _op_run_managed(args: argparse.Namespace) -> int:
     Resolves the class by ``module:Qualname`` (no registry discovery),
     rebuilds the op from the params JSON, and calls the Python body
     directly. The log path points at a throwaway tempfile so nothing
-    pollutes output collection; logging that matters goes to stdout,
-    which the parent ``run_command`` captures to the unit log.
+    pollutes output collection; logging that matters goes to
+    stdout/stderr, which the parent ``run_command`` captures to the
+    unit log.
     """
     from artisan.composites.base.snapshots import instantiate_parameters
     from artisan.registry.resolve import resolve_operation

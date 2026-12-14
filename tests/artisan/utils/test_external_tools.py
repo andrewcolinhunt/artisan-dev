@@ -386,3 +386,249 @@ def test_interruption_record_survives_cleanup_error():
     records = recorder.snapshot().commands
     assert len(records) == 1
     assert records[0].outcome == "interrupted"
+
+
+def test_non_streaming_log_captures_stderr_stdout_and_interleaved_exit_zero(tmp_path):
+    stderr_log = tmp_path / "stderr_only.log"
+    stderr_result = run_command(
+        IdentityCommandEnvironment(),
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stderr.write('err1\\nerr2\\n')",
+        ],
+        stream_output=False,
+        log_path=str(stderr_log),
+    )
+    assert stderr_result.stdout == ""
+    assert stderr_result.stderr == "err1\nerr2\n"
+    assert stderr_log.read_text() == "err1\nerr2\n"
+
+    stdout_log = tmp_path / "stdout_only.log"
+    stdout_result = run_command(
+        IdentityCommandEnvironment(),
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.write('out1\\nout2\\n')",
+        ],
+        stream_output=False,
+        log_path=str(stdout_log),
+    )
+    assert stdout_result.stdout == "out1\nout2\n"
+    assert stdout_result.stderr == ""
+    assert stdout_log.read_text() == "out1\nout2\n"
+
+    interleaved_log = tmp_path / "interleaved.log"
+    interleaved_result = run_command(
+        IdentityCommandEnvironment(),
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, time; "
+                "sys.stdout.write('out1\\n'); sys.stdout.flush(); time.sleep(0.05); "
+                "sys.stderr.write('err1\\n'); sys.stderr.flush(); time.sleep(0.05); "
+                "sys.stdout.write('out2\\n'); sys.stdout.flush()"
+            ),
+        ],
+        stream_output=False,
+        log_path=str(interleaved_log),
+    )
+    assert interleaved_result.stdout == "out1\nout2\n"
+    assert interleaved_result.stderr == "err1\n"
+    assert interleaved_log.read_text().splitlines() == ["out1", "err1", "out2"]
+
+
+def test_non_streaming_nonzero_exit_logs_both_streams_with_separate_error_fields(
+    tmp_path,
+):
+    log = tmp_path / "failed.log"
+    command = [
+        sys.executable,
+        "-c",
+        (
+            "import sys; "
+            "sys.stdout.write('out_line\\n'); sys.stdout.flush(); "
+            "sys.stderr.write('err_line\\n'); sys.stderr.flush(); "
+            "sys.exit(3)"
+        ),
+    ]
+    with pytest.raises(ExternalToolError) as failure:
+        run_command(
+            IdentityCommandEnvironment(),
+            command,
+            stream_output=False,
+            log_path=str(log),
+        )
+    assert failure.value.return_code == 3
+    assert failure.value.stdout == "out_line\n"
+    assert failure.value.stderr == "err_line\n"
+    assert set(log.read_text().splitlines()) == {"out_line", "err_line"}
+
+
+def test_append_log_mode_preserves_line_boundaries_across_calls_and_streams(tmp_path):
+    log = tmp_path / "append.log"
+    run_command(
+        IdentityCommandEnvironment(),
+        [sys.executable, "-c", "import sys; sys.stdout.write('part1')"],
+        stream_output=False,
+        log_path=str(log),
+        log_mode="a",
+    )
+    assert log.read_text() == "part1"
+
+    # Empty append must not add a stray newline to an unterminated log.
+    run_command(
+        IdentityCommandEnvironment(),
+        [sys.executable, "-c", "pass"],
+        stream_output=False,
+        log_path=str(log),
+        log_mode="a",
+    )
+    assert log.read_text() == "part1"
+
+    run_command(
+        IdentityCommandEnvironment(),
+        [sys.executable, "-c", "import sys; sys.stderr.write('part2\\n')"],
+        stream_output=False,
+        log_path=str(log),
+        log_mode="a",
+    )
+    assert log.read_text() == "part1\npart2\n"
+
+    # Unterminated EOF tail on stdout followed by stderr line must stay separated.
+    result = run_command(
+        IdentityCommandEnvironment(),
+        [
+            sys.executable,
+            "-c",
+            (
+                "import os, time; "
+                "os.write(1, b'out_tail'); os.close(1); time.sleep(0.05); "
+                "os.write(2, b'err_after\\n')"
+            ),
+        ],
+        stream_output=False,
+        log_path=str(log),
+        log_mode="a",
+    )
+    assert result.stdout == "out_tail"
+    assert result.stderr == "err_after\n"
+    assert log.read_text() == "part1\npart2\nout_tail\nerr_after\n"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_failed_launch_does_not_create_or_truncate_log(tmp_path, streaming):
+    missing_log = tmp_path / "never_created.log"
+    with pytest.raises(FileNotFoundError):
+        run_command(
+            IdentityCommandEnvironment(),
+            ["/missing-artisan-test-executable"],
+            stream_output=streaming,
+            log_path=str(missing_log),
+            log_mode="w",
+        )
+    assert not missing_log.exists()
+
+    existing_log = tmp_path / "existing.log"
+    existing_log.write_text("prior evidence\n")
+    with pytest.raises(FileNotFoundError):
+        run_command(
+            IdentityCommandEnvironment(),
+            ["/missing-artisan-test-executable"],
+            stream_output=streaming,
+            log_path=str(existing_log),
+            log_mode="w",
+        )
+    assert existing_log.read_text() == "prior evidence\n"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_post_launch_log_open_failure_interrupts_and_disposes_command(
+    tmp_path, streaming
+):
+    from artisan.execution.recording.commands import capture_commands
+
+    command = MagicMock(state="running", returncode=-15, launch_seconds=0.02)
+    with (
+        capture_commands() as recorder,
+        patch("artisan.utils.external_tools.ManagedCommand", return_value=command),
+        pytest.raises(FileNotFoundError),
+    ):
+        run_command(
+            IdentityCommandEnvironment(),
+            ["tool"],
+            stream_output=streaming,
+            log_path=str(tmp_path / "missing_parent" / "tool.log"),
+        )
+    command.communicate.assert_not_called()
+    command.interrupt.assert_called_once()
+    assert isinstance(command.interrupt.call_args.args[0], FileNotFoundError)
+    command.dispose.assert_called_once()
+    records = recorder.snapshot().commands
+    assert len(records) == 1
+    assert records[0].outcome == "interrupted"
+
+
+def test_managed_command_separate_pipe_line_buffers_and_callback_error():
+    from artisan.utils.command_supervisor import ManagedCommand, command_attachment
+
+    with command_attachment() as attachment:
+        command = ManagedCommand(
+            attachment,
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import os, time; "
+                    "os.write(1, b'part1'); time.sleep(0.05); "
+                    "os.write(2, b'err\\n'); time.sleep(0.05); "
+                    "os.write(1, b'part2\\n')"
+                ),
+            ],
+            IdentityCommandEnvironment().prepare_env(),
+            None,
+            merged=False,
+            external=False,
+        )
+        lines: list[str] = []
+        try:
+            stdout, stderr = command.communicate(lines.append)
+        finally:
+            command.dispose()
+        assert stdout == "part1part2\n"
+        assert stderr == "err\n"
+        assert lines == ["err\n", "part1part2\n"]
+
+    seen: list[str] = []
+
+    def fail_on_first(line: str) -> None:
+        seen.append(line)
+        msg = "callback failed"
+        raise RuntimeError(msg)
+
+    with (
+        pytest.raises(RuntimeError, match="callback failed"),
+        command_attachment() as attachment,
+    ):
+        failing = ManagedCommand(
+            attachment,
+            [
+                sys.executable,
+                "-c",
+                "import os; os.write(1, b'first\\npartial_tail')",
+            ],
+            IdentityCommandEnvironment().prepare_env(),
+            None,
+            merged=False,
+            external=False,
+        )
+        try:
+            failing.communicate(fail_on_first)
+        except BaseException as caught:
+            failing.interrupt(caught)
+            raise
+        finally:
+            failing.dispose()
+    assert seen == ["first\n"]
