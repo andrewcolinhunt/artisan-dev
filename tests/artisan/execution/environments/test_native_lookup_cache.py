@@ -453,3 +453,67 @@ def test_lookup_cache_is_bounded_and_thread_safe(
     assert not errors
     assert source_matches is not None
     assert os.path.isdir(target.prefix)
+
+
+def test_lookup_cache_hits_when_unselected_wheel_in_subdir_changes(
+    tmp_path: Path,
+) -> None:
+    _NATIVE_LOOKUP_CACHE.clear()
+    source_dir = tmp_path / "multi-env"
+    wheels_dir = source_dir / "wheels"
+    wheels_dir.mkdir(parents=True)
+    unselected = wheels_dir / "other-1.0-py3-none-any.whl"
+    unselected.write_bytes(b"original unselected wheel")
+    (source_dir / "pixi.toml").write_text(
+        '[workspace]\nname="multi"\nplatforms=["linux-64"]\n'
+        '[environments]\nenv-a=[]\nenv-b=["b"]\n'
+        '[feature.b.pypi-dependencies]\nother={path="wheels/other-1.0-py3-none-any.whl"}\n',
+        encoding="utf-8",
+    )
+    (source_dir / "pixi.lock").write_text(
+        json.dumps(
+            {
+                "version": 7,
+                "environments": {
+                    "env-a": {"packages": {"linux-64": []}},
+                    "env-b": {
+                        "packages": {
+                            "linux-64": [
+                                {"pypi": "./wheels/other-1.0-py3-none-any.whl"}
+                            ]
+                        }
+                    },
+                },
+                "packages": [
+                    {
+                        "pypi": "./wheels/other-1.0-py3-none-any.whl",
+                        "name": "other",
+                        "version": "1.0",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    declaration = Environment.from_pixi(source_dir / "pixi.toml", name="env-a")
+    inputs = read_environment_inputs(declaration, platform="linux-64")
+    captured = capture_environment_source(inputs)
+    assert captured.source.placeholders == ("wheels/other-1.0-py3-none-any.whl",)
+    cache_root = tmp_path / "cache"
+    ws = _workspace(cache_root, captured.source, "linux-64")
+    captured.write(ws)
+    prefix = ws / ".pixi/envs/env-a"
+    prefix.mkdir(parents=True)
+    target = PreparedNativeEnvironment(
+        source=captured.source, platform="linux-64", workspace=ws, prefix=prefix
+    )
+    publish_native_environment(target)
+
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
+    unselected.write_bytes(b"mutated unselected wheel bytes")
+    with patch.object(
+        native,
+        "read_environment_inputs",
+        side_effect=AssertionError("unselected wheel mutation missed lookup cache"),
+    ):
+        assert lookup_native_environment(declaration, cache_root=cache_root) == target

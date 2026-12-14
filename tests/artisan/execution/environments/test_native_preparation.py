@@ -151,3 +151,111 @@ def test_bound_target_survives_authored_change_but_next_lookup_requires_preparat
         lookup_native_environment(declaration, cache_root=tmp_path / "cache")
     manifest.unlink()
     verify_native_environment(target)
+
+
+def test_real_pixi_prepares_multi_env_with_unselected_wheel_placeholders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stat
+    import subprocess
+    import sys
+
+    from artisan.execution.environments.native import _NATIVE_LOOKUP_CACHE
+
+    if sys.platform != "linux":
+        pytest.skip("Native preparation requires Linux")
+
+    _NATIVE_LOOKUP_CACHE.clear()
+    monkeypatch.setenv("PIXI_OFFLINE", "true")
+
+    source = tmp_path / "source"
+    wheels = source / "wheels"
+    wheels.mkdir(parents=True)
+    unselected_wheel = wheels / "pkgb-1.0.0-py3-none-any.whl"
+    unselected_wheel.write_bytes(b"real unselected wheel payload" * 128)
+
+    (source / "pixi.toml").write_text(
+        "[workspace]\n"
+        'name = "multi-env-placeholder-probe"\n'
+        "channels = []\n"
+        'platforms = ["linux-64"]\n'
+        'requires-pixi = "==0.83.0"\n'
+        "\n"
+        "[feature.b.dependencies]\n"
+        'python = "==3.12.12"\n'
+        "\n"
+        "[feature.b.pypi-dependencies]\n"
+        'pkgb = { path = "wheels/pkgb-1.0.0-py3-none-any.whl" }\n'
+        "\n"
+        "[environments]\n"
+        "env-a = []\n"
+        'env-b = ["b"]\n',
+        encoding="utf-8",
+    )
+    (source / "pixi.lock").write_text(
+        "version: 7\n"
+        "platforms:\n"
+        "- name: linux-64\n"
+        "environments:\n"
+        "  default:\n"
+        "    channels: []\n"
+        "    packages:\n"
+        "      linux-64: []\n"
+        "  env-a:\n"
+        "    channels: []\n"
+        "    packages:\n"
+        "      linux-64: []\n"
+        "  env-b:\n"
+        "    channels: []\n"
+        "    indexes:\n"
+        "    - https://pypi.org/simple\n"
+        "    packages:\n"
+        "      linux-64:\n"
+        "      - conda: https://conda.anaconda.org/conda-forge/linux-64/python-3.12.12-h0000000_0_cpython.conda\n"
+        "      - pypi: ./wheels/pkgb-1.0.0-py3-none-any.whl\n"
+        "packages:\n"
+        "- conda: https://conda.anaconda.org/conda-forge/linux-64/python-3.12.12-h0000000_0_cpython.conda\n"
+        "  sha256: 0000000000000000000000000000000000000000000000000000000000000000\n"
+        "  md5: 00000000000000000000000000000000\n"
+        "  license: Python-2.0\n"
+        "  size: 1\n"
+        "- pypi: ./wheels/pkgb-1.0.0-py3-none-any.whl\n"
+        "  name: pkgb\n"
+        "  version: 1.0.0\n",
+        encoding="utf-8",
+    )
+
+    declaration = Environment.from_pixi(source / "pixi.toml", name="env-a")
+    cache_root = tmp_path / "cache"
+    target = prepare_native_environment(declaration, cache_root=cache_root)
+
+    assert target.source.placeholders == ("wheels/pkgb-1.0.0-py3-none-any.whl",)
+    assert "wheels/pkgb-1.0.0-py3-none-any.whl" not in {
+        item.path for item in target.source.files
+    }
+    placeholder = target.workspace / "wheels/pkgb-1.0.0-py3-none-any.whl"
+    assert placeholder.is_file()
+    assert placeholder.stat().st_size == 0
+    assert stat.S_IMODE(placeholder.stat().st_mode) == 0o644
+    assert (target.workspace / ".pixi/envs/env-a").is_dir()
+    assert not (target.workspace / ".pixi/envs/env-b").exists()
+
+    # Warm lookup cache, then mutate unselected wheel bytes on disk: cache must hit.
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
+    unselected_wheel.write_bytes(b"completely different unselected wheel bytes")
+    with patch(
+        "artisan.execution.environments.native.read_environment_inputs",
+        side_effect=AssertionError(
+            "unselected wheel mutation invalidated lookup cache"
+        ),
+    ):
+        assert lookup_native_environment(declaration, cache_root=cache_root) == target
+
+    # Real manifest-vs-lock drift must still fail --locked preparation.
+    manifest = source / "pixi.toml"
+    manifest.write_text(
+        manifest.read_text(encoding="utf-8").replace("==3.12.12", "==3.12.11"),
+        encoding="utf-8",
+    )
+    with pytest.raises(subprocess.CalledProcessError):
+        prepare_native_environment(declaration, cache_root=cache_root)
