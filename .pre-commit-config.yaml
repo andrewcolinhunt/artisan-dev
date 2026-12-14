@@ -137,6 +137,11 @@ repos:
         language: pygrep
         entry: PyBind|Numpy|Cmake|CCache|Github|PyTest
         exclude: .pre-commit-config.yaml
+      - id: check-repo-hygiene
+        name: Check repository hygiene (paths, hostnames, Modal IDs, notebook outputs)
+        language: system
+        entry: python3 scripts/check_repo_hygiene.py
+        types: [text]
 
   # Automated checks on pyproject.toml powered by JSON Schema definitions
   - repo: https://github.com/abravalheri/validate-pyproject
