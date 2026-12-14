@@ -211,10 +211,14 @@ runner = ModalRunner(
 The volume mount and actual volume identity are checked independently of the
 artifact's scientific identity. Modal may expose a mount through a platform-owned
 path alias; Artisan accepts that alias only after verifying the actual mount,
-and rejects symlinks within the installation. Modal mounts the whole volume
-read-only, so trusted tool code can see other files in it. Only the selected
-descriptors become dependencies and receive artifact accessors. Keep completed
-version directories unchanged.
+and rejects symlinks within the installation. Do not call `Path.resolve()` or
+`os.path.realpath()` on `external_root` (or child paths derived from it) in
+operation or driver code: resolving a provider mount alias exposes the
+provider's internal volume path and private volume ID into child tool configs,
+logs, or artifacts. Modal mounts the whole volume read-only, so trusted tool
+code can see other files in it. Only the selected descriptors become
+dependencies and receive artifact accessors. Keep completed version directories
+unchanged.
 Modal pipelines backed by an Artisan store still require the usual shared S3-backed roots.
 
 ## Inspect or replay a recorded run
