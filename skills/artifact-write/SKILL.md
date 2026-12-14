@@ -82,7 +82,11 @@ calls are not a public helper to import.
   payload. Validate content-derived fields in `_validate_identity_descriptors()`.
   The framework adds the concrete type, declared name/extension, and metadata
   to identity; `origin_step_number` is protected occurrence information and
-  does not affect identity.
+  does not affect identity. Keep serialized payloads and semantic metadata
+  deterministic and portable: exclude wall-clock timestamps, archive member
+  `mtime`s, OS usernames, host or container scratch paths, and resolved mount
+  targets (never call `Path.resolve()` or `os.path.realpath()` on
+  `external_root`).
 - **JSON and rows:** Domain-owned JSON encoding must define accepted values and
   deterministic key ordering. `JsonContentMixin` from `artisan.schemas` adds
   freshly decoded `values` on each access; it does not canonicalize encoding.
@@ -203,6 +207,15 @@ content. Preserve the base integrity check when overriding verification.
 Credentials and temporary capability URLs do not belong in durable locations.
 If no public base fits, implement and test domain-owned I/O; do not import
 private framework helpers or expand core APIs while scaffolding.
+
+Reserve `FileRefArtifact` for scientific payloads, not operational logs or
+runtime telemetry. `PublicationExport` omits `_artisan/diagnostics/` while
+treating scientific artifacts and `FileRefArtifact` carriers as immutable
+protected evidence (see
+[exporting publication stores](../../docs/how-to-guides/exporting-publication-stores.md)).
+Compressed archive carriers bypass raw-byte redaction scanning during export,
+so any scientific archive must normalize member order and timestamps and
+exclude operational paths.
 
 ## Verify the authored type
 

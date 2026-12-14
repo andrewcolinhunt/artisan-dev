@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 import hashlib
-from pathlib import Path, PurePosixPath
-from typing import Literal
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from artisan.schemas.execution.worker_transport import PayloadFile, RuntimeCompatibility
 from artisan.utils.hashing import canonical_json_bytes
@@ -14,6 +22,17 @@ from artisan.utils.hashing import canonical_json_bytes
 NATIVE_WHEEL_DIRECTORY = ".artisan-wheels"
 NATIVE_BINDING_FILENAME = ".artisan-native.json"
 NATIVE_PENDING_FILENAME = ".artisan-native.pending.json"
+NATIVE_ACTIVATION_FILENAME = ".artisan-activation.json"
+
+_RESERVED_TOP_LEVEL = frozenset(
+    {
+        ".pixi",
+        NATIVE_WHEEL_DIRECTORY,
+        NATIVE_BINDING_FILENAME,
+        NATIVE_PENDING_FILENAME,
+        NATIVE_ACTIVATION_FILENAME,
+    }
+)
 
 
 class _PreparedModel(BaseModel):
@@ -87,6 +106,27 @@ class LocalPackageSource(_PreparedModel):
         return self
 
 
+def _validate_placeholder_path(value: str) -> None:
+    path = PurePosixPath(value)
+    if (
+        not value
+        or value == "."
+        or path.is_absolute()
+        or PureWindowsPath(value).drive
+        or ".." in path.parts
+        or "\\" in value
+        or ":" in value
+        or "__pycache__" in path.parts
+        or path.parts[0] in _RESERVED_TOP_LEVEL
+        or any(character in value for character in "*?[]")
+        or str(path) != value
+        or not value.endswith(".whl")
+        or path.name == ".whl"
+    ):
+        msg = "Placeholder paths must be exact canonical relative wheel paths inside the root"
+        raise ValueError(msg)
+
+
 class EnvironmentSource(_PreparedModel):
     """Canonical authored bytes and their bounded referenced file closure."""
 
@@ -94,6 +134,7 @@ class EnvironmentSource(_PreparedModel):
     name: str = Field(pattern=r"^[a-zA-Z0-9_-]+$", strict=True)
     files: tuple[EnvironmentFile, ...] = Field(min_length=2)
     packages: tuple[LocalPackageSource, ...] = ()
+    placeholders: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def _validate_files(self) -> EnvironmentSource:
@@ -120,7 +161,36 @@ class EnvironmentSource(_PreparedModel):
                     "Local package files must belong to the captured environment source"
                 )
                 raise ValueError(msg)
+        for placeholder in self.placeholders:
+            _validate_placeholder_path(placeholder)
+        if list(self.placeholders) != sorted(set(self.placeholders)):
+            msg = "Placeholder wheel paths must be unique and sorted"
+            raise ValueError(msg)
+        path_set = set(paths)
+        placeholder_set = set(self.placeholders)
+        if not placeholder_set.isdisjoint(path_set):
+            msg = "Placeholder wheel paths must be disjoint from captured source files"
+            raise ValueError(msg)
+        all_paths = path_set | placeholder_set
+        directories: set[str] = set()
+        for entry in all_paths:
+            parent = PurePosixPath(entry).parent
+            while parent != PurePosixPath("."):
+                directories.add(str(parent))
+                parent = parent.parent
+        if all_paths & directories:
+            msg = "Environment files and placeholders cannot overlap as file and directory paths"
+            raise ValueError(msg)
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_source(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        payload = cast("dict[str, Any]", handler(self))
+        if not self.placeholders:
+            payload.pop("placeholders", None)
+        return payload
 
     @property
     def digest(self) -> str:

@@ -229,3 +229,39 @@ def test_payload_rejects_noncanonical_or_overlapping_builder_path(
             builder_workspace=builder,
         )
     assert not (tmp_path / "payload.tar.xz").exists()
+
+
+def test_payload_archives_unselected_wheel_placeholders_as_zero_byte_files(
+    tmp_path: Path,
+) -> None:
+    contents = {"pixi.lock": b"locked packages", "pixi.toml": b"canonical declaration"}
+    placeholder_rel = "wheels/unselected-1.0-py3-none-any.whl"
+    source = EnvironmentSource(
+        manifest_name="pixi.toml",
+        name="selected",
+        files=tuple(
+            EnvironmentFile(path=name, sha256=hashlib.sha256(data).hexdigest())
+            for name, data in contents.items()
+        ),
+        placeholders=(placeholder_rel,),
+    )
+    captured = CapturedEnvironment(source, tuple(contents.values()))
+    captured.write(tmp_path / "workspace")
+    inputs = ContainerBuildInputs(captured, (), (), None, "a" * 64)
+    location = "/opt/artisan/environment"
+    write_container_payload(inputs, tmp_path, workspace=Path(location))
+
+    with tarfile.open(tmp_path / "payload.tar.xz") as archive:
+        members = {item.name: item for item in archive.getmembers() if item.isfile()}
+        placeholder_member = members[location.lstrip("/") + "/" + placeholder_rel]
+        assert placeholder_member.size == 0
+        assert placeholder_member.mode & 0o777 == 0o644
+        stream = archive.extractfile(placeholder_member)
+        assert stream is not None
+        assert stream.read() == b""
+        pending_stream = archive.extractfile(
+            location.lstrip("/") + "/" + NATIVE_PENDING_FILENAME
+        )
+        assert pending_stream is not None
+        completion = json.loads(pending_stream.read())
+        assert completion["source"]["placeholders"] == [placeholder_rel]

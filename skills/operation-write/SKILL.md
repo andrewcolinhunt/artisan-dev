@@ -13,7 +13,8 @@ representations. When an `ArrayAxis` binds `subject_id` to an upstream artifact,
 include that subject artifact occurrence in the operation's declared inputs or
 direct parents so `resolve_array_references` resolves exact references at
 execution time. Inspect a relevant installed operation or repository
-example before writing. Start with the maintained
+example before writing; existing operations illustrate lifecycle structure,
+not permission to copy ad-hoc log or manifest ZIP outputs. Start with the maintained
 [creator guide](../../docs/how-to-guides/writing-creator-operations.md) or
 [curator guide](../../docs/how-to-guides/writing-curator-operations.md), then check
 installed docstrings for the exact lifecycle arguments. Do not duplicate a full
@@ -78,13 +79,58 @@ For declared associated artifacts, use the phase input's association accessors.
 The captured membership, including an empty set, is part of the input contract.
 Do not replace it with an ambient store query.
 
+## Separate scientific outputs from operational diagnostics
+
+Artisan records operational diagnostics under `_artisan/diagnostics/` on every
+local and remote execution: per-phase timings, `CommandRecording` (requested
+and wrapped argv, working directory, tool metadata, environment variable names,
+exit codes, and secret redaction), bounded sanitized `tool_output` (`stdout`
+and `stderr` on both success and failure), `ObservedGPUHost`, failure logs, and
+single-unit `replay_execution()`.
+
+Reserve `FileRefArtifact` for scientific payloads consumed downstream or
+required by domain retention rules. Do not emit operational logs (`native.log`),
+wall-clock durations, memory or GPU telemetry, host or container scratch paths,
+or duplicate copies of inputs, configs, or typed outputs as `FileRefArtifact`.
+
+`PublicationExport` omits `_artisan/diagnostics/`, whereas scientific artifacts
+and `FileRefArtifact` carriers are immutable protected evidence. Uncompressed
+operational paths inside artifacts cause `export_publication(..., redact=...)`
+to fail with `ValueError`; DEFLATE-zipping them defeats raw-byte redaction
+checks and leaks private paths. See
+[exporting publication stores](../../docs/how-to-guides/exporting-publication-stores.md).
+
+Let child tools write operational logs to `stdout` and `stderr` so Artisan
+captures them into `tool_output.log`; do not redirect child logs into an output
+artifact. Keep artifact bytes and semantic metadata deterministic and portable:
+exclude host paths, container scratch paths, mount-alias targets, OS usernames,
+wall-clock timestamps, and archive member `mtime`s. Never call `Path.resolve()`
+or `os.path.realpath()` on `external_root` or paths derived from it.
+
 ## Declare software without provisioning
 
 For commands, use `Environment.from_pixi(...)` from `artisan.schemas` and keep the
 manifest, lockfile, activation scripts, and supported local package inputs in the
 application distribution. `name=` selects a named Pixi environment. A declaration
-performs no installation. See
-[Prepare Execute Environments](../../docs/how-to-guides/execute-environments.md).
+performs no installation. Choose the packaging tier that fits the dependency:
+
+1. **First-party adapters and Python wrappers:** declare `{ path = "." }` (or a
+   subdirectory under the manifest root) using Artisan's static Hatch profile so
+   Artisan builds deterministic derived wheels on demand instead of committing
+   prebuilt wrapper `.whl` files.
+2. **Third-party or patched wheels shared across independent operations:** prefer
+   PyPI or conda-forge, or host immutable wheels behind a static PEP 503 simple
+   index and declare `{ version = "==...", index = "https://<host>/simple/<channel>/" }`.
+   Pixi 0.83.0 records and verifies a top-level `sha256:` entry in `pixi.lock`
+   for index-resolved packages (including offline), whereas `#sha256=` fragments
+   on `direct+https://` URLs are ignored during lock and install.
+3. **Coupled operation families sharing a local wheel:** share one `pixi.toml`
+   and `pixi.lock` with named `[environments]` and a sibling wheel directory
+   beneath that manifest root. Artisan materializes unselected local `.whl`
+   paths as 0-byte placeholders so each environment bundles only its selected
+   wheels, while re-locking updates all environments in that manifest together.
+
+See [Prepare Execute Environments](../../docs/how-to-guides/execute-environments.md).
 
 The runner's environment supplies worker Python and native libraries. An
 operation's `environment` supplies its command software; it does not move native

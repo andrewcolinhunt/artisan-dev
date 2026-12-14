@@ -172,23 +172,35 @@ def test_actual_boundary_and_failure_outcomes(tmp_path, stream):
     assert commands[0].argv == commands[0].requested_argv
 
 
-def test_log_open_and_post_exit_write_boundaries(tmp_path):
+@pytest.mark.parametrize("stream", [False, True])
+def test_log_open_and_launch_boundaries(tmp_path, stream):
     with capture_commands() as recorder:
         with pytest.raises(FileNotFoundError):
             run_command(
                 IdentityCommandEnvironment(),
-                [sys.executable, "-c", "pass"],
-                stream_output=True,
+                ["/does-not-exist-command"],
+                stream_output=stream,
                 log_path=str(tmp_path / "missing" / "log"),
             )
-        assert recorder.snapshot() == CommandRecording.empty()
+        with pytest.raises(FileNotFoundError):
+            run_command(
+                IdentityCommandEnvironment(),
+                [sys.executable, "-c", "pass"],
+                stream_output=stream,
+                log_path=str(tmp_path / "missing" / "log"),
+            )
         with pytest.raises(IsADirectoryError):
             run_command(
                 IdentityCommandEnvironment(),
                 [sys.executable, "-c", "pass"],
+                stream_output=stream,
                 log_path=str(tmp_path),
             )
-    assert recorder.snapshot().commands[0].outcome == "succeeded"
+    assert [c.outcome for c in recorder.snapshot().commands] == [
+        "launch_failed",
+        "interrupted",
+        "interrupted",
+    ]
 
 
 @pytest.mark.parametrize("stream", [False, True])
