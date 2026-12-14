@@ -13,10 +13,11 @@ import tomli
 import yaml  # type: ignore[import-untyped]
 from packaging.utils import canonicalize_name
 
-from artisan.execution.environments.native_target import NATIVE_ACTIVATION_FILENAME
 from artisan.schemas.execution.prepared_environment import (
+    NATIVE_ACTIVATION_FILENAME,
     NATIVE_BINDING_FILENAME,
     NATIVE_PENDING_FILENAME,
+    NATIVE_WHEEL_DIRECTORY,
     EnvironmentFile,
     EnvironmentSource,
     LocalPackageSource,
@@ -47,6 +48,7 @@ class EnvironmentInputs:
     packages: tuple[LocalPackageInput, ...]
     manifest_sha256: str = ""
     lock_sha256: str = ""
+    placeholders: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -64,6 +66,11 @@ class CapturedEnvironment:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
             target.chmod(0o644 | record.executable)
+        for name in self.source.placeholders:
+            target = destination / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"")
+            target.chmod(0o644)
 
 
 def relative_path(value: str, *, allow_root: bool = False) -> str:
@@ -86,7 +93,7 @@ def relative_path(value: str, *, allow_root: bool = False) -> str:
             NATIVE_BINDING_FILENAME,
             NATIVE_PENDING_FILENAME,
             NATIVE_ACTIVATION_FILENAME,
-            ".artisan-wheels",
+            NATIVE_WHEEL_DIRECTORY,
         }
         or any(character in value for character in "*?[]")
         or str(path) != value
@@ -130,16 +137,23 @@ def read_environment_inputs(
         paths.update(_strings(activation.get("scripts", []), "activation scripts"))
     lock_bytes = source_entry(root, "pixi.lock").read_bytes()
     lock = yaml.load(lock_bytes, Loader=_YAML_LOADER)
-    local_files, packages = _locked_local_inputs(lock, declaration.name, platform)
+    local_files, placeholders, packages = _locked_local_inputs(
+        lock, declaration.name, platform
+    )
     _validate_unselected_metadata(root, local_files)
     paths.update(local_files)
+    canonical_paths = tuple(sorted(relative_path(path) for path in paths))
+    placeholder_paths = tuple(
+        sorted({relative_path(path) for path in placeholders} - set(canonical_paths))
+    )
     return EnvironmentInputs(
         declaration=declaration,
         root=root,
-        paths=tuple(sorted(relative_path(path) for path in paths)),
+        paths=canonical_paths,
         packages=packages,
         manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
         lock_sha256=hashlib.sha256(lock_bytes).hexdigest(),
+        placeholders=placeholder_paths,
     )
 
 
@@ -157,6 +171,7 @@ def capture_environment_source(
     for package in packages:
         for path in package.files:
             paths.add(str(PurePosixPath(package.root) / relative_path(path)))
+    placeholder_paths = tuple(sorted(set(inputs.placeholders) - paths))
     records, contents = [], []
     for name in sorted(paths):
         entry = source_entry(inputs.root, name)
@@ -183,6 +198,7 @@ def capture_environment_source(
             name=inputs.declaration.name,
             files=tuple(records),
             packages=packages,
+            placeholders=placeholder_paths,
         ),
         tuple(contents),
     )
@@ -253,7 +269,7 @@ def _selected_sections(
 
 def _locked_local_inputs(
     lock: object, environment: str, platform: str
-) -> tuple[tuple[str, ...], tuple[LocalPackageInput, ...]]:
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[LocalPackageInput, ...]]:
     document = _table(lock, "Pixi lock")
     if document.get("version") != 7:
         msg = "Environment preparation requires Pixi lock format 7"
@@ -270,7 +286,9 @@ def _locked_local_inputs(
     selected_platform = _locked_platform_key(document, by_platform, platform)
     references = by_platform[selected_platform]
     selected = {reference["pypi"] for reference in references if "pypi" in reference}
-    local_files, packages = [], []
+    local_files: list[str] = []
+    placeholders: list[str] = []
+    packages: list[LocalPackageInput] = []
     for record in document.get("packages", []):
         path = record.get("pypi")
         if path is None or path.startswith(
@@ -290,7 +308,13 @@ def _locked_local_inputs(
             path = path[2:] or "."
         path = relative_path(path, allow_root=True)
         if path.endswith(".whl"):
-            local_files.append(path)
+            if PurePosixPath(path).name == ".whl":
+                msg = "Environment inputs must name an ordinary wheel file"
+                raise ValueError(msg)
+            if is_selected:
+                local_files.append(path)
+            else:
+                placeholders.append(path)
             continue
         if not is_selected:
             local_files.append(str(PurePosixPath(path) / "pyproject.toml"))
@@ -306,8 +330,10 @@ def _locked_local_inputs(
                 requires_python=record.get("requires_python"),
             )
         )
-    return tuple(sorted(set(local_files))), tuple(
-        sorted(packages, key=lambda item: item.root)
+    return (
+        tuple(sorted(set(local_files))),
+        tuple(sorted(set(placeholders))),
+        tuple(sorted(packages, key=lambda item: item.root)),
     )
 
 
