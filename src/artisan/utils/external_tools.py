@@ -264,7 +264,7 @@ def run_command(
         cmd: Pre-built command list (e.g. from ToolSpec.parts() + args).
         cwd: Working directory for subprocess.
         stream_output: If True, print output lines in real-time.
-        log_path: If provided, write output to this file.
+        log_path: If provided, write captured stdout and stderr to this file.
         log_mode: Open mode for ``log_path`` — ``"w"`` truncates (default),
             ``"a"`` appends so sequential calls sharing one log accumulate.
         sensitive_values: Opaque values to remove from diagnostic copies only.
@@ -346,6 +346,19 @@ def _prepare_command_launch(
     )
 
 
+def _log_ends_with_newline(log_path: str) -> bool:
+    """Return True if ``log_path`` is missing, empty, non-seekable, or ends in LF."""
+    try:
+        with open(log_path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                return True
+            handle.seek(-1, os.SEEK_END)
+            return handle.read(1) == b"\n"
+    except OSError:
+        return True
+
+
 def _run_managed(
     attachment: dict[str, str],
     launch: _PreparedCommandLaunch,
@@ -359,49 +372,62 @@ def _run_managed(
     """Drain worker-owned pipes while the dedicated owner retains command identity."""
     from contextlib import nullcontext
 
-    log_context = open(log_path, log_mode) if streaming and log_path else nullcontext()  # noqa: SIM115
-    with log_context as log_file:
-        attempt = observation.begin()
-        try:
-            command = ManagedCommand(
-                attachment,
-                launch.argv,
-                launch.env,
-                cwd,
-                merged=streaming,
-                external=launch.external,
-                docker_create=launch.docker_create,
+    attempt = observation.begin()
+    try:
+        command = ManagedCommand(
+            attachment,
+            launch.argv,
+            launch.env,
+            cwd,
+            merged=streaming,
+            external=launch.external,
+            docker_create=launch.docker_create,
+        )
+        attempt.launch_seconds = command.launch_seconds
+    except BaseException:
+        attempt.finish("launch_failed", None)
+        raise
+
+    try:
+        if log_path is not None:
+            command.wait_for_launch()
+            if command.launch_seconds is not None:
+                attempt.launch_seconds = command.launch_seconds
+        last_ended_newline = (
+            _log_ends_with_newline(log_path) if (log_path and log_mode == "a") else True
+        )
+        log_context = open(log_path, log_mode) if log_path else nullcontext()  # noqa: SIM115
+        with log_context as log_file:
+
+            def emit(line: str) -> None:
+                nonlocal last_ended_newline
+                if log_file is not None:
+                    if not last_ended_newline and line:
+                        log_file.write("\n")
+                    log_file.write(line)
+                    log_file.flush()
+                    if line:
+                        last_ended_newline = line.endswith("\n")
+                if streaming:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+
+            stdout, stderr = command.communicate(
+                emit if (streaming or log_file is not None) else None
             )
-            attempt.launch_seconds = command.launch_seconds
-        except BaseException:
+        assert command.returncode is not None
+        attempt.finish(
+            "succeeded" if command.returncode == 0 else "failed", command.returncode
+        )
+    except BaseException as error:
+        if command.state == "launch_failed":
             attempt.finish("launch_failed", None)
-            raise
-
-        def emit(line: str) -> None:
-            if log_file is not None:
-                log_file.write(line)
-                log_file.flush()
-            sys.stdout.write(line)
-            sys.stdout.flush()
-
-        try:
-            stdout, stderr = command.communicate(emit if streaming else None)
-            assert command.returncode is not None
-            attempt.finish(
-                "succeeded" if command.returncode == 0 else "failed", command.returncode
-            )
-        except BaseException as error:
-            if command.state == "launch_failed":
-                attempt.finish("launch_failed", None)
-            else:
-                try:
-                    command.interrupt(error)
-                finally:
-                    attempt.finish("interrupted", command.returncode)
-            raise
-        finally:
-            command.dispose()
-    if log_path and not streaming:
-        with open(log_path, log_mode) as handle:
-            handle.write(stdout)
+        else:
+            try:
+                command.interrupt(error)
+            finally:
+                attempt.finish("interrupted", command.returncode)
+        raise
+    finally:
+        command.dispose()
     return subprocess.CompletedProcess(launch.argv, command.returncode, stdout, stderr)
