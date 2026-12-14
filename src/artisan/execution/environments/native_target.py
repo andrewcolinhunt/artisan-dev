@@ -6,12 +6,19 @@ import stat
 from pathlib import Path
 
 from artisan.schemas.execution.prepared_environment import (
+    NATIVE_ACTIVATION_FILENAME,
     NATIVE_BINDING_FILENAME,
     EnvironmentSource,
     PreparedNativeEnvironment,
 )
 
-NATIVE_ACTIVATION_FILENAME = ".artisan-activation.json"
+__all__ = [
+    "NATIVE_ACTIVATION_FILENAME",
+    "native_executable",
+    "publish_native_environment",
+    "read_native_binding",
+    "verify_native_environment",
+]
 
 
 def verify_native_environment(target: PreparedNativeEnvironment) -> None:

@@ -1132,6 +1132,13 @@ class ManagedCommand:
             _record_uncertainty(self.connection.attachment, error, self.deadline)
             raise
 
+    def wait_for_launch(self) -> None:
+        """Wait until asynchronous child launch succeeds or reports failure."""
+        while self.state == "starting":
+            self.poll()
+            if self.state == "starting":
+                time.sleep(POLL_SECONDS)
+
     def communicate(
         self, on_line: Callable[[str], None] | None = None
     ) -> tuple[str, str]:
@@ -1144,7 +1151,7 @@ class ManagedCommand:
             for _ in self.readers
         ]
         chunks: list[list[str]] = [[] for _ in self.readers]
-        pending_line = ""
+        pending_lines = ["" for _ in self.readers]
         for index, descriptor in enumerate(self.readers):
             os.set_blocking(descriptor, False)
             selector.register(descriptor, selectors.EVENT_READ, index)
@@ -1158,10 +1165,14 @@ class ManagedCommand:
                     value = decoders[key.data].decode(data, final=not data)
                     chunks[key.data].append(value)
                     if on_line is not None:
-                        pending_line += value
-                        while "\n" in pending_line:
-                            line, pending_line = pending_line.split("\n", 1)
+                        pending = pending_lines[key.data] + value
+                        while "\n" in pending:
+                            line, pending = pending.split("\n", 1)
                             on_line(line + "\n")
+                        if not data and pending:
+                            on_line(pending)
+                            pending = ""
+                        pending_lines[key.data] = pending
                     if not data:
                         selector.unregister(key.fd)
                 exit_observed = self.state == "closed"
@@ -1170,8 +1181,10 @@ class ManagedCommand:
                     # After proven group closure, buffered output remains readable
                     # through EOF. EAGAIN instead proves an out-of-scope writer.
                     raise CommandOwnershipError(_UNKNOWN)
-            if on_line is not None and pending_line:
-                on_line(pending_line)
+            if on_line is not None:
+                for pending in pending_lines:
+                    if pending:
+                        on_line(pending)
             if self.returncode is None:
                 raise CommandOwnershipError(_UNKNOWN)
             result = "".join(chunks[0]), "".join(chunks[1]) if len(chunks) > 1 else ""

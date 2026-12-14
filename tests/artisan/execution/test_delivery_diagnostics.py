@@ -867,3 +867,181 @@ def test_execute_assignment_ignores_non_observed_gpu_host_attribute(
     )
     assert len(captured) == 1
     assert captured[0].gpu_host is None
+
+
+class _StderrDiagnosticMetric(_CommandMetric):
+    """Emit sensitive and diagnostic output exclusively on stderr with exit 0."""
+
+    name = "delivery_stderr_diagnostic_metric"
+
+    class Params(BaseModel):
+        """Control stderr payload size for truncation testing.
+
+        Attributes:
+            failure: Lifecycle phase that raises, or none for successful work.
+            tail_padding: Number of trailing padding characters between lines.
+        """
+
+        failure: Literal["none", "preprocess", "execute", "postprocess"] = "none"
+        tail_padding: int = 0
+
+    params: Params = Params()
+
+    def execute_command(self, inputs: dict[str, Any]) -> list[str]:
+        script = (
+            "import sys; "
+            "secret = sys.argv[1]; "
+            "pad = 'b' * int(sys.argv[2]); "
+            "sys.stderr.write("
+            "'head\\n' + secret + '\\n' + pad + '\\n' + secret + '\\nstderr-diagnostic-marker\\n'"
+            ")"
+        )
+        return [
+            sys.executable,
+            "-c",
+            script,
+            _SECRET,
+            str(self.params.tail_padding),
+        ]
+
+
+def test_delivery_captures_exit_zero_stderr_truncates_redacts_and_omits_from_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fixtures.candidate_outputs import prepare_scientific
+    from fixtures.retained_results import retained_case
+
+    from artisan.execution.recording import tool_output as tool_output_mod
+    from artisan.schemas.execution.storage_config import StorageConfig
+    from artisan.storage.core.artifact_store import ArtifactStore
+    from artisan.storage.io.retained_store import create_retained_store
+    from artisan.storage.publication import export_publication
+
+    # Normal exit-0 stderr capture with redaction.
+    captured: list[DeliveryDiagnostics] = []
+    _run(
+        tmp_path / "normal",
+        captured.append,
+        assignment=_assignment(_StderrDiagnosticMetric),
+    )
+    diagnostic = captured[0]
+    assert diagnostic.outcome == "success"
+    assert diagnostic.invocations[0].succeeded
+    output = diagnostic.invocations[0].tool_output
+    assert output is not None
+    assert "stderr-diagnostic-marker" in output
+    assert "<redacted>" in output
+    assert _SECRET not in diagnostic.model_dump_json()
+
+    # Truncation boundary on stderr: cap tool output so the first _SECRET
+    # spans the truncation cut while the second _SECRET stays in the tail.
+    tail_padding = 70
+    tail_after_first_secret = (
+        1 + tail_padding + 1 + len(_SECRET) + len("\nstderr-diagnostic-marker\n")
+    )
+    cap = tail_after_first_secret + len(_SECRET) // 2
+    monkeypatch.setattr(tool_output_mod, "_MAX_TOOL_OUTPUT_CHARS", cap)
+    truncated_captured: list[DeliveryDiagnostics] = []
+    _run(
+        tmp_path / "truncated",
+        truncated_captured.append,
+        assignment=_assignment(
+            _StderrDiagnosticMetric,
+            params={"tail_padding": tail_padding},
+        ),
+    )
+    truncated_diag = truncated_captured[0]
+    truncated_output = truncated_diag.invocations[0].tool_output
+    assert truncated_output is not None
+    assert truncated_output.startswith("[truncated]\n")
+    assert "stderr-diagnostic-marker" in truncated_output
+    assert "<redacted>" in truncated_output
+    assert _SECRET not in truncated_diag.model_dump_json()
+    assert "private-value" not in truncated_diag.model_dump_json()
+    assert len(truncated_output) <= cap + len("[truncated]\n")
+
+    # PublicationExport omits _artisan/diagnostics/ including captured stderr.
+    committer = create_retained_store(
+        str(tmp_path / "pub_store"),
+        str(tmp_path / "pub_files"),
+        fs=StorageConfig().filesystem(),
+    )
+    case = retained_case(tmp_path / "case", kind="metric")
+    results, admitted, receipts = prepare_scientific(committer, case)
+    committer.accept(receipts[0])
+    results.publish_step_result(admitted.step_run_id)
+    recording.publish_delivery_diagnostics(
+        diagnostic, delta_root=committer.delta_root, fs=LocalFileSystem()
+    )
+    publication = export_publication(
+        ArtifactStore(committer.delta_root, files_root=committer.files_root),
+        tmp_path / "pub_bundle",
+        redact=(),
+    )
+    exported_bytes = b"".join(
+        path.read_bytes() for path in publication.directory.rglob("*") if path.is_file()
+    )
+    assert b"stderr-diagnostic-marker" not in exported_bytes
+    assert not (publication.directory / "_artisan" / "diagnostics").exists()
+
+
+def test_interrupted_command_retains_prior_stdout_and_stderr_in_closed_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from artisan.utils.command_supervisor import ManagedCommand
+    from artisan.utils.external_tools import run_command
+
+    log = tmp_path / "tool_output.log"
+    original_poll = ManagedCommand.poll
+    triggered = False
+
+    def cancel_once_logged(self: ManagedCommand) -> None:
+        nonlocal triggered
+        original_poll(self)
+        if not triggered and log.exists():
+            text = log.read_text()
+            if "before-cancel-out\n" in text and "before-cancel-err\n" in text:
+                triggered = True
+                msg = "cancelled mid-command"
+                raise CancelledError(msg)
+
+    monkeypatch.setattr(ManagedCommand, "poll", cancel_once_logged)
+    recorder = recording.DeliveryRecorder(sensitive_values=())
+    command = [
+        sys.executable,
+        "-c",
+        (
+            "import sys, time; "
+            "sys.stdout.write('before-cancel-out\\n'); sys.stdout.flush(); "
+            "sys.stderr.write('before-cancel-err\\n'); sys.stderr.flush(); "
+            "time.sleep(10)"
+        ),
+    ]
+    with (
+        pytest.raises(CancelledError) as caught,
+        recorder.invocation(_CommandMetric(), "interrupted", ()) as observed,
+    ):
+        observed.log_path = str(log)
+        try:
+            run_command(
+                IdentityCommandEnvironment(),
+                command,
+                stream_output=False,
+                log_path=str(log),
+                log_mode="a",
+            )
+        finally:
+            observed.cleanup = "closed"
+
+    recorder.cleanup = "closed"
+    diagnostic = recorder.finish(
+        DeliveryIdentity.new(_assignment().attempt),
+        started=time.perf_counter(),
+        failure=caught.value,
+    )
+    assert diagnostic.outcome == "cancelled"
+    assert diagnostic.cleanup == "closed"
+    output = diagnostic.invocations[0].tool_output
+    assert output is not None
+    assert "before-cancel-out" in output
+    assert "before-cancel-err" in output

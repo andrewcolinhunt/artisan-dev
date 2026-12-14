@@ -39,6 +39,41 @@ supported package inputs. Additional source files can be listed under
 within the project; source paths cannot traverse symlinks. Installable packages
 and wheels are the portable packaging path.
 
+### Choose how to package tool dependencies
+
+Keep `Environment.from_pixi(...)` confined to its manifest root (no `..`
+traversal and no symlinks) and choose the packaging approach that matches each
+dependency:
+
+1. **First-party adapters and Python wrappers (`{ path = "." }`):** declare a
+   local source package beneath the manifest root that satisfies Artisan's
+   static Hatch profile: `build-system.requires` specifying `hatchling`
+   compatible with `1.31.0`, static `project.name` and `project.version`,
+   explicit `packages` or `only-include`, no `..` in `force-include`, no `/`
+   or `\` in `license-files`, an in-root `.gitignore` whenever a parent
+   directory has one, and no `[pypi-options] no-build = true` (which Pixi
+   0.83.0 rejects on local directory packages). Artisan builds deterministic
+   derived wheels on demand instead of committing prebuilt wrapper `.whl`
+   files.
+2. **Third-party or patched wheels shared across independent operations:**
+   prefer PyPI or conda-forge, or publish immutable wheels to a static PEP 503
+   simple index and declare `{ version = "==...", index = "https://<host>/simple/<channel>/" }`.
+   In Pixi 0.83.0, index-resolved packages record a top-level `sha256:` entry
+   in `pixi.lock` that Pixi cryptographically verifies on download and honors
+   under `PIXI_OFFLINE=true`. By contrast, Pixi 0.83.0 ignores `#sha256=`
+   fragments on direct archive URLs (`direct+https://`) during lock and
+   install. Each operation keeps its own `pixi.toml` and `pixi.lock` with
+   independent cache keys and no duplicated wheel binaries.
+3. **Coupled operation families sharing a local wheel:** use one shared
+   `pixi.toml` and `pixi.lock` with named `[environments]` and a sibling wheel
+   directory beneath that manifest root. During preparation, Artisan captures
+   real bytes only for the selected environment's wheels and materializes
+   unselected local `.whl` paths as 0-byte placeholders so
+   `pixi install --locked` verifies the whole workspace without copying
+   unselected wheel bytes into captured workspaces or container payloads.
+   Re-locking the shared `pixi.lock` updates all environments declared in that
+   manifest together.
+
 The field applies to `execute_command()` and the child process used by
 `run_function_as_command=True`. Preprocess and postprocess run in the Artisan worker.
 A native `execute_function()` also runs in that worker and cannot switch Python

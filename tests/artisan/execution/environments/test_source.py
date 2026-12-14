@@ -504,3 +504,399 @@ def test_source_rejects_malformed_locked_environment_tables(
         read_environment_inputs(
             Environment.from_pixi(source / "pixi.toml"), platform="linux-64"
         )
+
+
+def test_source_separates_selected_wheels_from_unselected_wheel_placeholders(
+    source: Path, tmp_path: Path
+) -> None:
+    import hashlib
+    import stat
+
+    wheels = source / "wheels"
+    wheels.mkdir()
+    selected_wheel = wheels / "selected-1.0-py3-none-any.whl"
+    selected_bytes = b"selected wheel payload"
+    selected_wheel.write_bytes(selected_bytes)
+    unselected_rel = "wheels/unselected-1.0-py3-none-any.whl"
+    # Unselected wheel does not even need to exist on disk during capture.
+    assert not (source / unselected_rel).exists()
+
+    lock = json.loads((source / "pixi.lock").read_text())
+    lock["environments"]["default"]["packages"]["linux-64"] = [
+        {"pypi": "./wheels/selected-1.0-py3-none-any.whl"}
+    ]
+    lock["environments"]["other"] = {
+        "packages": {"linux-64": [{"pypi": f"./{unselected_rel}"}]}
+    }
+    lock["packages"] = [
+        {
+            "pypi": "./wheels/selected-1.0-py3-none-any.whl",
+            "name": "selected",
+            "version": "1.0",
+        },
+        {
+            "pypi": f"./{unselected_rel}",
+            "name": "unselected",
+            "version": "1.0",
+        },
+    ]
+    (source / "pixi.lock").write_text(json.dumps(lock))
+
+    declaration = Environment.from_pixi(source / "pixi.toml")
+    inputs = read_environment_inputs(declaration, platform="linux-64")
+    assert "wheels/selected-1.0-py3-none-any.whl" in inputs.paths
+    assert unselected_rel not in inputs.paths
+    assert inputs.placeholders == (unselected_rel,)
+
+    captured = capture_environment_source(inputs)
+    files_by_path = {item.path: item for item in captured.source.files}
+    assert "wheels/selected-1.0-py3-none-any.whl" in files_by_path
+    assert (
+        files_by_path["wheels/selected-1.0-py3-none-any.whl"].sha256
+        == hashlib.sha256(selected_bytes).hexdigest()
+    )
+    assert unselected_rel not in files_by_path
+    assert captured.source.placeholders == (unselected_rel,)
+
+    relocated = tmp_path / "relocated"
+    captured.write(relocated)
+    assert (
+        relocated / "wheels/selected-1.0-py3-none-any.whl"
+    ).read_bytes() == selected_bytes
+    placeholder = relocated / unselected_rel
+    assert placeholder.is_file()
+    assert placeholder.read_bytes() == b""
+    assert stat.S_IMODE(placeholder.stat().st_mode) == 0o644
+
+    # Re-capturing from the relocated workspace reproduces an identical EnvironmentSource.
+    recaptured = capture_environment_source(
+        read_environment_inputs(
+            Environment.from_pixi(relocated / "pixi.toml"), platform="linux-64"
+        )
+    )
+    assert recaptured.source == captured.source
+
+    # Creating or mutating the unselected wheel on disk does not change digest.
+    unselected_disk = source / unselected_rel
+    unselected_disk.write_bytes(b"first unselected wheel bytes")
+    digest_after_create = capture_environment_source(
+        read_environment_inputs(declaration, platform="linux-64")
+    ).source.digest
+    unselected_disk.write_bytes(b"mutated unselected wheel bytes")
+    digest_after_mutate = capture_environment_source(
+        read_environment_inputs(declaration, platform="linux-64")
+    ).source.digest
+    assert digest_after_create == captured.source.digest
+    assert digest_after_mutate == captured.source.digest
+
+
+def test_source_keeps_asset_listed_unselected_wheel_in_files(source: Path) -> None:
+    wheel_rel = "wheels/asset-1.0-py3-none-any.whl"
+    wheel = source / wheel_rel
+    wheel.parent.mkdir(parents=True)
+    wheel.write_bytes(b"explicit asset wheel bytes")
+    manifest = source / "pixi.toml"
+    manifest.write_text(
+        manifest.read_text().replace(
+            'assets=["data/config.json"]',
+            f'assets=["data/config.json", "{wheel_rel}"]',
+        )
+    )
+    lock = json.loads((source / "pixi.lock").read_text())
+    lock["environments"]["other"] = {
+        "packages": {"linux-64": [{"pypi": f"./{wheel_rel}"}]}
+    }
+    lock["packages"] = [{"pypi": f"./{wheel_rel}", "name": "asset", "version": "1.0"}]
+    (source / "pixi.lock").write_text(json.dumps(lock))
+
+    inputs = read_environment_inputs(
+        Environment.from_pixi(manifest), platform="linux-64"
+    )
+    assert wheel_rel in inputs.paths
+    assert inputs.placeholders == ()
+    captured = capture_environment_source(inputs)
+    assert wheel_rel in {item.path for item in captured.source.files}
+    assert captured.source.placeholders == ()
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "./../outside.whl",
+        "file:///outside.whl",
+        "./.whl",
+        "./.pixi/other.whl",
+        "./.artisan-wheels/other.whl",
+        "./.artisan-activation.json/other.whl",
+    ],
+)
+def test_source_rejects_invalid_unselected_wheel_lock_paths(
+    source: Path, bad_path: str
+) -> None:
+    lock = json.loads((source / "pixi.lock").read_text())
+    lock["environments"]["other"] = {"packages": {"linux-64": [{"pypi": bad_path}]}}
+    lock["packages"] = [{"pypi": bad_path, "name": "bad", "version": "1.0"}]
+    (source / "pixi.lock").write_text(json.dumps(lock))
+    with pytest.raises(ValueError, match="canonical relative paths|ordinary wheel"):
+        read_environment_inputs(
+            Environment.from_pixi(source / "pixi.toml"), platform="linux-64"
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_placeholders",
+    [
+        ("",),
+        (".",),
+        ("/abs.whl",),
+        ("C:/win.whl",),
+        ("../escape.whl",),
+        ("wheels\\bad.whl",),
+        ("wheels:bad.whl",),
+        ("__pycache__/a.whl",),
+        ("wheels/*.whl",),
+        ("wheels//a.whl",),
+        ("wheels/not_a_wheel.txt",),
+        (".whl",),
+        ("wheels/.whl",),
+        (".pixi/a.whl",),
+        (".artisan-wheels/a.whl",),
+        (".artisan-native.json",),
+        (".artisan-native.pending.json",),
+        (".artisan-activation.json",),
+        (".artisan-activation.json/a.whl",),
+        ("b.whl", "a.whl"),
+        ("a.whl", "a.whl"),
+    ],
+)
+def test_environment_source_rejects_invalid_placeholders(
+    bad_placeholders: tuple[str, ...],
+) -> None:
+    from artisan.schemas.execution.prepared_environment import (
+        EnvironmentFile,
+        EnvironmentSource,
+    )
+
+    files = (
+        EnvironmentFile(path="pixi.lock", sha256="0" * 64),
+        EnvironmentFile(path="pixi.toml", sha256="1" * 64),
+    )
+    with pytest.raises(ValueError, match="Placeholder"):
+        EnvironmentSource(
+            manifest_name="pixi.toml",
+            name="default",
+            files=files,
+            placeholders=bad_placeholders,
+        )
+
+
+@pytest.mark.parametrize(
+    ("extra_files", "placeholders"),
+    [
+        (("wheels/a.whl",), ("wheels/a.whl",)),
+        (("wheels",), ("wheels/b.whl",)),
+        (("a.whl/extra.txt",), ("a.whl",)),
+        ((), ("a.whl", "a.whl/b.whl")),
+    ],
+)
+def test_environment_source_rejects_file_placeholder_overlap_and_prefix_collisions(
+    extra_files: tuple[str, ...], placeholders: tuple[str, ...]
+) -> None:
+    from artisan.schemas.execution.prepared_environment import (
+        EnvironmentFile,
+        EnvironmentSource,
+    )
+
+    file_names = sorted({"pixi.lock", "pixi.toml", *extra_files})
+    files = tuple(EnvironmentFile(path=name, sha256="0" * 64) for name in file_names)
+    with pytest.raises(ValueError, match="disjoint|overlap"):
+        EnvironmentSource(
+            manifest_name="pixi.toml",
+            name="default",
+            files=files,
+            placeholders=placeholders,
+        )
+
+
+def test_empty_placeholders_omitted_and_preserves_all_v2_digests() -> None:
+    import hashlib
+
+    from artisan.execution.local_profile import LocalLauncherIdentity
+    from artisan.modal.bindings import (
+        ImageEnvironment,
+        ImageLayout,
+        ImageStartup,
+        ModalRuntimePayload,
+        PreparedModalImage,
+    )
+    from artisan.schemas.execution.container_environment import (
+        ContainerLauncherIdentity,
+        OCIDerivation,
+        PreparedOCIEnvironment,
+        PreparedSIFEnvironment,
+    )
+    from artisan.schemas.execution.prepared_environment import (
+        EnvironmentFile,
+        EnvironmentSource,
+        PreparedNativeEnvironment,
+    )
+    from artisan.utils.hashing import canonical_json_bytes
+
+    def domain_digest(domain: str, payload: object) -> str:
+        return hashlib.sha256(
+            domain.encode() + b"\0" + canonical_json_bytes(payload)
+        ).hexdigest()
+
+    source = EnvironmentSource(
+        manifest_name="pixi.toml",
+        name="default",
+        files=(
+            EnvironmentFile(path="pixi.lock", sha256="0" * 64),
+            EnvironmentFile(path="pixi.toml", sha256="1" * 64),
+        ),
+    )
+    assert "placeholders" not in source.model_dump()
+    assert "placeholders" not in source.model_dump(mode="json")
+    assert "placeholders" not in source.model_dump_json()
+
+    legacy_source_json = {
+        "manifest_name": "pixi.toml",
+        "name": "default",
+        "files": [
+            {"executable": 0, "path": "pixi.lock", "sha256": "0" * 64},
+            {"executable": 0, "path": "pixi.toml", "sha256": "1" * 64},
+        ],
+        "packages": [],
+    }
+    assert EnvironmentSource.model_validate(legacy_source_json) == source
+    assert source.digest == domain_digest(
+        "artisan.environment-source-v2", legacy_source_json
+    )
+
+    native = PreparedNativeEnvironment(
+        source=source,
+        platform="linux-64",
+        workspace=Path("/opt/artisan/environment"),
+        prefix=Path("/opt/artisan/environment/.pixi/envs/default"),
+    )
+    assert "placeholders" not in native.model_dump_json()
+    legacy_native_digest_payload = {
+        "schema_version": 2,
+        "source": legacy_source_json,
+        "platform": "linux-64",
+        "pixi_version": "0.83.0",
+        "wheels": [],
+    }
+    assert native.digest == domain_digest(
+        "artisan.prepared-native-v2", legacy_native_digest_payload
+    )
+
+    docker_runtime = ContainerLauncherIdentity(
+        kind="docker", version="28.0.0", executable_sha256="2" * 64
+    )
+    oci = PreparedOCIEnvironment(
+        native=native,
+        image_id="sha256:" + "3" * 64,
+        base_image_id="sha256:" + "4" * 64,
+        recipe_sha256="5" * 64,
+        pixi_sha256="6" * 64,
+        build_runtime=docker_runtime,
+    )
+    assert "placeholders" not in oci.model_dump_json()
+    legacy_oci_payload = {
+        "schema_version": 2,
+        "native": {
+            **legacy_native_digest_payload,
+            "compatibility": None,
+            "workspace": "/opt/artisan/environment",
+            "prefix": "/opt/artisan/environment/.pixi/envs/default",
+        },
+        "base_image_id": "sha256:" + "4" * 64,
+        "recipe_sha256": "5" * 64,
+        "pixi_sha256": "6" * 64,
+        "build_runtime": docker_runtime.model_dump(mode="json"),
+    }
+    assert oci.payload_digest == domain_digest(
+        "artisan.oci-payload-v2", legacy_oci_payload
+    )
+    assert oci.digest == domain_digest(
+        "artisan.prepared-oci-v2",
+        {**legacy_oci_payload, "image_id": "sha256:" + "3" * 64},
+    )
+
+    apptainer_runtime = ContainerLauncherIdentity(
+        kind="apptainer", version="1.3.0", executable_sha256="7" * 64
+    )
+    derivation = OCIDerivation(
+        source_image_id="sha256:" + "3" * 64,
+        source_config_sha256="8" * 64,
+        rootfs_sha256="9" * 64,
+        flattened_image_id="sha256:" + "a" * 64,
+        archive_sha256="b" * 64,
+    )
+    sif = PreparedSIFEnvironment(
+        oci=oci,
+        derivation=derivation,
+        sif=Path("/opt/artisan/environment.sif"),
+        sha256="c" * 64,
+        build_runtime=apptainer_runtime,
+    )
+    assert "placeholders" not in sif.model_dump_json()
+    legacy_sif_payload = {
+        "schema_version": 2,
+        "oci": {**legacy_oci_payload, "image_id": "sha256:" + "3" * 64},
+        "derivation": derivation.model_dump(mode="json"),
+        "sha256": "c" * 64,
+        "build_runtime": apptainer_runtime.model_dump(mode="json"),
+    }
+    assert sif.digest == domain_digest("artisan.prepared-sif-v2", legacy_sif_payload)
+
+    img_env = ImageEnvironment(source=source)
+    layout = ImageLayout(
+        worker_source=source.digest,
+        environments=(img_env,),
+        pixi_sha256="6" * 64,
+        worker_entrypoint_sha256="d" * 64,
+    )
+    modal_target = PreparedNativeEnvironment(
+        source=source,
+        platform="linux-64",
+        workspace=img_env.workspace,
+        prefix=img_env.prefix,
+    )
+    startup = ImageStartup(
+        layout=layout,
+        targets=(modal_target,),
+        launcher=LocalLauncherIdentity(
+            pixi_version="0.83.0",
+            pixi_sha256="6" * 64,
+            system_env_sha256="e" * 64,
+            libc=("glibc", "2.35"),
+        ),
+        runtime=ModalRuntimePayload(sdk_version="1.4.1"),
+        activation_sha256=hashlib.sha256(layout.activation_config()).hexdigest(),
+    )
+    modal_image = PreparedModalImage(
+        image_id="im-TestLegacy1234",
+        base_image="debian@sha256:" + "f" * 64,
+        recipe_sha256="1" * 64,
+        startup=startup,
+    )
+    modal_dump = modal_image.model_dump(mode="json")
+    assert "placeholders" not in json.dumps(modal_dump)
+    assert modal_image.digest == domain_digest("artisan.modal-image-v2", modal_dump)
+
+    # Non-empty placeholders serialize, round-trip, and change every v2 digest.
+    with_placeholders = source.model_copy(
+        update={"placeholders": ("wheels/other-1.0-py3-none-any.whl",)}
+    )
+    dumped = with_placeholders.model_dump(mode="json")
+    assert dumped["placeholders"] == ["wheels/other-1.0-py3-none-any.whl"]
+    assert (
+        EnvironmentSource.model_validate_json(with_placeholders.model_dump_json())
+        == with_placeholders
+    )
+    assert with_placeholders.digest != source.digest
+    assert (
+        native.model_copy(update={"source": with_placeholders}).digest != native.digest
+    )
