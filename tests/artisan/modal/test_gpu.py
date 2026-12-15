@@ -428,7 +428,14 @@ def test_resolve_remeasures_before_each_cache_decision(
         return Mock(get=lambda: reply.model_dump_json().encode())
 
     monkeypatch.setattr(
-        runner.ModalRunner, "_lookup_profile", lambda *_: Mock(spawn=spawn)
+        runner.ModalRunner,
+        "_check_deployment",
+        lambda *_args: ("match", image.image_id),
+    )
+    monkeypatch.setattr(
+        runner.ModalRunner,
+        "_lookup_profile",
+        lambda *_args, **_kwargs: Mock(spawn=spawn),
     )
     provider = runner.ModalRunner(worker, "sample", cache_root=tmp_path)
     resources = RunnerResources(gpus=1, extra={"gpu_type": "A10G"})
@@ -504,7 +511,9 @@ def test_resolution_failure_retains_unknown_probe_owner(
 ) -> None:
     image, worker, _ = prepared
     function = Mock(spawn=Mock(side_effect=OSError("submission ambiguous")))
-    monkeypatch.setattr(runner.ModalRunner, "_lookup_profile", lambda *_: function)
+    monkeypatch.setattr(
+        runner.ModalRunner, "_lookup_profile", lambda *_args, **_kwargs: function
+    )
     provider = runner.ModalRunner(worker, "sample")
     with pytest.raises(AssignmentLaunchError) as caught:
         provider._measure_gpu(image, selected(image).function)
@@ -572,22 +581,44 @@ def test_assignment_function_uses_exact_gpu_resource_string(
 ) -> None:
     import modal
 
+    from artisan.modal._cls_workers import bind_worker_cls
+
     seen = []
-    application = modal.App()
+    bound_method = Mock()
+    bound_instance = SimpleNamespace(assignment=bound_method)
+    bound_cls = Mock(return_value=bound_instance)
 
-    def decorate(_self: object, **options: object) -> object:
-        seen.append(options)
-        return lambda function: function
+    class _FakeCls:
+        def with_options(self, **options: object) -> object:
+            seen.append(options)
+            return bound_cls
 
-    monkeypatch.setattr(modal.App, "function", decorate)
-    monkeypatch.setattr(modal.Image, "from_id", Mock(return_value=Mock()))
+    from_name = Mock(return_value=_FakeCls())
+    monkeypatch.setattr(modal.Cls, "from_name", from_name)
     profile = function_profile(
         "im-qualified", RunnerResources(gpus=2, extra={"gpu_type": "A10G"})
     )
-    assert runner._function(application, profile) is unit_worker.invoke_unit
-    assert seen[0]["gpu"] == "A10G:2"
-    assert seen[0]["retries"] == 0
-    assert seen[0]["max_containers"] == 1
+    result = bind_worker_cls(
+        "sample",
+        "AssignmentWorker",
+        "assignment",
+        profile,
+        environment_name="science",
+        max_containers=3,
+    )
+    assert result is bound_method
+    from_name.assert_called_once_with(
+        "sample", "AssignmentWorker", environment_name="science"
+    )
+    assert seen == [
+        {
+            "cpu": 1.0,
+            "memory": 4096,
+            "timeout": 3600,
+            "gpu": "A10G:2",
+            "max_containers": 3,
+        }
+    ]
 
 
 @pytest.mark.parametrize(
@@ -750,7 +781,14 @@ def test_modal_cache_key_and_replay_stable_across_form_factors_and_driver_rollou
         return Mock(get=lambda: reply.model_dump_json().encode())
 
     monkeypatch.setattr(
-        runner.ModalRunner, "_lookup_profile", lambda *_: Mock(spawn=spawn)
+        runner.ModalRunner,
+        "_check_deployment",
+        lambda *_args: ("match", image.image_id),
+    )
+    monkeypatch.setattr(
+        runner.ModalRunner,
+        "_lookup_profile",
+        lambda *_args, **_kwargs: Mock(spawn=spawn),
     )
     provider = runner.ModalRunner(worker, "sample", cache_root=tmp_path)
     plan = compile_definition(DataTransformer)

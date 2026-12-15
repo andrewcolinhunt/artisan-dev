@@ -234,6 +234,7 @@ def bind_remote_callee(
     applications: tuple[str, ...],
     gpu: GPUCompatibilityProfile | None = None,
     external_files: Mapping[str, PreparedExternalFiles] | None = None,
+    environment_name: str | None = None,
 ) -> RemoteModalCalledOperation:
     """Bind and seal one isolated callee for its standalone Modal callback app."""
     image = selected.image
@@ -292,7 +293,9 @@ def bind_remote_callee(
     return RemoteModalCalledOperation(
         contract=captured.contract,
         app_name=app_name,
-        function_name="callback",
+        cls_name="CallbackWorker",
+        method_name="callback",
+        environment_name=environment_name,
         image_digest=image.digest,
         function=profile,
         runtime=image.startup.runtime,

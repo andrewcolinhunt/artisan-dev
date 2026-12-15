@@ -26,22 +26,27 @@ from my_application.operations import Align
 runner = ModalRunner(
     environment=Environment.from_pixi(Path("worker/pixi.toml").resolve()),
     app_name="alignment-workers",
+    environment_name="production",
 )
 runner.prepare(Align)
 ```
 
-Preparation can build an image and deploy an assignment entrypoint, so perform
-it deliberately as setup. It is separate from pipeline execution. Pass the same
-scientific parameters and hardware choices to preparation and submission when
-they affect the selected software or deployed worker. Custom `base_image`
-overrides must provide `git` if any locked worker or tool environment contains
-`git+` PyPI dependencies.
+Preparation builds a layered Modal image (tool environments cached below worker
+dependencies and local wheels) and deploys a fixed-name Modal application
+(`app_name`) in `environment_name` (or Modal's active environment when omitted)
+containing `AssignmentWorker` and `CallbackWorker` classes. Because resources
+(`cpus`, `memory_gb`, `gpus`, `gpu_type`, `time_limit`), read-only `volumes`,
+and `max_containers` are applied at call time via `Cls.with_options()`, changing
+runtime placement does not deploy a new Modal app. Preparation is separate from
+pipeline execution. Custom `base_image` overrides must provide `git` if any
+locked worker or tool environment contains `git+` PyPI dependencies.
 
 For [configuration-selected calls](writing-creator-operations.md#select-calls-through-run-configuration)
 on Modal, pass the same `called_operations` mapping to preparation and submission.
-The selected callbacks must be native Python creators. The parent and callbacks
-use the prepared worker environment, including when the parent uses a command
-adapter in that environment.
+Worker-environment callbacks run in-process on the parent container; isolated
+foreign-environment callbacks route to a deployed `CallbackWorker` app in the
+same `environment_name` (configured via `callback_app_names` or a derived
+`<app_name>-cb-<key>` default).
 
 For an Apple Silicon Mac controller, prepare the Modal worker image on
 Linux x86-64. Give the controller the same locked worker project, local source files

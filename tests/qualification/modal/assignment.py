@@ -27,11 +27,11 @@ from prepare_image import inventory
 from progress import Progress
 
 from artisan.modal import ModalRunner
+from artisan.modal._cls_workers import AssignmentWorker
 from artisan.modal.bindings import PreparedModalImage
 from artisan.modal.diagnostics import redacted_message
 from artisan.modal.image_store import publish_image
 from artisan.modal.resolution import function_profile
-from artisan.modal.runner import _function
 from artisan.modal.submission import sensitive_values
 from artisan.operations.curator.ingest_csv import IngestCSV
 from artisan.operations.curator.merge import Merge
@@ -277,7 +277,18 @@ def qualify(
     os.environ["MODAL_IMAGE_BUILDER_VERSION"] = "2025.06"
     app = modal.App()
     resources = RunnerResources(cpus=1, memory_gb=1, gpus=0, time_limit="00:03:00")
-    invoke = _function(app, function_profile(binding.image_id, resources))
+    profile = function_profile(binding.image_id, resources)
+    worker_cls = app.cls(
+        image=modal.Image.from_id(profile.image_id),
+        cpu=profile.milli_cpu / 1000,
+        memory=profile.memory_mb,
+        timeout=profile.timeout_seconds,
+        startup_timeout=300,
+        max_containers=1,
+        retries=0,
+        include_source=False,
+    )(AssignmentWorker)
+    invoke = worker_cls().assignment
     runner = ModalRunner(
         Environment.from_pixi(manifest.resolve(), name="worker"),
         "qualification",

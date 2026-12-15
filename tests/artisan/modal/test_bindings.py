@@ -20,7 +20,7 @@ from artisan.orchestration.runner_api import (
 )
 
 
-def _environment(name: str) -> ImageEnvironment:
+def _environment(name: str, *, is_worker: bool = False) -> ImageEnvironment:
     digest = hashlib.sha256(name.encode()).hexdigest()
     return ImageEnvironment(
         source=EnvironmentSource.model_validate(
@@ -32,14 +32,15 @@ def _environment(name: str) -> ImageEnvironment:
                     for path in ("pixi.lock", "pixi.toml")
                 ],
             }
-        )
+        ),
+        is_worker=is_worker,
     )
 
 
 def _startup() -> ImageStartup:
     environments = tuple(
         sorted(
-            (_environment("worker"), _environment("tool")),
+            (_environment("worker", is_worker=True), _environment("tool")),
             key=lambda item: item.source.digest,
         )
     )
