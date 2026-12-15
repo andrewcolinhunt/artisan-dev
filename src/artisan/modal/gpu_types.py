@@ -25,6 +25,21 @@ CANONICAL_MODAL_GPU_TYPES: Final[frozenset[str]] = frozenset(
     }
 )
 
+# Normalized nvidia-smi classes empirically verified per canonical Modal SKU.
+# SKUs omitted here (RTX-PRO-6000, B200, B300) are still verified via Modal's
+# function_def.resources.gpu_config, visible device count, and CUDA loader checks.
+MODAL_GPU_ALLOWED_CLASSES: Final[Mapping[str, frozenset[str]]] = {
+    "T4": frozenset({"NVIDIA T4"}),
+    "L4": frozenset({"NVIDIA L4"}),
+    "A10G": frozenset({"NVIDIA A10G"}),
+    "L40S": frozenset({"NVIDIA L40S"}),
+    "A100-40GB": frozenset({"NVIDIA A100-40GB"}),
+    "A100-80GB": frozenset({"NVIDIA A100-80GB"}),
+    "H100!": frozenset({"NVIDIA H100-80GB"}),
+    "H200": frozenset({"NVIDIA H200-141GB"}),
+    "H100": frozenset({"NVIDIA H100-80GB", "NVIDIA H200-141GB"}),
+}
+
 
 @dataclass(frozen=True, slots=True)
 class _ModalGPUAlias:

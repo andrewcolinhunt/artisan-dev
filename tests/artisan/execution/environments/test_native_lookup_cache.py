@@ -91,7 +91,7 @@ def _create_package_source(
         root=".",
         name="probe",
         version="0.1.0",
-        files=("pyproject.toml", "src/probe/__init__.py", "src/probe/sub/mod.py"),
+        files=("src/probe/__init__.py", "src/probe/sub/mod.py"),
         payloads=(
             SourcePayload(path="probe/__init__.py", source="src/probe/__init__.py"),
             SourcePayload(path="probe/sub/mod.py", source="src/probe/sub/mod.py"),
@@ -139,19 +139,12 @@ def test_cold_lookup_prefilters_manifest_lock_and_deduplicates_membership(
     _source_dir, declaration, target = _create_package_source(tmp_path)
     cache_root = tmp_path / "cache"
 
-    # Seed 10 stale native-v2 directories with same name/platform but different lock/manifest.
+    # Seed 10 stale native-v3 directories with same name/platform but different lock/manifest.
     for index in range(10):
-        stale_ws = cache_root / "native-v2" / f"{index:064x}"
+        stale_ws = cache_root / "native-v3" / f"{index:064x}"
         stale_ws.mkdir(parents=True)
         stale_source = target.source.model_copy(
-            update={
-                "files": tuple(
-                    item.model_copy(update={"sha256": f"{index:064x}"})
-                    if item.path == "pixi.lock"
-                    else item
-                    for item in target.source.files
-                )
-            }
+            update={"selected_lock_sha256": f"{index:064x}"}
         )
         stale_target = target.model_copy(
             update={
@@ -165,7 +158,7 @@ def test_cold_lookup_prefilters_manifest_lock_and_deduplicates_membership(
     # Seed 2 extra candidates that share manifest & pixi.lock hashes (different src/ files)
     # to test source_membership deduplication across matching candidates.
     for tag in ("0" * 63 + "a", "0" * 63 + "b"):
-        alt_ws = cache_root / "native-v2" / tag
+        alt_ws = cache_root / "native-v3" / tag
         alt_ws.mkdir(parents=True)
         alt_source = target.source.model_copy(
             update={
@@ -196,10 +189,17 @@ def test_cold_lookup_prefilters_manifest_lock_and_deduplicates_membership(
         match_calls += 1
         return original_matches(*args, **kwargs)  # type: ignore[arg-type]
 
-    def spy_membership(root_arg: Path, scan_roots: tuple[str, ...]) -> str:
+    def spy_membership(
+        root_arg: Path,
+        scan_roots: tuple[str, ...],
+        *,
+        license_patterns: tuple[str, ...] = (),
+    ) -> str:
         nonlocal membership_calls
         membership_calls += 1
-        return original_membership(root_arg, scan_roots)
+        return original_membership(
+            root_arg, scan_roots, license_patterns=license_patterns
+        )
 
     monkeypatch.setattr(native, "source_matches", spy_matches)
     monkeypatch.setattr(source_membership, "source_membership", spy_membership)

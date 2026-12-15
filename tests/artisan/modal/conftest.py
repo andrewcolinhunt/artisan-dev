@@ -29,6 +29,10 @@ def _isolate_modal_credentials(
     monkeypatch.setenv("MODAL_CONFIG_PATH", str(tmp_path / "no-modal.toml"))
 
 
+from artisan.execution.environments.source import (
+    capture_environment_source,
+    read_environment_inputs,
+)
 from artisan.modal import transport, unit_worker
 from artisan.modal.bindings import (
     ImageEnvironment,
@@ -44,7 +48,6 @@ from artisan.orchestration.runner_api import (
     AssignmentAttempt,
     AssignmentReplyContext,
     Environment,
-    EnvironmentSource,
     LocalLauncherIdentity,
     PreparedCommandWitness,
     PreparedNativeEnvironment,
@@ -194,21 +197,12 @@ def prepared(tmp_path: Path) -> tuple[PreparedModalImage, Environment, Environme
         sorted(
             (
                 ImageEnvironment(
-                    source=EnvironmentSource.model_validate(
-                        {
-                            "manifest_name": "pixi.toml",
-                            "name": name,
-                            "files": [
-                                {
-                                    "path": path.name,
-                                    "sha256": hashlib.sha256(
-                                        path.read_bytes()
-                                    ).hexdigest(),
-                                }
-                                for path in (lock, manifest)
-                            ],
-                        }
-                    ),
+                    source=capture_environment_source(
+                        read_environment_inputs(
+                            Environment.from_pixi(manifest, name=name),
+                            platform="linux-64",
+                        )
+                    ).source,
                     is_worker=(name == "worker"),
                 )
                 for name in ("worker", "tool")

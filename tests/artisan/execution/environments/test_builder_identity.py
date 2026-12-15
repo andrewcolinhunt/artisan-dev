@@ -83,7 +83,7 @@ def test_container_lookup_rejects_changed_builder_without_builder_cache(
 ) -> None:
     selected_sif = sif.model_copy(update={"oci": local_oci})
     for kind, target in (("oci", local_oci), ("sif", selected_sif)):
-        binding = tmp_path / f"{kind}-v2/prepared/binding.json"
+        binding = tmp_path / f"{kind}-v3/prepared/binding.json"
         binding.parent.mkdir(parents=True)
         binding.write_text(target.model_dump_json())
         module = f"artisan.execution.environments.prepared_{kind}"
@@ -206,4 +206,4 @@ def test_oci_cache_key_includes_same_filename_wheel_bytes(
     assert second.native.wheels == changed.wheels
     assert reused == second
     assert builder.call_count == 2
-    assert len(tuple(tmp_path.glob("oci-v2/*/binding.json"))) == 2
+    assert len(tuple(tmp_path.glob("oci-v3/*/binding.json"))) == 2

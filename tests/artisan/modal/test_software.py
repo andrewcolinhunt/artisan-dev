@@ -79,9 +79,54 @@ def test_verification_measures_provider_before_trusted_local_science(
     assert selected.software_cacheable
     assert selected.application_modules == ()
     assert selected.compatibility == image.startup.worker.compatibility
-    altered = selected.function.model_copy(update={"timeout_seconds": 61})
+    # Operational placement knobs do not alter ModalSoftware.software_digest.
+    for change in (
+        {"timeout_seconds": 3600},
+        {"memory_mb": 65536},
+        {"milli_cpu": 8000},
+    ):
+        altered = selected.function.model_copy(update=change)
+        assert (
+            replace(selected, function=altered).software_digest
+            == selected.software_digest
+        )
+    # Opaque image_id and build-plumbing fields do not alter ModalSoftware.software_digest.
+    rebuilt_image = image.model_copy(
+        update={
+            "image_id": "im-rebuilt999",
+            "recipe_sha256": "b" * 64,
+            "startup": image.startup.model_copy(
+                update={
+                    "layout": image.startup.layout.model_copy(
+                        update={
+                            "pixi_sha256": "9" * 64,
+                            "worker_entrypoint_sha256": "8" * 64,
+                        }
+                    ),
+                    "launcher": replace(
+                        image.startup.launcher,
+                        pixi_sha256="9" * 64,
+                        system_env_sha256="7" * 64,
+                    ),
+                }
+            ),
+        }
+    )
+    rebuilt = ModalSoftware(
+        rebuilt_image,
+        replace(selected.local, launcher=rebuilt_image.startup.launcher),
+        selected.function.model_copy(update={"image_id": "im-rebuilt999"}),
+    )
+    assert rebuilt.software_digest == selected.software_digest
+    # Scientific GPU type/count changes DO alter ModalSoftware.software_digest.
+    gpu_fn = selected.function.model_copy(update={"gpu_count": 1, "gpu_type": "A10G"})
     assert (
-        replace(selected, function=altered).software_digest != selected.software_digest
+        replace(selected, function=gpu_fn).software_digest != selected.software_digest
+    )
+    gpu_h100 = selected.function.model_copy(update={"gpu_count": 1, "gpu_type": "H100"})
+    assert (
+        replace(selected, function=gpu_h100).software_digest
+        != replace(selected, function=gpu_fn).software_digest
     )
 
 
@@ -127,13 +172,6 @@ def test_software_rejects_foreign_image_launcher_or_unqualified_gpu(
                 worker=selected.local.worker.model_copy(
                     update={"workspace": Path("/unqualified/workspace")}
                 ),
-            ),
-        )
-    with pytest.raises(ValueError, match="qualified allocation profile"):
-        replace(
-            selected,
-            function=selected.function.model_copy(
-                update={"gpu_count": 1, "gpu_type": "A10G"}
             ),
         )
 
@@ -232,9 +270,10 @@ def test_software_accepts_in_process_and_remote_callbacks_and_rejects_mismatches
         contract=command_contract,
         app_name="sample-cb-" + "0" * 20,
         image_digest=image.digest,
+        base_image=image.base_image,
+        builder_version=image.builder_version,
         function=function,
         runtime=image.startup.runtime,
-        gpu=None,
         callee_software_digest=callee_digest,
         callee_payload=sealed,
     )
@@ -257,11 +296,24 @@ def test_software_accepts_in_process_and_remote_callbacks_and_rejects_mismatches
         function,
         remote_callees=(remote_callee,),
     )
-    changed_remote = remote_callee.model_copy(
+    # Operational timeout change on remote callee does NOT bust software_digest.
+    changed_timeout_remote = remote_callee.model_copy(
         update={"function": function.model_copy(update={"timeout_seconds": 120})}
     )
     assert (
-        replace(valid_remote, remote_callees=(changed_remote,)).software_digest
+        replace(valid_remote, remote_callees=(changed_timeout_remote,)).software_digest
+        == valid_remote.software_digest
+    )
+    # Scientific GPU change on remote callee DOES bust software_digest.
+    changed_gpu_remote = remote_callee.model_copy(
+        update={
+            "function": function.model_copy(
+                update={"gpu_count": 1, "gpu_type": "A100-80GB"}
+            )
+        }
+    )
+    assert (
+        replace(valid_remote, remote_callees=(changed_gpu_remote,)).software_digest
         != valid_remote.software_digest
     )
 

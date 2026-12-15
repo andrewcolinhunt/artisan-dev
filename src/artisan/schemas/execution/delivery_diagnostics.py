@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal, Self, cast
 
 from pydantic import (
     AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -81,6 +83,22 @@ class InvocationDiagnostic(_DiagnosticModel):
         return self
 
 
+class ExecutionResourcesObservation(BaseModel):
+    """Observed provider execution placement, excluded from scientific identity."""
+
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, revalidate_instances="always"
+    )
+
+    provider: Literal["modal"] = "modal"
+    milli_cpu: int = Field(gt=0, strict=True)
+    memory_mb: int = Field(gt=0, strict=True)
+    gpu_count: int = Field(ge=0, strict=True)
+    gpu_type: str
+    timeout_seconds: int = Field(gt=0, strict=True)
+    image_id: str = Field(pattern=r"^im-[A-Za-z0-9]+$")
+
+
 class DeliveryDiagnostics(_DiagnosticModel):
     """Bounded worker observations; only independent acceptance selects a result."""
 
@@ -98,6 +116,16 @@ class DeliveryDiagnostics(_DiagnosticModel):
     call_path: tuple[str, ...]
     error: str | None = Field(max_length=MAX_DIAGNOSTIC_MESSAGE)
     gpu_host: ObservedGPUHost | None = None
+    execution_resources: ExecutionResourcesObservation | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_diagnostics(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        payload = cast("dict[str, Any]", handler(self))
+        if self.execution_resources is None:
+            payload.pop("execution_resources", None)
+        return payload
 
     @field_validator("schema_version", mode="before")
     @classmethod

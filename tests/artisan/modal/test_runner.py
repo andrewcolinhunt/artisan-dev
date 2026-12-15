@@ -467,11 +467,11 @@ def test_prepare_reuses_completed_image_after_failed_deployment(
     application.deploy.side_effect = RuntimeError("failed deployment")
     with pytest.raises(RuntimeError, match="failed deployment"):
         selected.prepare(DataTransformer)
-    assert len(tuple(tmp_path.glob("modal/images-v3/*/binding.json"))) == 1
+    assert len(tuple(tmp_path.glob("modal/images-v4/*/binding.json"))) == 1
     assert build.call_args.kwargs["environment_name"] == "science-env"
     application.deploy.side_effect = None
     selected.prepare(DataTransformer)
-    assert len(tuple(tmp_path.glob("modal/images-v3/*/binding.json"))) == 1
+    assert len(tuple(tmp_path.glob("modal/images-v4/*/binding.json"))) == 1
     assert app_ctor.call_args.kwargs["tags"] == {
         "artisan_image_id": worker_image.image_id
     }
