@@ -219,7 +219,10 @@ logs, or artifacts. Modal mounts the whole volume read-only, so trusted tool
 code can see other files in it. Only the selected descriptors become
 dependencies and receive artifact accessors. Keep completed version directories
 unchanged.
-Modal pipelines backed by an Artisan store still require the usual shared S3-backed roots.
+Modal pipelines keep the Artisan store and managed files local on the
+controller and transfer per-unit frozen inputs and staged outputs over an
+ephemeral Modal volume; no S3-backed store roots or object-storage credentials
+are required.
 
 ## Inspect or replay a recorded run
 

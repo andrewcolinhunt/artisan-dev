@@ -15,11 +15,13 @@ Use the project's established execution environment; in an Artisan checkout,
 use `~/.pixi/bin/pixi run --locked`. An unrelated `artisan` executable found on
 the shell path may describe a different installation.
 
-Prefer supported local Python/CLI readers when that environment can access the
-selected store. Local means where the reader runs: an authorized local reader
-can also inspect an accessible S3 store. An explicitly selected remote
-connection remains the target, even if a local store has the same run ID.
-A failed read never authorizes switching stores or connections.
+Prefer supported local Python/CLI readers when that environment can access a
+local filesystem store (`require_local_storage()` rejects remote store URIs
+across the CLI, `ArtifactStore`, `ProvenanceStore`, and `PipelineConfig`). Use
+an explicitly configured remote MCP connection when targeting a store on a
+remote host. An explicitly selected remote connection remains the target, even
+if a local store has the same run ID. A failed read never authorizes switching
+stores or connections.
 
 ## Load the matching procedure
 

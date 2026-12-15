@@ -287,9 +287,10 @@ If you use a separate registration module, import that too.
 (load-the-type-in-every-process)=
 ## Load the type in every process
 
-Use an application module that imports your artifact definitions and operations.
-Pass that installed module to the pipeline. Use absolute local storage paths so
-workers can find the same store from their own working directories.
+Use an application root or schema module that imports your artifact type
+definitions without eagerly importing operation modules. Pass that installed
+module to the pipeline. Use absolute local storage paths so workers can find
+the same store from their own working directories.
 
 ```python
 from pathlib import Path
@@ -305,10 +306,13 @@ pipeline = PipelineManager.create(
 )
 ```
 
-This example module registers the type. If your operations live elsewhere,
-use a registration module that imports both. Pipeline startup and fresh workers
-load the declared modules. An import in the driver script alone does not
-configure a fresh worker.
+Pipeline startup and fresh workers load the modules declared in
+`application_modules` via `bootstrap_applications()`, registering artifact
+types while keeping startup lightweight. Expose your package's operations
+separately as plain-string module paths in `__artisan_operations__` for
+`artisan.registry.discover()` rather than importing them eagerly; see
+[Make the operation discoverable](writing-creator-operations.md#make-the-operation-discoverable).
+An import in the driver script alone does not configure a fresh worker.
 
 For standalone reads, bootstrap the module before opening the store:
 
