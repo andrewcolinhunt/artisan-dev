@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.schemas.execution.assignment import ContentDigest, SuccessfulDelivery
 
@@ -51,20 +51,11 @@ class StagedResultManifest(_SealModel):
     """Inventory and completion evidence for one staged worker delivery."""
 
     domain: Literal["artisan.retained-delivery"] = "artisan.retained-delivery"
-    schema_version: Literal[1] = 1
     completion: SuccessfulDelivery
     projection_digest: ContentDigest
     tables: tuple[RetainedTableFile, ...]
     carriers: tuple[ExternalCarrier, ...] = ()
     external_bindings: tuple[ExternalBinding, ...] = ()
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _strict_version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "Retained seal version must be an integer"
-            raise ValueError(msg)
-        return value
 
     @model_validator(mode="after")
     def _validate_inventory(self) -> StagedResultManifest:

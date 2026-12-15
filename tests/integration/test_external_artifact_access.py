@@ -43,7 +43,7 @@ from artisan.schemas.artifact.external_descriptor import (
 )
 from artisan.schemas.artifact.metric import MetricArtifact
 from artisan.schemas.enums import FailurePolicy, GroupByStrategy
-from artisan.schemas.execution.admission import AdmissionRecordWithAccess
+from artisan.schemas.execution.admission import AdmissionRecord
 from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.execution.batch_strategy import BatchStrategy
 from artisan.schemas.execution.external_access import ExternalAccessMount
@@ -391,7 +391,8 @@ def test_external_default_uses_existing_installation_as_an_ordinary_dependency(
         result = manager.run(definition)
         assert result.status is StepStatus.SUCCEEDED, result.error
         original = _sources(manager, result.step_run_id)[0]
-        assert isinstance(original.admission, AdmissionRecordWithAccess)
+        assert isinstance(original.admission, AdmissionRecord)
+        assert original.admission.access_digest is not None
         reader = RetainedReader(pipeline_store(manager))
         accepted = reader.read(original.plan.receipt)
         assert accepted.output("value")[0].artifact.values == {"value": 7}
@@ -483,7 +484,8 @@ def test_retained_batch_records_one_binding_for_repeated_external_artifact(
         reader = RetainedReader(pipeline_store(manager))
         counts = []
         for source in sources:
-            assert isinstance(source.admission, AdmissionRecordWithAccess)
+            assert isinstance(source.admission, AdmissionRecord)
+            assert source.admission.access_digest is not None
             with reader.capture_inputs(source.plan.receipt) as captured:
                 assert captured.external_access.bindings[0].prepared == prepared
                 assert len(captured.external_access.bindings) == 1
@@ -741,7 +743,8 @@ def test_spawned_native_worker_records_preset_inputs_without_materializing(
         measured = manager.run(selection.operation, inputs=selection.inputs)
         assert measured.status is StepStatus.SUCCEEDED, measured.error
         source = _sources(manager, measured.step_run_id)[0]
-        assert isinstance(source.admission, AdmissionRecordWithAccess)
+        assert isinstance(source.admission, AdmissionRecord)
+        assert source.admission.access_digest is not None
         assert source.admission.access_artifact_ids == (selection.weights.artifact_id,)
         result = RetainedReader(pipeline_store(manager)).read(source.plan.receipt)
         assert result.output("result")[0].artifact.values == {"value": 6.0}
@@ -796,8 +799,8 @@ def test_external_singleton_name_pairing_survives_cache_and_replay_chain(
         reader = RetainedReader(pipeline_store(manager))
         values = []
         for source in sources:
-            assert isinstance(source.admission, AdmissionRecordWithAccess)
-            assert source.admission.recipe.schema_version == 2
+            assert isinstance(source.admission, AdmissionRecord)
+            assert source.admission.access_digest is not None
             roles = source.admission.boundary.input_roles()
             assert len(roles["offset"]) == 1
             assert roles["offset"][0].index == 0
@@ -867,7 +870,8 @@ def test_external_singleton_name_pairing_survives_cache_and_replay_chain(
             pipeline_store(manager), diagnostic.execution_run_id
         )
         assert isinstance(selected, ScientificExecutionSource)
-        assert isinstance(selected.admission, AdmissionRecordWithAccess)
+        assert isinstance(selected.admission, AdmissionRecord)
+        assert selected.admission.access_digest is not None
         assert len(selected.admission.boundary.input_roles()["context"]) == 3
         assert selected.admission.attempt.replay_of_execution_run_id == previous
         with reader.capture_inputs(selected.plan.receipt) as captured:

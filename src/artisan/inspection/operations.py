@@ -36,7 +36,7 @@ def capability_payload(
     }
     if view == "summary":
         reject_cursor(cursor)
-        return ensure_fits({"projection_version": "2", "follow_up": None, **header})
+        return ensure_fits({"projection_version": "1", "follow_up": None, **header})
     keys = {
         "sources": ("kind", "module"),
         "errors": ("module", "error_type", "error_message"),
@@ -126,7 +126,7 @@ def operation_payload(
                 "tag_count": len(metadata["tags"]),
             }
         return ensure_fits(
-            {"projection_version": "2", "follow_up": None, **result},
+            {"projection_version": "1", "follow_up": None, **result},
             budget=budget,
             hint="Select section='summary', 'inputs', 'outputs', 'params', 'examples' or 'tags'; an oversized parameter schema requires source/Python inspection.",
         )

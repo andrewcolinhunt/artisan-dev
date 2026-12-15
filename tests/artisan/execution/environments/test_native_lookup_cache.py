@@ -139,9 +139,9 @@ def test_cold_lookup_prefilters_manifest_lock_and_deduplicates_membership(
     _source_dir, declaration, target = _create_package_source(tmp_path)
     cache_root = tmp_path / "cache"
 
-    # Seed 10 stale native-v3 directories with same name/platform but different lock/manifest.
+    # Seed 10 stale native directories with same name/platform but different lock/manifest.
     for index in range(10):
-        stale_ws = cache_root / "native-v3" / f"{index:064x}"
+        stale_ws = cache_root / "native" / f"{index:064x}"
         stale_ws.mkdir(parents=True)
         stale_source = target.source.model_copy(
             update={"selected_lock_sha256": f"{index:064x}"}
@@ -158,7 +158,7 @@ def test_cold_lookup_prefilters_manifest_lock_and_deduplicates_membership(
     # Seed 2 extra candidates that share manifest & pixi.lock hashes (different src/ files)
     # to test source_membership deduplication across matching candidates.
     for tag in ("0" * 63 + "a", "0" * 63 + "b"):
-        alt_ws = cache_root / "native-v3" / tag
+        alt_ws = cache_root / "native" / tag
         alt_ws.mkdir(parents=True)
         alt_source = target.source.model_copy(
             update={

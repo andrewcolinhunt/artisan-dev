@@ -719,7 +719,7 @@ def test_environment_source_rejects_file_placeholder_overlap_and_prefix_collisio
         )
 
 
-def test_empty_placeholders_omitted_and_preserves_all_v3_digests() -> None:
+def test_placeholders_serialize_uniformly_and_bind_all_digests() -> None:
     import hashlib
 
     from artisan.execution.local_profile import LocalLauncherIdentity
@@ -753,21 +753,21 @@ def test_empty_placeholders_omitted_and_preserves_all_v3_digests() -> None:
         selected_manifest_sha256="1" * 64,
         selected_lock_sha256="0" * 64,
     )
-    assert "placeholders" not in source.model_dump()
-    assert "placeholders" not in source.model_dump(mode="json")
-    assert "placeholders" not in source.model_dump_json()
+    assert source.model_dump()["placeholders"] == ()
+    assert source.model_dump(mode="json")["placeholders"] == []
+    assert '"placeholders":[]' in source.model_dump_json()
 
     source_json = {
-        "schema_version": 3,
         "manifest_name": "pixi.toml",
         "name": "default",
         "selected_manifest_sha256": "1" * 64,
         "selected_lock_sha256": "0" * 64,
         "files": [],
         "packages": [],
+        "placeholders": [],
     }
     assert EnvironmentSource.model_validate(source_json) == source
-    assert source.digest == domain_digest("artisan.environment-source-v3", source_json)
+    assert source.digest == domain_digest("artisan.environment-source", source_json)
 
     native = PreparedNativeEnvironment(
         source=source,
@@ -775,16 +775,14 @@ def test_empty_placeholders_omitted_and_preserves_all_v3_digests() -> None:
         workspace=Path("/opt/artisan/environment"),
         prefix=Path("/opt/artisan/environment/.pixi/envs/default"),
     )
-    assert "placeholders" not in native.model_dump_json()
     native_digest_payload = {
-        "schema_version": 2,
         "source": source_json,
         "platform": "linux-64",
         "pixi_version": "0.83.0",
         "wheels": [],
     }
     assert native.digest == domain_digest(
-        "artisan.prepared-native-v2", native_digest_payload
+        "artisan.prepared-native", native_digest_payload
     )
 
     docker_runtime = ContainerLauncherIdentity(
@@ -798,9 +796,7 @@ def test_empty_placeholders_omitted_and_preserves_all_v3_digests() -> None:
         pixi_sha256="6" * 64,
         build_runtime=docker_runtime,
     )
-    assert "placeholders" not in oci.model_dump_json()
     oci_payload = {
-        "schema_version": 2,
         "native": {
             **native_digest_payload,
             "compatibility": None,
@@ -812,9 +808,9 @@ def test_empty_placeholders_omitted_and_preserves_all_v3_digests() -> None:
         "pixi_sha256": "6" * 64,
         "build_runtime": docker_runtime.model_dump(mode="json"),
     }
-    assert oci.payload_digest == domain_digest("artisan.oci-payload-v2", oci_payload)
+    assert oci.payload_digest == domain_digest("artisan.oci-payload", oci_payload)
     assert oci.digest == domain_digest(
-        "artisan.prepared-oci-v2",
+        "artisan.prepared-oci",
         {**oci_payload, "image_id": "sha256:" + "3" * 64},
     )
 
@@ -835,15 +831,13 @@ def test_empty_placeholders_omitted_and_preserves_all_v3_digests() -> None:
         sha256="c" * 64,
         build_runtime=apptainer_runtime,
     )
-    assert "placeholders" not in sif.model_dump_json()
     sif_payload = {
-        "schema_version": 2,
         "oci": {**oci_payload, "image_id": "sha256:" + "3" * 64},
         "derivation": derivation.model_dump(mode="json"),
         "sha256": "c" * 64,
         "build_runtime": apptainer_runtime.model_dump(mode="json"),
     }
-    assert sif.digest == domain_digest("artisan.prepared-sif-v2", sif_payload)
+    assert sif.digest == domain_digest("artisan.prepared-sif", sif_payload)
 
     img_env = ImageEnvironment(source=source, is_worker=True)
     layout = ImageLayout(
@@ -877,8 +871,7 @@ def test_empty_placeholders_omitted_and_preserves_all_v3_digests() -> None:
         startup=startup,
     )
     modal_dump = modal_image.model_dump(mode="json")
-    assert "placeholders" not in json.dumps(modal_dump)
-    assert modal_image.digest == domain_digest("artisan.modal-image-v4", modal_dump)
+    assert modal_image.digest == domain_digest("artisan.modal-image", modal_dump)
 
     # Non-empty placeholders serialize, round-trip, and change every digest.
     with_placeholders = source.model_copy(

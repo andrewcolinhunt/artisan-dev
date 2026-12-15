@@ -1,4 +1,4 @@
-"""Composite default inputs are explicit captured constants in versioned recipes."""
+"""Composite default inputs are explicit captured constants in recipes."""
 
 from __future__ import annotations
 
@@ -26,7 +26,6 @@ from artisan.schemas.composites.plan import ExecutionRecipe
 
 def test_nested_defaults_capture_distinct_sites_in_recipe_order() -> None:
     plan = compile_definition(NestedDefaultPair)
-    assert plan.recipe.schema_version == 3
     assert [(item.call_path, item.role) for item in plan.constants] == [
         (("nested", "first"), "offset"),
         (("nested", "second"), "offset"),
@@ -104,7 +103,6 @@ def test_explicit_child_input_suppresses_default(explicit_empty: bool) -> None:
 
     plan = compile_definition(Wired)
     assert plan.constants == ()
-    assert plan.recipe.schema_version == 2
     assert all(item.constants is None for item in plan.recipe.calls[0].inputs)
 
 
@@ -122,7 +120,6 @@ def test_empty_declared_default_remains_captured_binding(
     plan = compile_definition(DefaultPair)
     assert plan.constants[0].artifacts == ()
     assert plan.recipe.calls[0].inputs[1].constants == ()
-    assert plan.recipe.schema_version == 3
 
 
 def test_invalid_child_call_does_not_leave_captured_defaults() -> None:
@@ -215,11 +212,11 @@ def test_captured_optional_omission_does_not_adopt_a_new_default(
     assert compile_definition(DefaultPair).recipe != original.recipe
 
 
-def test_constants_cannot_be_reinterpreted_as_older_recipe_or_wrong_type() -> None:
+def test_constants_reject_extra_fields_or_wrong_type() -> None:
     original = compile_definition(DefaultPair).recipe
     payload = original.model_dump(mode="json")
     payload["schema_version"] = 2
-    with pytest.raises(ValidationError, match="schema version 3"):
+    with pytest.raises(ValidationError, match="Extra inputs"):
         ExecutionRecipe.model_validate(payload)
     payload = original.model_dump(mode="json")
     payload["calls"][0]["inputs"][1]["constants"][0]["artifact_type"] = "csv"

@@ -65,7 +65,7 @@ class DistributionMetadata(_TransportModel):
     def digest(self) -> str:
         """Hash compatibility metadata independently of authored software inputs."""
         return hashlib.sha256(
-            b"artisan.distribution-metadata-v1\0"
+            b"artisan.distribution-metadata\0"
             + canonical_json_bytes(self.model_dump(mode="json"))
         ).hexdigest()
 
@@ -98,14 +98,5 @@ class WorkerTransportHeader(_TransportModel):
     """
 
     domain: Literal["artisan.worker-transport"] = "artisan.worker-transport"
-    schema_version: Literal[2] = 2
     compatibility: RuntimeCompatibility
     payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _strict_version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "Worker transport schema version must be an integer"
-            raise ValueError(msg)
-        return value

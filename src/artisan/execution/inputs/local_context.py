@@ -109,7 +109,6 @@ def capture_local_context(
             raise ValueError(msg)
         references.append(FrozenReferences(source=source, members=()))
     return FrozenBoundaryContext(
-        schema_version=2 if constants else 1,
         constants=constants,
         associations=associations,
         references=tuple(references),

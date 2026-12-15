@@ -67,7 +67,7 @@ def test_local_hostname_rule_on_non_python_files(tmp_path: Path) -> None:
     sample = tmp_path / "notes.md"
     lines = [
         "ok dotted module: artisan.execution.compute." + "local",
-        "ok hyphenated domain: artisan." + "local-software-v1",
+        "ok hyphenated domain: artisan." + "local-software",
         "ok local markdown file: CLAUDE." + "local.md",
         "bad mdns host: ssh " + "workstation." + "local",
         "bad hyphenated host: https://" + "ridge-mbp." + "local:8443/api",

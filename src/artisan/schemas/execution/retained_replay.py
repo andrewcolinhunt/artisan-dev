@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.schemas.execution.assignment import (
     ContentDigest,
@@ -18,14 +18,6 @@ class _ReplayModel(BaseModel):
         extra="forbid", frozen=True, revalidate_instances="always"
     )
 
-    @field_validator("schema_version", mode="before", check_fields=False)
-    @classmethod
-    def _strict_version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "Replay evidence version must be an integer"
-            raise ValueError(msg)
-        return value
-
 
 class RetainedReplayConfiguration(_ReplayModel):
     """Capture required runtime keys without persisting injected values.
@@ -37,7 +29,6 @@ class RetainedReplayConfiguration(_ReplayModel):
     domain: Literal["artisan.retained-replay-configuration"] = (
         "artisan.retained-replay-configuration"
     )
-    schema_version: Literal[1] = 1
     delivery: DeliveryIdentity
     admission_digest: ContentDigest
     seal_digest: ContentDigest | None
@@ -68,7 +59,6 @@ class RetainedReplayDiagnostic(_ReplayModel):
     domain: Literal["artisan.retained-replay-diagnostic"] = (
         "artisan.retained-replay-diagnostic"
     )
-    schema_version: Literal[1] = 1
     source_delivery: DeliveryIdentity
     source_admission_digest: ContentDigest
     source_seal_digest: ContentDigest | None
@@ -92,7 +82,6 @@ class RetainedReplayDiagnosticRecord(_ReplayModel):
     """Bind optional changed-code evidence to its own diagnostic result only."""
 
     domain: Literal["artisan.retained-replay-result"] = "artisan.retained-replay-result"
-    schema_version: Literal[1] = 1
     delivery: DeliveryIdentity
     seal_digest: ContentDigest | None
     diagnostic: RetainedReplayDiagnostic

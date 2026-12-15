@@ -29,7 +29,7 @@ def _parent_group_id(parents: set[tuple[str, str, str]]) -> str | None:
         return None
     return compute_content_digest(
         canonical_json_bytes(
-            {"domain": "lineage-parents-v1", "parents": sorted(parents)}
+            {"domain": "artisan.lineage-parents", "parents": sorted(parents)}
         )
     )
 

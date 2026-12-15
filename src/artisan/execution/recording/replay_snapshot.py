@@ -34,11 +34,7 @@ def operation_behavior(operation: OperationDefinition) -> dict[str, Any]:
         "inputs": {
             key: spec.model_dump(mode="json") for key, spec in operation.inputs.items()
         },
-        **(
-            {"shared_input_roles": list(operation.shared_input_roles)}
-            if operation.shared_input_roles
-            else {}
-        ),
+        "shared_input_roles": list(operation.shared_input_roles),
         "outputs": {
             key: spec.model_dump(mode="json") for key, spec in operation.outputs.items()
         },
@@ -51,7 +47,7 @@ def operation_behavior(operation: OperationDefinition) -> dict[str, Any]:
                 "per_artifact_dispatch",
             )
         },
-        "execute_as_tool": operation.run_function_as_command,
+        "run_function_as_command": operation.run_function_as_command,
     }
 
 

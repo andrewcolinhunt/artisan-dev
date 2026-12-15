@@ -62,7 +62,6 @@ def test_shared_input_and_optional_parents_survive_retained_cache_and_replay(
         reader = RetainedReader(pipeline_store(pipeline))
         for source in sources:
             assert isinstance(source, ScientificExecutionSource)
-            assert source.admission.recipe.schema_version == 2
             assert len(source.admission.boundary.input_roles()["offset"]) == 1
             accepted = reader.read(source.plan.receipt)
             for item in accepted.output("metrics"):

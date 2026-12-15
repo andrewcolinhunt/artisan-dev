@@ -299,10 +299,6 @@ def test_qualified_worker_executes_trusted_call_and_closed_header(
         WorkerTransportHeader.model_validate(
             {**call.header.model_dump(), "module": "unsafe"}
         )
-    with pytest.raises(ValueError, match="schema version must be an integer"):
-        WorkerTransportHeader.model_validate(
-            {**call.header.model_dump(), "schema_version": True}
-        )
 
 
 def test_runtime_requires_unique_serializer_and_framework_packages(

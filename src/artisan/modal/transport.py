@@ -5,9 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from artisan.modal.bindings import ModalFunctionProfile, ModalRuntimePayload
+from artisan.modal.bindings import ModalFunctionRuntime, ModalRuntimePayload
 from artisan.modal.gpu import capture_worker_gpu
 from artisan.modal.runtime import verify_modal_function, verify_modal_runtime
 from artisan.modal.worker import verify_worker_activation
@@ -31,21 +31,12 @@ class ModalCall(BaseModel):
     )
 
     domain: Literal["artisan.modal-call"] = "artisan.modal-call"
-    schema_version: Literal[1] = 1
-    function: ModalFunctionProfile
+    function: ModalFunctionRuntime
     runtime: ModalRuntimePayload
     header: WorkerTransportHeader
     payload: bytes = Field(min_length=1)
     reply_context: bytes = Field(min_length=1)
     preserve_working: bool = Field(default=False, strict=True)
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _version(cls, value: object) -> object:
-        if type(value) is not int:
-            message = "Modal call schema version must be an integer"
-            raise ValueError(message)
-        return value
 
     @model_validator(mode="after")
     def _exact_call(self) -> Self:

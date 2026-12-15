@@ -22,7 +22,7 @@ from artisan.schemas.execution.worker_transport import (
 )
 from artisan.utils.application_modules import validate_application_modules
 
-_ENVELOPE_PREFIX = b"artisan.worker-call.v1\0"
+_ENVELOPE_PREFIX = b"artisan.worker-call\0"
 _REAL_BOOTSTRAP_WORKER_APPLICATIONS = bootstrap_worker_applications
 
 

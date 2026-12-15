@@ -444,8 +444,6 @@ def test_activation_rejects_symlinks_tampering_and_same_tick_rewrites(
     # 2. Tamper vectors all fail closed with ValueError.
     base = json.loads(original_bytes)
     tampered_cases = [
-        {**base, "schema_version": 2},
-        {**base, "schema_version": True},
         {**base, "extra_field": "unexpected"},
         {**base, "env_sha256": "0" * 64},
         {**base, "target_digest": "0" * 64},

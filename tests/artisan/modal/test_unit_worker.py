@@ -385,10 +385,7 @@ def test_invoke_unit_downloads_sharded_carriers_and_external_access(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    from artisan.schemas.execution.admission import (
-        AdmissionRecordWithAccess,
-        ManagedArtifactBinding,
-    )
+    from artisan.schemas.execution.admission import ManagedArtifactBinding
 
     image, _, _ = prepared
     plan = compile_definition(DataGenerator, params={"count": 1})
@@ -398,7 +395,7 @@ def test_invoke_unit_downloads_sharded_carriers_and_external_access(
     carrier_digest = compute_content_digest(carrier_bytes)
     carrier = ManagedCarrier(digest=carrier_digest, size_bytes=len(carrier_bytes))
 
-    # Build a synthetic AdmissionRecordWithAccess (version 2)
+    # Build a synthetic AdmissionRecord with external access
     access = ExternalAccessRecord(
         attempt=attempt,
         provider="modal",
@@ -437,7 +434,7 @@ def test_invoke_unit_downloads_sharded_carriers_and_external_access(
         ),
     )
     access_bytes = canonical_json_bytes(access.model_dump(mode="json"))
-    record = AdmissionRecordWithAccess(
+    record = AdmissionRecord(
         attempt=attempt,
         step_number=0,
         recipe=plan.recipe,
@@ -749,10 +746,7 @@ def test_invoke_unit_detects_tampered_external_access_and_carrier_before_science
     from fsspec.implementations.local import LocalFileSystem
 
     from artisan.operations.examples.data_transformer import DataTransformer
-    from artisan.schemas.execution.admission import (
-        AdmissionRecordWithAccess,
-        ManagedArtifactBinding,
-    )
+    from artisan.schemas.execution.admission import ManagedArtifactBinding
     from artisan.schemas.provenance.projection import (
         BoundaryInputAttribution,
         ProjectedOccurrence,
@@ -828,8 +822,8 @@ def test_invoke_unit_detects_tampered_external_access_and_carrier_before_science
             ),
         )
         access_bytes = canonical_json_bytes(access.model_dump(mode="json"))
-        record = AdmissionRecordWithAccess(
-            **base_record.model_dump(exclude={"schema_version"}),
+        record = AdmissionRecord(
+            **base_record.model_dump(exclude={"access_digest", "access_artifact_ids"}),
             access_digest=access.digest,
             access_artifact_ids=("d" * 32,),
         )
@@ -998,16 +992,15 @@ def test_modal_unit_result_round_trip_and_strict_validation() -> None:
         with pytest.raises(ValidationError):
             ModalUnitResult(outcome=outcome, task_id=bad_task)
 
-    for bad_version in (True, "1", 2):
-        with pytest.raises(ValidationError):
-            ModalUnitResult.model_validate(
-                {
-                    "domain": "artisan.modal-unit-result",
-                    "schema_version": bad_version,
-                    "outcome": outcome.model_dump(),
-                    "task_id": None,
-                }
-            )
+    with pytest.raises(ValidationError, match="Extra inputs"):
+        ModalUnitResult.model_validate(
+            {
+                "domain": "artisan.modal-unit-result",
+                "schema_version": 1,
+                "outcome": outcome.model_dump(),
+                "task_id": None,
+            }
+        )
 
 
 @pytest.mark.usefixtures("unit_runtime")

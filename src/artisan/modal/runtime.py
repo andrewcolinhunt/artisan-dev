@@ -6,9 +6,7 @@ import re
 from pathlib import Path
 
 from artisan.modal.bindings import (
-    ModalFunctionProfile,
     ModalFunctionRuntime,
-    ModalFunctionRuntimeWithVolumes,
     ModalRuntimePayload,
 )
 from artisan.modal.volumes import ModalVolumeMount, validate_volume_mounts
@@ -50,7 +48,7 @@ def verify_modal_runtime(expected: ModalRuntimePayload) -> None:
         raise ValueError(message)
 
 
-def capture_modal_function() -> ModalFunctionProfile:
+def capture_modal_function() -> ModalFunctionRuntime:
     """Read the exact pinned SDK's assigned image/resources without trusting inputs.
 
     This narrow internal SDK accessor is qualified with version 1.4.1 at the
@@ -63,15 +61,6 @@ def capture_modal_function() -> ModalFunctionProfile:
         message = "Modal function identity requires an active SDK worker"
         raise ValueError(message)
     definition = manager.function_def
-    profile = ModalFunctionRuntime(
-        image_id=definition.image_id,
-        milli_cpu=definition.resources.milli_cpu,
-        memory_mb=definition.resources.memory_mb,
-        gpu_count=definition.resources.gpu_config.count,
-        gpu_type=definition.resources.gpu_config.gpu_type,
-        max_inputs=definition.max_concurrent_inputs or 1,
-        timeout_seconds=definition.timeout_secs,
-    )
     mounts = validate_volume_mounts(
         tuple(
             ModalVolumeMount(
@@ -83,13 +72,20 @@ def capture_modal_function() -> ModalFunctionProfile:
             for mount in definition.volume_mounts
         )
     )
-    if mounts:
-        return ModalFunctionRuntimeWithVolumes(**profile.model_dump(), volumes=mounts)
-    return profile
+    return ModalFunctionRuntime(
+        image_id=definition.image_id,
+        milli_cpu=definition.resources.milli_cpu,
+        memory_mb=definition.resources.memory_mb,
+        gpu_count=definition.resources.gpu_config.count,
+        gpu_type=definition.resources.gpu_config.gpu_type,
+        max_inputs=definition.max_concurrent_inputs or 1,
+        timeout_seconds=definition.timeout_secs,
+        volumes=mounts,
+    )
 
 
 def _format_function_mismatch(
-    expected: ModalFunctionProfile, actual: ModalFunctionProfile
+    expected: ModalFunctionRuntime, actual: ModalFunctionRuntime
 ) -> str:
     diffs: list[str] = []
     for field_name in _FUNCTION_SCALAR_FIELDS:
@@ -97,8 +93,8 @@ def _format_function_mismatch(
         actual_value = getattr(actual, field_name)
         if expected_value != actual_value:
             diffs.append(f"{field_name}({expected_value!r}->{actual_value!r})")
-    expected_mounts = expected.mount_inventory()
-    actual_mounts = actual.mount_inventory()
+    expected_mounts = expected.volumes
+    actual_mounts = actual.volumes
     if expected_mounts != actual_mounts:
         if len(expected_mounts) != len(actual_mounts):
             diffs.append(f"volumes({len(expected_mounts)}->{len(actual_mounts)})")
@@ -120,7 +116,7 @@ def _format_function_mismatch(
     return message
 
 
-def verify_modal_function(expected: ModalFunctionProfile) -> None:
+def verify_modal_function(expected: ModalFunctionRuntime) -> None:
     """Reject a different image, allocation, concurrency or volume mounts."""
     actual = capture_modal_function()
     if actual != expected:

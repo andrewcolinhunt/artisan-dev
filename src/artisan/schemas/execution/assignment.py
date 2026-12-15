@@ -29,8 +29,7 @@ class AssignmentIdentity(_AssignmentModel):
     def assignment_id(self) -> str:
         """Derive the unit owner without duplicating authoritative root fields."""
         return compute_content_digest(
-            b"artisan.assignment-v1\0"
-            + canonical_json_bytes(self.model_dump(mode="json"))
+            b"artisan.assignment\0" + canonical_json_bytes(self.model_dump(mode="json"))
         )
 
 

@@ -264,7 +264,7 @@ class DiskTable:
     def canonical_key(
         self, logical_commit_id: str, table_path: str | None = None
     ) -> str:
-        """Hash exactly the legacy canonical table wrapper and sorted row bytes."""
+        """Hash the canonical table wrapper and sorted row bytes."""
         with open(self._spool_path, "rb") as spool:
             rows = (_spooled_row(spool, self._rows[key]) for key in self.keys)
             return table_effect_digest(

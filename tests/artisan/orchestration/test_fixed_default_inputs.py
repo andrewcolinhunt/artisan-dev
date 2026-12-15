@@ -108,7 +108,7 @@ def test_constant_admission_rejects_missing_or_tampered_capture(
         boundary = boundary.model_copy(
             update={
                 "frozen_context": FrozenBoundaryContext(
-                    schema_version=2, constants=(changed, *constants[1:])
+                    constants=(changed, *constants[1:])
                 )
             }
         )
@@ -116,7 +116,7 @@ def test_constant_admission_rejects_missing_or_tampered_capture(
         boundary = boundary.model_copy(
             update={
                 "frozen_context": FrozenBoundaryContext(
-                    schema_version=2, constants=tuple(reversed(constants))
+                    constants=tuple(reversed(constants))
                 )
             }
         )

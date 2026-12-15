@@ -113,7 +113,7 @@ def diagnosis_payload(
         reject_cursor(cursor)
         return ensure_fits(
             {
-                "projection_version": "2",
+                "projection_version": "1",
                 "follow_up": None,
                 **header,
                 "suggested_actions": diagnosis["suggested_actions"],

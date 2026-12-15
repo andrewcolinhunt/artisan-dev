@@ -1,4 +1,4 @@
-"""Versioned recipes preserve explicit parent and shared input contracts."""
+"""Recipes preserve explicit parent and shared input contracts."""
 
 from __future__ import annotations
 
@@ -24,16 +24,16 @@ from artisan.schemas.execution.replay import ReplayOperation
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
 
 
-def test_legacy_recipe_and_behavior_keep_original_canonical_shape() -> None:
+def test_recipe_and_behavior_keep_canonical_shape() -> None:
     recipe = compile_definition(DataGenerator).recipe
     payload = recipe.model_dump(mode="json")
-    assert recipe.schema_version == 1
     assert set(payload["policy"]) == {
         "group_by",
         "independent_input_streams",
         "per_artifact_dispatch",
         "artifacts_per_unit",
         "max_artifacts_per_unit",
+        "shared_input_roles",
     }
     for output in payload["outputs"]:
         assert set(output) == {
@@ -42,17 +42,27 @@ def test_legacy_recipe_and_behavior_keep_original_canonical_shape() -> None:
             "required",
             "parent_kind",
             "parent_roles",
+            "optional_parent_roles",
         }
     canonical = canonical_json_bytes(payload)
     assert (
         ExecutionRecipe.model_validate_json(canonical).model_dump(mode="json")
         == payload
     )
-    assert recipe.digest == compute_content_digest(b"execution-recipe-v1\0" + canonical)
+    assert recipe.digest == compute_content_digest(
+        b"artisan.execution-recipe\0" + canonical
+    )
     behavior = operation_behavior(DataGenerator())
-    assert "shared_input_roles" not in behavior
+    assert behavior["shared_input_roles"] == []
     assert all(
-        set(spec) == {"artifact_type", "description", "required", "derives_from"}
+        set(spec)
+        == {
+            "artifact_type",
+            "description",
+            "required",
+            "derives_from",
+            "optional_parent_roles",
+        }
         for spec in behavior["outputs"].values()
     )
 
@@ -60,7 +70,6 @@ def test_legacy_recipe_and_behavior_keep_original_canonical_shape() -> None:
 @pytest.mark.parametrize("definition", [SharedOffset, NestedSharedOffset])
 def test_extended_recipe_json_and_registered_code_round_trip(definition: type) -> None:
     plan = compile_definition(definition)
-    assert plan.recipe.schema_version == 2
     assert (
         ExecutionRecipe.model_validate_json(plan.recipe.model_dump_json())
         == plan.recipe
@@ -69,10 +78,8 @@ def test_extended_recipe_json_and_registered_code_round_trip(definition: type) -
     assert plan.instantiate()
     payload = json.loads(plan.recipe.model_dump_json())
     payload["schema_version"] = 1
-    with pytest.raises(ValidationError, match="schema version 2"):
+    with pytest.raises(ValidationError, match="Extra inputs"):
         ExecutionRecipe.model_validate(payload)
-    if plan.calls:
-        assert [call.recipe.schema_version for call in plan.recipe.calls] == [1, 2]
 
 
 def test_root_overrides_preserve_declared_sharing() -> None:
@@ -147,24 +154,23 @@ def test_parent_policy_alone_changes_recipe_identity(
     assert changed.digest != original.digest
 
 
-def test_historical_v1_recipe_bytes_and_digest_remain_unchanged() -> None:
+def test_canonical_generator_recipe_bytes_and_digest() -> None:
     from pathlib import Path
 
     encoded = (
-        Path(__file__).resolve().parents[2] / "fixtures/recipes/generator-v1.json"
+        Path(__file__).resolve().parents[2] / "fixtures/recipes/generator.json"
     ).read_bytes()
     recipe = ExecutionRecipe.model_validate_json(encoded)
     assert canonical_json_bytes(recipe.model_dump(mode="json")) == encoded
-    assert recipe.digest == "043ed230f6f83f7082a628e525316b7b"
+    assert recipe.digest == "8ecfc9ea92cc9336e3147a971ab4bf0b"
     assert compile_captured_definition(DataGenerator, recipe).recipe == recipe
 
 
-def test_historical_operation_behavior_keeps_exact_bytes() -> None:
+def test_canonical_operation_behavior_keeps_exact_bytes() -> None:
     from pathlib import Path
 
     encoded = (
-        Path(__file__).resolve().parents[2]
-        / "fixtures/recipes/generator-behavior-v1.json"
+        Path(__file__).resolve().parents[2] / "fixtures/recipes/generator-behavior.json"
     ).read_bytes()
     recorded = ReplayOperation(
         identity=operation_identity(DataGenerator),
@@ -176,20 +182,28 @@ def test_historical_operation_behavior_keeps_exact_bytes() -> None:
     assert canonical_json_bytes(operation_behavior(DataGenerator())) == encoded
 
 
-def test_python_command_records_existing_replay_flag() -> None:
+def test_python_command_records_replay_flag() -> None:
     behavior = operation_behavior(CsvHead())
-    assert behavior["execute_as_tool"] is True
-    assert "run_function_as_command" not in behavior
+    assert behavior["run_function_as_command"] is True
+    assert "execute_as_tool" not in behavior
+    shared_behavior = operation_behavior(SharedOffset())
+    recorded = ReplayOperation(
+        identity=operation_identity(SharedOffset),
+        configuration={},
+        behavior=shared_behavior,
+        artisan_version="0.0.0",
+    )
+    assert recorded.behavior["shared_input_roles"] == ["offset"]
 
 
 @pytest.mark.parametrize(
     ("definition", "filename", "digest"),
     [
-        (SharedOffset, "shared-offset-v2.json", "7b699c4625a5328ea21101c7d913b674"),
+        (SharedOffset, "shared-offset.json", "b5375f950d8a51f700c18cb946bcf1da"),
         (
             NestedSharedOffset,
-            "nested-shared-offset-v2.json",
-            "13b9627ab24395071a0b95d26895a077",
+            "nested-shared-offset.json",
+            "f6abf034bed40914fccee3fab4f58cba",
         ),
     ],
 )
@@ -202,7 +216,6 @@ def test_shared_optional_recipe_keeps_published_canonical_identity(
         Path(__file__).resolve().parents[2] / "fixtures/recipes" / filename
     ).read_bytes()
     recipe = ExecutionRecipe.model_validate_json(encoded)
-    assert recipe.schema_version == 2
     assert canonical_json_bytes(recipe.model_dump(mode="json")) == encoded
     assert recipe.digest == digest
     assert compile_captured_definition(definition, recipe).recipe == recipe
@@ -385,7 +398,6 @@ def test_composite_independent_input_streams_and_shared_roles_contracts() -> Non
             ctx.output("metrics", step.output("metrics"))
 
     shared_plan = compile_definition(_SharedComposite)
-    assert shared_plan.recipe.schema_version == 2
     assert shared_plan.recipe.policy.shared_input_roles == ("offset",)
     assert (
         compile_captured_definition(_SharedComposite, shared_plan.recipe).recipe

@@ -115,10 +115,10 @@ def test_native_verification_rejects_different_completion_record(
         verify_native_environment(target)
 
 
-def test_native_completion_rejects_old_inventory_schema(
+def test_native_completion_rejects_unknown_fields(
     target: PreparedNativeEnvironment,
 ) -> None:
     data = target.model_dump(mode="json")
-    data.update(schema_version=1, files=[])
-    with pytest.raises(ValueError):
+    data["unexpected"] = True
+    with pytest.raises(ValueError, match="Extra inputs"):
         PreparedNativeEnvironment.model_validate(data)
