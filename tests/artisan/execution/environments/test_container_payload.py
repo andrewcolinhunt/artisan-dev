@@ -26,16 +26,14 @@ from artisan.schemas.execution.prepared_environment import (
 
 
 def _inputs(context: Path) -> ContainerBuildInputs:
-    contents = {"pixi.lock": b"locked packages", "pixi.toml": b"canonical declaration"}
+    raw = (("pixi.lock", b"locked packages"), ("pixi.toml", b"canonical declaration"))
     source = EnvironmentSource(
         manifest_name="pixi.toml",
         name="selected",
-        files=tuple(
-            EnvironmentFile(path=name, sha256=hashlib.sha256(data).hexdigest())
-            for name, data in contents.items()
-        ),
+        selected_manifest_sha256=hashlib.sha256(b"canonical declaration").hexdigest(),
+        selected_lock_sha256=hashlib.sha256(b"locked packages").hexdigest(),
     )
-    captured = CapturedEnvironment(source, tuple(contents.values()))
+    captured = CapturedEnvironment(source, (), raw)
     captured.write(context / "workspace")
     return ContainerBuildInputs(captured, (), (), None, "a" * 64)
 
@@ -55,8 +53,7 @@ def test_payload_installs_at_each_distinct_final_path_without_rewriting_source(
     with tarfile.open(tmp_path / "payload.tar.xz") as archive:
         members = {item.name: item for item in archive.getmembers() if item.isfile()}
         assert set(members) == {
-            location.lstrip("/") + "/" + item.path
-            for item in inputs.captured.source.files
+            location.lstrip("/") + "/" + name for name, _ in inputs.captured.raw_files
         } | {location.lstrip("/") + "/" + NATIVE_PENDING_FILENAME}
         stream = archive.extractfile(
             location.lstrip("/") + "/" + NATIVE_PENDING_FILENAME
@@ -71,15 +68,11 @@ def test_payload_installs_at_each_distinct_final_path_without_rewriting_source(
             location + "/" + NATIVE_PENDING_FILENAME,
             location + "/" + NATIVE_BINDING_FILENAME,
         )
-        for record, data in zip(
-            inputs.captured.source.files, inputs.captured.contents, strict=True
-        ):
-            stream = archive.extractfile(
-                members[location.lstrip("/") + "/" + record.path]
-            )
+        for name, data in inputs.captured.raw_files:
+            stream = archive.extractfile(members[location.lstrip("/") + "/" + name])
             assert stream is not None
             assert stream.read() == data
-            assert (tmp_path / "workspace" / record.path).read_bytes() == data
+            assert (tmp_path / "workspace" / name).read_bytes() == data
 
 
 @pytest.mark.parametrize(
@@ -147,10 +140,8 @@ def test_payload_uses_nondefault_builder_and_worker_paths_without_copying_prefix
     inputs = _inputs(tmp_path)
     builder_root = tmp_path / "builder-source"
     builder_root.mkdir()
-    for record, data in zip(
-        inputs.captured.source.files, inputs.captured.contents, strict=True
-    ):
-        (builder_root / record.path).write_bytes(data)
+    for name, data in inputs.captured.raw_files:
+        (builder_root / name).write_bytes(data)
     prefix = builder_root / ".pixi/envs/default"
     prefix.mkdir(parents=True)
     (prefix / "installed-only.txt").write_text("must not be copied")
@@ -171,18 +162,30 @@ def test_payload_uses_nondefault_builder_and_worker_paths_without_copying_prefix
         filename="fixture-1-py3-none-any.whl",
         sha256="d" * 64,
     )
+    (tmp_path / "workspace" / "fixture.py").write_bytes(b"fixture = 1\n")
     package = LocalPackageSource(
         root=".",
         name="fixture",
         version="1",
-        files=("pixi.toml",),
-        payloads=(SourcePayload(path="fixture.py", source="pixi.toml"),),
-        scan_roots=("pixi.toml",),
+        files=("fixture.py",),
+        payloads=(SourcePayload(path="fixture.py", source="fixture.py"),),
+        scan_roots=("fixture.py",),
         membership_sha256="e" * 64,
     )
     captured = CapturedEnvironment(
-        inputs.captured.source.model_copy(update={"packages": (package,)}),
-        inputs.captured.contents,
+        inputs.captured.source.model_copy(
+            update={
+                "files": (
+                    EnvironmentFile(
+                        path="fixture.py",
+                        sha256=hashlib.sha256(b"fixture = 1\n").hexdigest(),
+                    ),
+                ),
+                "packages": (package,),
+            }
+        ),
+        (b"fixture = 1\n",),
+        inputs.captured.raw_files,
     )
     commands = write_container_payload(
         replace(inputs, builder=builder, wheels=(wheel,), captured=captured),
@@ -199,14 +202,15 @@ def test_payload_uses_nondefault_builder_and_worker_paths_without_copying_prefix
     with tarfile.open(tmp_path / "payload.tar.xz") as archive:
         names = {item.name for item in archive.getmembers() if item.isfile()}
         assert names == {
-            f"opt/custom/{kind}/{record.path}"
+            f"opt/custom/{kind}/{name}"
             for kind in ("worker", "builder")
-            for record in inputs.captured.source.files
-        } | {"opt/custom/worker/" + NATIVE_PENDING_FILENAME}
-        for record, data in zip(
-            inputs.captured.source.files, inputs.captured.contents, strict=True
-        ):
-            stream = archive.extractfile(f"opt/custom/builder/{record.path}")
+            for name, _ in inputs.captured.raw_files
+        } | {
+            "opt/custom/worker/fixture.py",
+            "opt/custom/worker/" + NATIVE_PENDING_FILENAME,
+        }
+        for name, data in inputs.captured.raw_files:
+            stream = archive.extractfile(f"opt/custom/builder/{name}")
             assert stream is not None
             assert stream.read() == data
 
@@ -236,18 +240,16 @@ def test_payload_rejects_noncanonical_or_overlapping_builder_path(
 def test_payload_archives_unselected_wheel_placeholders_as_zero_byte_files(
     tmp_path: Path,
 ) -> None:
-    contents = {"pixi.lock": b"locked packages", "pixi.toml": b"canonical declaration"}
+    raw = (("pixi.lock", b"locked packages"), ("pixi.toml", b"canonical declaration"))
     placeholder_rel = "wheels/unselected-1.0-py3-none-any.whl"
     source = EnvironmentSource(
         manifest_name="pixi.toml",
         name="selected",
-        files=tuple(
-            EnvironmentFile(path=name, sha256=hashlib.sha256(data).hexdigest())
-            for name, data in contents.items()
-        ),
+        selected_manifest_sha256=hashlib.sha256(b"canonical declaration").hexdigest(),
+        selected_lock_sha256=hashlib.sha256(b"locked packages").hexdigest(),
         placeholders=(placeholder_rel,),
     )
-    captured = CapturedEnvironment(source, tuple(contents.values()))
+    captured = CapturedEnvironment(source, (), raw)
     captured.write(tmp_path / "workspace")
     inputs = ContainerBuildInputs(captured, (), (), None, "a" * 64)
     location = "/opt/artisan/environment"
@@ -337,9 +339,11 @@ def test_worker_deps_excludes_local_code_and_keeps_deps_identical_across_code_ed
         ctx: Path, py_body: bytes, wheel_body: bytes
     ) -> ContainerBuildInputs:
         ctx.mkdir()
+        raw = (
+            ("pixi.lock", b"locked packages"),
+            ("pyproject.toml", b"[project]\nname='pkg'\n"),
+        )
         contents = {
-            "pixi.lock": b"locked packages",
-            "pyproject.toml": b"[project]\nname='pkg'\n",
             "src/pkg/__init__.py": py_body,
             "sub/pyproject.toml": b"[project]\nname='sub'\n",
             "sub/mod.py": py_body,
@@ -349,7 +353,7 @@ def test_worker_deps_excludes_local_code_and_keeps_deps_identical_across_code_ed
                 root=".",
                 name="pkg",
                 version="1.0",
-                files=("pyproject.toml", "src/pkg/__init__.py"),
+                files=("src/pkg/__init__.py",),
                 payloads=(
                     SourcePayload(path="pkg/__init__.py", source="src/pkg/__init__.py"),
                 ),
@@ -369,6 +373,8 @@ def test_worker_deps_excludes_local_code_and_keeps_deps_identical_across_code_ed
         source = EnvironmentSource(
             manifest_name="pyproject.toml",
             name="default",
+            selected_manifest_sha256="1" * 64,
+            selected_lock_sha256="2" * 64,
             files=tuple(
                 EnvironmentFile(path=name, sha256=hashlib.sha256(data).hexdigest())
                 for name, data in sorted(contents.items())
@@ -376,7 +382,7 @@ def test_worker_deps_excludes_local_code_and_keeps_deps_identical_across_code_ed
             packages=packages,
         )
         captured = CapturedEnvironment(
-            source, tuple(contents[record.path] for record in source.files)
+            source, tuple(contents[record.path] for record in source.files), raw
         )
         captured.write(ctx / "workspace")
         wheel_dir = ctx / "workspace" / ".artisan-wheels"

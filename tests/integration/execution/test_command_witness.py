@@ -74,7 +74,11 @@ def test_changed_build_profile_requires_new_explicit_preparation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manifest = tmp_path / "pixi.toml"
-    manifest.write_bytes(BUILD_MANIFEST.read_bytes() + b"\n# Changed build source\n")
+    manifest.write_text(
+        BUILD_MANIFEST.read_text().replace(
+            'gcc_linux-64 = "==14.3.0"', 'gcc_linux-64 = "==14.2.0"'
+        )
+    )
     shutil.copyfile(BUILD_MANIFEST.with_name("pixi.lock"), tmp_path / "pixi.lock")
     monkeypatch.setattr(
         "artisan.execution.environments.command_witness.BUILD_MANIFEST", manifest
@@ -95,7 +99,7 @@ def test_prepared_helper_does_not_need_build_environment_at_runtime(
     prepared: tuple[Path, PreparedCommandWitness], tmp_path: Path
 ) -> None:
     root, target = prepared
-    builders = root / "native-v2"
+    builders = root / "native-v3"
     hidden = root / "unavailable-builders"
     builders.rename(hidden)
     try:

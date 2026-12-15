@@ -16,7 +16,6 @@ from artisan.schemas.execution.gpu import (
     NativeGPUAllocation,
 )
 from artisan.schemas.execution.prepared_environment import (
-    EnvironmentFile,
     EnvironmentSource,
     PreparedNativeEnvironment,
 )
@@ -57,10 +56,8 @@ def profile(request: pytest.FixtureRequest, tmp_path: Path) -> LocalWorkerProfil
             source=EnvironmentSource(
                 manifest_name="pixi.toml",
                 name="worker",
-                files=tuple(
-                    EnvironmentFile(path=name, sha256="b" * 64)
-                    for name in ("pixi.lock", "pixi.toml")
-                ),
+                selected_manifest_sha256="b" * 64,
+                selected_lock_sha256="b" * 64,
             ),
             platform="linux-64",
             compatibility=compatibility,

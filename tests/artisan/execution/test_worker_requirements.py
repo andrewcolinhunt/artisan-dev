@@ -435,7 +435,7 @@ def test_controller_editable_mapping_uses_already_resolved_source(
         root=".",
         name="coverage-editable",
         version="1.0",
-        files=("coverage_editable/__init__.py", "pyproject.toml"),
+        files=("coverage_editable/__init__.py",),
         payloads=(
             SourcePayload(
                 path="coverage_editable/__init__.py",

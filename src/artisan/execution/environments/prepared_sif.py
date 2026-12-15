@@ -52,7 +52,7 @@ def prepare_sif_environment(
             }
         )
     ).hexdigest()
-    directory = cache_root.resolve() / "sif-v2" / key
+    directory = cache_root.resolve() / "sif-v3" / key
     binding = directory / "binding.json"
     if binding.exists():
         target = PreparedSIFEnvironment.model_validate_json(binding.read_bytes())
@@ -118,7 +118,7 @@ def lookup_sif_environment(
     apptainer: ApptainerRuntime,
 ) -> PreparedSIFEnvironment:
     """Find an exact derived SIF without conversion or image provisioning."""
-    for binding in sorted(cache_root.glob("sif-v2/*/binding.json")):
+    for binding in sorted(cache_root.glob("sif-v3/*/binding.json")):
         target = PreparedSIFEnvironment.model_validate_json(binding.read_bytes())
         if target.oci.digest == oci.digest:
             verify_sif_environment(target, apptainer=apptainer)
@@ -136,7 +136,7 @@ def lookup_sif_source_environment(
     """Resolve a source-bound SIF on a node that need not have Docker installed."""
     inputs = read_environment_inputs(declaration, platform=native_platform())
     matches = []
-    for binding in sorted(cache_root.glob("sif-v2/*/binding.json")):
+    for binding in sorted(cache_root.glob("sif-v3/*/binding.json")):
         target = PreparedSIFEnvironment.model_validate_json(binding.read_bytes())
         source = target.oci.native.source
         if (

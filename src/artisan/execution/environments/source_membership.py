@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import os
 import stat
@@ -15,6 +16,7 @@ from artisan.execution.environments.source import (
     source_entry,
 )
 from artisan.schemas.execution.prepared_environment import (
+    DEFAULT_LICENSE_PATTERNS,
     NATIVE_BINDING_FILENAME,
     NATIVE_WHEEL_DIRECTORY,
     EnvironmentSource,
@@ -33,7 +35,7 @@ _EXCLUDED_TOP_LEVEL = frozenset(
     }
 )
 
-MembershipCache = dict[tuple[Path, tuple[str, ...]], str | ValueError]
+MembershipCache = dict[tuple[Path, tuple[str, ...], tuple[str, ...]], str | ValueError]
 
 
 def source_matches(
@@ -68,14 +70,20 @@ def _current_source(
     *,
     _membership_cache: MembershipCache | None = None,
 ) -> EnvironmentSource:
-    def _membership(root: Path, scan_roots: tuple[str, ...]) -> str:
+    def _membership(
+        root: Path, scan_roots: tuple[str, ...], license_patterns: tuple[str, ...]
+    ) -> str:
         if _membership_cache is None:
-            return source_membership(root, scan_roots)
-        key = (root, scan_roots)
+            return source_membership(
+                root, scan_roots, license_patterns=license_patterns
+            )
+        key = (root, scan_roots, license_patterns)
         cached = _membership_cache.get(key)
         if cached is None:
             try:
-                cached = source_membership(root, scan_roots)
+                cached = source_membership(
+                    root, scan_roots, license_patterns=license_patterns
+                )
             except ValueError as error:
                 _membership_cache[key] = error
                 raise
@@ -88,7 +96,9 @@ def _current_source(
         package.model_copy(
             update={
                 "membership_sha256": _membership(
-                    package_root(inputs, package.root), package.scan_roots
+                    package_root(inputs, package.root),
+                    package.scan_roots,
+                    package.license_patterns,
                 )
             }
         )
@@ -106,28 +116,44 @@ def package_root(inputs: EnvironmentInputs, name: str) -> Path:
     return root
 
 
-def source_membership(root: Path, scan_roots: tuple[str, ...]) -> str:
-    """Hash bounded names and types while leaving excluded file contents unread.
+def source_membership(
+    root: Path,
+    scan_roots: tuple[str, ...],
+    *,
+    license_patterns: tuple[str, ...] = DEFAULT_LICENSE_PATTERNS,
+) -> str:
+    """Hash bounded package-relevant names and types without scanning unrelated roots.
 
-    Preparation uses Hatch's actual selection. Unchanged selector metadata,
-    selected bytes and this inventory permit pure lookup without reevaluating
-    its patterns. Adding an excluded file causes a conservative miss. Interpreter
-    cache directories are ignored and cannot be packaged by this source profile.
+    Tracks ``pyproject.toml``, root entries matching ``license_patterns`` (without
+    reading file contents), every path recursively beneath ``scan_roots``, and
+    ``.gitignore`` / ``.hgignore`` (including parent-directory ignore checks).
+    Unrelated files or directories at the package root do not affect this hash.
     """
     entries: dict[str, str] = {}
-    with os.scandir(root) as scan:
-        for member in scan:
-            if member.name in _EXCLUDED_TOP_LEVEL:
-                continue
-            if member.is_symlink():
-                kind = "symlink"
-            elif member.is_dir(follow_symlinks=False):
-                kind = "directory"
-            elif member.is_file(follow_symlinks=False):
-                kind = "file"
-            else:
-                kind = "other"
-            entries[member.name] = kind
+    pyproject = root / "pyproject.toml"
+    if pyproject.exists() or pyproject.is_symlink():
+        _record_lstat(entries, "pyproject.toml", pyproject)
+    else:
+        entries["pyproject.toml"] = "missing"
+    if license_patterns:
+        with os.scandir(root) as scan:
+            for member in scan:
+                if member.name in _EXCLUDED_TOP_LEVEL:
+                    continue
+                if not any(
+                    fnmatch.fnmatchcase(member.name, pattern)
+                    for pattern in license_patterns
+                ):
+                    continue
+                if member.is_symlink():
+                    kind = "symlink"
+                elif member.is_dir(follow_symlinks=False):
+                    kind = "directory"
+                elif member.is_file(follow_symlinks=False):
+                    kind = "file"
+                else:
+                    kind = "other"
+                entries[member.name] = kind
     for name in scan_roots:
         entry = source_entry(root, name)
         if not isinstance(entry, Path):

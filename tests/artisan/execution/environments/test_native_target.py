@@ -16,7 +16,6 @@ from artisan.execution.environments.native_target import (
 )
 from artisan.schemas.execution.prepared_environment import (
     NATIVE_BINDING_FILENAME,
-    EnvironmentFile,
     EnvironmentSource,
     PreparedNativeEnvironment,
 )
@@ -26,12 +25,8 @@ from artisan.schemas.execution.prepared_environment import (
 def target(tmp_path: Path) -> PreparedNativeEnvironment:
     workspace = tmp_path / "prepared"
     workspace.mkdir()
-    files = []
-    for name, content in (("pixi.toml", b"source"), ("pixi.lock", b"lock")):
-        (workspace / name).write_bytes(content)
-        files.append(
-            EnvironmentFile(path=name, sha256=hashlib.sha256(content).hexdigest())
-        )
+    (workspace / "pixi.toml").write_bytes(b"source")
+    (workspace / "pixi.lock").write_bytes(b"lock")
     prefix = workspace / ".pixi/envs/default"
     (prefix / "bin").mkdir(parents=True)
     executable = prefix / "bin/tool"
@@ -42,7 +37,8 @@ def target(tmp_path: Path) -> PreparedNativeEnvironment:
         source=EnvironmentSource(
             manifest_name="pixi.toml",
             name="default",
-            files=tuple(sorted(files, key=lambda item: item.path)),
+            selected_manifest_sha256=hashlib.sha256(b"source").hexdigest(),
+            selected_lock_sha256=hashlib.sha256(b"lock").hexdigest(),
         ),
         platform="linux-64",
         workspace=workspace,

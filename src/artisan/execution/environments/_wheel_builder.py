@@ -62,6 +62,10 @@ def capture_build_source(
             package_root(inputs, package.root),
             package,
             builder_python=native_executable(builder, "python"),
+            exclude_root_manifest=(
+                package.root == "."
+                and inputs.declaration.manifest.name == "pyproject.toml"
+            ),
         )
         for package in inputs.packages
     )
@@ -77,7 +81,7 @@ def prepare_wheel_builder(
     """Prepare or reuse the pinned, separately installed Hatch backend."""
     manifest_bytes = _builder_manifest(selected_platform)
     profile = hashlib.sha256(manifest_bytes).hexdigest()
-    workspace = cache_root / "builders-v2" / profile
+    workspace = cache_root / "builders-v3" / profile
     with preparation_lock(workspace):
         if (workspace / NATIVE_BINDING_FILENAME).exists():
             if (workspace / "pixi.toml").read_bytes() != manifest_bytes:
@@ -149,15 +153,23 @@ def build_wheels(
         selected = {
             str(Path(selection.source.root) / name) for name in selection.source.files
         }
-        source_digest = hashlib.sha256(
-            canonical_json_bytes(
-                [
-                    item.model_dump(mode="json")
-                    for item in build_source.captured.source.files
-                    if item.path in selected
-                ]
-            )
-        ).hexdigest()
+        digest_files = [
+            item.model_dump(mode="json")
+            for item in build_source.captured.source.files
+            if item.path in selected
+        ]
+        digest_input: object = (
+            {
+                "selected_manifest_sha256": (
+                    build_source.captured.source.selected_manifest_sha256
+                ),
+                "files": digest_files,
+            }
+            if selection.source.root == "."
+            and build_source.captured.source.manifest_name == "pyproject.toml"
+            else digest_files
+        )
+        source_digest = hashlib.sha256(canonical_json_bytes(digest_input)).hexdigest()
         records.append(
             DerivedWheel(
                 name=selection.locked.name,

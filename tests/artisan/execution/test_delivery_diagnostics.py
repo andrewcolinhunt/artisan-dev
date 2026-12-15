@@ -668,7 +668,6 @@ def test_execute_assignment_records_and_persists_observed_gpu_host(
     from artisan.execution.local_profile import LocalLauncherIdentity
     from artisan.schemas.execution.gpu import NativeGPUAllocation, ObservedGPUHost
     from artisan.schemas.execution.prepared_environment import (
-        EnvironmentFile,
         EnvironmentSource,
         PreparedNativeEnvironment,
     )
@@ -713,10 +712,8 @@ def test_execute_assignment_records_and_persists_observed_gpu_host(
         source=EnvironmentSource(
             manifest_name="pixi.toml",
             name="default",
-            files=(
-                EnvironmentFile(path="pixi.lock", sha256="0" * 64),
-                EnvironmentFile(path="pixi.toml", sha256="0" * 64),
-            ),
+            selected_manifest_sha256="0" * 64,
+            selected_lock_sha256="0" * 64,
         ),
         platform="linux-64",
         compatibility=RuntimeCompatibility(
@@ -1045,3 +1042,50 @@ def test_interrupted_command_retains_prior_stdout_and_stderr_in_closed_diagnosti
     assert output is not None
     assert "before-cancel-out" in output
     assert "before-cancel-err" in output
+
+
+def test_delivery_diagnostics_omits_none_execution_resources_and_round_trips() -> None:
+    from artisan.schemas.execution.delivery_diagnostics import (
+        DeliveryDiagnostics,
+        ExecutionResourcesObservation,
+    )
+    from artisan.utils.hashing import canonical_json_bytes
+
+    delivery = DeliveryIdentity.new(_assignment().attempt)
+    recorder = recording.DeliveryRecorder(sensitive_values=())
+    recorder.cleanup = "closed"
+    without_resources = recorder.finish(
+        delivery,
+        started=time.perf_counter(),
+        failure=RuntimeError("boom"),
+    )
+    dumped = without_resources.model_dump(mode="json")
+    assert "execution_resources" not in dumped
+    encoded = canonical_json_bytes(dumped)
+    restored = DeliveryDiagnostics.model_validate_json(encoded)
+    assert canonical_json_bytes(restored.model_dump(mode="json")) == encoded
+
+    resources = ExecutionResourcesObservation(
+        provider="modal",
+        milli_cpu=2000,
+        memory_mb=8192,
+        gpu_count=1,
+        gpu_type="A100-80GB",
+        timeout_seconds=1800,
+        image_id="im-Abc123",
+    )
+    recorder_with = recording.DeliveryRecorder(
+        sensitive_values=(), execution_resources=resources
+    )
+    recorder_with.cleanup = "closed"
+    with_resources = recorder_with.finish(
+        delivery,
+        started=time.perf_counter(),
+        failure=RuntimeError("boom"),
+    )
+    dumped_with = with_resources.model_dump(mode="json")
+    assert dumped_with["execution_resources"]["gpu_type"] == "A100-80GB"
+    encoded_with = canonical_json_bytes(dumped_with)
+    restored_with = DeliveryDiagnostics.model_validate_json(encoded_with)
+    assert restored_with.execution_resources == resources
+    assert canonical_json_bytes(restored_with.model_dump(mode="json")) == encoded_with

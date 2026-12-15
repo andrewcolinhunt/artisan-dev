@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -66,8 +67,16 @@ def test_lookup_rejects_changed_or_uncovered_requirements(
     names = ("cloudpickle",)
     base = BASE_IMAGE
     if change in {"manifest", "lock"}:
-        path = tmp_path / ("pixi.toml" if change == "manifest" else "pixi.lock")
-        path.write_text(path.read_text() + "\n")
+        if change == "manifest":
+            path = tmp_path / "pixi.toml"
+            path.write_text(path.read_text() + '\n[dependencies]\npython = "3.12.*"\n')
+        else:
+            path = tmp_path / "pixi.lock"
+            doc = json.loads(path.read_text())
+            doc["environments"]["worker"]["channels"] = [
+                {"url": "https://example.test/c"}
+            ]
+            path.write_text(json.dumps(doc))
     elif change == "tool":
         tool = Environment.from_pixi(tmp_path / "pixi.toml", name="other")
     elif change == "package":
@@ -191,7 +200,7 @@ def test_old_binding_namespace_requires_explicit_preparation(
     prepared: tuple[PreparedModalImage, Environment, Environment], tmp_path: Path
 ) -> None:
     image, worker, tool = prepared
-    for legacy_dir in ("modal/images", "modal/images-v2"):
+    for legacy_dir in ("modal/images", "modal/images-v2", "modal/images-v3"):
         old = tmp_path / legacy_dir / "old/binding.json"
         old.parent.mkdir(parents=True)
         old.write_text(image.model_dump_json())
@@ -199,6 +208,7 @@ def test_old_binding_namespace_requires_explicit_preparation(
         lookup_image(worker, (tool,), package_names=(), cache_root=tmp_path)
     assert (tmp_path / "modal/images/old/binding.json").is_file()
     assert (tmp_path / "modal/images-v2/old/binding.json").is_file()
+    assert (tmp_path / "modal/images-v3/old/binding.json").is_file()
 
 
 def test_exact_target_set_matching_disambiguates_worker_and_tool_images(
@@ -233,20 +243,15 @@ def test_exact_target_set_matching_disambiguates_worker_and_tool_images(
     (other_dir / "pixi.lock").write_text(
         (tmp_path / "pixi.lock").read_text().replace("tool", "tool_b")
     )
-    tool_b = Environment.from_pixi(other_dir / "pixi.toml", name="tool_b")
-    source_b = EnvironmentSource.model_validate(
-        {
-            "name": "tool_b",
-            "manifest_name": "pixi.toml",
-            "files": [
-                {
-                    "path": path.name,
-                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                }
-                for path in (other_dir / "pixi.lock", other_dir / "pixi.toml")
-            ],
-        }
+    from artisan.execution.environments.source import (
+        capture_environment_source,
+        read_environment_inputs,
     )
+
+    tool_b = Environment.from_pixi(other_dir / "pixi.toml", name="tool_b")
+    source_b = capture_environment_source(
+        read_environment_inputs(tool_b, platform="linux-64")
+    ).source
     env_b = ImageEnvironment(source=source_b, wheels=())
     envs_b = tuple(sorted((worker_env, env_b), key=lambda e: e.source.digest))
     layout_b = image_tool_a.startup.layout.model_copy(update={"environments": envs_b})
@@ -308,14 +313,15 @@ def _image_with_builder(
     source = EnvironmentSource.model_validate(
         {
             **image.startup.worker.source.model_dump(),
+            "files": [{"path": "example.py", "sha256": "a" * 64}],
             "packages": [
                 {
                     "root": ".",
                     "name": "example",
                     "version": "1.0",
-                    "files": ["pixi.toml"],
-                    "payloads": [{"path": "example.py", "source": "pixi.toml"}],
-                    "scan_roots": ["pixi.toml"],
+                    "files": ["example.py"],
+                    "payloads": [{"path": "example.py", "source": "example.py"}],
+                    "scan_roots": ["example.py"],
                     "membership_sha256": "a" * 64,
                 }
             ],

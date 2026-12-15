@@ -21,6 +21,7 @@ from artisan.execution.environments.source import (
 )
 from artisan.execution.environments.source_membership import source_membership
 from artisan.schemas.execution.prepared_environment import (
+    DEFAULT_LICENSE_PATTERNS,
     LocalPackageSource,
     SourcePayload,
 )
@@ -72,10 +73,19 @@ def validate_source_profile(root: Path, locked: LocalPackageInput) -> dict[str, 
     ):
         msg = "Local project version differs from the canonical lock"
         raise ValueError(msg)
-    license_patterns = project.get("license-files", [])
-    if not isinstance(license_patterns, list) or any(
-        not isinstance(pattern, str) or "/" in pattern or "\\" in pattern
-        for pattern in license_patterns
+    license_field = project.get("license")
+    if isinstance(license_field, dict) and "file" in license_field:
+        _unsupported("file-backed project.license metadata")
+    license_patterns = project.get("license-files")
+    if license_patterns is not None and (
+        not isinstance(license_patterns, list)
+        or any(
+            not isinstance(pattern, str)
+            or not pattern
+            or "/" in pattern
+            or "\\" in pattern
+            for pattern in license_patterns
+        )
     ):
         _unsupported("license discovery outside the package root")
     hatch = document.get("tool", {}).get("hatch", {})
@@ -108,7 +118,11 @@ def validate_source_profile(root: Path, locked: LocalPackageInput) -> dict[str, 
 
 
 def select_local_package(
-    root: Path, locked: LocalPackageInput, *, builder_python: Path
+    root: Path,
+    locked: LocalPackageInput,
+    *,
+    builder_python: Path,
+    exclude_root_manifest: bool = False,
 ) -> LocalPackageSelection:
     """Ask the qualified backend for actual membership without building a wheel."""
     document = validate_source_profile(root, locked)
@@ -122,7 +136,15 @@ def select_local_package(
             }
         )
     )
-    membership = source_membership(root, scan_roots)
+    raw_license_patterns = document["project"].get("license-files")
+    effective_license_patterns = (
+        tuple(sorted(set(raw_license_patterns)))
+        if raw_license_patterns is not None
+        else DEFAULT_LICENSE_PATTERNS
+    )
+    membership = source_membership(
+        root, scan_roots, license_patterns=effective_license_patterns
+    )
     result = backend_command(builder_python, "select", root)
     selected: dict[str, str] = {}
     for record in result["files"]:
@@ -136,7 +158,9 @@ def select_local_package(
             _unsupported("overlapping wheel payload destinations")
         source_entry(root, source)
         selected[target] = source
-    files = {"pyproject.toml", *selected.values()}
+    files = set(selected.values())
+    if not exclude_root_manifest:
+        files.add("pyproject.toml")
     files.update(relative_path(value) for value in result["license_files"])
     readme = document["project"].get("readme")
     if isinstance(readme, str):
@@ -163,6 +187,7 @@ def select_local_package(
                 for target, source in sorted(selected.items())
             ),
             scan_roots=scan_roots,
+            license_patterns=effective_license_patterns,
             membership_sha256=membership,
         ),
     )

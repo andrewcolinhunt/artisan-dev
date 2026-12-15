@@ -97,10 +97,14 @@ images, or deploying functions, and never rewrites it:
   `"B200+"`, and fallback lists conflict with Artisan's single-architecture GPU
   contract.
 - **`"H100"` vs. `"H100!"`:** Modal may opportunistically upgrade `"H100"`
-  containers to H200. Because Artisan verifies the live `nvidia-smi` hardware
-  class on each worker against the step's GPU qualification probe, an
-  opportunistic upgrade between qualification and execution fails with a GPU
-  profile mismatch. Use `"H100!"` when strict H100 placement is required.
+  containers to H200. Artisan caches GPU steps by their canonical `gpu_type`
+  and `gpus` count without launching a live GPU probe during resolution, and
+  verifies the observed `nvidia-smi` hardware class and CUDA driver libraries
+  inside the worker before unpickling. Requesting `"H100"` accepts both H100
+  and opportunistic H200 hosts; specify `"H100!"` when strict H100-only
+  placement is required. Changing operational knobs such as `cpus`,
+  `memory_gb`, or `time_limit` preserves the scientific cache key while
+  recording the observed placement in `_artisan/diagnostics/`.
 
 ## Submit through the same pipeline API
 

@@ -1019,11 +1019,7 @@ def modal_owner_observations(owner: WorkerOwner) -> tuple[CallObservation, ...]:
     Raises:
         TypeError: If the owner is not a Modal worker owner.
     """
-    from artisan.modal.gpu_owner import GPUProbeOwner
-
     if isinstance(owner, (ModalUnitOwner, ModalGroupOwner)):
         return owner.observations
-    if isinstance(owner, GPUProbeOwner):
-        return ()
     msg = "Expected a Modal worker owner"
     raise TypeError(msg)

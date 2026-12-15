@@ -12,7 +12,6 @@ from artisan.modal.gpu import capture_worker_gpu
 from artisan.modal.runtime import verify_modal_function, verify_modal_runtime
 from artisan.modal.worker import verify_worker_activation
 from artisan.orchestration.runner_api import (
-    GPUCompatibilityProfile,
     InertCallControl,
     InertCallResult,
     InertWorkerCall,
@@ -35,7 +34,6 @@ class ModalCall(BaseModel):
     schema_version: Literal[1] = 1
     function: ModalFunctionProfile
     runtime: ModalRuntimePayload
-    gpu: GPUCompatibilityProfile | None = None
     header: WorkerTransportHeader
     payload: bytes = Field(min_length=1)
     reply_context: bytes = Field(min_length=1)
@@ -52,11 +50,6 @@ class ModalCall(BaseModel):
     @model_validator(mode="after")
     def _exact_call(self) -> Self:
         self.inert()
-        if bool(self.function.gpu_count) != (self.gpu is not None) or (
-            self.gpu is not None and self.gpu.device_count != self.function.gpu_count
-        ):
-            message = "Modal call GPU profile differs from its assigned resources"
-            raise ValueError(message)
         return self
 
     def inert(self) -> InertWorkerCall:
@@ -65,14 +58,17 @@ class ModalCall(BaseModel):
 
 
 def execute_call(request: ModalCall, control: InertCallControl) -> InertCallResult:
-    """Verify actual activation/platform before each core-owned live entry."""
+    """Verify actual activation/platform and GPU hardware before live unpickling."""
     request.inert()
     verify_worker_activation()
     verify_modal_runtime(request.runtime)
     verify_modal_function(request.function)
-    if request.gpu is not None:
+    if request.function.gpu_count > 0:
         verify_runtime_compatibility(request.header.compatibility)
-        capture_worker_gpu(request.function.gpu_count, request.gpu)
+        capture_worker_gpu(
+            request.function.gpu_count,
+            expected_gpu_type=request.function.gpu_type,
+        )
     return execute_inert_call(
         request.inert(),
         working_root=WORKING_ROOT,

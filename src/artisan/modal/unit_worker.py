@@ -12,7 +12,6 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    TypeAdapter,
     field_validator,
     model_validator,
 )
@@ -20,7 +19,7 @@ from pydantic import (
 from artisan.modal import transport
 from artisan.modal.callbacks import modal_callback_transfer_scope
 from artisan.modal.diagnostics import redacted_message
-from artisan.modal.gpu import GPUProbe, GPUProfileMismatchError, probe_gpu
+from artisan.modal.gpu import GPUProfileMismatchError
 from artisan.modal.runtime import try_capture_modal_task_id
 from artisan.modal.transport import ModalCall, execute_call
 from artisan.orchestration.runner_api import (
@@ -87,9 +86,6 @@ class ModalUnitResult(BaseModel):
             msg = "Modal unit result schema version must be an integer"
             raise ValueError(msg)
         return value
-
-
-_REQUEST: TypeAdapter[ModalUnitCall | GPUProbe] = TypeAdapter(ModalUnitCall | GPUProbe)
 
 
 def _open_transfer_volume(volume_id: str) -> Any:
@@ -228,13 +224,13 @@ def _closed_infrastructure_outcome(
 
 
 def invoke_unit(encoded: bytes) -> bytes:
-    """Execute one Modal assignment unit or GPU probe under an exclusive container lease.
+    """Execute one Modal assignment unit under an exclusive container lease.
 
     If execution ends without confirmed cleanup, the process lease stays locked and
     container-local scratch is retained so a warm container is never reused after an
     unresolved call.
     """
-    request = _REQUEST.validate_json(encoded)
+    request = ModalUnitCall.model_validate_json(encoded)
     if not _lease.acquire(blocking=False):
         msg = "Modal worker already has an active or unresolved unit"
         raise CommandOwnershipError(msg)
@@ -242,11 +238,6 @@ def invoke_unit(encoded: bytes) -> bytes:
     unit_root: Path | None = None
     preserve_working = False
     try:
-        if isinstance(request, GPUProbe):
-            reply = probe_gpu(request)
-            closed = True
-            return reply.model_dump_json().encode()
-
         preserve_working = request.call.preserve_working
         reply_context = AssignmentReplyContext.model_validate_json(
             request.call.reply_context
