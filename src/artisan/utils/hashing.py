@@ -148,7 +148,7 @@ def compute_execution_spec_id(
     params: dict[str, Any] | None = None,
     config_overrides: dict[str, Any] | None = None,
 ) -> str:
-    """Compute a v3 execution cache ID from concrete ordered inputs.
+    """Compute an execution cache ID from concrete ordered inputs.
 
     The spec_id uniquely identifies an execution based on:
     - operation_name: The operation's name attribute
@@ -169,7 +169,7 @@ def compute_execution_spec_id(
         32-character xxh3_128 hex string.
     """
     payload = {
-        "domain": "execution-spec-v3",
+        "domain": "artisan.execution-spec",
         "operation": operation_name,
         "params": params or {},
         "config": config_overrides or {},
@@ -185,7 +185,7 @@ def compute_step_spec_id(
     inputs: dict[str, list[CacheInputIdentity]],
     config_overrides: dict[str, Any] | None = None,
 ) -> str:
-    """Compute a v3 step cache ID from concrete ordered inputs.
+    """Compute a step cache ID from concrete ordered inputs.
 
     Args:
         operation_name: The operation's name attribute.
@@ -199,7 +199,7 @@ def compute_step_spec_id(
         32-character xxh3_128 hex string.
     """
     payload = {
-        "domain": "step-spec-v3",
+        "domain": "artisan.step-spec",
         "operation": operation_name,
         "step_number": step_number,
         "params": params or {},

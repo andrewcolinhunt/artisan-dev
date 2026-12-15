@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.execution.assignment import AssignmentAttempt, ContentDigest
@@ -45,11 +44,10 @@ class AdmissionReference(_AdmissionModel):
     record_digest: ContentDigest
 
 
-class _AdmissionRecord(_AdmissionModel):
+class AdmissionRecord(_AdmissionModel):
     """Required recipe and exact input evidence persisted before dispatch."""
 
     domain: Literal["artisan.assignment-admission"] = "artisan.assignment-admission"
-    schema_version: int
     attempt: AssignmentAttempt
     step_number: int = Field(ge=0, strict=True)
     recipe: ExecutionRecipe
@@ -57,14 +55,8 @@ class _AdmissionRecord(_AdmissionModel):
     tables: tuple[RetainedTableFile, ...]
     carriers: tuple[ManagedCarrier, ...] = ()
     external_bindings: tuple[ManagedArtifactBinding, ...] = ()
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _strict_version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "Admission version must be an integer"
-            raise ValueError(msg)
-        return value
+    access_digest: ContentDigest | None = None
+    access_artifact_ids: tuple[ContentDigest, ...] = ()
 
     @model_validator(mode="after")
     def _validate_evidence(self) -> Self:
@@ -97,48 +89,16 @@ class _AdmissionRecord(_AdmissionModel):
         if {item.carrier_digest for item in self.external_bindings} != set(digests):
             msg = "Admission carrier membership contains missing or orphaned files"
             raise ValueError(msg)
-        return self
-
-
-class AdmissionRecord(_AdmissionRecord):
-    """Canonical version-one admission for managed or embedded artifacts."""
-
-    schema_version: Literal[1] = 1
-
-
-class AdmissionRecordWithAccess(_AdmissionRecord):
-    """Admission that authenticates an external access record and its membership."""
-
-    schema_version: Literal[2] = 2
-    access_digest: ContentDigest
-    access_artifact_ids: tuple[ContentDigest, ...] = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def _validate_access_membership(self) -> Self:
-        if list(self.access_artifact_ids) != sorted(set(self.access_artifact_ids)):
-            msg = "Admitted external artifact IDs must be unique and sorted"
+        if (self.access_digest is not None) != bool(self.access_artifact_ids):
+            msg = "External access digest and artifact IDs must be declared together"
             raise ValueError(msg)
-        if set(self.access_artifact_ids) & {
-            binding.artifact_id for binding in self.external_bindings
-        }:
-            msg = "An artifact cannot have both managed and external access bindings"
-            raise ValueError(msg)
+        if self.access_artifact_ids:
+            if list(self.access_artifact_ids) != sorted(set(self.access_artifact_ids)):
+                msg = "Admitted external artifact IDs must be unique and sorted"
+                raise ValueError(msg)
+            if set(self.access_artifact_ids) & set(artifacts):
+                msg = (
+                    "An artifact cannot have both managed and external access bindings"
+                )
+                raise ValueError(msg)
         return self
-
-
-type AnyAdmissionRecord = AdmissionRecord | AdmissionRecordWithAccess
-
-
-def parse_admission_record(encoded: bytes) -> AnyAdmissionRecord:
-    """Decode an explicit version without changing historical canonical fields."""
-    data = json.loads(encoded)
-    version = data.get("schema_version") if isinstance(data, dict) else None
-    if type(version) is not int:
-        msg = "Admission requires an explicit integer schema version"
-        raise ValueError(msg)
-    if version == 1:
-        return AdmissionRecord.model_validate(data)
-    if version == 2:
-        return AdmissionRecordWithAccess.model_validate(data)
-    msg = f"Unsupported admission schema version: {version}"
-    raise ValueError(msg)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.execution.admission import AdmissionReference
@@ -27,20 +27,11 @@ class StepAdmission(BaseModel):
     )
 
     domain: Literal["artisan.step-admission"] = "artisan.step-admission"
-    schema_version: Literal[1] = 1
     step_run_id: ContentDigest
     step_number: int = Field(ge=0, strict=True)
     recipe: ExecutionRecipe
     software_digest: SoftwareDigest | None
     assignments: tuple[AdmissionReference, ...]
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _strict_version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "Step admission version must be an integer"
-            raise ValueError(msg)
-        return value
 
     @model_validator(mode="after")
     def _validate_membership(self) -> StepAdmission:
@@ -73,6 +64,6 @@ class StepAdmission(BaseModel):
     def digest(self) -> str:
         """Bind finite membership and all controller-frozen assignment digests."""
         return compute_content_digest(
-            b"artisan.step-admission-v1\0"
+            b"artisan.step-admission\0"
             + canonical_json_bytes(self.model_dump(mode="json"))
         )

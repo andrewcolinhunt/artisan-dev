@@ -17,7 +17,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.execution.environments.native_target import (
     NATIVE_ACTIVATION_FILENAME,
@@ -76,7 +76,6 @@ class NativeActivation(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: Literal[1] = 1
     activation_mode: Literal["static", "dynamic_pixi_run"]
     env: dict[str, str] = Field(default_factory=dict, strict=True)
     env_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
@@ -84,14 +83,6 @@ class NativeActivation(BaseModel):
     workspace: Path
     prefix: Path
     pixi_version: Literal["0.83.0"]
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _strict_schema_version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "Native activation schema_version must be an integer"
-            raise ValueError(msg)
-        return value
 
     @model_validator(mode="after")
     def _validate_record(self) -> NativeActivation:

@@ -24,9 +24,9 @@ from artisan.schemas.artifact.external_descriptor import (
 from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.execution.admission import (
     AdmissionRecord,
-    AdmissionRecordWithAccess,
     AdmissionReference,
-    parse_admission_record,
+    ManagedArtifactBinding,
+    ManagedCarrier,
 )
 from artisan.schemas.execution.assignment import AssignmentAttempt, AssignmentIdentity
 from artisan.schemas.execution.external_access import (
@@ -143,7 +143,7 @@ def test_external_admission_retains_descriptor_without_payload_access(
         record = read_admission_record(
             reference, delta_root=case.root, fs=LocalFileSystem()
         )
-        assert isinstance(record, AdmissionRecordWithAccess)
+        assert isinstance(record, AdmissionRecord)
         assert record.access_digest == access.digest
         with capture_admission(
             reference,
@@ -151,7 +151,8 @@ def test_external_admission_retains_descriptor_without_payload_access(
             files_root=case.files_root,
             fs=LocalFileSystem(),
         ) as captured:
-            assert isinstance(captured.record, AdmissionRecordWithAccess)
+            assert isinstance(captured.record, AdmissionRecord)
+            assert captured.record.access_digest == access.digest
             assert captured.record == record
             assert captured.external_access == access
             assert captured.record.carriers == captured.record.external_bindings == ()
@@ -241,30 +242,50 @@ def test_external_admission_capture_rejects_changed_access_evidence(
         pass
 
 
-def test_external_admission_rejects_reference_inputs_in_version_one(
+def test_external_admission_rejects_reference_inputs_without_access_evidence(
     tmp_path: Path,
 ) -> None:
     case = _case(tmp_path)
     reference = _publish(case, case.access)
     path = Path(admission_directory(case.root, case.attempt)) / "admission.json"
     data = json.loads(path.read_bytes())
-    data.pop("access_digest")
-    data.pop("access_artifact_ids")
-    data["schema_version"] = 1
+    data["access_digest"] = None
+    data["access_artifact_ids"] = []
     encoded = canonical_json_bytes(data)
     path.write_bytes(encoded)
     reference = reference.model_copy(
         update={"record_digest": compute_content_digest(encoded)}
     )
-    with pytest.raises(StoreIntegrityError, match="versioned access"):
+    with pytest.raises(StoreIntegrityError, match="external access"):
         read_admission_record(reference, delta_root=case.root, fs=LocalFileSystem())
 
 
-def test_admission_version_one_canonical_fields_are_unchanged(tmp_path: Path) -> None:
+def test_admission_canonical_fields_round_trip(tmp_path: Path) -> None:
     case = _case(tmp_path)
     fields = {
         "domain": "artisan.assignment-admission",
-        "schema_version": 1,
+        "attempt": case.attempt.model_dump(mode="json"),
+        "step_number": 1,
+        "recipe": case.recipe.model_dump(mode="json"),
+        "boundary": case.boundary.model_dump(mode="json"),
+        "tables": [],
+        "carriers": [],
+        "external_bindings": [],
+        "access_digest": None,
+        "access_artifact_ids": [],
+    }
+    encoded = canonical_json_bytes(fields)
+    parsed = AdmissionRecord.model_validate_json(encoded)
+    assert type(parsed) is AdmissionRecord
+    assert canonical_json_bytes(parsed.model_dump(mode="json")) == encoded
+
+
+def test_admission_record_rejects_partial_extra_or_overlapping_access_fields(
+    tmp_path: Path,
+) -> None:
+    case = _case(tmp_path)
+    base = {
+        "domain": "artisan.assignment-admission",
         "attempt": case.attempt.model_dump(mode="json"),
         "step_number": 1,
         "recipe": case.recipe.model_dump(mode="json"),
@@ -273,18 +294,32 @@ def test_admission_version_one_canonical_fields_are_unchanged(tmp_path: Path) ->
         "carriers": [],
         "external_bindings": [],
     }
-    encoded = canonical_json_bytes(fields)
-    parsed = parse_admission_record(encoded)
-    assert type(parsed) is AdmissionRecord
-    assert canonical_json_bytes(parsed.model_dump(mode="json")) == encoded
-
-
-@pytest.mark.parametrize("version", [True, 1.0, "1", 0, 3, None])
-def test_admission_record_rejects_noninteger_or_unknown_versions(
-    version: object,
-) -> None:
-    with pytest.raises(ValueError, match="version"):
-        parse_admission_record(json.dumps({"schema_version": version}).encode())
+    with pytest.raises(ValueError, match="Extra inputs"):
+        AdmissionRecord.model_validate({**base, "schema_version": 1})
+    with pytest.raises(ValueError, match="declared together"):
+        AdmissionRecord.model_validate({**base, "access_digest": "a" * 32})
+    with pytest.raises(ValueError, match="declared together"):
+        AdmissionRecord.model_validate({**base, "access_artifact_ids": ["a" * 32]})
+    with pytest.raises(ValueError, match="unique and sorted"):
+        AdmissionRecord.model_validate(
+            {
+                **base,
+                "access_digest": "a" * 32,
+                "access_artifact_ids": ["b" * 32, "a" * 32],
+            }
+        )
+    carrier = ManagedCarrier(digest="c" * 32, size_bytes=1)
+    binding = ManagedArtifactBinding(artifact_id="a" * 32, carrier_digest="c" * 32)
+    with pytest.raises(ValueError, match="both managed and external"):
+        AdmissionRecord.model_validate(
+            {
+                **base,
+                "carriers": [carrier.model_dump(mode="json")],
+                "external_bindings": [binding.model_dump(mode="json")],
+                "access_digest": "d" * 32,
+                "access_artifact_ids": ["a" * 32],
+            }
+        )
 
 
 def test_external_access_mounts_preserve_exact_provider_scope(tmp_path: Path) -> None:

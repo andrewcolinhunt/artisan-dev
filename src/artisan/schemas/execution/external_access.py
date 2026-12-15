@@ -75,19 +75,10 @@ class ExternalAccessRecord(_ExternalAccessModel):
     domain: Literal["artisan.external-artifact-access"] = (
         "artisan.external-artifact-access"
     )
-    schema_version: Literal[1] = 1
     attempt: AssignmentAttempt
     provider: Literal["local", "modal"]
     bindings: tuple[ExternalAccessBinding, ...] = Field(min_length=1)
     mounts: tuple[ExternalAccessMount, ...] = ()
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "External access version must be an integer"
-            raise ValueError(msg)
-        return value
 
     @model_validator(mode="after")
     def _validate_inventory(self) -> Self:

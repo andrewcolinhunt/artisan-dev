@@ -6,7 +6,7 @@ from functools import cached_property
 from types import MappingProxyType
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
@@ -88,13 +88,12 @@ class RetainedPlannedTable(_PlanModel):
 class RetainedCommitPlan(_PlanModel):
     """One immutable retained result plan; the journal still grants winner authority.
 
-    Legacy plans retain their existing wire representation. This separate domain
-    binds mixed original origins and managed-file publications without changing
-    which evidence qualifies a delivery for acceptance or recovery.
+    This domain binds mixed original origins and managed-file publications
+    without changing which evidence qualifies a delivery for acceptance or
+    recovery.
     """
 
     domain: Literal["artisan.retained-commit"] = "artisan.retained-commit"
-    schema_version: Literal[1] = 1
     receipt: SealedDelivery
     decision_sequence: int = Field(ge=0, strict=True)
     admission: AdmissionReference
@@ -102,14 +101,6 @@ class RetainedCommitPlan(_PlanModel):
     tables: tuple[RetainedPlannedTable, ...]
     carriers: tuple[ManagedCarrier, ...]
     plan_digest: ContentDigest
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _strict_version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "Retained plan version must be an integer"
-            raise ValueError(msg)
-        return value
 
     @model_validator(mode="after")
     def _validate_plan(self) -> RetainedCommitPlan:
@@ -184,5 +175,5 @@ def retained_table_paths() -> tuple[str, ...]:
 def retained_plan_digest(payload: dict[str, Any]) -> str:
     """Bind all normalized plan fields except the digest itself."""
     return compute_content_digest(
-        b"artisan.retained-commit-v1\0" + canonical_json_bytes(payload)
+        b"artisan.retained-commit\0" + canonical_json_bytes(payload)
     )

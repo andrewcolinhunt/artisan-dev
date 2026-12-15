@@ -48,6 +48,6 @@ class CuratorDefinitionContract(BaseModel):
     def digest(self) -> str:
         """Bind configuration independently of store/step or software ownership."""
         return compute_content_digest(
-            b"artisan.curator-definition-v1\0"
+            b"artisan.curator-definition\0"
             + canonical_json_bytes(self.model_dump(mode="json"))
         )

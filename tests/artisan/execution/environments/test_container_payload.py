@@ -60,7 +60,7 @@ def test_payload_installs_at_each_distinct_final_path_without_rewriting_source(
         )
         assert stream is not None
         completion = json.loads(stream.read())
-        assert completion["schema_version"] == 2
+        assert "schema_version" not in completion
         assert "files" not in completion
         assert completion["prefix"] == location + "/.pixi/envs/selected"
         assert publish == (

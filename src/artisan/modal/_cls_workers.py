@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import modal
 
-from artisan.modal.bindings import ModalFunctionProfile
+from artisan.modal.bindings import ModalFunctionRuntime
 from artisan.modal.callbacks import invoke_callback
 from artisan.modal.unit_worker import invoke_unit
 
@@ -41,7 +41,7 @@ def bind_worker_cls(
     app_name: str,
     cls_name: str,
     method_name: str,
-    profile: ModalFunctionProfile,
+    profile: ModalFunctionRuntime,
     *,
     environment_name: str | None = None,
     max_containers: int | None = None,
@@ -70,7 +70,7 @@ def bind_worker_cls(
     }
     if profile.gpu_count > 0:
         options["gpu"] = f"{profile.gpu_type}:{profile.gpu_count}"
-    mounts = profile.mount_inventory()
+    mounts = profile.volumes
     if mounts:
         options["volumes"] = {
             str(mount.mount_path): modal.Volume.from_id(mount.volume_id).read_only()

@@ -92,14 +92,6 @@ class _InspectionModel(BaseModel):
         extra="forbid", frozen=True, revalidate_instances="always"
     )
 
-    @field_validator("schema_version", mode="before", check_fields=False)
-    @classmethod
-    def _strict_version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "Inspection version must be an integer"
-            raise ValueError(msg)
-        return value
-
 
 class InspectedResult(_InspectionModel):
     """Protected original provenance assertions, without import or claim authority."""
@@ -212,6 +204,14 @@ class RetainedInspectionManifest(_InspectionModel):
     carriers: tuple[ManagedCarrier, ...]
     external_bindings: tuple[ManagedArtifactBinding, ...]
     inspection_digest: ContentDigest
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _strict_version(cls, value: object) -> object:
+        if type(value) is not int:
+            msg = "Inspection version must be an integer"
+            raise ValueError(msg)
+        return value
 
     @model_validator(mode="after")
     def _validate_inventory(self) -> RetainedInspectionManifest:
@@ -947,5 +947,5 @@ def _destination(reader: RetainedReader, destination: Path) -> Path:
 
 def _inspection_digest(payload: dict[str, object]) -> str:
     return compute_content_digest(
-        b"artisan.retained-inspection-v1\0" + canonical_json_bytes(payload)
+        b"artisan.retained-inspection\0" + canonical_json_bytes(payload)
     )

@@ -64,7 +64,7 @@ class FollowUp(Projection):
 class Response(Projection):
     """Transport contract version, distinct from a registry schema version."""
 
-    projection_version: Literal["2"] = "2"
+    projection_version: Literal["1"] = "1"
     follow_up: FollowUp | None = None
 
 

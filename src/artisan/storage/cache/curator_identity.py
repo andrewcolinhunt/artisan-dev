@@ -50,7 +50,7 @@ def curator_cache_key(admission: CuratorAdmission) -> str | None:
         "output_types": json.loads(admission.record.output_types_json),
     }
     return compute_content_digest(
-        b"artisan.curator-cache-v1\0" + canonical_json_bytes(descriptor)
+        b"artisan.curator-cache\0" + canonical_json_bytes(descriptor)
     )
 
 

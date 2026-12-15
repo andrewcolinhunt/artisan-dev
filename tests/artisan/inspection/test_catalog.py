@@ -37,7 +37,7 @@ def test_fixed_catalogue_context_and_separate_local_export():
     result = list_inspections()
     assert {item.name for item in result.inspections} == _NAMES
     assert len(result.inspections) == 12
-    assert result.projection_version == "2"
+    assert result.projection_version == "1"
     assert all(item.read_only for item in result.inspections)
     assert {item.name for item in result.inspections if not item.requires_store} == {
         "capabilities",

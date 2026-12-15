@@ -99,7 +99,7 @@ def test_prepared_helper_does_not_need_build_environment_at_runtime(
     prepared: tuple[Path, PreparedCommandWitness], tmp_path: Path
 ) -> None:
     root, target = prepared
-    builders = root / "native-v3"
+    builders = root / "native"
     hidden = root / "unavailable-builders"
     builders.rename(hidden)
     try:

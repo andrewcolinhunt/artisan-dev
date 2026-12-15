@@ -148,7 +148,7 @@ def test_cursor_detects_changed_rows_header_coverage_and_omissions(change):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"version": 1},
+        {"version": 2},
         {"version": True},
         {"offset": 0},
         {"offset": -1},

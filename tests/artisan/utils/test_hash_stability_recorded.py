@@ -1,4 +1,4 @@
-"""Pin cache identity domain v3 digests against silent semantic changes.
+"""Pin cache identity digests against silent semantic changes.
 
 Unlike determinism checks, recorded values detect changes shared by both sides
 of a comparison. Update these constants only for intentional cache invalidation,
@@ -75,7 +75,7 @@ RECORDED_STEP_HASHES = [
                 "compute": "local",
             },
         },
-        "92323e3e0a0db06c865a3cbf5d552433",
+        "1c54e06fbd2602e8968040ba34c5beaa",
         id="env=docker,compute=local",
     ),
     pytest.param(
@@ -86,7 +86,7 @@ RECORDED_STEP_HASHES = [
             "inputs": {},
             "config_overrides": None,
         },
-        "fed71dad85c4855261c6302737f12205",
+        "bb3902892ad5757a2cbc21a2e3592b3f",
         id="bare-step",
     ),
     pytest.param(
@@ -97,7 +97,7 @@ RECORDED_STEP_HASHES = [
             "inputs": _cache_inputs({"data": ("step1_aaa", "csv")}),
             "config_overrides": None,
         },
-        "f68dd9ac6284548a9fa88e36ac66b133",
+        "2537e2592a01dec032d4a56ff0a25d70",
         id="step1-no-config",
     ),
     pytest.param(
@@ -112,7 +112,7 @@ RECORDED_STEP_HASHES = [
                 "compute": "modal",
             },
         },
-        "45ea371da42fe561fcec57ef9dd38266",
+        "799dc404002c049a3537105a41625679",
         id="multi-input",
     ),
 ]

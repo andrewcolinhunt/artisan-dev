@@ -43,7 +43,7 @@ def capture_curator_definition(
         module=definition.__module__,
         qualname=definition.__qualname__,
         params_digest=compute_content_digest(
-            b"artisan.curator-params-v1\0" + params.encode()
+            b"artisan.curator-params\0" + params.encode()
         ),
         inputs=input_contracts(definition),
         outputs=output_contracts(definition),

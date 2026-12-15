@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.execution.compute.prepared import (
     CommandEnvironment,
@@ -135,7 +135,6 @@ class LocalWorkerProfile:
         return (
             _ProfilePayload(
                 domain="artisan.local-worker-profile",
-                schema_version=1,
                 worker_kind="observed" if self.observed else "prepared",
                 worker=_ObservedPayload(
                     executable=worker.executable,
@@ -275,21 +274,12 @@ class _ObservedPayload(_ProfileModel):
 
 class _ProfilePayload(_ProfileModel):
     domain: Literal["artisan.local-worker-profile"]
-    schema_version: Literal[1]
     worker_kind: Literal["prepared", "observed"]
     worker: PreparedNativeEnvironment | _ObservedPayload
     pixi: Path
     system_env: Path
     launcher: _LauncherPayload | None
     native_gpu: NativeGPUAllocation | None
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _strict_version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "Local worker profile version must be an integer"
-            raise ValueError(msg)
-        return value
 
     @model_validator(mode="after")
     def _validate_profile(self) -> _ProfilePayload:

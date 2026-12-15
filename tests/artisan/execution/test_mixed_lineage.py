@@ -191,7 +191,6 @@ def test_optional_input_parent_preserves_required_sibling_through_execution(
     tmp_path: Path,
 ) -> None:
     plan = compile_definition(GenerateCompareAndMeasure)
-    assert plan.recipe.schema_version == 2
     with Executor(working_root=tmp_path / "session") as executor:
         output = execute_compiled_plan(
             plan,
@@ -217,7 +216,7 @@ def test_optional_input_parent_preserves_required_sibling_through_execution(
 
 @pytest.mark.parametrize("definition", [GenerateAndScore, ComposedGenerateAndScore])
 @pytest.mark.parametrize("optional_role", ["reference", "candidate"])
-def test_optional_mixed_contract_roundtrips_as_v2_and_reconstructs_both_namespaces(
+def test_optional_mixed_contract_roundtrips_and_reconstructs_both_namespaces(
     definition: type[OperationDefinition] | type[CompositeDefinition],
     optional_role: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -234,39 +233,36 @@ def test_optional_mixed_contract_roundtrips_as_v2_and_reconstructs_both_namespac
         },
     )
     recipe = compile_definition(definition).recipe
-    assert original.schema_version == 1
-    assert recipe.schema_version == 2
     assert recipe.digest != original.digest
     assert ExecutionRecipe.model_validate_json(recipe.model_dump_json()) == recipe
     assert compile_captured_definition(definition, recipe).recipe == recipe
     child = recipe.calls[0].recipe if recipe.calls else recipe
-    assert child.schema_version == 2
     assert _output_specs(child)["score"] == GenerateAndScore.outputs["score"]
     payload = recipe.model_dump(mode="json")
     payload["schema_version"] = 1
-    with pytest.raises(ValidationError, match="schema version 2"):
+    with pytest.raises(ValidationError, match="Extra inputs"):
         ExecutionRecipe.model_validate(payload)
 
 
-def test_mixed_v1_recipe_keeps_original_bytes_without_optional_parents() -> None:
+def test_mixed_recipe_keeps_canonical_bytes_without_optional_parents() -> None:
     recipe = compile_definition(GenerateAndScore).recipe
-    historical = recipe.model_dump(mode="json")
-    historical["outputs"][1] = {
+    canonical = recipe.model_dump(mode="json")
+    canonical["outputs"][1] = {
         "role": "score",
         "artifact_type": "metric",
         "required": True,
         "input_parent_roles": ["reference"],
         "output_parent_roles": ["candidate"],
+        "optional_parent_roles": [],
     }
-    encoded = canonical_json_bytes(historical)
+    encoded = canonical_json_bytes(canonical)
     restored = ExecutionRecipe.model_validate_json(encoded)
-    assert recipe.schema_version == restored.schema_version == 1
     assert canonical_json_bytes(recipe.model_dump(mode="json")) == encoded
     assert canonical_json_bytes(restored.model_dump(mode="json")) == encoded
     assert (
         restored.digest
         == recipe.digest
-        == compute_content_digest(b"execution-recipe-v1\0" + encoded)
+        == compute_content_digest(b"artisan.execution-recipe\0" + encoded)
     )
 
 
@@ -296,8 +292,8 @@ def test_existing_output_contract_wire_shape_and_recipe_digest_are_unchanged(
     definition: type[OperationDefinition] | type[CompositeDefinition],
 ) -> None:
     recipe = compile_definition(definition).recipe
-    historical = recipe.model_dump(mode="json")
-    historical["outputs"] = [
+    canonical = recipe.model_dump(mode="json")
+    canonical["outputs"] = [
         {
             "role": role,
             "artifact_type": spec.artifact_type,
@@ -306,16 +302,17 @@ def test_existing_output_contract_wire_shape_and_recipe_digest_are_unchanged(
             "parent_roles": next(iter(spec.derives_from.values()))
             if spec.derives_from
             else [],
+            "optional_parent_roles": [],
         }
         for role, spec in definition.outputs.items()
     ]
-    historical_bytes = canonical_json_bytes(historical)
-    restored = ExecutionRecipe.model_validate_json(historical_bytes)
-    assert canonical_json_bytes(restored.model_dump(mode="json")) == historical_bytes
+    canonical_bytes = canonical_json_bytes(canonical)
+    restored = ExecutionRecipe.model_validate_json(canonical_bytes)
+    assert canonical_json_bytes(restored.model_dump(mode="json")) == canonical_bytes
     assert restored.digest == compute_content_digest(
-        b"execution-recipe-v1\0" + historical_bytes
+        b"artisan.execution-recipe\0" + canonical_bytes
     )
-    assert json.loads(recipe.model_dump_json()) == historical
+    assert json.loads(recipe.model_dump_json()) == canonical
 
 
 @pytest.mark.parametrize(

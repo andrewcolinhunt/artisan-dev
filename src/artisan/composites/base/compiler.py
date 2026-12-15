@@ -62,7 +62,6 @@ def bind_called_operations(
     recipe = ExecutionRecipe.model_validate(
         {
             **plan.recipe.model_dump(),
-            "schema_version": 4,
             "called_operations": [item.contract for item in captured],
             "cacheable": plan.recipe.cacheable
             and all(item.contract.cacheable for item in captured),
@@ -153,9 +152,7 @@ def _compile_instance(
         _validate_creator_policy(instance, nested=bool(stack))
         return CompiledPlan(
             definition,
-            ExecutionRecipe(
-                schema_version=recipe.recipe_version, **recipe.model_dump()
-            ),
+            ExecutionRecipe(**recipe.model_dump()),
             root_selection=selection,
         )
     _validate_composite_policy(instance)

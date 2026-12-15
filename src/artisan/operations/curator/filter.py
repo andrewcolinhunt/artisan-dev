@@ -653,7 +653,7 @@ def _assemble_diagnostics(
     criteria: list[dict[str, Any]],
     funnel: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Assemble the v4 filter diagnostics.
+    """Assemble the filter diagnostics.
 
     Args:
         total_input: Passthrough artifacts entering the filter.
@@ -665,10 +665,9 @@ def _assemble_diagnostics(
         funnel: Cumulative AND funnel rows.
 
     Returns:
-        The v4 diagnostics dict.
+        The diagnostics dict.
     """
     return {
-        "version": 4,
         "total_input": total_input,
         "total_evaluated": total_evaluated,
         "total_metrics_discovered": total_metrics_discovered,
@@ -733,7 +732,7 @@ class _DiagnosticsAccumulator:
         total_passed: int,
         total_metrics_discovered: int,
     ) -> dict[str, Any]:
-        """Produce the final v4 diagnostics dict from accumulated statistics."""
+        """Produce the final diagnostics dict from accumulated statistics."""
         criteria_diagnostics = []
         for i, crit in enumerate(criteria):
             stats: dict[str, Any] = {}

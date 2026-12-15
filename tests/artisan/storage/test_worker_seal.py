@@ -157,7 +157,6 @@ def test_seal_rejects_unsafe_or_unregistered_inventory_filename(tmp_path, filena
         metadata={
             STAGING_INVENTORY_KEY: json.dumps(
                 {
-                    "version": 1,
                     "files": [
                         {"filename": filename, "size_bytes": 1, "digest": "a" * 32},
                     ],

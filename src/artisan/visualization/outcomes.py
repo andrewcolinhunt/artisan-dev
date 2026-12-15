@@ -607,7 +607,7 @@ def _observation_set(
         ],
     }
     evidence_id = compute_content_digest(
-        canonical_json_bytes({"domain": "metric-observations-v1", **payload})
+        canonical_json_bytes({"domain": "artisan.metric-observations", **payload})
     )
     return MetricObservationSet(
         **{**payload, "selection": resolved, "observations": observations},
@@ -735,7 +735,7 @@ def _evaluate_observations(
     status, reason = _assessment_status(source, spec, checks, count)
     return OutcomeAssessment(
         spec=spec,
-        spec_id=_spec_fingerprint("outcome-spec-v1", spec),
+        spec_id=_spec_fingerprint("artisan.outcome-spec", spec),
         evidence_id=source.evidence_id,
         selection=source.selection,
         execution_status=source.selection.execution_status,

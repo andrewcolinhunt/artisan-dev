@@ -799,7 +799,6 @@ def test_execute_assignment_records_and_persists_observed_gpu_host(
 
     assert len(captured) == 1
     diagnostic = captured[0]
-    assert diagnostic.schema_version == 2
     assert diagnostic.gpu_host == allocation.observed_host()
     assert isinstance(diagnostic.gpu_host, ObservedGPUHost)
 
@@ -1044,7 +1043,9 @@ def test_interrupted_command_retains_prior_stdout_and_stderr_in_closed_diagnosti
     assert "before-cancel-err" in output
 
 
-def test_delivery_diagnostics_omits_none_execution_resources_and_round_trips() -> None:
+def test_delivery_diagnostics_serializes_none_execution_resources_and_round_trips() -> (
+    None
+):
     from artisan.schemas.execution.delivery_diagnostics import (
         DeliveryDiagnostics,
         ExecutionResourcesObservation,
@@ -1060,7 +1061,7 @@ def test_delivery_diagnostics_omits_none_execution_resources_and_round_trips() -
         failure=RuntimeError("boom"),
     )
     dumped = without_resources.model_dump(mode="json")
-    assert "execution_resources" not in dumped
+    assert dumped["execution_resources"] is None
     encoded = canonical_json_bytes(dumped)
     restored = DeliveryDiagnostics.model_validate_json(encoded)
     assert canonical_json_bytes(restored.model_dump(mode="json")) == encoded

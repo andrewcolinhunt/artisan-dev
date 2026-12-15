@@ -32,7 +32,6 @@ class ContainerLauncherIdentity(_ContainerModel):
 class PreparedOCIEnvironment(_ContainerModel):
     """An immutable image containing software installed at its final paths."""
 
-    schema_version: Literal[2] = 2
     native: PreparedNativeEnvironment
     image_id: str = Field(pattern=r"^sha256:[0-9a-f]{64}$", strict=True)
     base_image_id: str = Field(pattern=r"^sha256:[0-9a-f]{64}$", strict=True)
@@ -54,13 +53,13 @@ class PreparedOCIEnvironment(_ContainerModel):
     @property
     def digest(self) -> str:
         """Bind canonical source, immutable image and packaging inputs."""
-        return _digest("artisan.prepared-oci-v2", self.model_dump(mode="json"))
+        return _digest("artisan.prepared-oci", self.model_dump(mode="json"))
 
     @property
     def payload_digest(self) -> str:
         """Bind measured preparation evidence into immutable OCI/SIF metadata."""
         return _digest(
-            "artisan.oci-payload-v2", self.model_dump(mode="json", exclude={"image_id"})
+            "artisan.oci-payload", self.model_dump(mode="json", exclude={"image_id"})
         )
 
 
@@ -77,7 +76,6 @@ class OCIDerivation(_ContainerModel):
 class PreparedSIFEnvironment(_ContainerModel):
     """Exact SIF bytes and their complete relationship to the prepared OCI image."""
 
-    schema_version: Literal[2] = 2
     oci: PreparedOCIEnvironment
     derivation: OCIDerivation
     sif: Path
@@ -101,7 +99,7 @@ class PreparedSIFEnvironment(_ContainerModel):
     def digest(self) -> str:
         """Identify the actual SIF and derivation independently of its local locator."""
         return _digest(
-            "artisan.prepared-sif-v2", self.model_dump(mode="json", exclude={"sif"})
+            "artisan.prepared-sif", self.model_dump(mode="json", exclude={"sif"})
         )
 
 

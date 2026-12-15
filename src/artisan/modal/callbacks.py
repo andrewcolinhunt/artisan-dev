@@ -19,7 +19,6 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    field_validator,
     model_validator,
 )
 
@@ -44,7 +43,7 @@ from artisan.execution.local_execution import execute_local_call, local_inputs
 from artisan.execution.unit_command_gate import UnitCommandGate
 from artisan.execution.worker_bootstrap import PreparedProcessCall, execute_worker_call
 from artisan.modal.bindings import (
-    ModalFunctionProfile,
+    ModalFunctionRuntime,
     ModalRuntimePayload,
     RemoteModalCalledOperation,
 )
@@ -112,23 +111,14 @@ class ModalCallbackCall(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     domain: Literal["artisan.modal-callback-call"] = "artisan.modal-callback-call"
-    schema_version: Literal[1] = 1
     nonce: UUID
     call_id: str = Field(min_length=1, pattern=r"^[A-Za-z0-9_.-]+$")
     transfer_volume_id: str = Field(min_length=1, max_length=256)
     transfer_prefix: str = Field(min_length=1)
-    function: ModalFunctionProfile
+    function: ModalFunctionRuntime
     runtime: ModalRuntimePayload
     callee_payload: PreparedCalleePayload
     request: CalleeInvocationRequest
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _strict_version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "Modal callback call schema version must be an integer"
-            raise ValueError(msg)
-        return value
 
     @model_validator(mode="after")
     def _validate_call_id(self) -> Self:
@@ -144,7 +134,6 @@ class ModalCallbackResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     domain: Literal["artisan.modal-callback-result"] = "artisan.modal-callback-result"
-    schema_version: Literal[1] = 1
     nonce: UUID
     call_id: str = Field(min_length=1)
     ownership: Literal[OwnershipState.CLOSED, OwnershipState.UNKNOWN]
@@ -153,14 +142,6 @@ class ModalCallbackResult(BaseModel):
     task_id: str | None = Field(
         default=None, pattern=r"^ta-[A-Za-z0-9]+$", max_length=128
     )
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _strict_version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "Modal callback result schema version must be an integer"
-            raise ValueError(msg)
-        return value
 
     @model_validator(mode="after")
     def _validate_outcome(self) -> Self:
@@ -279,7 +260,7 @@ def invoke_callback(encoded: bytes) -> bytes:
                 expected_gpu_type=request.function.gpu_type,
             )
             verified_mounts = tuple(
-                mount.mount_path for mount in request.function.mount_inventory()
+                mount.mount_path for mount in request.function.volumes
             )
             with attached_worker_unit(gate), managed_invocation():
                 captured, callee_bindings = execute_worker_call(

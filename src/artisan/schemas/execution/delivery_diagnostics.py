@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal, Self, cast
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import (
     AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
-    SerializerFunctionWrapHandler,
     field_validator,
-    model_serializer,
     model_validator,
 )
 
@@ -103,7 +101,6 @@ class DeliveryDiagnostics(_DiagnosticModel):
     """Bounded worker observations; only independent acceptance selects a result."""
 
     domain: Literal["artisan.delivery-diagnostics"] = "artisan.delivery-diagnostics"
-    schema_version: Literal[2] = 2
     delivery: DeliveryIdentity
     timestamp_start: AwareDatetime
     seal_digest: ContentDigest | None
@@ -117,23 +114,6 @@ class DeliveryDiagnostics(_DiagnosticModel):
     error: str | None = Field(max_length=MAX_DIAGNOSTIC_MESSAGE)
     gpu_host: ObservedGPUHost | None = None
     execution_resources: ExecutionResourcesObservation | None = None
-
-    @model_serializer(mode="wrap")
-    def _serialize_diagnostics(
-        self, handler: SerializerFunctionWrapHandler
-    ) -> dict[str, Any]:
-        payload = cast("dict[str, Any]", handler(self))
-        if self.execution_resources is None:
-            payload.pop("execution_resources", None)
-        return payload
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _strict_version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "Delivery diagnostic version must be an integer"
-            raise ValueError(msg)
-        return value
 
     @model_validator(mode="after")
     def _consistent_outcome(self) -> Self:

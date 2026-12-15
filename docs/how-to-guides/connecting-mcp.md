@@ -198,10 +198,6 @@ Use selectors to avoid transporting unrelated or oversized values:
 - Use capabilities `view="sources"`, `"errors"`, or `"name_collisions"` to
   inspect one discovery collection at a time.
 
-When upgrading an older client, read step results from flat `items`, run steps
-and graph edges from their named pages, and request diagnosis details and
-artifact metadata keys explicitly. For the continuation format and cursor
-migration, see [projection version 2](inspecting-evidence.md#update-clients-for-projection-version-2).
 The bounded Python API uses these same contracts; full analytical reader results
 remain unpaginated.
 
