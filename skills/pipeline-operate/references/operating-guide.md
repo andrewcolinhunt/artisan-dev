@@ -50,9 +50,9 @@ at the highest logical step number that matches the name, even when that
 attempt has no outputs or failure logs. For another current position, query
 accepted artifact references and match `current_step_number`. Assessment and
 comparison selectors accept `step_number` to require a position. Python's
-`inspect_step`, `inspect_csv` and `inspect_metrics` accept `step_run_id` for
-historical artifact reads. State when the available log reader cannot select
-the requested occurrence.
+`inspect_step`, `inspect_csv`, `inspect_metrics` and `inspect_arrays` accept
+`step_run_id` for historical artifact reads. State when the available log reader
+cannot select the requested occurrence.
 
 Keep returned exact `step_run_id` values for assessment/comparison follow-ups.
 Never invent an attempt ID. Historical selections and current attempts answer
@@ -135,6 +135,48 @@ state that limit. Failed status, unavailable assessment, empty logs, a timeout
 or a disconnected client do not prove work stopped or that retrying against
 the same external files is safe. A terminal snapshot does not prove the driver
 cannot append more steps.
+
+## Inspect commands, worker logs, execution diagnostics and replay
+
+For one exact `execution_run_id`, `inspect_commands(delta_root, execution_run_id)`
+and `inspect_worker_log(delta_root, execution_run_id)` from
+`artisan.visualization` return recorded command invocations (argv, working
+directory, tool metadata, exit codes, redacted environment variable names) and
+the provider/worker log (`None` when absent).
+
+To reproduce one committed execution unit in a fresh diagnostic directory
+without touching ordinary cache entries, run:
+
+- CLI: `artisan execution replay <execution_run_id> --operation MODULE:CLASS --debug-root <dir>`
+  (pass repeatable `--definition MODULE:CLASS` for nested composite definitions,
+  and `--allow-code-change` only when intentionally replaying against modified
+  code or resolved software).
+- Python: `replay_execution(...)` from `artisan.orchestration` (with matching
+  `definitions`, `step_runner`, and `allow_code_change=True` when needed).
+
+Per-delivery execution diagnostics live under
+`<delta_root>/_artisan/diagnostics/<assignment_id>/<attempt>/<generation>/<delivery_id>/execution.json`
+and record `gpu_host` (`ObservedGPUHost`) and `execution_resources`
+(`ExecutionResourcesObservation`). `PublicationExport` omits
+`_artisan/diagnostics/`. Cache hits neither spawn workers nor write new
+`execution.json` files; diagnostics remain attached to the original source
+execution.
+
+## Diagnose cache hits and misses
+
+- **Expected Modal cache reuse:** Changing operational placement knobs
+  (`cpus`, `memory_gb`, `time_limit`, `volumes`, `app_name`, `image_id`,
+  `max_containers`) preserves `ModalSoftware.software_digest` and reuses cached
+  results. Changing `(gpu_count, gpu_type)` or sliced scientific software inputs
+  invalidates the cache.
+- **Unexpected downstream cache misses from bare `LocalRunner()`:** Running any
+  upstream creator or curator on bare `LocalRunner()` disables
+  `software_cacheable`, minting fresh producer attribution
+  (`AcceptedOccurrence` or `AcceptedCuratorOccurrence`) in input semantics on
+  every run. That fresh producer identity cascades cache misses into every
+  downstream step, even cacheable Modal steps. Use a prepared
+  `LocalRunner(environment=...)` for upstream local and curator steps whenever
+  downstream reuse is expected.
 
 ## Explain the conclusion and next action
 

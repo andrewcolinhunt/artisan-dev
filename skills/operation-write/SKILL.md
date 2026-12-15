@@ -28,14 +28,26 @@ signature or configuration catalog in the new operation.
   `execute_curator`. It returns `PassthroughResult`, `ArtifactResult`, or the
   supported `ArtifactStreamResult` contract.
 
-Do not mix curator and creator methods. Both use the pipeline's selected worker
-runner. Preprocess, postprocess, and native Python run in that worker; a command
-may use a separate declared tool environment. Curators remain top-level pipeline
-operations, outside scientific composites and standalone `run_operation` or
-`Executor.run` calls. When a creator needs data-dependent nested creator calls
-under one outer step boundary, bind them with `CalledOperation` and call
-`run_operation`; see
+Do not mix curator and creator methods. Creators and composites run on an
+`AssignmentRunner`, whereas curators run on a `CuratorRunner`. `LocalRunner`
+implements both; `ModalRunner` implements only `AssignmentRunner` and raises
+`TypeError` if selected for a curator. For creators, preprocess, postprocess,
+and native Python run in the assigned worker, while a command may use a separate
+declared tool environment. Curators remain top-level pipeline operations,
+outside scientific composites and standalone `run_operation` or `Executor.run`
+calls.
+
+When a creator needs data-dependent nested calls under one outer step boundary,
+bind them with `CalledOperation` and invoke `run_operation`; see
 [configured creator calls](../../docs/how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration).
+`CalledOperation` accepts creators and static `CompositeDefinition`s (bind all
+required composite parameters in `CalledOperation.params` so composition
+compiles statically at capture time). Command parents calling `run_operation`
+must declare `calls_operations = True`. Nested callbacks
+(`calls_operations = True` inside a callee or composite callback) are forbidden.
+`CalledOperation.runner_resources` applies only to isolated/remote callees, and
+Modal allows at most one distinct foreign tool environment on the parent and at
+most one per isolated callback entry.
 
 ## Define a reviewable contract
 
@@ -85,8 +97,10 @@ Artisan records operational diagnostics under `_artisan/diagnostics/` on every
 local and remote execution: per-phase timings, `CommandRecording` (requested
 and wrapped argv, working directory, tool metadata, environment variable names,
 exit codes, and secret redaction), bounded sanitized `tool_output` (`stdout`
-and `stderr` on both success and failure), `ObservedGPUHost`, failure logs, and
-single-unit `replay_execution()`.
+and `stderr` on both success and failure), `ObservedGPUHost`,
+`execution_resources` (`ExecutionResourcesObservation`, recording provider
+placement without affecting scientific identity), failure logs, and single-unit
+`replay_execution()`.
 
 Reserve `FileRefArtifact` for scientific payloads consumed downstream or
 required by domain retention rules. Do not emit operational logs (`native.log`),
@@ -101,8 +115,10 @@ checks and leaks private paths. See
 [exporting publication stores](../../docs/how-to-guides/exporting-publication-stores.md).
 
 Let child tools write operational logs to `stdout` and `stderr` so Artisan
-captures them into `tool_output.log`; do not redirect child logs into an output
-artifact. Keep artifact bytes and semantic metadata deterministic and portable:
+captures them into `tool_output.log`, which is framework-reserved via
+`ExecuteInput.log_path`; do not redirect child logs into an output artifact or
+write unrelated files to `tool_output.log`. Keep artifact bytes and semantic
+metadata deterministic and portable:
 exclude host paths, container scratch paths, mount-alias targets, OS usernames,
 wall-clock timestamps, and archive member `mtime`s. Never call `Path.resolve()`
 or `os.path.realpath()` on `external_root` or paths derived from it.
@@ -132,6 +148,18 @@ performs no installation. Choose the packaging tier that fits the dependency:
 
 See [Prepare Execute Environments](../../docs/how-to-guides/execute-environments.md).
 
+`EnvironmentSource` hashes only the selected environment and platform slices
+(`selected_manifest_sha256`, `selected_lock_sha256`) and narrows
+`source_membership()` to declared package roots. Unselected Pixi environments,
+tasks, and platforms, lint/docs/dev tool sections, TOML comments, and unrelated
+repository-root directories (`docs/`, `tests/`, `scripts/`) do not invalidate
+caches; declared `project.readme`, `.gitignore`/`.hgignore`, and Hatch
+`license-files` remain tracked for wheel soundness. Two build requirements still
+apply: unselected local directory packages present in a shared lockfile must
+keep static Hatch metadata for canonical lock validation (or be replaced with an
+ordinary wheel), and custom Modal `base_image` overrides must provide `git` when
+any locked environment contains `git+` PyPI dependencies.
+
 The runner's environment supplies worker Python and native libraries. An
 operation's `environment` supplies its command software; it does not move native
 `execute_function` to another interpreter. `run_function_as_command=True` is the supported
@@ -145,10 +173,15 @@ canonical software recipe. An undeclared tool environment intentionally inherits
 the worker; a missing declared target must fail instead of falling back.
 
 An operation can declare `runner_resources`, `batch_strategy`, and `group_by`
-defaults for its submitted boundary. Sparse submission overrides retain omitted
+defaults for its submitted boundary. Keep provider-specific `extra` options
+(such as `gpu_type`) out of portable operation `runner_resources` defaults so
+local and Slurm runners remain valid. Sparse submission overrides retain omitted
 fields. A composite enclosing the operation chooses its own worker allocation;
-child resource requests are not combined automatically. Prepare with the same
-effective resource overrides when the runner's deployment depends on them.
+child resource requests are not combined automatically. On Modal, operational
+resource overrides apply at call time via `Cls.with_options()` without deploying
+a separate app (pass valid resources to `prepare()` only to satisfy upfront
+validation); for other runners whose prepared profile depends on resources,
+prepare with the same effective overrides.
 
 ## Package and verify
 
