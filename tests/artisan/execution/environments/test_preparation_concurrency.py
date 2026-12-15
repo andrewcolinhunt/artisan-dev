@@ -28,7 +28,8 @@ def _source(root: Path, *, name: str = "source") -> None:
     source = root / name
     source.mkdir()
     (source / "pixi.toml").write_text(
-        '[workspace]\nname="example"\nplatforms=["linux-64"]\n' + f"# {name}\n"
+        '[workspace]\nname="example"\nplatforms=["linux-64"]\n'
+        f'[activation.env]\nSOURCE = "{name}"\n'
     )
     (source / "pixi.lock").write_text(
         json.dumps(

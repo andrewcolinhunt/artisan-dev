@@ -1,9 +1,10 @@
-"""Capture canonical manifest inputs without copying an arbitrary project tree."""
+"""Capture canonical sliced manifest inputs without copying an arbitrary project tree."""
 
 from __future__ import annotations
 
 import hashlib
 import stat
+from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib.resources.abc import Traversable
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -23,8 +24,44 @@ from artisan.schemas.execution.prepared_environment import (
     LocalPackageSource,
 )
 from artisan.schemas.operation_config.environment import Environment
+from artisan.utils.hashing import canonical_json_bytes
 
 _YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+_FEATURE_RUNTIME_KEYS = (
+    "dependencies",
+    "host-dependencies",
+    "build-dependencies",
+    "pypi-dependencies",
+    "pypi-options",
+    "activation",
+    "system-requirements",
+    "channels",
+    "channel-priority",
+    "solve-strategy",
+)
+_WORKSPACE_RUNTIME_KEYS = (
+    "channels",
+    "requires-pixi",
+    "preview",
+    "pypi-options",
+    "channel-priority",
+    "solve-strategy",
+)
+_PROJECT_PACKAGING_KEYS = (
+    "name",
+    "version",
+    "requires-python",
+    "dependencies",
+    "optional-dependencies",
+    "scripts",
+    "gui-scripts",
+    "entry-points",
+    "readme",
+    "license",
+    "license-files",
+    "dynamic",
+)
 
 
 @dataclass(frozen=True)
@@ -46,8 +83,9 @@ class EnvironmentInputs:
     root: Path | Traversable
     paths: tuple[str, ...]
     packages: tuple[LocalPackageInput, ...]
-    manifest_sha256: str = ""
-    lock_sha256: str = ""
+    selected_manifest_sha256: str = ""
+    selected_lock_sha256: str = ""
+    raw_files: tuple[tuple[str, bytes], ...] = ()
     placeholders: tuple[str, ...] = ()
 
 
@@ -57,10 +95,16 @@ class CapturedEnvironment:
 
     source: EnvironmentSource
     contents: tuple[bytes, ...]
+    raw_files: tuple[tuple[str, bytes], ...] = ()
 
     def write(self, destination: Path) -> None:
         """Write captured bytes to a new owned workspace without reading sources."""
         destination.mkdir(parents=True, exist_ok=False)
+        for name, content in self.raw_files:
+            target = destination / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+            target.chmod(0o644)
         for record, content in zip(self.source.files, self.contents, strict=True):
             target = destination / record.path
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -118,20 +162,17 @@ def source_entry(root: Path | Traversable, name: str) -> Path | Traversable:
 def read_environment_inputs(
     declaration: Environment, *, platform: str
 ) -> EnvironmentInputs:
-    """Read exact files for one environment and unambiguous physical subdir."""
+    """Read exact files and canonical sliced projections for one environment."""
     root = cast("Path | Traversable", getattr(declaration.manifest, "parent", None))
     if isinstance(root, Path) and root.resolve() != root:
         msg = "Environment source root must be resolved and free of symbolic links"
         raise ValueError(msg)
-    manifest_bytes = source_entry(root, declaration.manifest.name).read_bytes()
+    manifest_name = declaration.manifest.name
+    manifest_bytes = source_entry(root, manifest_name).read_bytes()
     document = tomli.loads(manifest_bytes.decode("utf-8"))
-    project = (
-        document
-        if declaration.manifest.name == "pixi.toml"
-        else document["tool"]["pixi"]
-    )
-    sections = _selected_sections(project, declaration.name)
-    paths = {declaration.manifest.name, "pixi.lock", *_extra_assets(document)}
+    project = document if manifest_name == "pixi.toml" else document["tool"]["pixi"]
+    sections = _selected_sections(project, declaration.name, platform=platform)
+    paths = set(_extra_assets(document))
     for section in sections:
         activation = _table(section.get("activation", {}), "activation")
         paths.update(_strings(activation.get("scripts", []), "activation scripts"))
@@ -142,17 +183,34 @@ def read_environment_inputs(
     )
     _validate_unselected_metadata(root, local_files)
     paths.update(local_files)
+    paths.discard(manifest_name)
+    paths.discard("pixi.lock")
     canonical_paths = tuple(sorted(relative_path(path) for path in paths))
     placeholder_paths = tuple(
         sorted({relative_path(path) for path in placeholders} - set(canonical_paths))
+    )
+    has_root_local_package = any(package.root == "." for package in packages)
+    selected_manifest_sha256 = _project_manifest_digest(
+        document,
+        manifest_name=manifest_name,
+        env_name=declaration.name,
+        platform=platform,
+        has_root_local_package=has_root_local_package,
+    )
+    selected_lock_sha256 = _project_lock_digest(
+        lock, env_name=declaration.name, platform=platform
+    )
+    raw_files = tuple(
+        sorted(((manifest_name, manifest_bytes), ("pixi.lock", lock_bytes)))
     )
     return EnvironmentInputs(
         declaration=declaration,
         root=root,
         paths=canonical_paths,
         packages=packages,
-        manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
-        lock_sha256=hashlib.sha256(lock_bytes).hexdigest(),
+        selected_manifest_sha256=selected_manifest_sha256,
+        selected_lock_sha256=selected_lock_sha256,
+        raw_files=raw_files,
         placeholders=placeholder_paths,
     )
 
@@ -167,10 +225,20 @@ def capture_environment_source(
     }:
         msg = "Every locked local package requires a bounded source snapshot"
         raise ValueError(msg)
+    manifest_name = cast(
+        "Literal['pixi.toml', 'pyproject.toml']",
+        inputs.declaration.manifest.name,
+    )
     paths = set(inputs.paths)
     for package in packages:
         for path in package.files:
             paths.add(str(PurePosixPath(package.root) / relative_path(path)))
+    if manifest_name in paths or "pixi.lock" in paths:
+        msg = (
+            "Environment source files must not duplicate raw manifest or lock; "
+            "they are tracked by selected_manifest_sha256 and selected_lock_sha256"
+        )
+        raise ValueError(msg)
     placeholder_paths = tuple(sorted(set(inputs.placeholders) - paths))
     records, contents = [], []
     for name in sorted(paths):
@@ -191,17 +259,171 @@ def capture_environment_source(
         contents.append(content)
     return CapturedEnvironment(
         EnvironmentSource(
-            manifest_name=cast(
-                "Literal['pixi.toml', 'pyproject.toml']",
-                inputs.declaration.manifest.name,
-            ),
+            manifest_name=manifest_name,
             name=inputs.declaration.name,
+            selected_manifest_sha256=inputs.selected_manifest_sha256,
+            selected_lock_sha256=inputs.selected_lock_sha256,
             files=tuple(records),
             packages=packages,
             placeholders=placeholder_paths,
         ),
         tuple(contents),
+        inputs.raw_files,
     )
+
+
+def _matching_targets(platform: str) -> frozenset[str]:
+    if platform.startswith("linux-"):
+        return frozenset({platform, "linux", "unix"})
+    if platform.startswith("osx-"):
+        return frozenset({platform, "osx", "unix"})
+    if platform.startswith("win-"):
+        return frozenset({platform, "win"})
+    return frozenset({platform})
+
+
+def _project_feature_section(
+    section: Mapping[str, Any], *, platform: str
+) -> dict[str, Any]:
+    projected: dict[str, Any] = {}
+    for key in _FEATURE_RUNTIME_KEYS:
+        if key in section:
+            projected[key] = section[key]
+    targets = _table(section.get("target", {}), "target")
+    allowed_targets = _matching_targets(platform)
+    selected_targets: dict[str, Any] = {}
+    for target_name in sorted(targets):
+        if target_name not in allowed_targets:
+            continue
+        target_table = _table(targets[target_name], "target section")
+        target_projected = {
+            key: target_table[key]
+            for key in _FEATURE_RUNTIME_KEYS
+            if key in target_table
+        }
+        if target_projected:
+            selected_targets[target_name] = target_projected
+    if selected_targets:
+        projected["target"] = selected_targets
+    return projected
+
+
+def _project_manifest_digest(
+    document: dict[str, Any],
+    *,
+    manifest_name: str,
+    env_name: str,
+    platform: str,
+    has_root_local_package: bool,
+) -> str:
+    pixi_root = document if manifest_name == "pixi.toml" else document["tool"]["pixi"]
+    workspace_raw = pixi_root.get("workspace")
+    if workspace_raw is None:
+        workspace_raw = pixi_root.get("project", {})
+    workspace = _table(workspace_raw, "workspace")
+    projected_workspace = {
+        key: workspace[key] for key in _WORKSPACE_RUNTIME_KEYS if key in workspace
+    }
+    projected_workspace["platform"] = platform
+
+    environments = _table(pixi_root.get("environments", {}), "environments")
+    selected_raw = environments.get(env_name, {})
+    env_config = (
+        {"features": list(selected_raw)}
+        if isinstance(selected_raw, list)
+        else _table(selected_raw, "environment")
+    )
+    features = _strings(env_config.get("features", []), "environment features")
+    no_default_feature = bool(env_config.get("no-default-feature", False))
+    declared_features = _table(pixi_root.get("feature", {}), "features")
+
+    selected_features: list[dict[str, Any]] = []
+    if not no_default_feature:
+        selected_features.append(
+            {
+                "name": "default",
+                "config": _project_feature_section(pixi_root, platform=platform),
+            }
+        )
+    for feature in features:
+        selected_features.append(
+            {
+                "name": feature,
+                "config": _project_feature_section(
+                    _table(declared_features[feature], "feature"), platform=platform
+                ),
+            }
+        )
+    env_inline = _project_feature_section(env_config, platform=platform)
+
+    payload: dict[str, Any] = {
+        "manifest_name": manifest_name,
+        "environment": env_name,
+        "workspace": projected_workspace,
+        "features": list(features),
+        "no_default_feature": no_default_feature,
+        "solve_group": env_config.get("solve-group"),
+        "feature_sections": selected_features,
+        "environment_section": env_inline,
+        "assets": list(_extra_assets(document)),
+    }
+    if manifest_name == "pyproject.toml" and has_root_local_package:
+        project_table = _table(document.get("project", {}), "project")
+        payload["project"] = {
+            key: project_table[key]
+            for key in _PROJECT_PACKAGING_KEYS
+            if key in project_table
+        }
+        payload["build_system"] = _table(
+            document.get("build-system", {}), "build-system"
+        )
+        tool_table = _table(document.get("tool", {}), "tool")
+        hatch_table = _table(tool_table.get("hatch", {}), "hatch")
+        payload["hatch"] = {
+            key: hatch_table[key]
+            for key in ("build", "metadata", "version")
+            if key in hatch_table
+        }
+    return hashlib.sha256(
+        b"artisan.manifest-slice-v3\0" + canonical_json_bytes(payload)
+    ).hexdigest()
+
+
+def _project_lock_digest(lock: object, *, env_name: str, platform: str) -> str:
+    document = _table(lock, "Pixi lock")
+    environments = _table(document.get("environments"), "locked environments")
+    selected_env = _table(environments[env_name], "locked environment")
+    by_platform = _table(selected_env.get("packages"), "locked platform packages")
+    selected_platform_key = _locked_platform_key(document, by_platform, platform)
+    platform_descriptor: dict[str, Any] | None = None
+    if "platforms" in document:
+        for entry in document["platforms"]:
+            descriptor = _table(entry, "locked platform descriptor")
+            if descriptor.get("name") == selected_platform_key:
+                platform_descriptor = descriptor
+                break
+    references = by_platform[selected_platform_key]
+    conda_refs = {ref["conda"] for ref in references if "conda" in ref}
+    pypi_refs = {ref["pypi"] for ref in references if "pypi" in ref}
+    selected_packages = [
+        record
+        for record in document.get("packages", [])
+        if (record.get("conda") is not None and record.get("conda") in conda_refs)
+        or (record.get("pypi") is not None and record.get("pypi") in pypi_refs)
+    ]
+    sorted_refs = sorted(references, key=canonical_json_bytes)
+    sorted_packages = sorted(selected_packages, key=canonical_json_bytes)
+    payload: dict[str, Any] = {
+        "version": document["version"],
+        "platform": platform_descriptor,
+        "channels": selected_env.get("channels", []),
+        "indexes": selected_env.get("indexes", []),
+        "references": sorted_refs,
+        "packages": sorted_packages,
+    }
+    return hashlib.sha256(
+        b"artisan.lock-slice-v3\0" + canonical_json_bytes(payload)
+    ).hexdigest()
 
 
 def _table(value: object, label: str) -> dict[str, Any]:
@@ -233,7 +455,7 @@ def _extra_assets(document: dict[str, Any]) -> tuple[str, ...]:
 
 
 def _selected_sections(
-    project: dict[str, Any], name: str
+    project: dict[str, Any], name: str, *, platform: str
 ) -> tuple[dict[str, Any], ...]:
     environments = _table(project.get("environments", {}), "environments")
     if name not in environments and name != "default":
@@ -254,6 +476,7 @@ def _selected_sections(
             raise ValueError(msg)
         sections.append(_table(declared[feature], "feature"))
     sections.append(config)
+    allowed = _matching_targets(platform)
     return tuple(
         entry
         for section in sections
@@ -261,7 +484,10 @@ def _selected_sections(
             section,
             *(
                 _table(target, "target section")
-                for target in _table(section.get("target", {}), "target").values()
+                for target_name, target in _table(
+                    section.get("target", {}), "target"
+                ).items()
+                if target_name in allowed
             ),
         )
     )

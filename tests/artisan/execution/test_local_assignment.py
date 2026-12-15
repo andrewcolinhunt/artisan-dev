@@ -38,7 +38,6 @@ from artisan.schemas.execution.assignment import (
     SuccessfulDelivery,
 )
 from artisan.schemas.execution.prepared_environment import (
-    EnvironmentFile,
     EnvironmentSource,
     PreparedNativeEnvironment,
 )
@@ -130,10 +129,8 @@ def bindings(tmp_path: Path) -> PreparedLocalBindings:
         source=EnvironmentSource(
             manifest_name="pixi.toml",
             name="worker",
-            files=tuple(
-                EnvironmentFile(path=name, sha256="0" * 64)
-                for name in ("pixi.lock", "pixi.toml")
-            ),
+            selected_manifest_sha256="0" * 64,
+            selected_lock_sha256="0" * 64,
         ),
         platform="linux-64",
         compatibility=compatibility,

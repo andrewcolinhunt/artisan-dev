@@ -130,4 +130,4 @@ def _select_qualification(
 
 
 def _qualification_path(cache_root: Path, worker: PreparedNativeEnvironment) -> Path:
-    return cache_root / "worker-qualification-v2" / worker.digest / "runtime.json"
+    return cache_root / "worker-qualification-v3" / worker.digest / "runtime.json"

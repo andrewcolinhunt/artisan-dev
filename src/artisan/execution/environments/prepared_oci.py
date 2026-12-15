@@ -79,7 +79,7 @@ def prepare_oci_environment(
                 }
             )
         ).hexdigest()
-        binding = cache_root / "oci-v2" / key / "binding.json"
+        binding = cache_root / "oci-v3" / key / "binding.json"
         if binding.exists():
             target = PreparedOCIEnvironment.model_validate_json(binding.read_bytes())
             verify_oci_environment(target, docker=docker)
@@ -149,7 +149,7 @@ def lookup_oci_environment(
     """Resolve unchanged authored software and an available immutable local image."""
     inputs = read_environment_inputs(declaration, platform=native_platform())
     matches = []
-    for binding in sorted(cache_root.glob("oci-v2/*/binding.json")):
+    for binding in sorted(cache_root.glob("oci-v3/*/binding.json")):
         target = PreparedOCIEnvironment.model_validate_json(binding.read_bytes())
         if (
             target.native.platform != native_platform()
@@ -177,7 +177,7 @@ def _reuse_oci_environment(
     pixi_version()
     pixi_digest = file_digest(Path(pixi_executable()))
     inputs = read_environment_inputs(declaration, platform=native_platform())
-    for binding in sorted(cache_root.glob("oci-v2/*/binding.json")):
+    for binding in sorted(cache_root.glob("oci-v3/*/binding.json")):
         target = PreparedOCIEnvironment.model_validate_json(binding.read_bytes())
         if (
             target.native.platform != native_platform()

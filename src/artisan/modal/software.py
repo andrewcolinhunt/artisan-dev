@@ -25,7 +25,6 @@ from artisan.orchestration.runner_api import (
     ExecuteAdapter,
     ExternalAccessMount,
     ExternalCalledOperation,
-    GPUCompatibilityProfile,
     InProcessCalledOperation,
     PreparedExternalFiles,
     PreparedLocalBindings,
@@ -34,6 +33,7 @@ from artisan.orchestration.runner_api import (
     contract_has_commands,
     select_runtime_compatibility,
 )
+from artisan.schemas.execution.delivery_diagnostics import ExecutionResourcesObservation
 
 
 @dataclass(frozen=True)
@@ -44,7 +44,6 @@ class ModalSoftware:
     image: PreparedModalImage
     local: PreparedLocalBindings
     function: ModalFunctionProfile
-    gpu: GPUCompatibilityProfile | None = None
     remote_callees: tuple[RemoteModalCalledOperation, ...] = ()
 
     def __post_init__(self) -> None:
@@ -67,17 +66,8 @@ class ModalSoftware:
         ):
             message = "Modal software differs from its measured native image layout"
             raise ValueError(message)
-        if (
-            self.local.native_gpu is not None
-            or bool(self.function.gpu_count) != (self.gpu is not None)
-            or (
-                self.gpu is not None
-                and self.gpu.device_count != self.function.gpu_count
-            )
-        ):
-            message = (
-                "Modal GPU worker software requires a qualified allocation profile"
-            )
+        if self.local.native_gpu is not None:
+            message = "Modal software binds live GPU allocation only inside the worker"
             raise ValueError(message)
         available = self.image.startup.worker.compatibility
         if available is None:
@@ -181,35 +171,49 @@ class ModalSoftware:
 
     @property
     def software_digest(self) -> str:
+        """Bind scientific software and GPU class without operational placement knobs."""
         descriptor: dict[str, object] = {
-            "image": self.image.digest,
-            "selection": self.local.software_digest,
-            "function": self.function.scientific_profile(),
+            "base_image": self.image.base_image,
+            "builder_version": self.image.builder_version,
+            "runtime": self.image.startup.runtime.model_dump(mode="json"),
+            "selection": self.local.scientific_software_digest(),
         }
-        if self.gpu is not None:
-            descriptor["gpu"] = self.gpu.model_dump(mode="json")
+        if self.function.gpu_count > 0:
+            descriptor["gpu"] = {
+                "gpu_count": self.function.gpu_count,
+                "gpu_type": self.function.gpu_type,
+            }
         if self.remote_callees:
             descriptor["remote_callees"] = [
                 {
                     "key": item.contract.key,
-                    "image": item.image_digest,
-                    "function": item.function.scientific_profile(),
+                    "base_image": item.base_image,
+                    "builder_version": item.builder_version,
+                    "runtime": item.runtime.model_dump(mode="json"),
                     "callee_software_digest": item.callee_software_digest,
                     **(
-                        {"gpu": item.gpu.model_dump(mode="json")}
-                        if item.gpu is not None
+                        {
+                            "gpu": {
+                                "gpu_count": item.function.gpu_count,
+                                "gpu_type": item.function.gpu_type,
+                            }
+                        }
+                        if item.function.gpu_count > 0
                         else {}
                     ),
                 }
                 for item in self.remote_callees
             ]
         encoded = json.dumps(descriptor, sort_keys=True, separators=(",", ":")).encode()
-        return hashlib.sha256(b"artisan.modal-software-v2\0" + encoded).hexdigest()
+        return hashlib.sha256(b"artisan.modal-software-v3\0" + encoded).hexdigest()
 
     def _verify_provider(self) -> None:
         verify_modal_runtime(self.image.startup.runtime)
         verify_modal_function(self.function)
-        capture_worker_gpu(self.function.gpu_count, self.gpu)
+        capture_worker_gpu(
+            self.function.gpu_count,
+            expected_gpu_type=self.function.gpu_type,
+        )
 
     def verify(self, plan: CompiledPlan) -> None:
         """Check prepared targets and the actual admitted worker's compatibility."""
@@ -229,11 +233,25 @@ class ModalSoftware:
             else None
         )
         local = replace(
-            self.local, native_gpu=capture_worker_gpu(self.function.gpu_count, self.gpu)
+            self.local,
+            native_gpu=capture_worker_gpu(
+                self.function.gpu_count,
+                expected_gpu_type=self.function.gpu_type,
+            ),
+        )
+        execution_resources = ExecutionResourcesObservation(
+            provider="modal",
+            milli_cpu=self.function.milli_cpu,
+            memory_mb=self.function.memory_mb,
+            gpu_count=self.function.gpu_count,
+            gpu_type=self.function.gpu_type,
+            timeout_seconds=self.function.timeout_seconds,
+            image_id=self.function.image_id,
         )
         return local.create_adapter(
             assignment,
             working_root=working_root,
             runtime_env=runtime_env,
             isolated_dispatcher=dispatcher,
+            execution_resources=execution_resources,
         )

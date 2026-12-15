@@ -15,7 +15,6 @@ from artisan.schemas.execution.container_environment import (
     PreparedSIFEnvironment,
 )
 from artisan.schemas.execution.prepared_environment import (
-    EnvironmentFile,
     EnvironmentSource,
     PreparedNativeEnvironment,
 )
@@ -28,10 +27,8 @@ def oci() -> PreparedOCIEnvironment:
         source=EnvironmentSource(
             manifest_name="pixi.toml",
             name="default",
-            files=(
-                EnvironmentFile(path="pixi.lock", sha256="a" * 64),
-                EnvironmentFile(path="pixi.toml", sha256="b" * 64),
-            ),
+            selected_manifest_sha256="b" * 64,
+            selected_lock_sha256="a" * 64,
         ),
         platform="linux-64",
         workspace=workspace,

@@ -13,7 +13,6 @@ from artisan.modal.volumes import ModalVolumeMount, validate_volume_mounts
 from artisan.orchestration.runner_api import (
     DerivedWheel,
     EnvironmentSource,
-    GPUCompatibilityProfile,
     LocalLauncherIdentity,
     PreparedCalleePayload,
     PreparedCommandWitness,
@@ -153,7 +152,7 @@ class ImageStartup(_ClosedModel):
 class PreparedModalImage(_ClosedModel):
     """Internal image binding; deployment and scientific call selection are separate."""
 
-    schema_version: Literal[3] = 3
+    schema_version: Literal[4] = 4
     image_id: str = Field(pattern=r"^im-[A-Za-z0-9]+$")
     base_image: str = Field(pattern=r"^.+@sha256:[0-9a-f]{64}$")
     builder_version: Literal["2025.06"] = "2025.06"
@@ -165,7 +164,7 @@ class PreparedModalImage(_ClosedModel):
         encoded = json.dumps(
             self.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
         ).encode()
-        return hashlib.sha256(b"artisan.modal-image-v3\0" + encoded).hexdigest()
+        return hashlib.sha256(b"artisan.modal-image-v4\0" + encoded).hexdigest()
 
 
 class ModalFunctionRuntime(_ClosedModel):
@@ -234,19 +233,9 @@ class RemoteModalCalledOperation(_ClosedModel):
     method_name: Literal["callback"] = "callback"
     environment_name: str | None = None
     image_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    base_image: str = Field(pattern=r"^.+@sha256:[0-9a-f]{64}$")
+    builder_version: Literal["2025.06"] = "2025.06"
     function: ModalFunctionProfile
     runtime: ModalRuntimePayload
-    gpu: GPUCompatibilityProfile | None = None
     callee_software_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     callee_payload: PreparedCalleePayload
-
-    @model_validator(mode="after")
-    def _validate_gpu_profile(self) -> Self:
-        if bool(self.function.gpu_count) != (self.gpu is not None) or (
-            self.gpu is not None and self.gpu.device_count != self.function.gpu_count
-        ):
-            message = (
-                "Remote Modal callee GPU profile differs from its assigned resources"
-            )
-            raise ValueError(message)
-        return self

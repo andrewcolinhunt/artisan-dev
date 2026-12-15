@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Literal, cast
+from typing import Any, Final, Literal, cast
 
 from pydantic import (
     BaseModel,
@@ -23,6 +23,12 @@ NATIVE_WHEEL_DIRECTORY = ".artisan-wheels"
 NATIVE_BINDING_FILENAME = ".artisan-native.json"
 NATIVE_PENDING_FILENAME = ".artisan-native.pending.json"
 NATIVE_ACTIVATION_FILENAME = ".artisan-activation.json"
+DEFAULT_LICENSE_PATTERNS: Final[tuple[str, ...]] = (
+    "AUTHORS*",
+    "COPYING*",
+    "LICEN[CS]E*",
+    "NOTICE*",
+)
 
 _RESERVED_TOP_LEVEL = frozenset(
     {
@@ -68,6 +74,7 @@ class LocalPackageSource(_PreparedModel):
     files: tuple[str, ...] = Field(min_length=1)
     payloads: tuple[SourcePayload, ...] = Field(min_length=1)
     scan_roots: tuple[str, ...] = Field(min_length=1)
+    license_patterns: tuple[str, ...] = DEFAULT_LICENSE_PATTERNS
     membership_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
 
     @model_validator(mode="after")
@@ -95,6 +102,14 @@ class LocalPackageSource(_PreparedModel):
         ):
             msg = (
                 "Local source file and scan-root inventories must be sorted and unique"
+            )
+            raise ValueError(msg)
+        if self.license_patterns != tuple(sorted(set(self.license_patterns))) or any(
+            not pattern or "/" in pattern or "\\" in pattern
+            for pattern in self.license_patterns
+        ):
+            msg = (
+                "Local package license patterns must be unique sorted root-local globs"
             )
             raise ValueError(msg)
         targets = [payload.path for payload in self.payloads]
@@ -128,11 +143,14 @@ def _validate_placeholder_path(value: str) -> None:
 
 
 class EnvironmentSource(_PreparedModel):
-    """Canonical authored bytes and their bounded referenced file closure."""
+    """Canonical sliced environment projection and its referenced file closure."""
 
+    schema_version: Literal[3] = 3
     manifest_name: Literal["pixi.toml", "pyproject.toml"]
     name: str = Field(pattern=r"^[a-zA-Z0-9_-]+$", strict=True)
-    files: tuple[EnvironmentFile, ...] = Field(min_length=2)
+    selected_manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
+    selected_lock_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
+    files: tuple[EnvironmentFile, ...] = ()
     packages: tuple[LocalPackageSource, ...] = ()
     placeholders: tuple[str, ...] = ()
 
@@ -145,8 +163,11 @@ class EnvironmentSource(_PreparedModel):
         if paths != sorted(set(paths)):
             msg = "Source files must be unique and sorted"
             raise ValueError(msg)
-        if self.manifest_name not in paths or "pixi.lock" not in paths:
-            msg = "Environment source must include its canonical manifest and lock"
+        if self.manifest_name in paths or "pixi.lock" in paths:
+            msg = (
+                "Environment source files must not include raw manifest or lock; "
+                "use selected_manifest_sha256 and selected_lock_sha256"
+            )
             raise ValueError(msg)
         roots = [package.root for package in self.packages]
         if roots != sorted(set(roots)):
@@ -171,7 +192,7 @@ class EnvironmentSource(_PreparedModel):
         if not placeholder_set.isdisjoint(path_set):
             msg = "Placeholder wheel paths must be disjoint from captured source files"
             raise ValueError(msg)
-        all_paths = path_set | placeholder_set
+        all_paths = path_set | placeholder_set | {self.manifest_name, "pixi.lock"}
         directories: set[str] = set()
         for entry in all_paths:
             parent = PurePosixPath(entry).parent
@@ -195,7 +216,7 @@ class EnvironmentSource(_PreparedModel):
     @property
     def digest(self) -> str:
         """Identify the selected source without physical source paths."""
-        return _digest("artisan.environment-source-v2", self.model_dump(mode="json"))
+        return _digest("artisan.environment-source-v3", self.model_dump(mode="json"))
 
 
 class DerivedWheel(_PreparedModel):

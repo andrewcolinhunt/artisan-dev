@@ -126,7 +126,7 @@ def test_oci_lookup_rejects_changed_source_without_building(
         update={"native": oci.native.model_copy(update={"source": captured.source})}
     )
     cache = tmp_path / "cache"
-    binding = cache / "oci-v2/synthetic/binding.json"
+    binding = cache / "oci-v3/synthetic/binding.json"
     binding.parent.mkdir(parents=True)
     binding.write_text(target.model_dump_json())
     observed = {
@@ -142,8 +142,16 @@ def test_oci_lookup_rejects_changed_source_without_building(
             lookup_oci_environment(declaration, cache_root=cache, docker=docker)
             == target
         )
+        # Comment-only manifest edits preserve sliced v3 cache hit.
         (source / "pixi.toml").write_text(
-            (source / "pixi.toml").read_text() + "# changed canonical bytes\n"
+            (source / "pixi.toml").read_text() + "# comment-only edit\n"
+        )
+        assert (
+            lookup_oci_environment(declaration, cache_root=cache, docker=docker)
+            == target
+        )
+        (source / "pixi.toml").write_text(
+            (source / "pixi.toml").read_text() + '[dependencies]\npython = "3.12.*"\n'
         )
         with pytest.raises(ValueError, match="prepare it explicitly"):
             lookup_oci_environment(declaration, cache_root=cache, docker=docker)
@@ -182,7 +190,7 @@ def test_repeated_oci_prepare_reuses_before_building_packages(
             ),
         }
     )
-    binding = tmp_path / "oci-v2/prepared/binding.json"
+    binding = tmp_path / "oci-v3/prepared/binding.json"
     binding.parent.mkdir(parents=True)
     binding.write_text(target.model_dump_json())
     base = {
@@ -254,7 +262,7 @@ def test_oci_prepare_cache_hit_must_match_requested_inputs(
             else ("sha256:" if field == "base_image_id" else "") + "9" * 64
         }
     )
-    binding = tmp_path / "oci-v2" / key / "binding.json"
+    binding = tmp_path / "oci-v3" / key / "binding.json"
     binding.parent.mkdir(parents=True)
     binding.write_text(changed.model_dump_json())
     base = {
@@ -311,7 +319,7 @@ def test_sif_prepare_cache_hit_must_match_requested_inputs(
             }
         )
     ).hexdigest()
-    binding = tmp_path / "sif-v2" / key / "binding.json"
+    binding = tmp_path / "sif-v3" / key / "binding.json"
     binding.parent.mkdir(parents=True)
     target = sif.model_copy(update={"sif": binding.parent / "environment.sif"})
     changed = {

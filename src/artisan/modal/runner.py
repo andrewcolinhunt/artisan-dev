@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import logging
 import re
-import time
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, ClassVar, Literal, cast
-from uuid import uuid4
 
 from artisan.execution import CalledOperation
 from artisan.modal.bindings import (
@@ -19,8 +16,6 @@ from artisan.modal.bindings import (
     PreparedModalImage,
     RemoteModalCalledOperation,
 )
-from artisan.modal.gpu import GPUProbe
-from artisan.modal.gpu_owner import GPUProbeOwner
 from artisan.modal.handles import ModalAssignmentHandle
 from artisan.modal.image_store import MissingPreparedImage, lookup_image, publish_image
 from artisan.modal.preparation import BASE_IMAGE, _require_sdk, prepare_image
@@ -55,8 +50,6 @@ from artisan.orchestration.runner_api import (
     CompiledPlan,
     Definition,
     Environment,
-    GPUCompatibilityProfile,
-    OwnershipState,
     Parameters,
     PreparedExternalFiles,
     RunnerResources,
@@ -66,7 +59,6 @@ from artisan.orchestration.runner_api import (
 )
 from artisan.registry import bootstrap_applications
 
-_LOGGER = logging.getLogger("artisan.modal.runner")
 _STARTUP_TIMEOUT_SECONDS = 300
 _CALLBACK_SCALEDOWN_WINDOW_SECONDS = 60
 _IMAGE_ID_TAG = "artisan_image_id"
@@ -493,7 +485,6 @@ class ModalRunner:
 
         self._validate_app_image_collisions(app_image_bindings)
         self._verify_deployment(self.app_name, image.image_id, label="Modal app")
-        gpu = self._measure_gpu(image, profile)
 
         remote_callees: list[RemoteModalCalledOperation] = []
         for (
@@ -509,11 +500,6 @@ class ModalRunner:
                 callee_image.image_id,
                 label=f"Modal callback app for {item.captured.contract.key!r}",
             )
-            callee_gpu = self._measure_gpu_for_function(
-                self._lookup_callback(cb_app_name, callee_profile),
-                callee_image,
-                callee_profile,
-            )
             remote_callees.append(
                 bind_remote_callee(
                     item,
@@ -522,7 +508,6 @@ class ModalRunner:
                     compatibility=callee_compat,
                     profile=callee_profile,
                     applications=applications,
-                    gpu=callee_gpu,
                     external_files=self.external_files,
                     environment_name=self.environment_name,
                 )
@@ -534,72 +519,9 @@ class ModalRunner:
             compatibility,
             resources,
             applications,
-            gpu,
             external_files=self.external_files,
             volumes=profile.mount_inventory(),
             remote_callees=tuple(remote_callees),
-        )
-
-    def _measure_gpu_for_function(
-        self,
-        function: ModalFunction,
-        image: PreparedModalImage,
-        profile: ModalFunctionProfile,
-    ) -> GPUCompatibilityProfile | None:
-        if not profile.gpu_count:
-            return None
-        compatibility = image.startup.worker.compatibility
-        if compatibility is None:
-            msg = "Prepared Modal image lacks worker compatibility metadata"
-            raise ValueError(msg)
-        request = GPUProbe(
-            nonce=uuid4(),
-            function=profile,
-            runtime=image.startup.runtime,
-            compatibility=compatibility,
-        )
-        owner = GPUProbeOwner(function, request)
-        # A fresh probe uses the deployed class and may wait for a cold worker.
-        deadline = time.monotonic() + min(
-            profile.timeout_seconds, _STARTUP_TIMEOUT_SECONDS
-        )
-        try:
-            owner.start()
-            measured = owner.result(max(0.0, deadline - time.monotonic()))
-            if owner.ownership_state() != OwnershipState.CLOSED:
-                message = "GPU measurement owner did not close"
-                raise RuntimeError(message)
-            host = measured.observed_host()
-            gpu_profile = measured.compatibility_profile()
-            _LOGGER.info(
-                "Modal GPU probe measured host: %s",
-                host.model_dump_json(),
-                extra={"gpu_host": host, "gpu_profile": gpu_profile},
-            )
-            return gpu_profile
-        except BaseException as error:
-            owner.request_close(deadline)
-            message = "Modal GPU qualification failed"
-            raise AssignmentLaunchError(
-                message,
-                handles=(),
-                worker_owners=(owner,),
-                cancellation=CancellationAcknowledgement(
-                    CancellationStatus.CONFIRMED
-                    if owner.ownership_state() == OwnershipState.CLOSED
-                    else CancellationStatus.UNKNOWN
-                ),
-            ) from error
-
-    def _measure_gpu(
-        self,
-        image: PreparedModalImage,
-        profile: ModalFunctionProfile,
-    ) -> GPUCompatibilityProfile | None:
-        if not profile.gpu_count:
-            return None
-        return self._measure_gpu_for_function(
-            self._lookup_profile(profile, max_containers=1), image, profile
         )
 
     def _lookup_cls(
@@ -636,17 +558,6 @@ class ModalRunner:
             "assignment",
             profile,
             max_containers=effective,
-        )
-
-    def _lookup_callback(
-        self, app_name: str, profile: ModalFunctionProfile
-    ) -> ModalFunction:
-        return self._lookup_cls(
-            app_name,
-            "CallbackWorker",
-            "callback",
-            profile,
-            max_containers=None,
         )
 
     def _lookup_function(self, software: ModalSoftware) -> ModalFunction:

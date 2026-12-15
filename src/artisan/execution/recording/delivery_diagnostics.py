@@ -30,6 +30,7 @@ from artisan.schemas.execution.delivery_diagnostics import (
     MAX_DIAGNOSTIC_MESSAGE,
     DeliveryDiagnostics,
     DiagnosticOutcome,
+    ExecutionResourcesObservation,
     InvocationDiagnostic,
 )
 from artisan.schemas.execution.gpu import ObservedGPUHost
@@ -65,6 +66,7 @@ class DeliveryRecorder:
         sensitive_values: tuple[str, ...],
         storage: StorageConfig | None = None,
         gpu_host: ObservedGPUHost | None = None,
+        execution_resources: ExecutionResourcesObservation | None = None,
     ) -> None:
         self.timestamp_start = datetime.now(UTC)
         self.redactor = CommandRecorder()
@@ -73,6 +75,7 @@ class DeliveryRecorder:
             self.redactor.add_sensitive_data(storage.options)
             self.redactor.add_sensitive_data(storage.delta_options)
         self.gpu_host = gpu_host
+        self.execution_resources = execution_resources
         self.invocations: list[InvocationDiagnostic] = []
         self.receipt: SealedDelivery | None = None
         self.cleanup: Literal["closed", "unknown"] = "unknown"
@@ -230,6 +233,7 @@ class DeliveryRecorder:
             if science is not None
             else None,
             gpu_host=self.gpu_host,
+            execution_resources=self.execution_resources,
         )
 
 
@@ -306,6 +310,7 @@ def capture_delivery_diagnostics(
     sensitive_values: tuple[str, ...],
     storage: StorageConfig | None = None,
     gpu_host: ObservedGPUHost | None = None,
+    execution_resources: ExecutionResourcesObservation | None = None,
 ) -> Iterator[DeliveryRecorder | None]:
     """Keep optional observation/publishing failures from replacing the real outcome."""
     if sink is None:
@@ -313,7 +318,10 @@ def capture_delivery_diagnostics(
         return
     try:
         recorder = DeliveryRecorder(
-            sensitive_values=sensitive_values, storage=storage, gpu_host=gpu_host
+            sensitive_values=sensitive_values,
+            storage=storage,
+            gpu_host=gpu_host,
+            execution_resources=execution_resources,
         )
     except Exception as error:
         _unavailable(delivery, error)

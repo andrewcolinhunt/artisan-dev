@@ -77,14 +77,14 @@ def _base_dependency_paths(
 ) -> tuple[str, ...]:
     """Select manifest, lock, assets, and package metadata without local code."""
     source_paths = {record.path for record in source.files}
-    selected = set(input_paths)
+    selected = {source.manifest_name, "pixi.lock", *input_paths}
     for package in source.packages:
         manifest = (
             "pyproject.toml"
             if package.root == "."
             else str(PurePosixPath(package.root) / "pyproject.toml")
         )
-        if manifest in source_paths:
+        if manifest in source_paths or manifest == source.manifest_name:
             selected.add(manifest)
     return tuple(sorted(selected))
 
@@ -164,11 +164,18 @@ def _add_builder_files(
 ) -> None:
     if builder is None:
         return
-    for record in sorted(builder.source.files, key=lambda item: item.path):
+    builder_paths = sorted(
+        {
+            builder.source.manifest_name,
+            "pixi.lock",
+            *(record.path for record in builder.source.files),
+        }
+    )
+    for rel_path in builder_paths:
         _add_file_deterministic(
             archive,
-            builder.workspace / record.path,
-            str(builder_workspace / record.path).lstrip("/"),
+            builder.workspace / rel_path,
+            str(builder_workspace / rel_path).lstrip("/"),
         )
 
 

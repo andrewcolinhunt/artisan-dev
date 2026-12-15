@@ -19,7 +19,6 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    TypeAdapter,
     field_validator,
     model_validator,
 )
@@ -50,7 +49,7 @@ from artisan.modal.bindings import (
     RemoteModalCalledOperation,
 )
 from artisan.modal.diagnostics import redacted_message
-from artisan.modal.gpu import GPUProbe, capture_worker_gpu, probe_gpu
+from artisan.modal.gpu import capture_worker_gpu
 from artisan.modal.runtime import (
     try_capture_modal_task_id,
     verify_modal_function,
@@ -59,7 +58,6 @@ from artisan.modal.runtime import (
 from artisan.modal.worker import verify_worker_activation
 from artisan.orchestration.runner_api import (
     CommandOwnershipError,
-    GPUCompatibilityProfile,
     OwnershipState,
     PreparedCalleePayload,
 )
@@ -121,7 +119,6 @@ class ModalCallbackCall(BaseModel):
     transfer_prefix: str = Field(min_length=1)
     function: ModalFunctionProfile
     runtime: ModalRuntimePayload
-    gpu: GPUCompatibilityProfile | None = None
     callee_payload: PreparedCalleePayload
     request: CalleeInvocationRequest
 
@@ -134,12 +131,7 @@ class ModalCallbackCall(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def _validate_gpu(self) -> Self:
-        if bool(self.function.gpu_count) != (self.gpu is not None) or (
-            self.gpu is not None and self.gpu.device_count != self.function.gpu_count
-        ):
-            msg = "Modal callback GPU profile differs from its assigned resources"
-            raise ValueError(msg)
+    def _validate_call_id(self) -> Self:
         if self.request.call_id != self.call_id:
             msg = "Modal callback call_id differs from its invocation request"
             raise ValueError(msg)
@@ -180,11 +172,6 @@ class ModalCallbackResult(BaseModel):
             msg = "Closed callback result requires exactly one response or error"
             raise ValueError(msg)
         return self
-
-
-_REQUEST: TypeAdapter[ModalCallbackCall | GPUProbe] = TypeAdapter(
-    ModalCallbackCall | GPUProbe
-)
 
 
 def _open_transfer_volume(volume_id: str) -> Any:
@@ -257,13 +244,13 @@ def _finish_gate(gate: UnitCommandGate, *, failed: bool) -> bool:
 
 
 def invoke_callback(encoded: bytes) -> bytes:
-    """Execute one remote Modal callback or GPU probe under an exclusive lease.
+    """Execute one remote Modal callback under an exclusive lease.
 
     If command cleanup cannot be confirmed, the container lease remains locked
     and local scratch is retained so the warm container is never reused after an
     unresolved invocation.
     """
-    request = _REQUEST.validate_json(encoded)
+    request = ModalCallbackCall.model_validate_json(encoded)
     if not _lease.acquire(blocking=False):
         msg = "Modal callback worker already has an active or unresolved call"
         raise CommandOwnershipError(msg)
@@ -272,11 +259,6 @@ def invoke_callback(encoded: bytes) -> bytes:
     preserve_working = False
     gate: UnitCommandGate | None = None
     try:
-        if isinstance(request, GPUProbe):
-            reply = probe_gpu(request)
-            closed = True
-            return reply.model_dump_json().encode()
-
         reject_nested_native_scope()
         preserve_working = request.request.preserve_working
         call_dir = CALLBACK_WORKING_ROOT / f"call-{request.nonce}"
@@ -292,7 +274,10 @@ def invoke_callback(encoded: bytes) -> bytes:
             verify_worker_activation()
             verify_modal_runtime(request.runtime)
             verify_modal_function(request.function)
-            gpu_alloc = capture_worker_gpu(request.function.gpu_count, request.gpu)
+            gpu_alloc = capture_worker_gpu(
+                request.function.gpu_count,
+                expected_gpu_type=request.function.gpu_type,
+            )
             verified_mounts = tuple(
                 mount.mount_path for mount in request.function.mount_inventory()
             )
@@ -519,7 +504,6 @@ class RemoteModalCallbackDispatcher:
                 transfer_prefix=transfer_prefix,
                 function=callee.function,
                 runtime=callee.runtime,
-                gpu=callee.gpu,
                 callee_payload=callee.callee_payload,
                 request=request,
             )
