@@ -31,11 +31,19 @@ grouping inside the composite.
    Pydantic `Params` model and matching `params` field when needed.
 2. Implement `compose(self, ctx: CompositeContext) -> None` with `ctx.input`,
    `ctx.call`, and `ctx.output`. Import these types from `artisan.composites`.
-3. Pass scientific inputs and effective parameters to each `ctx.call`. Use a
-   unique `name` when it makes repeated calls easier to identify.
+3. Pass scientific inputs and effective parameters to each `ctx.call`. Omitting
+   an input role uses the child `InputSpec`'s declared default artifact(s) if
+   any (`snapshot_default()`), whereas passing `role: []` explicitly binds zero
+   artifacts. Use a unique `name` when it makes repeated calls easier to
+   identify.
 4. Bind every declared public output exactly once. An ordered list of references
    concatenates streams and preserves duplicate occurrences. Only optional
    outputs may be explicitly empty.
+
+For root input partitioning, set `independent_input_streams = True` when
+unequal-length root input roles should run as one stream (cannot be combined
+with `group_by`), and `shared_input_roles = (...)` for required singleton input
+roles attached once to every root partition.
 
 References contain wiring, not artifact values or futures. Loops and conditions
 may depend on parameters, but not on future output contents. For a
@@ -68,10 +76,19 @@ lineage from filenames.
 ## Execute and verify
 
 Submit through the same `pipeline.run(Definition, ...)` or
-`pipeline.submit(Definition, ...)` used for operations. Runner placement,
-resources, grouping, batching, cache, and failure policies belong to that outer
-submission. Each command child may declare its own canonical tool `Environment`;
-preparation remains explicit through the selected runner.
+`pipeline.submit(Definition, ...)` used for operations. Pipeline workers require
+composites defined in installed, importable modules; classes defined in
+`__main__` or notebook cells work only for standalone `run_operation` or
+`Executor.run`. Runner placement, resources, grouping, batching, cache, and
+failure policies belong to that outer submission. Each command child may declare
+its own canonical tool `Environment`; preparation remains explicit through the
+selected runner.
+
+A static `CompositeDefinition` can also serve as a `CalledOperation` target
+inside a creator's configured `run_operation` calls: bind all required composite
+parameters in `CalledOperation.params` so `compose()` compiles statically at
+capture time. Nested callbacks (`calls_operations = True` inside a composite
+callback) are forbidden.
 
 Declare `runner_resources`, `batch_strategy`, and `group_by` defaults on a
 composite when it needs reusable outer settings. Submission overrides patch only

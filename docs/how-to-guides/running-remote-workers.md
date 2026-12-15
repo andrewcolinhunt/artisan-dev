@@ -31,22 +31,43 @@ runner = ModalRunner(
 runner.prepare(Align)
 ```
 
-Preparation builds a layered Modal image (tool environments cached below worker
-dependencies and local wheels) and deploys a fixed-name Modal application
-(`app_name`) in `environment_name` (or Modal's active environment when omitted)
-containing `AssignmentWorker` and `CallbackWorker` classes. Because resources
-(`cpus`, `memory_gb`, `gpus`, `gpu_type`, `time_limit`), read-only `volumes`,
-and `max_containers` are applied at call time via `Cls.with_options()`, changing
-runtime placement does not deploy a new Modal app. Preparation is separate from
-pipeline execution. Custom `base_image` overrides must provide `git` if any
-locked worker or tool environment contains `git+` PyPI dependencies.
+Create one `ModalRunner` per distinct tool-environment family, with a fixed
+`app_name` and an explicit `environment_name` (to isolate branches or
+workspaces from Modal's default environment). Preparation builds a layered
+Modal image (tool environments cached below worker dependencies and local
+wheels) and deploys a fixed-name Modal application (`app_name`) in
+`environment_name` (or Modal's active environment when omitted) containing
+weightless `AssignmentWorker` and `CallbackWorker` `Cls` definitions tagged
+with the image ID. Because runtime placement (`cpus`, `memory_gb`, `gpus`,
+`gpu_type`, `time_limit`), read-only `volumes`, and `max_containers` bind at
+call time via `Cls.with_options()`, changing operational placement does not
+deploy a new Modal app. `prepare()` still validates the `runner_resources`
+passed to it (merged over the operation's defaults), so when preparing an
+operation whose portable defaults request GPUs without a Modal `gpu_type`, pass
+minimal valid CPU resources (for example
+`RunnerResources(cpus=1, memory_gb=2, gpus=0, extra={})`) or a valid canonical
+`gpu_type`. Preparation is separate from pipeline execution. Custom
+`base_image` overrides must provide `git` if any locked worker or tool
+environment contains `git+` PyPI dependencies.
 
 For [configuration-selected calls](writing-creator-operations.md#select-calls-through-run-configuration)
-on Modal, pass the same `called_operations` mapping to preparation and submission.
-Worker-environment callbacks run in-process on the parent container; isolated
-foreign-environment callbacks route to a deployed `CallbackWorker` app in the
-same `environment_name` (configured via `callback_app_names` or a derived
-`<app_name>-cb-<key>` default).
+on Modal, pass the same `called_operations` mapping to preparation and
+submission. Worker-environment callbacks run in-process on the parent
+container; omit worker-only callees from `callback_app_names` (passing an
+in-process key raises `ValueError`). Isolated foreign-environment callbacks
+route to a deployed `CallbackWorker` app in the same `environment_name`,
+selected through `callback_app_names` (for foreign-tool callees only) or the
+derived `<app_name>-cb-<key>` default (within Modal's 64-character app-name
+limit). Distinct foreign tool environments cannot share an
+`(environment_name, app_name)` target, and Modal allows at most one distinct
+foreign tool environment on the parent and at most one per isolated callback
+entry.
+
+When preparing several tool-family runners in one script, warm the shared
+worker base image serially first, then prepare the remaining families in
+parallel with
+`ProcessPoolExecutor(mp_context=multiprocessing.get_context("spawn"), max_tasks_per_child=1)`
+so each worker starts with isolated Modal SDK state.
 
 For an Apple Silicon Mac controller, prepare the Modal worker image on
 Linux x86-64. Give the controller the same locked worker project, local source files
@@ -66,9 +87,12 @@ for this runtime cost.
 
 ## Select Modal GPUs
 
-Request Modal GPUs with a positive `gpus` count and an explicit canonical
-`gpu_type` in `RunnerResources.extra`, passing the same resources to both
-`runner.prepare(...)` and pipeline submission:
+Request Modal GPUs at submission time with a positive `gpus` count and an
+explicit canonical `gpu_type` in `RunnerResources.extra`. Because
+`runner.prepare(...)` deploys weightless `Cls` definitions and binds runtime
+resources at call time via `Cls.with_options()`, you do not need to pass the
+same operational allocation to `prepare()` and submission; `prepare()` only
+validates the `runner_resources` it receives:
 
 ```python
 from artisan.modal import CANONICAL_MODAL_GPU_TYPES
@@ -102,16 +126,30 @@ images, or deploying functions, and never rewrites it:
   verifies the observed `nvidia-smi` hardware class and CUDA driver libraries
   inside the worker before unpickling. Requesting `"H100"` accepts both H100
   and opportunistic H200 hosts; specify `"H100!"` when strict H100-only
-  placement is required. Changing operational knobs such as `cpus`,
-  `memory_gb`, or `time_limit` preserves the scientific cache key while
-  recording the observed placement in `_artisan/diagnostics/`.
+  placement is required.
+
+Changing operational placement knobs (`cpus`, `memory_gb`, `time_limit`,
+`volumes`, `app_name`, `image_id`, `max_containers`) does not change the
+scientific cache key; Artisan records observed placement in
+`_artisan/diagnostics/`. Changing `(gpu_count, gpu_type)` when `gpus > 0` or
+changing scientific software inputs (base image, builder version, worker or tool
+environments, or remote callback definitions) invalidates the cache key.
 
 ## Submit through the same pipeline API
 
-Pass the configured runner to `pipeline.run(..., step_runner=runner)` or to
-`PipelineManager.create(..., default_step_runner=runner)`. Operations and
-composites use the same submission interface. No Modal fields belong on the
-operation and no execute-only HTTP endpoint is required.
+Pass each family's configured `ModalRunner` to
+`pipeline.run(..., step_runner=runner)`. Do not set `ModalRunner` as
+`default_step_runner` in pipelines that include curator steps: `ModalRunner`
+implements `AssignmentRunner` (creators and composites) only, not
+`CuratorRunner`, so running a curator on `ModalRunner` raises `TypeError`.
+Keep `default_step_runner` set to a local `CuratorRunner` — use a prepared
+`LocalRunner(environment=...)` rather than bare `LocalRunner()`. Running any
+upstream creator or curator on bare `LocalRunner()` disables software caching
+for that step, produces fresh producer identity on every run, and cascades
+cache misses into every downstream step, including cacheable Modal steps.
+Operations and composites use the same `step_runner` submission interface. No
+Modal fields belong on the operation and no execute-only HTTP endpoint is
+required.
 
 The controller owns pipeline state, staging, and accepted results on the local
 filesystem. The Modal runner transfers each unit's frozen inputs and staged

@@ -1306,12 +1306,23 @@ A command body that calls `run_operation` declares `calls_operations = True`
 so preparation can verify that its environment contains the Python packages
 needed for the selected creators. Python command adapters are checked automatically.
 
+`CalledOperation` accepts both creator operations and static
+`CompositeDefinition`s (with all required composite parameters bound in
+`CalledOperation.params` so composition compiles statically at capture time).
+Nested callbacks are forbidden: a callee (or any child of a composite callee)
+cannot declare `calls_operations = True` or bind its own `called_operations`.
+
 `LocalRunner` supports configured calls with native Pixi tools. With
 `ModalRunner`, pass the same `called_operations` mapping to `prepare()` and
-the pipeline run. Select native Python creators and run the parent in the
-prepared worker environment. Each callback runs inside its caller's interpreter.
-Docker and Apptainer tool delivery do not support configured calls. Static
-composites remain available through standalone calls.
+the pipeline run. Callbacks whose tool requirements match the prepared worker
+environment run in-process on the parent container; omit them from
+`callback_app_names` (passing an in-process key raises `ValueError`). Isolated
+callbacks that need a foreign tool environment route to a deployed
+`CallbackWorker` app in the same `environment_name`, configured via
+`callback_app_names` or the derived `<app_name>-cb-<key>` default (within
+Modal's 64-character limit). Modal allows at most one distinct foreign tool
+environment on the parent and at most one per isolated callback entry. Docker
+and Apptainer tool delivery do not support configured calls.
 
 Changing a selected operation or fixed setting changes the parent's cache
 identity. Selecting a noncacheable operation disables parent reuse. The parent

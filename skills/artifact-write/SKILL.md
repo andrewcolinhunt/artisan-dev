@@ -53,10 +53,12 @@ calls are not a public helper to import.
   domain package. Give them a unique, matching type key and frozen
   `artifact_type` default, plus an `artifacts/<unique_name>` table path.
   Registration happens on import; no enum edit or manual registry mutation is
-  needed. Export the model through an installed application registration module
-  that also imports its operations. Declare that module with
-  `application_modules` on pipeline creation or resume. Standalone readers use
-  `artisan.registry.bootstrap_applications` before opening the store.
+  needed. Export the model through the application's lightweight root or schemas
+  registration module loaded by `application_modules` on pipeline creation or
+  resume and by `artisan.registry.bootstrap_applications` in standalone readers,
+  without eagerly importing operations. List operation modules separately as
+  plain strings in `__artisan_operations__` so store readers and workers can
+  load artifact types without importing heavy operation dependencies.
   Workers, inspection, repair, and replay need these trusted definitions. See
   [application loading](../../docs/how-to-guides/configuring-execution.md#load-application-definitions-in-every-process).
 - **Reference state:** Construction with only `artifact_id` and `artifact_type`
@@ -140,7 +142,7 @@ class BinaryArtifact(Artifact):
         cls,
         content: bytes,
         original_name: str,
-        step_number: int,
+        step_number: int | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> Self:
         """Create a mutable draft from bytes and a filename."""
@@ -181,14 +183,27 @@ Keep optional descriptors out until the domain needs them. If adding a byte
 count, for example, derive it in `draft()`, persist it, and validate it against
 `len(content)` in `_validate_identity_descriptors()` when content is present.
 
-## Externally backed types
+## Externally backed types and external references
 
-For a complete external file of any size, use `FileRefArtifact` from
-`artisan.schemas`; it supports both existing inputs and generated outputs.
-Write generated files under the operation's `files_dir` so the creator lifecycle
-relocates them to `files_root` and updates `path`. Other external locators stay
-where they are. Use `AppendableArtifact` for independently addressed JSONL
-records in a shared file. Read the
+Distinguish two external-data patterns before adding a custom model:
+
+- **`EXTERNAL_REFERENCE = True` (externally owned installations):** Use
+  `ExternalFilesArtifact` or `ModelWeightsArtifact` from
+  `artisan.schemas.external_artifacts` (registered explicitly via
+  `application_modules`, not on ordinary `artisan.schemas` import) for large
+  read-only datasets or pinned model checkpoints that stay in an external
+  installation. They are ordinary artifacts holding a canonical
+  `ExternalFilesDescriptor` (plus `model_family` on `ModelWeightsArtifact`),
+  accessed through `external_root` without copying bytes into `files_root` or
+  supporting `_materialize_content()` or `read_content()`.
+- **`EXTERNALLY_BACKED = True` (store-managed carriers):** Use `FileRefArtifact`
+  from `artisan.schemas` for a complete external file of any size (both existing
+  inputs and generated outputs), or `AppendableArtifact` for independently
+  addressed JSONL records in a shared file.
+
+Write generated `FileRefArtifact` files under the operation's `files_dir` so the
+creator lifecycle relocates them to `files_root` and updates `path`. Other
+external locators stay where they are. Read the
 [file reference implementation](../../src/artisan/schemas/artifact/file_ref.py)
 before introducing a domain-specific external type or subclass.
 

@@ -271,6 +271,57 @@ def test_skill_reference_imports_are_checked(
         test_published_python_uses_only_supported_facades()
 
 
+def _markdown_links(path: Path) -> Iterator[str]:
+    lines = path.read_text().splitlines()
+    index = 0
+    while index < len(lines):
+        match = _FENCE.match(lines[index])
+        if match is not None:
+            fence = match.group(1)
+            closing = re.compile(
+                rf"^\s{{0,3}}{re.escape(fence[0])}{{{len(fence)},}}\s*$"
+            )
+            index += 1
+            while index < len(lines) and closing.match(lines[index]) is None:
+                index += 1
+            index += 1
+            continue
+        for target in re.findall(r"\]\(([^)#]+)(?:#[^)]*)?\)", lines[index]):
+            yield target.strip()
+        index += 1
+
+
+def _assert_portable_links(markdown: Path, skill_root: Path) -> None:
+    resolved_root = skill_root.resolve()
+    for target in _markdown_links(markdown):
+        if target.startswith(("http://", "https://", "mailto:")):
+            continue
+        resolved = (markdown.parent / target).resolve()
+        assert resolved.is_relative_to(resolved_root), (
+            f"{markdown.relative_to(skill_root)} links outside its skill directory: "
+            f"{target}"
+        )
+        assert resolved.is_file(), (
+            f"{markdown.relative_to(skill_root)} links missing target: {target}"
+        )
+        assert resolved.read_text().strip(), (
+            f"{markdown.relative_to(skill_root)} links empty target: {target}"
+        )
+
+
+def test_portable_links_rejects_links_outside_skill_directory(tmp_path: Path) -> None:
+    skill_root = tmp_path / "example"
+    ref_file = skill_root / "references" / "guide.md"
+    ref_file.parent.mkdir(parents=True)
+    (tmp_path / "outside.md").write_text("# Outside\n")
+    ref_file.write_text(
+        "```python\nhandlers[0](arg)\n```\nSee [outside](../../outside.md).\n"
+    )
+
+    with pytest.raises(AssertionError, match="links outside its skill directory"):
+        _assert_portable_links(ref_file, skill_root)
+
+
 def test_canonical_skills_are_discoverable_and_portable(tmp_path: Path) -> None:
     marketplace = json.loads(
         (_ROOT / ".claude-plugin" / "marketplace.json").read_text()
@@ -281,22 +332,39 @@ def test_canonical_skills_are_discoverable_and_portable(tmp_path: Path) -> None:
         f"./skills/{entry.parent.name}" for entry in canonical
     ]
     for entry in canonical:
+        skill_name = entry.parent.name
         for host in (".agents", ".claude"):
-            discovered = _ROOT / host / "skills" / entry.parent.name
+            discovered = _ROOT / host / "skills" / skill_name
             assert discovered.is_symlink()
             assert discovered.resolve() == entry.parent.resolve()
             assert (discovered / "SKILL.md").read_text() == entry.read_text()
 
-    copied = tmp_path / "pipeline-operate"
-    shutil.copytree(_ROOT / "skills" / "pipeline-operate", copied)
-    links = re.findall(
-        r"\]\((references/[^)#]+)(?:#[^)]*)?\)", copied.joinpath("SKILL.md").read_text()
-    )
-    assert links, "The operating skill must carry its referenced instructions."
-    for link in links:
-        reference = copied / link
-        assert reference.resolve().is_relative_to(copied.resolve())
-        assert reference.read_text().strip()
+        copied = tmp_path / skill_name
+        shutil.copytree(entry.parent, copied)
+        skill_md = copied / "SKILL.md"
+        ref_links = [
+            target
+            for target in _markdown_links(skill_md)
+            if target.startswith("references/")
+        ]
+        references_dir = copied / "references"
+        if skill_name == "pipeline-operate" or references_dir.is_dir():
+            assert ref_links, (
+                f"Skill {skill_name!r} must carry its referenced instructions."
+            )
+        for link in ref_links:
+            reference = (copied / link).resolve()
+            assert reference.is_relative_to(copied.resolve())
+            assert reference.is_file()
+            assert reference.read_text().strip()
+        if skill_name == "pipeline-operate":
+            _assert_portable_links(skill_md, copied)
+        if references_dir.is_dir():
+            reference_files = sorted(references_dir.rglob("*.md"))
+            assert reference_files
+            for ref_file in reference_files:
+                assert ref_file.read_text().strip()
+                _assert_portable_links(ref_file, copied)
 
 
 def test_published_python_uses_only_supported_facades() -> None:
