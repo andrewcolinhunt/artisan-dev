@@ -247,27 +247,33 @@ def test_named_runner_uses_deployed_exact_normal_lookup(
     assert harness is not None
     environment = importlib.import_module("final_environment")
     app = Mock(app_id="ap-owned")
+    app.cls.return_value = lambda cls: cls
     report = {}
-    monkeypatch.setattr(environment.modal, "App", lambda: app)
-    monkeypatch.setattr(environment, "_function", Mock())
+    monkeypatch.setattr(environment.modal, "App", lambda **_kwargs: app)
+    monkeypatch.setattr(environment.modal.Image, "from_id", Mock(return_value=Mock()))
     monkeypatch.setattr(environment, "publish_image", Mock())
     monkeypatch.setattr(
         environment,
         "stop_application",
         lambda identity: {"app_id": identity, "tasks": 0},
     )
-    lookup = Mock()
-    monkeypatch.setattr(environment.modal.Function, "from_name", lookup)
+    cls_handle = Mock()
+    cls_handle.with_options.return_value = Mock(return_value=Mock(assignment=Mock()))
+    lookup = Mock(return_value=cls_handle)
+    monkeypatch.setattr(environment.modal.Cls, "from_name", lookup)
+    from artisan.modal.resolution import function_profile
     from artisan.orchestration.runner_api import RunnerResources
 
     resources = RunnerResources(cpus=1, memory_gb=1, gpus=0, time_limit="00:03:00")
     with environment.named_runner(
         prepared[0], tmp_path / "pixi.toml", tmp_path, resources, report, Mock()
     ) as runner:
-        profile = environment.function_profile(prepared[0].image_id, resources)
-        runner._lookup_profile(prepared[0], profile)
+        profile = function_profile(prepared[0].image_id, resources)
+        runner._lookup_profile(profile)
         lookup.assert_called_once_with(
-            app.deploy.call_args.kwargs["name"], "assignment"
+            app.deploy.call_args.kwargs["name"],
+            "AssignmentWorker",
+            environment_name=None,
         )
     assert report["worker_app_cleanup"] == {"app_id": "ap-owned", "tasks": 0}
 

@@ -193,10 +193,17 @@ def _open_transfer_volume(volume_id: str) -> Any:
     return modal.Volume.from_id(volume_id)
 
 
-def _lookup_modal_function(app_name: str, function_name: str) -> Any:
-    import modal
+def _lookup_modal_cls(callee: RemoteModalCalledOperation) -> Any:
+    from artisan.modal._cls_workers import bind_worker_cls
 
-    return modal.Function.from_name(app_name, function_name)
+    return bind_worker_cls(
+        callee.app_name,
+        callee.cls_name,
+        callee.method_name,
+        callee.function,
+        environment_name=callee.environment_name,
+        max_containers=None,
+    )
 
 
 def _download_blobs(
@@ -468,7 +475,7 @@ class RemoteModalCallbackDispatcher:
         with self._lock:
             fn = self._functions.get(selection_key)
             if fn is None:
-                fn = _lookup_modal_function(callee.app_name, callee.function_name)
+                fn = _lookup_modal_cls(callee)
                 self._functions[selection_key] = fn
             return callee, fn
 

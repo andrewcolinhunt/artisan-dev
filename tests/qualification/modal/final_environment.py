@@ -14,10 +14,9 @@ from final_apps import app_control, recorded_apps
 from progress import Progress
 
 from artisan.modal import ModalRunner
+from artisan.modal._cls_workers import AssignmentWorker, CallbackWorker
 from artisan.modal.bindings import PreparedModalImage
 from artisan.modal.image_store import publish_image
-from artisan.modal.resolution import function_profile
-from artisan.modal.runner import _deployment_name, _function
 from artisan.orchestration.runner_api import Environment, RunnerResources
 
 
@@ -48,18 +47,29 @@ def named_runner(
     report: dict[str, object],
     progress: Progress,
 ) -> Iterator[ModalRunner]:
-    """Prepare one exact named function; invocation uses normal provider lookup."""
+    """Prepare one exact named Cls app; invocation uses normal provider lookup."""
+    del resources
     name = "qualification-" + uuid4().hex[:16]
-    profile = function_profile(binding.image_id, resources)
-    deployment = _deployment_name(name, binding, profile)
-    app = modal.App()
-    _function(app, profile)
+    app = modal.App(tags={"artisan_image_id": binding.image_id})
+    cls_kwargs = {
+        "image": modal.Image.from_id(binding.image_id),
+        "gpu": None,
+        "volumes": {},
+        "max_containers": None,
+        "retries": 0,
+        "startup_timeout": 300,
+        "scaledown_window": 60,
+        "single_use_containers": False,
+        "include_source": False,
+    }
+    app.cls(**cls_kwargs)(AssignmentWorker)
+    app.cls(**cls_kwargs)(CallbackWorker)
     publish_image(binding, cache_root=cache)
-    progress.update(phase="deploying", deployment=deployment)
-    report["deployment"] = deployment
+    progress.update(phase="deploying", deployment=name)
+    report["deployment"] = name
     failed = False
     try:
-        app.deploy(name=deployment)
+        app.deploy(name=name)
         assert app.app_id is not None
         report["worker_app_id"] = app.app_id
         progress.update(phase="deployed", worker_app_id=app.app_id)

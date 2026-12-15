@@ -185,9 +185,7 @@ def test_deployment_identity_changes_but_scientific_digest_ignores_placement(
         volumes=(_volume("vo-replica", target),),
     )
     assert first.software_digest == second.software_digest
-    assert runner._deployment_name(
-        "example", image, first.function
-    ) != runner._deployment_name("example", image, second.function)
+    assert first.function != second.function
     assert first.external_provider == "modal"
     assert first.external_mounts[0].source_id == "vo-selected"
     assert first.external_mounts[0].target == MOUNT
@@ -199,23 +197,37 @@ def test_function_mounts_exact_resolved_volume_read_only(
 ) -> None:
     import modal
 
-    application = modal.App()
+    from artisan.modal._cls_workers import bind_worker_cls
+
     options = []
     volume, read_only = Mock(), Mock()
     volume.read_only.return_value = read_only
     lookup = Mock(return_value=volume)
     monkeypatch.setattr(modal.Volume, "from_id", lookup)
-    monkeypatch.setattr(modal.Image, "from_id", Mock(return_value=Mock()))
-    monkeypatch.setattr(
-        modal.App,
-        "function",
-        lambda _self, **kwargs: options.append(kwargs) or (lambda fn: fn),
-    )
+    bound_method = Mock()
+    bound_cls = Mock(return_value=SimpleNamespace(assignment=bound_method))
+
+    class _FakeCls:
+        def with_options(self, **kwargs: object) -> object:
+            options.append(kwargs)
+            return bound_cls
+
+    monkeypatch.setattr(modal.Cls, "from_name", Mock(return_value=_FakeCls()))
     profile = function_profile("im-example", _resources(), volumes=(_volume(),))
-    runner._function(application, profile)
+    assert (
+        bind_worker_cls("example", "AssignmentWorker", "assignment", profile)
+        is bound_method
+    )
     lookup.assert_called_once_with("vo-selected")
     volume.read_only.assert_called_once_with()
-    assert options[0]["volumes"] == {str(MOUNT): read_only}
+    assert options == [
+        {
+            "cpu": 1.0,
+            "memory": 1024,
+            "timeout": 60,
+            "volumes": {str(MOUNT): read_only},
+        }
+    ]
 
 
 def _observed_definition() -> SimpleNamespace:
@@ -314,7 +326,9 @@ def test_missing_volume_endpoint_does_not_deploy_or_read_payloads(
         lambda *_args: image.startup.worker.compatibility,
     )
     monkeypatch.setattr(runner, "resolve_volume_mounts", lambda _bindings: (_volume(),))
-    monkeypatch.setattr(ModalRunner, "_deployment_exists", lambda *_args: False)
+    monkeypatch.setattr(
+        ModalRunner, "_check_deployment", lambda *_args: ("missing", None)
+    )
     provision = Mock(side_effect=AssertionError("unexpected provisioning"))
     monkeypatch.setattr(ModalRunner, "_prepare", provision)
     instance = ModalRunner(
@@ -326,6 +340,6 @@ def test_missing_volume_endpoint_does_not_deploy_or_read_payloads(
         ),
         external_files={"c" * 32: _files()},
     )
-    with pytest.raises(ValueError, match="selected volumes is not prepared"):
+    with pytest.raises(ValueError, match="not prepared"):
         instance.resolve(compile_definition(DataTransformer), _resources())
     provision.assert_not_called()

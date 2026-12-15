@@ -35,9 +35,12 @@ class ImageEnvironment(_ClosedModel):
 
     source: EnvironmentSource
     wheels: tuple[DerivedWheel, ...] = ()
+    is_worker: bool = False
 
     @property
     def workspace(self) -> Path:
+        if self.is_worker:
+            return Path("/opt/artisan/worker")
         return Path("/opt/artisan/environments-v2") / self.source.digest
 
     @property
@@ -48,7 +51,7 @@ class ImageEnvironment(_ClosedModel):
 class ImageLayout(_ClosedModel):
     """Build-time layout, with no scientific parameters or call-path authority."""
 
-    schema_version: Literal[2] = 2
+    schema_version: Literal[3] = 3
     worker_source: str = Field(pattern=r"^[0-9a-f]{64}$")
     environments: tuple[ImageEnvironment, ...] = Field(min_length=1)
     pixi_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -60,6 +63,17 @@ class ImageLayout(_ClosedModel):
         sources = [item.source.digest for item in self.environments]
         if sources != sorted(set(sources)) or self.worker_source not in sources:
             message = "Image layout requires unique sorted sources and its exact worker"
+            raise ValueError(message)
+        workers = [item for item in self.environments if item.is_worker]
+        if len(workers) != 1 or workers[0].source.digest != self.worker_source:
+            message = "Image layout requires exactly one worker matching worker_source"
+            raise ValueError(message)
+        workspaces = [item.workspace for item in self.environments]
+        if len(workspaces) != len(set(workspaces)) or any(
+            workspace.is_relative_to(BUILDER) or BUILDER.is_relative_to(workspace)
+            for workspace in workspaces
+        ):
+            message = "Image layout workspaces must be unique and disjoint from builder"
             raise ValueError(message)
         return self
 
@@ -139,7 +153,7 @@ class ImageStartup(_ClosedModel):
 class PreparedModalImage(_ClosedModel):
     """Internal image binding; deployment and scientific call selection are separate."""
 
-    schema_version: Literal[2] = 2
+    schema_version: Literal[3] = 3
     image_id: str = Field(pattern=r"^im-[A-Za-z0-9]+$")
     base_image: str = Field(pattern=r"^.+@sha256:[0-9a-f]{64}$")
     builder_version: Literal["2025.06"] = "2025.06"
@@ -151,7 +165,7 @@ class PreparedModalImage(_ClosedModel):
         encoded = json.dumps(
             self.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
         ).encode()
-        return hashlib.sha256(b"artisan.modal-image-v2\0" + encoded).hexdigest()
+        return hashlib.sha256(b"artisan.modal-image-v3\0" + encoded).hexdigest()
 
 
 class ModalFunctionRuntime(_ClosedModel):
@@ -212,11 +226,13 @@ type ModalFunctionProfile = ModalFunctionRuntime | ModalFunctionRuntimeWithVolum
 
 
 class RemoteModalCalledOperation(_ClosedModel):
-    """Standalone deployed Modal callback function bound to one external callee key."""
+    """Standalone deployed Modal callback class bound to one external callee key."""
 
     contract: CalledOperationContract
     app_name: str = Field(min_length=1, max_length=64)
-    function_name: Literal["callback"] = "callback"
+    cls_name: Literal["CallbackWorker"] = "CallbackWorker"
+    method_name: Literal["callback"] = "callback"
+    environment_name: str | None = None
     image_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     function: ModalFunctionProfile
     runtime: ModalRuntimePayload
