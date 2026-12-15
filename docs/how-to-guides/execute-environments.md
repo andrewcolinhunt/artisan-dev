@@ -108,7 +108,11 @@ both preparation and submission.
 If a creator uses [configuration-selected calls](writing-creator-operations.md#select-calls-through-run-configuration),
 also pass the same `called_operations` mapping to `prepare()` and submission.
 The local runner supports these calls with the native Pixi backend. Modal
-supports native Python callbacks within the prepared worker environment.
+supports both in-process callbacks within the prepared worker environment and
+isolated foreign-environment callbacks routed to deployed `CallbackWorker` apps
+(configured via `callback_app_names` for foreign-tool callees or the derived
+`<app_name>-cb-<key>` default, with at most one distinct foreign tool
+environment on the parent and at most one per isolated callback entry).
 
 For native Pixi preparation, set `PIXI_OFFLINE=true` to use packages already
 available in the local cache. Preparation fails if required packages are
@@ -134,10 +138,17 @@ build images, or deploy a provider. Missing preparation requires an explicit
 
 ### Treat prepared software as immutable
 
-Software identity comes from the manifest, lockfile, selected environment and
-platform, referenced source files, and relevant build inputs. Changes to these
-inputs require preparation of a new target. Submissions already resolved keep
-their selected target.
+Software identity comes from `EnvironmentSource` sliced hashing: the selected
+environment and platform slices of the manifest and lockfile, referenced source
+files and build inputs, and narrowed `source_membership()` covering
+`pyproject.toml`, configured package scan roots, declared `project.readme`,
+`.gitignore`/`.hgignore`, and Hatch `license-files`. Edits to unrelated Pixi
+environments, tasks, platforms, TOML comments, lint/docs/dev tool sections, or
+unrelated repository-root directories (such as `docs/`, `tests/`, or
+`scripts/`) do not invalidate prepared targets. Unselected local directory
+packages in a shared lockfile still require static Hatch metadata for Pixi's
+whole-workspace lock check. Changes to tracked inputs require preparation of a
+new target. Submissions already resolved keep their selected target.
 
 Artisan trusts completed managed installations. It does not hash installed
 package files or an entire Apptainer image during normal execution. Do not edit
@@ -205,7 +216,11 @@ Check the installed runtime docstrings for supported host and GPU settings.
 A provider runner owns worker placement, hardware, credentials, and deployment.
 Operations keep the same `Environment` declarations. Prepare the operation or
 composite with that provider's runner, then pass the configured runner to
-`pipeline.run(..., step_runner=runner)` or set it as the pipeline default.
+`pipeline.run(..., step_runner=runner)`. Do not set `ModalRunner` as
+`default_step_runner` for pipelines that include curators: `ModalRunner`
+executes creators and composites (`AssignmentRunner`) only and raises
+`TypeError` on curator steps, which require a local `CuratorRunner` such as a
+prepared `LocalRunner(environment=...)`.
 
 Modal places the worker in its prepared image. Slurm places it in a scheduled
 allocation and uses the site's selected tool launcher. Provider installation and

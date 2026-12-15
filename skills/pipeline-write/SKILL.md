@@ -14,9 +14,12 @@ use installed definitions and examples. Do not infer role names from class
 names.
 
 Use [Build a Pipeline](../../docs/how-to-guides/building-a-pipeline.md) for maintained
-examples and [Configure Execution](../../docs/how-to-guides/configuring-execution.md)
-for policies and resources. In an installed application, use the published guides
-and installed public docstrings instead of requiring repository source paths.
+examples, [Configure Execution](../../docs/how-to-guides/configuring-execution.md)
+for policies and resources, and
+[Run Remote Workers](../../docs/how-to-guides/running-remote-workers.md) or the
+portable [Modal execution reference](references/modal-execution.md) for remote
+deployments. In an installed application, use the published guides and installed
+public docstrings instead of requiring repository source paths.
 
 ## Choose durable boundaries
 
@@ -48,8 +51,21 @@ resource requirements. Core does not reconstruct arbitrary provider instances.
 
 Keep runtime data and model weights separate from dependency declarations. Supply
 credentials through the supported live storage/runtime configuration, not durable
-operation params or output labels. Remote workers need access to the exact same
-authoritative store and managed files; never invent a local mirror fallback.
+operation params or output labels. Storage access depends on the provider: Modal
+keeps the authoritative store and managed files local on the controller and
+transfers each unit's frozen inputs and staged outputs through an ephemeral Modal
+volume, whereas Slurm (`artisan-submitit`) requires node-visible access to the
+same authoritative store and managed files. Never invent a custom local mirror
+fallback.
+
+For Modal pipelines, configure one `ModalRunner` per distinct tool-environment
+family with an explicit `environment_name` and fixed `app_name`. Keep
+`default_step_runner` local (preferably a prepared `LocalRunner(environment=...)`)
+or pass a local `CuratorRunner` to curator steps: `ModalRunner` implements only
+`AssignmentRunner` and raises `TypeError` if selected for a curator. See the
+[Modal execution reference](references/modal-execution.md) for weightless `Cls`
+preparation, canonical GPU selection, remote callbacks, and parallel multi-family
+deployment.
 
 ## Create, connect, and close
 
@@ -80,9 +96,10 @@ the future itself exposes only the roles declared at submission.
 
 Raw file paths enter through ingestion. Registration captures full managed bytes
 before curator admission. Creators consume artifact inputs or upstream references,
-not unregistered paths. For cross-store ingestion, use the supported source
-storage/files-root settings; do not infer remote credentials or alter identifiers
-behind semantic references.
+not unregistered paths. Cross-store `IngestPipelineStep` requires local source
+roots and local storage (`require_local_storage()` rejects remote store URIs);
+supply explicit local source roots and do not alter identifiers behind semantic
+references.
 
 Omit an input role to use its declared fixed artifacts, if any. Supply an empty
 list to select no artifacts for that role. An empty input boundary can skip the
@@ -99,16 +116,34 @@ persistence boundaries or change accepted scientific membership.
 
 Operations and composites can declare their own resource, batch, and grouping
 defaults. Supplied resource/batch fields override only those fields; omitted
-fields retain the definition defaults. Use the same effective resources for
-preparation when the runner's prepared profile depends on them. Nested composites
-do not reapply their outer defaults or allocate additional workers.
+fields retain the definition defaults. On Modal, `cpus`, `memory_gb`,
+`gpus`/`gpu_type`, `time_limit`, read-only `volumes`, and `max_containers` apply
+at call time via `Cls.with_options()` without redeploying the app; pass the same
+effective resources during preparation only when a runner's prepared profile
+depends on them (and pass valid resources to `ModalRunner.prepare()` so upfront
+validation succeeds). Nested composites do not reapply their outer defaults or
+allocate additional workers.
 
 Do not put runner, cache, retry, or persistence settings on `ctx.call` inside a
 composite. Keep authored command environments on the child operations. Native,
 Docker, and Apptainer are runner launch choices over the same canonical source.
 
 Use `skip_cache=True` for an intentional recomputation. Observed software and
-ineligible operations still execute even when a cache policy permits reuse.
+ineligible operations still execute even when a cache policy permits reuse:
+
+- **Upstream bare `LocalRunner()` cascade:** Running any upstream creator or
+  curator on bare `LocalRunner()` disables `software_cacheable`, minting fresh
+  producer attribution (`AcceptedOccurrence` or `AcceptedCuratorOccurrence`) in
+  input semantics on every run. That fresh producer identity cascades cache
+  misses into every downstream step, including cacheable Modal steps. Use a
+  prepared `LocalRunner(environment=...)` for upstream local and curator steps
+  whenever downstream reuse is expected.
+- **Modal operational vs. scientific cache keys:** Changing operational placement
+  knobs (`cpus`, `memory_gb`, `time_limit`, `volumes`, `app_name`, `image_id`,
+  `max_containers`) preserves `ModalSoftware.software_digest` and reuses cached
+  results. Changing `(gpu_count, gpu_type)` or scientific software inputs
+  invalidates it.
+
 Cancellation is a request: unresolved worker ownership must remain visible and
 must not be interpreted as accepted output or safe scratch removal.
 
