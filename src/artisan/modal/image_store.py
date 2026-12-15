@@ -44,7 +44,7 @@ def publish_image(binding: PreparedModalImage, *, cache_root: Path) -> Path:
     digest = hashlib.sha256(
         json.dumps(request, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    destination = cache_root / "modal" / "images-v2" / digest / "binding.json"
+    destination = cache_root / "modal" / "images-v3" / digest / "binding.json"
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(uuid.uuid4().hex + ".tmp")
     try:
@@ -149,7 +149,7 @@ def lookup_image(
     """
     observed: dict[tuple[Environment, EnvironmentSource, str], bool] = {}
     matches = []
-    for path in sorted(cache_root.glob("modal/images-v2/*/binding.json")):
+    for path in sorted(cache_root.glob("modal/images-v3/*/binding.json")):
         binding = PreparedModalImage.model_validate_json(path.read_bytes())
         if binding.base_image != base_image or not _current_builders(binding):
             continue

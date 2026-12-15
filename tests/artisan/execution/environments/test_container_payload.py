@@ -14,6 +14,8 @@ from artisan.execution.environments.container_source import (
     ContainerBuildInputs,
     write_container_payload,
     write_container_recipe,
+    write_worker_code_payload,
+    write_worker_deps_payload,
 )
 from artisan.execution.environments.source import CapturedEnvironment
 from artisan.schemas.execution.prepared_environment import (
@@ -265,3 +267,198 @@ def test_payload_archives_unselected_wheel_placeholders_as_zero_byte_files(
         assert pending_stream is not None
         completion = json.loads(pending_stream.read())
         assert completion["source"]["placeholders"] == [placeholder_rel]
+
+
+def test_container_and_worker_tar_archives_are_byte_deterministic(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    first_dir = tmp_path / "run-a"
+    second_dir = tmp_path / "run-b"
+    first_dir.mkdir()
+    second_dir.mkdir()
+    first_inputs = _inputs(first_dir)
+    second_inputs = _inputs(second_dir)
+    # Give distinct mtimes to workspace files before archiving.
+    for path in (first_dir / "workspace").rglob("*"):
+        if path.is_file():
+            os.utime(path, (1_700_000_000, 1_700_000_000))
+    for path in (second_dir / "workspace").rglob("*"):
+        if path.is_file():
+            os.utime(path, (1_800_000_000, 1_800_000_000))
+
+    write_container_payload(
+        first_inputs, first_dir, workspace=Path("/opt/artisan/worker")
+    )
+    write_container_payload(
+        second_inputs, second_dir, workspace=Path("/opt/artisan/worker")
+    )
+    assert (first_dir / "payload.tar.xz").read_bytes() == (
+        second_dir / "payload.tar.xz"
+    ).read_bytes()
+    with tarfile.open(first_dir / "payload.tar.xz") as archive:
+        for member in archive.getmembers():
+            assert (
+                member.mtime,
+                member.uid,
+                member.gid,
+                member.uname,
+                member.gname,
+            ) == (
+                0,
+                0,
+                0,
+                "",
+                "",
+            )
+
+    write_worker_deps_payload(
+        first_inputs, first_dir, workspace=Path("/opt/artisan/worker")
+    )
+    write_worker_deps_payload(
+        second_inputs, second_dir, workspace=Path("/opt/artisan/worker")
+    )
+    assert (first_dir / "worker-deps.tar.xz").read_bytes() == (
+        second_dir / "worker-deps.tar.xz"
+    ).read_bytes()
+
+
+def test_worker_deps_excludes_local_code_and_keeps_deps_identical_across_code_edits(
+    tmp_path: Path,
+) -> None:
+    from artisan.schemas.execution.prepared_environment import (
+        DerivedWheel,
+        LocalPackageSource,
+        SourcePayload,
+    )
+
+    def _build_worker_context(
+        ctx: Path, py_body: bytes, wheel_body: bytes
+    ) -> ContainerBuildInputs:
+        ctx.mkdir()
+        contents = {
+            "pixi.lock": b"locked packages",
+            "pyproject.toml": b"[project]\nname='pkg'\n",
+            "src/pkg/__init__.py": py_body,
+            "sub/pyproject.toml": b"[project]\nname='sub'\n",
+            "sub/mod.py": py_body,
+        }
+        packages = (
+            LocalPackageSource(
+                root=".",
+                name="pkg",
+                version="1.0",
+                files=("pyproject.toml", "src/pkg/__init__.py"),
+                payloads=(
+                    SourcePayload(path="pkg/__init__.py", source="src/pkg/__init__.py"),
+                ),
+                scan_roots=("src/pkg",),
+                membership_sha256="a" * 64,
+            ),
+            LocalPackageSource(
+                root="sub",
+                name="sub",
+                version="1.0",
+                files=("mod.py", "pyproject.toml"),
+                payloads=(SourcePayload(path="sub/mod.py", source="mod.py"),),
+                scan_roots=("mod.py",),
+                membership_sha256="b" * 64,
+            ),
+        )
+        source = EnvironmentSource(
+            manifest_name="pyproject.toml",
+            name="default",
+            files=tuple(
+                EnvironmentFile(path=name, sha256=hashlib.sha256(data).hexdigest())
+                for name, data in sorted(contents.items())
+            ),
+            packages=packages,
+        )
+        captured = CapturedEnvironment(
+            source, tuple(contents[record.path] for record in source.files)
+        )
+        captured.write(ctx / "workspace")
+        wheel_dir = ctx / "workspace" / ".artisan-wheels"
+        wheel_dir.mkdir()
+        pkg_wheel_path = wheel_dir / "pkg-1.0-py3-none-any.whl"
+        pkg_wheel_path.write_bytes(wheel_body)
+        sub_wheel_path = wheel_dir / "sub-1.0-py3-none-any.whl"
+        sub_wheel_path.write_bytes(wheel_body)
+        wheels = (
+            DerivedWheel(
+                name="pkg",
+                version="1.0",
+                source_root=".",
+                source_digest=hashlib.sha256(py_body).hexdigest(),
+                builder_digest="c" * 64,
+                filename=pkg_wheel_path.name,
+                sha256=hashlib.sha256(wheel_body).hexdigest(),
+            ),
+            DerivedWheel(
+                name="sub",
+                version="1.0",
+                source_root="sub",
+                source_digest=hashlib.sha256(py_body).hexdigest(),
+                builder_digest="c" * 64,
+                filename=sub_wheel_path.name,
+                sha256=hashlib.sha256(wheel_body).hexdigest(),
+            ),
+        )
+        return ContainerBuildInputs(
+            captured,
+            wheels,
+            (pkg_wheel_path, sub_wheel_path),
+            None,
+            "d" * 64,
+            base_paths=("pixi.lock", "pyproject.toml", "sub/pyproject.toml"),
+        )
+
+    ctx1 = tmp_path / "v1"
+    ctx2 = tmp_path / "v2"
+    in1 = _build_worker_context(ctx1, b"x = 1\n", b"wheel-v1")
+    in2 = _build_worker_context(ctx2, b"x = 2\n", b"wheel-v2")
+
+    deps_cmds_1 = write_worker_deps_payload(
+        in1, ctx1, workspace=Path("/opt/artisan/worker")
+    )
+    deps_cmds_2 = write_worker_deps_payload(
+        in2, ctx2, workspace=Path("/opt/artisan/worker")
+    )
+    assert deps_cmds_1 == deps_cmds_2
+    assert "--skip" in deps_cmds_1[0]
+    assert (ctx1 / "worker-deps.tar.xz").read_bytes() == (
+        ctx2 / "worker-deps.tar.xz"
+    ).read_bytes()
+    with tarfile.open(ctx1 / "worker-deps.tar.xz") as archive:
+        member_names = {item.name for item in archive.getmembers() if item.isfile()}
+        assert member_names == {
+            "opt/artisan/worker/pixi.lock",
+            "opt/artisan/worker/pyproject.toml",
+            "opt/artisan/worker/sub/pyproject.toml",
+        }
+
+    code_cmds_1 = write_worker_code_payload(
+        in1, ctx1, workspace=Path("/opt/artisan/worker")
+    )
+    code_cmds_2 = write_worker_code_payload(
+        in2, ctx2, workspace=Path("/opt/artisan/worker")
+    )
+    assert "--force-reinstall" in code_cmds_1[0]
+    assert code_cmds_1 == code_cmds_2
+    assert (ctx1 / "worker-code.tar.xz").read_bytes() != (
+        ctx2 / "worker-code.tar.xz"
+    ).read_bytes()
+
+    # Empty wheels takes the fast path without creating worker-code.tar.xz.
+    ctx_fast = tmp_path / "fast"
+    ctx_fast.mkdir()
+    fast_inputs = _inputs(ctx_fast)
+    assert (
+        write_worker_code_payload(
+            fast_inputs, ctx_fast, workspace=Path("/opt/artisan/worker")
+        )
+        == ()
+    )
+    assert not (ctx_fast / "worker-code.tar.xz").exists()
+    assert (ctx_fast / NATIVE_BINDING_FILENAME).is_file()

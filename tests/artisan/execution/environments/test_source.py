@@ -851,7 +851,7 @@ def test_empty_placeholders_omitted_and_preserves_all_v2_digests() -> None:
     }
     assert sif.digest == domain_digest("artisan.prepared-sif-v2", legacy_sif_payload)
 
-    img_env = ImageEnvironment(source=source)
+    img_env = ImageEnvironment(source=source, is_worker=True)
     layout = ImageLayout(
         worker_source=source.digest,
         environments=(img_env,),
@@ -884,7 +884,7 @@ def test_empty_placeholders_omitted_and_preserves_all_v2_digests() -> None:
     )
     modal_dump = modal_image.model_dump(mode="json")
     assert "placeholders" not in json.dumps(modal_dump)
-    assert modal_image.digest == domain_digest("artisan.modal-image-v2", modal_dump)
+    assert modal_image.digest == domain_digest("artisan.modal-image-v3", modal_dump)
 
     # Non-empty placeholders serialize, round-trip, and change every v2 digest.
     with_placeholders = source.model_copy(

@@ -191,12 +191,14 @@ def test_old_binding_namespace_requires_explicit_preparation(
     prepared: tuple[PreparedModalImage, Environment, Environment], tmp_path: Path
 ) -> None:
     image, worker, tool = prepared
-    old = tmp_path / "modal/images/old/binding.json"
-    old.parent.mkdir(parents=True)
-    old.write_text(image.model_dump_json())
+    for legacy_dir in ("modal/images", "modal/images-v2"):
+        old = tmp_path / legacy_dir / "old/binding.json"
+        old.parent.mkdir(parents=True)
+        old.write_text(image.model_dump_json())
     with pytest.raises(MissingPreparedImage, match="prepare explicitly"):
         lookup_image(worker, (tool,), package_names=(), cache_root=tmp_path)
-    assert old.is_file()
+    assert (tmp_path / "modal/images/old/binding.json").is_file()
+    assert (tmp_path / "modal/images-v2/old/binding.json").is_file()
 
 
 def test_exact_target_set_matching_disambiguates_worker_and_tool_images(
@@ -332,6 +334,7 @@ def _image_with_builder(
                 sha256="b" * 64,
             ),
         ),
+        is_worker=True,
     )
     layout = image.startup.layout.model_copy(
         update={"worker_source": source.digest, "environments": (environment,)}

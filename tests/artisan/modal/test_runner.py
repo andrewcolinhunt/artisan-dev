@@ -136,6 +136,11 @@ def test_resolve_only_reads_prepared_requirements(
         package.name for package in worker_image.startup.worker.compatibility.packages
     )
     monkeypatch.setattr(ModalRunner, "_providers", lambda _self: (ModalRunner,))
+    monkeypatch.setattr(
+        ModalRunner,
+        "_check_deployment",
+        lambda _self, _app, expected: ("match", expected),
+    )
     monkeypatch.setattr(runner, "requirements", lambda *_args: (names, ()))
     monkeypatch.setattr(
         runner,
@@ -228,6 +233,11 @@ def test_resolve_and_bind_in_process_and_remote_callbacks(
     publish_image(image, cache_root=tmp_path)
     monkeypatch.setattr(ModalRunner, "_providers", lambda _self: (ModalRunner,))
     monkeypatch.setattr(
+        ModalRunner,
+        "_check_deployment",
+        lambda _self, _app, expected: ("match", expected),
+    )
+    monkeypatch.setattr(
         runner,
         "controller_compatibility",
         lambda *_args: worker_image.startup.worker.compatibility,
@@ -265,7 +275,6 @@ def test_resolve_and_bind_in_process_and_remote_callbacks(
             replace(custom_plan.called_operations[0], environment=tool),
         ),
     )
-    monkeypatch.setattr(ModalRunner, "_deployment_exists_named", lambda *_args: True)
     monkeypatch.setattr(
         "artisan.execution.worker_bootstrap.verify_runtime_compatibility", Mock()
     )
@@ -277,7 +286,9 @@ def test_resolve_and_bind_in_process_and_remote_callbacks(
     assert bound_custom.contract == custom_plan.recipe.called_operations[0]
     (remote,) = custom.remote_callees
     assert isinstance(remote, RemoteModalCalledOperation)
-    assert remote.app_name.startswith("sample-cb-")
+    assert remote.app_name == "sample-cb-echo"
+    assert remote.cls_name == "CallbackWorker"
+    assert remote.method_name == "callback"
     assert len(remote.app_name) <= 64
     assert remote.image_digest == image.digest
     assert custom.software_digest != inherited.software_digest
@@ -389,17 +400,39 @@ def test_prepare_fails_fast_before_any_image_build_for_invalid_modal_callbacks(
     resolve_mounts.assert_not_called()
 
 
-def test_callback_deployment_name_stays_within_64_chars_for_max_prefix(
+def test_fallback_callback_app_name_enforces_64_char_limit_and_allows_override(
     prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
 ) -> None:
-    image, _, _ = prepared
-    profile = runner.function_profile(
-        image.image_id, RunnerResources(cpus=1, memory_gb=1, gpus=0)
+    _, worker, tool = prepared
+
+    class ForeignCallee(StreamingEcho):
+        name = "foreign_long_key_callee_test"
+        environment: Environment | None = tool
+
+    long_key = "k" * 30
+    selected = ModalRunner(worker, "x" * 39, cache_root=tmp_path)
+    with pytest.raises(ValueError, match="callback_app_names"):
+        selected.prepare(
+            DataTransformer,
+            called_operations={long_key: CalledOperation(ForeignCallee)},
+        )
+
+    plan = compile_definition(
+        DataTransformer, called_operations={long_key: CalledOperation(ForeignCallee)}
     )
-    name = runner._callback_deployment_name("x" * 39, image, profile)
-    assert name.startswith("x" * 39 + "-cb-")
-    assert len(name) == 63
-    assert len(name) <= 64
+    classified = resolution.validate_modal_plan(
+        plan, worker, RunnerResources(cpus=1, memory_gb=1, gpus=0)
+    )
+    with_override = ModalRunner(
+        worker,
+        "x" * 39,
+        cache_root=tmp_path,
+        callback_app_names={long_key: "apd-shared-tool"},
+    )
+    assert with_override._resolve_callback_app_names(classified) == {
+        long_key: "apd-shared-tool"
+    }
 
 
 def test_prepare_reuses_completed_image_after_failed_deployment(
@@ -420,19 +453,32 @@ def test_prepare_reuses_completed_image_after_failed_deployment(
     )
     build = Mock(return_value=worker_image)
     monkeypatch.setattr(runner, "prepare_image", build)
-    monkeypatch.setattr(ModalRunner, "_deployment_exists", lambda *_args: False)
-    monkeypatch.setattr(runner, "_function", Mock())
+    monkeypatch.setattr(
+        ModalRunner, "_check_deployment", lambda *_args: ("missing", None)
+    )
     application = Mock()
-    monkeypatch.setattr(modal, "App", Mock(return_value=application))
-    selected = ModalRunner(worker, "sample", cache_root=tmp_path)
+    application.cls.return_value = lambda cls: cls
+    app_ctor = Mock(return_value=application)
+    monkeypatch.setattr(modal, "App", app_ctor)
+    monkeypatch.setattr(modal.Image, "from_id", Mock(return_value=Mock()))
+    selected = ModalRunner(
+        worker, "sample", cache_root=tmp_path, environment_name="science-env"
+    )
     application.deploy.side_effect = RuntimeError("failed deployment")
     with pytest.raises(RuntimeError, match="failed deployment"):
         selected.prepare(DataTransformer)
-    assert len(tuple(tmp_path.glob("modal/images-v2/*/binding.json"))) == 1
+    assert len(tuple(tmp_path.glob("modal/images-v3/*/binding.json"))) == 1
+    assert build.call_args.kwargs["environment_name"] == "science-env"
     application.deploy.side_effect = None
     selected.prepare(DataTransformer)
-    assert len(tuple(tmp_path.glob("modal/images-v2/*/binding.json"))) == 1
-    assert application.deploy.call_args.kwargs["name"].startswith("sample-")
+    assert len(tuple(tmp_path.glob("modal/images-v3/*/binding.json"))) == 1
+    assert app_ctor.call_args.kwargs["tags"] == {
+        "artisan_image_id": worker_image.image_id
+    }
+    assert application.deploy.call_args.kwargs == {
+        "name": "sample",
+        "environment_name": "science-env",
+    }
     build.assert_called_once()
 
 
@@ -456,11 +502,18 @@ def test_repeated_preparation_and_another_operation_reuse_image_and_deployment(
     )
     build = Mock(return_value=image)
     monkeypatch.setattr(runner, "prepare_image", build)
-    monkeypatch.setattr(runner, "_function", Mock())
     application = Mock()
+    application.cls.return_value = lambda cls: cls
     monkeypatch.setattr(modal, "App", Mock(return_value=application))
-    deployed = Mock(side_effect=(False, True, True))
-    monkeypatch.setattr(ModalRunner, "_deployment_exists", deployed)
+    monkeypatch.setattr(modal.Image, "from_id", Mock(return_value=Mock()))
+    checked = Mock(
+        side_effect=(
+            ("missing", None),
+            ("match", image.image_id),
+            ("match", image.image_id),
+        )
+    )
+    monkeypatch.setattr(ModalRunner, "_check_deployment", checked)
     first = ModalRunner(worker, "sample", cache_root=tmp_path)
     second = ModalRunner(worker, "sample", cache_root=tmp_path)
     first.prepare(DataTransformer)
@@ -468,38 +521,54 @@ def test_repeated_preparation_and_another_operation_reuse_image_and_deployment(
     second.prepare(DataGenerator)
     build.assert_called_once()
     application.deploy.assert_called_once()
-    assert deployed.call_count == 3
+    assert checked.call_count == 3
 
 
-@pytest.mark.parametrize("error", [None, "missing", "inaccessible"])
-def test_deployment_lookup_only_classifies_not_found_as_absent(
+@pytest.mark.parametrize("case", ["match", "mismatch", "missing", "inaccessible"])
+def test_deployment_lookup_verifies_cls_and_app_image_tag(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     monkeypatch: pytest.MonkeyPatch,
-    error: str | None,
+    case: str,
 ) -> None:
     import modal
 
     image, worker, _ = prepared
-    profile = runner.function_profile(
-        image.image_id, RunnerResources(cpus=1, memory_gb=1, gpus=0)
-    )
-    endpoint = Mock()
-    if error == "missing":
-        endpoint.hydrate.side_effect = modal.exception.NotFoundError("absent")
-    elif error == "inaccessible":
-        endpoint.hydrate.side_effect = PermissionError("service unavailable")
-    lookup = Mock(return_value=endpoint)
-    monkeypatch.setattr(modal.Function, "from_name", lookup)
-    selected = ModalRunner(worker, "sample")
-    if error == "inaccessible":
+    cls_handle = Mock()
+    if case == "missing":
+        cls_handle.hydrate.side_effect = modal.exception.NotFoundError("absent")
+    elif case == "inaccessible":
+        cls_handle.hydrate.side_effect = PermissionError("service unavailable")
+    cls_lookup = Mock(return_value=cls_handle)
+    app_handle = Mock()
+    app_handle.get_tags.return_value = {
+        "artisan_image_id": image.image_id if case == "match" else "im-stale"
+    }
+    app_lookup = Mock(return_value=app_handle)
+    monkeypatch.setattr(modal.Cls, "from_name", cls_lookup)
+    monkeypatch.setattr(modal.App, "lookup", app_lookup)
+    selected = ModalRunner(worker, "sample", environment_name="science-env")
+    if case == "inaccessible":
         with pytest.raises(PermissionError, match="service unavailable"):
-            selected._deployment_exists(image, profile)
+            selected._check_deployment("sample", image.image_id)
+    elif case == "missing":
+        assert selected._check_deployment("sample", image.image_id) == ("missing", None)
+    elif case == "mismatch":
+        assert selected._check_deployment("sample", image.image_id) == (
+            "mismatch",
+            "im-stale",
+        )
+        with pytest.raises(ValueError, match="re-run ModalRunner.prepare"):
+            selected._verify_deployment("sample", image.image_id, label="Modal app")
     else:
-        assert selected._deployment_exists(image, profile) is (error is None)
-    lookup.assert_called_once_with(
-        runner._deployment_name("sample", image, profile), "assignment"
-    )
-    endpoint.hydrate.assert_called_once_with()
+        assert selected._check_deployment("sample", image.image_id) == (
+            "match",
+            image.image_id,
+        )
+        app_lookup.assert_called_once_with(
+            "sample", environment_name="science-env", create_if_missing=False
+        )
+    assert cls_lookup.call_args_list[0].args == ("sample", "AssignmentWorker")
+    assert cls_lookup.call_args_list[0].kwargs == {"environment_name": "science-env"}
 
 
 def test_inaccessible_or_ambiguous_preparation_does_not_build_or_deploy(
@@ -525,7 +594,7 @@ def test_inaccessible_or_ambiguous_preparation_does_not_build_or_deploy(
     monkeypatch.setattr(modal, "App", app)
     monkeypatch.setattr(
         ModalRunner,
-        "_deployment_exists",
+        "_check_deployment",
         Mock(side_effect=PermissionError("service unavailable")),
     )
     selected = ModalRunner(worker, "sample", cache_root=tmp_path)
@@ -618,3 +687,141 @@ def test_launch_creates_distinct_unit_owners_backed_by_one_group(
     assert handles[0].worker_owner is owner.units[0]
     assert handles[1].worker_owner is owner.units[1]
     started.assert_called_once_with()
+
+
+def test_modal_runner_validates_app_name_environment_name_and_max_containers(
+    tmp_path: Path,
+) -> None:
+    env = Environment.from_pixi(tmp_path / "pixi.toml")
+    # Valid 64-char app name and environment name.
+    valid = ModalRunner(
+        env,
+        "a" * 64,
+        cache_root=tmp_path,
+        environment_name="artisan-protein-design",
+        callback_app_names={"reward": "apd-openfold3"},
+        max_containers=4,
+    )
+    assert valid.environment_name == "artisan-protein-design"
+    assert valid.callback_app_names == {"reward": "apd-openfold3"}
+    assert valid.max_containers == 4
+    with pytest.raises(TypeError):
+        valid.callback_app_names["other"] = "apd-other"  # type: ignore[index]
+
+    for bad_app in ("", "a" * 65, "-bad", "ap-" + "A" * 22, "bad name"):
+        with pytest.raises(ValueError, match="application name"):
+            ModalRunner(env, bad_app, cache_root=tmp_path)
+
+    for bad_env in ("", "a", "a" * 65, "-bad", "bad env"):
+        with pytest.raises(ValueError, match="environment_name"):
+            ModalRunner(env, "sample", cache_root=tmp_path, environment_name=bad_env)
+
+    for bad_max in (0, -1, True, False, "2"):
+        with pytest.raises(ValueError, match="max_containers"):
+            ModalRunner(
+                env,
+                "sample",
+                cache_root=tmp_path,
+                max_containers=bad_max,  # type: ignore[arg-type]
+            )
+
+
+def test_modal_runner_providers_includes_modal_cls_and_volume_factory_threads_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import modal
+
+    env = Environment.from_pixi(tmp_path / "pixi.toml")
+    selected = ModalRunner(
+        env, "sample", cache_root=tmp_path, environment_name="science-env"
+    )
+    assert selected._providers() == (ModalRunner, modal.Cls, modal.Function)
+    ephemeral = Mock(return_value=Mock())
+    monkeypatch.setattr(modal.Volume, "ephemeral", ephemeral)
+    selected._volume_factory()
+    ephemeral.assert_called_once_with(version=2, environment_name="science-env")
+
+
+def test_callback_app_names_rejects_unknown_in_process_and_colliding_apps(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    image, worker, tool = prepared
+    worker_image = _worker_only_image(image)
+    publish_image(worker_image, cache_root=tmp_path)
+    publish_image(image, cache_root=tmp_path)
+    monkeypatch.setattr(ModalRunner, "_providers", lambda _self: (ModalRunner,))
+    monkeypatch.setattr(
+        runner,
+        "controller_compatibility",
+        lambda *_args: worker_image.startup.worker.compatibility,
+    )
+    monkeypatch.setattr(
+        runner,
+        "callee_controller_compatibility",
+        lambda *_args: image.startup.worker.compatibility,
+    )
+    monkeypatch.setattr(
+        ModalRunner, "_check_deployment", lambda _self, _app, exp: ("match", exp)
+    )
+    resources = RunnerResources(cpus=1, memory_gb=1, gpus=0, time_limit="00:01:00")
+
+    # Unknown callback key fails fast.
+    bad_unknown = ModalRunner(
+        worker,
+        "sample",
+        cache_root=tmp_path,
+        callback_app_names={"typo": "apd-tool"},
+    )
+    with pytest.raises(ValueError, match="do not match any isolated"):
+        bad_unknown.resolve(compile_definition(DataTransformer), resources)
+
+    # Key targeting an in-process callee fails fast.
+    in_proc_plan = compile_definition(
+        DataTransformer, called_operations={"local": CalledOperation(DataGenerator)}
+    )
+    bad_in_proc = ModalRunner(
+        worker,
+        "sample",
+        cache_root=tmp_path,
+        callback_app_names={"local": "apd-worker"},
+    )
+    with pytest.raises(ValueError, match="in-process"):
+        bad_in_proc.resolve(in_proc_plan, resources)
+
+    # Isolated callee pointing at parent app with a DIFFERENT image fails fast.
+    foreign_plan = compile_definition(
+        StreamingEcho, called_operations={"echo": CalledOperation(StreamingEcho)}
+    )
+    foreign_plan = replace(
+        foreign_plan,
+        called_operations=(
+            replace(foreign_plan.called_operations[0], environment=tool),
+        ),
+    )
+    colliding = ModalRunner(
+        worker,
+        "sample",
+        cache_root=tmp_path,
+        environment_name="science-env",
+        callback_app_names={"echo": "sample"},
+    )
+    with pytest.raises(ValueError, match="conflicting images"):
+        colliding.resolve(foreign_plan, resources)
+
+    # Distinct explicit callback_app_names succeeds and forwards environment_name.
+    monkeypatch.setattr(
+        "artisan.execution.worker_bootstrap.verify_runtime_compatibility", Mock()
+    )
+    explicit = ModalRunner(
+        worker,
+        "sample",
+        cache_root=tmp_path,
+        environment_name="science-env",
+        callback_app_names={"echo": "apd-shared-tool"},
+    )
+    resolved = explicit.resolve(foreign_plan, resources)
+    assert isinstance(resolved, ModalSoftware)
+    assert resolved.remote_callees[0].app_name == "apd-shared-tool"
+    assert resolved.remote_callees[0].environment_name == "science-env"

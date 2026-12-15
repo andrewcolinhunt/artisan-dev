@@ -253,9 +253,7 @@ def test_remote_modal_callback_roundtrip_over_shared_transfer_volume_and_composi
         def spawn(self, payload: bytes) -> _FakeModalCall:
             return _FakeModalCall(payload)
 
-    monkeypatch.setattr(
-        callbacks, "_lookup_modal_function", lambda _app, _name: _FakeModalFn()
-    )
+    monkeypatch.setattr(callbacks, "_lookup_modal_cls", lambda _callee: _FakeModalFn())
 
     dispatcher = RemoteModalCallbackDispatcher((remote_callee,))
     call_dir = tmp_path / "c1-call"
@@ -320,9 +318,7 @@ def test_zero_blob_remote_callback_makes_zero_volume_calls(
                 },
             )()
 
-    monkeypatch.setattr(
-        callbacks, "_lookup_modal_function", lambda _app, _name: _FakeFn()
-    )
+    monkeypatch.setattr(callbacks, "_lookup_modal_cls", lambda _callee: _FakeFn())
 
     dispatcher = RemoteModalCallbackDispatcher((remote_callee,))
     call_dir = tmp_path / "c1-zero"
@@ -378,9 +374,7 @@ def test_cancel_hook_and_unknown_ownership_poison_lease(
         def spawn(self, payload: bytes) -> _FakeCall:
             return _FakeCall(payload)
 
-    monkeypatch.setattr(
-        callbacks, "_lookup_modal_function", lambda _app, _name: _FakeFn()
-    )
+    monkeypatch.setattr(callbacks, "_lookup_modal_cls", lambda _callee: _FakeFn())
 
     def _capture_hook(hook: object) -> None:
         if hook is not None:
