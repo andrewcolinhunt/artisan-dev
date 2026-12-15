@@ -122,7 +122,7 @@ def test_prepare_once_reuses_target_across_declarations_and_preserves_old_cache(
         assert first == second == third
         assert installer.call_count == 1
         assert capturer.call_count == 1
-    assert first.workspace.is_relative_to(cache / "native-v2")
+    assert first.workspace.is_relative_to(cache / "native-v3")
     assert old.read_text() == '{"schema_version": 1, "files": []}'
 
 
@@ -145,7 +145,7 @@ def test_bound_target_survives_authored_change_but_next_lookup_requires_preparat
     ):
         target = prepare_native_environment(declaration, cache_root=tmp_path / "cache")
     manifest = Path(declaration.manifest)
-    manifest.write_text(manifest.read_text() + "# changed declared source\n")
+    manifest.write_text(manifest.read_text() + '[dependencies]\npython = "3.12.*"\n')
     verify_native_environment(target)
     with pytest.raises(ValueError, match="prepare explicitly"):
         lookup_native_environment(declaration, cache_root=tmp_path / "cache")
@@ -251,10 +251,18 @@ def test_real_pixi_prepares_multi_env_with_unselected_wheel_placeholders(
     ):
         assert lookup_native_environment(declaration, cache_root=cache_root) == target
 
-    # Real manifest-vs-lock drift must still fail --locked preparation.
+    # Unrelated feature.b edit does NOT invalidate env-a's sliced source cache.
     manifest = source / "pixi.toml"
     manifest.write_text(
         manifest.read_text(encoding="utf-8").replace("==3.12.12", "==3.12.11"),
+        encoding="utf-8",
+    )
+    assert prepare_native_environment(declaration, cache_root=cache_root) == target
+
+    # Real selected-environment manifest-vs-lock drift must still fail --locked preparation.
+    manifest.write_text(
+        manifest.read_text(encoding="utf-8")
+        + '\n[dependencies]\npython = "==3.12.11"\n',
         encoding="utf-8",
     )
     with pytest.raises(subprocess.CalledProcessError):

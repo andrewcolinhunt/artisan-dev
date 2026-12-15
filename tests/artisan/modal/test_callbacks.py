@@ -166,10 +166,11 @@ def _make_remote_callee(
         contract=captured.contract,
         app_name="sample-cb-" + "a" * 20,
         image_digest=image.digest,
+        base_image=image.base_image,
+        builder_version=image.builder_version,
         function=profile,
         runtime=image.startup.runtime,
-        gpu=None,
-        callee_software_digest=callee_bindings.software_digest,
+        callee_software_digest=callee_bindings.scientific_software_digest(),
         callee_payload=sealed,
     )
 

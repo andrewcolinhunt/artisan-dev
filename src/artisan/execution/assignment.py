@@ -31,7 +31,10 @@ from artisan.schemas.execution.assignment import (
     SealedDelivery,
     SuccessfulDelivery,
 )
-from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
+from artisan.schemas.execution.delivery_diagnostics import (
+    DeliveryDiagnostics,
+    ExecutionResourcesObservation,
+)
 from artisan.schemas.execution.external_access import ExternalAccessRecord
 from artisan.schemas.execution.gpu import ObservedGPUHost
 from artisan.schemas.execution.storage_config import StorageConfig
@@ -148,6 +151,12 @@ def execute_assignment(
     )
     raw_host = getattr(adapter, "observed_gpu_host", None)
     gpu_host = raw_host if isinstance(raw_host, ObservedGPUHost) else None
+    raw_resources = getattr(adapter, "execution_resources", None)
+    execution_resources = (
+        raw_resources
+        if isinstance(raw_resources, ExecutionResourcesObservation)
+        else None
+    )
     with (
         capture_delivery_diagnostics(
             delivery,
@@ -155,6 +164,7 @@ def execute_assignment(
             sensitive_values=tuple(runtime_env.values()),
             storage=diagnostic_storage,
             gpu_host=gpu_host,
+            execution_resources=execution_resources,
         ) as diagnostics,
         runtime_injections(runtime_env),
     ):

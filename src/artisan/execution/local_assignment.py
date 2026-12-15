@@ -80,6 +80,7 @@ from artisan.schemas.execution.container_environment import (
     PreparedOCIEnvironment,
     PreparedSIFEnvironment,
 )
+from artisan.schemas.execution.delivery_diagnostics import ExecutionResourcesObservation
 from artisan.schemas.execution.external_access import ExternalAccessMount
 from artisan.schemas.execution.gpu import (
     GPUDriverIdentity,
@@ -112,6 +113,7 @@ class _PreparedExecuteAdapter:
     step_number: int | None
     observed_gpu_host: ObservedGPUHost | None
     callback_router: CallbackRouter | None = None
+    execution_resources: ExecutionResourcesObservation | None = None
 
     def __call__(
         self, operation: OperationDefinition, path: tuple[str, ...]
@@ -309,6 +311,34 @@ class PreparedLocalBindings:
             b"artisan.local-software-v1\0" + canonical_json_bytes(descriptor)
         ).hexdigest()
 
+    def scientific_software_digest(self) -> str:
+        """Bind scientific software targets and callees without host build plumbing."""
+        descriptor: dict[str, object] = {
+            "worker": self.worker.digest,
+            "tools": [
+                {"call_path": item.call_path, "target": item.target.digest}
+                for item in self.tools
+            ],
+            "compatibility": self.compatibility.model_dump(mode="json"),
+            "application_modules": self.application_modules,
+        }
+        if self.called_operations:
+            descriptor["called_operations"] = [
+                {
+                    "key": item.contract.key,
+                    "route": item.route,
+                    **(
+                        {"callee_software_digest": item.callee_software_digest}
+                        if not isinstance(item, InProcessCalledOperation)
+                        else {}
+                    ),
+                }
+                for item in self.called_operations
+            ]
+        return hashlib.sha256(
+            b"artisan.scientific-software-v3\0" + canonical_json_bytes(descriptor)
+        ).hexdigest()
+
     def verify(self, plan: CompiledPlan) -> None:
         """Check selected prepared targets and launchers without provisioning."""
         expected = _command_paths(plan)
@@ -428,6 +458,7 @@ class PreparedLocalBindings:
         working_root: Path,
         runtime_env: Mapping[str, str],
         isolated_dispatcher: IsolatedCallbackDispatcher | None = None,
+        execution_resources: ExecutionResourcesObservation | None = None,
     ) -> ExecuteAdapter:
         """Validate local carriers/binds once and freeze this assignment's routing."""
         if self.native_gpu is not None:
@@ -472,6 +503,7 @@ class PreparedLocalBindings:
                 self.native_gpu.observed_host() if self.native_gpu is not None else None
             ),
             callback_router=callback_router,
+            execution_resources=execution_resources,
         )
 
     def _build_callback_router(

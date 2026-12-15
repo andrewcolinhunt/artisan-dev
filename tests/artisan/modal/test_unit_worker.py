@@ -15,7 +15,6 @@ from pydantic import ValidationError
 
 from artisan.modal import gpu, runtime, transport, unit_worker
 from artisan.modal.bindings import ModalFunctionRuntime, PreparedModalImage
-from artisan.modal.gpu import GPUProbe, GPUProbeReply
 from artisan.modal.transport import ModalCall
 from artisan.modal.unit_worker import ModalUnitCall, ModalUnitResult, invoke_unit
 from artisan.operations.examples.data_generator import DataGenerator
@@ -27,7 +26,6 @@ from artisan.orchestration.runner_api import (
     CuratorAdmissionReference,
     CuratorReplyContext,
     Environment,
-    GPUCompatibilityProfile,
     InertCallResult,
     NativeGPUAllocation,
     ObservedGPUHost,
@@ -915,64 +913,6 @@ def test_invoke_unit_detects_tampered_external_access_and_carrier_before_science
     unit_worker._lease.release()
 
 
-@pytest.mark.usefixtures("unit_runtime")
-def test_invoke_unit_gpu_probe_releases_lease(
-    prepared: tuple[PreparedModalImage, Environment, Environment],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    image, _, _ = prepared
-    gpu_profile = ModalFunctionRuntime(
-        image_id=image.image_id,
-        milli_cpu=1000,
-        memory_mb=1024,
-        gpu_count=1,
-        gpu_type="A10G",
-        max_inputs=1,
-        timeout_seconds=60,
-    )
-    probe = GPUProbe(
-        nonce=uuid4(),
-        function=gpu_profile,
-        runtime=image.startup.runtime,
-        compatibility=image.startup.worker.compatibility,
-    )
-    gpu_software = NativeGPUAllocation.model_validate(
-        {
-            "devices": ["GPU-00000000-0000-0000-0000-000000000001"],
-            "driver": {
-                "driver_version": "test-driver",
-                "device_models": ["test-model"],
-                "libcuda_sha256": "a" * 64,
-                "nvidia_smi_sha256": "b" * 64,
-            },
-            "libraries": [
-                {
-                    "name": "libcuda.so.1",
-                    "path": "/driver/libcuda.so.1",
-                    "sha256": "a" * 64,
-                },
-                {
-                    "name": "libnvidia-ptxjitcompiler.so.1",
-                    "path": "/driver/libnvidia-ptxjitcompiler.so.1",
-                    "sha256": "c" * 64,
-                },
-            ],
-            "shell_sha256": "d" * 64,
-        }
-    ).software_profile()
-    expected = GPUProbeReply(
-        nonce=probe.nonce,
-        request_sha256=probe.digest,
-        entry_id=uuid4(),
-        software=gpu_software,
-    )
-    monkeypatch.setattr(unit_worker, "probe_gpu", lambda _req: expected)
-    raw = invoke_unit(probe.model_dump_json().encode())
-    assert GPUProbeReply.model_validate_json(raw) == expected
-    assert unit_worker._lease.acquire(blocking=False)
-    unit_worker._lease.release()
-
-
 @pytest.mark.parametrize(
     "bad_name", ["", ".", "..", "a/b", "a\\b", "../escape", "/abs"]
 )
@@ -1137,16 +1077,15 @@ def _gpu_allocation() -> NativeGPUAllocation:
 
 
 def _make_gpu_call(
-    image: PreparedModalImage, attempt: AssignmentAttempt, expected_gpu: object
+    image: PreparedModalImage, attempt: AssignmentAttempt, gpu_type: str = "A10G"
 ) -> ModalCall:
     base = _make_call(image, attempt)
     return ModalCall.model_validate(
         {
             **base.model_dump(),
             "function": base.function.model_copy(
-                update={"gpu_count": 1, "gpu_type": "A10G"}
+                update={"gpu_count": 1, "gpu_type": gpu_type}
             ),
-            "gpu": expected_gpu,
         }
     )
 
@@ -1168,7 +1107,6 @@ def test_invoke_unit_gpu_profile_mismatch_returns_closed_infrastructure_and_rele
     monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
 
     actual = _gpu_allocation()
-    expected = GPUCompatibilityProfile(device_count=1, device_classes=("NVIDIA L4",))
     for name in (
         "verify_worker_activation",
         "verify_modal_runtime",
@@ -1194,7 +1132,7 @@ def test_invoke_unit_gpu_profile_mismatch_returns_closed_infrastructure_and_rele
         nonce=nonce,
         transfer_volume_id=volume.object_id,
         unit_index=0,
-        call=_make_gpu_call(image, attempt, expected),
+        call=_make_gpu_call(image, attempt, gpu_type="L4"),
     )
     raw = invoke_unit(request.model_dump_json().encode())
     result = ModalUnitResult.model_validate_json(raw)
@@ -1208,8 +1146,8 @@ def test_invoke_unit_gpu_profile_mismatch_returns_closed_infrastructure_and_rele
     assert reply.kind == "infrastructure"
     assert reply.message is not None
     assert "GPUProfileMismatchError" in reply.message
-    assert "Modal GPU software changed after current qualification" in reply.message
-    assert "device_classes(('NVIDIA L4',)->('NVIDIA A10G',))" in reply.message
+    assert "NVIDIA A10G" in reply.message
+    assert "'L4'" in reply.message
     loader.assert_not_called()
     execute_inert.assert_not_called()
     assert not unit_root.exists()
@@ -1277,7 +1215,7 @@ def test_invoke_unit_non_profile_preflight_and_base_exceptions_poison_lease(
         nonce=nonce,
         transfer_volume_id=volume.object_id,
         unit_index=0,
-        call=_make_gpu_call(image, attempt, actual.compatibility_profile()),
+        call=_make_gpu_call(image, attempt, gpu_type="A10G"),
     )
     with pytest.raises(expected_exc):
         invoke_unit(request.model_dump_json().encode())

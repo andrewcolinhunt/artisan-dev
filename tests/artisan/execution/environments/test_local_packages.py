@@ -87,7 +87,10 @@ def selected(local_source: Path, locked: LocalPackageInput) -> LocalPackageSelec
         },
     ):
         return select_local_package(
-            local_source, locked, builder_python=Path("/unused/python")
+            local_source,
+            locked,
+            builder_python=Path("/unused/python"),
+            exclude_root_manifest=True,
         )
 
 
@@ -101,6 +104,7 @@ def selected(local_source: Path, locked: LocalPackageInput) -> LocalPackageSelec
         ('packages=["src/probe"]', 'packages=["."]'),
         ('packages=["src/probe"]', 'packages=["src/probe"]\nsources=["src"]'),
         ('packages=["src/probe"]', 'packages=["src/probe"]\nhooks={custom={}}'),
+        ('version="0.1.0"', 'version="0.1.0"\nlicense={file="LICENSE"}'),
     ],
 )
 def test_local_profile_rejects_unqualified_sources(
@@ -447,5 +451,10 @@ def test_membership_detects_new_root_license_without_reading_unrelated_bytes(
     before = selected.source.membership_sha256
     with patch.object(Path, "read_bytes", side_effect=AssertionError("content read")):
         assert source_membership(local_source, selected.source.scan_roots) == before
+        # Unrelated root files and directories do NOT change narrowed membership!
+        (local_source / "unrelated_scratch.txt").write_text("ignored")
+        (local_source / "notes_dir").mkdir()
+        assert source_membership(local_source, selected.source.scan_roots) == before
+        # Default Hatchling license glob matches LICENSE at root.
         (local_source / "LICENSE").write_text("new license")
         assert source_membership(local_source, selected.source.scan_roots) != before

@@ -244,7 +244,7 @@ def lookup_native_environment(
     inputs = read_environment_inputs(declaration, platform=selected_platform)
     builder_digest = _wheel_builder.wheel_builder_digest(selected_platform)
     membership_cache: MembershipCache = {}
-    root = resolved_cache / "native-v2"
+    root = resolved_cache / "native-v3"
     for path in _iter_binding_paths(root):
         try:
             raw = path.read_bytes()
@@ -256,8 +256,8 @@ def lookup_native_environment(
             declaration=declaration,
             selected_platform=selected_platform,
             builder_digest=builder_digest,
-            manifest_sha256=inputs.manifest_sha256,
-            lock_sha256=inputs.lock_sha256,
+            selected_manifest_sha256=inputs.selected_manifest_sha256,
+            selected_lock_sha256=inputs.selected_lock_sha256,
         ):
             continue
         if source_matches(inputs, target.source, _membership_cache=membership_cache):
@@ -297,8 +297,8 @@ def _candidate_matches_header(
     declaration: Environment,
     selected_platform: str,
     builder_digest: str,
-    manifest_sha256: str,
-    lock_sha256: str,
+    selected_manifest_sha256: str,
+    selected_lock_sha256: str,
 ) -> bool:
     if (
         target.platform != selected_platform
@@ -310,14 +310,14 @@ def _candidate_matches_header(
         wheel.builder_digest != builder_digest for wheel in target.wheels
     ):
         return False
-    if manifest_sha256 and lock_sha256:
-        files_by_path = {item.path: item.sha256 for item in target.source.files}
-        if (
-            files_by_path.get(target.source.manifest_name) != manifest_sha256
-            or files_by_path.get("pixi.lock") != lock_sha256
-        ):
-            return False
-    return True
+    return not (
+        selected_manifest_sha256
+        and selected_lock_sha256
+        and (
+            target.source.selected_manifest_sha256 != selected_manifest_sha256
+            or target.source.selected_lock_sha256 != selected_lock_sha256
+        )
+    )
 
 
 def _stat_stamp(info: os.stat_result) -> _StatStamp:
@@ -616,7 +616,7 @@ def _workspace(
     if source.packages:
         descriptor += f"\0{_wheel_builder.wheel_builder_digest(selected_platform)}"
     key = hashlib.sha256(descriptor.encode()).hexdigest()
-    return cache_root / "native-v2" / key
+    return cache_root / "native-v3" / key
 
 
 def _verify_binding(

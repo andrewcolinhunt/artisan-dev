@@ -24,7 +24,6 @@ from artisan.orchestration.runner_api import (
     CompiledPlan,
     Environment,
     ExternalCalledOperation,
-    GPUCompatibilityProfile,
     InProcessCalledOperation,
     PreparedCalledOperation,
     PreparedExternalFiles,
@@ -232,7 +231,6 @@ def bind_remote_callee(
     compatibility: RuntimeCompatibility,
     profile: ModalFunctionProfile,
     applications: tuple[str, ...],
-    gpu: GPUCompatibilityProfile | None = None,
     external_files: Mapping[str, PreparedExternalFiles] | None = None,
     environment_name: str | None = None,
 ) -> RemoteModalCalledOperation:
@@ -297,10 +295,11 @@ def bind_remote_callee(
         method_name="callback",
         environment_name=environment_name,
         image_digest=image.digest,
+        base_image=image.base_image,
+        builder_version=image.builder_version,
         function=profile,
         runtime=image.startup.runtime,
-        gpu=gpu,
-        callee_software_digest=callee_bindings.software_digest,
+        callee_software_digest=callee_bindings.scientific_software_digest(),
         callee_payload=sealed,
     )
 
@@ -311,7 +310,6 @@ def bind_software(
     compatibility: RuntimeCompatibility,
     resources: RunnerResources,
     applications: tuple[str, ...],
-    gpu: GPUCompatibilityProfile | None = None,
     *,
     external_files: Mapping[str, PreparedExternalFiles] | None = None,
     volumes: tuple[ModalVolumeMount, ...] = (),
@@ -362,6 +360,5 @@ def bind_software(
         image=image,
         local=local,
         function=function_profile(image.image_id, resources, volumes=volumes),
-        gpu=gpu,
         remote_callees=remote_callees,
     )

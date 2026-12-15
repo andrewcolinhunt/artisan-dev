@@ -85,7 +85,6 @@ def prepare_call(
     return ModalCall(
         function=software.function,
         runtime=software.image.startup.runtime,
-        gpu=software.gpu,
         header=prepared.header,
         payload=prepared.payload,
         reply_context=reply_context.model_dump_json().encode(),

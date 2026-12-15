@@ -27,10 +27,8 @@ def _environment(name: str, *, is_worker: bool = False) -> ImageEnvironment:
             {
                 "manifest_name": "pixi.toml",
                 "name": name,
-                "files": [
-                    {"path": path, "sha256": digest}
-                    for path in ("pixi.lock", "pixi.toml")
-                ],
+                "selected_manifest_sha256": digest,
+                "selected_lock_sha256": digest,
             }
         ),
         is_worker=is_worker,

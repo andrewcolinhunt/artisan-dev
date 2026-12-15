@@ -60,9 +60,9 @@ def test_source_captures_exact_declared_closure_and_preserves_original_bytes(
     assert [item.path for item in captured.source.files] == [
         "activate.sh",
         "data/config.json",
-        "pixi.lock",
-        "pixi.toml",
     ]
+    assert dict(captured.raw_files)["pixi.toml"] == (source / "pixi.toml").read_bytes()
+    assert dict(captured.raw_files)["pixi.lock"] == (source / "pixi.lock").read_bytes()
     original = (source / "pixi.toml").read_bytes()
     (source / "pixi.toml").write_text("changed")
     destination = tmp_path / "captured"
@@ -135,7 +135,8 @@ def test_source_uses_same_extension_in_pyproject(source: Path) -> None:
         Environment.from_pixi(manifest), platform="linux-64"
     )
     assert "data/config.json" in inputs.paths
-    assert "pyproject.toml" in inputs.paths
+    assert "pyproject.toml" not in inputs.paths
+    assert dict(inputs.raw_files)["pyproject.toml"] == manifest.read_bytes()
 
 
 def test_source_captures_feature_target_and_inline_environment_scripts(
@@ -161,9 +162,8 @@ activation={scripts=["inline.sh"]}
     inputs = read_environment_inputs(
         Environment.from_pixi(manifest), platform="linux-64"
     )
-    assert {"unix.sh", "linux.sh", "windows.bat", "inline.sh", "activate.sh"} <= set(
-        inputs.paths
-    )
+    assert {"unix.sh", "linux.sh", "inline.sh", "activate.sh"} <= set(inputs.paths)
+    assert "windows.bat" not in inputs.paths
 
 
 def test_source_package_resource_snapshot_survives_closed_resource(
@@ -225,20 +225,11 @@ def test_source_keeps_remote_wheels_in_the_exact_lock_without_local_capture(
     inputs = read_environment_inputs(declaration, platform="linux-64")
     assert inputs.packages == ()
     assert set(inputs.paths) == {
-        "pixi.toml",
-        "pixi.lock",
         "activate.sh",
         "data/config.json",
     }
     captured = capture_environment_source(inputs)
-    contents = dict(
-        zip(
-            (item.path for item in captured.source.files),
-            captured.contents,
-            strict=True,
-        )
-    )
-    assert contents["pixi.lock"] == original
+    assert dict(captured.raw_files)["pixi.lock"] == original
     assert lock_path.read_bytes() == original
     changed_path = path.replace("a" * 64, "b" * 64)
     if selected:
@@ -248,7 +239,17 @@ def test_source_keeps_remote_wheels_in_the_exact_lock_without_local_capture(
     lock["packages"][0]["pypi"] = changed_path
     lock["packages"][0]["sha256"] = "b" * 64
     lock_path.write_text(json.dumps(lock))
-    assert capture_environment_source(inputs).source.digest != captured.source.digest
+    updated_inputs = read_environment_inputs(declaration, platform="linux-64")
+    if selected:
+        assert (
+            capture_environment_source(updated_inputs).source.digest
+            != captured.source.digest
+        )
+    else:
+        assert (
+            capture_environment_source(updated_inputs).source.digest
+            == captured.source.digest
+        )
 
 
 @pytest.mark.parametrize("scheme", ["git+https", "git+http", "git+ssh"])
@@ -271,23 +272,26 @@ def test_source_captures_locked_git_revision_without_local_files(
     )
     assert inputs.packages == ()
     assert set(inputs.paths) == {
-        "pixi.toml",
-        "pixi.lock",
         "activate.sh",
         "data/config.json",
     }
     captured = capture_environment_source(inputs)
-    records = dict(
-        zip(
-            (item.path for item in captured.source.files),
-            captured.contents,
-            strict=True,
-        )
-    )
-    assert records["pixi.lock"] == original
+    assert dict(captured.raw_files)["pixi.lock"] == original
     assert lock_path.read_bytes() == original
     lock_path.write_bytes(original.replace(revision.encode(), b"b" * 40))
-    assert capture_environment_source(inputs).source.digest != captured.source.digest
+    updated_inputs = read_environment_inputs(
+        Environment.from_pixi(source / "pixi.toml"), platform="linux-64"
+    )
+    if selected:
+        assert (
+            capture_environment_source(updated_inputs).source.digest
+            != captured.source.digest
+        )
+    else:
+        assert (
+            capture_environment_source(updated_inputs).source.digest
+            == captured.source.digest
+        )
 
 
 @pytest.mark.parametrize(
@@ -672,20 +676,14 @@ def test_source_rejects_invalid_unselected_wheel_lock_paths(
 def test_environment_source_rejects_invalid_placeholders(
     bad_placeholders: tuple[str, ...],
 ) -> None:
-    from artisan.schemas.execution.prepared_environment import (
-        EnvironmentFile,
-        EnvironmentSource,
-    )
+    from artisan.schemas.execution.prepared_environment import EnvironmentSource
 
-    files = (
-        EnvironmentFile(path="pixi.lock", sha256="0" * 64),
-        EnvironmentFile(path="pixi.toml", sha256="1" * 64),
-    )
     with pytest.raises(ValueError, match="Placeholder"):
         EnvironmentSource(
             manifest_name="pixi.toml",
             name="default",
-            files=files,
+            selected_manifest_sha256="1" * 64,
+            selected_lock_sha256="0" * 64,
             placeholders=bad_placeholders,
         )
 
@@ -707,18 +705,21 @@ def test_environment_source_rejects_file_placeholder_overlap_and_prefix_collisio
         EnvironmentSource,
     )
 
-    file_names = sorted({"pixi.lock", "pixi.toml", *extra_files})
-    files = tuple(EnvironmentFile(path=name, sha256="0" * 64) for name in file_names)
+    files = tuple(
+        EnvironmentFile(path=name, sha256="0" * 64) for name in sorted(extra_files)
+    )
     with pytest.raises(ValueError, match="disjoint|overlap"):
         EnvironmentSource(
             manifest_name="pixi.toml",
             name="default",
+            selected_manifest_sha256="1" * 64,
+            selected_lock_sha256="0" * 64,
             files=files,
             placeholders=placeholders,
         )
 
 
-def test_empty_placeholders_omitted_and_preserves_all_v2_digests() -> None:
+def test_empty_placeholders_omitted_and_preserves_all_v3_digests() -> None:
     import hashlib
 
     from artisan.execution.local_profile import LocalLauncherIdentity
@@ -736,7 +737,6 @@ def test_empty_placeholders_omitted_and_preserves_all_v2_digests() -> None:
         PreparedSIFEnvironment,
     )
     from artisan.schemas.execution.prepared_environment import (
-        EnvironmentFile,
         EnvironmentSource,
         PreparedNativeEnvironment,
     )
@@ -750,28 +750,24 @@ def test_empty_placeholders_omitted_and_preserves_all_v2_digests() -> None:
     source = EnvironmentSource(
         manifest_name="pixi.toml",
         name="default",
-        files=(
-            EnvironmentFile(path="pixi.lock", sha256="0" * 64),
-            EnvironmentFile(path="pixi.toml", sha256="1" * 64),
-        ),
+        selected_manifest_sha256="1" * 64,
+        selected_lock_sha256="0" * 64,
     )
     assert "placeholders" not in source.model_dump()
     assert "placeholders" not in source.model_dump(mode="json")
     assert "placeholders" not in source.model_dump_json()
 
-    legacy_source_json = {
+    source_json = {
+        "schema_version": 3,
         "manifest_name": "pixi.toml",
         "name": "default",
-        "files": [
-            {"executable": 0, "path": "pixi.lock", "sha256": "0" * 64},
-            {"executable": 0, "path": "pixi.toml", "sha256": "1" * 64},
-        ],
+        "selected_manifest_sha256": "1" * 64,
+        "selected_lock_sha256": "0" * 64,
+        "files": [],
         "packages": [],
     }
-    assert EnvironmentSource.model_validate(legacy_source_json) == source
-    assert source.digest == domain_digest(
-        "artisan.environment-source-v2", legacy_source_json
-    )
+    assert EnvironmentSource.model_validate(source_json) == source
+    assert source.digest == domain_digest("artisan.environment-source-v3", source_json)
 
     native = PreparedNativeEnvironment(
         source=source,
@@ -780,15 +776,15 @@ def test_empty_placeholders_omitted_and_preserves_all_v2_digests() -> None:
         prefix=Path("/opt/artisan/environment/.pixi/envs/default"),
     )
     assert "placeholders" not in native.model_dump_json()
-    legacy_native_digest_payload = {
+    native_digest_payload = {
         "schema_version": 2,
-        "source": legacy_source_json,
+        "source": source_json,
         "platform": "linux-64",
         "pixi_version": "0.83.0",
         "wheels": [],
     }
     assert native.digest == domain_digest(
-        "artisan.prepared-native-v2", legacy_native_digest_payload
+        "artisan.prepared-native-v2", native_digest_payload
     )
 
     docker_runtime = ContainerLauncherIdentity(
@@ -803,10 +799,10 @@ def test_empty_placeholders_omitted_and_preserves_all_v2_digests() -> None:
         build_runtime=docker_runtime,
     )
     assert "placeholders" not in oci.model_dump_json()
-    legacy_oci_payload = {
+    oci_payload = {
         "schema_version": 2,
         "native": {
-            **legacy_native_digest_payload,
+            **native_digest_payload,
             "compatibility": None,
             "workspace": "/opt/artisan/environment",
             "prefix": "/opt/artisan/environment/.pixi/envs/default",
@@ -816,12 +812,10 @@ def test_empty_placeholders_omitted_and_preserves_all_v2_digests() -> None:
         "pixi_sha256": "6" * 64,
         "build_runtime": docker_runtime.model_dump(mode="json"),
     }
-    assert oci.payload_digest == domain_digest(
-        "artisan.oci-payload-v2", legacy_oci_payload
-    )
+    assert oci.payload_digest == domain_digest("artisan.oci-payload-v2", oci_payload)
     assert oci.digest == domain_digest(
         "artisan.prepared-oci-v2",
-        {**legacy_oci_payload, "image_id": "sha256:" + "3" * 64},
+        {**oci_payload, "image_id": "sha256:" + "3" * 64},
     )
 
     apptainer_runtime = ContainerLauncherIdentity(
@@ -842,14 +836,14 @@ def test_empty_placeholders_omitted_and_preserves_all_v2_digests() -> None:
         build_runtime=apptainer_runtime,
     )
     assert "placeholders" not in sif.model_dump_json()
-    legacy_sif_payload = {
+    sif_payload = {
         "schema_version": 2,
-        "oci": {**legacy_oci_payload, "image_id": "sha256:" + "3" * 64},
+        "oci": {**oci_payload, "image_id": "sha256:" + "3" * 64},
         "derivation": derivation.model_dump(mode="json"),
         "sha256": "c" * 64,
         "build_runtime": apptainer_runtime.model_dump(mode="json"),
     }
-    assert sif.digest == domain_digest("artisan.prepared-sif-v2", legacy_sif_payload)
+    assert sif.digest == domain_digest("artisan.prepared-sif-v2", sif_payload)
 
     img_env = ImageEnvironment(source=source, is_worker=True)
     layout = ImageLayout(
@@ -884,9 +878,9 @@ def test_empty_placeholders_omitted_and_preserves_all_v2_digests() -> None:
     )
     modal_dump = modal_image.model_dump(mode="json")
     assert "placeholders" not in json.dumps(modal_dump)
-    assert modal_image.digest == domain_digest("artisan.modal-image-v3", modal_dump)
+    assert modal_image.digest == domain_digest("artisan.modal-image-v4", modal_dump)
 
-    # Non-empty placeholders serialize, round-trip, and change every v2 digest.
+    # Non-empty placeholders serialize, round-trip, and change every digest.
     with_placeholders = source.model_copy(
         update={"placeholders": ("wheels/other-1.0-py3-none-any.whl",)}
     )
@@ -900,3 +894,183 @@ def test_empty_placeholders_omitted_and_preserves_all_v2_digests() -> None:
     assert (
         native.model_copy(update={"source": with_placeholders}).digest != native.digest
     )
+
+
+def test_sliced_manifest_and_lock_ignore_unrelated_sections_and_track_selected(
+    tmp_path: Path,
+) -> None:
+    manifest = tmp_path / "pyproject.toml"
+    lock_path = tmp_path / "pixi.lock"
+    base_manifest = """
+[project]
+name = "demo"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[build-system]
+requires = ["hatchling==1.31.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/demo"]
+
+[tool.pixi.workspace]
+channels = ["conda-forge"]
+platforms = ["linux-64", "osx-arm64"]
+
+[tool.pixi.dependencies]
+python = "3.12.*"
+
+[tool.pixi.feature.docs.dependencies]
+nodejs = ">=20"
+
+[tool.pixi.environments]
+default = []
+docs = { features = ["docs"] }
+
+[tool.pixi.tasks]
+test = "pytest"
+
+[tool.ruff]
+line-length = 88
+"""
+    base_lock = {
+        "version": 7,
+        "platforms": [
+            {"name": "linux-64", "subdir": "linux-64"},
+            {"name": "osx-arm64", "subdir": "osx-arm64"},
+        ],
+        "environments": {
+            "default": {
+                "channels": [{"url": "https://conda.anaconda.org/conda-forge/"}],
+                "packages": {
+                    "linux-64": [{"conda": "https://example.test/python-linux.conda"}],
+                    "osx-arm64": [{"conda": "https://example.test/python-osx.conda"}],
+                },
+            },
+            "docs": {
+                "channels": [{"url": "https://conda.anaconda.org/conda-forge/"}],
+                "packages": {
+                    "linux-64": [{"conda": "https://example.test/node-linux.conda"}],
+                },
+            },
+        },
+        "packages": [
+            {
+                "conda": "https://example.test/python-linux.conda",
+                "sha256": "1" * 64,
+            },
+            {
+                "conda": "https://example.test/python-osx.conda",
+                "sha256": "2" * 64,
+            },
+            {
+                "conda": "https://example.test/node-linux.conda",
+                "sha256": "3" * 64,
+            },
+        ],
+    }
+    manifest.write_text(base_manifest)
+    lock_path.write_text(json.dumps(base_lock))
+    decl = Environment.from_pixi(manifest, name="default")
+    baseline = capture_environment_source(
+        read_environment_inputs(decl, platform="linux-64")
+    ).source
+
+    # 1. Editing ruff, tasks, comments, unrelated docs feature, and unrelated osx-arm64/docs lock
+    #    must leave selected_manifest_sha256, selected_lock_sha256, and digest IDENTICAL!
+    edited_manifest = (
+        base_manifest.replace("line-length = 88", "line-length = 100")
+        .replace('test = "pytest"', 'test = "pytest -q"')
+        .replace('nodejs = ">=20"', 'nodejs = ">=22"')
+        + "\n# trailing comment\n[tool.mypy]\nstrict = true\n"
+    )
+    edited_lock = json.loads(json.dumps(base_lock))
+    edited_lock["packages"][1]["sha256"] = "9" * 64  # osx-arm64 changed
+    edited_lock["packages"][2]["sha256"] = "8" * 64  # docs env changed
+    manifest.write_text(edited_manifest)
+    lock_path.write_text(json.dumps(edited_lock))
+    after_unrelated = capture_environment_source(
+        read_environment_inputs(decl, platform="linux-64")
+    ).source
+    assert after_unrelated == baseline
+    assert after_unrelated.digest == baseline.digest
+
+    # 2. Editing a selected dependency in manifest invalidates selected_manifest_sha256.
+    manifest.write_text(
+        edited_manifest.replace('python = "3.12.*"', 'python = "3.12.12"')
+    )
+    after_dep = capture_environment_source(
+        read_environment_inputs(decl, platform="linux-64")
+    ).source
+    assert after_dep.selected_manifest_sha256 != baseline.selected_manifest_sha256
+    assert after_dep.selected_lock_sha256 == baseline.selected_lock_sha256
+    assert after_dep.digest != baseline.digest
+
+    # 3. Editing a selected package record in lock invalidates selected_lock_sha256.
+    manifest.write_text(base_manifest)
+    changed_lock = json.loads(json.dumps(base_lock))
+    changed_lock["packages"][0]["sha256"] = "f" * 64
+    lock_path.write_text(json.dumps(changed_lock))
+    after_lock = capture_environment_source(
+        read_environment_inputs(decl, platform="linux-64")
+    ).source
+    assert after_lock.selected_manifest_sha256 == baseline.selected_manifest_sha256
+    assert after_lock.selected_lock_sha256 != baseline.selected_lock_sha256
+    assert after_lock.digest != baseline.digest
+
+
+def test_pixi_toml_with_root_pyproject_retains_root_pyproject_in_source_files(
+    tmp_path: Path,
+) -> None:
+    from artisan.execution.environments.local_packages import select_local_package
+
+    (tmp_path / "pixi.toml").write_text(
+        '[workspace]\nname="tool"\nchannels=["conda-forge"]\nplatforms=["linux-64"]\n'
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname="toolpkg"\nversion="0.1.0"\nrequires-python=">=3.12"\n'
+        '[build-system]\nrequires=["hatchling==1.31.0"]\nbuild-backend="hatchling.build"\n'
+        '[tool.hatch.build.targets.wheel]\npackages=["src/toolpkg"]\n'
+    )
+    (tmp_path / "src/toolpkg").mkdir(parents=True)
+    (tmp_path / "src/toolpkg/__init__.py").write_text("x = 1\n")
+    (tmp_path / "pixi.lock").write_text(
+        json.dumps(
+            {
+                "version": 7,
+                "environments": {
+                    "default": {"packages": {"linux-64": [{"pypi": "./"}]}}
+                },
+                "packages": [
+                    {"pypi": "./", "name": "toolpkg", "requires_python": ">=3.12"}
+                ],
+            }
+        )
+    )
+    decl = Environment.from_pixi(tmp_path / "pixi.toml")
+    inputs = read_environment_inputs(decl, platform="linux-64")
+    with patch(
+        "artisan.execution.environments.local_packages.backend_command",
+        return_value={
+            "files": [
+                {"source": "src/toolpkg/__init__.py", "target": "toolpkg/__init__.py"}
+            ],
+            "license_files": [],
+        },
+    ):
+        selection = select_local_package(
+            tmp_path,
+            inputs.packages[0],
+            builder_python=Path("/unused/python"),
+            exclude_root_manifest=False,
+        )
+    assert "pyproject.toml" in selection.source.files
+    captured = capture_environment_source(inputs, (selection.source,))
+    assert "pyproject.toml" in {item.path for item in captured.source.files}
+    dest = tmp_path / "written"
+    captured.write(dest)
+    assert (dest / "pixi.toml").is_file()
+    assert (dest / "pixi.lock").is_file()
+    assert (dest / "pyproject.toml").is_file()
+    assert (dest / "src/toolpkg/__init__.py").is_file()
