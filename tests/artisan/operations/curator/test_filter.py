@@ -508,7 +508,7 @@ class TestFilterDiagnosticsMetadata:
     """Tests for diagnostics populated in PassthroughResult.metadata."""
 
     def test_diagnostics_populated_in_metadata(self, lineage_store):
-        """'diagnostics' key in result.metadata, version 4."""
+        """'diagnostics' key in result.metadata."""
         op = Filter(
             params=Filter.Params(
                 criteria=[Criterion(metric="score", operator="gt", value=0.5)]
@@ -520,7 +520,7 @@ class TestFilterDiagnosticsMetadata:
             artifact_store=lineage_store,
         )
         assert "diagnostics" in result.metadata
-        assert result.metadata["diagnostics"]["version"] == 4
+        assert "version" not in result.metadata["diagnostics"]
 
     def test_diagnostics_counts(self, lineage_store):
         """total_input=2, total_metrics_discovered>0, total_passed=1."""
@@ -655,7 +655,6 @@ class TestFilterDiagnosticsMetadata:
             artifact_store=lineage_store,
         )
         assert result.metadata["diagnostics"] == {
-            "version": 4,
             "total_input": 2,
             "total_evaluated": 2,
             "total_metrics_discovered": 4,
@@ -697,7 +696,6 @@ class TestFilterDiagnosticsMetadata:
             artifact_store=lineage_store,
         )
         assert result.metadata["diagnostics"] == {
-            "version": 4,
             "total_input": 2,
             "total_evaluated": 2,
             "total_metrics_discovered": 0,
@@ -721,7 +719,6 @@ class TestFilterDiagnosticsMetadata:
             artifact_store=lineage_store,
         )
         assert result.metadata["diagnostics"] == {
-            "version": 4,
             "total_input": 2,
             "total_evaluated": 2,
             "total_metrics_discovered": 4,

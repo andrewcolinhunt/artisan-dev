@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.schemas.execution.assignment import ContentDigest, SoftwareDigest
 from artisan.schemas.execution.curator_definition import CuratorDefinitionContract
@@ -46,17 +46,8 @@ class CuratorReadSnapshot(_CuratorModel):
     """
 
     domain: Literal["artisan.curator-read-snapshot"] = "artisan.curator-read-snapshot"
-    schema_version: Literal[1] = 1
     tables: tuple[CuratorTableVersion, ...]
     controls: tuple[CuratorCompletedControl, ...]
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _strict_version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "Curator snapshot version must be an integer"
-            raise ValueError(msg)
-        return value
 
     @model_validator(mode="after")
     def _validate_membership(self) -> CuratorReadSnapshot:
@@ -73,7 +64,7 @@ class CuratorReadSnapshot(_CuratorModel):
     def digest(self) -> str:
         """Bind the complete frozen view independently of its storage locator."""
         return compute_content_digest(
-            b"artisan.curator-read-snapshot-v1\0"
+            b"artisan.curator-read-snapshot\0"
             + canonical_json_bytes(self.model_dump(mode="json"))
         )
 
@@ -227,7 +218,7 @@ class CuratorAdmission(_CuratorModel):
     @property
     def digest(self) -> str:
         return compute_content_digest(
-            b"artisan.curator-admission-v1\0"
+            b"artisan.curator-admission\0"
             + canonical_json_bytes(self.model_dump(mode="json"))
         )
 

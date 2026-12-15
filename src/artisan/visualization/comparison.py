@@ -319,11 +319,11 @@ def _compare_observations(
         else "no_pairs"
     )
     pairs = [_evaluate_pair(pair, spec.metrics, status) for pair in matches.pairs]
-    spec_id = _spec_fingerprint("comparison-spec-v1", spec)
+    spec_id = _spec_fingerprint("artisan.comparison-spec", spec)
     evidence_id = compute_content_digest(
         canonical_json_bytes(
             {
-                "domain": "comparison-evidence-v1",
+                "domain": "artisan.comparison-evidence",
                 "baseline": baseline.evidence_id,
                 "candidate": candidate.evidence_id,
                 "spec_id": spec_id,

@@ -181,10 +181,3 @@ protocol validation.
 
 Paging over a live store is not an atomic snapshot. If evidence keeps changing,
 wait for a stable view or narrow the selection.
-
-## Update clients for projection version 2
-
-Current responses carry `projection_version="2"`. Continuations use
-`follow_up.capability` instead of the earlier MCP-specific `follow_up.tool`.
-Update consumers to dispatch by capability and discard version-1 cursors. Start
-each query again after upgrading; old tokens are rejected.

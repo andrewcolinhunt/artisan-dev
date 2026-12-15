@@ -297,9 +297,9 @@ class PreparedLocalBindings:
         if self.container_launcher is not None:
             descriptor["container_launcher"] = {
                 "identity": self.container_launcher.model_dump(mode="json"),
-                "profile": "docker-owned-v1"
+                "profile": "docker-owned"
                 if self.container_launcher.kind == "docker"
-                else "apptainer-unsquash-v1",
+                else "apptainer-unsquash",
             }
         if self.gpu_driver is not None:
             descriptor["gpu_driver"] = self.gpu_driver.model_dump(mode="json")
@@ -308,7 +308,7 @@ class PreparedLocalBindings:
         if self.native_gpu is not None:
             descriptor["native_gpu"] = self.native_gpu.software_descriptor()
         return hashlib.sha256(
-            b"artisan.local-software-v1\0" + canonical_json_bytes(descriptor)
+            b"artisan.local-software\0" + canonical_json_bytes(descriptor)
         ).hexdigest()
 
     def scientific_software_digest(self) -> str:
@@ -336,7 +336,7 @@ class PreparedLocalBindings:
                 for item in self.called_operations
             ]
         return hashlib.sha256(
-            b"artisan.scientific-software-v3\0" + canonical_json_bytes(descriptor)
+            b"artisan.scientific-software\0" + canonical_json_bytes(descriptor)
         ).hexdigest()
 
     def verify(self, plan: CompiledPlan) -> None:

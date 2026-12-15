@@ -58,7 +58,7 @@ def test_same_role_fan_in_targets_one_occurrence() -> None:
     expected_group = compute_content_digest(
         canonical_json_bytes(
             {
-                "domain": "lineage-parents-v1",
+                "domain": "artisan.lineage-parents",
                 "parents": [("data", "csv", "a" * 32), ("data", "csv", "b" * 32)],
             }
         )

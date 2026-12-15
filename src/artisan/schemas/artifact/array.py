@@ -43,7 +43,7 @@ ArrayDType = Literal[
 ArraySymmetry = Literal["ordered", "unordered", "reversal_invariant"]
 MissingSemantics = Literal["none", "not_qualifying", "unevaluated", "nan_undefined"]
 
-_PAYLOAD_DOMAIN_PREFIX = b"array-payload-v1\x00"
+_PAYLOAD_DOMAIN_PREFIX = b"artisan.array-payload\0"
 _ARROW_SCHEMA_METADATA_KEY = b"artisan.array"
 
 _F32_NEG_ZERO = 0x80000000

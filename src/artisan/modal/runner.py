@@ -12,7 +12,7 @@ from typing import Any, ClassVar, Literal, cast
 
 from artisan.execution import CalledOperation
 from artisan.modal.bindings import (
-    ModalFunctionProfile,
+    ModalFunctionRuntime,
     PreparedModalImage,
     RemoteModalCalledOperation,
 )
@@ -453,7 +453,7 @@ class ModalRunner:
                 str,
                 Any,
                 Any,
-                ModalFunctionProfile,
+                ModalFunctionRuntime,
             ]
         ] = []
         app_image_bindings: list[tuple[str, str]] = [(self.app_name, image.image_id)]
@@ -520,7 +520,7 @@ class ModalRunner:
             resources,
             applications,
             external_files=self.external_files,
-            volumes=profile.mount_inventory(),
+            volumes=profile.volumes,
             remote_callees=tuple(remote_callees),
         )
 
@@ -529,7 +529,7 @@ class ModalRunner:
         app_name: str,
         cls_name: str,
         method_name: str,
-        profile: ModalFunctionProfile,
+        profile: ModalFunctionRuntime,
         *,
         max_containers: int | None,
     ) -> ModalFunction:
@@ -547,7 +547,7 @@ class ModalRunner:
 
     def _lookup_profile(
         self,
-        profile: ModalFunctionProfile,
+        profile: ModalFunctionRuntime,
         *,
         max_containers: int | None = None,
     ) -> ModalFunction:

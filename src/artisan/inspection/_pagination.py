@@ -56,7 +56,7 @@ def paginate(
     rows, parent = json_ready(items), json_ready(header or {})
     query_id = _digest(
         {
-            "version": 2,
+            "version": 1,
             "capability": capability,
             "arguments": arguments,
             "scope": _digest(scope),
@@ -94,7 +94,7 @@ def paginate(
             }
         )
         return {
-            "projection_version": "2",
+            "projection_version": "1",
             "follow_up": continuation,
             **parent,
             **({page_key: page} if page_key else page),
@@ -128,7 +128,7 @@ def _digest(value: Any) -> str:
 
 
 def _cursor(query_id: str, view_id: str, offset: int) -> str:
-    payload = {"version": 2, "query_id": query_id, "view_id": view_id, "offset": offset}
+    payload = {"version": 1, "query_id": query_id, "view_id": view_id, "offset": offset}
     return base64.urlsafe_b64encode(encode_json(payload)).decode("ascii").rstrip("=")
 
 
@@ -152,7 +152,7 @@ def _cursor_offset(cursor: str | None, query_id: str, view_id: str, count: int) 
         "offset",
     }:
         raise invalid
-    if type(token["version"]) is not int or token["version"] != 2:
+    if type(token["version"]) is not int or token["version"] != 1:
         raise invalid
     if any(
         not isinstance(token[key], str) or not _DIGEST.fullmatch(token[key])

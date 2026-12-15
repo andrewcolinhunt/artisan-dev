@@ -84,13 +84,10 @@ def _dynamic_activation(
     )
 
 
-def test_prepare_once_reuses_target_across_declarations_and_preserves_old_cache(
+def test_prepare_once_reuses_target_across_declarations(
     declaration: Environment, tmp_path: Path
 ) -> None:
     cache = tmp_path / "cache"
-    old = cache / "native/old/.artisan-native.json"
-    old.parent.mkdir(parents=True)
-    old.write_text('{"schema_version": 1, "files": []}')
 
     def install(manifest: Path, name: str, *, skip: tuple[str, ...] = ()) -> None:
         assert not skip
@@ -122,8 +119,7 @@ def test_prepare_once_reuses_target_across_declarations_and_preserves_old_cache(
         assert first == second == third
         assert installer.call_count == 1
         assert capturer.call_count == 1
-    assert first.workspace.is_relative_to(cache / "native-v3")
-    assert old.read_text() == '{"schema_version": 1, "files": []}'
+    assert first.workspace.is_relative_to(cache / "native")
 
 
 def test_bound_target_survives_authored_change_but_next_lookup_requires_preparation(

@@ -1059,25 +1059,6 @@ class TestIntrospectionPayloads:
 class TestRunFunctionAsCommand:
     """run_function_as_command: a function op shipped as a framework command."""
 
-    @pytest.mark.parametrize(
-        "declaration",
-        [
-            {"name": "old_command_flag"},
-            {"__annotations__": {"execute_as_tool": ClassVar[bool]}},
-            {"name": "both_command_flags", "run_function_as_command": True},
-        ],
-        ids=["named", "unnamed-base", "both-names"],
-    )
-    def test_retired_flag_requires_rename(self, declaration: dict[str, Any]) -> None:
-        with pytest.raises(
-            TypeError, match="rename execute_as_tool to run_function_as_command"
-        ):
-            type(
-                "OldCommandDeclaration",
-                (OperationDefinition,),
-                {"__module__": __name__, "execute_as_tool": True, **declaration},
-            )
-
     def test_flag_op_passes_subclass_validation(self):
         """The flag satisfies the must-implement check and the predicates."""
         assert "flag_op_def_test" in OperationDefinition.get_all()

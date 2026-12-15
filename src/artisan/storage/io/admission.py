@@ -25,12 +25,9 @@ from artisan.schemas.composites.input_contracts import validate_partition_shape
 from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.execution.admission import (
     AdmissionRecord,
-    AdmissionRecordWithAccess,
     AdmissionReference,
-    AnyAdmissionRecord,
     ManagedArtifactBinding,
     ManagedCarrier,
-    parse_admission_record,
 )
 from artisan.schemas.execution.assignment import AssignmentAttempt
 from artisan.schemas.execution.external_access import ExternalAccessRecord
@@ -66,7 +63,7 @@ type ProducerVerifier = Callable[[AcceptedProducer, ProjectedOccurrence], None]
 class CapturedAdmission:
     """Validated input records with managed carriers and external access evidence."""
 
-    record: AnyAdmissionRecord
+    record: AdmissionRecord
     reference: AdmissionReference
     artifacts: Mapping[OccurrenceAddress, Artifact]
     carriers: Mapping[str, ManagedCarrier]
@@ -129,7 +126,7 @@ def publish_admission(
             content, files_root, scratch, fs, artifact_fs
         )
         tables = _stage_input_tables(content, directory, scratch, fs)
-        record: AnyAdmissionRecord = AdmissionRecord(
+        record = AdmissionRecord(
             attempt=attempt,
             step_number=step_number,
             recipe=recipe,
@@ -137,15 +134,16 @@ def publish_admission(
             tables=tables,
             carriers=carriers,
             external_bindings=bindings,
+            access_digest=(
+                external_access.digest if external_access is not None else None
+            ),
+            access_artifact_ids=(
+                tuple(binding.artifact_id for binding in external_access.bindings)
+                if external_access is not None
+                else ()
+            ),
         )
         if external_access is not None:
-            record = AdmissionRecordWithAccess(
-                **record.model_dump(exclude={"schema_version"}),
-                access_digest=external_access.digest,
-                access_artifact_ids=tuple(
-                    binding.artifact_id for binding in external_access.bindings
-                ),
-            )
             publish_immutable_bytes(
                 fs,
                 uri_join(directory, "external-access.json"),
@@ -239,7 +237,7 @@ def read_admission_record(
     *,
     delta_root: str,
     fs: AbstractFileSystem,
-) -> AnyAdmissionRecord:
+) -> AdmissionRecord:
     """Read exact admitted metadata without granting content or reuse authority.
 
     This checks the immutable record and input contract only. Acceptance, replay
@@ -257,7 +255,7 @@ def _read_admission_record_at(
     *,
     directory: str,
     fs: AbstractFileSystem,
-) -> tuple[AnyAdmissionRecord, ExternalAccessRecord | None]:
+) -> tuple[AdmissionRecord, ExternalAccessRecord | None]:
     with fs.open(
         uri_join(directory, "admission.json"), "rb", cache_type="none"
     ) as stream:
@@ -265,7 +263,7 @@ def _read_admission_record_at(
     if compute_content_digest(encoded) != reference.record_digest:
         msg = "Admitted input record digest changed"
         raise StoreIntegrityError(msg)
-    record = parse_admission_record(encoded)
+    record = AdmissionRecord.model_validate_json(encoded)
     if (
         record.attempt != reference.attempt
         or canonical_json_bytes(record.model_dump(mode="json")) != encoded
@@ -280,7 +278,7 @@ def _read_admission_record_at(
 @contextmanager
 def _hydrate_admission(
     reference: AdmissionReference,
-    record: AnyAdmissionRecord,
+    record: AdmissionRecord,
     external_access: ExternalAccessRecord | None,
     *,
     directory: str,
@@ -329,7 +327,7 @@ def _hydrate_admission(
 
 
 def _read_external_access(
-    record: AnyAdmissionRecord, directory: str, fs: AbstractFileSystem
+    record: AdmissionRecord, directory: str, fs: AbstractFileSystem
 ) -> ExternalAccessRecord | None:
     expected = {
         item.artifact_id
@@ -338,9 +336,9 @@ def _read_external_access(
             type[Artifact], ArtifactTypeDef.get(item.artifact_type).model
         ).EXTERNAL_REFERENCE
     }
-    if isinstance(record, AdmissionRecord):
+    if record.access_digest is None:
         if expected:
-            msg = "External reference artifacts require versioned access evidence"
+            msg = "External reference artifacts require external access evidence"
             raise StoreIntegrityError(msg)
         return None
     with fs.open(

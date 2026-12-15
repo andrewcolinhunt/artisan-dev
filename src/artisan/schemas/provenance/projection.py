@@ -7,7 +7,7 @@ from graphlib import CycleError, TopologicalSorter
 from types import MappingProxyType
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
@@ -119,26 +119,10 @@ class FrozenBoundaryContext(_ProjectionModel):
 
     associations: tuple[FrozenAssociation, ...] = ()
     references: tuple[FrozenReferences, ...] = ()
-    schema_version: Literal[1, 2] = Field(
-        default=1, exclude_if=lambda value: value == 1
-    )
-    constants: tuple[FrozenConstant, ...] = Field(
-        default=(), exclude_if=lambda values: not values
-    )
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _strict_version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "Boundary context schema version must be an integer"
-            raise ValueError(msg)
-        return value
+    constants: tuple[FrozenConstant, ...] = ()
 
     @model_validator(mode="after")
     def _validate_captures(self) -> FrozenBoundaryContext:
-        if (self.schema_version == 2) != bool(self.constants):
-            msg = "Constant input captures require boundary context schema version 2"
-            raise ValueError(msg)
         bindings = [(item.call_path, item.role) for item in self.constants]
         positions = [address for item in self.constants for address in item.occurrences]
         if len(bindings) != len(set(bindings)) or len(positions) != len(set(positions)):
@@ -226,14 +210,12 @@ class FrozenBoundaryContext(_ProjectionModel):
 class BoundaryProjection(_ProjectionModel):
     """Authoritative retained projection; all nested membership is immutable.
 
-    The version identifies this evidence contract, not an activated store format.
     Associations preserve original direct relationships; parents may include
     shortcuts through discarded occurrences. Required references alone justify
     support retention. Content-ID edges are only a derived lossy view.
     """
 
     domain: Literal["artisan.boundary-projection"] = "artisan.boundary-projection"
-    schema_version: Literal[1] = 1
     boundary_inputs: tuple[RoleOccurrences, ...]
     input_attribution: tuple[BoundaryInputAttribution, ...]
     occurrences: tuple[ProjectedOccurrence, ...]
@@ -243,14 +225,6 @@ class BoundaryProjection(_ProjectionModel):
     associations: tuple[OccurrenceRelation, ...] = ()
     references: tuple[OccurrenceRelation, ...] = ()
     frozen_context: FrozenBoundaryContext = Field(default_factory=FrozenBoundaryContext)
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _strict_version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "Projection schema version must be an integer"
-            raise ValueError(msg)
-        return value
 
     @model_validator(mode="after")
     def _validate_projection(self) -> BoundaryProjection:
@@ -389,8 +363,7 @@ class BoundaryProjection(_ProjectionModel):
             "frozen_context": self.frozen_context.model_dump(mode="json"),
         }
         return compute_content_digest(
-            f"artisan.input-context-v{self.frozen_context.schema_version}\0".encode()
-            + canonical_json_bytes(snapshot)
+            b"artisan.input-context\0" + canonical_json_bytes(snapshot)
         )
 
     def export_roles(self) -> Mapping[str, tuple[OccurrenceAddress, ...]]:

@@ -39,10 +39,7 @@ from artisan.orchestration.runner_api import (
     WorkerExecutionContext,
     WorkerOwner,
 )
-from artisan.schemas.execution.admission import (
-    AdmissionRecordWithAccess,
-    parse_admission_record,
-)
+from artisan.schemas.execution.admission import AdmissionRecord
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.retained_result import StagedResultManifest
 from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
@@ -657,9 +654,9 @@ class ModalGroupOwner:
                 / str(attempt.generation)
             )
             admission_path = admission_dir / "admission.json"
-            record = parse_admission_record(admission_path.read_bytes())
+            record = AdmissionRecord.model_validate_json(admission_path.read_bytes())
             unit_files.append((admission_path, f"/inputs/unit-{index}/admission.json"))
-            if isinstance(record, AdmissionRecordWithAccess):
+            if record.access_digest is not None:
                 unit_files.append(
                     (
                         admission_dir / "external-access.json",

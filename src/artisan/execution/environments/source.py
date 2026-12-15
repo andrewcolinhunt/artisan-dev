@@ -385,7 +385,7 @@ def _project_manifest_digest(
             if key in hatch_table
         }
     return hashlib.sha256(
-        b"artisan.manifest-slice-v3\0" + canonical_json_bytes(payload)
+        b"artisan.manifest-slice\0" + canonical_json_bytes(payload)
     ).hexdigest()
 
 
@@ -422,7 +422,7 @@ def _project_lock_digest(lock: object, *, env_name: str, platform: str) -> str:
         "packages": sorted_packages,
     }
     return hashlib.sha256(
-        b"artisan.lock-slice-v3\0" + canonical_json_bytes(payload)
+        b"artisan.lock-slice\0" + canonical_json_bytes(payload)
     ).hexdigest()
 
 

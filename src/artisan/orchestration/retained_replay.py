@@ -294,7 +294,6 @@ def _rebind_inputs(
                 index=len(addresses),
             )
     context = FrozenBoundaryContext(
-        schema_version=boundary.frozen_context.schema_version,
         constants=tuple(
             FrozenConstant(
                 call_path=item.call_path,

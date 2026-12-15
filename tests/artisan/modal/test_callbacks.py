@@ -25,7 +25,6 @@ from artisan.modal import _worker_entrypoint, callbacks
 from artisan.modal.bindings import (
     PIXI,
     ModalFunctionRuntime,
-    ModalFunctionRuntimeWithVolumes,
     PreparedModalImage,
     RemoteModalCalledOperation,
 )
@@ -148,7 +147,7 @@ def _make_remote_callee(
         callee_bindings,
         compatibility=worker.compatibility,
     )
-    base_profile = ModalFunctionRuntime(
+    profile = ModalFunctionRuntime(
         image_id=image.image_id,
         milli_cpu=1000,
         memory_mb=1024,
@@ -156,11 +155,7 @@ def _make_remote_callee(
         gpu_type="",
         max_inputs=1,
         timeout_seconds=60,
-    )
-    profile = (
-        ModalFunctionRuntimeWithVolumes(**base_profile.model_dump(), volumes=volumes)
-        if volumes
-        else base_profile
+        volumes=volumes,
     )
     return RemoteModalCalledOperation(
         contract=captured.contract,

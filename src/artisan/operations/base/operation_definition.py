@@ -228,10 +228,6 @@ class OperationDefinition(BaseModel):
     calls_operations: ClassVar[bool] = False
     """Whether this command hosts configured calls and needs their Python code."""
 
-    if not TYPE_CHECKING:
-        # Reserve the retired name so Pydantic passes unannotated declarations to the subclass hook.
-        execute_as_tool: ClassVar[bool]
-
     run_function_as_command: ClassVar[bool] = False
     """Run ``execute_function`` as a framework-generated command.
 
@@ -452,11 +448,6 @@ class OperationDefinition(BaseModel):
         attributes (name, inputs, outputs) are available for validation.
         """
         super().__pydantic_init_subclass__(**kwargs)
-        if "execute_as_tool" in cls.__dict__ or "execute_as_tool" in cls.__dict__.get(
-            "__annotations__", {}
-        ):
-            msg = f"{cls.__name__}: rename execute_as_tool to run_function_as_command"
-            raise TypeError(msg)
 
         if cls.name == "":
             return

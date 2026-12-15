@@ -110,23 +110,24 @@ def test_curator_contract_hashes_canonical_parameters_without_storing_values() -
 
 def test_existing_curator_output_contract_bytes_and_digest_stay_unchanged() -> None:
     contract = capture_curator_definition(ConfiguredCurator())
-    historical = contract.model_dump(mode="json")
-    historical["outputs"] = [
+    canonical = contract.model_dump(mode="json")
+    canonical["outputs"] = [
         {
             "role": "selected",
             "artifact_type": "config",
             "required": False,
             "parent_kind": "inputs",
             "parent_roles": ["config"],
+            "optional_parent_roles": [],
         }
     ]
-    encoded = canonical_json_bytes(historical)
+    encoded = canonical_json_bytes(canonical)
     restored = CuratorDefinitionContract.model_validate_json(encoded)
     assert canonical_json_bytes(restored.model_dump(mode="json")) == encoded
     assert (
         restored.digest
         == contract.digest
-        == compute_content_digest(b"artisan.curator-definition-v1\0" + encoded)
+        == compute_content_digest(b"artisan.curator-definition\0" + encoded)
     )
 
 
@@ -165,6 +166,7 @@ def test_curator_contract_records_both_parent_namespaces(
             "required": False,
             "input_parent_roles": ["config"],
             "output_parent_roles": ["source"],
+            "optional_parent_roles": [],
         }
     else:
         monkeypatch.setattr(

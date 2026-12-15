@@ -44,17 +44,11 @@ STRIPPED_CALLBACK_NAMES = frozenset(
 def _configuration(encoded: bytes) -> dict[str, Any]:
     config = json.loads(encoded)
     expected = {
-        "schema_version",
         "workspace",
         "environment",
         "manifest_name",
     }
-    if (
-        not isinstance(config, dict)
-        or set(config) != expected
-        or type(config["schema_version"]) is not int
-        or config["schema_version"] != 2
-    ):
+    if not isinstance(config, dict) or set(config) != expected:
         msg = "Invalid worker activation configuration"
         raise ValueError(msg)
     workspace = Path(config["workspace"])

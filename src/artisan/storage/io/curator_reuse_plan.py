@@ -109,7 +109,7 @@ class CuratorReusePlan(BaseModel):
 def curator_reuse_digest(payload: dict[str, Any]) -> str:
     """Bind current admission, original source and exact staged terminal bytes."""
     return compute_content_digest(
-        b"artisan.curator-reuse-v1\0" + canonical_json_bytes(payload)
+        b"artisan.curator-reuse\0" + canonical_json_bytes(payload)
     )
 
 

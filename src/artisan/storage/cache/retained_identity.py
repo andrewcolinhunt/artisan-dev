@@ -41,7 +41,7 @@ def retained_cache_key(
         "inputs": _input_semantics(inputs),
     }
     return compute_content_digest(
-        b"artisan.retained-cache-v1\0" + canonical_json_bytes(descriptor)
+        b"artisan.retained-cache\0" + canonical_json_bytes(descriptor)
     )
 
 

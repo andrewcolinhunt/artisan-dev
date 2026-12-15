@@ -9,9 +9,7 @@ from typing import Literal, cast
 from artisan.execution.environments.requirements import ToolEnvironmentSelection
 from artisan.modal.bindings import (
     PIXI,
-    ModalFunctionProfile,
     ModalFunctionRuntime,
-    ModalFunctionRuntimeWithVolumes,
     PreparedModalImage,
     RemoteModalCalledOperation,
 )
@@ -126,7 +124,7 @@ def function_profile(
     resources: RunnerResources,
     *,
     volumes: tuple[ModalVolumeMount, ...] = (),
-) -> ModalFunctionProfile:
+) -> ModalFunctionRuntime:
     """Translate explicit portable resources without choosing an accelerator fallback."""
     unknown = sorted(set(resources.extra) - {"gpu_type"})
     if unknown:
@@ -152,7 +150,7 @@ def function_profile(
         )
         raise ValueError(message)
     hours, minutes, seconds = (int(value) for value in resources.time_limit.split(":"))
-    profile = ModalFunctionRuntime(
+    return ModalFunctionRuntime(
         image_id=image_id,
         milli_cpu=resources.cpus * 1000,
         memory_mb=resources.memory_gb * 1024,
@@ -160,10 +158,8 @@ def function_profile(
         gpu_type=gpu_type,
         max_inputs=1,
         timeout_seconds=hours * 3600 + minutes * 60 + seconds,
+        volumes=volumes,
     )
-    if volumes:
-        return ModalFunctionRuntimeWithVolumes(**profile.model_dump(), volumes=volumes)
-    return profile
 
 
 def controller_compatibility(
@@ -229,7 +225,7 @@ def bind_remote_callee(
     app_name: str,
     selected: ImageSelection,
     compatibility: RuntimeCompatibility,
-    profile: ModalFunctionProfile,
+    profile: ModalFunctionRuntime,
     applications: tuple[str, ...],
     external_files: Mapping[str, PreparedExternalFiles] | None = None,
     environment_name: str | None = None,

@@ -182,7 +182,7 @@ def test_resolve_performs_zero_gpu_probes_and_caches_by_canonical_gpu(
     assert (
         cpu.software_digest
         == hashlib.sha256(
-            b"artisan.modal-software-v3\0" + expected_cpu_payload
+            b"artisan.modal-software\0" + expected_cpu_payload
         ).hexdigest()
     )
 

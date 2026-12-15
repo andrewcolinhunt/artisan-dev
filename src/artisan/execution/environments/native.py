@@ -244,7 +244,7 @@ def lookup_native_environment(
     inputs = read_environment_inputs(declaration, platform=selected_platform)
     builder_digest = _wheel_builder.wheel_builder_digest(selected_platform)
     membership_cache: MembershipCache = {}
-    root = resolved_cache / "native-v3"
+    root = resolved_cache / "native"
     for path in _iter_binding_paths(root):
         try:
             raw = path.read_bytes()
@@ -616,7 +616,7 @@ def _workspace(
     if source.packages:
         descriptor += f"\0{_wheel_builder.wheel_builder_digest(selected_platform)}"
     key = hashlib.sha256(descriptor.encode()).hexdigest()
-    return cache_root / "native-v3" / key
+    return cache_root / "native" / key
 
 
 def _verify_binding(

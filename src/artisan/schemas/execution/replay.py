@@ -51,12 +51,21 @@ class ReplayOperation(ReplayModel):
             "independent_input_streams",
             "hydrate_inputs",
             "per_artifact_dispatch",
-            "execute_as_tool",
+            "run_function_as_command",
         }
-        if set(self.behavior) != {"inputs", "outputs", *flags} or any(
-            not isinstance(self.behavior[key], bool) for key in flags
-        ):
+        if set(self.behavior) != {
+            "inputs",
+            "outputs",
+            "shared_input_roles",
+            *flags,
+        } or any(not isinstance(self.behavior[key], bool) for key in flags):
             msg = "Incomplete replay class behavior evidence"
+            raise ValueError(msg)
+        shared = self.behavior["shared_input_roles"]
+        if not isinstance(shared, list) or any(
+            not isinstance(role, str) for role in shared
+        ):
+            msg = "Invalid replay shared input role declarations"
             raise ValueError(msg)
         for key in ("inputs", "outputs"):
             specs = self.behavior[key]

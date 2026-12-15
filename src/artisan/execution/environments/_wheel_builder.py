@@ -81,7 +81,7 @@ def prepare_wheel_builder(
     """Prepare or reuse the pinned, separately installed Hatch backend."""
     manifest_bytes = _builder_manifest(selected_platform)
     profile = hashlib.sha256(manifest_bytes).hexdigest()
-    workspace = cache_root / "builders-v3" / profile
+    workspace = cache_root / "builders" / profile
     with preparation_lock(workspace):
         if (workspace / NATIVE_BINDING_FILENAME).exists():
             if (workspace / "pixi.toml").read_bytes() != manifest_bytes:
@@ -193,11 +193,11 @@ def builder_recipe_key() -> tuple[str, str]:
 def wheel_builder_digest(selected_platform: str) -> str:
     """Identify declared build inputs without depending on an installed builder.
 
-    The prepared v2 wheel descriptor uses this recipe identity and the exact
+    The prepared wheel descriptor uses this recipe identity and the exact
     output wheel hash. Builder cache cleanup does not invalidate prepared tools.
     """
     return hashlib.sha256(
-        b"artisan.static-wheel-builder-v2\0"
+        b"artisan.static-wheel-builder\0"
         + canonical_json_bytes(
             {
                 "manifest": hashlib.sha256(

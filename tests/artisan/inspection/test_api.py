@@ -96,7 +96,7 @@ def test_failed_discovery_remains_inspectable_without_store():
     result = inspect_evidence("capabilities", {}, discovery=report)
     assert result.error_count == 1
     assert result.delta_root is None
-    assert result.projection_version == "2"
+    assert result.projection_version == "1"
     assert "server_version" not in result.model_dump()
 
 

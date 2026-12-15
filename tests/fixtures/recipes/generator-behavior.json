@@ -1,0 +1,1 @@
+{"hydrate_inputs":true,"independent_input_streams":false,"inputs":{},"outputs":{"datasets":{"artifact_type":"csv","derives_from":{"inputs":[]},"description":"Generated CSV dataset files","optional_parent_roles":[],"required":true}},"per_artifact_dispatch":true,"run_function_as_command":false,"runtime_defined_inputs":false,"shared_input_roles":[]}

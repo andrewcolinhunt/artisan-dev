@@ -233,7 +233,6 @@ def _freeze_partition(
                 )
             )
     context = FrozenBoundaryContext(
-        schema_version=2 if constants else 1,
         constants=tuple(
             FrozenConstant(
                 call_path=binding.call_path,

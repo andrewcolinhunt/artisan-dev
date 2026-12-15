@@ -4,15 +4,13 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Final, Literal, cast
+from typing import Final, Literal
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    SerializerFunctionWrapHandler,
     field_validator,
-    model_serializer,
     model_validator,
 )
 
@@ -145,7 +143,6 @@ def _validate_placeholder_path(value: str) -> None:
 class EnvironmentSource(_PreparedModel):
     """Canonical sliced environment projection and its referenced file closure."""
 
-    schema_version: Literal[3] = 3
     manifest_name: Literal["pixi.toml", "pyproject.toml"]
     name: str = Field(pattern=r"^[a-zA-Z0-9_-]+$", strict=True)
     selected_manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
@@ -204,19 +201,10 @@ class EnvironmentSource(_PreparedModel):
             raise ValueError(msg)
         return self
 
-    @model_serializer(mode="wrap")
-    def _serialize_source(
-        self, handler: SerializerFunctionWrapHandler
-    ) -> dict[str, Any]:
-        payload = cast("dict[str, Any]", handler(self))
-        if not self.placeholders:
-            payload.pop("placeholders", None)
-        return payload
-
     @property
     def digest(self) -> str:
         """Identify the selected source without physical source paths."""
-        return _digest("artisan.environment-source-v3", self.model_dump(mode="json"))
+        return _digest("artisan.environment-source", self.model_dump(mode="json"))
 
 
 class DerivedWheel(_PreparedModel):
@@ -246,7 +234,6 @@ class DerivedWheel(_PreparedModel):
 class PreparedNativeEnvironment(_PreparedModel):
     """Completed recipe and build identity with managed installation locations."""
 
-    schema_version: Literal[2] = 2
     source: EnvironmentSource
     platform: str = Field(min_length=1, strict=True)
     pixi_version: Literal["0.83.0"] = "0.83.0"
@@ -284,7 +271,7 @@ class PreparedNativeEnvironment(_PreparedModel):
         a cache equivalence claim across execution targets.
         """
         return _digest(
-            "artisan.prepared-native-v2",
+            "artisan.prepared-native",
             self.model_dump(
                 mode="json", exclude={"workspace", "prefix", "compatibility"}
             ),

@@ -11,7 +11,7 @@ from typing import Annotated, Any, Literal
 import polars as pl
 from fsspec import AbstractFileSystem
 from fsspec.implementations.local import LocalFileSystem
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import CachePolicy, FailurePolicy, TablePath
@@ -146,20 +146,11 @@ class StepResultPlan(BaseModel):
         extra="forbid", frozen=True, revalidate_instances="always"
     )
     domain: Literal["artisan.retained-step-result"] = "artisan.retained-step-result"
-    schema_version: Literal[1] = 1
     admission: StepAdmission
     selection: StepSelection
     result: StepResult
     terminal: PlannedTable
     plan_digest: ContentDigest
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _strict_version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "Step result plan version must be an integer"
-            raise ValueError(msg)
-        return value
 
     @model_validator(mode="after")
     def _validate_plan(self) -> StepResultPlan:
@@ -436,7 +427,6 @@ def publish_step_result_plan(
         )
         payload = {
             "domain": "artisan.retained-step-result",
-            "schema_version": 1,
             "admission": admission.model_dump(mode="json"),
             "selection": selection.model_dump(mode="json"),
             "result": result.model_dump(mode="json"),
@@ -499,5 +489,5 @@ def capture_step_terminal(
 
 def step_result_digest(payload: dict[str, Any]) -> str:
     return compute_content_digest(
-        b"artisan.retained-step-result-v1\0" + canonical_json_bytes(payload)
+        b"artisan.retained-step-result\0" + canonical_json_bytes(payload)
     )

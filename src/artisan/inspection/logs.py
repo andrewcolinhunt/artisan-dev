@@ -79,7 +79,7 @@ def _contained_log_path(logs_root: str, relative_path: str) -> str:
 def _excerpt(lines: list[str], reasons: set[str], partial: bool) -> dict[str, Any]:
     """Build the complete excerpt envelope before measuring its encoded bytes."""
     return {
-        "projection_version": "2",
+        "projection_version": "1",
         "follow_up": None,
         "lines": lines,
         "truncated": bool(reasons),

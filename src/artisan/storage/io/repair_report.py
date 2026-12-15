@@ -12,7 +12,6 @@ RepairClassification = Literal[
     "conflict",
     "corrupt",
     "unplanned",
-    "legacy_unverifiable",
     "abandoned",
     "recoverable",
     "incomplete",
@@ -44,7 +43,7 @@ class RepairReport(BaseModel):
         return tuple(
             item
             for item in self.items
-            if item.classification in {"corrupt", "conflict", "legacy_unverifiable"}
+            if item.classification in {"corrupt", "conflict"}
         )
 
     @property

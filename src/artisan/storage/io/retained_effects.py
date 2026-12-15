@@ -121,7 +121,6 @@ def prepare_retained_plan(
     carriers = {item.digest: item for item in bindings.values()}
     payload = {
         "domain": "artisan.retained-commit",
-        "schema_version": 1,
         "receipt": captured.receipt.model_dump(mode="json"),
         "decision_sequence": winner.decision_sequence,
         "admission": admission.reference.model_dump(mode="json"),
