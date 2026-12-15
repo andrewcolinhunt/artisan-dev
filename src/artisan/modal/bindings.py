@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.modal.volumes import ModalVolumeMount, validate_volume_mounts
 from artisan.orchestration.runner_api import (
@@ -40,7 +40,7 @@ class ImageEnvironment(_ClosedModel):
     def workspace(self) -> Path:
         if self.is_worker:
             return Path("/opt/artisan/worker")
-        return Path("/opt/artisan/environments-v2") / self.source.digest
+        return Path("/opt/artisan/environments") / self.source.digest
 
     @property
     def prefix(self) -> Path:
@@ -50,7 +50,6 @@ class ImageEnvironment(_ClosedModel):
 class ImageLayout(_ClosedModel):
     """Build-time layout, with no scientific parameters or call-path authority."""
 
-    schema_version: Literal[3] = 3
     worker_source: str = Field(pattern=r"^[0-9a-f]{64}$")
     environments: tuple[ImageEnvironment, ...] = Field(min_length=1)
     pixi_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -88,7 +87,6 @@ class ImageLayout(_ClosedModel):
         """Encode derived launch inputs without another authored recipe."""
         worker = self.worker
         payload = {
-            "schema_version": 2,
             "workspace": str(worker.workspace),
             "environment": worker.source.name,
             "manifest_name": worker.source.manifest_name,
@@ -99,7 +97,6 @@ class ImageLayout(_ClosedModel):
 class ModalRuntimePayload(_ClosedModel):
     """Supported SDK metadata at the platform-owned import location."""
 
-    schema_version: Literal[2] = 2
     sdk_version: Literal["1.4.1"]
     mount: Literal["/pkg"] = "/pkg"
 
@@ -152,7 +149,6 @@ class ImageStartup(_ClosedModel):
 class PreparedModalImage(_ClosedModel):
     """Internal image binding; deployment and scientific call selection are separate."""
 
-    schema_version: Literal[4] = 4
     image_id: str = Field(pattern=r"^im-[A-Za-z0-9]+$")
     base_image: str = Field(pattern=r"^.+@sha256:[0-9a-f]{64}$")
     builder_version: Literal["2025.06"] = "2025.06"
@@ -164,11 +160,15 @@ class PreparedModalImage(_ClosedModel):
         encoded = json.dumps(
             self.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
         ).encode()
-        return hashlib.sha256(b"artisan.modal-image-v4\0" + encoded).hexdigest()
+        return hashlib.sha256(b"artisan.modal-image\0" + encoded).hexdigest()
 
 
 class ModalFunctionRuntime(_ClosedModel):
-    """Actual SDK-assigned function image and allocation profile at worker entry."""
+    """Actual SDK-assigned function image, allocation, and volume mount profile."""
+
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, revalidate_instances="always"
+    )
 
     image_id: str = Field(pattern=r"^im-[A-Za-z0-9]+$")
     milli_cpu: int = Field(gt=0, strict=True)
@@ -177,51 +177,14 @@ class ModalFunctionRuntime(_ClosedModel):
     gpu_type: str
     max_inputs: int = Field(ge=1, le=1, strict=True)
     timeout_seconds: int = Field(gt=0, strict=True)
-
-    def mount_inventory(self) -> tuple[ModalVolumeMount, ...]:
-        """Return the original profile's empty mount selection."""
-        return ()
-
-    def scientific_profile(self) -> dict[str, object]:
-        """Return the scientific resource profile independently of file placement."""
-        return self.model_dump(mode="json")
-
-
-class ModalFunctionRuntimeWithVolumes(ModalFunctionRuntime):
-    """Versioned endpoint profile retaining exact external-volume placement."""
-
-    model_config = ConfigDict(
-        extra="forbid", frozen=True, revalidate_instances="always"
-    )
-
-    schema_version: Literal[2] = 2
-    volumes: tuple[ModalVolumeMount, ...] = Field(min_length=1)
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _strict_version(cls, value: object) -> object:
-        if type(value) is not int:
-            message = "Modal function profile version must be an integer"
-            raise ValueError(message)
-        return value
+    volumes: tuple[ModalVolumeMount, ...] = ()
 
     @model_validator(mode="after")
     def _ordered_mounts(self) -> Self:
-        if self.volumes != validate_volume_mounts(self.volumes):
+        if self.volumes and self.volumes != validate_volume_mounts(self.volumes):
             message = "Modal volume inventory must be canonically ordered"
             raise ValueError(message)
         return self
-
-    def mount_inventory(self) -> tuple[ModalVolumeMount, ...]:
-        """Return the full explicitly selected endpoint mount inventory."""
-        return self.volumes
-
-    def scientific_profile(self) -> dict[str, object]:
-        """Exclude only the new placement fields from the original profile."""
-        return self.model_dump(mode="json", exclude={"schema_version", "volumes"})
-
-
-type ModalFunctionProfile = ModalFunctionRuntime | ModalFunctionRuntimeWithVolumes
 
 
 class RemoteModalCalledOperation(_ClosedModel):
@@ -235,7 +198,7 @@ class RemoteModalCalledOperation(_ClosedModel):
     image_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     base_image: str = Field(pattern=r"^.+@sha256:[0-9a-f]{64}$")
     builder_version: Literal["2025.06"] = "2025.06"
-    function: ModalFunctionProfile
+    function: ModalFunctionRuntime
     runtime: ModalRuntimePayload
     callee_software_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     callee_payload: PreparedCalleePayload

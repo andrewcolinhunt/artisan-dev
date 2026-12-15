@@ -78,7 +78,6 @@ def test_nested_defaults_keep_old_selection_on_replay_after_declaration_change(
         assert len(sources) == 2
         original = sources[0]
         assert isinstance(original, ScientificExecutionSource)
-        assert original.admission.recipe.schema_version == 3
         assert list(original.admission.boundary.input_roles()) == ["source"]
         assert len(original.admission.boundary.frozen_context.constants) == 3
         reader = RetainedReader(pipeline_store(pipeline))

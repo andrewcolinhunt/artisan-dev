@@ -148,7 +148,7 @@ def test_missing_or_different_qualification_rejects_without_preparing(
         pixi=tmp_path / "pixi",
         system_env=Path("/usr/bin/env"),
     )
-    path = next((tmp_path / "worker-qualification-v3").rglob("*.json"))
+    path = next((tmp_path / "worker-qualification").rglob("*.json"))
     workspace = tmp_path / "another-prepared-target"
     altered = qualified.model_copy(
         update={"workspace": workspace, "prefix": workspace / ".pixi/envs/default"}

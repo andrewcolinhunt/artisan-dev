@@ -34,7 +34,7 @@ def assessment_payload(
     header["view"] = view
     if view == "summary":
         return ensure_fits(
-            {"projection_version": "2", "follow_up": None, **header},
+            {"projection_version": "1", "follow_up": None, **header},
             hint="Inspect this complete assessment with the public Python reader.",
         )
     return paginate(
@@ -74,7 +74,7 @@ def comparison_payload(
     header["view"] = view
     if view == "summary":
         return ensure_fits(
-            {"projection_version": "2", "follow_up": None, **header},
+            {"projection_version": "1", "follow_up": None, **header},
             hint="Use fewer metric declarations or inspect this report with Python.",
         )
     return paginate(

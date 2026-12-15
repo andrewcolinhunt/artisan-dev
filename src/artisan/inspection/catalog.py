@@ -159,7 +159,7 @@ class LocalInterfaces(models.Projection):
 class InspectionCatalog(models.Projection):
     """Small installed catalogue requiring no discovery or store access."""
 
-    projection_version: Literal["2"] = "2"
+    projection_version: Literal["1"] = "1"
     artisan_version: str = __version__
     inspections: list[InspectionDescriptor]
     local_interfaces: LocalInterfaces = Field(default_factory=LocalInterfaces)
@@ -168,7 +168,7 @@ class InspectionCatalog(models.Projection):
 class InspectionDescription(InspectionDescriptor):
     """Complete schemas from the exact validators used by dispatch."""
 
-    projection_version: Literal["2"] = "2"
+    projection_version: Literal["1"] = "1"
     artisan_version: str = __version__
     request_schema: dict[str, Any]
     response_schema: dict[str, Any]

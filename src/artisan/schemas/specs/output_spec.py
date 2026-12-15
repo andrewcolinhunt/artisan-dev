@@ -7,7 +7,7 @@ step connections.
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from artisan.schemas.artifact.types import ArtifactTypes
 from artisan.schemas.specs._validators import validate_artifact_type_str
@@ -81,9 +81,7 @@ class OutputSpec(BaseModel):
     description: str = ""
     required: bool = True
     derives_from: dict[str, list[str]] | None = None
-    optional_parent_roles: tuple[str, ...] = Field(
-        default=(), exclude_if=lambda roles: not roles
-    )
+    optional_parent_roles: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def _validate_optional_parents(self) -> OutputSpec:

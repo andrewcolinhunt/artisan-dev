@@ -146,7 +146,7 @@ _PLAN_ADAPTER: TypeAdapter[CuratorPlan] = TypeAdapter(
 
 def curator_plan_digest(payload: dict[str, Any]) -> str:
     return compute_content_digest(
-        b"artisan.curator-commit-v1\0" + canonical_json_bytes(payload)
+        b"artisan.curator-commit\0" + canonical_json_bytes(payload)
     )
 
 

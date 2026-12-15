@@ -1152,9 +1152,7 @@ def test_shared_unscoped_dependency_is_excluded_from_lineage_selection(
         shared_input_roles=("reference",),
         artifacts_per_unit=2,
     )
-    recipe = _recipe("structure", "metric", "reference", policy=policy).model_copy(
-        update={"schema_version": 2}
-    )
+    recipe = _recipe("structure", "metric", "reference", policy=policy)
     dependency = _csv(42)
     units = prepare_step_inputs(
         recipe,

@@ -11,7 +11,7 @@ from typing import ClassVar, Literal
 
 from artisan.modal.bindings import (
     PIXI,
-    ModalFunctionProfile,
+    ModalFunctionRuntime,
     PreparedModalImage,
     RemoteModalCalledOperation,
 )
@@ -43,13 +43,13 @@ class ModalSoftware:
     supports_configured_calls: ClassVar[bool] = True
     image: PreparedModalImage
     local: PreparedLocalBindings
-    function: ModalFunctionProfile
+    function: ModalFunctionRuntime
     remote_callees: tuple[RemoteModalCalledOperation, ...] = ()
 
     def __post_init__(self) -> None:
         validate_external_roots(
             self.local.external_files,
-            tuple(mount.mount_path for mount in self.function.mount_inventory()),
+            tuple(mount.mount_path for mount in self.function.volumes),
         )
         if self.function.image_id != self.image.image_id:
             message = "Modal function and prepared image identities differ"
@@ -139,7 +139,7 @@ class ModalSoftware:
                 raise ValueError(message)
             validate_external_roots(
                 self.local.external_files,
-                tuple(mount.mount_path for mount in remote.function.mount_inventory()),
+                tuple(mount.mount_path for mount in remote.function.volumes),
             )
 
     @property
@@ -155,7 +155,7 @@ class ModalSoftware:
     @property
     def external_mounts(self) -> tuple[ExternalAccessMount, ...]:
         """Return the complete attested endpoint mount scope."""
-        return tuple(item.access_mount() for item in self.function.mount_inventory())
+        return tuple(item.access_mount() for item in self.function.volumes)
 
     @property
     def software_cacheable(self) -> bool:
@@ -205,7 +205,7 @@ class ModalSoftware:
                 for item in self.remote_callees
             ]
         encoded = json.dumps(descriptor, sort_keys=True, separators=(",", ":")).encode()
-        return hashlib.sha256(b"artisan.modal-software-v3\0" + encoded).hexdigest()
+        return hashlib.sha256(b"artisan.modal-software\0" + encoded).hexdigest()
 
     def _verify_provider(self) -> None:
         verify_modal_runtime(self.image.startup.runtime)

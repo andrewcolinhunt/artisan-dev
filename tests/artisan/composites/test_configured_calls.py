@@ -87,7 +87,6 @@ def test_capture_without_required_candidate_and_detach_fixed_settings() -> None:
         called_operations={"metric": CalledOperation(RequiredMetric, settings)},
     )
     settings["scale"] = 9
-    assert plan.recipe.schema_version == 4
     assert plan.recipe.called_operations[0].fixed_params_json == '{"scale":3}'
     plan.instantiate()
 
@@ -108,7 +107,7 @@ def test_empty_selection_preserves_existing_recipe_bytes() -> None:
     original = compile_definition(DataGenerator).recipe
     empty = compile_definition(DataGenerator, called_operations={}).recipe
     assert original.model_dump_json() == empty.model_dump_json()
-    assert "called_operations" not in empty.model_dump()
+    assert empty.model_dump()["called_operations"] == ()
 
 
 def test_unknown_fixed_parameter_rejected() -> None:

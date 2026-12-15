@@ -30,7 +30,6 @@ def _config(
 ) -> bytes:
     return json.dumps(
         {
-            "schema_version": 2,
             "workspace": str(workspace),
             "environment": environment,
             "manifest_name": manifest_name,

@@ -65,7 +65,7 @@ class ObservedWorker:
         from artisan.utils.hashing import canonical_json_bytes
 
         return hashlib.sha256(
-            b"artisan.observed-worker-v1\0"
+            b"artisan.observed-worker\0"
             + canonical_json_bytes(
                 {
                     "executable": str(self.executable),

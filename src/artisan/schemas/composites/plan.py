@@ -48,9 +48,7 @@ class OutputContract(_RecipeModel):
     required: bool
     parent_kind: Literal["inputs", "outputs"] | None
     parent_roles: tuple[str, ...]
-    optional_parent_roles: tuple[str, ...] = Field(
-        default=(), exclude_if=lambda roles: not roles
-    )
+    optional_parent_roles: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def _validate_optional_parents(self) -> OutputContract:
@@ -73,9 +71,7 @@ class MixedOutputContract(_RecipeModel):
     required: bool
     input_parent_roles: tuple[str, ...]
     output_parent_roles: tuple[str, ...] = Field(min_length=1)
-    optional_parent_roles: tuple[str, ...] = Field(
-        default=(), exclude_if=lambda roles: not roles
-    )
+    optional_parent_roles: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def _validate_parent_roles(self) -> MixedOutputContract:
@@ -104,9 +100,7 @@ class InvocationPolicy(_RecipeModel):
     per_artifact_dispatch: bool = True
     artifacts_per_unit: int = Field(default=1, ge=1, strict=True)
     max_artifacts_per_unit: int | None = Field(default=None, ge=1, strict=True)
-    shared_input_roles: tuple[str, ...] = Field(
-        default=(), exclude_if=lambda roles: not roles
-    )
+    shared_input_roles: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def _validate_shared_roles(self) -> InvocationPolicy:
@@ -154,9 +148,7 @@ class RoleBinding(_RecipeModel):
 
     role: str = Field(min_length=1)
     sources: tuple[RecipeReference, ...]
-    constants: tuple[ConstantArtifact, ...] | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
+    constants: tuple[ConstantArtifact, ...] | None = None
 
     @model_validator(mode="after")
     def _validate_source(self) -> RoleBinding:
@@ -211,16 +203,6 @@ class DefinitionContract(_RecipeModel):
             raise ValueError(msg)
         return self
 
-    @property
-    def recipe_version(self) -> Literal[1, 2]:
-        """Select the extended format only when a new contract is declared."""
-        return (
-            2
-            if self.policy.shared_input_roles
-            or any(spec.optional_parent_roles for spec in self.outputs)
-            else 1
-        )
-
 
 class CalledOperationContract(_RecipeModel):
     """A possible runtime call, with no candidate inputs or scheduled invocation."""
@@ -235,9 +217,7 @@ class CalledOperationContract(_RecipeModel):
     defaults_json: str
     parameter_schema_json: str
     default_inputs: tuple[RoleBinding, ...] = ()
-    composite_recipe: ExecutionRecipe | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
+    composite_recipe: ExecutionRecipe | None = None
     cacheable: bool
 
     @model_validator(mode="after")
@@ -269,35 +249,12 @@ class CalledOperationContract(_RecipeModel):
 class ExecutionRecipe(DefinitionContract):
     """Closed scientific recipe; prepared software is bound separately."""
 
-    schema_version: Literal[1, 2, 3, 4] = 1
-    called_operations: tuple[CalledOperationContract, ...] = Field(
-        default=(), exclude_if=lambda entries: not entries
-    )
+    called_operations: tuple[CalledOperationContract, ...] = ()
     calls: tuple[RecipeCall, ...] = ()
     exports: tuple[RoleBinding, ...] = ()
 
     @model_validator(mode="after")
     def _validate_wiring(self) -> ExecutionRecipe:
-        if self.schema_version == 1 and (
-            self.recipe_version == 2
-            or any(call.recipe.schema_version >= 2 for call in self.calls)
-        ):
-            msg = "Extended input or parent contracts require recipe schema version 2"
-            raise ValueError(msg)
-        constants = any(
-            binding.constants is not None
-            for call in self.calls
-            for binding in call.inputs
-        ) or any(call.recipe.schema_version >= 3 for call in self.calls)
-        if self.schema_version < 4 and constants != (self.schema_version == 3):
-            msg = "Constant input bindings require recipe schema version 3"
-            raise ValueError(msg)
-        configured = bool(self.called_operations) or any(
-            call.recipe.schema_version == 4 for call in self.calls
-        )
-        if configured != (self.schema_version == 4):
-            msg = "Configured calls require recipe schema version 4"
-            raise ValueError(msg)
         keys = [item.key for item in self.called_operations]
         if keys != sorted(set(keys)):
             msg = "Configured call keys must be unique and sorted"
@@ -349,7 +306,7 @@ class ExecutionRecipe(DefinitionContract):
     def digest(self) -> str:
         """Identify parameters, nested definitions, contracts and ordered wiring."""
         return compute_content_digest(
-            f"execution-recipe-v{self.schema_version}\0".encode()
+            b"artisan.execution-recipe\0"
             + canonical_json_bytes(self.model_dump(mode="json"))
         )
 

@@ -9,13 +9,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 
 from artisan.modal import ModalRunner, ModalVolumeBinding, runner, runtime
 from artisan.modal.bindings import (
-    ModalFunctionProfile,
     ModalFunctionRuntime,
-    ModalFunctionRuntimeWithVolumes,
     PreparedModalImage,
 )
 from artisan.modal.image_store import ImageSelection, publish_image
@@ -62,7 +60,9 @@ def _resources() -> RunnerResources:
     return RunnerResources(cpus=1, memory_gb=1, gpus=0, time_limit="00:01:00")
 
 
-def test_legacy_profile_encoding_stays_exact_and_mounts_are_versioned() -> None:
+def test_function_profile_serializes_volumes_canonically_and_rejects_extra_fields() -> (
+    None
+):
     profile = function_profile("im-example", _resources())
     expected = {
         "image_id": "im-example",
@@ -72,20 +72,30 @@ def test_legacy_profile_encoding_stays_exact_and_mounts_are_versioned() -> None:
         "gpu_type": "",
         "max_inputs": 1,
         "timeout_seconds": 60,
+        "volumes": [],
     }
     assert type(profile) is ModalFunctionRuntime
+    assert profile.model_dump(mode="json") == expected
     assert profile.model_dump_json() == json.dumps(expected, separators=(",", ":"))
     mounted = function_profile("im-example", _resources(), volumes=(_volume(),))
-    assert isinstance(mounted, ModalFunctionRuntimeWithVolumes)
-    assert mounted.schema_version == 2
-    assert mounted.scientific_profile() == expected
-    adapter = TypeAdapter(ModalFunctionProfile)
-    assert adapter.validate_json(profile.model_dump_json()) == profile
-    assert adapter.validate_json(mounted.model_dump_json()) == mounted
+    assert type(mounted) is ModalFunctionRuntime
+    assert mounted.volumes == (_volume(),)
+    assert (
+        ModalFunctionRuntime.model_validate_json(profile.model_dump_json()) == profile
+    )
+    assert (
+        ModalFunctionRuntime.model_validate_json(mounted.model_dump_json()) == mounted
+    )
+    unordered = (
+        _volume("vo-second", MOUNT.parent / "z"),
+        _volume("vo-first", MOUNT.parent / "a"),
+    )
+    with pytest.raises(ValidationError, match="canonically ordered"):
+        function_profile("im-example", _resources(), volumes=unordered)
     changed = mounted.model_dump(mode="json")
-    changed["schema_version"] = 3
-    with pytest.raises(ValidationError):
-        adapter.validate_python(changed)
+    changed["unexpected"] = True
+    with pytest.raises(ValidationError, match="Extra inputs"):
+        ModalFunctionRuntime.model_validate(changed)
 
 
 @pytest.mark.parametrize(
@@ -297,14 +307,14 @@ def test_runtime_rejects_unqualified_volume_flags(
         runtime.capture_modal_function()
 
 
-def test_transport_preserves_versioned_mount_profile(modal_call: ModalCall) -> None:
+def test_transport_preserves_mount_profile(modal_call: ModalCall) -> None:
     profile = function_profile(
         modal_call.function.image_id, _resources(), volumes=(_volume(),)
     )
     request = modal_call.model_copy(update={"function": profile})
     restored = ModalCall.model_validate_json(request.model_dump_json())
-    assert isinstance(restored.function, ModalFunctionRuntimeWithVolumes)
-    assert restored.function.mount_inventory() == (_volume(),)
+    assert isinstance(restored.function, ModalFunctionRuntime)
+    assert restored.function.volumes == (_volume(),)
     assert restored.inert().header == request.inert().header
 
 

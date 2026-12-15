@@ -94,7 +94,7 @@ def encode_projection(
     for position, constant in enumerate(projection.frozen_context.constants):
         rows["context"].append(
             {
-                "kind": "constants_v2",
+                "kind": "constants",
                 "position": position,
                 "primary_key": json.dumps(
                     [list(constant.call_path), constant.role], separators=(",", ":")
@@ -362,12 +362,11 @@ def _decode_context(frame: pl.DataFrame) -> FrozenBoundaryContext:
     constants = tuple(
         _decode_constant(row)
         for row in sorted(
-            (row for row in ctx_rows if row["kind"] == "constants_v2"),
+            (row for row in ctx_rows if row["kind"] == "constants"),
             key=lambda row: row["position"],
         )
     )
     return FrozenBoundaryContext(
-        schema_version=2 if constants else 1,
         constants=constants,
         associations=tuple(
             FrozenAssociation(

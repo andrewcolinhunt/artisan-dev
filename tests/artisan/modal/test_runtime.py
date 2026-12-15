@@ -87,10 +87,7 @@ def test_verify_modal_function_accepts_unknown_server_gpu_type_and_reports_bound
 
     from modal._runtime.container_io_manager import _ContainerIOManager
 
-    from artisan.modal.bindings import (
-        ModalFunctionRuntime,
-        ModalFunctionRuntimeWithVolumes,
-    )
+    from artisan.modal.bindings import ModalFunctionRuntime
     from artisan.modal.volumes import ModalVolumeMount
 
     definition = SimpleNamespace(
@@ -132,12 +129,12 @@ def test_verify_modal_function_accepts_unknown_server_gpu_type_and_reports_bound
     assert "milli_cpu" not in gpu_message
 
     # Multiple scalar differences plus volume count mismatch preserve scalar order
-    # before volumes(...) across ModalFunctionRuntimeWithVolumes vs base runtime.
+    # before volumes(...).
     mount = ModalVolumeMount(
         volume_id="vo-selected",
         mount_path=Path("/mnt/artisan-external/references"),
     )
-    expected_mounted = ModalFunctionRuntimeWithVolumes(
+    expected_mounted = ModalFunctionRuntime(
         image_id="im-expected",
         milli_cpu=2000,
         memory_mb=2048,

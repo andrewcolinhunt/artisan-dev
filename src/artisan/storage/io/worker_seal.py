@@ -47,9 +47,8 @@ class _InventoryFile(BaseModel):
 
 
 class _StagingInventory(BaseModel):
-    """Versioned closed file set, embedded in the execution Parquet footer."""
+    """Closed file set, embedded in the execution Parquet footer."""
 
-    version: int
     files: list[_InventoryFile]
 
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -57,8 +56,8 @@ class _StagingInventory(BaseModel):
     @model_validator(mode="after")
     def _validate_files(self) -> _StagingInventory:
         names = [item.filename for item in self.files]
-        if self.version != 1 or names != sorted(set(names)):
-            msg = "Invalid worker inventory version or repeated/unsorted filenames"
+        if names != sorted(set(names)):
+            msg = "Worker inventory contains repeated or unsorted filenames"
             raise ValueError(msg)
         for name in set(names) - _payload_filenames():
             if (
@@ -128,7 +127,7 @@ def build_staging_inventory(staging_path: str, fs: AbstractFileSystem) -> bytes:
                 digest=digest,
             )
         )
-    inventory = _StagingInventory(version=1, files=files)
+    inventory = _StagingInventory(files=files)
     return canonical_json_bytes(inventory.model_dump())
 
 

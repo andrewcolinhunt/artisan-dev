@@ -257,7 +257,6 @@ def _prepare(
     )
     payload = {
         "domain": "artisan.input-registration",
-        "schema_version": 1,
         "step_run_id": step_run_id,
         "step_number": step_number,
         "operation_name": operation_name,

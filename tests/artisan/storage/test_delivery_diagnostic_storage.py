@@ -70,7 +70,7 @@ def test_delivery_sidecar_requires_exact_owner_and_seal(
 
 @pytest.mark.parametrize(
     "mutation",
-    ["owner", "encoding", "schema", "legacy_v1", "bool_version", "field", "size"],
+    ["owner", "encoding", "field", "size"],
 )
 def test_delivery_sidecar_rejects_changed_or_malformed_evidence(
     backend_fs: Backend,
@@ -88,13 +88,6 @@ def test_delivery_sidecar_rejects_changed_or_malformed_evidence(
         value["delivery"] = DeliveryIdentity.new(
             diagnostic.delivery.attempt
         ).model_dump(mode="json")
-    elif mutation == "schema":
-        value["schema_version"] = 3
-    elif mutation == "legacy_v1":
-        value["schema_version"] = 1
-        value.pop("gpu_host", None)
-    elif mutation == "bool_version":
-        value["schema_version"] = True
     elif mutation == "field":
         value["surprise"] = True
     encoded = canonical_json_bytes(value)
@@ -242,7 +235,6 @@ def test_delivery_sidecar_preserves_observed_gpu_host_round_trip(
         shell_sha256="d" * 64,
     )
     diagnostic = _diagnostic(tmp_path).model_copy(update={"gpu_host": host})
-    assert diagnostic.schema_version == 2
     recording.publish_delivery_diagnostics(diagnostic, delta_root=root, fs=fs)
     restored = recording.read_delivery_diagnostics(
         diagnostic.delivery,

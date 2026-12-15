@@ -12,7 +12,6 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    field_validator,
     model_validator,
 )
 
@@ -31,10 +30,7 @@ from artisan.orchestration.runner_api import (
     ObservedGPUHost,
     OwnershipState,
 )
-from artisan.schemas.execution.admission import (
-    AdmissionRecordWithAccess,
-    parse_admission_record,
-)
+from artisan.schemas.execution.admission import AdmissionRecord
 from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
 
 _lease = threading.Lock()
@@ -46,19 +42,10 @@ class ModalUnitCall(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     domain: Literal["modal-unit"] = "modal-unit"
-    schema_version: Literal[1] = 1
     nonce: UUID
     transfer_volume_id: str = Field(min_length=1, max_length=256)
     unit_index: int = Field(ge=0, strict=True)
     call: ModalCall
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _strict_version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "Modal unit call schema version must be an integer"
-            raise ValueError(msg)
-        return value
 
     @model_validator(mode="after")
     def _assignment_call_only(self) -> Self:
@@ -72,20 +59,11 @@ class ModalUnitResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     domain: Literal["artisan.modal-unit-result"] = "artisan.modal-unit-result"
-    schema_version: Literal[1] = 1
     outcome: InertCallResult
     task_id: str | None = Field(
         default=None, pattern=r"^ta-[A-Za-z0-9]+$", max_length=128
     )
     gpu_host: ObservedGPUHost | None = None
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _strict_version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "Modal unit result schema version must be an integer"
-            raise ValueError(msg)
-        return value
 
 
 def _open_transfer_volume(volume_id: str) -> Any:
@@ -139,9 +117,9 @@ def _download_inputs(volume: Any, request: ModalUnitCall, unit_root: Path) -> No
     remote_unit_dir = f"/inputs/unit-{request.unit_index}"
     admission_path = inputs_dir / "admission.json"
     _download_file(volume, f"{remote_unit_dir}/admission.json", admission_path)
-    record = parse_admission_record(admission_path.read_bytes())
+    record = AdmissionRecord.model_validate_json(admission_path.read_bytes())
 
-    if isinstance(record, AdmissionRecordWithAccess):
+    if record.access_digest is not None:
         _download_file(
             volume,
             f"{remote_unit_dir}/external-access.json",

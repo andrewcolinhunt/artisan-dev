@@ -191,7 +191,6 @@ class ExecutorRuntime:
                 positions[address] = source
                 captured[address] = self.artifacts[source]
         context = FrozenBoundaryContext(
-            schema_version=2 if constants else 1,
             constants=tuple(constants),
             associations=tuple(
                 FrozenAssociation(

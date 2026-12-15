@@ -48,7 +48,6 @@ class InputRegistrationPlan(BaseModel):
     )
 
     domain: Literal["artisan.input-registration"] = "artisan.input-registration"
-    schema_version: Literal[1] = 1
     step_run_id: ContentDigest
     step_number: int = Field(ge=0, strict=True)
     operation_name: str = Field(min_length=1, strict=True)
@@ -57,14 +56,6 @@ class InputRegistrationPlan(BaseModel):
     carriers: tuple[ManagedCarrier, ...]
     external_bindings: tuple[ManagedArtifactBinding, ...]
     plan_digest: ContentDigest
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _strict_version(cls, value: object) -> object:
-        if type(value) is not int:
-            msg = "Registration version must be an integer"
-            raise ValueError(msg)
-        return value
 
     @model_validator(mode="after")
     def _validate_membership(self) -> InputRegistrationPlan:
@@ -126,7 +117,7 @@ class InputRegistrationPlan(BaseModel):
 def input_registration_digest(payload: dict[str, Any]) -> str:
     """Bind acquisition order, complete carriers, protected rows and exact effects."""
     return compute_content_digest(
-        b"artisan.input-registration-v1\0" + canonical_json_bytes(payload)
+        b"artisan.input-registration\0" + canonical_json_bytes(payload)
     )
 
 

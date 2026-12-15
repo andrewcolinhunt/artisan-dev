@@ -108,9 +108,6 @@ def test_profile_json_preserves_exact_activation_without_running_or_importing_co
     ("path", "value"),
     [
         (("domain",), "arbitrary.import.name"),
-        (("schema_version",), True),
-        (("schema_version",), "1"),
-        (("schema_version",), 2),
         (("worker_kind",), "container"),
         (("module",), "arbitrary.import.name"),
         (("pixi",), "relative/pixi"),
@@ -154,12 +151,11 @@ def test_profile_rejects_mismatched_variant_and_launcher(
         LocalWorkerProfile.from_json(json.dumps(payload))
 
 
-@pytest.mark.parametrize("missing", ["domain", "schema_version"])
-def test_profile_requires_explicit_wire_domain_and_version(
-    profile: LocalWorkerProfile, missing: str
+def test_profile_requires_explicit_wire_domain(
+    profile: LocalWorkerProfile,
 ) -> None:
     payload = json.loads(profile.to_json())
-    del payload[missing]
+    del payload["domain"]
     with pytest.raises(ValueError, match="Field required"):
         LocalWorkerProfile.from_json(json.dumps(payload))
 
