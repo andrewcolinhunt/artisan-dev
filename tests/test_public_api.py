@@ -212,6 +212,8 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
         "verify_wheel_installation",
         "wheel_builder_digest",
         "write_container_payload",
+        "write_worker_code_payload",
+        "write_worker_deps_payload",
     ),
     "artisan.schemas": (
         "AppendableArtifact",

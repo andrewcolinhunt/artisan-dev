@@ -289,7 +289,7 @@ def _stop_smoke_apps(app_prefix: str) -> None:
         state = str(entry.get("State", ""))
         app_id = entry.get("App ID")
         if (
-            description.startswith(f"{app_prefix}-")
+            (description == app_prefix or description.startswith(f"{app_prefix}-"))
             and state not in {"stopped", "stopping..."}
             and isinstance(app_id, str)
         ):

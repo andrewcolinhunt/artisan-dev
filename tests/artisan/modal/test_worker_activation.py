@@ -273,9 +273,35 @@ def test_image_builder_places_activation_before_sdk_command(
 
     image = Image()
     monkeypatch.setattr(modal.Image, "from_registry", lambda *_args: image)
-    preparation._image(
-        prepared[0].startup.layout, tmp_path, tmp_path / "pixi", preparation.BASE_IMAGE
+    pixi = tmp_path / "pixi"
+    pixi.write_bytes(b"pixi")
+    tool_dir = tmp_path / "tool-dir"
+    tool_dir.mkdir()
+    deps_dir = tmp_path / "deps-dir"
+    deps_dir.mkdir()
+    code_dir = tmp_path / "code-dir"
+    code_dir.mkdir()
+    layout_file = tmp_path / "layout.json"
+    witness_file = tmp_path / "witness"
+    entrypoint_file = tmp_path / "entrypoint.py"
+    activation_file = tmp_path / "activation.json"
+    for f in (layout_file, witness_file, entrypoint_file, activation_file):
+        f.write_bytes(b"x")
+    tool_env = next(
+        e for e in prepared[0].startup.layout.environments if not e.is_worker
     )
+    staged = preparation._StagedLayers(
+        tool_dirs=((tool_env.source.digest, tool_dir),),
+        worker_deps_dir=deps_dir,
+        worker_code_dir=code_dir,
+        worker_binding_file=None,
+        layout_file=layout_file,
+        witness_file=witness_file,
+        entrypoint_file=entrypoint_file,
+        activation_file=activation_file,
+        recipe_digest="a" * 64,
+    )
+    preparation._image(prepared[0].startup.layout, staged, pixi, preparation.BASE_IMAGE)
     selected = next(item for item in calls if item[0] == "entrypoint")
     assert selected[1] == (
         [
@@ -287,9 +313,42 @@ def test_image_builder_places_activation_before_sdk_command(
             str(entry.CONFIG),
         ],
     )
-    assert [item[0] for item in calls].index("run_function") < [
-        item[0] for item in calls
-    ].index("entrypoint")
+    names = [item[0] for item in calls]
+    run_indices = [i for i, n in enumerate(names) if n == "run_function"]
+    # 3 layers: Layer 1 (tool), Layer 2a (worker deps), Layer 2b (worker code).
+    assert len(run_indices) == 3
+    assert max(run_indices) < names.index("entrypoint")
+    # Every add_local_dir and add_local_file must use copy=True.
+    for call_name, _args, kwargs in calls:
+        if call_name in {"add_local_dir", "add_local_file"}:
+            assert kwargs.get("copy") is True
+
+    # Fast path when worker_code_dir is None (no derived wheels) skips Layer 2b run_function.
+    calls.clear()
+    binding_file = tmp_path / ".artisan-native.json"
+    binding_file.write_bytes(b"{}")
+    fast_staged = preparation._StagedLayers(
+        tool_dirs=(),
+        worker_deps_dir=deps_dir,
+        worker_code_dir=None,
+        worker_binding_file=binding_file,
+        layout_file=layout_file,
+        witness_file=witness_file,
+        entrypoint_file=entrypoint_file,
+        activation_file=activation_file,
+        recipe_digest="b" * 64,
+    )
+    preparation._image(
+        prepared[0].startup.layout, fast_staged, pixi, preparation.BASE_IMAGE
+    )
+    fast_runs = [item for item in calls if item[0] == "run_function"]
+    assert len(fast_runs) == 1
+    assert any(
+        item[0] == "add_local_file"
+        and item[1][1] == "/opt/artisan/worker/.artisan-native.json"
+        and item[2].get("copy") is True
+        for item in calls
+    )
 
 
 def test_missing_startup_activation_rejects_before_package_measurement(
@@ -440,33 +499,56 @@ def test_payload_binds_wrapper_and_derived_config(
     for index, environment in enumerate(layout.environments):
         context = tmp_path / str(index)
         context.mkdir()
-        inputs = SimpleNamespace(captured=SimpleNamespace(source=environment.source))
+        inputs = SimpleNamespace(
+            captured=SimpleNamespace(source=environment.source),
+            wheels=environment.wheels,
+        )
         captures.append((prepared[1], inputs, context))
 
     def write_payload(
         _inputs: object, context: Path, *, workspace: Path
     ) -> tuple[tuple[str, ...], ...]:
-        (context / "payload.tar.xz").write_bytes(b"captured archive")
-        return (("literal install command", str(workspace)),)
+        (context / "payload.tar.xz").write_bytes(b"captured tool archive")
+        return (("literal tool install command", str(workspace)),)
+
+    def write_deps(
+        _inputs: object, context: Path, *, workspace: Path
+    ) -> tuple[tuple[str, ...], ...]:
+        (context / "worker-deps.tar.xz").write_bytes(b"captured deps archive")
+        return (("literal deps install command", str(workspace)),)
+
+    def write_code(
+        _inputs: object, context: Path, *, workspace: Path
+    ) -> tuple[tuple[str, ...], ...]:
+        (context / ".artisan-native.json").write_bytes(b"{}")
+        return ()
 
     monkeypatch.setattr(preparation, "write_container_payload", write_payload)
-    output, digest = preparation._payloads(tmp_path, layout, tuple(captures), witness)
-    resource = (output / entry.ENTRYPOINT.name).read_bytes()
-    activation = (output / entry.CONFIG.name).read_bytes()
+    monkeypatch.setattr(preparation, "write_worker_deps_payload", write_deps)
+    monkeypatch.setattr(preparation, "write_worker_code_payload", write_code)
+    staged = preparation._stage_layers(tmp_path, layout, tuple(captures), witness)
+    resource = staged.entrypoint_file.read_bytes()
+    activation = staged.activation_file.read_bytes()
     assert resource == Path(entry.__file__).read_bytes()
     assert activation == layout.activation_config()
-    assert (
-        digest
-        == hashlib.sha256(
-            preparation.INSTALL_PROGRAM.encode()
-            + b"\0"
-            + (output / "install.json").read_bytes()
-            + b"\0"
-            + resource
-            + b"\0"
-            + activation
-        ).hexdigest()
-    )
+    assert staged.worker_code_dir is None
+    assert staged.worker_binding_file is not None
+    assert len(staged.tool_dirs) == 1
+    assert (staged.tool_dirs[0][1] / "payload.tar.xz").stat().st_mode & 0o777 == 0o644
+    assert staged.witness_file.stat().st_mode & 0o777 == 0o555
+    expected_digest = hashlib.sha256(
+        b"\0".join(
+            [
+                preparation.INSTALL_PROGRAM.encode(),
+                (staged.tool_dirs[0][1] / "install.json").read_bytes(),
+                (staged.worker_deps_dir / "install.json").read_bytes(),
+                b"worker-code:fast-path",
+                resource,
+                activation,
+            ]
+        )
+    ).hexdigest()
+    assert staged.recipe_digest == expected_digest
 
 
 @pytest.mark.parametrize("fail", [False, True])

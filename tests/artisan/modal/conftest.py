@@ -208,7 +208,8 @@ def prepared(tmp_path: Path) -> tuple[PreparedModalImage, Environment, Environme
                                 for path in (lock, manifest)
                             ],
                         }
-                    )
+                    ),
+                    is_worker=(name == "worker"),
                 )
                 for name in ("worker", "tool")
             ),
