@@ -149,6 +149,7 @@ class ModalCallbackResult(BaseModel):
     ownership: Literal[OwnershipState.CLOSED, OwnershipState.UNKNOWN]
     response: CallbackResponse | None = None
     error: CallbackError | None = None
+    output_attempt_id: UUID | None = None
     task_id: str | None = Field(
         default=None, pattern=r"^ta-[A-Za-z0-9]+$", max_length=128
     )
@@ -161,6 +162,9 @@ class ModalCallbackResult(BaseModel):
                 raise ValueError(msg)
         elif (self.response is None) == (self.error is None):
             msg = "Closed callback result requires exactly one response or error"
+            raise ValueError(msg)
+        if self.response is None and self.output_attempt_id is not None:
+            msg = "Callback result without a response cannot carry an output_attempt_id"
             raise ValueError(msg)
         return self
 
@@ -272,6 +276,7 @@ def invoke_callback(encoded: bytes) -> bytes:
         failed_for_gate = False
         response: CallbackResponse | None = None
         error_payload: CallbackError | None = None
+        output_attempt_id: UUID | None = None
         sensitive = (*request.request.runtime_env.values(), gate.secret)
 
         try:
@@ -361,15 +366,20 @@ def invoke_callback(encoded: bytes) -> bytes:
                 if output_blobs:
                     if volume is None:
                         volume = _open_transfer_volume(request.transfer_volume_id)
+                    output_attempt_id = uuid4()
+                    output_prefix = (
+                        f"{request.transfer_prefix.rstrip('/')}/out-{output_attempt_id}"
+                    )
                     _upload_blobs(
                         volume,
-                        request.transfer_prefix,
+                        output_prefix,
                         output_blobs,
                         call_dir,
                         required_prefix="out",
                     )
         except BaseException as exc:
             failed_for_gate = True
+            output_attempt_id = None
             if isinstance(exc, CommandOwnershipError):
                 unknown = True
             if not isinstance(exc, Exception):
@@ -424,6 +434,7 @@ def invoke_callback(encoded: bytes) -> bytes:
                 ownership=OwnershipState.CLOSED,
                 response=response,
                 error=error_payload,
+                output_attempt_id=output_attempt_id,
                 task_id=task_id,
             )
             .model_dump_json()
@@ -517,9 +528,16 @@ class RemoteModalCallbackDispatcher:
             )
             call = fn.spawn(modal_call.model_dump_json().encode())
             stop_event = threading.Event()
+            cancel_lock = threading.Lock()
+            cancel_sent = False
 
             def _cancel_call() -> None:
+                nonlocal cancel_sent
                 stop_event.set()
+                with cancel_lock:
+                    if cancel_sent:
+                        return
+                    cancel_sent = True
                 call.cancel(terminate_containers=False)
 
             cancel_callback(_cancel_call)
@@ -531,6 +549,10 @@ class RemoteModalCallbackDispatcher:
                     initial_backoff_seconds=_POLL_INITIAL_BACKOFF_SECONDS,
                     max_backoff_seconds=_POLL_MAX_BACKOFF_SECONDS,
                 )
+            except BaseException:
+                with suppress(BaseException):
+                    _cancel_call()
+                raise
             finally:
                 cancel_callback(None)
             if not isinstance(raw_reply, bytes):
@@ -561,12 +583,16 @@ class RemoteModalCallbackDispatcher:
             assert result.response is not None
             output_blobs = collect_response_blob_paths(result.response)
             if output_blobs:
+                if result.output_attempt_id is None:
+                    msg = "Modal callback output blobs require an output_attempt_id"
+                    raise ValueError(msg)
                 if volume is None:
                     volume = _open_transfer_volume(scope.volume_id)
                 volume_touched = True
+                output_prefix = f"{transfer_prefix}/out-{result.output_attempt_id}"
                 _download_blobs(
                     volume,
-                    transfer_prefix,
+                    output_prefix,
                     output_blobs,
                     call_dir,
                     required_prefix="out",
