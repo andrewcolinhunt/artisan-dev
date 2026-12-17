@@ -898,3 +898,142 @@ def test_remote_callback_dispatcher_cancels_spawned_call_on_base_exception(
             "zero", req, call_dir=call_dir, cancel_callback=lambda _h: None
         )
     assert cancelled == [False]
+
+
+@pytest.mark.parametrize("failure_kind", ["input_cancellation", "ordinary_exception"])
+def test_invoke_callback_respects_uncertain_invocation_even_when_gate_closes(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure_kind: str,
+) -> None:
+    from uuid import uuid4
+
+    from modal.exception import InputCancellation
+
+    from artisan.modal.callbacks import ModalCallbackCall, ModalCallbackResult
+    from artisan.orchestration.runner_api import OwnershipState
+
+    image, _, _ = prepared
+    lease = threading.Lock()
+    retained: list[object] = []
+    monkeypatch.setattr(callbacks, "_lease", lease)
+    monkeypatch.setattr(callbacks, "_retained_gates", retained)
+    monkeypatch.setattr(callbacks, "CALLBACK_WORKING_ROOT", tmp_path / "c2-uncertain")
+    monkeypatch.setattr(callbacks, "verify_worker_activation", lambda: None)
+    monkeypatch.setattr(callbacks, "verify_modal_runtime", lambda _r: None)
+    monkeypatch.setattr(callbacks, "verify_modal_function", lambda _f: None)
+    monkeypatch.setattr(
+        callbacks, "try_capture_modal_task_id", lambda _r: "ta-cbuncert1"
+    )
+
+    def uncertain_execute(*_args: object, **_kwargs: object) -> object:
+        callbacks.mark_active_invocation_uncertain()
+        if failure_kind == "input_cancellation":
+            raise InputCancellation()
+        msg = "callback logic failed after uncertain child"
+        raise ValueError(msg)
+
+    monkeypatch.setattr(callbacks, "execute_local_call", uncertain_execute)
+
+    remote_callee = _make_remote_callee(
+        image, CalledOperation(ZeroBlobCallee), key="zero"
+    )
+    nonce = uuid4()
+    modal_call = ModalCallbackCall(
+        nonce=nonce,
+        call_id="call-uncertain",
+        transfer_volume_id="vo-unused",
+        transfer_prefix="/callbacks/unit-0/call-uncertain",
+        function=remote_callee.function,
+        runtime=remote_callee.runtime,
+        callee_payload=remote_callee.callee_payload,
+        request=CalleeInvocationRequest(call_id="call-uncertain", selection_key="zero"),
+    )
+
+    if failure_kind == "input_cancellation":
+        with pytest.raises(InputCancellation):
+            invoke_callback(modal_call.model_dump_json().encode())
+    else:
+        raw = invoke_callback(modal_call.model_dump_json().encode())
+        result = ModalCallbackResult.model_validate_json(raw)
+        assert result.ownership == OwnershipState.UNKNOWN
+        assert result.response is None
+
+    assert (tmp_path / "c2-uncertain" / f"call-{nonce}").exists()
+    assert lease.locked()
+    assert len(retained) == 1
+
+
+def test_remote_callback_dispatcher_cancel_hook_wakes_poll_backoff_and_deduplicates_cancel(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import time
+
+    import modal.exception
+
+    image, _, _ = prepared
+    monkeypatch.setattr(callbacks, "_POLL_RETRY_BUDGET_SECONDS", 30.0)
+    monkeypatch.setattr(callbacks, "_POLL_INITIAL_BACKOFF_SECONDS", 10.0)
+    monkeypatch.setattr(callbacks, "_POLL_MAX_BACKOFF_SECONDS", 15.0)
+
+    remote_callee = _make_remote_callee(
+        image, CalledOperation(ZeroBlobCallee), key="zero"
+    )
+    first_error = threading.Event()
+    hook_registered = threading.Event()
+    captured_hook: list[object] = []
+    cancelled: list[bool] = []
+    get_count = 0
+
+    class _TransientCall:
+        def get(self) -> bytes:
+            nonlocal get_count
+            get_count += 1
+            first_error.set()
+            msg = "transient disconnect"
+            raise modal.exception.ConnectionError(msg)
+
+        def cancel(self, *, terminate_containers: bool = False) -> None:
+            cancelled.append(terminate_containers)
+
+    class _FakeFn:
+        def spawn(self, payload: bytes) -> _TransientCall:
+            del payload
+            return _TransientCall()
+
+    monkeypatch.setattr(callbacks, "_lookup_modal_cls", lambda _callee: _FakeFn())
+    dispatcher = RemoteModalCallbackDispatcher((remote_callee,))
+    call_dir = tmp_path / "c1-hook-backoff"
+    call_dir.mkdir()
+    req = CalleeInvocationRequest(call_id="call-hook-backoff", selection_key="zero")
+
+    def _register(hook: object) -> None:
+        if hook is not None:
+            captured_hook.append(hook)
+            hook_registered.set()
+
+    def _trigger_cancel() -> None:
+        assert hook_registered.wait(5)
+        assert first_error.wait(5)
+        time.sleep(0.05)
+        captured_hook[0]()  # type: ignore[operator]
+
+    canceller = threading.Thread(target=_trigger_cancel, daemon=True)
+    canceller.start()
+    started = time.monotonic()
+    with (
+        modal_callback_transfer_scope(
+            volume_id="vo-unused", prefix="/callbacks/unit-0"
+        ),
+        pytest.raises(modal.exception.ConnectionError),
+    ):
+        dispatcher.invoke("zero", req, call_dir=call_dir, cancel_callback=_register)
+    elapsed = time.monotonic() - started
+    canceller.join(timeout=5)
+
+    assert elapsed < 1.0
+    assert get_count == 1
+    assert cancelled == [False]

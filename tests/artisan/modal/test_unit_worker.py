@@ -1259,7 +1259,6 @@ def test_invoke_unit_input_cancellation_releases_lease_when_closed_and_allows_re
     cancelled_root = transport.WORKING_ROOT / f"unit-{cancelled_nonce}"
     real_download = unit_worker._download_inputs
     real_upload = unit_worker._upload_outputs
-    real_execute_call = unit_worker.execute_call
     should_cancel = True
 
     if phase == "pre_execute":
@@ -1320,6 +1319,7 @@ def test_invoke_unit_input_cancellation_releases_lease_when_closed_and_allows_re
 
     assert not cancelled_root.exists()
     assert not unit_worker._lease.locked()
+    assert not inert_worker._lease.locked()
 
     # A subsequent healthy unit on the same warm worker succeeds cleanly.
     should_cancel = False
@@ -1341,7 +1341,6 @@ def test_invoke_unit_input_cancellation_releases_lease_when_closed_and_allows_re
             retained_working=False,
         )
 
-    del real_execute_call
     monkeypatch.setattr(unit_worker, "execute_call", healthy_execute_call)
     healthy_request = ModalUnitCall(
         nonce=healthy_nonce,

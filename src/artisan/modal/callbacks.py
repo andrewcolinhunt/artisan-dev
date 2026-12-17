@@ -274,6 +274,7 @@ def invoke_callback(encoded: bytes) -> bytes:
         phase = "in_gate"
         unknown = False
         failed_for_gate = False
+        invocation: Any = None
         response: CallbackResponse | None = None
         error_payload: CallbackError | None = None
         output_attempt_id: UUID | None = None
@@ -290,7 +291,7 @@ def invoke_callback(encoded: bytes) -> bytes:
             verified_mounts = tuple(
                 mount.mount_path for mount in request.function.volumes
             )
-            with attached_worker_unit(gate), managed_invocation():
+            with attached_worker_unit(gate), managed_invocation() as invocation:
                 captured, callee_bindings = execute_worker_call(
                     PreparedProcessCall[
                         tuple[CapturedCalledOperation, PreparedLocalBindings]
@@ -400,6 +401,8 @@ def invoke_callback(encoded: bytes) -> bytes:
             )
             response = None
         finally:
+            if invocation is not None and invocation.uncertain:
+                unknown = True
             gate_closed = _finish_gate(gate, failed=failed_for_gate or unknown)
             if not gate_closed:
                 unknown = True

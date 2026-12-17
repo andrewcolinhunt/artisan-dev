@@ -533,7 +533,7 @@ class ModalGroupOwner:
                     return
                 unit._force_cancel_started = True
             else:
-                if unit._cancel_started:
+                if unit._cancel_started or unit._force_cancel_started:
                     return
                 unit._cancel_started = True
             thread = threading.Thread(
@@ -807,8 +807,12 @@ class ModalGroupOwner:
                 unit._call = call
                 unit._set_call_id(getattr(call, "object_id", None))
                 needs_cancel = self._is_unit_stop_requested_locked(unit)
-            if needs_cancel:
-                self._start_sdk_cancel(unit, call)
+                force_cancel = self._unknown or (
+                    self._close_deadline is not None
+                    and time.monotonic() >= self._close_deadline
+                )
+            if needs_cancel or force_cancel:
+                self._start_sdk_cancel(unit, call, terminate_containers=force_cancel)
 
             unit._observe("receive")
             received = _poll_call_result(
@@ -832,8 +836,6 @@ class ModalGroupOwner:
             unit._set_task_id(unit_result.task_id)
             unit._set_gpu_host(unit_result.gpu_host)
             unit._observe("core_result", outcome=outcome)
-            with self._lock:
-                self._active_call = None
         except BaseException as error:
             unit._observe("failed", error=error)
             force_call: ModalFunctionCall | None = None
@@ -878,6 +880,7 @@ class ModalGroupOwner:
                 unit._set_diagnostics(outcome.diagnostics)
             force_call: ModalFunctionCall | None = None
             with self._lock:
+                self._active_call = None
                 self._active_index = None
                 unit._status = "finished"
                 if outcome.ownership == OwnershipState.UNKNOWN:
@@ -893,13 +896,14 @@ class ModalGroupOwner:
                                 )
                             )
                         )
-                    unknown_outcome = True
                 elif outcome.cancelled:
+                    unit._call = None
                     unit._cancel_status = CancellationStatus.CONFIRMED
                     if not unit._future.done():
                         unit._future.set_exception(CancelledError())
                     return not self._group_stopped
                 else:
+                    unit._call = None
                     unit._cancel_status = CancellationStatus.REJECTED
                     if not unit._future.done():
                         unit._future.set_exception(
@@ -912,7 +916,7 @@ class ModalGroupOwner:
                             )
                         )
                     return False
-            if unknown_outcome and force_call is not None:
+            if force_call is not None:
                 self._start_sdk_cancel(unit, force_call, terminate_containers=True)
             return False
 
@@ -924,7 +928,9 @@ class ModalGroupOwner:
         except Exception as error:
             unit._observe("failed", error=error)
             with self._lock:
+                self._active_call = None
                 self._active_index = None
+                unit._call = None
                 unit._status = "finished"
                 unit._cancel_status = CancellationStatus.REJECTED
                 if not unit._future.done():
@@ -937,6 +943,8 @@ class ModalGroupOwner:
         if reply.kind == "success":
             assert reply.receipt is not None
             with self._lock:
+                self._active_call = None
+                unit._call = None
                 unit._status = "downloading"
             try:
                 local_receipt = self._download_and_publish(volume, index, reply.receipt)
@@ -969,6 +977,7 @@ class ModalGroupOwner:
 
         force_ownership_call: ModalFunctionCall | None = None
         with self._lock:
+            self._active_call = None
             self._active_index = None
             unit._status = "finished"
             if reply.kind == "ownership":
@@ -976,6 +985,7 @@ class ModalGroupOwner:
                 unit._cancel_status = CancellationStatus.UNKNOWN
                 force_ownership_call = unit._call
             else:
+                unit._call = None
                 unit._cancel_status = CancellationStatus.REJECTED
             if not unit._future.done():
                 unit._future.set_exception(failure)

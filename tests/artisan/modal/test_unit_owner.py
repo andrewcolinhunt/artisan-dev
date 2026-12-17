@@ -1644,3 +1644,225 @@ def test_pre_submission_preparation_failure_raises_assignment_infrastructure_err
     group._thread.join(timeout=5)
     spawn_mock.assert_not_called()
     assert group.ownership_state() == OwnershipState.CLOSED
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_closed_unit_does_not_receive_forced_cancel_during_downloading_or_later_unknown(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Scenario A: cancel_unit starts while running, then unit settles CLOSED and
+    # blocks in downloading until cancel_unit times out -> no terminate_containers=True.
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path / "case_a", monkeypatch, count=1
+    )
+    monkeypatch.setattr(unit_owner, "_CLEANUP_SECONDS", 0.15)
+    in_get = threading.Event()
+    release_get = threading.Event()
+    in_download = threading.Event()
+    release_download = threading.Event()
+    cancel_args_a: list[bool] = []
+
+    def on_read(remote_path: str) -> None:
+        if remote_path.startswith("/outputs/unit-0/"):
+            in_download.set()
+            assert release_download.wait(5)
+
+    volume_a = InMemoryVolume("vo-closed-dl", on_read=on_read)
+
+    def spawn_a(encoded: bytes) -> object:
+        ModalUnitCall.model_validate_json(encoded)
+
+        def cancel(*, terminate_containers: bool = False) -> None:
+            cancel_args_a.append(terminate_containers)
+            release_get.set()
+
+        def get() -> bytes:
+            in_get.set()
+            assert release_get.wait(5)
+            receipt, diagnostics, _ = _write_remote_delivery(
+                volume_a, 0, admitted[0].attempt
+            )
+            reply = AssignmentReply(
+                attempt=admitted[0].attempt,
+                kind="success",
+                receipt=receipt,
+                diagnostics=diagnostics,
+            )
+            outcome = InertCallResult(
+                entry_id=uuid4(),
+                ownership=OwnershipState.CLOSED,
+                reply=reply.model_dump_json().encode(),
+                retained_working=False,
+            )
+            return ModalUnitResult(outcome=outcome).model_dump_json().encode()
+
+        return SimpleNamespace(object_id="fc-dl0", get=get, cancel=cancel)
+
+    group_a = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn_a),
+        volume_factory=lambda: volume_a,
+    )
+    (handle_a,) = _handles(admitted, group_a)
+    group_a.start()
+    try:
+        assert in_get.wait(5)
+        ack = handle_a.cancel()
+        assert in_download.wait(5)
+        assert ack.status == CancellationStatus.UNKNOWN
+        handle_a.worker_owner.request_close(time.monotonic() + 0.05)
+    finally:
+        release_get.set()
+        release_download.set()
+        group_a._thread.join(timeout=5)
+        for thread in group_a._cancel_threads:
+            thread.join(timeout=5)
+    assert cancel_args_a == [False]
+
+    # Scenario B: unit 0 finishes CLOSED, then unit 1 ends UNKNOWN and request_close
+    # runs -> unit 0's call is never force-cancelled; only unit 1's call is.
+    admitted_b, software_b, dispatch_b, _ = _setup_group(
+        prepared, tmp_path / "case_b", monkeypatch, count=2
+    )
+    volume_b = InMemoryVolume("vo-closed-then-unknown")
+    cancel_unit_0 = Mock()
+    cancel_unit_1 = Mock()
+
+    def spawn_b(encoded: bytes) -> object:
+        req = ModalUnitCall.model_validate_json(encoded)
+        if req.unit_index == 0:
+            receipt, diagnostics, _ = _write_remote_delivery(
+                volume_b, 0, admitted_b[0].attempt
+            )
+            reply = AssignmentReply(
+                attempt=admitted_b[0].attempt,
+                kind="success",
+                receipt=receipt,
+                diagnostics=diagnostics,
+            )
+            outcome = InertCallResult(
+                entry_id=uuid4(),
+                ownership=OwnershipState.CLOSED,
+                reply=reply.model_dump_json().encode(),
+                retained_working=False,
+            )
+            return SimpleNamespace(
+                object_id="fc-u0ok",
+                get=lambda: ModalUnitResult(outcome=outcome).model_dump_json().encode(),
+                cancel=cancel_unit_0,
+            )
+        outcome_u1 = InertCallResult(
+            entry_id=uuid4(),
+            ownership=OwnershipState.UNKNOWN,
+            error="cleanup unresolved",
+            retained_working=True,
+        )
+        return SimpleNamespace(
+            object_id="fc-u1unk",
+            get=lambda: ModalUnitResult(outcome=outcome_u1).model_dump_json().encode(),
+            cancel=cancel_unit_1,
+        )
+
+    group_b = ModalGroupOwner(
+        admitted_b,
+        software_b,
+        dispatch_b,
+        SimpleNamespace(spawn=spawn_b),
+        volume_factory=lambda: volume_b,
+    )
+    handles_b = _handles(admitted_b, group_b)
+    group_b.start()
+    assert handles_b[0].result(timeout=5).delivery.attempt == admitted_b[0].attempt
+    with pytest.raises(CommandOwnershipError):
+        handles_b[1].result(timeout=5)
+    group_b._thread.join(timeout=5)
+    handles_b[0].worker_owner.request_close(time.monotonic() + 0.1)
+    for thread in group_b._cancel_threads:
+        thread.join(timeout=5)
+
+    cancel_unit_0.assert_not_called()
+    assert [call.kwargs for call in cancel_unit_1.call_args_list] == [
+        {"terminate_containers": True}
+    ]
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_request_close_timeout_during_in_flight_spawn_escalates_forced_cancel(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=1
+    )
+    volume = InMemoryVolume("vo-spawn-timeout")
+    in_spawn = threading.Event()
+    release_spawn = threading.Event()
+    cancel_mock = Mock()
+    release_get = threading.Event()
+
+    def spawn(encoded: bytes) -> object:
+        ModalUnitCall.model_validate_json(encoded)
+        in_spawn.set()
+        assert release_spawn.wait(5)
+
+        def get() -> bytes:
+            assert release_get.wait(5)
+            msg = "aborted after forced cancel"
+            raise RuntimeError(msg)
+
+        return SimpleNamespace(object_id="fc-late0", get=get, cancel=cancel_mock)
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    (handle,) = _handles(admitted, group)
+    group.start()
+
+    try:
+        assert in_spawn.wait(5)
+        handle.worker_owner.request_close(time.monotonic() + 0.1)
+        assert group.ownership_state() == OwnershipState.UNKNOWN
+        cancel_mock.assert_not_called()
+    finally:
+        release_spawn.set()
+        release_get.set()
+        group._thread.join(timeout=5)
+        for thread in group._cancel_threads:
+            thread.join(timeout=5)
+
+    with pytest.raises(CommandOwnershipError):
+        handle.result(timeout=1)
+    assert [call.kwargs for call in cancel_mock.call_args_list] == [
+        {"terminate_containers": True}
+    ]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"budget_seconds": -1.0},
+        {"budget_seconds": float("nan")},
+        {"budget_seconds": float("inf")},
+        {"initial_backoff_seconds": 0.0},
+        {"initial_backoff_seconds": -0.5},
+        {"initial_backoff_seconds": float("nan")},
+        {"initial_backoff_seconds": 2.0, "max_backoff_seconds": 1.0},
+        {"max_backoff_seconds": float("inf")},
+    ],
+)
+def test_poll_call_result_validates_backoff_and_budget_bounds(
+    kwargs: dict[str, float],
+) -> None:
+    call = SimpleNamespace(get=Mock(side_effect=AssertionError("must not poll")))
+    with pytest.raises(ValueError, match="Poll"):
+        unit_owner._poll_call_result(call, **kwargs)
+    call.get.assert_not_called()
