@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -67,15 +68,21 @@ def _poll_call_result(
         deadline_fn: Optional callable returning a monotonic close deadline.
         observe: Optional callback invoked with each transient error before
             sleeping to retry.
-        budget_seconds: Optional total retry window from the first transient
-            error. Defaults to ``POLL_RETRY_BUDGET_SECONDS``.
-        initial_backoff_seconds: Optional starting backoff delay. Defaults to
-            ``POLL_INITIAL_BACKOFF_SECONDS``.
-        max_backoff_seconds: Optional cap on exponential backoff delay. Defaults
-            to ``POLL_MAX_BACKOFF_SECONDS``.
+        budget_seconds: Optional single total retry window starting at the first
+            transient error (non-resetting to remain strictly bounded against
+            flapping connections). Defaults to ``POLL_RETRY_BUDGET_SECONDS``.
+        initial_backoff_seconds: Optional starting backoff delay (must be
+            strictly positive). Defaults to ``POLL_INITIAL_BACKOFF_SECONDS``.
+        max_backoff_seconds: Optional cap on exponential backoff delay (must be
+            at least ``initial_backoff_seconds``). Defaults to
+            ``POLL_MAX_BACKOFF_SECONDS``.
 
     Returns:
         The decoded value returned by ``call.get()``.
+
+    Raises:
+        ValueError: If backoff or retry budget arguments are non-finite or out
+            of bounds.
     """
     budget = POLL_RETRY_BUDGET_SECONDS if budget_seconds is None else budget_seconds
     delay = (
@@ -86,6 +93,15 @@ def _poll_call_result(
     max_delay = (
         POLL_MAX_BACKOFF_SECONDS if max_backoff_seconds is None else max_backoff_seconds
     )
+    if not math.isfinite(budget) or budget < 0:
+        msg = "Poll retry budget must be a finite non-negative number"
+        raise ValueError(msg)
+    if not math.isfinite(delay) or delay <= 0:
+        msg = "Poll initial backoff must be a finite positive number"
+        raise ValueError(msg)
+    if not math.isfinite(max_delay) or max_delay < delay:
+        msg = "Poll max backoff must be finite and at least initial_backoff_seconds"
+        raise ValueError(msg)
     retry_deadline: float | None = None
     while True:
         try:

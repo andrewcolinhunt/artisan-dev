@@ -1717,16 +1717,21 @@ class _IsolatedInfraRunner(NativeRunner):
         committer: RetainedCommitter,
         *,
         infra_fail_units: set[int],
+        science_fail_units: set[int] | tuple[int, ...] = (),
+        unsolicited_cancel_units: set[int] | tuple[int, ...] = (),
         gated_units: set[int] | tuple[int, ...] = (),
         delay_close_units: set[int] | tuple[int, ...] = (),
         unknown_on_close_units: set[int] | tuple[int, ...] = (),
     ) -> None:
         super().__init__(committer)
         self.infra_fail_units = set(infra_fail_units)
+        self.science_fail_units = set(science_fail_units)
+        self.unsolicited_cancel_units = set(unsolicited_cancel_units)
         self.gated_units = set(gated_units)
         self.delay_close_units = set(delay_close_units)
         self.unknown_on_close_units = set(unknown_on_close_units)
         self.owners_by_pack: dict[tuple[int, ...], _TransportOwner] = {}
+        self.science_deliveries: dict[int, DeliveryIdentity] = {}
         self.gated_entered = {idx: threading.Event() for idx in self.gated_units}
         self.release_gated = threading.Event()
         self.release_delayed_close = threading.Event()
@@ -1773,6 +1778,21 @@ class _IsolatedInfraRunner(NativeRunner):
                         )
                     )
                     self.infra_done.set()
+                    aborted = True
+                    continue
+                if idx in self.science_fail_units:
+                    delivery = DeliveryIdentity.new(item.admission.attempt)
+                    self.science_deliveries[idx] = delivery
+                    fut.set_exception(
+                        AssignmentExecutionError(
+                            f"authored failure on unit {idx}",
+                            phase="execute",
+                            delivery=delivery,
+                        )
+                    )
+                    continue
+                if idx in self.unsolicited_cancel_units:
+                    fut.set_exception(CancelledError())
                     aborted = True
                     continue
                 try:
@@ -1974,3 +1994,107 @@ def test_continue_infrastructure_failure_still_marks_unknown_if_sibling_turns_un
     assert final.status == StepStatus.FAILED
     assert final.cancellation_status == CancellationStatus.UNKNOWN
     assert execution.ownership_state() == OwnershipState.UNKNOWN
+
+
+def test_continue_does_not_swallow_unsolicited_cancel_from_unrelated_sibling_pack(
+    tmp_path: Path,
+) -> None:
+    inputs = {"structure": [structure(0), structure(1), structure(2)]}
+    execution = _execution(
+        tmp_path,
+        PredictMeasure,
+        inputs,
+        batch=BatchStrategy(units_per_worker=1, max_workers=3),
+    )
+    execution.failure_policy = FailurePolicy.CONTINUE
+    unit_2_release = threading.Event()
+
+    class _SplitGateRunner(_IsolatedInfraRunner):
+        def _invoke(
+            self, assignment: AdmittedAssignment, dispatch: AssignmentDispatch
+        ) -> SealedDelivery:
+            if assignment.admission.attempt.assignment.unit_index == 2:
+                assert unit_2_release.wait(15)
+            return super()._invoke(assignment, dispatch)
+
+    runner = _SplitGateRunner(
+        execution.tracker.committer,
+        infra_fail_units={0},
+        unsolicited_cancel_units={1},
+        gated_units={1, 2},
+    )
+    execution.runner = runner
+    with ThreadPoolExecutor() as pool:
+        step = RunSteps().submit(execution, pool)
+        try:
+            assert runner.gated_entered[1].wait(10)
+            assert runner.gated_entered[2].wait(10)
+            assert runner.infra_done.wait(10)
+            time.sleep(0.1)
+            # Pack (0,) failure alone must not cancel active siblings.
+            assert runner.owners_by_pack[(2,)].requests == []
+            # Release gate so unit 1 raises unsolicited CancelledError while unit 2
+            # stays blocked inside _invoke.
+            runner.release_gated.set()
+            deadline = time.monotonic() + 5
+            while (
+                not runner.owners_by_pack[(2,)].requests and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
+            assert runner.owners_by_pack[(2,)].requests
+        finally:
+            runner.release_gated.set()
+            unit_2_release.set()
+        final = step.result(timeout=30)
+
+    assert final.status == StepStatus.FAILED
+    for thread in runner._threads:
+        thread.join(timeout=5)
+
+
+def test_continue_mixed_infrastructure_and_scientific_failure_retains_failed_delivery(
+    tmp_path: Path,
+) -> None:
+    inputs = {"structure": [structure(0), structure(1), structure(2)]}
+    execution = _execution(
+        tmp_path,
+        PredictMeasure,
+        inputs,
+        batch=BatchStrategy(units_per_worker=1, max_workers=3),
+    )
+    execution.failure_policy = FailurePolicy.CONTINUE
+    runner = _IsolatedInfraRunner(
+        execution.tracker.committer,
+        infra_fail_units={0},
+        science_fail_units={1},
+        gated_units={1, 2},
+    )
+    execution.runner = runner
+    with ThreadPoolExecutor() as pool:
+        step = RunSteps().submit(execution, pool)
+        try:
+            assert runner.gated_entered[1].wait(10)
+            assert runner.gated_entered[2].wait(10)
+            assert runner.infra_done.wait(10)
+            time.sleep(0.05)
+        finally:
+            runner.release_gated.set()
+        final = step.result(timeout=30)
+
+    assert final.status == StepStatus.FAILED
+    assert final.cancellation_status is None
+    assert execution.ownership_state() == OwnershipState.CLOSED
+    assert (final.total_count, final.succeeded_count, final.failed_count) == (3, 1, 2)
+    assert "Output upload failed on unit 0" in (final.error or "")
+
+    plan = execution.results._read_plan(execution.record.step_run_id)
+    assert plan is not None
+    by_index = {
+        unit.admission.attempt.assignment.unit_index: unit
+        for unit in plan.selection.units
+    }
+    assert by_index[0].failed_delivery is None
+    assert by_index[1].failed_delivery == runner.science_deliveries[1]
+    assert by_index[2].receipt is not None
+    for thread in runner._threads:
+        thread.join(timeout=5)
