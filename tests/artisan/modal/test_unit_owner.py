@@ -724,7 +724,9 @@ def test_cancel_active_unit_calls_sdk_cancel_on_background_thread(
 
     entered = threading.Event()
     cancel_called = threading.Event()
+    force_cancel_called = threading.Event()
     cancel_thread_id: list[int] = []
+    cancel_args: list[bool] = []
     release_get = threading.Event()
     release_cancel = threading.Event()
     spawned: list[int] = []
@@ -734,9 +736,12 @@ def test_cancel_active_unit_calls_sdk_cancel_on_background_thread(
         spawned.append(req.unit_index)
 
         def cancel(*, terminate_containers: bool = False) -> None:
-            assert terminate_containers is False
             cancel_thread_id.append(threading.get_ident())
-            cancel_called.set()
+            cancel_args.append(terminate_containers)
+            if terminate_containers:
+                force_cancel_called.set()
+            else:
+                cancel_called.set()
             if worker_closes_cleanly:
                 release_get.set()
             else:
@@ -780,6 +785,7 @@ def test_cancel_active_unit_calls_sdk_cancel_on_background_thread(
             assert ack.status == CancellationStatus.CONFIRMED
         else:
             assert ack.status == CancellationStatus.UNKNOWN
+            assert force_cancel_called.wait(5)
             assert group.ownership_state() == OwnershipState.UNKNOWN
     finally:
         release_get.set()
@@ -789,10 +795,12 @@ def test_cancel_active_unit_calls_sdk_cancel_on_background_thread(
             thread.join(timeout=5)
 
     if worker_closes_cleanly:
+        assert cancel_args == [False]
         with pytest.raises(CancelledError):
             handles[0].result(timeout=1)
         assert group.ownership_state() == OwnershipState.CLOSED
     else:
+        assert sorted(cancel_args) == [False, True]
         with pytest.raises(CommandOwnershipError):
             handles[0].result(timeout=1)
         assert spawned == [0]
@@ -1006,6 +1014,8 @@ def test_request_close_returns_near_deadline_with_blocked_sdk_cancel_and_skips_q
     volume = InMemoryVolume()
     entered = threading.Event()
     cancel_started = threading.Event()
+    force_cancel_started = threading.Event()
+    cancel_args: list[bool] = []
     release_cancel = threading.Event()
     release_get = threading.Event()
     spawned: list[int] = []
@@ -1015,8 +1025,11 @@ def test_request_close_returns_near_deadline_with_blocked_sdk_cancel_and_skips_q
         spawned.append(req.unit_index)
 
         def cancel(*, terminate_containers: bool = False) -> None:
-            assert terminate_containers is False
-            cancel_started.set()
+            cancel_args.append(terminate_containers)
+            if terminate_containers:
+                force_cancel_started.set()
+            else:
+                cancel_started.set()
             assert release_cancel.wait(5)
 
         def get() -> bytes:
@@ -1045,6 +1058,9 @@ def test_request_close_returns_near_deadline_with_blocked_sdk_cancel_and_skips_q
         elapsed = time.monotonic() - started
         assert elapsed < 1.0
         assert cancel_started.wait(2)
+        assert force_cancel_started.wait(2)
+        # Repeat request_close must not fire a duplicate forced cancel.
+        handles[0].worker_owner.request_close(time.monotonic() + 0.05)
         assert group.ownership_state() == OwnershipState.UNKNOWN
         assert handles[0].ownership_state() == OwnershipState.UNKNOWN
         assert handles[1].done()
@@ -1059,6 +1075,7 @@ def test_request_close_returns_near_deadline_with_blocked_sdk_cancel_and_skips_q
             thread.join(timeout=5)
 
     assert spawned == [0]
+    assert sorted(cancel_args) == [False, True]
     with pytest.raises(CommandOwnershipError):
         handles[0].result(timeout=1)
     assert group.ownership_state() == OwnershipState.UNKNOWN
@@ -1530,3 +1547,59 @@ def test_non_transient_poll_error_does_not_retry(
         event.phase == "receive_retry"
         for event in modal_owner_observations(handle.worker_owner)
     )
+
+
+@pytest.mark.usefixtures("unit_runtime")
+@pytest.mark.parametrize("trigger", ["get_error", "unknown_outcome"])
+def test_unknown_unit_outcome_escalates_forced_sdk_cancel_once(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    trigger: str,
+) -> None:
+    import modal.exception
+
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=1
+    )
+    volume = InMemoryVolume("vo-force-cancel")
+    cancel_mock = Mock()
+
+    def spawn(encoded: bytes) -> object:
+        ModalUnitCall.model_validate_json(encoded)
+
+        def get() -> bytes:
+            if trigger == "get_error":
+                msg = "Function call was cancelled by user or a failure."
+                raise modal.exception.RemoteError(msg)
+            outcome = InertCallResult(
+                entry_id=uuid4(),
+                ownership=OwnershipState.UNKNOWN,
+                error="cleanup unresolved",
+                retained_working=True,
+            )
+            return ModalUnitResult(outcome=outcome).model_dump_json().encode()
+
+        return SimpleNamespace(object_id="fc-force0", get=get, cancel=cancel_mock)
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    (handle,) = _handles(admitted, group)
+    group.start()
+
+    with pytest.raises(CommandOwnershipError):
+        handle.result(timeout=5)
+    group._thread.join(timeout=5)
+    handle.worker_owner.request_close(time.monotonic() + 0.1)
+    for thread in group._cancel_threads:
+        thread.join(timeout=5)
+
+    assert group.ownership_state() == OwnershipState.UNKNOWN
+    assert [call.kwargs for call in cancel_mock.call_args_list] == [
+        {"terminate_containers": True}
+    ]

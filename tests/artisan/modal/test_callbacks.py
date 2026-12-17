@@ -463,3 +463,199 @@ def test_remote_callback_dispatcher_retries_transient_poll_error_without_respawn
     assert response.status == "ok"
     assert spawn_count == 1
     assert get_count == 3
+
+
+@pytest.mark.parametrize(
+    "stage", ["pre_gate", "download_blobs", "execute", "upload_blobs"]
+)
+def test_invoke_callback_input_cancellation_releases_lease_on_closed_and_allows_reuse(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stage: str,
+) -> None:
+    from uuid import uuid4
+
+    from modal.exception import InputCancellation
+
+    from artisan.modal.callbacks import ModalCallbackCall, ModalCallbackResult
+
+    image, _, _ = prepared
+    lease = threading.Lock()
+    volume = InMemoryVolume("vo-cb-cancel")
+    monkeypatch.setattr(callbacks, "_lease", lease)
+    monkeypatch.setattr(callbacks, "CALLBACK_WORKING_ROOT", tmp_path / "c2-cancel")
+    monkeypatch.setattr(callbacks, "_open_transfer_volume", lambda _vid: volume)
+    monkeypatch.setattr(callbacks, "verify_worker_activation", lambda: None)
+    monkeypatch.setattr(callbacks, "verify_modal_runtime", lambda _r: None)
+    monkeypatch.setattr(callbacks, "verify_modal_function", lambda _f: None)
+    monkeypatch.setattr(
+        callbacks, "try_capture_modal_task_id", lambda _r: "ta-cbcancel1"
+    )
+
+    remote_callee = _make_remote_callee(
+        image, CalledOperation(MetricEchoCallee), key="echo"
+    )
+    call_dir = tmp_path / "c1-cancel"
+    call_dir.mkdir()
+    src = MetricArtifact.draft({"v": 7}, "in_m").finalize()
+    wire_in, wire_assocs, wire_refs = serialize_inputs_to_wire(
+        {"item": [src]}, call_dir=call_dir
+    )
+    transfer_prefix = "/callbacks/unit-0/call-cancel"
+    callbacks._upload_blobs(
+        volume,
+        transfer_prefix,
+        callbacks.collect_blob_paths(wire_in, wire_assocs, wire_refs),
+        call_dir,
+        required_prefix="in",
+    )
+    req = CalleeInvocationRequest(
+        call_id="call-cancel",
+        selection_key="echo",
+        inputs=wire_in,
+        associations=wire_assocs,
+        config_references=wire_refs,
+        step_number=1,
+    )
+    cancel_nonce = uuid4()
+    modal_call = ModalCallbackCall(
+        nonce=cancel_nonce,
+        call_id=req.call_id,
+        transfer_volume_id=volume.object_id,
+        transfer_prefix=transfer_prefix,
+        function=remote_callee.function,
+        runtime=remote_callee.runtime,
+        callee_payload=remote_callee.callee_payload,
+        request=req,
+    )
+
+    real_reject = callbacks.reject_nested_native_scope
+    real_download = callbacks._download_blobs
+    real_execute = callbacks.execute_local_call
+    real_upload = callbacks._upload_blobs
+    should_cancel = True
+
+    if stage == "pre_gate":
+
+        def cancel_pre_gate() -> None:
+            if should_cancel:
+                raise InputCancellation()
+            real_reject()
+
+        monkeypatch.setattr(callbacks, "reject_nested_native_scope", cancel_pre_gate)
+    elif stage == "download_blobs":
+
+        def cancel_download(*args: object, **kwargs: object) -> None:
+            if should_cancel:
+                raise InputCancellation()
+            real_download(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(callbacks, "_download_blobs", cancel_download)
+    elif stage == "execute":
+
+        def cancel_execute(*args: object, **kwargs: object) -> object:
+            if should_cancel:
+                raise InputCancellation()
+            return real_execute(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(callbacks, "execute_local_call", cancel_execute)
+    else:
+
+        def cancel_upload(*args: object, **kwargs: object) -> None:
+            if should_cancel:
+                raise InputCancellation()
+            real_upload(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(callbacks, "_upload_blobs", cancel_upload)
+
+    with pytest.raises(InputCancellation):
+        invoke_callback(modal_call.model_dump_json().encode())
+
+    assert not (tmp_path / "c2-cancel" / f"call-{cancel_nonce}").exists()
+    assert not lease.locked()
+
+    # Subsequent healthy callback on the same warm container succeeds cleanly.
+    should_cancel = False
+    healthy_call = modal_call.model_copy(update={"nonce": uuid4()})
+    raw = invoke_callback(healthy_call.model_dump_json().encode())
+    result = ModalCallbackResult.model_validate_json(raw)
+    assert result.ownership.value == "closed"
+    assert result.response is not None
+    assert not lease.locked()
+
+
+@pytest.mark.parametrize("kind", ["unknown_gate_input_cancel", "keyboard_interrupt"])
+def test_invoke_callback_unknown_input_cancel_and_keyboard_interrupt_poison_lease(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    kind: str,
+) -> None:
+    from uuid import uuid4
+
+    from modal.exception import InputCancellation
+
+    from artisan.modal.callbacks import ModalCallbackCall
+
+    image, _, _ = prepared
+    lease = threading.Lock()
+    retained: list[object] = []
+    monkeypatch.setattr(callbacks, "_lease", lease)
+    monkeypatch.setattr(callbacks, "_retained_gates", retained)
+    monkeypatch.setattr(callbacks, "CALLBACK_WORKING_ROOT", tmp_path / "c2-poison")
+    monkeypatch.setattr(callbacks, "verify_worker_activation", lambda: None)
+    monkeypatch.setattr(callbacks, "verify_modal_runtime", lambda _r: None)
+    monkeypatch.setattr(callbacks, "verify_modal_function", lambda _f: None)
+    monkeypatch.setattr(
+        callbacks, "try_capture_modal_task_id", lambda _r: "ta-cbpoison1"
+    )
+
+    finish_calls: list[bool] = []
+    if kind == "unknown_gate_input_cancel":
+        monkeypatch.setattr(
+            callbacks,
+            "execute_local_call",
+            Mock(side_effect=InputCancellation()),
+        )
+        monkeypatch.setattr(
+            callbacks,
+            "_finish_gate",
+            lambda _gate, *, failed: finish_calls.append(failed) or False,
+        )
+        expected_exc: type[BaseException] = InputCancellation
+    else:
+        monkeypatch.setattr(
+            callbacks,
+            "execute_local_call",
+            Mock(side_effect=KeyboardInterrupt("preempted")),
+        )
+        monkeypatch.setattr(
+            callbacks,
+            "_finish_gate",
+            lambda _gate, *, failed: finish_calls.append(failed) or True,
+        )
+        expected_exc = KeyboardInterrupt
+
+    remote_callee = _make_remote_callee(
+        image, CalledOperation(ZeroBlobCallee), key="zero"
+    )
+    nonce = uuid4()
+    modal_call = ModalCallbackCall(
+        nonce=nonce,
+        call_id="call-poison2",
+        transfer_volume_id="vo-unused",
+        transfer_prefix="/callbacks/unit-0/call-poison2",
+        function=remote_callee.function,
+        runtime=remote_callee.runtime,
+        callee_payload=remote_callee.callee_payload,
+        request=CalleeInvocationRequest(call_id="call-poison2", selection_key="zero"),
+    )
+
+    with pytest.raises(expected_exc):
+        invoke_callback(modal_call.model_dump_json().encode())
+
+    assert finish_calls == [True]
+    assert (tmp_path / "c2-poison" / f"call-{nonce}").exists()
+    assert lease.locked()
+    assert len(retained) == (1 if kind == "unknown_gate_input_cancel" else 0)
