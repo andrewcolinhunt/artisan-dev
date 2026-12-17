@@ -20,7 +20,10 @@ from artisan.execution.assignment_transport import (
     AdmittedAssignment,
     AssignmentDispatch,
 )
-from artisan.execution.exceptions import AssignmentExecutionError
+from artisan.execution.exceptions import (
+    AssignmentExecutionError,
+    AssignmentInfrastructureError,
+)
 from artisan.execution.external_access import capture_external_access
 from artisan.execution.recording.commands import CommandRecorder
 from artisan.execution.recording.delivery_diagnostics import (
@@ -190,7 +193,9 @@ class CreatorStep:
                         whole, duration_seconds=time.monotonic() - started
                     )
             pending = self._record_reuse_and_select_misses(plan, admissions)
-            observed = self._dispatch_and_collect(pending, software)
+            observed, infrastructure_error = self._dispatch_and_collect(
+                pending, software
+            )
             failures = self._terminal_failures(observed)
             self._settle_cancellation()
             result = self.results.publish_step_result(
@@ -198,6 +203,9 @@ class CreatorStep:
                 failures=failures,
                 duration_seconds=time.monotonic() - started,
                 failure_policy=self.failure_policy,
+                infrastructure_error=(
+                    None if self._user_cancelled else infrastructure_error
+                ),
             )
             if self.replay_diagnostic is not None:
                 for failure in failures.values():
@@ -377,7 +385,7 @@ class CreatorStep:
 
     def _dispatch_and_collect(
         self, assignments: Sequence[AdmittedAssignment], software: AssignmentSoftware
-    ) -> dict[int, StepUnitFailure]:
+    ) -> tuple[dict[int, StepUnitFailure], str | None]:
         size = self.batch_strategy.units_per_worker
         pending = deque(
             tuple(assignments[index : index + size])
@@ -386,18 +394,39 @@ class CreatorStep:
         active: list[tuple[AssignmentHandle, ...]] = []
         observed: set[AssignmentAttempt] = set()
         failures: dict[int, StepUnitFailure] = {}
+        failed_pack_attempts: set[AssignmentAttempt] = set()
+        stop_dispatch = False
+        infrastructure_error: str | None = None
         limit = self.batch_strategy.max_workers or len(pending)
         while pending or active:
-            while pending and len(active) < limit and not self._stop.is_set():
+            while (
+                pending
+                and len(active) < limit
+                and not self._stop.is_set()
+                and not stop_dispatch
+            ):
                 pack = pending.popleft()
                 handles = self._launch_pack(pack, software)
                 if handles:
                     active.append(handles)
             for running in active:
-                for handle in running:
-                    if handle.attempt not in observed and handle.done():
-                        self._accept_finished_unit(handle, failures)
-                        observed.add(handle.attempt)
+                ready = [
+                    handle
+                    for handle in reversed(running)
+                    if handle.attempt not in observed and handle.done()
+                ]
+                for handle in reversed(ready):
+                    unit_infra_error = self._accept_finished_unit(
+                        handle,
+                        failures,
+                        failed_pack_attempts=failed_pack_attempts,
+                    )
+                    observed.add(handle.attempt)
+                    if unit_infra_error is not None:
+                        if infrastructure_error is None:
+                            infrastructure_error = unit_infra_error
+                        stop_dispatch = True
+                        failed_pack_attempts.update(item.attempt for item in running)
             retained = []
             for running in active:
                 ownership = self._pack_ownership(running)
@@ -409,6 +438,18 @@ class CreatorStep:
                 ):
                     retained.append(running)
             active = retained
+            if stop_dispatch and not self._stop.is_set() and pending:
+                for pack in pending:
+                    for unit in pack:
+                        failures[unit.admission.attempt.assignment.unit_index] = (
+                            StepUnitFailure(
+                                error=(
+                                    "Assignment was not dispatched after unit "
+                                    "infrastructure failure"
+                                )
+                            )
+                        )
+                pending.clear()
             if self._stop.is_set():
                 for pack in pending:
                     for unit in pack:
@@ -431,7 +472,7 @@ class CreatorStep:
                     break
             if active:
                 time.sleep(0.02)
-        return failures
+        return failures, infrastructure_error
 
     def _pack_ownership(
         self, handles: Sequence[AssignmentHandle | WorkerOwner]
@@ -534,8 +575,12 @@ class CreatorStep:
                 )
 
     def _accept_finished_unit(
-        self, handle: AssignmentHandle, failures: dict[int, StepUnitFailure]
-    ) -> None:
+        self,
+        handle: AssignmentHandle,
+        failures: dict[int, StepUnitFailure],
+        *,
+        failed_pack_attempts: set[AssignmentAttempt] | None = None,
+    ) -> str | None:
         committer = self.tracker.committer
         admission_ref = self._admission_by_attempt.get(handle.attempt)
         try:
@@ -544,6 +589,17 @@ class CreatorStep:
             self._publish_handle_diagnostics(handle)
             self._closure_unknown = True
             raise
+        except AssignmentInfrastructureError as error:
+            self._publish_handle_diagnostics(handle)
+            if self.failure_policy != FailurePolicy.CONTINUE:
+                raise
+            diagnostic = self._diagnostic(error)
+            index = handle.attempt.assignment.unit_index
+            if self.progress:
+                self.progress.failure(diagnostic, index, None)
+            committer.journal.cancel(handle.attempt)
+            failures[index] = StepUnitFailure(error=diagnostic)
+            return diagnostic
         except (AssignmentExecutionError, CancelledError) as error:
             self._publish_handle_diagnostics(handle)
             with self._unit_decisions[handle.attempt]:
@@ -554,8 +610,17 @@ class CreatorStep:
                     failures[handle.attempt.assignment.unit_index] = StepUnitFailure(
                         error="Unit cancelled before controller acceptance"
                     )
-                    return
-            if isinstance(error, CancelledError) and not self._stop.is_set():
+                    return None
+            pack_aborted = (
+                isinstance(error, CancelledError)
+                and failed_pack_attempts is not None
+                and handle.attempt in failed_pack_attempts
+            )
+            if (
+                isinstance(error, CancelledError)
+                and not self._stop.is_set()
+                and not pack_aborted
+            ):
                 raise
             delivery = (
                 error.delivery if isinstance(error, AssignmentExecutionError) else None
@@ -572,7 +637,12 @@ class CreatorStep:
                     fs=committer.fs,
                 )
             failure = StepUnitFailure(
-                error=self._diagnostic(error), failed_delivery=delivery
+                error=(
+                    "Unit skipped after pack infrastructure failure"
+                    if pack_aborted
+                    else self._diagnostic(error)
+                ),
+                failed_delivery=delivery,
             )
             index = handle.attempt.assignment.unit_index
             if isinstance(error, AssignmentExecutionError):
@@ -583,7 +653,7 @@ class CreatorStep:
             failures[index] = StepUnitFailure(error=failure.error)
             if self.failure_policy == FailurePolicy.FAIL_FAST:
                 self._stop.set()
-            return
+            return None
         except Exception:
             self._publish_handle_diagnostics(handle)
             raise
@@ -619,7 +689,7 @@ class CreatorStep:
                 failures[handle.attempt.assignment.unit_index] = StepUnitFailure(
                     error="Assignment was fenced before controller acceptance"
                 )
-                return
+                return None
             if admission_ref is not None:
                 record_replay_configuration(
                     receipt,
@@ -638,6 +708,7 @@ class CreatorStep:
                 delta_root=committer.delta_root,
                 fs=committer.fs,
             )
+        return None
 
     @property
     def handles(self) -> tuple[AssignmentHandle, ...]:

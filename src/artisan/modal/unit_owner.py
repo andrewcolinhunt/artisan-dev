@@ -20,6 +20,7 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from artisan.errors import StoreIntegrityError
+from artisan.execution.exceptions import AssignmentInfrastructureError
 from artisan.modal import transport
 from artisan.modal._polling import (
     POLL_INITIAL_BACKOFF_SECONDS,
@@ -623,7 +624,9 @@ class ModalGroupOwner:
                                 unit._status = "finished"
                                 unit._cancel_status = CancellationStatus.REJECTED
                                 if not unit._future.done():
-                                    unit._future.set_exception(RuntimeError(message))
+                                    unit._future.set_exception(
+                                        AssignmentInfrastructureError(message)
+                                    )
                     for unit in self._units:
                         unit._observe("failed", error=error)
                 else:
@@ -665,7 +668,7 @@ class ModalGroupOwner:
                     if not closed
                     else CancelledError()
                     if isinstance(error, CancelledError)
-                    else RuntimeError(
+                    else AssignmentInfrastructureError(
                         redacted_message(
                             f"Modal transfer volume setup failed: {type(error).__name__}: {error}",
                             self._sensitive_values,
@@ -849,7 +852,7 @@ class ModalGroupOwner:
                     unit._cancel_status = CancellationStatus.REJECTED
                     if not unit._future.done():
                         unit._future.set_exception(
-                            RuntimeError(
+                            AssignmentInfrastructureError(
                                 redacted_message(
                                     f"Modal unit preparation failed: {type(error).__name__}: {error}",
                                     self._sensitive_values,
@@ -900,7 +903,7 @@ class ModalGroupOwner:
                     unit._cancel_status = CancellationStatus.REJECTED
                     if not unit._future.done():
                         unit._future.set_exception(
-                            RuntimeError(
+                            AssignmentInfrastructureError(
                                 redacted_message(
                                     outcome.error
                                     or "Modal worker infrastructure failed",

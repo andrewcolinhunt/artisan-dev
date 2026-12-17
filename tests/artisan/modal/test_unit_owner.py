@@ -17,7 +17,10 @@ from conftest import InMemoryVolume
 from pydantic import ValidationError
 
 from artisan.errors import StoreIntegrityError
-from artisan.execution.exceptions import AssignmentExecutionError
+from artisan.execution.exceptions import (
+    AssignmentExecutionError,
+    AssignmentInfrastructureError,
+)
 from artisan.modal import CallObservation, modal_owner_observations, unit_owner
 from artisan.modal.bindings import ModalFunctionRuntime, PreparedModalImage
 from artisan.modal.handles import ModalAssignmentHandle
@@ -548,7 +551,7 @@ def test_infrastructure_failure_on_unit_0_preserves_diagnostics_and_stops_unit_1
     handles = _handles(admitted, group)
     group.start()
 
-    with pytest.raises(RuntimeError, match="disk full"):
+    with pytest.raises(AssignmentInfrastructureError, match="disk full"):
         handles[0].result(timeout=5)
     assert handles[0].delivery_diagnostics() == infra_diags
 
@@ -1603,3 +1606,41 @@ def test_unknown_unit_outcome_escalates_forced_sdk_cancel_once(
     assert [call.kwargs for call in cancel_mock.call_args_list] == [
         {"terminate_containers": True}
     ]
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_pre_submission_preparation_failure_raises_assignment_infrastructure_error(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=2
+    )
+    volume = InMemoryVolume("vo-prep-fail")
+    spawn_mock = Mock()
+
+    def failing_prepare_call(*_args: object, **_kwargs: object) -> object:
+        msg = "local staging unavailable"
+        raise OSError(msg)
+
+    monkeypatch.setattr(unit_owner, "prepare_call", failing_prepare_call)
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn_mock),
+        volume_factory=lambda: volume,
+    )
+    handles = _handles(admitted, group)
+    group.start()
+
+    with pytest.raises(
+        AssignmentInfrastructureError, match="Modal unit preparation failed"
+    ):
+        handles[0].result(timeout=5)
+    with pytest.raises(CancelledError):
+        handles[1].result(timeout=5)
+    group._thread.join(timeout=5)
+    spawn_mock.assert_not_called()
+    assert group.ownership_state() == OwnershipState.CLOSED
