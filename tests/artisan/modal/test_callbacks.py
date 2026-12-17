@@ -397,3 +397,69 @@ def test_cancel_hook_and_unknown_ownership_poison_lease(
 
     # Container 2 lease stays permanently locked after OwnershipState.UNKNOWN!
     assert lease.locked()
+
+
+def test_remote_callback_dispatcher_retries_transient_poll_error_without_respawning(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import grpclib.exceptions
+    import modal.exception
+
+    image, _, _ = prepared
+    monkeypatch.setattr(callbacks, "_lease", threading.Lock())
+    monkeypatch.setattr(callbacks, "CALLBACK_WORKING_ROOT", tmp_path / "c2-retry")
+    monkeypatch.setattr(callbacks, "verify_worker_activation", lambda: None)
+    monkeypatch.setattr(callbacks, "verify_modal_runtime", lambda _r: None)
+    monkeypatch.setattr(callbacks, "verify_modal_function", lambda _f: None)
+    monkeypatch.setattr(callbacks, "try_capture_modal_task_id", lambda _r: "ta-retry1")
+    monkeypatch.setattr(callbacks, "_POLL_RETRY_BUDGET_SECONDS", 5.0)
+    monkeypatch.setattr(callbacks, "_POLL_INITIAL_BACKOFF_SECONDS", 0.005)
+    monkeypatch.setattr(callbacks, "_POLL_MAX_BACKOFF_SECONDS", 0.01)
+
+    remote_callee = _make_remote_callee(
+        image, CalledOperation(ZeroBlobCallee), key="zero"
+    )
+    spawn_count = 0
+    get_count = 0
+
+    class _RetryingCall:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def get(self) -> bytes:
+            nonlocal get_count
+            get_count += 1
+            if get_count == 1:
+                msg = "transient drop"
+                raise modal.exception.ConnectionError(msg)
+            if get_count == 2:
+                msg = "stream reset"
+                raise grpclib.exceptions.StreamTerminatedError(msg)
+            return invoke_callback(self._payload)
+
+        def cancel(self, *, terminate_containers: bool = False) -> None:
+            del terminate_containers
+
+    class _FakeFn:
+        def spawn(self, payload: bytes) -> _RetryingCall:
+            nonlocal spawn_count
+            spawn_count += 1
+            return _RetryingCall(payload)
+
+    monkeypatch.setattr(callbacks, "_lookup_modal_cls", lambda _callee: _FakeFn())
+
+    dispatcher = RemoteModalCallbackDispatcher((remote_callee,))
+    call_dir = tmp_path / "c1-retry"
+    call_dir.mkdir()
+    req = CalleeInvocationRequest(call_id="call-retry", selection_key="zero")
+    with modal_callback_transfer_scope(
+        volume_id="vo-unused", prefix="/callbacks/unit-0"
+    ):
+        response = dispatcher.invoke(
+            "zero", req, call_dir=call_dir, cancel_callback=lambda _h: None
+        )
+    assert response.status == "ok"
+    assert spawn_count == 1
+    assert get_count == 3

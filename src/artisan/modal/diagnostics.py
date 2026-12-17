@@ -19,6 +19,7 @@ CallPhase = Literal[
     "prepare",
     "submit",
     "receive",
+    "receive_retry",
     "decode",
     "core_result",
     "complete",

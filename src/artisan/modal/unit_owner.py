@@ -21,6 +21,12 @@ from pydantic import ValidationError
 
 from artisan.errors import StoreIntegrityError
 from artisan.modal import transport
+from artisan.modal._polling import (
+    POLL_INITIAL_BACKOFF_SECONDS,
+    POLL_MAX_BACKOFF_SECONDS,
+    POLL_RETRY_BUDGET_SECONDS,
+    _poll_call_result,
+)
 from artisan.modal.diagnostics import CallObservation, CallPhase, redacted_message
 from artisan.modal.software import ModalSoftware
 from artisan.modal.submission import prepare_call, sensitive_values
@@ -56,6 +62,9 @@ _UNKNOWN = "Modal unit ended without confirmed worker cleanup"
 _CLEANUP_SECONDS = 5.0
 _DOWNLOAD_ATTEMPTS = 3
 _DOWNLOAD_BACKOFF_SECONDS = 0.1
+_POLL_RETRY_BUDGET_SECONDS = POLL_RETRY_BUDGET_SECONDS
+_POLL_INITIAL_BACKOFF_SECONDS = POLL_INITIAL_BACKOFF_SECONDS
+_POLL_MAX_BACKOFF_SECONDS = POLL_MAX_BACKOFF_SECONDS
 _CALL_ID_PATTERN = re.compile(r"^fc-[A-Za-z0-9]+$")
 _TASK_ID_PATTERN = re.compile(r"^ta-[A-Za-z0-9]+$")
 
@@ -168,6 +177,7 @@ class ModalUnitOwner:
         self._cancel_requested = False
         self._cancel_status: CancellationStatus | None = None
         self._cancel_started = False
+        self._stop_event = threading.Event()
 
     def result(self, timeout: float | None = None) -> SealedDelivery:
         return self._future.result(timeout)
@@ -393,6 +403,7 @@ class ModalGroupOwner:
                 return CancellationAcknowledgement(CancellationStatus.REJECTED)
             # Active running unit
             unit._cancel_requested = True
+            unit._stop_event.set()
             if self._active_index == index and self._active_call is not None:
                 call_to_cancel = self._active_call
             deadline = (
@@ -440,6 +451,8 @@ class ModalGroupOwner:
                 else deadline
             )
             deadline = self._close_deadline
+            for unit in self._units:
+                unit._stop_event.set()
             self._skip_queued_units_locked()
             if self._active_index is not None and self._active_call is not None:
                 active_unit = self._units[self._active_index]
@@ -518,6 +531,10 @@ class ModalGroupOwner:
                 if self._close_deadline is not None
                 else ordinary
             )
+
+    def _current_close_deadline(self) -> float | None:
+        with self._lock:
+            return self._close_deadline
 
     def _join_cancel_threads(self) -> bool:
         deadline = self._cleanup_deadline()
@@ -748,7 +765,17 @@ class ModalGroupOwner:
                 self._start_sdk_cancel(unit, call)
 
             unit._observe("receive")
-            received = call.get()
+            received = _poll_call_result(
+                call,
+                stop_event=unit._stop_event,
+                deadline_fn=self._current_close_deadline,
+                observe=lambda retry_error: unit._observe(
+                    "receive_retry", error=retry_error
+                ),
+                budget_seconds=_POLL_RETRY_BUDGET_SECONDS,
+                initial_backoff_seconds=_POLL_INITIAL_BACKOFF_SECONDS,
+                max_backoff_seconds=_POLL_MAX_BACKOFF_SECONDS,
+            )
 
             unit._observe("decode")
             if not isinstance(received, bytes):
