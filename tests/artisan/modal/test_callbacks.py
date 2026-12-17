@@ -659,3 +659,242 @@ def test_invoke_callback_unknown_input_cancel_and_keyboard_interrupt_poison_leas
     assert (tmp_path / "c2-poison" / f"call-{nonce}").exists()
     assert lease.locked()
     assert len(retained) == (1 if kind == "unknown_gate_input_cancel" else 0)
+
+
+def test_callback_preemption_retry_after_output_upload_uses_fresh_attempt_prefix(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from artisan.modal.callbacks import ModalCallbackResult
+
+    image, _, _ = prepared
+    volume = InMemoryVolume("vo-preempt-retry")
+    monkeypatch.setattr(callbacks, "_lease", threading.Lock())
+    monkeypatch.setattr(callbacks, "CALLBACK_WORKING_ROOT", tmp_path / "c2-preempt")
+    monkeypatch.setattr(callbacks, "_open_transfer_volume", lambda _vid: volume)
+    monkeypatch.setattr(callbacks, "verify_worker_activation", lambda: None)
+    monkeypatch.setattr(callbacks, "verify_modal_runtime", lambda _r: None)
+    monkeypatch.setattr(callbacks, "verify_modal_function", lambda _f: None)
+    monkeypatch.setattr(
+        callbacks, "try_capture_modal_task_id", lambda _r: "ta-preempt1"
+    )
+
+    remote_callee = _make_remote_callee(
+        image, CalledOperation(MetricEchoCallee), key="echo"
+    )
+    attempt_ids: list[object] = []
+
+    class _PreemptedRetryCall:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def get(self) -> bytes:
+            # First attempt uploads output blobs to transfer volume, then is
+            # discarded as if preempted before returning to the caller.
+            first_raw = invoke_callback(self._payload)
+            first_result = ModalCallbackResult.model_validate_json(first_raw)
+            assert first_result.output_attempt_id is not None
+            attempt_ids.append(first_result.output_attempt_id)
+            assert any(
+                f"/out-{first_result.output_attempt_id}/" in path
+                for path in volume.files
+            )
+            # Server retries the identical payload on a fresh container without
+            # hitting FileExistsError under batch_upload(force=False).
+            second_raw = invoke_callback(self._payload)
+            second_result = ModalCallbackResult.model_validate_json(second_raw)
+            assert second_result.output_attempt_id is not None
+            attempt_ids.append(second_result.output_attempt_id)
+            return second_raw
+
+        def cancel(self, *, terminate_containers: bool = False) -> None:
+            del terminate_containers
+
+    class _FakeFn:
+        def spawn(self, payload: bytes) -> _PreemptedRetryCall:
+            return _PreemptedRetryCall(payload)
+
+    monkeypatch.setattr(callbacks, "_lookup_modal_cls", lambda _callee: _FakeFn())
+
+    dispatcher = RemoteModalCallbackDispatcher((remote_callee,))
+    call_dir = tmp_path / "c1-preempt"
+    call_dir.mkdir()
+    src = MetricArtifact.draft({"v": 11}, "in_m").finalize()
+    wire_in, wire_assocs, wire_refs = serialize_inputs_to_wire(
+        {"item": [src]}, call_dir=call_dir
+    )
+    req = CalleeInvocationRequest(
+        call_id="call-preempt",
+        selection_key="echo",
+        inputs=wire_in,
+        associations=wire_assocs,
+        config_references=wire_refs,
+        step_number=2,
+    )
+    with modal_callback_transfer_scope(
+        volume_id="vo-preempt-retry", prefix="/callbacks/unit-0"
+    ):
+        response = dispatcher.invoke(
+            "echo", req, call_dir=call_dir, cancel_callback=lambda _h: None
+        )
+
+    assert len(attempt_ids) == 2
+    assert attempt_ids[0] != attempt_ids[1]
+    result = hydrate_response_to_result(response, call_dir=call_dir)
+    out_metric = result.artifacts["out"][0]
+    assert isinstance(out_metric, MetricArtifact)
+    assert out_metric.values == {"doubled": 22}
+    # Both attempt prefixes under transfer_prefix were cleaned up.
+    assert volume.files == {}
+
+
+def test_callback_result_rejects_invalid_or_missing_output_attempt_id(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from uuid import uuid4
+
+    from pydantic import ValidationError
+
+    from artisan.modal.callbacks import ModalCallbackCall, ModalCallbackResult
+    from artisan.orchestration.runner_api import OwnershipState
+    from artisan.schemas.execution.callback_wire import CallbackError
+
+    # Non-UUID output_attempt_id values cannot redirect downloads outside transfer_prefix.
+    with pytest.raises(ValidationError):
+        ModalCallbackResult.model_validate(
+            {
+                "nonce": str(uuid4()),
+                "call_id": "call-bad",
+                "ownership": "closed",
+                "response": {"call_id": "call-bad", "status": "ok"},
+                "output_attempt_id": "../escape",
+            }
+        )
+
+    # Error/unknown results cannot carry an output_attempt_id.
+    with pytest.raises(ValidationError, match="output_attempt_id"):
+        ModalCallbackResult(
+            nonce=uuid4(),
+            call_id="call-err",
+            ownership=OwnershipState.CLOSED,
+            error=CallbackError(
+                call_id="call-err", error_type="ValueError", message="boom"
+            ),
+            output_attempt_id=uuid4(),
+        )
+
+    # Missing output_attempt_id when output blobs exist fails fast on caller side.
+    image, _, _ = prepared
+    volume = InMemoryVolume("vo-missing-attempt")
+    monkeypatch.setattr(callbacks, "_lease", threading.Lock())
+    monkeypatch.setattr(callbacks, "CALLBACK_WORKING_ROOT", tmp_path / "c2-missing")
+    monkeypatch.setattr(callbacks, "_open_transfer_volume", lambda _vid: volume)
+    monkeypatch.setattr(callbacks, "verify_worker_activation", lambda: None)
+    monkeypatch.setattr(callbacks, "verify_modal_runtime", lambda _r: None)
+    monkeypatch.setattr(callbacks, "verify_modal_function", lambda _f: None)
+    monkeypatch.setattr(callbacks, "try_capture_modal_task_id", lambda _r: None)
+
+    remote_callee = _make_remote_callee(
+        image, CalledOperation(MetricEchoCallee), key="echo"
+    )
+
+    class _StrippedAttemptCall:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def get(self) -> bytes:
+            raw = invoke_callback(self._payload)
+            parsed = ModalCallbackResult.model_validate_json(raw)
+            stripped = parsed.model_copy(update={"output_attempt_id": None})
+            return stripped.model_dump_json().encode()
+
+        def cancel(self, *, terminate_containers: bool = False) -> None:
+            del terminate_containers
+
+    class _FakeFn:
+        def spawn(self, payload: bytes) -> _StrippedAttemptCall:
+            ModalCallbackCall.model_validate_json(payload)
+            return _StrippedAttemptCall(payload)
+
+    monkeypatch.setattr(callbacks, "_lookup_modal_cls", lambda _callee: _FakeFn())
+    dispatcher = RemoteModalCallbackDispatcher((remote_callee,))
+    call_dir = tmp_path / "c1-missing"
+    call_dir.mkdir()
+    src = MetricArtifact.draft({"v": 3}, "in_m").finalize()
+    wire_in, wire_assocs, wire_refs = serialize_inputs_to_wire(
+        {"item": [src]}, call_dir=call_dir
+    )
+    req = CalleeInvocationRequest(
+        call_id="call-missing-attempt",
+        selection_key="echo",
+        inputs=wire_in,
+        associations=wire_assocs,
+        config_references=wire_refs,
+    )
+    with (
+        modal_callback_transfer_scope(
+            volume_id="vo-missing-attempt", prefix="/callbacks/unit-0"
+        ),
+        pytest.raises(ValueError, match="output_attempt_id"),
+    ):
+        dispatcher.invoke(
+            "echo", req, call_dir=call_dir, cancel_callback=lambda _h: None
+        )
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "cancel_raises"),
+    [
+        (lambda: KeyboardInterrupt("parent preempted"), False),
+        (lambda: KeyboardInterrupt("parent preempted"), True),
+        (lambda: RuntimeError("poll aborted"), False),
+    ],
+    ids=["keyboard_interrupt", "keyboard_interrupt_cancel_fails", "runtime_error"],
+)
+def test_remote_callback_dispatcher_cancels_spawned_call_on_base_exception(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    exc_factory: object,
+    cancel_raises: bool,
+) -> None:
+    image, _, _ = prepared
+    remote_callee = _make_remote_callee(
+        image, CalledOperation(ZeroBlobCallee), key="zero"
+    )
+    cancelled: list[bool] = []
+    expected_exc = exc_factory()  # type: ignore[operator]
+
+    class _FailingCall:
+        def get(self) -> bytes:
+            raise expected_exc
+
+        def cancel(self, *, terminate_containers: bool = False) -> None:
+            cancelled.append(terminate_containers)
+            if cancel_raises:
+                msg = "cancel transport error"
+                raise OSError(msg)
+
+    class _FakeFn:
+        def spawn(self, payload: bytes) -> _FailingCall:
+            del payload
+            return _FailingCall()
+
+    monkeypatch.setattr(callbacks, "_lookup_modal_cls", lambda _callee: _FakeFn())
+    dispatcher = RemoteModalCallbackDispatcher((remote_callee,))
+    call_dir = tmp_path / "c1-cancel-exc"
+    call_dir.mkdir()
+    req = CalleeInvocationRequest(call_id="call-cancel-exc", selection_key="zero")
+    with (
+        modal_callback_transfer_scope(
+            volume_id="vo-unused", prefix="/callbacks/unit-0"
+        ),
+        pytest.raises(type(expected_exc)),
+    ):
+        dispatcher.invoke(
+            "zero", req, call_dir=call_dir, cancel_callback=lambda _h: None
+        )
+    assert cancelled == [False]
