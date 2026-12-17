@@ -42,6 +42,15 @@ class AssignmentExecutionError(RuntimeError):
         self.error_envelope = error_envelope
 
 
+class AssignmentInfrastructureError(RuntimeError):
+    """A closed unit infrastructure failure, distinct from scientific failures.
+
+    Raised when an assignment fails before remote submission or returns a closed
+    worker reply with an infrastructure error rather than a scientific failure,
+    unresolved cleanup (``CommandOwnershipError``), or unsolicited cancellation.
+    """
+
+
 class ArtifactValidationError(ArtisanError):
     """Raised when artifacts don't match output specs.
 

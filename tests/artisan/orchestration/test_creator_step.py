@@ -31,7 +31,10 @@ from artisan.execution.assignment_transport import (
     AssignmentDispatch,
 )
 from artisan.execution.composition import ExecuteAdapter
-from artisan.execution.exceptions import AssignmentExecutionError
+from artisan.execution.exceptions import (
+    AssignmentExecutionError,
+    AssignmentInfrastructureError,
+)
 from artisan.operations.base import OperationDefinition
 from artisan.orchestration import _creator_step
 from artisan.orchestration._creator_step import CreatorStep
@@ -1677,7 +1680,7 @@ def test_final_failure_ownership_reread_persists_unknown_before_terminal(
 
     def dispatch(
         assignments: Sequence[AdmittedAssignment], software: AssignmentSoftware
-    ) -> dict[int, StepUnitFailure]:
+    ) -> tuple[dict[int, StepUnitFailure], str | None]:
         failures = original(assignments, software)
         if raises:
 
@@ -1704,3 +1707,270 @@ def test_final_failure_ownership_reread_persists_unknown_before_terminal(
         read_execution_source(runner.committer, runner.deliveries[0].delivery_id)
         is None
     )
+
+
+class _IsolatedInfraRunner(NativeRunner):
+    """Simulate per-pack async owners with configurable unit outcomes."""
+
+    def __init__(
+        self,
+        committer: RetainedCommitter,
+        *,
+        infra_fail_units: set[int],
+        gated_units: set[int] | tuple[int, ...] = (),
+        delay_close_units: set[int] | tuple[int, ...] = (),
+        unknown_on_close_units: set[int] | tuple[int, ...] = (),
+    ) -> None:
+        super().__init__(committer)
+        self.infra_fail_units = set(infra_fail_units)
+        self.gated_units = set(gated_units)
+        self.delay_close_units = set(delay_close_units)
+        self.unknown_on_close_units = set(unknown_on_close_units)
+        self.owners_by_pack: dict[tuple[int, ...], _TransportOwner] = {}
+        self.gated_entered = {idx: threading.Event() for idx in self.gated_units}
+        self.release_gated = threading.Event()
+        self.release_delayed_close = threading.Event()
+        self.infra_done = threading.Event()
+        self._invoke_lock = threading.Lock()
+        self._threads: list[threading.Thread] = []
+
+    def launch(
+        self,
+        assignments: Sequence[AdmittedAssignment],
+        *,
+        software: AssignmentSoftware,
+        dispatch: AssignmentDispatch,
+    ) -> tuple[AssignmentHandle, ...]:
+        del software
+        pack_indices = tuple(
+            item.admission.attempt.assignment.unit_index for item in assignments
+        )
+        self.packs.append(pack_indices)
+        owner = _TransportOwner()
+        self.owners_by_pack[pack_indices] = owner
+        futures: list[Future[SealedDelivery]] = [Future() for _ in assignments]
+        handles = tuple(
+            _TransportHandle(item.admission.attempt, fut, owner)
+            for item, fut in zip(assignments, futures, strict=True)
+        )
+
+        def _run_pack() -> None:
+            aborted = False
+            for item, fut in zip(assignments, futures, strict=True):
+                if not fut.set_running_or_notify_cancel():
+                    continue
+                idx = item.admission.attempt.assignment.unit_index
+                if aborted:
+                    fut.set_exception(CancelledError())
+                    continue
+                if idx in self.gated_units:
+                    self.gated_entered[idx].set()
+                    assert self.release_gated.wait(15)
+                if idx in self.infra_fail_units:
+                    fut.set_exception(
+                        AssignmentInfrastructureError(
+                            f"Output upload failed on unit {idx}"
+                        )
+                    )
+                    self.infra_done.set()
+                    aborted = True
+                    continue
+                try:
+                    with self._invoke_lock:
+                        result = self._invoke(item, dispatch)
+                    fut.set_result(result)
+                except BaseException as exc:
+                    fut.set_exception(exc)
+                    aborted = True
+            if any(idx in self.delay_close_units for idx in pack_indices):
+                assert self.release_delayed_close.wait(15)
+            if any(idx in self.unknown_on_close_units for idx in pack_indices):
+                owner.state = OwnershipState.UNKNOWN
+            else:
+                owner.state = OwnershipState.CLOSED
+
+        thread = threading.Thread(target=_run_pack, daemon=True)
+        self._threads.append(thread)
+        thread.start()
+        return handles
+
+
+def test_continue_isolates_closed_infrastructure_failure_and_caches_siblings_single_unit_packs(
+    tmp_path: Path,
+) -> None:
+    inputs = {"structure": [structure(index) for index in range(4)]}
+    execution = _execution(
+        tmp_path,
+        PredictMeasure,
+        inputs,
+        batch=BatchStrategy(units_per_worker=1, max_workers=3),
+    )
+    execution.failure_policy = FailurePolicy.CONTINUE
+    runner = _IsolatedInfraRunner(
+        execution.tracker.committer,
+        infra_fail_units={1},
+        gated_units={0, 2},
+        delay_close_units={1},
+    )
+    execution.runner = runner
+    with ThreadPoolExecutor() as pool:
+        step = RunSteps().submit(execution, pool)
+        try:
+            assert runner.gated_entered[0].wait(10)
+            assert runner.gated_entered[2].wait(10)
+            assert runner.infra_done.wait(10)
+            # Let controller observe failed unit 1 while pack (1,) is still PENDING.
+            time.sleep(0.1)
+            assert runner.owners_by_pack[(0,)].requests == []
+            assert runner.owners_by_pack[(2,)].requests == []
+            assert (3,) not in runner.packs
+        finally:
+            runner.release_delayed_close.set()
+            runner.release_gated.set()
+        final = step.result(timeout=30)
+
+    assert final.status == StepStatus.FAILED
+    assert final.cancellation_status is None
+    assert execution.ownership_state() == OwnershipState.CLOSED
+    assert (final.total_count, final.succeeded_count, final.failed_count) == (4, 2, 2)
+    assert "Output upload failed on unit 1" in (final.error or "")
+    assert not execution.results.outputs(execution.record.step_run_id)
+    assert runner.owners_by_pack[(0,)].requests == []
+    assert runner.owners_by_pack[(2,)].requests == []
+    assert runner.packs == [(0,), (1,), (2,)]
+
+    # Follow-up step reuses both accepted sibling units (0 and 2) from unit cache.
+    retry_runner = NativeRunner(execution.tracker.committer)
+    retry = _execution(
+        tmp_path,
+        PredictMeasure,
+        inputs,
+        step_run_id="c" * 32,
+        runner=retry_runner,
+        batch=BatchStrategy(units_per_worker=1, max_workers=1),
+    )
+    with ThreadPoolExecutor() as pool:
+        retried = RunSteps().submit(retry, pool).result(timeout=30)
+    assert retried.status == StepStatus.SUCCEEDED
+    assert retry_runner.packs == [(1,), (3,)]
+
+
+def test_continue_isolates_packed_infrastructure_failure_absorbing_trailing_cancelled_units(
+    tmp_path: Path,
+) -> None:
+    inputs = {"structure": [structure(index) for index in range(4)]}
+    execution = _execution(
+        tmp_path,
+        PredictMeasure,
+        inputs,
+        batch=BatchStrategy(units_per_worker=2, max_workers=2),
+    )
+    execution.failure_policy = FailurePolicy.CONTINUE
+    runner = _IsolatedInfraRunner(
+        execution.tracker.committer,
+        infra_fail_units={0},
+        gated_units={2},
+    )
+    execution.runner = runner
+    with ThreadPoolExecutor() as pool:
+        step = RunSteps().submit(execution, pool)
+        try:
+            assert runner.gated_entered[2].wait(10)
+            assert runner.infra_done.wait(10)
+            time.sleep(0.1)
+            assert runner.owners_by_pack[(2, 3)].requests == []
+        finally:
+            runner.release_gated.set()
+        final = step.result(timeout=30)
+
+    assert final.status == StepStatus.FAILED
+    assert final.cancellation_status is None
+    assert execution.ownership_state() == OwnershipState.CLOSED
+    assert (final.total_count, final.succeeded_count, final.failed_count) == (4, 2, 2)
+    assert "Output upload failed on unit 0" in (final.error or "")
+    assert runner.owners_by_pack[(2, 3)].requests == []
+
+    # Follow-up step reuses accepted sibling pack (2, 3) and dispatches only (0, 1).
+    retry_runner = NativeRunner(execution.tracker.committer)
+    retry = _execution(
+        tmp_path,
+        PredictMeasure,
+        inputs,
+        step_run_id="d" * 32,
+        runner=retry_runner,
+        batch=BatchStrategy(units_per_worker=2, max_workers=2),
+    )
+    with ThreadPoolExecutor() as pool:
+        retried = RunSteps().submit(retry, pool).result(timeout=30)
+    assert retried.status == StepStatus.SUCCEEDED
+    assert retry_runner.packs == [(0, 1)]
+
+
+def test_fail_fast_infrastructure_failure_still_cancels_active_siblings(
+    tmp_path: Path,
+) -> None:
+    inputs = {"structure": [structure(0), structure(1)]}
+    execution = _execution(
+        tmp_path,
+        PredictMeasure,
+        inputs,
+        batch=BatchStrategy(units_per_worker=1, max_workers=2),
+    )
+    execution.failure_policy = FailurePolicy.FAIL_FAST
+    runner = _IsolatedInfraRunner(
+        execution.tracker.committer,
+        infra_fail_units={0},
+        gated_units={1},
+    )
+    execution.runner = runner
+    with ThreadPoolExecutor() as pool:
+        step = RunSteps().submit(execution, pool)
+        try:
+            assert runner.gated_entered[1].wait(10)
+            assert runner.infra_done.wait(10)
+            deadline = time.monotonic() + 5
+            while (
+                not runner.owners_by_pack[(1,)].requests and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
+            assert runner.owners_by_pack[(1,)].requests
+        finally:
+            runner.release_gated.set()
+        final = step.result(timeout=30)
+
+    assert final.status == StepStatus.FAILED
+    assert runner.owners_by_pack[(1,)].requests
+    for thread in runner._threads:
+        thread.join(timeout=5)
+
+
+def test_continue_infrastructure_failure_still_marks_unknown_if_sibling_turns_unknown(
+    tmp_path: Path,
+) -> None:
+    inputs = {"structure": [structure(0), structure(1)]}
+    execution = _execution(
+        tmp_path,
+        PredictMeasure,
+        inputs,
+        batch=BatchStrategy(units_per_worker=1, max_workers=2),
+    )
+    execution.failure_policy = FailurePolicy.CONTINUE
+    runner = _IsolatedInfraRunner(
+        execution.tracker.committer,
+        infra_fail_units={0},
+        gated_units={1},
+        unknown_on_close_units={1},
+    )
+    execution.runner = runner
+    with ThreadPoolExecutor() as pool:
+        step = RunSteps().submit(execution, pool)
+        try:
+            assert runner.gated_entered[1].wait(10)
+            assert runner.infra_done.wait(10)
+        finally:
+            runner.release_gated.set()
+        final = step.result(timeout=30)
+
+    assert final.status == StepStatus.FAILED
+    assert final.cancellation_status == CancellationStatus.UNKNOWN
+    assert execution.ownership_state() == OwnershipState.UNKNOWN
