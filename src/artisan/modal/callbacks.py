@@ -42,6 +42,12 @@ from artisan.execution.local_assignment import PreparedLocalBindings
 from artisan.execution.local_execution import execute_local_call, local_inputs
 from artisan.execution.unit_command_gate import UnitCommandGate
 from artisan.execution.worker_bootstrap import PreparedProcessCall, execute_worker_call
+from artisan.modal._polling import (
+    POLL_INITIAL_BACKOFF_SECONDS,
+    POLL_MAX_BACKOFF_SECONDS,
+    POLL_RETRY_BUDGET_SECONDS,
+    _poll_call_result,
+)
 from artisan.modal.bindings import (
     ModalFunctionRuntime,
     ModalRuntimePayload,
@@ -78,6 +84,9 @@ from artisan.utils.command_supervisor import (
 from artisan.utils.external_tools import redact_values
 
 CALLBACK_WORKING_ROOT = Path("/tmp/artisan-modal-callbacks")
+_POLL_RETRY_BUDGET_SECONDS = POLL_RETRY_BUDGET_SECONDS
+_POLL_INITIAL_BACKOFF_SECONDS = POLL_INITIAL_BACKOFF_SECONDS
+_POLL_MAX_BACKOFF_SECONDS = POLL_MAX_BACKOFF_SECONDS
 _lease = threading.Lock()
 _retained_gates: list[tuple[UnitCommandGate, Path | None]] = []
 
@@ -489,9 +498,21 @@ class RemoteModalCallbackDispatcher:
                 request=request,
             )
             call = fn.spawn(modal_call.model_dump_json().encode())
-            cancel_callback(lambda: call.cancel(terminate_containers=False))
+            stop_event = threading.Event()
+
+            def _cancel_call() -> None:
+                stop_event.set()
+                call.cancel(terminate_containers=False)
+
+            cancel_callback(_cancel_call)
             try:
-                raw_reply = call.get()
+                raw_reply = _poll_call_result(
+                    call,
+                    stop_event=stop_event,
+                    budget_seconds=_POLL_RETRY_BUDGET_SECONDS,
+                    initial_backoff_seconds=_POLL_INITIAL_BACKOFF_SECONDS,
+                    max_backoff_seconds=_POLL_MAX_BACKOFF_SECONDS,
+                )
             finally:
                 cancel_callback(None)
             if not isinstance(raw_reply, bytes):

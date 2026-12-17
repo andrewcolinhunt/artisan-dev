@@ -1271,3 +1271,262 @@ def test_call_observation_propagates_gpu_host_across_unit_outcomes(
     encoded_obs = "\n".join(event.model_dump_json() for event in obs)
     assert "GPU-" not in encoded_obs
     assert "/driver/" not in encoded_obs
+
+
+@pytest.mark.usefixtures("unit_runtime")
+@pytest.mark.parametrize(
+    "error_factory",
+    [
+        lambda: __import__(
+            "modal.exception", fromlist=["ConnectionError"]
+        ).ConnectionError("transient drop"),
+        lambda: __import__("modal.exception", fromlist=["ServiceError"]).ServiceError(
+            "503 unavailable"
+        ),
+        lambda: __import__("modal.exception", fromlist=["InternalError"]).InternalError(
+            "500 internal"
+        ),
+        lambda: __import__(
+            "grpclib.exceptions", fromlist=["StreamTerminatedError"]
+        ).StreamTerminatedError("stream reset"),
+    ],
+    ids=["connection", "service", "internal", "stream_terminated"],
+)
+def test_transient_poll_errors_retry_without_respawning_and_emit_observations(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_factory: object,
+) -> None:
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=1
+    )
+    monkeypatch.setattr(unit_owner, "_POLL_RETRY_BUDGET_SECONDS", 5.0)
+    monkeypatch.setattr(unit_owner, "_POLL_INITIAL_BACKOFF_SECONDS", 0.005)
+    monkeypatch.setattr(unit_owner, "_POLL_MAX_BACKOFF_SECONDS", 0.01)
+    volume = InMemoryVolume("vo-poll-retry")
+    spawn_count = 0
+    get_count = 0
+
+    def spawn(encoded: bytes) -> object:
+        nonlocal spawn_count
+        spawn_count += 1
+        ModalUnitCall.model_validate_json(encoded)
+        receipt, diagnostics, _ = _write_remote_delivery(volume, 0, admitted[0].attempt)
+        reply = AssignmentReply(
+            attempt=admitted[0].attempt,
+            kind="success",
+            receipt=receipt,
+            diagnostics=diagnostics,
+        )
+        outcome = InertCallResult(
+            entry_id=uuid4(),
+            ownership=OwnershipState.CLOSED,
+            reply=reply.model_dump_json().encode(),
+            retained_working=False,
+        )
+        payload = ModalUnitResult(outcome=outcome).model_dump_json().encode()
+
+        def get() -> bytes:
+            nonlocal get_count
+            get_count += 1
+            if get_count <= 2:
+                raise error_factory()  # type: ignore[operator]
+            return payload
+
+        return SimpleNamespace(object_id="fc-retry1", get=get, cancel=Mock())
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    (handle,) = _handles(admitted, group)
+    group.start()
+
+    receipt = handle.result(timeout=5)
+    group._thread.join(timeout=5)
+    assert receipt.delivery.attempt == admitted[0].attempt
+    assert spawn_count == 1
+    assert get_count == 3
+    assert group.ownership_state() == OwnershipState.CLOSED
+    retries = [
+        event
+        for event in modal_owner_observations(handle.worker_owner)
+        if event.phase == "receive_retry"
+    ]
+    assert len(retries) == 2
+    assert all(event.error_type is not None for event in retries)
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_transient_poll_backoff_wakes_immediately_on_cancel_and_honors_close_deadline(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import modal.exception
+
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=1
+    )
+    monkeypatch.setattr(unit_owner, "_POLL_RETRY_BUDGET_SECONDS", 30.0)
+    monkeypatch.setattr(unit_owner, "_POLL_INITIAL_BACKOFF_SECONDS", 10.0)
+    monkeypatch.setattr(unit_owner, "_POLL_MAX_BACKOFF_SECONDS", 15.0)
+    volume = InMemoryVolume("vo-poll-cancel")
+    first_error = threading.Event()
+    get_count = 0
+
+    def spawn(encoded: bytes) -> object:
+        ModalUnitCall.model_validate_json(encoded)
+
+        def get() -> bytes:
+            nonlocal get_count
+            get_count += 1
+            first_error.set()
+            msg = "transient disconnect"
+            raise modal.exception.ConnectionError(msg)
+
+        return SimpleNamespace(object_id="fc-backoff0", get=get, cancel=Mock())
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    (handle,) = _handles(admitted, group)
+    group.start()
+
+    assert first_error.wait(5)
+    wait_until = time.monotonic() + 5
+    while time.monotonic() < wait_until:
+        if any(
+            event.phase == "receive_retry"
+            for event in modal_owner_observations(handle.worker_owner)
+        ):
+            break
+        time.sleep(0.005)
+    started = time.monotonic()
+    handle.worker_owner.request_close(started + 0.25)
+    elapsed = time.monotonic() - started
+    group._thread.join(timeout=5)
+    assert elapsed < 1.0
+    assert get_count == 1
+    assert group.ownership_state() == OwnershipState.UNKNOWN
+    with pytest.raises(CommandOwnershipError):
+        handle.result(timeout=1)
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_transient_poll_budget_exhaustion_settles_unknown_and_retains_volume(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import modal.exception
+
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=1
+    )
+    monkeypatch.setattr(unit_owner, "_POLL_RETRY_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr(unit_owner, "_POLL_INITIAL_BACKOFF_SECONDS", 0.01)
+    monkeypatch.setattr(unit_owner, "_POLL_MAX_BACKOFF_SECONDS", 0.02)
+    volume = InMemoryVolume("vo-poll-exhaust")
+    spawn_count = 0
+    get_count = 0
+
+    def spawn(encoded: bytes) -> object:
+        nonlocal spawn_count
+        spawn_count += 1
+        ModalUnitCall.model_validate_json(encoded)
+
+        def get() -> bytes:
+            nonlocal get_count
+            get_count += 1
+            msg = "persistent outage"
+            raise modal.exception.ConnectionError(msg)
+
+        return SimpleNamespace(object_id="fc-exhaust0", get=get, cancel=Mock())
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    (handle,) = _handles(admitted, group)
+    group.start()
+
+    with pytest.raises(CommandOwnershipError):
+        handle.result(timeout=5)
+    group._thread.join(timeout=5)
+    assert spawn_count == 1
+    assert get_count >= 2
+    assert group.ownership_state() == OwnershipState.UNKNOWN
+    assert volume.removed_paths == []
+    phases = [event.phase for event in modal_owner_observations(handle.worker_owner)]
+    assert "receive_retry" in phases
+    assert "failed" in phases
+
+
+@pytest.mark.usefixtures("unit_runtime")
+@pytest.mark.parametrize(
+    "error_factory",
+    [
+        lambda: __import__("modal.exception", fromlist=["RemoteError"]).RemoteError(
+            "cancelled"
+        ),
+        lambda: __import__(
+            "modal.exception", fromlist=["FunctionTimeoutError"]
+        ).FunctionTimeoutError("timeout"),
+    ],
+    ids=["remote_error", "function_timeout"],
+)
+def test_non_transient_poll_error_does_not_retry(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_factory: object,
+) -> None:
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=1
+    )
+    monkeypatch.setattr(unit_owner, "_POLL_RETRY_BUDGET_SECONDS", 5.0)
+    monkeypatch.setattr(unit_owner, "_POLL_INITIAL_BACKOFF_SECONDS", 0.01)
+    volume = InMemoryVolume("vo-poll-nontransient")
+    get_count = 0
+
+    def spawn(encoded: bytes) -> object:
+        ModalUnitCall.model_validate_json(encoded)
+
+        def get() -> bytes:
+            nonlocal get_count
+            get_count += 1
+            raise error_factory()  # type: ignore[operator]
+
+        return SimpleNamespace(object_id="fc-nontransient0", get=get, cancel=Mock())
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    (handle,) = _handles(admitted, group)
+    group.start()
+
+    with pytest.raises(CommandOwnershipError):
+        handle.result(timeout=5)
+    group._thread.join(timeout=5)
+    assert get_count == 1
+    assert group.ownership_state() == OwnershipState.UNKNOWN
+    assert not any(
+        event.phase == "receive_retry"
+        for event in modal_owner_observations(handle.worker_owner)
+    )
