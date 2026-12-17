@@ -56,6 +56,7 @@ from artisan.modal.bindings import (
 from artisan.modal.diagnostics import redacted_message
 from artisan.modal.gpu import capture_worker_gpu
 from artisan.modal.runtime import (
+    is_modal_input_cancellation,
     try_capture_modal_task_id,
     verify_modal_function,
     verify_modal_runtime,
@@ -233,12 +234,22 @@ def _finish_gate(gate: UnitCommandGate, *, failed: bool) -> bool:
         return False
 
 
+_CallbackPhase = Literal[
+    "pre_gate",
+    "in_gate",
+    "post_gate_closed",
+    "post_gate_unknown",
+]
+
+
 def invoke_callback(encoded: bytes) -> bytes:
     """Execute one remote Modal callback under an exclusive lease.
 
     If command cleanup cannot be confirmed, the container lease remains locked
     and local scratch is retained so the warm container is never reused after an
-    unresolved invocation.
+    unresolved invocation. Cooperative Modal ``InputCancellation`` releases the
+    lease and scratch only when gate cleanup is confirmed ``CLOSED``, then
+    re-raises so Modal's container I/O manager completes cancellation natively.
     """
     request = ModalCallbackCall.model_validate_json(encoded)
     if not _lease.acquire(blocking=False):
@@ -248,6 +259,7 @@ def invoke_callback(encoded: bytes) -> bytes:
     call_dir: Path | None = None
     preserve_working = False
     gate: UnitCommandGate | None = None
+    phase: _CallbackPhase = "pre_gate"
     try:
         reject_nested_native_scope()
         preserve_working = request.request.preserve_working
@@ -255,7 +267,9 @@ def invoke_callback(encoded: bytes) -> bytes:
         call_dir.mkdir(parents=True, exist_ok=True)
         work_root = call_dir / "work"
         gate = UnitCommandGate()
+        phase = "in_gate"
         unknown = False
+        failed_for_gate = False
         response: CallbackResponse | None = None
         error_payload: CallbackError | None = None
         sensitive = (*request.request.runtime_env.values(), gate.secret)
@@ -355,10 +369,10 @@ def invoke_callback(encoded: bytes) -> bytes:
                         required_prefix="out",
                     )
         except BaseException as exc:
+            failed_for_gate = True
             if isinstance(exc, CommandOwnershipError):
                 unknown = True
             if not isinstance(exc, Exception):
-                _finish_gate(gate, failed=True)
                 raise
             all_sensitive = (*sensitive, *attachment_sensitive_values())
             error_code = exc.code if isinstance(exc, ArtisanError) else None
@@ -376,15 +390,15 @@ def invoke_callback(encoded: bytes) -> bytes:
             )
             response = None
         finally:
-            gate_closed = _finish_gate(
-                gate, failed=unknown or error_payload is not None
-            )
+            gate_closed = _finish_gate(gate, failed=failed_for_gate or unknown)
             if not gate_closed:
                 unknown = True
+            phase = "post_gate_unknown" if unknown else "post_gate_closed"
+            if unknown:
+                _retained_gates.append((gate, call_dir))
 
         task_id = try_capture_modal_task_id(request.runtime)
         if unknown:
-            _retained_gates.append((gate, call_dir))
             return (
                 ModalCallbackResult(
                     nonce=request.nonce,
@@ -415,6 +429,10 @@ def invoke_callback(encoded: bytes) -> bytes:
             .model_dump_json()
             .encode()
         )
+    except BaseException as error:
+        if is_modal_input_cancellation(error):
+            closed = phase in {"pre_gate", "post_gate_closed"}
+        raise
     finally:
         if call_dir is not None and closed and not preserve_working:
             try:

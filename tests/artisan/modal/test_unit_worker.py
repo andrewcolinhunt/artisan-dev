@@ -1151,7 +1151,12 @@ def test_invoke_unit_gpu_profile_mismatch_returns_closed_infrastructure_and_rele
 @pytest.mark.usefixtures("unit_runtime")
 @pytest.mark.parametrize(
     "failure_kind",
-    ["verify_modal_function", "verify_native_gpu_loader", "base_exception"],
+    [
+        "verify_modal_function",
+        "verify_native_gpu_loader",
+        "base_exception",
+        "keyboard_interrupt",
+    ],
 )
 def test_invoke_unit_non_profile_preflight_and_base_exceptions_poison_lease(
     prepared: tuple[PreparedModalImage, Environment, Environment],
@@ -1194,6 +1199,13 @@ def test_invoke_unit_non_profile_preflight_and_base_exceptions_poison_lease(
             Mock(side_effect=ValueError("foreign libcuda")),
         )
         expected_exc = ValueError
+    elif failure_kind == "keyboard_interrupt":
+        monkeypatch.setattr(
+            transport,
+            "execute_inert_call",
+            Mock(side_effect=KeyboardInterrupt("preempted")),
+        )
+        expected_exc = KeyboardInterrupt
     else:
         monkeypatch.setattr(
             transport,
@@ -1214,6 +1226,187 @@ def test_invoke_unit_non_profile_preflight_and_base_exceptions_poison_lease(
         invoke_unit(request.model_dump_json().encode())
     assert unit_root.exists()
     assert not unit_worker._lease.acquire(blocking=False)
+
+
+@pytest.mark.usefixtures("unit_runtime")
+@pytest.mark.parametrize("phase", ["pre_execute", "executing_closed", "upload_outputs"])
+def test_invoke_unit_input_cancellation_releases_lease_when_closed_and_allows_reuse(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    from modal.exception import InputCancellation
+
+    from artisan.execution import inert_worker
+
+    image, _, _ = prepared
+    monkeypatch.setattr(inert_worker, "_lease", threading.Lock())
+    monkeypatch.setattr(inert_worker, "_retained", [])
+    plan = compile_definition(DataGenerator, params={"count": 1})
+    attempt = _make_attempt(plan.recipe.digest, _empty_boundary().input_context_digest)
+    volume = InMemoryVolume()
+    _seed_empty_admission(volume, attempt)
+    monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
+    monkeypatch.setattr(runtime, "verify_modal_runtime", lambda _exp: None)
+    for name in (
+        "verify_worker_activation",
+        "verify_modal_runtime",
+        "verify_modal_function",
+    ):
+        monkeypatch.setattr(transport, name, Mock())
+
+    cancelled_nonce = uuid4()
+    cancelled_root = transport.WORKING_ROOT / f"unit-{cancelled_nonce}"
+    real_download = unit_worker._download_inputs
+    real_upload = unit_worker._upload_outputs
+    real_execute_call = unit_worker.execute_call
+    should_cancel = True
+
+    if phase == "pre_execute":
+
+        def cancel_download(vol: object, req: ModalUnitCall, root: Path) -> None:
+            if should_cancel:
+                root.mkdir(parents=True, exist_ok=True)
+                raise InputCancellation()
+            real_download(vol, req, root)
+
+        monkeypatch.setattr(unit_worker, "_download_inputs", cancel_download)
+    elif phase == "executing_closed":
+
+        def cancel_inner_dir(_directory: Path, *, attachment: object) -> bytes:
+            del attachment
+            raise InputCancellation()
+
+        monkeypatch.setattr(inert_worker, "execute_call_directory", cancel_inner_dir)
+    else:
+
+        def fake_execute_call(_call: ModalCall, _control: object) -> InertCallResult:
+            active_root = transport.WORKING_ROOT / f"unit-{active_nonce}"
+            receipt, diagnostics, _ = _stage_synthetic_delivery(
+                active_root / "staged", attempt, include_carrier=False
+            )
+            reply = AssignmentReply(
+                attempt=attempt,
+                kind="success",
+                receipt=receipt,
+                diagnostics=diagnostics,
+            )
+            return InertCallResult(
+                entry_id=uuid4(),
+                ownership=OwnershipState.CLOSED,
+                reply=reply.model_dump_json().encode(),
+                retained_working=False,
+            )
+
+        def cancel_upload(
+            vol: object, unit_index: int, staged_root: Path, delivery_id: str
+        ) -> None:
+            if should_cancel:
+                raise InputCancellation()
+            real_upload(vol, unit_index, staged_root, delivery_id)
+
+        monkeypatch.setattr(unit_worker, "execute_call", fake_execute_call)
+        monkeypatch.setattr(unit_worker, "_upload_outputs", cancel_upload)
+
+    active_nonce = cancelled_nonce
+    cancelled_request = ModalUnitCall(
+        nonce=cancelled_nonce,
+        transfer_volume_id=volume.object_id,
+        unit_index=0,
+        call=_make_call(image, attempt),
+    )
+    with pytest.raises(InputCancellation):
+        invoke_unit(cancelled_request.model_dump_json().encode())
+
+    assert not cancelled_root.exists()
+    assert not unit_worker._lease.locked()
+
+    # A subsequent healthy unit on the same warm worker succeeds cleanly.
+    should_cancel = False
+    healthy_nonce = uuid4()
+    active_nonce = healthy_nonce
+    healthy_root = transport.WORKING_ROOT / f"unit-{healthy_nonce}"
+
+    def healthy_execute_call(_call: ModalCall, _control: object) -> InertCallResult:
+        receipt, diagnostics, _ = _stage_synthetic_delivery(
+            healthy_root / "staged", attempt, include_carrier=False
+        )
+        reply = AssignmentReply(
+            attempt=attempt, kind="success", receipt=receipt, diagnostics=diagnostics
+        )
+        return InertCallResult(
+            entry_id=uuid4(),
+            ownership=OwnershipState.CLOSED,
+            reply=reply.model_dump_json().encode(),
+            retained_working=False,
+        )
+
+    del real_execute_call
+    monkeypatch.setattr(unit_worker, "execute_call", healthy_execute_call)
+    healthy_request = ModalUnitCall(
+        nonce=healthy_nonce,
+        transfer_volume_id=volume.object_id,
+        unit_index=0,
+        call=_make_call(image, attempt),
+    )
+    raw = invoke_unit(healthy_request.model_dump_json().encode())
+    result = ModalUnitResult.model_validate_json(raw)
+    assert result.outcome.ownership == OwnershipState.CLOSED
+    assert result.outcome.reply is not None
+    assert AssignmentReply.model_validate_json(result.outcome.reply).kind == "success"
+    assert not healthy_root.exists()
+    assert not unit_worker._lease.locked()
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_invoke_unit_input_cancellation_retains_lease_and_scratch_when_unknown(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from modal.exception import InputCancellation
+
+    from artisan.execution import inert_worker
+
+    image, _, _ = prepared
+    monkeypatch.setattr(inert_worker, "_lease", threading.Lock())
+    monkeypatch.setattr(inert_worker, "_retained", [])
+    plan = compile_definition(DataGenerator, params={"count": 1})
+    attempt = _make_attempt(plan.recipe.digest, _empty_boundary().input_context_digest)
+    volume = InMemoryVolume()
+    _seed_empty_admission(volume, attempt)
+    monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
+    for name in (
+        "verify_worker_activation",
+        "verify_modal_runtime",
+        "verify_modal_function",
+    ):
+        monkeypatch.setattr(transport, name, Mock())
+    monkeypatch.setattr(
+        inert_worker,
+        "execute_call_directory",
+        Mock(side_effect=InputCancellation()),
+    )
+    monkeypatch.setattr(
+        inert_worker,
+        "_finish",
+        lambda _owner, *, failed, deadline: (False, None),
+    )
+
+    nonce = uuid4()
+    unit_root = transport.WORKING_ROOT / f"unit-{nonce}"
+    request = ModalUnitCall(
+        nonce=nonce,
+        transfer_volume_id=volume.object_id,
+        unit_index=0,
+        call=_make_call(image, attempt),
+    )
+    with pytest.raises(InputCancellation):
+        invoke_unit(request.model_dump_json().encode())
+
+    assert unit_root.exists()
+    assert unit_worker._lease.locked()
+    with pytest.raises(CommandOwnershipError, match="active or unresolved"):
+        invoke_unit(request.model_dump_json().encode())
 
 
 @pytest.mark.usefixtures("unit_runtime")

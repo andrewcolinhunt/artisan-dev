@@ -148,3 +148,19 @@ def try_capture_modal_task_id(expected: ModalRuntimePayload) -> str | None:
     ):
         return raw
     return None
+
+
+def is_modal_input_cancellation(error: BaseException) -> bool:
+    """Return True only for Modal's cooperative ``InputCancellation`` signal.
+
+    Never matches ``KeyboardInterrupt`` (which Modal uses for preemption so the
+    server restarts the input on a fresh container) or arbitrary ``BaseException``
+    subclasses.
+    """
+    if isinstance(error, Exception):
+        return False
+    try:
+        from modal.exception import InputCancellation
+    except ImportError:
+        return False
+    return isinstance(error, InputCancellation)
