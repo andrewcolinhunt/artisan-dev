@@ -20,7 +20,14 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from artisan.errors import StoreIntegrityError
+from artisan.execution.exceptions import AssignmentInfrastructureError
 from artisan.modal import transport
+from artisan.modal._polling import (
+    POLL_INITIAL_BACKOFF_SECONDS,
+    POLL_MAX_BACKOFF_SECONDS,
+    POLL_RETRY_BUDGET_SECONDS,
+    _poll_call_result,
+)
 from artisan.modal.diagnostics import CallObservation, CallPhase, redacted_message
 from artisan.modal.software import ModalSoftware
 from artisan.modal.submission import prepare_call, sensitive_values
@@ -56,6 +63,9 @@ _UNKNOWN = "Modal unit ended without confirmed worker cleanup"
 _CLEANUP_SECONDS = 5.0
 _DOWNLOAD_ATTEMPTS = 3
 _DOWNLOAD_BACKOFF_SECONDS = 0.1
+_POLL_RETRY_BUDGET_SECONDS = POLL_RETRY_BUDGET_SECONDS
+_POLL_INITIAL_BACKOFF_SECONDS = POLL_INITIAL_BACKOFF_SECONDS
+_POLL_MAX_BACKOFF_SECONDS = POLL_MAX_BACKOFF_SECONDS
 _CALL_ID_PATTERN = re.compile(r"^fc-[A-Za-z0-9]+$")
 _TASK_ID_PATTERN = re.compile(r"^ta-[A-Za-z0-9]+$")
 
@@ -168,6 +178,9 @@ class ModalUnitOwner:
         self._cancel_requested = False
         self._cancel_status: CancellationStatus | None = None
         self._cancel_started = False
+        self._force_cancel_started = False
+        self._call: ModalFunctionCall | None = None
+        self._stop_event = threading.Event()
 
     def result(self, timeout: float | None = None) -> SealedDelivery:
         return self._future.result(timeout)
@@ -393,6 +406,7 @@ class ModalGroupOwner:
                 return CancellationAcknowledgement(CancellationStatus.REJECTED)
             # Active running unit
             unit._cancel_requested = True
+            unit._stop_event.set()
             if self._active_index == index and self._active_call is not None:
                 call_to_cancel = self._active_call
             deadline = (
@@ -407,14 +421,22 @@ class ModalGroupOwner:
         try:
             unit._future.result(max(0.0, deadline - time.monotonic()))
         except TimeoutError:
+            force_call: ModalFunctionCall | None = None
             with self._lock:
                 self._unknown = True
                 self._state = OwnershipState.UNKNOWN
                 unit._cancel_status = CancellationStatus.UNKNOWN
+                if self._active_index == index and self._active_call is not None:
+                    force_call = self._active_call
+                else:
+                    force_call = unit._call
+            if force_call is not None:
+                self._start_sdk_cancel(unit, force_call, terminate_containers=True)
             return CancellationAcknowledgement(CancellationStatus.UNKNOWN, _UNKNOWN)
         except BaseException:
             pass
 
+        escalate_call: ModalFunctionCall | None = None
         with self._lock:
             if unit._cancel_status == CancellationStatus.CONFIRMED:
                 return CancellationAcknowledgement(CancellationStatus.CONFIRMED)
@@ -422,7 +444,10 @@ class ModalGroupOwner:
                 return CancellationAcknowledgement(CancellationStatus.REJECTED)
             self._unknown = True
             self._state = OwnershipState.UNKNOWN
-            return CancellationAcknowledgement(CancellationStatus.UNKNOWN, _UNKNOWN)
+            escalate_call = unit._call
+        if escalate_call is not None:
+            self._start_sdk_cancel(unit, escalate_call, terminate_containers=True)
+        return CancellationAcknowledgement(CancellationStatus.UNKNOWN, _UNKNOWN)
 
     def request_close(self, deadline: float) -> None:
         if not math.isfinite(deadline):
@@ -440,6 +465,8 @@ class ModalGroupOwner:
                 else deadline
             )
             deadline = self._close_deadline
+            for unit in self._units:
+                unit._stop_event.set()
             self._skip_queued_units_locked()
             if self._active_index is not None and self._active_call is not None:
                 active_unit = self._units[self._active_index]
@@ -464,8 +491,17 @@ class ModalGroupOwner:
             if self._active_index is not None and self._active_call is not None:
                 late_unit = self._units[self._active_index]
                 late_call = self._active_call
+            else:
+                for unit in self._units:
+                    if unit._call is not None and (
+                        unit._cancel_status == CancellationStatus.UNKNOWN
+                        or unit._status == "running"
+                    ):
+                        late_unit = unit
+                        late_call = unit._call
+                        break
         if late_unit is not None and late_call is not None:
-            self._start_sdk_cancel(late_unit, late_call)
+            self._start_sdk_cancel(late_unit, late_call, terminate_containers=True)
 
     def _skip_queued_units_locked(self) -> None:
         for unit in self._units:
@@ -484,13 +520,27 @@ class ModalGroupOwner:
                     )
                     unit._future.set_exception(error)
 
-    def _start_sdk_cancel(self, unit: ModalUnitOwner, call: ModalFunctionCall) -> None:
+    def _start_sdk_cancel(
+        self,
+        unit: ModalUnitOwner,
+        call: ModalFunctionCall,
+        *,
+        terminate_containers: bool = False,
+    ) -> None:
         with self._lock:
-            if unit._cancel_started:
-                return
-            unit._cancel_started = True
+            if terminate_containers:
+                if unit._force_cancel_started:
+                    return
+                unit._force_cancel_started = True
+            else:
+                if unit._cancel_started or unit._force_cancel_started:
+                    return
+                unit._cancel_started = True
             thread = threading.Thread(
-                target=self._cancel_sdk, args=(unit, call), daemon=True
+                target=self._cancel_sdk,
+                args=(unit, call),
+                kwargs={"terminate_containers": terminate_containers},
+                daemon=True,
             )
             self._cancel_threads.append(thread)
         try:
@@ -501,10 +551,16 @@ class ModalGroupOwner:
                 self._unknown = True
                 self._state = OwnershipState.UNKNOWN
 
-    def _cancel_sdk(self, unit: ModalUnitOwner, call: ModalFunctionCall) -> None:
+    def _cancel_sdk(
+        self,
+        unit: ModalUnitOwner,
+        call: ModalFunctionCall,
+        *,
+        terminate_containers: bool = False,
+    ) -> None:
         unit._observe("cancel_requested")
         try:
-            call.cancel(terminate_containers=False)
+            call.cancel(terminate_containers=terminate_containers)
         except BaseException as error:
             unit._observe("cancel_failed", error=error)
         else:
@@ -518,6 +574,10 @@ class ModalGroupOwner:
                 if self._close_deadline is not None
                 else ordinary
             )
+
+    def _current_close_deadline(self) -> float | None:
+        with self._lock:
+            return self._close_deadline
 
     def _join_cancel_threads(self) -> bool:
         deadline = self._cleanup_deadline()
@@ -564,7 +624,9 @@ class ModalGroupOwner:
                                 unit._status = "finished"
                                 unit._cancel_status = CancellationStatus.REJECTED
                                 if not unit._future.done():
-                                    unit._future.set_exception(RuntimeError(message))
+                                    unit._future.set_exception(
+                                        AssignmentInfrastructureError(message)
+                                    )
                     for unit in self._units:
                         unit._observe("failed", error=error)
                 else:
@@ -606,7 +668,7 @@ class ModalGroupOwner:
                     if not closed
                     else CancelledError()
                     if isinstance(error, CancelledError)
-                    else RuntimeError(
+                    else AssignmentInfrastructureError(
                         redacted_message(
                             f"Modal transfer volume setup failed: {type(error).__name__}: {error}",
                             self._sensitive_values,
@@ -742,13 +804,28 @@ class ModalGroupOwner:
             call = self._function.spawn(encoded)
             with self._lock:
                 self._active_call = call
+                unit._call = call
                 unit._set_call_id(getattr(call, "object_id", None))
                 needs_cancel = self._is_unit_stop_requested_locked(unit)
-            if needs_cancel:
-                self._start_sdk_cancel(unit, call)
+                force_cancel = self._unknown or (
+                    self._close_deadline is not None
+                    and time.monotonic() >= self._close_deadline
+                )
+            if needs_cancel or force_cancel:
+                self._start_sdk_cancel(unit, call, terminate_containers=force_cancel)
 
             unit._observe("receive")
-            received = call.get()
+            received = _poll_call_result(
+                call,
+                stop_event=unit._stop_event,
+                deadline_fn=self._current_close_deadline,
+                observe=lambda retry_error: unit._observe(
+                    "receive_retry", error=retry_error
+                ),
+                budget_seconds=_POLL_RETRY_BUDGET_SECONDS,
+                initial_backoff_seconds=_POLL_INITIAL_BACKOFF_SECONDS,
+                max_backoff_seconds=_POLL_MAX_BACKOFF_SECONDS,
+            )
 
             unit._observe("decode")
             if not isinstance(received, bytes):
@@ -759,10 +836,9 @@ class ModalGroupOwner:
             unit._set_task_id(unit_result.task_id)
             unit._set_gpu_host(unit_result.gpu_host)
             unit._observe("core_result", outcome=outcome)
-            with self._lock:
-                self._active_call = None
         except BaseException as error:
             unit._observe("failed", error=error)
+            force_call: ModalFunctionCall | None = None
             with self._lock:
                 self._active_call = None
                 self._active_index = None
@@ -770,6 +846,7 @@ class ModalGroupOwner:
                     self._unknown = True
                     unit._status = "finished"
                     unit._cancel_status = CancellationStatus.UNKNOWN
+                    force_call = unit._call
                     if not unit._future.done():
                         unit._future.set_exception(CommandOwnershipError(_UNKNOWN))
                 else:
@@ -777,13 +854,15 @@ class ModalGroupOwner:
                     unit._cancel_status = CancellationStatus.REJECTED
                     if not unit._future.done():
                         unit._future.set_exception(
-                            RuntimeError(
+                            AssignmentInfrastructureError(
                                 redacted_message(
                                     f"Modal unit preparation failed: {type(error).__name__}: {error}",
                                     self._sensitive_values,
                                 )
                             )
                         )
+            if force_call is not None:
+                self._start_sdk_cancel(unit, force_call, terminate_containers=True)
             return False, submitted
 
         return self._settle_unit_outcome(index, unit, admitted, outcome, volume), True
@@ -799,12 +878,15 @@ class ModalGroupOwner:
         if outcome.ownership != OwnershipState.CLOSED or outcome.reply is None:
             if outcome.diagnostics is not None:
                 unit._set_diagnostics(outcome.diagnostics)
+            force_call: ModalFunctionCall | None = None
             with self._lock:
+                self._active_call = None
                 self._active_index = None
                 unit._status = "finished"
                 if outcome.ownership == OwnershipState.UNKNOWN:
                     self._unknown = True
                     unit._cancel_status = CancellationStatus.UNKNOWN
+                    force_call = unit._call
                     if not unit._future.done():
                         unit._future.set_exception(
                             CommandOwnershipError(
@@ -814,23 +896,29 @@ class ModalGroupOwner:
                                 )
                             )
                         )
-                    return False
-                if outcome.cancelled:
+                elif outcome.cancelled:
+                    unit._call = None
                     unit._cancel_status = CancellationStatus.CONFIRMED
                     if not unit._future.done():
                         unit._future.set_exception(CancelledError())
                     return not self._group_stopped
-                unit._cancel_status = CancellationStatus.REJECTED
-                if not unit._future.done():
-                    unit._future.set_exception(
-                        RuntimeError(
-                            redacted_message(
-                                outcome.error or "Modal worker infrastructure failed",
-                                self._sensitive_values,
+                else:
+                    unit._call = None
+                    unit._cancel_status = CancellationStatus.REJECTED
+                    if not unit._future.done():
+                        unit._future.set_exception(
+                            AssignmentInfrastructureError(
+                                redacted_message(
+                                    outcome.error
+                                    or "Modal worker infrastructure failed",
+                                    self._sensitive_values,
+                                )
                             )
                         )
-                    )
-                return False
+                    return False
+            if force_call is not None:
+                self._start_sdk_cancel(unit, force_call, terminate_containers=True)
+            return False
 
         try:
             reply = AssignmentReply.model_validate_json(outcome.reply)
@@ -840,7 +928,9 @@ class ModalGroupOwner:
         except Exception as error:
             unit._observe("failed", error=error)
             with self._lock:
+                self._active_call = None
                 self._active_index = None
+                unit._call = None
                 unit._status = "finished"
                 unit._cancel_status = CancellationStatus.REJECTED
                 if not unit._future.done():
@@ -853,6 +943,8 @@ class ModalGroupOwner:
         if reply.kind == "success":
             assert reply.receipt is not None
             with self._lock:
+                self._active_call = None
+                unit._call = None
                 unit._status = "downloading"
             try:
                 local_receipt = self._download_and_publish(volume, index, reply.receipt)
@@ -883,18 +975,26 @@ class ModalGroupOwner:
         else:
             failure = RuntimeError("Failed worker reply did not raise an error")
 
+        force_ownership_call: ModalFunctionCall | None = None
         with self._lock:
+            self._active_call = None
             self._active_index = None
             unit._status = "finished"
             if reply.kind == "ownership":
                 self._unknown = True
                 unit._cancel_status = CancellationStatus.UNKNOWN
+                force_ownership_call = unit._call
             else:
+                unit._call = None
                 unit._cancel_status = CancellationStatus.REJECTED
             if not unit._future.done():
                 unit._future.set_exception(failure)
             stopped = self._group_stopped
 
+        if force_ownership_call is not None:
+            self._start_sdk_cancel(
+                unit, force_ownership_call, terminate_containers=True
+            )
         if reply.kind == "science":
             unit._observe("complete")
             return not stopped

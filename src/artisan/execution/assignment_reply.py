@@ -6,7 +6,10 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from artisan.execution.exceptions import AssignmentExecutionError
+from artisan.execution.exceptions import (
+    AssignmentExecutionError,
+    AssignmentInfrastructureError,
+)
 from artisan.execution.recording.commands import sanitize_diagnostic
 from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
@@ -175,4 +178,4 @@ class AssignmentReply(BaseModel):
             )
         if self.kind == "ownership":
             raise CommandOwnershipError(message)
-        raise RuntimeError(message)
+        raise AssignmentInfrastructureError(message)

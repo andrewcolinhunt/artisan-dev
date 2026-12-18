@@ -42,6 +42,12 @@ from artisan.execution.local_assignment import PreparedLocalBindings
 from artisan.execution.local_execution import execute_local_call, local_inputs
 from artisan.execution.unit_command_gate import UnitCommandGate
 from artisan.execution.worker_bootstrap import PreparedProcessCall, execute_worker_call
+from artisan.modal._polling import (
+    POLL_INITIAL_BACKOFF_SECONDS,
+    POLL_MAX_BACKOFF_SECONDS,
+    POLL_RETRY_BUDGET_SECONDS,
+    _poll_call_result,
+)
 from artisan.modal.bindings import (
     ModalFunctionRuntime,
     ModalRuntimePayload,
@@ -50,6 +56,7 @@ from artisan.modal.bindings import (
 from artisan.modal.diagnostics import redacted_message
 from artisan.modal.gpu import capture_worker_gpu
 from artisan.modal.runtime import (
+    is_modal_input_cancellation,
     try_capture_modal_task_id,
     verify_modal_function,
     verify_modal_runtime,
@@ -78,6 +85,9 @@ from artisan.utils.command_supervisor import (
 from artisan.utils.external_tools import redact_values
 
 CALLBACK_WORKING_ROOT = Path("/tmp/artisan-modal-callbacks")
+_POLL_RETRY_BUDGET_SECONDS = POLL_RETRY_BUDGET_SECONDS
+_POLL_INITIAL_BACKOFF_SECONDS = POLL_INITIAL_BACKOFF_SECONDS
+_POLL_MAX_BACKOFF_SECONDS = POLL_MAX_BACKOFF_SECONDS
 _lease = threading.Lock()
 _retained_gates: list[tuple[UnitCommandGate, Path | None]] = []
 
@@ -139,6 +149,7 @@ class ModalCallbackResult(BaseModel):
     ownership: Literal[OwnershipState.CLOSED, OwnershipState.UNKNOWN]
     response: CallbackResponse | None = None
     error: CallbackError | None = None
+    output_attempt_id: UUID | None = None
     task_id: str | None = Field(
         default=None, pattern=r"^ta-[A-Za-z0-9]+$", max_length=128
     )
@@ -151,6 +162,9 @@ class ModalCallbackResult(BaseModel):
                 raise ValueError(msg)
         elif (self.response is None) == (self.error is None):
             msg = "Closed callback result requires exactly one response or error"
+            raise ValueError(msg)
+        if self.response is None and self.output_attempt_id is not None:
+            msg = "Callback result without a response cannot carry an output_attempt_id"
             raise ValueError(msg)
         return self
 
@@ -224,12 +238,22 @@ def _finish_gate(gate: UnitCommandGate, *, failed: bool) -> bool:
         return False
 
 
+_CallbackPhase = Literal[
+    "pre_gate",
+    "in_gate",
+    "post_gate_closed",
+    "post_gate_unknown",
+]
+
+
 def invoke_callback(encoded: bytes) -> bytes:
     """Execute one remote Modal callback under an exclusive lease.
 
     If command cleanup cannot be confirmed, the container lease remains locked
     and local scratch is retained so the warm container is never reused after an
-    unresolved invocation.
+    unresolved invocation. Cooperative Modal ``InputCancellation`` releases the
+    lease and scratch only when gate cleanup is confirmed ``CLOSED``, then
+    re-raises so Modal's container I/O manager completes cancellation natively.
     """
     request = ModalCallbackCall.model_validate_json(encoded)
     if not _lease.acquire(blocking=False):
@@ -239,6 +263,7 @@ def invoke_callback(encoded: bytes) -> bytes:
     call_dir: Path | None = None
     preserve_working = False
     gate: UnitCommandGate | None = None
+    phase: _CallbackPhase = "pre_gate"
     try:
         reject_nested_native_scope()
         preserve_working = request.request.preserve_working
@@ -246,9 +271,13 @@ def invoke_callback(encoded: bytes) -> bytes:
         call_dir.mkdir(parents=True, exist_ok=True)
         work_root = call_dir / "work"
         gate = UnitCommandGate()
+        phase = "in_gate"
         unknown = False
+        failed_for_gate = False
+        invocation: Any = None
         response: CallbackResponse | None = None
         error_payload: CallbackError | None = None
+        output_attempt_id: UUID | None = None
         sensitive = (*request.request.runtime_env.values(), gate.secret)
 
         try:
@@ -262,7 +291,7 @@ def invoke_callback(encoded: bytes) -> bytes:
             verified_mounts = tuple(
                 mount.mount_path for mount in request.function.volumes
             )
-            with attached_worker_unit(gate), managed_invocation():
+            with attached_worker_unit(gate), managed_invocation() as invocation:
                 captured, callee_bindings = execute_worker_call(
                     PreparedProcessCall[
                         tuple[CapturedCalledOperation, PreparedLocalBindings]
@@ -338,18 +367,23 @@ def invoke_callback(encoded: bytes) -> bytes:
                 if output_blobs:
                     if volume is None:
                         volume = _open_transfer_volume(request.transfer_volume_id)
+                    output_attempt_id = uuid4()
+                    output_prefix = (
+                        f"{request.transfer_prefix.rstrip('/')}/out-{output_attempt_id}"
+                    )
                     _upload_blobs(
                         volume,
-                        request.transfer_prefix,
+                        output_prefix,
                         output_blobs,
                         call_dir,
                         required_prefix="out",
                     )
         except BaseException as exc:
+            failed_for_gate = True
+            output_attempt_id = None
             if isinstance(exc, CommandOwnershipError):
                 unknown = True
             if not isinstance(exc, Exception):
-                _finish_gate(gate, failed=True)
                 raise
             all_sensitive = (*sensitive, *attachment_sensitive_values())
             error_code = exc.code if isinstance(exc, ArtisanError) else None
@@ -367,15 +401,17 @@ def invoke_callback(encoded: bytes) -> bytes:
             )
             response = None
         finally:
-            gate_closed = _finish_gate(
-                gate, failed=unknown or error_payload is not None
-            )
+            if invocation is not None and invocation.uncertain:
+                unknown = True
+            gate_closed = _finish_gate(gate, failed=failed_for_gate or unknown)
             if not gate_closed:
                 unknown = True
+            phase = "post_gate_unknown" if unknown else "post_gate_closed"
+            if unknown:
+                _retained_gates.append((gate, call_dir))
 
         task_id = try_capture_modal_task_id(request.runtime)
         if unknown:
-            _retained_gates.append((gate, call_dir))
             return (
                 ModalCallbackResult(
                     nonce=request.nonce,
@@ -401,11 +437,16 @@ def invoke_callback(encoded: bytes) -> bytes:
                 ownership=OwnershipState.CLOSED,
                 response=response,
                 error=error_payload,
+                output_attempt_id=output_attempt_id,
                 task_id=task_id,
             )
             .model_dump_json()
             .encode()
         )
+    except BaseException as error:
+        if is_modal_input_cancellation(error):
+            closed = phase in {"pre_gate", "post_gate_closed"}
+        raise
     finally:
         if call_dir is not None and closed and not preserve_working:
             try:
@@ -489,9 +530,32 @@ class RemoteModalCallbackDispatcher:
                 request=request,
             )
             call = fn.spawn(modal_call.model_dump_json().encode())
-            cancel_callback(lambda: call.cancel(terminate_containers=False))
+            stop_event = threading.Event()
+            cancel_lock = threading.Lock()
+            cancel_sent = False
+
+            def _cancel_call() -> None:
+                nonlocal cancel_sent
+                stop_event.set()
+                with cancel_lock:
+                    if cancel_sent:
+                        return
+                    cancel_sent = True
+                call.cancel(terminate_containers=False)
+
+            cancel_callback(_cancel_call)
             try:
-                raw_reply = call.get()
+                raw_reply = _poll_call_result(
+                    call,
+                    stop_event=stop_event,
+                    budget_seconds=_POLL_RETRY_BUDGET_SECONDS,
+                    initial_backoff_seconds=_POLL_INITIAL_BACKOFF_SECONDS,
+                    max_backoff_seconds=_POLL_MAX_BACKOFF_SECONDS,
+                )
+            except BaseException:
+                with suppress(BaseException):
+                    _cancel_call()
+                raise
             finally:
                 cancel_callback(None)
             if not isinstance(raw_reply, bytes):
@@ -522,12 +586,16 @@ class RemoteModalCallbackDispatcher:
             assert result.response is not None
             output_blobs = collect_response_blob_paths(result.response)
             if output_blobs:
+                if result.output_attempt_id is None:
+                    msg = "Modal callback output blobs require an output_attempt_id"
+                    raise ValueError(msg)
                 if volume is None:
                     volume = _open_transfer_volume(scope.volume_id)
                 volume_touched = True
+                output_prefix = f"{transfer_prefix}/out-{result.output_attempt_id}"
                 _download_blobs(
                     volume,
-                    transfer_prefix,
+                    output_prefix,
                     output_blobs,
                     call_dir,
                     required_prefix="out",
