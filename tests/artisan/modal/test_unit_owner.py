@@ -17,7 +17,10 @@ from conftest import InMemoryVolume
 from pydantic import ValidationError
 
 from artisan.errors import StoreIntegrityError
-from artisan.execution.exceptions import AssignmentExecutionError
+from artisan.execution.exceptions import (
+    AssignmentExecutionError,
+    AssignmentInfrastructureError,
+)
 from artisan.modal import CallObservation, modal_owner_observations, unit_owner
 from artisan.modal.bindings import ModalFunctionRuntime, PreparedModalImage
 from artisan.modal.handles import ModalAssignmentHandle
@@ -548,7 +551,7 @@ def test_infrastructure_failure_on_unit_0_preserves_diagnostics_and_stops_unit_1
     handles = _handles(admitted, group)
     group.start()
 
-    with pytest.raises(RuntimeError, match="disk full"):
+    with pytest.raises(AssignmentInfrastructureError, match="disk full"):
         handles[0].result(timeout=5)
     assert handles[0].delivery_diagnostics() == infra_diags
 
@@ -724,7 +727,9 @@ def test_cancel_active_unit_calls_sdk_cancel_on_background_thread(
 
     entered = threading.Event()
     cancel_called = threading.Event()
+    force_cancel_called = threading.Event()
     cancel_thread_id: list[int] = []
+    cancel_args: list[bool] = []
     release_get = threading.Event()
     release_cancel = threading.Event()
     spawned: list[int] = []
@@ -734,9 +739,12 @@ def test_cancel_active_unit_calls_sdk_cancel_on_background_thread(
         spawned.append(req.unit_index)
 
         def cancel(*, terminate_containers: bool = False) -> None:
-            assert terminate_containers is False
             cancel_thread_id.append(threading.get_ident())
-            cancel_called.set()
+            cancel_args.append(terminate_containers)
+            if terminate_containers:
+                force_cancel_called.set()
+            else:
+                cancel_called.set()
             if worker_closes_cleanly:
                 release_get.set()
             else:
@@ -780,6 +788,7 @@ def test_cancel_active_unit_calls_sdk_cancel_on_background_thread(
             assert ack.status == CancellationStatus.CONFIRMED
         else:
             assert ack.status == CancellationStatus.UNKNOWN
+            assert force_cancel_called.wait(5)
             assert group.ownership_state() == OwnershipState.UNKNOWN
     finally:
         release_get.set()
@@ -789,10 +798,12 @@ def test_cancel_active_unit_calls_sdk_cancel_on_background_thread(
             thread.join(timeout=5)
 
     if worker_closes_cleanly:
+        assert cancel_args == [False]
         with pytest.raises(CancelledError):
             handles[0].result(timeout=1)
         assert group.ownership_state() == OwnershipState.CLOSED
     else:
+        assert sorted(cancel_args) == [False, True]
         with pytest.raises(CommandOwnershipError):
             handles[0].result(timeout=1)
         assert spawned == [0]
@@ -1006,6 +1017,8 @@ def test_request_close_returns_near_deadline_with_blocked_sdk_cancel_and_skips_q
     volume = InMemoryVolume()
     entered = threading.Event()
     cancel_started = threading.Event()
+    force_cancel_started = threading.Event()
+    cancel_args: list[bool] = []
     release_cancel = threading.Event()
     release_get = threading.Event()
     spawned: list[int] = []
@@ -1015,8 +1028,11 @@ def test_request_close_returns_near_deadline_with_blocked_sdk_cancel_and_skips_q
         spawned.append(req.unit_index)
 
         def cancel(*, terminate_containers: bool = False) -> None:
-            assert terminate_containers is False
-            cancel_started.set()
+            cancel_args.append(terminate_containers)
+            if terminate_containers:
+                force_cancel_started.set()
+            else:
+                cancel_started.set()
             assert release_cancel.wait(5)
 
         def get() -> bytes:
@@ -1045,6 +1061,9 @@ def test_request_close_returns_near_deadline_with_blocked_sdk_cancel_and_skips_q
         elapsed = time.monotonic() - started
         assert elapsed < 1.0
         assert cancel_started.wait(2)
+        assert force_cancel_started.wait(2)
+        # Repeat request_close must not fire a duplicate forced cancel.
+        handles[0].worker_owner.request_close(time.monotonic() + 0.05)
         assert group.ownership_state() == OwnershipState.UNKNOWN
         assert handles[0].ownership_state() == OwnershipState.UNKNOWN
         assert handles[1].done()
@@ -1059,6 +1078,7 @@ def test_request_close_returns_near_deadline_with_blocked_sdk_cancel_and_skips_q
             thread.join(timeout=5)
 
     assert spawned == [0]
+    assert sorted(cancel_args) == [False, True]
     with pytest.raises(CommandOwnershipError):
         handles[0].result(timeout=1)
     assert group.ownership_state() == OwnershipState.UNKNOWN
@@ -1271,3 +1291,578 @@ def test_call_observation_propagates_gpu_host_across_unit_outcomes(
     encoded_obs = "\n".join(event.model_dump_json() for event in obs)
     assert "GPU-" not in encoded_obs
     assert "/driver/" not in encoded_obs
+
+
+@pytest.mark.usefixtures("unit_runtime")
+@pytest.mark.parametrize(
+    "error_factory",
+    [
+        lambda: __import__(
+            "modal.exception", fromlist=["ConnectionError"]
+        ).ConnectionError("transient drop"),
+        lambda: __import__("modal.exception", fromlist=["ServiceError"]).ServiceError(
+            "503 unavailable"
+        ),
+        lambda: __import__("modal.exception", fromlist=["InternalError"]).InternalError(
+            "500 internal"
+        ),
+        lambda: __import__(
+            "grpclib.exceptions", fromlist=["StreamTerminatedError"]
+        ).StreamTerminatedError("stream reset"),
+    ],
+    ids=["connection", "service", "internal", "stream_terminated"],
+)
+def test_transient_poll_errors_retry_without_respawning_and_emit_observations(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_factory: object,
+) -> None:
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=1
+    )
+    monkeypatch.setattr(unit_owner, "_POLL_RETRY_BUDGET_SECONDS", 5.0)
+    monkeypatch.setattr(unit_owner, "_POLL_INITIAL_BACKOFF_SECONDS", 0.005)
+    monkeypatch.setattr(unit_owner, "_POLL_MAX_BACKOFF_SECONDS", 0.01)
+    volume = InMemoryVolume("vo-poll-retry")
+    spawn_count = 0
+    get_count = 0
+
+    def spawn(encoded: bytes) -> object:
+        nonlocal spawn_count
+        spawn_count += 1
+        ModalUnitCall.model_validate_json(encoded)
+        receipt, diagnostics, _ = _write_remote_delivery(volume, 0, admitted[0].attempt)
+        reply = AssignmentReply(
+            attempt=admitted[0].attempt,
+            kind="success",
+            receipt=receipt,
+            diagnostics=diagnostics,
+        )
+        outcome = InertCallResult(
+            entry_id=uuid4(),
+            ownership=OwnershipState.CLOSED,
+            reply=reply.model_dump_json().encode(),
+            retained_working=False,
+        )
+        payload = ModalUnitResult(outcome=outcome).model_dump_json().encode()
+
+        def get() -> bytes:
+            nonlocal get_count
+            get_count += 1
+            if get_count <= 2:
+                raise error_factory()  # type: ignore[operator]
+            return payload
+
+        return SimpleNamespace(object_id="fc-retry1", get=get, cancel=Mock())
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    (handle,) = _handles(admitted, group)
+    group.start()
+
+    receipt = handle.result(timeout=5)
+    group._thread.join(timeout=5)
+    assert receipt.delivery.attempt == admitted[0].attempt
+    assert spawn_count == 1
+    assert get_count == 3
+    assert group.ownership_state() == OwnershipState.CLOSED
+    retries = [
+        event
+        for event in modal_owner_observations(handle.worker_owner)
+        if event.phase == "receive_retry"
+    ]
+    assert len(retries) == 2
+    assert all(event.error_type is not None for event in retries)
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_transient_poll_backoff_wakes_immediately_on_cancel_and_honors_close_deadline(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import modal.exception
+
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=1
+    )
+    monkeypatch.setattr(unit_owner, "_POLL_RETRY_BUDGET_SECONDS", 30.0)
+    monkeypatch.setattr(unit_owner, "_POLL_INITIAL_BACKOFF_SECONDS", 10.0)
+    monkeypatch.setattr(unit_owner, "_POLL_MAX_BACKOFF_SECONDS", 15.0)
+    volume = InMemoryVolume("vo-poll-cancel")
+    first_error = threading.Event()
+    get_count = 0
+
+    def spawn(encoded: bytes) -> object:
+        ModalUnitCall.model_validate_json(encoded)
+
+        def get() -> bytes:
+            nonlocal get_count
+            get_count += 1
+            first_error.set()
+            msg = "transient disconnect"
+            raise modal.exception.ConnectionError(msg)
+
+        return SimpleNamespace(object_id="fc-backoff0", get=get, cancel=Mock())
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    (handle,) = _handles(admitted, group)
+    group.start()
+
+    assert first_error.wait(5)
+    wait_until = time.monotonic() + 5
+    while time.monotonic() < wait_until:
+        if any(
+            event.phase == "receive_retry"
+            for event in modal_owner_observations(handle.worker_owner)
+        ):
+            break
+        time.sleep(0.005)
+    started = time.monotonic()
+    handle.worker_owner.request_close(started + 0.25)
+    elapsed = time.monotonic() - started
+    group._thread.join(timeout=5)
+    assert elapsed < 1.0
+    assert get_count == 1
+    assert group.ownership_state() == OwnershipState.UNKNOWN
+    with pytest.raises(CommandOwnershipError):
+        handle.result(timeout=1)
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_transient_poll_budget_exhaustion_settles_unknown_and_retains_volume(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import modal.exception
+
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=1
+    )
+    monkeypatch.setattr(unit_owner, "_POLL_RETRY_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr(unit_owner, "_POLL_INITIAL_BACKOFF_SECONDS", 0.01)
+    monkeypatch.setattr(unit_owner, "_POLL_MAX_BACKOFF_SECONDS", 0.02)
+    volume = InMemoryVolume("vo-poll-exhaust")
+    spawn_count = 0
+    get_count = 0
+
+    def spawn(encoded: bytes) -> object:
+        nonlocal spawn_count
+        spawn_count += 1
+        ModalUnitCall.model_validate_json(encoded)
+
+        def get() -> bytes:
+            nonlocal get_count
+            get_count += 1
+            msg = "persistent outage"
+            raise modal.exception.ConnectionError(msg)
+
+        return SimpleNamespace(object_id="fc-exhaust0", get=get, cancel=Mock())
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    (handle,) = _handles(admitted, group)
+    group.start()
+
+    with pytest.raises(CommandOwnershipError):
+        handle.result(timeout=5)
+    group._thread.join(timeout=5)
+    assert spawn_count == 1
+    assert get_count >= 2
+    assert group.ownership_state() == OwnershipState.UNKNOWN
+    assert volume.removed_paths == []
+    phases = [event.phase for event in modal_owner_observations(handle.worker_owner)]
+    assert "receive_retry" in phases
+    assert "failed" in phases
+
+
+@pytest.mark.usefixtures("unit_runtime")
+@pytest.mark.parametrize(
+    "error_factory",
+    [
+        lambda: __import__("modal.exception", fromlist=["RemoteError"]).RemoteError(
+            "cancelled"
+        ),
+        lambda: __import__(
+            "modal.exception", fromlist=["FunctionTimeoutError"]
+        ).FunctionTimeoutError("timeout"),
+    ],
+    ids=["remote_error", "function_timeout"],
+)
+def test_non_transient_poll_error_does_not_retry(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_factory: object,
+) -> None:
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=1
+    )
+    monkeypatch.setattr(unit_owner, "_POLL_RETRY_BUDGET_SECONDS", 5.0)
+    monkeypatch.setattr(unit_owner, "_POLL_INITIAL_BACKOFF_SECONDS", 0.01)
+    volume = InMemoryVolume("vo-poll-nontransient")
+    get_count = 0
+
+    def spawn(encoded: bytes) -> object:
+        ModalUnitCall.model_validate_json(encoded)
+
+        def get() -> bytes:
+            nonlocal get_count
+            get_count += 1
+            raise error_factory()  # type: ignore[operator]
+
+        return SimpleNamespace(object_id="fc-nontransient0", get=get, cancel=Mock())
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    (handle,) = _handles(admitted, group)
+    group.start()
+
+    with pytest.raises(CommandOwnershipError):
+        handle.result(timeout=5)
+    group._thread.join(timeout=5)
+    assert get_count == 1
+    assert group.ownership_state() == OwnershipState.UNKNOWN
+    assert not any(
+        event.phase == "receive_retry"
+        for event in modal_owner_observations(handle.worker_owner)
+    )
+
+
+@pytest.mark.usefixtures("unit_runtime")
+@pytest.mark.parametrize("trigger", ["get_error", "unknown_outcome"])
+def test_unknown_unit_outcome_escalates_forced_sdk_cancel_once(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    trigger: str,
+) -> None:
+    import modal.exception
+
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=1
+    )
+    volume = InMemoryVolume("vo-force-cancel")
+    cancel_mock = Mock()
+
+    def spawn(encoded: bytes) -> object:
+        ModalUnitCall.model_validate_json(encoded)
+
+        def get() -> bytes:
+            if trigger == "get_error":
+                msg = "Function call was cancelled by user or a failure."
+                raise modal.exception.RemoteError(msg)
+            outcome = InertCallResult(
+                entry_id=uuid4(),
+                ownership=OwnershipState.UNKNOWN,
+                error="cleanup unresolved",
+                retained_working=True,
+            )
+            return ModalUnitResult(outcome=outcome).model_dump_json().encode()
+
+        return SimpleNamespace(object_id="fc-force0", get=get, cancel=cancel_mock)
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    (handle,) = _handles(admitted, group)
+    group.start()
+
+    with pytest.raises(CommandOwnershipError):
+        handle.result(timeout=5)
+    group._thread.join(timeout=5)
+    handle.worker_owner.request_close(time.monotonic() + 0.1)
+    for thread in group._cancel_threads:
+        thread.join(timeout=5)
+
+    assert group.ownership_state() == OwnershipState.UNKNOWN
+    assert [call.kwargs for call in cancel_mock.call_args_list] == [
+        {"terminate_containers": True}
+    ]
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_pre_submission_preparation_failure_raises_assignment_infrastructure_error(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=2
+    )
+    volume = InMemoryVolume("vo-prep-fail")
+    spawn_mock = Mock()
+
+    def failing_prepare_call(*_args: object, **_kwargs: object) -> object:
+        msg = "local staging unavailable"
+        raise OSError(msg)
+
+    monkeypatch.setattr(unit_owner, "prepare_call", failing_prepare_call)
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn_mock),
+        volume_factory=lambda: volume,
+    )
+    handles = _handles(admitted, group)
+    group.start()
+
+    with pytest.raises(
+        AssignmentInfrastructureError, match="Modal unit preparation failed"
+    ):
+        handles[0].result(timeout=5)
+    with pytest.raises(CancelledError):
+        handles[1].result(timeout=5)
+    group._thread.join(timeout=5)
+    spawn_mock.assert_not_called()
+    assert group.ownership_state() == OwnershipState.CLOSED
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_closed_unit_does_not_receive_forced_cancel_during_downloading_or_later_unknown(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Scenario A: cancel_unit starts while running, then unit settles CLOSED and
+    # blocks in downloading until cancel_unit times out -> no terminate_containers=True.
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path / "case_a", monkeypatch, count=1
+    )
+    monkeypatch.setattr(unit_owner, "_CLEANUP_SECONDS", 0.15)
+    in_get = threading.Event()
+    release_get = threading.Event()
+    in_download = threading.Event()
+    release_download = threading.Event()
+    cancel_args_a: list[bool] = []
+
+    def on_read(remote_path: str) -> None:
+        if remote_path.startswith("/outputs/unit-0/"):
+            in_download.set()
+            assert release_download.wait(5)
+
+    volume_a = InMemoryVolume("vo-closed-dl", on_read=on_read)
+
+    def spawn_a(encoded: bytes) -> object:
+        ModalUnitCall.model_validate_json(encoded)
+
+        def cancel(*, terminate_containers: bool = False) -> None:
+            cancel_args_a.append(terminate_containers)
+            release_get.set()
+
+        def get() -> bytes:
+            in_get.set()
+            assert release_get.wait(5)
+            receipt, diagnostics, _ = _write_remote_delivery(
+                volume_a, 0, admitted[0].attempt
+            )
+            reply = AssignmentReply(
+                attempt=admitted[0].attempt,
+                kind="success",
+                receipt=receipt,
+                diagnostics=diagnostics,
+            )
+            outcome = InertCallResult(
+                entry_id=uuid4(),
+                ownership=OwnershipState.CLOSED,
+                reply=reply.model_dump_json().encode(),
+                retained_working=False,
+            )
+            return ModalUnitResult(outcome=outcome).model_dump_json().encode()
+
+        return SimpleNamespace(object_id="fc-dl0", get=get, cancel=cancel)
+
+    group_a = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn_a),
+        volume_factory=lambda: volume_a,
+    )
+    (handle_a,) = _handles(admitted, group_a)
+    group_a.start()
+    try:
+        assert in_get.wait(5)
+        ack = handle_a.cancel()
+        assert in_download.wait(5)
+        assert ack.status == CancellationStatus.UNKNOWN
+        handle_a.worker_owner.request_close(time.monotonic() + 0.05)
+    finally:
+        release_get.set()
+        release_download.set()
+        group_a._thread.join(timeout=5)
+        for thread in group_a._cancel_threads:
+            thread.join(timeout=5)
+    assert cancel_args_a == [False]
+
+    # Scenario B: unit 0 finishes CLOSED, then unit 1 ends UNKNOWN and request_close
+    # runs -> unit 0's call is never force-cancelled; only unit 1's call is.
+    admitted_b, software_b, dispatch_b, _ = _setup_group(
+        prepared, tmp_path / "case_b", monkeypatch, count=2
+    )
+    volume_b = InMemoryVolume("vo-closed-then-unknown")
+    cancel_unit_0 = Mock()
+    cancel_unit_1 = Mock()
+
+    def spawn_b(encoded: bytes) -> object:
+        req = ModalUnitCall.model_validate_json(encoded)
+        if req.unit_index == 0:
+            receipt, diagnostics, _ = _write_remote_delivery(
+                volume_b, 0, admitted_b[0].attempt
+            )
+            reply = AssignmentReply(
+                attempt=admitted_b[0].attempt,
+                kind="success",
+                receipt=receipt,
+                diagnostics=diagnostics,
+            )
+            outcome = InertCallResult(
+                entry_id=uuid4(),
+                ownership=OwnershipState.CLOSED,
+                reply=reply.model_dump_json().encode(),
+                retained_working=False,
+            )
+            return SimpleNamespace(
+                object_id="fc-u0ok",
+                get=lambda: ModalUnitResult(outcome=outcome).model_dump_json().encode(),
+                cancel=cancel_unit_0,
+            )
+        outcome_u1 = InertCallResult(
+            entry_id=uuid4(),
+            ownership=OwnershipState.UNKNOWN,
+            error="cleanup unresolved",
+            retained_working=True,
+        )
+        return SimpleNamespace(
+            object_id="fc-u1unk",
+            get=lambda: ModalUnitResult(outcome=outcome_u1).model_dump_json().encode(),
+            cancel=cancel_unit_1,
+        )
+
+    group_b = ModalGroupOwner(
+        admitted_b,
+        software_b,
+        dispatch_b,
+        SimpleNamespace(spawn=spawn_b),
+        volume_factory=lambda: volume_b,
+    )
+    handles_b = _handles(admitted_b, group_b)
+    group_b.start()
+    assert handles_b[0].result(timeout=5).delivery.attempt == admitted_b[0].attempt
+    with pytest.raises(CommandOwnershipError):
+        handles_b[1].result(timeout=5)
+    group_b._thread.join(timeout=5)
+    handles_b[0].worker_owner.request_close(time.monotonic() + 0.1)
+    for thread in group_b._cancel_threads:
+        thread.join(timeout=5)
+
+    cancel_unit_0.assert_not_called()
+    assert [call.kwargs for call in cancel_unit_1.call_args_list] == [
+        {"terminate_containers": True}
+    ]
+
+
+@pytest.mark.usefixtures("unit_runtime")
+def test_request_close_timeout_during_in_flight_spawn_escalates_forced_cancel(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted, software, dispatch, _ = _setup_group(
+        prepared, tmp_path, monkeypatch, count=1
+    )
+    volume = InMemoryVolume("vo-spawn-timeout")
+    in_spawn = threading.Event()
+    release_spawn = threading.Event()
+    cancel_mock = Mock()
+    release_get = threading.Event()
+
+    def spawn(encoded: bytes) -> object:
+        ModalUnitCall.model_validate_json(encoded)
+        in_spawn.set()
+        assert release_spawn.wait(5)
+
+        def get() -> bytes:
+            assert release_get.wait(5)
+            msg = "aborted after forced cancel"
+            raise RuntimeError(msg)
+
+        return SimpleNamespace(object_id="fc-late0", get=get, cancel=cancel_mock)
+
+    group = ModalGroupOwner(
+        admitted,
+        software,
+        dispatch,
+        SimpleNamespace(spawn=spawn),
+        volume_factory=lambda: volume,
+    )
+    (handle,) = _handles(admitted, group)
+    group.start()
+
+    try:
+        assert in_spawn.wait(5)
+        handle.worker_owner.request_close(time.monotonic() + 0.1)
+        assert group.ownership_state() == OwnershipState.UNKNOWN
+        cancel_mock.assert_not_called()
+    finally:
+        release_spawn.set()
+        release_get.set()
+        group._thread.join(timeout=5)
+        for thread in group._cancel_threads:
+            thread.join(timeout=5)
+
+    with pytest.raises(CommandOwnershipError):
+        handle.result(timeout=1)
+    assert [call.kwargs for call in cancel_mock.call_args_list] == [
+        {"terminate_containers": True}
+    ]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"budget_seconds": -1.0},
+        {"budget_seconds": float("nan")},
+        {"budget_seconds": float("inf")},
+        {"initial_backoff_seconds": 0.0},
+        {"initial_backoff_seconds": -0.5},
+        {"initial_backoff_seconds": float("nan")},
+        {"initial_backoff_seconds": 2.0, "max_backoff_seconds": 1.0},
+        {"max_backoff_seconds": float("inf")},
+    ],
+)
+def test_poll_call_result_validates_backoff_and_budget_bounds(
+    kwargs: dict[str, float],
+) -> None:
+    call = SimpleNamespace(get=Mock(side_effect=AssertionError("must not poll")))
+    with pytest.raises(ValueError, match="Poll"):
+        unit_owner._poll_call_result(call, **kwargs)
+    call.get.assert_not_called()

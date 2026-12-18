@@ -19,7 +19,10 @@ from artisan.modal import transport
 from artisan.modal.callbacks import modal_callback_transfer_scope
 from artisan.modal.diagnostics import redacted_message
 from artisan.modal.gpu import GPUProfileMismatchError
-from artisan.modal.runtime import try_capture_modal_task_id
+from artisan.modal.runtime import (
+    is_modal_input_cancellation,
+    try_capture_modal_task_id,
+)
 from artisan.modal.transport import ModalCall, execute_call
 from artisan.orchestration.runner_api import (
     AssignmentReply,
@@ -201,12 +204,31 @@ def _closed_infrastructure_outcome(
     )
 
 
+_UnitPhase = Literal[
+    "pre_execute",
+    "executing",
+    "post_execute_closed",
+    "post_execute_unknown",
+]
+
+
+def _input_cancellation_closed(phase: _UnitPhase, control: InertCallControl) -> bool:
+    """Confirm whether Modal InputCancellation left no unresolved child work."""
+    if phase == "pre_execute":
+        return control.ownership_state() == OwnershipState.PENDING
+    if phase == "executing":
+        return control.ownership_state() == OwnershipState.CLOSED
+    return phase == "post_execute_closed"
+
+
 def invoke_unit(encoded: bytes) -> bytes:
     """Execute one Modal assignment unit under an exclusive container lease.
 
     If execution ends without confirmed cleanup, the process lease stays locked and
     container-local scratch is retained so a warm container is never reused after an
-    unresolved call.
+    unresolved call. Cooperative Modal ``InputCancellation`` releases the lease and
+    scratch only when cleanup is confirmed ``CLOSED``, then re-raises so Modal's
+    container I/O manager completes input cancellation natively.
     """
     request = ModalUnitCall.model_validate_json(encoded)
     if not _lease.acquire(blocking=False):
@@ -215,6 +237,8 @@ def invoke_unit(encoded: bytes) -> bytes:
     closed = False
     unit_root: Path | None = None
     preserve_working = False
+    control = InertCallControl()
+    phase: _UnitPhase = "pre_execute"
     try:
         preserve_working = request.call.preserve_working
         reply_context = AssignmentReplyContext.model_validate_json(
@@ -238,18 +262,20 @@ def invoke_unit(encoded: bytes) -> bytes:
                 .encode()
             )
 
+        phase = "executing"
         try:
             with modal_callback_transfer_scope(
                 volume_id=request.transfer_volume_id,
                 prefix=f"/callbacks/unit-{request.unit_index}",
             ):
-                outcome = execute_call(request.call, InertCallControl())
+                outcome = execute_call(request.call, control)
         except GPUProfileMismatchError as gpu_error:
             outcome = _closed_infrastructure_outcome(
                 reply_context,
                 f"{type(gpu_error).__name__}: {gpu_error}",
                 retained_working=preserve_working,
             )
+            phase = "post_execute_closed"
             closed = True
             task_id = try_capture_modal_task_id(request.call.runtime)
             return (
@@ -262,6 +288,11 @@ def invoke_unit(encoded: bytes) -> bytes:
                 .encode()
             )
 
+        phase = (
+            "post_execute_closed"
+            if outcome.ownership == OwnershipState.CLOSED
+            else "post_execute_unknown"
+        )
         gpu_host = (
             outcome.diagnostics.gpu_host if outcome.diagnostics is not None else None
         )
@@ -296,6 +327,10 @@ def invoke_unit(encoded: bytes) -> bytes:
             .model_dump_json()
             .encode()
         )
+    except BaseException as error:
+        if is_modal_input_cancellation(error):
+            closed = _input_cancellation_closed(phase, control)
+        raise
     finally:
         if unit_root is not None and closed and not preserve_working:
             try:
