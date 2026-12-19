@@ -600,31 +600,34 @@ class CreatorStep:
             committer.journal.cancel(handle.attempt)
             failures[index] = StepUnitFailure(error=diagnostic)
             return diagnostic
-        except (AssignmentExecutionError, CancelledError) as error:
+        except CancelledError as error:
             self._publish_handle_diagnostics(handle)
             with self._unit_decisions[handle.attempt]:
-                if (
-                    isinstance(error, CancelledError)
-                    and handle.attempt in self._cancelled_units
-                ):
+                if handle.attempt in self._cancelled_units:
                     failures[handle.attempt.assignment.unit_index] = StepUnitFailure(
                         error="Unit cancelled before controller acceptance"
                     )
                     return None
             pack_aborted = (
-                isinstance(error, CancelledError)
-                and failed_pack_attempts is not None
+                failed_pack_attempts is not None
                 and handle.attempt in failed_pack_attempts
             )
-            if (
-                isinstance(error, CancelledError)
-                and not self._stop.is_set()
-                and not pack_aborted
-            ):
+            if not self._stop.is_set() and not pack_aborted:
                 raise
-            delivery = (
-                error.delivery if isinstance(error, AssignmentExecutionError) else None
+            index = handle.attempt.assignment.unit_index
+            diagnostic = (
+                "Unit skipped after pack infrastructure failure"
+                if pack_aborted
+                else self._diagnostic(error)
             )
+            committer.journal.cancel(handle.attempt)
+            failures[index] = StepUnitFailure(error=diagnostic)
+            if self.failure_policy == FailurePolicy.FAIL_FAST:
+                self._stop.set()
+            return None
+        except AssignmentExecutionError as error:
+            self._publish_handle_diagnostics(handle)
+            delivery = error.delivery
             if delivery is not None and delivery.attempt != handle.attempt:
                 msg = "Runner returned a failed delivery for another assignment attempt"
                 raise ValueError(msg) from error
@@ -637,18 +640,13 @@ class CreatorStep:
                     fs=committer.fs,
                 )
             failure = StepUnitFailure(
-                error=(
-                    "Unit skipped after pack infrastructure failure"
-                    if pack_aborted
-                    else self._diagnostic(error)
-                ),
+                error=self._diagnostic(error),
                 failed_delivery=delivery,
             )
             index = handle.attempt.assignment.unit_index
-            if isinstance(error, AssignmentExecutionError):
-                self._observed_failures[index] = handle, failure
-                if self.progress:
-                    self.progress.failure(failure.error, index, delivery)
+            self._observed_failures[index] = handle, failure
+            if self.progress:
+                self.progress.failure(failure.error, index, delivery)
             committer.journal.cancel(handle.attempt)
             failures[index] = StepUnitFailure(error=failure.error)
             if self.failure_policy == FailurePolicy.FAIL_FAST:
