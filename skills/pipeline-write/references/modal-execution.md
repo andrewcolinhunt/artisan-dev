@@ -70,10 +70,11 @@ align_runner.prepare(
     application_modules=("my_application",),
 )
 
+run_root = Path("runs").resolve()
 with PipelineManager.create(
     name="align-run",
-    delta_root="runs/delta",
-    staging_root="runs/staging",
+    delta_root=str(run_root / "delta"),
+    staging_root=str(run_root / "staging"),
     default_step_runner=local_runner,
     application_modules=("my_application",),
 ) as pipeline:
@@ -133,6 +134,10 @@ submission:
   derived name exceeds Modal's 64-character limit. Distinct images cannot share
   the same `(environment_name, app_name)` target; assign distinct names in
   `callback_app_names`.
+- **Per-callee resources:** Set `CalledOperation.runner_resources` to override
+  CPU, memory, GPU, or `gpu_type` placement on an isolated `CallbackWorker` app
+  (in-process callees run on the parent container and reject `runner_resources`
+  overrides).
 - **Environment limits:** A Modal step with `called_operations` allows at most
   one distinct foreign tool environment on the parent and at most one distinct
   foreign tool environment per isolated callback entry. Nested callbacks
@@ -197,6 +202,30 @@ def prepare_families(
         for future in futures:
             future.result()
 ```
+
+## Resilience and cancellation
+
+- **Bounded transient poll retries:** `FunctionCall.get()` retries transient
+  Modal and gRPC transport errors (`ConnectionError`, `ServiceError`,
+  `InternalError`, `StreamTerminatedError`) idempotently within a non-resetting
+  120s budget (1s to 15s exponential backoff), bounded by any active close
+  deadline and interrupted immediately on cancellation.
+- **Warm-container cancellation and escalation:** Cooperative
+  `call.cancel(terminate_containers=False)` triggers Modal `InputCancellation`.
+  Workers release their exclusive process lease and local scratch only when
+  cleanup is confirmed `CLOSED`, keeping healthy warm containers reusable.
+  `UNKNOWN` ownership or an expired close deadline escalates to forced
+  cancellation (`terminate_containers=True`).
+- **Sibling draining under `FailurePolicy.CONTINUE`:** On a closed
+  `AssignmentInfrastructureError` (input staging, GPU profile mismatch, or
+  output upload failure), the controller stops dispatching new packs and fails
+  remaining units in the failed pack while letting active sibling packs drain
+  and commit accepted unit results for cache reuse on retry before failing the
+  step.
+- **Preemption-safe remote callbacks:** Remote `CallbackWorker` output blobs
+  upload under a fresh per-attempt prefix (`out-<output_attempt_id>`) so
+  preempted retries do not collide on immutable volume writes, and parent
+  cancellation cancels the active remote callback call.
 
 ## Cache invariance, diagnostics, and replay
 

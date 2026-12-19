@@ -36,8 +36,8 @@ with `_source` identifying their original names.
 `inspect_csv` raises if no matching CSV artifacts exist. Run-scoped selection
 uses the newest attempt at each logical step; a newer failed attempt does not
 fall back to older successful outputs. To export a historical attempt, pass its
-exact `step_run_id` to `inspect_csv` or `inspect_metrics`. Any run or step
-filters you also provide must agree with that attempt.
+exact `step_run_id` to `inspect_csv`, `inspect_metrics`, or `inspect_arrays`.
+Any run or step filters you also provide must agree with that attempt.
 
 ## Export metrics
 
@@ -54,6 +54,37 @@ metrics.write_parquet(output_dir / "metrics.parquet")
 Add `step_number` to select one logical step. This display-oriented reader rounds
 floats; choose `round_digits` for the precision you need. Load metric artifacts
 directly when you need their original payloads.
+
+## Export arrays
+
+Use `inspect_arrays` to export `ArrayArtifact` (and registered `ArrayArtifact`
+subclass) descriptors without reading binary Arrow payloads, then load
+individual artifacts to convert or materialize them:
+
+```python
+from artisan.storage import ArtifactStore
+from artisan.visualization import inspect_arrays
+
+arrays = inspect_arrays(delta_root, pipeline_run_id=run_id)
+arrays.write_parquet(output_dir / "arrays.parquet")
+
+store = ArtifactStore(delta_root)
+array_artifact = store.get_artifact(arrays["artifact_id"][0])
+table = array_artifact.to_polars()  # or .to_arrow(), .to_numpy(), .to_coo()
+arrow_path = array_artifact.materialize_to(str(output_dir))
+```
+
+Pass `step_number`, `step_run_id`, `array_name`, or `artifact_type` to filter
+the descriptor table. Use Parquet for the descriptor table to preserve list
+columns such as `shape` and `axis_types`. On a hydrated `ArrayArtifact`:
+
+- `.to_numpy()` returns a dense NumPy array (pass `masked=True` for a
+  `numpy.ma.MaskedArray` when null entries are present).
+- `.to_coo()` returns sparse `(indices, values)` NumPy arrays.
+- `.to_polars()` returns a Polars DataFrame preserving closed `pl.Enum`
+  categories, and `.to_arrow()` returns a `pyarrow.Table`.
+- `.materialize_to(str(output_dir))` writes a self-describing Arrow IPC file
+  with embedded `artisan.array` descriptor metadata.
 
 ## Assess recorded metrics without display rounding
 

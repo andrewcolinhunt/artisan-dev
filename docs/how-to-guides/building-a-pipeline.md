@@ -333,12 +333,15 @@ steps exactly like an operation result. Execution settings apply to the outer
 submission. See
 [composite submission](writing-composite-operations.md#forward-execution-overrides).
 
-### Select creator calls at submission
+### Select called operations at submission
 
-When a step calls creators selected for the run, pass the same
-`called_operations` mapping to the runner's `prepare()` and to `run()` or
-`submit()`. The calling step retains results through its declared outputs.
-See [Select calls through run configuration](writing-creator-operations.md#select-calls-through-run-configuration).
+When a step invokes configured creators or static `CompositeDefinition`s via
+`CalledOperation`, pass the same `called_operations` mapping to the runner's
+`prepare()` and to `run()` or `submit()`. Set `CalledOperation.runner_resources`
+when an isolated local or remote callee needs its own resource allocation
+(in-process callees share the parent worker and reject resource overrides). The
+calling step retains results through its declared outputs. See
+[Select calls through run configuration](writing-creator-operations.md#select-calls-through-run-configuration).
 
 ### Optional SLURM execution
 

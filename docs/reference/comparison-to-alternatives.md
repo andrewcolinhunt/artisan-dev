@@ -64,14 +64,16 @@ These are approximate correspondences, not interchangeable APIs. In Artisan,
 `OperationDefinition` and `CompositeDefinition` are not bound to
 `PipelineManager`: you can run creators and static composites directly in Python
 with `run_operation` or `Executor`, or use `CalledOperation` to run configured
-inner creator calls inside one parent step for bounded adaptive loops.
+inner creator or static `CompositeDefinition` calls (with optional
+`runner_resources` overrides for isolated or remote callees) inside one parent
+step for bounded adaptive loops.
 
 | Other framework concept | Artisan interface |
 | --- | --- |
 | Nextflow process, Snakemake rule, Airflow task, Prefect task | `OperationDefinition`, with declared input and output roles (callable directly in Python or in a pipeline) |
 | Nextflow workflow, Snakefile, Airflow DAG, Prefect flow | `PipelineManager`, which submits and records pipeline steps |
 | Dependency between tasks or rules | `OutputReference`, connecting a step's output role to a later input |
-| Reusable group of transformations | `CompositeDefinition` for static wiring (callable directly or as one step), or `CalledOperation` for configured inner calls in a bounded adaptive loop under one parent step's persistence and cache boundary |
+| Reusable group of transformations | `CompositeDefinition` for static wiring (callable directly or as one step), or `CalledOperation` for configured inner creator or static composite calls in a bounded adaptive loop under one parent step's persistence and cache boundary |
 | Produced file or task return value | An artifact with a type, content identity, and declared parents |
 
 An operation may produce many artifacts within one execution. It declares the

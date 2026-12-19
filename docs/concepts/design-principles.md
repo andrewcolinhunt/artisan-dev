@@ -46,9 +46,9 @@ As the analysis runs, Artisan records each operation’s inputs, settings, and
 outputs. The operation declares which inputs contributed to each individual
 result. A later step can follow those relationships from the scores back
 through the transformations to select the original samples. Months later, a
-colleague can query a read-only S3 store or an
+colleague can query an
 [exported publication store](../how-to-guides/exporting-publication-stores.md)
-with a different selection criterion, or open a stored archive for a later
+with a different selection criterion, or open a local store archive for a later
 non-concurrent run to evaluate an intermediate result without rerunning the
 original analysis. Only one pipeline controller may mutate a store at a time.
 See [Provenance System](provenance-system.md) and

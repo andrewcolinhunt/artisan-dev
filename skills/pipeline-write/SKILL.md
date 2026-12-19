@@ -144,6 +144,12 @@ ineligible operations still execute even when a cache policy permits reuse:
   results. Changing `(gpu_count, gpu_type)` or scientific software inputs
   invalidates it.
 
+Under `FailurePolicy.CONTINUE`, a closed unit infrastructure failure
+(`AssignmentInfrastructureError`) halts new pack dispatches and fails queued
+units, while letting already-active sibling packs drain and commit their
+accepted unit results for cache reuse on retry before failing the step
+(`StepStatus.FAILED`).
+
 Cancellation is a request: unresolved worker ownership must remain visible and
 must not be interpreted as accepted output or safe scratch removal.
 

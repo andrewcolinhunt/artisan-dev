@@ -129,7 +129,10 @@ transport failure may lack an Artisan code. A query error is not an empty
 successful result; reading a failed run successfully remains a successful read.
 
 Persisted failure does not prove workload closure. A failed step can have no
-failed-execution rows and unknown cancellation. A rejected cancellation can
+failed-execution rows and unknown cancellation. A `FAILED` step under
+`FailurePolicy.CONTINUE` after an isolated unit infrastructure error exposes no
+downstream outputs, yet may still have committed accepted sibling unit results
+that remain reusable on retry. A rejected cancellation can
 coincide with a natural result. If the interface omits `cancellation_status`,
 state that limit. Failed status, unavailable assessment, empty logs, a timeout
 or a disconnected client do not prove work stopped or that retrying against

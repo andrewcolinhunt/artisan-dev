@@ -94,7 +94,7 @@ pipeline.run(
 | **Purpose** | Heavy computation, file I/O | Route, filter, merge, or ingest artifacts |
 | **Execution** | Three phases (`preprocess` / `execute_function` / `postprocess`) | Single `execute_curator` method |
 | **Resources** | Lifecycle scratch and declared input materialization | Scratch for one invocation and a fixed store view |
-| **Dispatch** | Selected local runner or external provider | Selected local runner or external provider |
+| **Dispatch** | Any `AssignmentRunner` (local, Modal, or external provider) | Any `CuratorRunner` (local or external provider; `ModalRunner` implements `AssignmentRunner` only and rejects curators) |
 | **Returns** | `ArtifactResult` containing any new artifacts | `ArtifactResult`, `ArtifactStreamResult`, or `PassthroughResult` |
 
 ---
@@ -598,9 +598,11 @@ and artifact identity in `metadata.imported_from`. The execution's
 `ingest_source` metadata records which source attempts contributed.
 
 External file content is verified and copied into destination-owned storage.
-`source_storage` and `source_files_root` configure the source reads; cloud sources
-require an explicit files root. Once the destination accepts the import, its
-artifacts no longer depend on the source files remaining available.
+`source_storage` and `source_files_root` configure local source reads
+(`IngestPipelineStep` requires local storage and rejects remote store URIs;
+omit `source_files_root` to use the source's sibling `files` directory). Once
+the destination accepts the import, its artifacts no longer depend on the
+source files remaining available.
 
 Import preserves artifact content and does not rewrite embedded references.
 For example, a config containing `{"$artifact": X}` still requires the exact

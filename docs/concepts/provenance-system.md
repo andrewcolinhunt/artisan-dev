@@ -256,8 +256,8 @@ display label is not the identity of the original occurrences.
 ### How multi-input pairing works
 
 Operations declare how inputs across roles should be
-[paired](operations-model.md#pairing-strategies) via a `group_by` class
-variable. The orchestrator pairs inputs before dispatch. Its group identifiers
+[paired](operations-model.md#pairing-strategies) via the `group_by` field. The
+orchestrator pairs inputs before dispatch. Its group identifiers
 serve batching and cache identity; artifact edge groups are calculated separately
 from the operation’s declared parent sets. For example, `S+A -> P` and `S+B -> P`
 retain distinct derivations even when P has the same semantic artifact ID.

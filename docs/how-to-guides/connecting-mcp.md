@@ -7,7 +7,7 @@ runs Python or shell commands in the Artisan environment, it can use the same
 
 With stdio, your MCP client starts an Artisan server process and communicates
 through its stdin and stdout. Each client needs its own configuration selecting
-the store, installed application modules, and credentials.
+the store and installed application modules.
 
 ## Prerequisites
 
@@ -95,8 +95,8 @@ configuration. Discovery reports import failures; store-reading calls fail until
 the configured application definitions load successfully.
 
 Store-reading tools support a local Delta root with the default sibling `files`
-directory. Use the [inspection CLI or Python API](inspecting-evidence.md#read-a-remote-store-or-a-custom-files-root)
-for a remote store or a custom managed files root.
+directory. Use the [inspection CLI or Python API](inspecting-evidence.md#read-a-store-with-a-custom-files-root)
+for a local store with a custom managed files root.
 
 ---
 

@@ -107,12 +107,14 @@ both preparation and submission.
 
 If a creator uses [configuration-selected calls](writing-creator-operations.md#select-calls-through-run-configuration),
 also pass the same `called_operations` mapping to `prepare()` and submission.
-The local runner supports these calls with the native Pixi backend. Modal
-supports both in-process callbacks within the prepared worker environment and
-isolated foreign-environment callbacks routed to deployed `CallbackWorker` apps
-(configured via `callback_app_names` for foreign-tool callees or the derived
-`<app_name>-cb-<key>` default, with at most one distinct foreign tool
-environment on the parent and at most one per isolated callback entry).
+The parent worker routes worker-compatible callees in-process and routes
+foreign-environment callees over parent-worker callback IPC — to isolated local
+child workers on `LocalRunner` (native Pixi backend) or to deployed
+`CallbackWorker` apps on `ModalRunner` (configured via `callback_app_names` for
+foreign-tool callees or the derived `<app_name>-cb-<key>` default, with at most
+one distinct foreign tool environment on the parent and at most one per isolated
+callback entry). Set `CalledOperation.runner_resources` to override placement
+resources on isolated local or remote callees (rejected for in-process callees).
 
 For native Pixi preparation, set `PIXI_OFFLINE=true` to use packages already
 available in the local cache. Preparation fails if required packages are
