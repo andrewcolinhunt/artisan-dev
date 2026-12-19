@@ -18,7 +18,7 @@ defines the commands.
 | Task | Purpose and resource needs |
 |------|----------------------------|
 | `install-hooks` | Install this repository's Git hooks |
-| `test` | Run unit, integration, and local tutorials together in one worker pool; requires local Docker |
+| `test` | Run unit, integration (including `large_deposit` RSS qualification on Linux), and local tutorials together in one worker pool; requires local Docker |
 | `test-unit` | Unit tests with automatic workers capped at 16; no external services |
 | `test-integration` | End-to-end local pipelines and container checks (excludes `large_deposit`); requires local Docker |
 | `test-large-deposit` | Over-1-GiB deposit RSS qualification on Linux; requires local Docker |
@@ -28,14 +28,16 @@ defines the commands.
 | `test-notebook-modal` | Optional Modal tutorial; requires a locked worker project and Modal credentials |
 | `test-seq` | Sequential tests for debugging; requires local Docker, excludes notebooks and Modal |
 | `test-modal` | Optional live Modal tests; needs cloud credentials and each test's prerequisites |
+| `test-modal-seq` | Sequential variant of `test-modal` for debugging live Modal tests |
 | `fmt` | Format and lint the codebase |
 | `build-dist` | Build distribution packages |
 | `check-dist` | Validate distribution packages |
 | `upload-testpypi` | Publish built distributions to Test PyPI |
 | `upload-pypi` | Publish built distributions to PyPI |
 
-The `test` task runs all three local suites together in one worker pool. It keeps
-each notebook's cells together and schedules Python tests individually. Notebook
+The `test` task runs the local unit, integration (including `large_deposit` on
+Linux), and tutorial suites together in one worker pool. It keeps each
+notebook's cells together and schedules Python tests individually. Notebook
 kernels use the active Pixi environment. The individual suite tasks remain
 available for focused checks.
 

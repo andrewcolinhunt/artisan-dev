@@ -192,6 +192,16 @@ composite is the submitted boundary. If another composite calls it with
 `ctx.call`, its outer resource, batching, and grouping defaults are not reapplied;
 the nested composition expands within the parent's boundary.
 
+For root input partitioning on a `CompositeDefinition`:
+
+- Set `independent_input_streams = True` when unequal-length root input roles
+  should run together as one stream. This cannot be combined with `group_by` or
+  scientific batching overrides (`artifacts_per_unit`, `max_artifacts_per_unit`).
+- Set `shared_input_roles = ("reference",)` for required singleton input roles
+  that attach once to every root partition and are excluded from pairing.
+  Callers supply one occurrence (or a single-artifact fixed default), just as
+  for [shared creator inputs](writing-creator-operations.md#share-one-selected-input-across-batches).
+
 ## Forward execution overrides
 
 Choose placement, resources, batching, caching, and failure policy on the outer
@@ -231,6 +241,14 @@ CROSS_PRODUCT; NAME and LINEAGE grouping require pipeline-level selection and
 cannot run inside a composite. Store-bound curators such as `Filter` and `Merge`
 stay top-level pipeline steps;
 they cannot query uncommitted children inside a scientific composite.
+
+A static `CompositeDefinition` can also serve as a `CalledOperation` target for
+a creator's configured `run_operation` calls: bind all required composite
+parameters in `CalledOperation.params` so `compose()` compiles statically at
+capture time (per-request `params` are rejected). Nested callbacks
+(`calls_operations = True` or `called_operations` inside a composite callback)
+are forbidden. See
+[Select calls through run configuration](writing-creator-operations.md#select-calls-through-run-configuration).
 
 See [Composites and Composition](../concepts/composites-and-composition.md) for
 the boundaries and [Prepare Execute Environments](execute-environments.md) for

@@ -65,9 +65,9 @@ Inside a Pixi shell, commands run directly without the `pixi run` prefix:
 
 ```bash
 $ pixi shell -e dev
-(artisan-dev) $ pytest tests/artisan/storage/
-(artisan-dev) $ ruff check src/
-(artisan-dev) $ exit                # Return to your regular shell
+(dexterity-artisan:dev) $ pytest tests/artisan/storage/
+(dexterity-artisan:dev) $ ruff check src/
+(dexterity-artisan:dev) $ exit      # Return to your regular shell
 ```
 
 Each terminal can use a different environment.

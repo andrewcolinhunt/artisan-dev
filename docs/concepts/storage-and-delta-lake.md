@@ -59,7 +59,8 @@ The store separates artifact content, provenance, and orchestration history:
 delta_root/
 ├── _artisan/
 │   ├── store.json          Store format and version manifest
-│   ├── ...                Immutable admissions, seals, and commit plans
+│   ├── diagnostics/        Per-delivery diagnostics (<assignment_id>/<attempt>/<generation>/<delivery_id>/execution.json)
+│   ├── ...                 Immutable admissions, seals, and commit plans
 │   └── worker_logs/        Provider logs keyed by execution run ID
 ├── artifacts/              Content and metadata for every artifact
 │   ├── index/              Type and origin lookup (artifact_id → type)
@@ -206,9 +207,13 @@ types and content and verifies external bytes against the recorded identity.
 
 ## NFS consistency
 
-Shared filesystems can delay visibility between a worker and the orchestrator.
-Publishing a seal must follow completed payload writes. Providers must make the
-configured staging backend available to both worker and controller. A visible
+Creator workers are store-blind: they never write directly to Delta tables.
+Shared-filesystem providers (such as Slurm on NFS) stage into a shared local
+`staging_root`, where delayed visibility requires publishing the seal only
+after payload writes complete. Remote providers without a shared filesystem
+transfer deliveries explicitly: `ModalRunner` transfers admitted inputs and
+sealed deliveries over an ephemeral Modal v2 volume and downloads each sealed
+delivery into controller-local `staging_root` before acceptance. A visible
 directory or successful scheduler exit does not establish complete transfer:
 inventory and commit-plan verification check the actual bytes before acceptance.
 
@@ -223,8 +228,8 @@ destination files sequentially and adds all files for one table effect in one
 Delta transaction. Recovery and explicit repair use the same bounded readers.
 A small deposit therefore does not load the whole historical content table.
 
-The orchestrator needs writable local temporary storage even when the Delta and
-staging roots use S3. Allow space for captured staging, canonical comparison
+The orchestrator needs writable local temporary storage alongside the local
+Delta and staging roots. Allow space for captured staging, canonical comparison
 data, and a destination file being written. Binary content expands when written
 to the canonical comparison spool, so scratch can exceed the compressed staging
 size substantially. Exhausting scratch fails the operation and retains durable

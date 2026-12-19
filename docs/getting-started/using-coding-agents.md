@@ -97,10 +97,12 @@ pixi run artisan guide show pipeline-operate --topic evidence-exports
 Add `--json` to receive the guide text and its metadata as one JSON object.
 For the lockfile policy used by CI and agents, see
 [Reviewing lockfile changes](using-pixi.md#reviewing-lockfile-changes).
-These guide and schema commands need no store access. See
+These guide and schema commands need no store access. Pass repeatable
+`--load-module` flags when discovering or inspecting an application's custom
+operations or artifact types. See
 [Inspecting Evidence](../how-to-guides/inspecting-evidence.md) to query a store,
 or [Exporting Evidence](../how-to-guides/exporting-evidence.md) to save a
-complete assessment or comparison.
+complete assessment or comparison with `artisan evidence export`.
 
 If an older package lacks guide commands, the skill's portable references
 provide a fallback. Check their proposed calls against that installation's
@@ -123,8 +125,9 @@ jobs.
 ## What you can do
 
 Ask the agent to inspect available operations, composites, and tests before
-writing new code. Reuse operations that fit the analysis; add or change an
-integration when needed. See
+writing new code, passing `--load-module` for trusted application modules.
+Reuse operations that fit the analysis; add or change an integration when
+needed. See
 [operation discovery](../how-to-guides/inspecting-evidence.md#find-the-installed-contract)
 for inspecting registered operations.
 

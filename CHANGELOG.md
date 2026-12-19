@@ -10,9 +10,32 @@ User-facing changes are recorded here using
 - Call a creator or composite in the current process with `run_operation`.
   Use `Executor` for a scoped scratch directory across calls. See
   [direct operation calls](docs/how-to-guides/writing-creator-operations.md#call-operation-directly).
-- Select creator calls at preparation and submission with `CalledOperation`.
-  The containing step captures the selection and publishes its own outputs. See
+- Select creator or static `CompositeDefinition` calls at preparation and
+  submission with `CalledOperation`, including optional `runner_resources`
+  overrides for isolated or remote callees. The containing step captures the
+  selection and publishes its own outputs. See
   [configured calls](docs/how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration).
+- Invoke declared called operations from command tools and foreign environments
+  over parent-worker Unix-socket callback IPC (`ARTISAN_CALLBACK_*`), backed by
+  supervised isolated local child workers (`_isolated_callback_worker`) and
+  remote Modal `CallbackWorker` deployments, with depth-1 callback nesting
+  enforced.
+- Core `ArrayArtifact`, `ArrayAxis`, `resolve_array_references`, and
+  `inspect_arrays()` for typed dense and sparse array outputs and local
+  reference resolution.
+- Application operation discovery via `__artisan_operations__` and unified
+  repeatable `--load-module` flags (merged with `ARTISAN_LOAD_MODULES`) across
+  `artisan op`, `artisan inspect`, and `artisan-mcp`.
+- `CompositeDefinition.independent_input_streams` and `shared_input_roles` for
+  matching creator input stream policies on composites.
+- Canonical Modal GPU type validation (`CANONICAL_MODAL_GPU_TYPES`) failing fast
+  before remote work on non-canonical aliases, auto-upgrade specifiers, or
+  unknown SKUs, plus separated `GPUCompatibilityProfile`, `ObservedGPUHost`,
+  and `ExecutionResourcesObservation` telemetry.
+- `ModalRunner.environment_name` and `ModalVolumeBinding.environment_name` for
+  targeting explicit Modal environments.
+- `test-large-deposit`, `test-modal`, and `test-modal-seq` Pixi tasks, plus the
+  `scripts/check_repo_hygiene.py` pre-commit hook.
 - Cancel one dispatched creator unit by its exact attempt with
   `PipelineManager.cancel_unit()`. Other units can finish and publish their
   results. See [targeted cancellation](docs/concepts/execution-flow.md#cancel-one-dispatched-unit).
@@ -102,10 +125,31 @@ User-facing changes are recorded here using
   exposes no converted prefix. Each individual CSV must still fit in memory.
   Custom ingesters should advance their operation versions when adopting the
   stream contract; the built-in CSV ingester now uses version 2.
+- **Breaking: local-only pipeline storage and store-blind creator workers.**
+  Pipeline stores require local filesystems (`require_local_storage()`). Creator
+  workers no longer read or write the pipeline store directly, and Modal
+  replaces multi-unit worker packs with single-unit ephemeral v2 volume
+  transport (`unit_owner.py`).
+- Pre-deployed Modal `Cls` workers (`AssignmentWorker`, `CallbackWorker`) with
+  fixed `app_name`, deterministic three-layer container images, and call-time
+  resource and volume binding via `Cls.with_options()`.
+- Sliced Pixi environment hashing and resource-decoupled
+  `ModalSoftware.software_digest`: changing CPU, memory, timeout, volumes, or
+  app name preserves cache hits, and mandatory resolve-time GPU probes are
+  retired in favor of observed execution resources
+  (`ExecutionResourcesObservation`).
+- Unselected local wheels in multi-environment Pixi manifests are materialized
+  as 0-byte `.whl` placeholders in `EnvironmentSource`.
+- Incremental storage commit proofs, version-keyed Delta snapshot caching,
+  static native Pixi environment activation capture, and reduced package
+  discovery and worker bootstrap scans.
+- Unversioned prepared-environment cache directories (`native`, `oci`, `sif`,
+  `modal/images`, `/opt/artisan/environments`) and `projection_version` reset
+  to `"1"` after removing pre-release version counters and compatibility shims.
 - Delta deposits, verification, and recovery process payloads in bounded batches
   using private local scratch files. Historical content is read only for relevant
   keys; all files for one table effect still enter Delta in one transaction.
-  The orchestrator needs local scratch space, including when storage uses S3.
+  The orchestrator needs local scratch space.
   PyArrow 26 and delta-rs 1.4 are the minimum supported versions for this path.
 
 ### Fixed
@@ -113,9 +157,18 @@ User-facing changes are recorded here using
 - A curator that fails before it can record its execution returns its setup
   error to the caller. A curator that reports a staged execution still has
   its stored result verified.
-- If the final Modal response is lost, a unit handle can still return its
-  verified, published reply within the cleanup deadline. The pack continues
-  to report unknown worker ownership.
+- Modal preemption and transport resilience: transient `FunctionCall.get()`
+  poll errors retry with bounded exponential backoff (`_polling.py`), warm
+  containers handle `InputCancellation` cleanup with forced-cancel escalation
+  and `UNKNOWN` ownership reporting when cleanup is unconfirmed, callback output
+  uploads over the single-unit ephemeral transfer volume (`unit_owner.py`) are
+  preemption-safe, and `AssignmentInfrastructureError` is isolated under
+  `FailurePolicy.CONTINUE` so healthy active siblings drain and commit while
+  the step still reports `FAILED`.
+- Capture command `stderr` and `stdout` chronologically in `tool_output.log`.
+- Inherit parent `ContextVars` in the `CallbackServer` worker thread so remote
+  callback dispatchers see worker-bound scopes.
+- Handle null origin steps when sorting nodes in micro provenance graphs.
 - Filesystem errors during creator staging cleanup after a verified commit log
   a warning. The accepted result remains available.
 - Publication export rejects invalid redaction input before reading source run
@@ -138,6 +191,11 @@ User-facing changes are recorded here using
 
 ### Removed
 
+- **Breaking: removed S3 and object-store pipeline storage support**, including
+  the `s3` and `gcs` package extras, `s3fs` and `botocore` dependencies, and
+  S3/MinIO test suites and documentation.
+- Removed pre-release version counters, compatibility shims, and versioned
+  prepared-environment cache directories.
 - Removed the `ArtifactStore` methods `prepare_artifact_index_entry`,
   `prepare_artifact_location_entry`, and `validate_staged_artifacts`.
   The staging and acceptance paths construct and validate these records.
@@ -171,22 +229,20 @@ For the current upgrade path, see the unreleased changes above and the
   before starting it and verifies its removal.
   Unproven cleanup remains `unknown`; unrelated or deliberately detached
   processes are outside the guarantee.
-- Structured command evidence for local and endpoint executions, including actual
+- Structured command evidence for command executions, including actual
   wrapped argument lists, execution order, outcomes, redaction, and subprocess
   launch timing. Commands can be inspected without parsing tool output.
 - Single-execution debug replay with fresh attempt identities, verbose output,
   preserved diagnostics, and explicit limits when reconstruction is unavailable.
 - Per-step and composite `cache_policy` overrides with documented inheritance.
 - `PerArtifact` preprocessing results for independent execute calls within a
-  worker batch, including batched tool-endpoint dispatch.
+  worker batch.
 - `GroupByStrategy.NAME` for exact-stem input pairing and per-step `group_by`
   overrides.
 - `DeclareLineage` for explicitly recording relationships between existing
   artifacts.
-- Operation-as-tool endpoints, including `execute_as_tool=True` for portable
-  Python execution through the command interface.
-- `StorageConfig` and filesystem-backed I/O for local and object-store roots,
-  with separate filesystem and Delta client options.
+- `StorageConfig` for local filesystem store roots and explicit Delta client
+  options.
 - Run-scoped through-N ingestion and an artifact-writing skill.
 - Optional read-only `artisan-mcp` server for operation discovery, run status,
   artifact queries, provenance, and failure diagnosis. Includes setup guidance
@@ -211,8 +267,8 @@ For the current upgrade path, see the unreleased changes above and the
 - Explicit repair reports and recovery of interrupted logical commits and
   unplanned finished executions, with optional staging preservation.
 - Exact execution-linked provider-log inspection through `inspect_worker_log()`.
-- Required S3 qualification, native Linux/macOS command tests, Docker
-  cancellation checks, and an isolated live Modal qualification procedure.
+- Native Linux/macOS command tests, Docker cancellation checks, and an isolated
+  live Modal qualification procedure.
 
 ### Changed
 
@@ -224,25 +280,13 @@ For the current upgrade path, see the unreleased changes above and the
   use bounded pages and opaque cursors tied to the query and projected evidence;
   step results are flat artifact-reference pages. Metadata requires explicit
   selection. Clients must restart changed views and handle error results rather
-  than treating error envelopes as successful data. Responses now use
-  `projection_version="2"`; continuations use `follow_up.capability` instead of
-  `follow_up.tool`. Update consumers and restart queries after upgrading;
-  version-1 cursors are rejected. Handled Artisan query failures retain
-  structured details, while requests rejected by MCP schema validation can
-  return text-only protocol errors. See
+  than treating error envelopes as successful data. Continuations use
+  `follow_up.capability` instead of `follow_up.tool`. Handled Artisan query
+  failures retain structured details, while requests rejected by MCP schema
+  validation can return text-only protocol errors. See
   [MCP migration and limits](docs/how-to-guides/connecting-mcp.md).
 - Require FastMCP 3.4.0 or newer. Blocking inspection runs in workers so other
   requests remain responsive; disconnecting a client does not cancel a pipeline.
-- **Breaking: Modal deployment compatibility.** Incompatible infrastructure
-  overrides fail before either step-level or execution-level cache reuse.
-  Endpoint submission checks the deployed command contract and rejects missing,
-  stale, or unverifiable apps. Cached results do not require a live deployment
-  lookup. Running a pipeline never creates a Modal app; deploy it separately.
-- **Breaking: composite execution.** Composites expand into ordinary pipeline
-  steps through `CompositeContext` and return `CompositeResult`. Collapsed
-  execution and its separate contexts and result types are removed. Construct
-  results with `CompositeResult(output_map, child_futures=None)`; the unused
-  `output_types` argument is removed.
 - **Breaking: post-step operations.** The `post_step` argument and
   `PostStepFuture` are removed. Submit the follow-up curator as an explicit step
   wired to the preceding outputs.
@@ -258,8 +302,8 @@ For the current upgrade path, see the unreleased changes above and the
   only declared parents. Downstream operations must migrate with this release;
   no compatibility interfaces remain.
 - Require Polars 1.30.0 or newer for execution-seal Parquet metadata.
-- Package metadata declares runtime dependencies and separate `s3`, `gcs`,
-  `modal`, and `mcp` extras.
+- Package metadata declares runtime dependencies and optional `modal` and `mcp`
+  extras.
 - Ordinary reads use completion records for visibility and retain artifact checks
   on access. Historical effect verification is an explicit read-only store repair
   inspection; startup recovery validates only the work it must recover or clean.
@@ -272,15 +316,14 @@ For the current upgrade path, see the unreleased changes above and the
   directly into `IngestFiles` consumers. FileRef materialization now writes
   `directory/artifact_id/basename(path)` to prevent same-name collisions;
   callers must use the returned path. Unfinalized drafts cannot be materialized.
-- **Breaking: store format 7.** The release uses typed artifact identity,
-  independent artifact locations, current-run cache-reuse relations,
+- **Breaking: store schema and identity overhaul.** Stores use typed artifact
+  identity, independent artifact locations, current-run cache-reuse relations,
   completion-gated logical commits, inventoried immutable execution seals,
   batched recovery commits, canonical command/replay evidence, and exclusively
   operation-declared artifact lineage. Complete files share `artifacts/file_refs`;
   the former `artifacts/large_files` table is no longer registered.
   Existing stores must use a new Delta root; there is no migration or
-  compatibility reader. Artifact identity is version 1 and cache identity is
-  version 2.
+  compatibility reader.
 - **Breaking: public imports and operation parameters.** Use the documented
   package facades; the root package no longer re-exports implementation types.
   Operations declare a nested `Params` model and its `params` field. Flat
@@ -293,8 +336,7 @@ For the current upgrade path, see the unreleased changes above and the
   `Runner`; the pipeline default is `default_step_runner`. Replace `execution`
   and `ExecutionConfig` with `batch_strategy` and `BatchStrategy`. Replace
   `resources` and `ResourceConfig` with `runner_resources` and `RunnerResources`
-  for worker placement; use `compute_resources` and `ComputeResources` for the
-  execute phase.
+  for worker placement.
 - **Breaking: per-artifact preparation.** Wrap values in `PerArtifact(...)`
   when each input needs its own execute call. Plain lists are shared values,
   not a request for per-artifact slicing.
@@ -308,8 +350,9 @@ For the current upgrade path, see the unreleased changes above and the
   and attach worker logs there. Resuming an external-runner pipeline requires
   its configured provider instance.
 - **Breaking: compute ownership.** The unused pipeline-wide
-  `default_compute_provider` setting is removed. Operations declare compute
-  configuration and steps/composites can override it explicitly.
+  `default_compute_provider` setting is removed. Operations declare
+  `environment` and `runner_resources`, and steps can override runner resources
+  explicitly.
 - **Breaking: ingest selection.** `IngestPipelineStep` requires a source run and
   selects that run's accepted outputs. Through-N mode unions outputs through
   the inclusive boundary. Ingest reads the source again on every invocation;
@@ -335,8 +378,6 @@ For the current upgrade path, see the unreleased changes above and the
   This does not inspect arbitrary artifact content, raw command-output files,
   or provider logs, and it does not rewrite historical stores.
   Use a fresh Delta root to keep old sensitive rows out of new run history.
-- Endpoint data policies enforce URI, credential, archive, and output-sink trust
-  boundaries. Discovered Modal credentials are never forwarded to custom URLs.
 - Worker identity is resolved once into an immutable worker runtime.
 - Setup, contributor hooks, and notebook-kernel registration are explicit tasks.
 - Authoring skills use noun-first names: `operation-write`, `composite-write`,
@@ -369,7 +410,7 @@ For the current upgrade path, see the unreleased changes above and the
 - Cancellation arriving as native cleanup completes preserves confirmed closure
   instead of reporting a failed step when the supervisor has already exited.
 - Public replay configuration no longer overwrites secrets supplied for the new
-  attempt, and deployment checks preserve secret precedence.
+  attempt.
 - Strict store validation accepts registered artifact schemas containing
   `Float32` and nested `List` columns, matching their existing Delta representation.
 - Recovery batches finished executions from each source step through the ordinary
@@ -394,12 +435,8 @@ For the current upgrade path, see the unreleased changes above and the
   retaining their first committed origin.
 - Loaded artifact payloads count as hydrated without optional origin metadata;
   decoded values cannot mutate finalized content under an existing identity.
-- Nested composite waits include descendants and share one timeout across all
-  owned steps. Filters preserve each criterion's selected metric source.
-- Endpoint output-delivery errors distinguish unavailable dependencies and
-  unsupported signing from transient transfer failures.
-- External artifact I/O supports local and object-store backends consistently;
-  staged artifact effects deduplicate by their natural identities.
+- Filters preserve each criterion's selected metric source.
+- Staged artifact effects deduplicate by their natural identities.
 - Optional dependencies load lazily, MCP surfaces are bounded, and packaged
   examples and documentation reflect the current release contracts.
 

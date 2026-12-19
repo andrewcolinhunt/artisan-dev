@@ -66,8 +66,9 @@ pixi run -e dev install-hooks
 ```
 
 Run `setup` in each environment you use to render graphs. The hook suite
-(ruff, mypy, codespell, blacken-docs, and supporting checkers) runs on every
-commit; the same suite is enforced in CI. Customize via `.pre-commit-config.yaml`.
+(ruff, mypy, codespell, blacken-docs, `check-repo-hygiene`, and supporting
+checkers) runs on every commit; the same suite is enforced in CI. Customize via
+`.pre-commit-config.yaml`.
 :::
 
 :::{dropdown} What is Pixi?
@@ -153,7 +154,7 @@ Incompatible or unlabeled roots are rejected without modifying files; do not edi
 [the store format contract](../concepts/storage-and-delta-lake.md#the-store-format-is-explicit).
 
 Update downstream operations, pipelines, runner providers, and inspection
-clients using the [breaking changes in the changelog](../../CHANGELOG.md).
+clients using the [breaking changes in the changelog](https://github.com/dexterity-systems/artisan/blob/main/CHANGELOG.md).
 The [public API index](../reference/python-api.md) links to supported imports and
 current examples; removed APIs have no compatibility aliases.
 

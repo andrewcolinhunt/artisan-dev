@@ -7,27 +7,31 @@ signature and docstring for arguments, defaults, return values, and exceptions.
 
 | Task | Public package | Start with |
 | --- | --- | --- |
-| Run a pipeline or inspect its run history | `artisan.orchestration` | `PipelineManager`, `PipelineConfig`, `StepResult`, `list_runs` |
-| Reuse a saved step in the same store | `artisan.orchestration` | `PipelineManager.get_step`, `StepResult.output`, `StepFuture.output` |
+| Run a pipeline, inspect status, or list runs | `artisan.orchestration` | `PipelineManager`, `PipelineConfig`, `StepFuture`, `StepResult`, `StepStatus`, `StepDisposition`, `CancellationStatus`, `list_runs` |
+| Reuse a saved step in the same store | `artisan.orchestration` | `PipelineManager.get_step`, `OutputReference`, `StepResult.output`, `StepFuture.output` |
 | Cancel a pipeline or a dispatched unit | `artisan.orchestration` | `StepFuture.dispatched_attempts`, `PipelineManager.cancel_unit`, `PipelineManager.cancel` |
-| Declare artifact parents | `artisan.schemas` | `ArtifactResult.add_artifact`, `LineageMapping`, `OutputSpec` |
+| Replay a single failed or completed execution | `artisan.orchestration` | `replay_execution`, `ReplayResult` |
+| Declare artifact parents and results | `artisan.schemas` | `ArtifactResult`, `ArtifactResult.add_artifact`, `ArtifactStreamResult`, `PassthroughResult`, `LineageMapping`, `OutputSpec` |
 | Match filenames inside an operation | `artisan.operations.lineage` | `match_outputs_to_inputs_by_stem` |
 | Define an operation | `artisan.operations.base` | `OperationDefinition`, `PerArtifact` |
-| Configure operations and define artifacts | `artisan.schemas` | `BatchStrategy`, `InputSpec`, `Artifact`, `ArtifactTypeDef`, `ArrayArtifact`, `ArrayAxis` |
+| Configure operations, policies, and storage | `artisan.schemas` | `BatchStrategy`, `RunnerResources`, `ToolSpec`, `StorageConfig`, `CachePolicy`, `FailurePolicy`, `GroupByStrategy`, `InputSpec` |
+| Define and validate built-in or custom artifacts | `artisan.schemas` | `Artifact`, `ArtifactTypeDef`, `ArtifactTypes`, `CSVArtifact`, `MetricArtifact`, `ExecutionConfigArtifact`, `AppendableArtifact`, `ArrayArtifact`, `ArrayAxis`, `resolve_array_references` |
 | Declare worker or command software | `artisan.schemas` | `Environment.from_pixi` |
 | Prepare and place local work | `artisan.orchestration.runners` | `LocalRunner`, `DockerRuntime`, `ApptainerRuntime` |
 | Invoke creators and composites inside an existing process | `artisan.execution` | `run_operation`, `Executor` |
-| Select creator calls at preparation and submission | `artisan.execution` | `CalledOperation`, `run_operation(selection_key=...)` |
+| Select creator or static composite calls at preparation and submission (with optional `runner_resources`) | `artisan.execution` | `CalledOperation`, `run_operation(selection_key=...)` |
 | Retain generated external files | `artisan.schemas` | `ExecuteInput`, `PostprocessInput`, `FileRefArtifact` |
-| Prepare and verify an existing external file installation | `artisan.storage.external_access` | `prepare_external_files`, `expected_receipt_digest`, `verify_prepared_external_files` |
-| Load trusted application definitions | `artisan.orchestration`, `artisan.registry` | `PipelineManager.create(application_modules=...)`, `bootstrap_applications` |
-| Resolve typed configuration dependencies | `artisan.schemas` | `InputSpec.resolve_references`, `PreprocessInput.referenced_artifacts`, `ArtifactResult.referenced_artifacts` |
+| Reference external file installations in place | `artisan.schemas.external_artifacts`, `artisan.storage.external_access` | `ExternalFilesArtifact`, `ModelWeightsArtifact`, `ExternalFilesDescriptor`, `ExternalFile`, `prepare_external_files`, `expected_receipt_digest`, `verify_prepared_external_files` |
+| Load and discover registered application operations | `artisan.orchestration`, `artisan.registry` | `PipelineManager.create(application_modules=...)`, `bootstrap_applications`, `discover`, `list_operations`, `describe`, `capabilities` |
+| Resolve typed configuration dependencies | `artisan.schemas` | `InputSpec.resolve_references`, `PreprocessInput.referenced_artifacts`, `PostprocessInput.referenced_artifacts`, `ArtifactResult.referenced_artifacts` |
 | Run a command inside an operation | `artisan.utils` | `run_command`, `format_args` |
 | Reuse built-in operations | `artisan.operations.curator`, `artisan.operations.examples` | `Filter`, `Merge`, `DataGenerator` |
 | Compose operations | `artisan.composites` | `CompositeDefinition`, `CompositeContext`, `CompositeCall`, `CompositeRef` |
 | Read stored artifacts and export inspection copies | `artisan.storage` | `ArtifactStore`, `PublicationExport`, `export_publication` |
-| Inspect results, failures, and timing | `artisan.visualization` | `inspect_pipeline`, `inspect_arrays`, `inspect_csv`, `inspect_failures`, `PipelineTimings` |
+| Inspect results, commands, logs, failures, and timing | `artisan.visualization` | `inspect_pipeline`, `inspect_step`, `inspect_metrics`, `inspect_arrays`, `inspect_csv`, `inspect_commands`, `inspect_failures`, `inspect_worker_log`, `PipelineTimings` |
+| Build and render provenance graphs | `artisan.visualization` | `build_macro_graph`, `render_macro_graph`, `build_micro_graph`, `render_micro_graph`, `render_micro_graph_steps`, `display_provenance_stepper` |
 | Discover and query bounded evidence | `artisan.inspection` | `list_inspections`, `describe_inspection`, `inspect_evidence` |
+| Expose read-only inspection over MCP | `artisan_mcp` | `build_mcp_app` |
 | Read installed operating guidance | `artisan.inspection` | `list_operating_guides`, `read_operating_guide` |
 | Save and reload complete reports | `artisan.inspection` | `export_evidence`, `load_evidence_export` |
 | Assess recorded metrics or compare selected attempts | `artisan.visualization` | `OutcomeSelection`, `AssessmentSpec`, `assess_outcomes`, `ComparisonSpec`, `compare_runs` |
@@ -49,15 +53,14 @@ not prove cleanup: require `handle.worker_owner.ownership_state()` to be
 verify its single SDK call ID, SDK call graph, and exact `ModalSoftware` identity;
 the snapshot alone does not establish those matches.
 
-## Migrating pipeline access
+## PipelineManager access conventions
 
-Construct a manager with `PipelineManager.create()` or `resume()`. Direct
-construction with a tracker, committer or dispatch object has been removed.
-Use a step’s future or result to inspect its status, `get_step()` to look up a
-saved result, and `ArtifactStore` or the inspection API to read stored data.
-The manager no longer provides `executions`, `tracker`, `committer`, or
-`dispatch` attributes. To cancel a dispatched unit, obtain its identity from
-the submitting future and pass it to that manager’s `cancel_unit()`.
+Construct a manager with `PipelineManager.create()` or `PipelineManager.resume()`.
+Use a step's `StepFuture` or `StepResult` to inspect its status, `get_step()` to
+look up a saved result in the same run, and `ArtifactStore`,
+`artisan.visualization`, or `artisan.inspection` to read stored data. To cancel
+a dispatched creator unit, read its attempt identity from
+`future.dispatched_attempts()` and pass it to that manager's `cancel_unit()`.
 
 ## Inspect the installed version
 

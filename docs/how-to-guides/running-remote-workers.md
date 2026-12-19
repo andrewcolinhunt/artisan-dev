@@ -47,8 +47,9 @@ operation whose portable defaults request GPUs without a Modal `gpu_type`, pass
 minimal valid CPU resources (for example
 `RunnerResources(cpus=1, memory_gb=2, gpus=0, extra={})`) or a valid canonical
 `gpu_type`. Preparation is separate from pipeline execution. Custom
-`base_image` overrides must provide `git` if any locked worker or tool
-environment contains `git+` PyPI dependencies.
+`base_image` overrides must pin an immutable `@sha256:...` registry digest and
+provide `git` if any locked worker or tool environment contains `git+` PyPI
+dependencies.
 
 For [configuration-selected calls](writing-creator-operations.md#select-calls-through-run-configuration)
 on Modal, pass the same `called_operations` mapping to preparation and
@@ -58,10 +59,12 @@ in-process key raises `ValueError`). Isolated foreign-environment callbacks
 route to a deployed `CallbackWorker` app in the same `environment_name`,
 selected through `callback_app_names` (for foreign-tool callees only) or the
 derived `<app_name>-cb-<key>` default (within Modal's 64-character app-name
-limit). Distinct foreign tool environments cannot share an
-`(environment_name, app_name)` target, and Modal allows at most one distinct
-foreign tool environment on the parent and at most one per isolated callback
-entry.
+limit). Set `CalledOperation.runner_resources` to override CPU, memory, GPU, or
+`gpu_type` placement on an isolated `CallbackWorker` app (in-process callees
+share the parent container and reject `runner_resources` overrides). Distinct
+foreign tool environments cannot share an `(environment_name, app_name)` target,
+and Modal allows at most one distinct foreign tool environment on the parent
+and at most one per isolated callback entry.
 
 When preparing several tool-family runners in one script, warm the shared
 worker base image serially first, then prepare the remaining families in
@@ -174,7 +177,22 @@ worker assignment. Each unit retains its own persistence and cache result.
 The Modal runner runs one remote function call per unit in order, downloading,
 verifying, and publishing each completed unit to the local store before
 starting the next unit in the group. Modal reuses warm containers across
-sequential units automatically.
+sequential units automatically. Polling `FunctionCall.get()` retries transient
+Modal and gRPC transport errors (`ConnectionError`, `ServiceError`,
+`InternalError`, and `StreamTerminatedError`) idempotently within a
+non-resetting 120-second budget (exponential backoff from 1s to 15s, capped by
+any close deadline and interrupted immediately on cancellation) without
+re-executing the remote unit.
+
+Under `FailurePolicy.CONTINUE`, a closed unit infrastructure failure
+(`AssignmentInfrastructureError`, such as input staging, GPU profile mismatch,
+or output upload failure) stops new pack dispatches and fails remaining units
+in that pack, while allowing already-active sibling packs to finish and commit
+their accepted unit results for cache reuse on retry before failing the step.
+Remote `CallbackWorker` outputs upload under a per-attempt volume prefix
+(`out-<output_attempt_id>`) so preempted and retried callbacks do not collide
+on immutable volume writes.
+
 Publishing the step's outputs also requires worker closure. If closure
 remains unresolved, the step fails and exposes no outputs. Previously accepted
 results retain their acceptance records.
@@ -186,7 +204,15 @@ and only selected outputs should be retained.
 ## Cancellation and verification
 
 Artisan confirms provider cancellation when it has evidence that the owned work
-never started or has closed. See [pipeline and unit cancellation](../concepts/execution-flow.md#cancellation)
+never started or has closed. Cancellation starts with cooperative
+`call.cancel(terminate_containers=False)` and also propagates to any active
+remote `CallbackWorker` call. Inside a Modal container, cooperative
+`InputCancellation` checks command cleanup, releases the container's exclusive
+process lease and local scratch only when cleanup is confirmed `CLOSED`, and
+re-raises so healthy warm containers remain reusable. If cleanup reaches
+`UNKNOWN` or the close deadline expires, the controller escalates to forced
+cancellation (`terminate_containers=True`) and marks worker ownership `UNKNOWN`.
+See [pipeline and unit cancellation](../concepts/execution-flow.md#cancellation)
 for cleanup and result outcomes.
 
 Before using a new provider setup, run a small installed operation and check its

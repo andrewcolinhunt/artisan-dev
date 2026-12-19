@@ -68,7 +68,7 @@ body:
     attributes:
       label: Artisan Version
       description: Output of `python -c "import artisan; print(artisan.__version__)"`
-      placeholder: "0.1.0"
+      placeholder: "0.2.0"
     validations:
       required: false
 

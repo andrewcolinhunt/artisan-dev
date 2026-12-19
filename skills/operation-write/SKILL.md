@@ -42,8 +42,10 @@ bind them with `CalledOperation` and invoke `run_operation`; see
 [configured creator calls](../../docs/how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration).
 `CalledOperation` accepts creators and static `CompositeDefinition`s (bind all
 required composite parameters in `CalledOperation.params` so composition
-compiles statically at capture time). Command parents calling `run_operation`
-must declare `calls_operations = True`. Nested callbacks
+compiles statically at capture time). Command parents calling `run_operation` (including
+`run_function_as_command = True`) must declare `calls_operations = True` so the
+parent worker enables Unix-socket callback IPC (`ARTISAN_CALLBACK_*`, where
+`definition` is optional when `selection_key` is passed). Nested callbacks
 (`calls_operations = True` inside a callee or composite callback) are forbidden.
 `CalledOperation.runner_resources` applies only to isolated/remote callees, and
 Modal allows at most one distinct foreign tool environment on the parent and at
@@ -93,14 +95,17 @@ Do not replace it with an ambient store query.
 
 ## Separate scientific outputs from operational diagnostics
 
-Artisan records operational diagnostics under `_artisan/diagnostics/` on every
-local and remote execution: per-phase timings, `CommandRecording` (requested
-and wrapped argv, working directory, tool metadata, environment variable names,
-exit codes, and secret redaction), bounded sanitized `tool_output` (`stdout`
-and `stderr` on both success and failure), `ObservedGPUHost`,
-`execution_resources` (`ExecutionResourcesObservation`, recording provider
-placement without affecting scientific identity), failure logs, and single-unit
-`replay_execution()`.
+Artisan records operational diagnostics in
+`_artisan/diagnostics/<assignment_id>/<attempt>/<generation>/<delivery_id>/execution.json`
+on every local and remote execution: per-phase timings, `CommandRecording`
+(requested and wrapped argv, working directory, tool metadata, environment
+variable names, exit codes, and secret redaction), bounded sanitized
+`tool_output` (`stdout` and `stderr` on both success and failure),
+`ObservedGPUHost`, and `execution_resources` (`ExecutionResourcesObservation`,
+recording provider placement without affecting scientific identity). Failure
+logs for closed scientific failures live separately under
+`<runs_dir>/logs/failures/...`, and single-unit `replay_execution()` reproduces
+a recorded unit from stored evidence.
 
 Reserve `FileRefArtifact` for scientific payloads consumed downstream or
 required by domain retention rules. Do not emit operational logs (`native.log`),

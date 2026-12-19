@@ -90,17 +90,23 @@ Choose a failure policy based on whether partial results are usable:
 
 | Policy | Behavior | When to use |
 |--------|----------|-------------|
-| `continue` (default) | Collect all results, count successes and failures, keep going | Most pipelines -- partial results are valuable |
-| `fail_fast` | Fail the step on an observed failure; preserve finished work for audit | When partial results are meaningless, or failures indicate a systemic problem |
+| `continue` (default) | Collect all scientific results, count successes and failures, keep going; on a closed unit infrastructure failure, stop new dispatches and drain healthy active sibling packs before failing the step | Most pipelines -- partial scientific results are valuable, and healthy active work should finish for audit and cache reuse |
+| `fail_fast` | Stop and cancel active sibling work on an observed unit failure or infrastructure error; fail the step while preserving finished work for audit | When partial results are meaningless, or failures indicate a systemic problem |
 
 With `continue`, a step with 1,000 execution units and 3 scientific failures
 becomes `partial`. The 997 successful units' selected outputs remain available
 to downstream steps. If every unit fails, the step becomes `failed` and exposes
-no output references. Use `StepResult` and `inspect_failures()` to diagnose it.
+no output references. If a unit hits a closed infrastructure failure
+(`AssignmentInfrastructureError`), `continue` halts new dispatches and marks
+queued and remaining same-pack units failed, lets healthy active sibling packs
+drain and commit for audit and cache reuse, and publishes the step as `failed`
+with no downstream outputs. Use `StepResult` and `inspect_failures()` to
+diagnose it.
 
-With `fail_fast`, any observed unit failure makes the step `failed`, so its
-outputs are unavailable to downstream steps. The failed execution and any
-sibling work that already finished are persisted for audit.
+With `fail_fast`, any observed unit failure or `AssignmentInfrastructureError`
+stops new dispatches, cancels active sibling work immediately, and makes the
+step `failed`, so its outputs are unavailable to downstream steps. The failed
+execution and any sibling work that already finished are persisted for audit.
 
 Set the policy as a default or override:
 
@@ -132,14 +138,16 @@ step reuses eligible successful units and executes the remaining units. With
 ## Empty inputs and pipeline stopping
 
 When a supplied input boundary is empty, Artisan records
-`status="skipped"` and `skip_reason="empty_inputs"`. This can happen after a
-filter removes every item or an upstream step produces nothing.
+`status="skipped"` and `metadata["skip_reason"] == "empty_inputs"` on the
+returned `StepResult`. This can happen after a filter removes every item or an
+upstream step produces nothing.
 
 After validating that empty boundary, the manager stops subsequent work
 for that pipeline. Later submissions, including independent steps, are skipped
-with `skip_reason="pipeline_stopped"`. A source operation with no input contract
-can still start a pipeline normally. A valid nonempty boundary that produces
-zero pairing groups skips that step without stopping the pipeline.
+with `metadata["skip_reason"] == "pipeline_stopped"`. A source operation with
+no input contract can still start a pipeline normally. A valid nonempty
+boundary that produces zero pairing groups skips that step with
+`metadata["skip_reason"] == "no_outer_work"` without stopping the pipeline.
 
 ---
 

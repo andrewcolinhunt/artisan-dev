@@ -40,9 +40,9 @@ origin, the query still shows its current step and returns `null` for the origin
 `inspect_pipeline` defaults to the run with the most recently updated step
 attempt. This can differ from the most recently started run shown first by
 `list_runs`. Omitting `pipeline_run_id` and `step_run_id` from `inspect_step`,
-`inspect_metrics`, or `inspect_csv` queries artifacts across runs, and a step
-filter means their first origin step. Pass the run ID explicitly when comparing
-a step's status with its outputs.
+`inspect_metrics`, `inspect_csv`, or `inspect_arrays` queries artifacts across
+runs, and a step filter means their first origin step. Pass the run ID
+explicitly when comparing a step's status with its outputs.
 
 Run-scoped queries select the newest attempt at each step. A failed, cancelled,
 skipped, or unfinished retry has no accepted outputs; an earlier success is not
@@ -55,8 +55,8 @@ failed the criteria. The filter's `total_passed` diagnostic counts the artifacts
 that met the criteria.
 
 To inspect a particular attempt, retain its `StepResult.step_run_id` and pass it
-as `step_run_id` to `inspect_step`, `inspect_metrics`, or `inspect_csv`. For example,
-given a saved `previous_result` from step 0:
+as `step_run_id` to `inspect_step`, `inspect_metrics`, `inspect_csv`, or
+`inspect_arrays`. For example, given a saved `previous_result` from step 0:
 
 ```python
 historical_metrics = inspect_metrics(

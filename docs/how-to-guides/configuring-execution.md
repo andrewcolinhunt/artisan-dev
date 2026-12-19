@@ -182,19 +182,32 @@ for requests that target a specific unit in a worker.
 
 ## Set failure policy
 
-`FailurePolicy.CONTINUE` allows independent units to finish. With confirmed
-worker cleanup, a mix of successes and failures gives a partial step whose
-successful outputs can feed later steps. `FailurePolicy.FAIL_FAST` stops further
-work after an observed failure. The failed step exposes no downstream outputs.
-The store keeps failure evidence and any unit results it already accepted.
-Check the returned `StepResult.status` for the outcome.
-See [failure policies](../concepts/error-handling.md#you-control-the-response).
+`FailurePolicy.CONTINUE` lets independent units finish after scientific
+failures (`AssignmentExecutionError`). With confirmed worker cleanup, a mix of
+successes and failures gives a `StepStatus.PARTIAL` step whose successful
+outputs can feed later steps. When a closed unit infrastructure failure
+(`AssignmentInfrastructureError`, such as input staging or output upload
+failure) occurs under `FailurePolicy.CONTINUE`, Artisan stops dispatching new
+packs, marks queued units failed without launching them, lets already-active
+sibling packs finish and commit their accepted unit results for cache reuse on
+retry, and terminates the step as `StepStatus.FAILED` (exposing no downstream
+outputs).
+
+`FailurePolicy.FAIL_FAST` stops further work after any observed failure. The
+failed step exposes no downstream outputs. The store keeps failure evidence and
+any unit results it already accepted. Check the returned `StepResult.status`
+for the outcome. See [failure policies](../concepts/error-handling.md#you-control-the-response).
 
 ## Set cache policy
 
-Persistent cache reuse requires a prepared worker environment. The default
-`LocalRunner()` observes the current interpreter and runs without persistent
-reuse; see [environment preparation](execute-environments.md).
+Persistent cache reuse requires a prepared worker environment. The default bare
+`LocalRunner()` observes the current interpreter and disables
+`software_cacheable`, minting fresh producer attribution on every run. Any
+upstream creator or curator run on bare `LocalRunner()` therefore cascades cache
+misses into every downstream step, including cacheable Modal steps. Use a
+prepared `LocalRunner(environment=...)` for upstream local and curator steps
+whenever downstream reuse is expected; see
+[environment preparation](execute-environments.md).
 
 Whole-step reuse and individual successful-unit reuse are separate:
 
@@ -256,8 +269,11 @@ artisan store repair --delta-root runs/delta --staging-root runs/staging
 artisan store repair --delta-root runs/delta --staging-root runs/staging --apply
 ```
 
-Supply `--files-root` for separately configured external-file storage and
-`--storage-config` for an explicit storage configuration file. Report mode is
-read-only. Apply mode finishes eligible claimed publications and reports unresolved
-evidence; it does not invent missing claims, and incompatible manifests raise
-`IncompatibleStoreError` without modifying files.
+Supply `--files-root` for separately configured local external-file storage and
+`--storage-config` for an explicit local `StorageConfig` JSON file
+(`protocol="file"`; non-local protocols and store URIs are rejected). Report
+mode is read-only. Apply mode finishes eligible claimed publications and reports
+unresolved evidence; it does not invent missing claims. On an incompatible
+manifest, `artisan store repair` leaves files unchanged and exits with status 1
+(writing an error message to stderr, or an Artisan JSON error envelope to stdout
+with `--json`); in Python, `repair_store()` raises `IncompatibleStoreError`.
