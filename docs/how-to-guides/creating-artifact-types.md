@@ -231,9 +231,10 @@ the supplied directory, set `materialized_path`, and return that path.
 Use the finalized artifact ID as the filename so distinct artifacts with the
 same original name can share a directory without overwriting each other.
 
-The `fs` parameter is an optional fsspec filesystem for reading source content
-from cloud storage. Artifacts that hold their content in memory accept it for
-signature parity and ignore it, as this example does.
+The `fs` parameter is an optional fsspec filesystem for reading externally backed
+content through scoped or virtual local filesystems (such as `PublicationExport`).
+Artifacts that hold their content in memory accept it for signature parity and
+ignore it, as this example does.
 
 The base `materialize_to()` rejects format conversion and calls
 `_materialize_content()`. Override it only for additional behavior; for example,

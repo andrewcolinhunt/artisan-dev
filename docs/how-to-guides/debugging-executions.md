@@ -35,8 +35,9 @@ print(result.diagnostic_roots)
 ```
 
 Pass a composite's root class as `operation`. Include its child classes and any
-configuration-selected creator classes in `definitions=(...)`. Artisan restores
-the recorded configured selections and fixed parameters using those classes.
+configuration-selected creator classes, static `CompositeDefinition`s, and their
+child classes in `definitions=(...)`. Artisan restores the recorded configured
+selections and fixed parameters using those classes.
 Supply trusted registration modules through `application_modules` when your
 artifact types need them. The caller authorizes every definition used in replay.
 
@@ -68,8 +69,9 @@ artisan execution replay EXECUTION_RUN_ID \
   --delta-root "$PWD/runs/delta" --debug-root "$PWD/debug/case-17" --json
 ```
 
-Use repeatable `--definition MODULE:CLASS` for composite children and configured
-creators. Use `--load-module MODULE` for trusted registrations. `--debug-root`
+Use repeatable `--definition MODULE:CLASS` for composite children, configured
+creators, and configured static composites (including their children). Use
+`--load-module MODULE` for trusted registrations. `--debug-root`
 chooses the parent for fresh local working files. Use `--files-root` when the
 source store's managed artifact files live outside the default sibling `files`
 directory.
@@ -172,6 +174,40 @@ effort and does not change recovery eligibility.
 
 If the store uses a custom managed files location, pass `files_root` to this
 reader and to `inspect_commands`.
+
+## Inspect execution diagnostics
+
+Every executed local or remote unit writes bounded, redacted diagnostics to:
+
+```text
+<delta_root>/_artisan/diagnostics/<assignment_id>/<attempt>/<generation>/<delivery_id>/execution.json
+```
+
+`execution.json` stores a `DeliveryDiagnostics` JSON record covering:
+
+- **Outcome and timings:** delivery identity, start timestamp, `outcome`
+  (`success`, `science`, `infrastructure`, `cancelled`, or `ownership`), cleanup
+  state (`closed` or `unknown`), total duration, and per-invocation phase
+  timings (`invocations`).
+- **Commands and tool output:** each invocation's `command_recording` and
+  bounded, redacted `tool_output`. During command execution, Artisan captures
+  `stderr` and `stdout` in chronological arrival order into
+  `<sandbox_root>/tool_output.log`; after confirmed cleanup, it retains up to
+  the last 500,000 characters in `execution.json` on both success and failure.
+  Separate human-readable failure logs for closed scientific failures live under
+  `<runs_dir>/logs/failures/...`.
+- **Observed GPU host (`gpu_host`):** `ObservedGPUHost` records `device_count`,
+  `driver_version`, sorted `device_models`, and SHA-256 digests of
+  `libcuda.so.1`, `nvidia-smi`, `libnvidia-ptxjitcompiler.so.1`, and the shell
+  without exposing physical GPU UUIDs or host paths.
+- **Observed placement (`execution_resources`):** `ExecutionResourcesObservation`
+  records provider placement (`provider`, `milli_cpu`, `memory_mb`,
+  `gpu_count`, `gpu_type`, `timeout_seconds`, and `image_id`).
+
+Both `gpu_host` and `execution_resources` are observational only and do not
+enter scientific cache keys. Cache hits do not spawn workers or write new
+`execution.json` files; diagnostics remain attached to the original producing
+execution. `PublicationExport` omits `_artisan/diagnostics/`.
 
 ## Inspect commands from an execution
 

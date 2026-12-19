@@ -146,7 +146,15 @@ current step owns its attempt ID and refers directly to existing execution IDs.
 
 An observed `LocalRunner()` environment can run native Python but is not eligible
 for durable software cache reuse. Use an explicitly prepared worker when cache
-reuse is required. Matching locks alone do not establish equivalence between
+reuse is required. Prepared environments use sliced hashing: `EnvironmentSource`
+hashes only the manifest and lock entries for the selected environment and
+platform plus captured local source files, so edits to unrelated environments
+in the same workspace do not invalidate the cache. On Modal,
+`ModalSoftware.software_digest` binds the base image, builder version, Modal
+runtime, scientific software selection, GPU count and type, and any remote
+callee digests while excluding operational placement settings (`cpus`,
+`memory_gb`, `time_limit`, `volumes`, `app_name`, `image_id`, and
+`max_containers`). Matching locks alone do not establish equivalence between
 native, container, and remote runtime targets.
 
 ### Batching and dispatch
@@ -160,9 +168,11 @@ Batching lets several artifacts share the setup cost.
 unit processes. An ML inference operation might set this to 1 (one structure per
 GPU job). A metrics calculation might set it to 100 (batch for efficiency).
 
-**Level 2 batching** (`units_per_worker`) controls how many units one worker
-processes sequentially. Core applies this policy before dispatch, so local and
-external runners use identical packing semantics.
+**Level 2 batching** (`units_per_worker`) controls how many units are grouped
+into one sequential pack. Core applies this policy before dispatch: local and
+Slurm workers process each packed group in one worker process, while Modal
+runs one remote `Cls` call per unit sequentially over a shared ephemeral
+transfer volume.
 
 Each admitted unit binds its compiled recipe, exact input snapshot, attempt, and
 software selection. Dispatch supplies storage roots, scratch location, and
@@ -229,8 +239,8 @@ File ingestion can return an `ArtifactStreamResult`. The worker converts,
 validates, finalizes, and stages one draft before requesting the next. It retains
 serialized rows within one shared byte budget, writes unpublished temporary
 chunks, and combines each table's chunks into one file before sealing the
-complete execution. This extra sequential pass limits memory across tables and
-object-store uploads.
+complete execution. This extra sequential pass limits memory across tables
+during staged writes.
 
 Streaming keeps the whole input list as one execution and cache unit. A failure
 before completion accepts none of its converted outputs. Temporary files remain
@@ -275,8 +285,12 @@ or deploys a provider. See [environment preparation](../how-to-guides/execute-en
 A local worker pack has a supervisor for its shared worker process.
 Each unit starts its own command supervisor on its first managed command. Units
 that run entirely in the worker's Python interpreter need no command supervisor.
-Configured native calls run in the caller's interpreter, whether the caller is
-the worker or a prepared Python command.
+When an operation invokes a configured `CalledOperation` with
+`run_operation(selection_key=...)`, calls from a Process-2 prepared command
+(`calls_operations = True`) travel back to the parent worker over Unix-socket
+IPC (`ARTISAN_CALLBACK_*`). The parent worker routes worker-compatible callees
+in-process and dispatches foreign-environment callees to isolated local child
+workers or remote Modal `CallbackWorker` deployments.
 
 ---
 
@@ -308,8 +322,11 @@ consistency handling.
 
 The controller checks the seal, content digests, complete file inventory, and
 output contract before acceptance. Missing, changed, or incomplete evidence
-cannot become an empty successful result. Providers must deliver files to the
-configured staging backend; a scheduler completion message alone is insufficient.
+cannot become an empty successful result. Creator workers are store-blind:
+local and shared-filesystem providers stage deliveries into the configured
+local `staging_root`, while `ModalRunner` downloads sealed deliveries from the
+ephemeral transfer volume into local `staging_root` before controller
+verification. A scheduler completion message alone is insufficient.
 
 ---
 
@@ -384,7 +401,7 @@ An error's phase determines where Artisan records it:
 | API-shape validation | Raised immediately in `submit()` | Nothing dispatched, no attempt accepted |
 | Operational preparation after acceptance | Attempt becomes `failed` | Fresh attempt ID + error |
 | Creator execution or postprocessing | The worker reports the unit failure after confirming cleanup | Diagnostic for the failed call and any recorded phase or command evidence |
-| Dispatch infrastructure | Caught in step executor | Failed step + single `error` diagnostic |
+| Dispatch or unit infrastructure | Caught in step executor (`AssignmentInfrastructureError` halts new dispatches; under `CONTINUE`, healthy active sibling packs drain and commit) | Failed step + `error` diagnostic + already-accepted or drained healthy sibling commits |
 | Commit (orchestrator) | Attempt becomes `failed` | Error plus any physical records already written |
 | Curator worker fails before sealing a result | Attempt becomes `failed` | Step-level diagnostic. Available worker logs or incomplete staging may remain. |
 
@@ -393,14 +410,20 @@ are combined with the original error in the returned diagnostic. An error after
 seal publication propagates without rewriting the immutable staging evidence.
 
 **Failure logs.** Artisan attempts to write a human-readable log for each
-failed execution, containing the run ID, operation name, step number, step
-runner, timestamp, traceback, and available tool output. These live in
-`logs/failures/YYYYMMDD/YYYYMMDDTHHMMSSffffffZ_executionID.log` alongside
-the Delta root, named by the source execution's UTC start time. For an S3 store,
-Artisan publishes the logs through its configured filesystem.
+failed execution under
+`logs/failures/YYYYMMDD/YYYYMMDDTHHMMSSffffffZ_executionID.log` alongside the
+local Delta root, named by the source execution's UTC start time. Creator
+scientific failure logs record `Run ID`, `Started`, `Phase`, `Error`, each
+`Invocation` call path, and available `Tool Output`. Curator failure logs
+record `Run ID`, `Operation`, `Step`, `Backend`, `Time`, `Error`, and the last
+100 lines of available `Tool Output`.
 
-The default `continue` policy makes a mix of successes and failures `partial`;
-`fail_fast` makes an observed failure fail the step. See
+The default `continue` policy makes a mix of scientific successes and failures
+`partial`; `fail_fast` makes an observed failure fail the step. On a closed
+unit infrastructure failure (`AssignmentInfrastructureError`), `continue` halts
+new dispatches and marks remaining same-pack and queued units failed while
+letting healthy active sibling packs drain and commit for audit and cache
+reuse, then still publishes the step as `failed`. See
 [failure policies](error-handling.md#you-control-the-response) for output
 availability and retained evidence.
 

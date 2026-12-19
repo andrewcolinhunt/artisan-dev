@@ -10,7 +10,8 @@ tutorial appears at the end and requires Modal credentials.
 
 Local notebooks keep their results in temporary workspaces. Within a workspace,
 rerunning `tutorial_setup` clears that named run directory unless the call
-sets `clean=False`. The caching examples show when to keep a previous run.
+sets `clean=False`, as shown in
+[Pipeline Cancellation](05-errors-and-control/03-pipeline-cancellation.ipynb).
 
 ## Getting started
 
@@ -70,7 +71,7 @@ This tutorial makes billable Modal calls while keeping the pipeline store local
 to your workstation. Set up Modal authentication and a locked worker project
 before starting. The notebook prepares its own named worker deployment.
 
-1. [Run Full Workers on Modal](07-compute-backends/04-modal-execution.ipynb) (~15 min) — Run the same command operation locally and on Modal, then inspect its invocation markers
+- [Run Full Workers on Modal](07-compute-backends/04-modal-execution.ipynb) (~15 min) — Run the same command operation locally and on Modal, then inspect its invocation markers
 
 ## Related documentation
 

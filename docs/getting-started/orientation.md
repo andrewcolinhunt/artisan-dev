@@ -21,10 +21,14 @@ whose median score is above 0.15.
 
 ### Artifacts
 
-An **artifact** is a piece of data that Artisan tracks. Each transformed CSV is
-an artifact. The measurements calculated from it, including its median score,
-form a second artifact. You can also define artifact types for your own data.
-See [Create a New Artifact Type](../how-to-guides/creating-artifact-types.md).
+An **artifact** is a piece of data that Artisan tracks. Each transformed CSV
+(`CSVArtifact`) is an artifact, and the measurements calculated from it
+(`MetricArtifact`), including its median score, form a second artifact. Artisan
+also includes built-in types for dense arrays (`ArrayArtifact`), external files
+(`FileRefArtifact`), execution configurations (`ExecutionConfigArtifact`), and
+shared JSONL records (`AppendableArtifact`). You can also define artifact types
+for your own data. See
+[Create a New Artifact Type](../how-to-guides/creating-artifact-types.md).
 
 ### Operations
 

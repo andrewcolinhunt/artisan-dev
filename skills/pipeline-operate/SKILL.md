@@ -12,7 +12,7 @@ and success against a user criterion distinct.
 
 Retain the user's intended store or remote connection, run, step and attempt.
 Use the project's established execution environment; in an Artisan checkout,
-use `~/.pixi/bin/pixi run --locked`. An unrelated `artisan` executable found on
+use `pixi run --locked`. An unrelated `artisan` executable found on
 the shell path may describe a different installation.
 
 Prefer supported local Python/CLI readers when that environment can access a

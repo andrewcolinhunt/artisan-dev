@@ -442,8 +442,9 @@ def execute_function(self, inputs: ExecuteInput) -> dict[str, Any]:
 
 
 def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
+    values = {k: v[0] for k, v in inputs.memory_outputs.items()}
     metric = MetricArtifact.draft(
-        content=inputs.memory_outputs,
+        content=values,
         original_name=f"metrics_{inputs.step_number}",
         step_number=inputs.step_number,
     )
@@ -451,7 +452,9 @@ def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
 ```
 
 `MetricArtifact.draft()` accepts a `dict[str, Any]` for `content` (not bytes)
-and JSON-encodes it internally.
+and JSON-encodes it internally. Because Artisan collects per-call return dicts
+into lists, unwrap scalar values from `inputs.memory_outputs` before drafting a
+single summary metric.
 
 ### Array outputs
 
@@ -762,12 +765,14 @@ they can use this postprocess pattern when selecting files after execution.
 
 :::{note}
 Reserve `FileRefArtifact` for scientific payloads. Artisan already captures
-command `stdout` and `stderr` in `tool_output.log`, command records, timings,
-GPU host metadata, and failure logs under `_artisan/diagnostics/` (see
-[Debug Executions](debugging-executions.md)). Let tools log to `stdout` and
-`stderr` instead of packing `native.log` or telemetry into a `FileRefArtifact`:
-`PublicationExport` omits `_artisan/diagnostics/` while treating artifacts and
-file carriers as immutable protected evidence (see
+execution diagnostics — command records, bounded `tool_output` from
+`tool_output.log` (command `stdout` and `stderr`), timings, and GPU/resource
+metadata — in `_artisan/diagnostics/.../execution.json`, and writes failure
+logs for closed scientific failures under `<runs_dir>/logs/failures/...` (see
+[Debug Executions](debugging-executions.md#inspect-execution-diagnostics)). Let
+tools log to `stdout` and `stderr` instead of packing `native.log` or telemetry
+into a `FileRefArtifact`: `PublicationExport` omits `_artisan/diagnostics/`
+while treating artifacts and file carriers as immutable protected evidence (see
 [Export Publication Stores](exporting-publication-stores.md)). When a
 scientific payload requires an archive `FileRefArtifact`, normalize member
 order and timestamps (`mtime=0`) and exclude operational paths, because
@@ -1042,12 +1047,7 @@ Set defaults on the class. Override per-step at the pipeline level:
 ```python
 class HeavyOp(OperationDefinition):
     name = "heavy_op"
-    runner_resources: RunnerResources = RunnerResources(
-        cpus=4,
-        memory_gb=32,
-        gpus=1,
-        extra={"slurm_partition": "gpu"},
-    )
+    runner_resources: RunnerResources = RunnerResources(cpus=4, memory_gb=32, gpus=1)
     batch_strategy: BatchStrategy = BatchStrategy(
         artifacts_per_unit=5,
         estimated_seconds=3600.0,
@@ -1055,7 +1055,12 @@ class HeavyOp(OperationDefinition):
     ...
 ```
 
-See [Configuring Execution](configuring-execution.md) for resource and batching recipes.
+Keep provider-specific `extra` options (such as Modal `gpu_type` or Slurm
+partition settings) out of class defaults so the operation stays portable across
+runners; pass them at step submission with
+`pipeline.run(..., runner_resources=...)`. See
+[Configuring Execution](configuring-execution.md) for resource and batching
+recipes.
 
 ---
 
@@ -1243,15 +1248,14 @@ with Executor() as executor:
 
 ## Select calls through run configuration
 
-Use `CalledOperation` to bind a callback key to a creator class and fixed
-parameters before submitting the parent step. Supply the same selection to
-runner preparation and submission. The parent calls `run_operation` with the
-key and the exact creator class bound to it.
-
-In-process children inherit the admitted selection and current interpreter.
-Include the keys for every configured descendant in the parent's selection.
-When calling the same operations in a standalone program, pass explicit
-parameters and omit `selection_key`.
+Use `CalledOperation` to bind a callback key to a creator class or static
+`CompositeDefinition`, fixed parameters, and optional `runner_resources` before
+submitting the parent step. Supply the same selection to runner preparation and
+submission. Inside a callback context, the parent calls `run_operation` with
+`selection_key` (passing `definition` is optional: supplying it checks that the
+class matches the configured target's identity; omitting it invokes the bound
+target directly). When calling the same operations in a standalone program,
+supply `definition` and explicit parameters and omit `selection_key`.
 
 ```python
 from pathlib import Path
@@ -1295,24 +1299,35 @@ result = run_operation(
 
 This fragment assumes a candidate `seed` and a caller-owned working directory.
 Pass candidate inputs through the callback's `inputs` argument. Fixed parameters
-such as `count` come from the captured selection. Supply required parameters
-such as a candidate seed at invocation if the selection omits them. Provide an
-explicit fixed value for any parameter with a default factory.
+such as `count` come from the captured selection. For creator callees, supply
+required parameters such as a candidate seed at invocation if the selection
+omits them, and provide an explicit fixed value for any parameter with a default
+factory.
 
-Submission checks prepared software without installing it. Configured calls reuse
-the bound targets without looking up software again. Native phases run in the
-actual caller's Python process; command bodies may use separate environments.
-A command body that calls `run_operation` declares `calls_operations = True`
-so preparation can verify that its environment contains the Python packages
-needed for the selected creators. Python command adapters are checked automatically.
+Submission checks prepared software without installing it, and configured calls
+reuse the bound targets without looking up software again. Command operations
+that call `run_operation` (including `run_function_as_command = True`) declare
+`calls_operations = True` so the parent worker starts a local Unix-socket
+`CallbackServer` and injects `ARTISAN_CALLBACK_*` into the command process. Tool
+subprocesses do not need callee Python packages installed in their command
+environment: `run_operation` talks back to the parent worker over that socket.
+The parent worker routes worker-compatible callees (every declared command
+environment is `None` or equals the worker environment) in-process, and routes
+foreign-environment callees to isolated local child workers (`LocalRunner`) or
+remote Modal `CallbackWorker` deployments (`ModalRunner`).
 
 `CalledOperation` accepts both creator operations and static
-`CompositeDefinition`s (with all required composite parameters bound in
-`CalledOperation.params` so composition compiles statically at capture time).
-Nested callbacks are forbidden: a callee (or any child of a composite callee)
-cannot declare `calls_operations = True` or bind its own `called_operations`.
+`CompositeDefinition`s (bind all required composite parameters in
+`CalledOperation.params` so composition compiles statically at capture time;
+composite callbacks reject per-request `params`). Set
+`CalledOperation.runner_resources` to override placement resources for isolated
+local or remote callees (merged onto the callee's defaults); in-process
+callees share the parent worker, reject `runner_resources` overrides with
+`ValueError`, and cannot require more GPUs than the parent step. Nested
+callbacks are forbidden: a callee (or any child of a composite callee) cannot
+declare `calls_operations = True` or bind its own `called_operations`.
 
-`LocalRunner` supports configured calls with native Pixi tools. With
+`LocalRunner` supports configured calls with the native Pixi backend. With
 `ModalRunner`, pass the same `called_operations` mapping to `prepare()` and
 the pipeline run. Callbacks whose tool requirements match the prepared worker
 environment run in-process on the parent container; omit them from
@@ -1333,8 +1348,9 @@ publication. Runtime handoff files live in command scratch and follow its existi
 cleanup lifetime.
 
 To [replay](debugging-executions.md) a parent execution, supply its configured
-creator classes alongside any static composite children. Artisan restores the
-recorded keys and fixed settings.
+creator classes, configured static `CompositeDefinition`s, and any child classes
+they compose in `definitions=(...)`. Artisan restores the recorded keys and
+fixed settings.
 
 ---
 

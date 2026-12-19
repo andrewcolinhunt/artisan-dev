@@ -153,22 +153,29 @@ no size cutoff. `AppendableArtifact` identifies a record within a shared JSONL
 file and adds its record ID to the digest and size. Moving verified bytes to
 another URI preserves identity.
 
-File references expose their current local path or object-store URI as `path`;
-appendable records use `external_path`. The location table may hold several URIs
-for one artifact, allowing a relocated or replicated copy to remain usable
-without rewriting the artifact row. During hydration from a live store, Artisan
-tries URIs under the configured `files_root` first. If a file is missing or
-unreadable, it can try another registered URI. An invalid URI or a content
+Persisted `FileRefArtifact` instances expose their managed local path under
+`files_root` as `path` (before commitment, drafts reference the file's source
+or working path); `AppendableArtifact` records use `external_path`. The
+location table may hold several verified paths for one artifact without
+rewriting the artifact row. During hydration from a live store, Artisan tries
+locations under the configured local `files_root` first and falls back to
+another registered location if needed. An invalid location or a content
 mismatch raises an integrity error.
 
-Where an operation writes a file determines how Artisan manages its location.
-Function creators can write generated files directly to `ExecuteInput.files_dir`.
-Command creators copy selected outputs into `PostprocessInput.files_dir` in
-postprocess. After finalization, Artisan moves or
-uploads referenced files to `files_root`, updates their locators, and verifies
-their bytes before successful sandbox cleanup. Unselected command outputs remain
-temporary; references to existing files outside `files_dir` retain their
-locations. This lifecycle does not depend on file size. See
+Because creator workers are store-blind, they never write directly to
+`files_root`. Function creators write retained files to `ExecuteInput.files_dir`,
+and command creators copy selected outputs into `PostprocessInput.files_dir` in
+postprocess. When sealing a delivery, the worker copies and verifies every
+retained `EXTERNALLY_BACKED` file (including `FileRefArtifact` payloads) into
+its delivery directory as an immutable carrier before sandbox cleanup. During
+controller acceptance, Artisan verifies those carriers and publishes them into
+the local `files_root`, recording the managed paths in `artifacts/locations`.
+Unselected command outputs remain temporary, and every committed
+`FileRefArtifact` carrier is copied into `files_root` regardless of file size.
+Only `EXTERNAL_REFERENCE` artifacts (such as `ExternalFilesArtifact` and
+`ModelWeightsArtifact` in `artisan.schemas.external_artifacts`) leave payloads
+in place outside `files_root` and verify them through an explicit descriptor
+and preparation receipt. See
 [Retain command-generated files](../how-to-guides/writing-creator-operations.md#retain-command-files)
 for the staging and drafting pattern.
 

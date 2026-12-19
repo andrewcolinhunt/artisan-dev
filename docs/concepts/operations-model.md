@@ -10,8 +10,13 @@ A creator operation runs through the same lifecycle at three levels of overhead:
   or `Executor`, returning finalized outputs and validated lineage in memory
   without opening a store.
 - **Inside a bounded composition** via a static [`CompositeDefinition`](composites-and-composition.md)
-  or a configured [`CalledOperation`](../how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration)
-  loop, sharing one worker, cache, and persistence boundary.
+  (sharing one worker, cache, and persistence boundary) or a configured
+  [`CalledOperation`](../how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration)
+  loop targeting creator operations or static `CompositeDefinition`s (depth-1
+  nesting only). Configured calls share the outer cache and persistence
+  boundary; worker-compatible callees run in-process, while foreign-environment
+  callees run in isolated local child workers or remote Modal `CallbackWorker`
+  deployments with their own `runner_resources`.
 - **As a tracked pipeline step** via `PipelineManager`, adding input admission,
   caching, batching, remote dispatch, and Delta Lake commits.
 
@@ -30,7 +35,7 @@ queries. They use different lifecycles and input delivery:
 | Sandboxing | Isolated directories per phase | Isolated process without creator phase directories |
 | Input delivery | Artifact models, optionally hydrated and materialized | DataFrames of artifact IDs |
 | Where it runs | Direct Python (`run_operation`/`Executor`), composites/`CalledOperation`, or pipeline workers | Top-level pipeline workers (store-bound) |
-| Worker dispatch | Built-in local runner or external provider | Built-in local runner or external provider |
+| Worker dispatch | Built-in `LocalRunner`, optional `ModalRunner`, or external `AssignmentRunner` provider | Built-in `LocalRunner` or external `CuratorRunner` provider |
 | Return type | `ArtifactResult` (from postprocess) | `ArtifactResult`, `ArtifactStreamResult`, or `PassthroughResult` |
 
 The framework detects the type from its methods. If your class overrides
@@ -278,11 +283,13 @@ Operation names must be unique across the applications loaded into a process.
 To make an application package's operations discoverable without slowing down
 worker startup, declare `__artisan_operations__` on the application package as
 a sequence of dotted module paths within that package. `bootstrap_applications()`
-(used by pipelines, workers, replay, and store readers) imports only the
-authorized root modules to register artifact types, while `discover()` (used by
-`artisan op list`, `artisan inspect`, and `artisan-mcp`) expands
-`__artisan_operations__` and imports each declared operation module
-individually.
+(used by pipelines, workers, replay, and store-backed readers including
+store-backed `artisan inspect run` capabilities) imports only the authorized
+root modules to register artifact types, while `discover()` (used by
+`artisan op list`, `artisan op describe`, `artisan-mcp`, and non-store
+`artisan inspect run` capabilities: `capabilities`, `list_operations`, and
+`describe_operation`) expands `__artisan_operations__` and imports each
+declared operation module individually.
 
 Trusted application loading rejects registration conflicts or failed imports
 before execution. If an application import fails during discovery, Artisan
@@ -373,8 +380,9 @@ The `group_by` field controls how inputs from different roles are matched
 
 Pairing happens between the resolve and batch phases in the orchestrator. The
 `grouped()` method on `PreprocessInput` iterates positionally aligned roles.
-When your operation also declares a [shared input](../how-to-guides/writing-creator-operations.md#share-one-selected-input-across-batches),
-iterate the paired roles explicitly and read the shared artifact separately.
+When your operation also declares [shared input roles](../how-to-guides/writing-creator-operations.md#share-one-selected-input-across-batches)
+(`shared_input_roles`), iterate the paired roles explicitly and read the shared
+artifact separately.
 
 `LINEAGE` requires exactly two paired roles backed by accepted upstream
 outputs. Artisan compares the producing steps of the first occurrence in each
@@ -390,7 +398,8 @@ all roles in sorted order. Duplicate stems within a role raise `ValueError`.
 
 ### Behavioral flags
 
-ClassVar flags control runtime input roles and independent streams:
+`ClassVar` flags control runtime input roles, stream alignment, shared inputs,
+and configured callbacks:
 
 **`runtime_defined_inputs`** lets callers choose a curator's input roles at
 submission. For example, Merge accepts a variable number of streams. Inputs
@@ -398,9 +407,19 @@ can be provided as a list (all artifacts flattened into a single
 `_merged_streams` role) or as a dict with explicit role names.
 
 **`independent_input_streams`** — when `True`, input roles can have different
-numbers of artifacts. Most operations require equal-length roles for 1:1
-pairing. Set to `True` for operations that concatenate streams rather than
-pair them.
+numbers of artifacts instead of requiring equal-length roles for 1:1 pairing.
+It cannot be combined with `group_by`, and on creators it requires a native
+whole-stream operation (`per_artifact_dispatch = False`). Both
+`OperationDefinition` and `CompositeDefinition` support this flag.
+
+**`shared_input_roles`** — a tuple of required singleton input role names
+attached once to every bounded invocation outside pairing and ancestry matching.
+Both `OperationDefinition` and `CompositeDefinition` support this flag.
+
+**`calls_operations`** — when `True` on a command creator (including
+`run_function_as_command`), enables configured `CalledOperation` callbacks from
+the prepared command subprocess over Unix-socket IPC (`ARTISAN_CALLBACK_*`).
+Callees cannot declare `calls_operations = True`.
 
 ---
 

@@ -142,7 +142,7 @@ pixi run -e dev test-notebook
 ```
 
 See [development tasks](contributor-tasks.md#dev-environment) for the
-separate resource requirements of local, S3, and Modal tests. Run the relevant
+separate resource requirements of local and Modal tests. Run the relevant
 cloud checks when a changed example depends on a live service.
 
 Run the published-example syntax/import check after changing Python snippets:
