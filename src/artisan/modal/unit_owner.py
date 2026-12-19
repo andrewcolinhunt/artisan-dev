@@ -598,6 +598,13 @@ class ModalGroupOwner:
         """Read mutable cross-thread stop or unit-cancel flags."""
         return self._group_stopped or unit._cancel_requested
 
+    def _is_force_cancel_required_locked(self) -> bool:
+        """Read mutable cross-thread unknown/deadline state without stale narrowing."""
+        return self._unknown or (
+            self._close_deadline is not None
+            and time.monotonic() >= self._close_deadline
+        )
+
     def _run(self) -> None:
         closed = True
         submitted_any = False
@@ -807,10 +814,7 @@ class ModalGroupOwner:
                 unit._call = call
                 unit._set_call_id(getattr(call, "object_id", None))
                 needs_cancel = self._is_unit_stop_requested_locked(unit)
-                force_cancel = self._unknown or (
-                    self._close_deadline is not None
-                    and time.monotonic() >= self._close_deadline
-                )
+                force_cancel = self._is_force_cancel_required_locked()
             if needs_cancel or force_cancel:
                 self._start_sdk_cancel(unit, call, terminate_containers=force_cancel)
 
