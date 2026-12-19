@@ -50,8 +50,9 @@ class IngestPipelineStep(OperationDefinition):
         source_files_root: str | None = Field(
             default=None,
             min_length=1,
-            description="Source managed files root. Defaults to the sibling files "
-            "directory for local storage; required for cloud storage.",
+            description=(
+                "Source managed files root. Defaults to the sibling files directory."
+            ),
         )
         source_run_id: str = Field(..., description="Exact source pipeline run ID")
         source_step: int = Field(
