@@ -19,8 +19,8 @@ Build operations, run them directly or in tracked pipelines, configure compute a
   Run creators or static composites directly in Python with `run_operation` or
   `Executor`
 - [Select Calls Through Run Configuration](writing-creator-operations.md#select-calls-through-run-configuration) --
-  Run data-dependent or adaptive creator calls under one outer step with
-  `CalledOperation`
+  Run data-dependent or adaptive creator or static composite calls under one
+  outer step with `CalledOperation`
 - [Building a Pipeline](building-a-pipeline.md) -- Create, wire, and execute
   a pipeline
 

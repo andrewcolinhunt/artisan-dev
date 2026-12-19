@@ -87,7 +87,7 @@ independent reads.
 A read-only Python script can compose complete analytical reports when the
 exact selected store is accessible. A remote MCP connection does not imply local
 access. Use the project's established environment; in an Artisan checkout use
-`~/.pixi/bin/pixi run --locked`.
+`pixi run --locked`.
 
 For custom artifact types, first call the public
 `artisan.registry.bootstrap_applications` with explicit trusted installed

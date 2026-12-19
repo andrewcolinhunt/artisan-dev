@@ -60,7 +60,7 @@ package cache already shares downloads across worktrees.
 | Environment | Activate with | Purpose |
 | --- | --- | --- |
 | `default` | `pixi run …` | Core runtime for pipelines |
-| `dev` | `pixi run -e dev …` | Testing, linting, formatting, notebooks |
+| `dev` | `pixi run -e dev …` | Testing, linting, formatting, notebooks, read-only MCP server |
 | `docs` | `pixi run -e docs …` | Documentation building (Jupyter Book 2) |
 
 ### Install pre-commit hooks
@@ -69,8 +69,9 @@ package cache already shares downloads across worktrees.
 pixi run -e dev install-hooks
 ```
 
-This ensures linting, formatting, and type checks run automatically on every
-commit.
+This runs linting, formatting, type checks, repository hygiene checks
+(`check-repo-hygiene`), and doc/metadata checks (`blacken-docs`, `codespell`,
+`validate-pyproject`, `sp-repo-review`) automatically on every commit.
 
 ---
 
@@ -90,10 +91,10 @@ commit.
 pixi run -e dev test
 ```
 
-This runs unit, integration, S3, and local notebook tests. A local Docker engine
-is required and checked before unit tests start; the Docker test image is
-prepared automatically. S3 tests use Docker/MinIO or a configured endpoint.
-Modal tests and notebooks run separately.
+This runs unit, integration (including `large_deposit` RSS qualification on
+Linux), Docker container, and local notebook tests. A local Docker engine is
+required and checked before tests start; the Docker test image is prepared
+automatically. Modal tests and notebooks run separately.
 See the [development tasks](docs/contributing/contributor-tasks.md#dev-environment)
 for the focused suites and their resource requirements.
 

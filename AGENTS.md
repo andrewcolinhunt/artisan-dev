@@ -68,10 +68,16 @@ Local development examples in the README and docs use ordinary Pixi commands.
 ~/.pixi/bin/pixi run --locked -e dev test
 ~/.pixi/bin/pixi run --locked -e dev test-unit
 ~/.pixi/bin/pixi run --locked -e dev test-integration
+~/.pixi/bin/pixi run --locked -e dev test-large-deposit
+~/.pixi/bin/pixi run --locked -e dev prepare-docker-tests
+~/.pixi/bin/pixi run --locked -e dev test-docker
 ~/.pixi/bin/pixi run --locked -e dev test-notebook
 ~/.pixi/bin/pixi run --locked -e dev test-notebook-modal
+~/.pixi/bin/pixi run --locked -e dev test-modal
+~/.pixi/bin/pixi run --locked -e dev test-modal-seq
 ~/.pixi/bin/pixi run --locked -e dev test-seq
 ~/.pixi/bin/pixi run --locked -e dev fmt
+~/.pixi/bin/pixi run --locked -e dev pre-commit run --all-files
 ~/.pixi/bin/pixi run --locked -e docs docs-build
 ~/.pixi/bin/pixi run --locked python script.py
 ```
@@ -117,7 +123,11 @@ Tests mirror source structure: `tests/artisan/{module}/`
 - Functions: `test_<function>_<scenario>`
 - Cover: happy path, edge cases, error conditions
 - Markers separate test type from resource needs:
-  - `@pytest.mark.integration` — end-to-end pipeline tests (live in `tests/integration/`)
+  - `@pytest.mark.integration` — end-to-end pipeline tests using local filesystem storage (live in `tests/integration/`)
+  - `@pytest.mark.docker` — needs a local Linux Docker engine (auto-applied to `docker_image` users by `tests/conftest.py`)
+  - `@pytest.mark.large_deposit` — over-1-GiB deposit RSS qualification on supported Linux platforms
+  - `@pytest.mark.notebook` — executes a tutorial notebook end-to-end via `nbval` (auto-applied by `docs/tutorials/conftest.py`)
+  - `@pytest.mark.modal` — ships work to real Modal cloud; needs `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET` (also auto-applied to Modal tutorial notebooks)
 - Integration tests run in parallel via pytest-xdist
 
 ---
@@ -143,10 +153,11 @@ Types: `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, `perf`, `style`
 ### PR Validation Order
 
 1. `~/.pixi/bin/pixi run --locked -e dev fmt`
-2. `~/.pixi/bin/pixi run --locked -e dev test-unit`
-3. `~/.pixi/bin/pixi run --locked -e dev test-integration`
-4. `~/.pixi/bin/pixi run --locked -e dev test-notebook`
-5. `~/.pixi/bin/pixi run --locked -e docs docs-build`
+2. `~/.pixi/bin/pixi run --locked -e dev pre-commit run --all-files`
+3. `~/.pixi/bin/pixi run --locked -e dev test-unit`
+4. `~/.pixi/bin/pixi run --locked -e dev test-integration`
+5. `~/.pixi/bin/pixi run --locked -e dev test-notebook`
+6. `~/.pixi/bin/pixi run --locked -e docs docs-build`
 
 ---
 
@@ -155,29 +166,33 @@ Types: `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, `perf`, `style`
 ```
 src/artisan/                # Framework (domain-agnostic)
 ├── composites/             # Composite operations (reusable op compositions)
-│   └── base/               # CompositeDefinition, composition context, compiled plans
+│   └── base/               # CompositeDefinition, composition context, called operations, compiled plans
 ├── execution/              # Worker execution
 │   ├── compute/            # Native Python and prepared command execution
 │   ├── context/            # Execution context builder + sandbox setup
-│   ├── environments/       # Captured Pixi sources, prepared workers, OCI/SIF tool targets
+│   ├── environments/       # Captured Pixi sources, prepared workers, native/OCI/SIF tool targets
 │   ├── executors/          # Curator execution and streamed result staging
 │   ├── inputs/             # Input grouping, instantiation, lineage matching, materialization
 │   ├── lineage/            # Explicit lineage validation, resolution, enrichment
 │   ├── models/             # Execution unit model
 │   ├── recording/          # Execution records, command evidence, replay snapshots + parquet writer
 │   ├── transport/          # Transport log constants
+│   ├── admitted_worker.py  # Admitted worker entrypoint (with curator_worker.py, local_worker.py, local_packing.py)
 │   ├── assignment.py       # Admitted worker assignment execution and result sealing
+│   ├── callback_router.py  # Parent-worker Unix-socket callback IPC (with callback_client.py, _isolated_callback_worker.py)
 │   ├── composition.py      # Execute compiled child calls and project retained outputs
+│   ├── external_access.py  # Prepared read-only external artifact access bindings
 │   ├── invocation.py       # One operation's preprocess/execute/postprocess lifecycle
 │   ├── executor.py         # Local definition execution and scratch ownership
 │   ├── exceptions.py       # Execution-phase exceptions
 │   └── utils.py            # Execution helpers (run-id generation, artifact finalization)
-├── modal/                  # Optional Modal runner and worker runtime
 ├── inspection/             # Bounded evidence queries, operating guides, and report exports
+├── modal/                  # Optional Modal runner and worker runtime (runner.py, _cls_workers.py, unit_owner.py, unit_worker.py, image_store.py, preparation.py, callbacks.py, gpu_types.py, _polling.py)
 ├── operations/             # Base class + framework ops
 │   ├── base/               # OperationDefinition base class
-│   ├── curator/            # Curator ops (Filter, Merge, Ingest*, DeclareLineage)
-│   └── examples/           # Example/demo operations (DataGenerator, DataTransformer, MetricCalculator)
+│   ├── curator/            # Curator ops (ConsolidateAppendables, DeclareLineage, Filter, Ingest*, Merge)
+│   ├── examples/           # Example/demo operations (DataGenerator, DataTransformer, MetricCalculator)
+│   └── lineage.py          # Public lineage-matching helpers for operations
 ├── orchestration/          # Pipeline engine, dispatch, step execution
 │   ├── engine/             # Input capture, source selection, result publication and recovery
 │   ├── runners/            # Local worker preparation, launch, packing and cancellation
@@ -193,9 +208,9 @@ src/artisan/                # Framework (domain-agnostic)
 ├── provenance/             # Domain-agnostic provenance traversal (Polars BFS)
 ├── registry/               # Operation discovery and registration
 ├── schemas/                # All data models
-│   ├── artifact/           # Artifact base, registry, types, metric, file_ref, csv, execution_config
+│   ├── artifact/           # Artifact base, registry, types, array (ArrayArtifact, ArrayAxis), appendable, csv, execution_config, file_ref, metric, external descriptors
 │   ├── composites/         # Composition references, execution recipes and wiring
-│   ├── execution/          # Execution context, record, results, worker config, storage config
+│   ├── execution/          # Admission, assignment, batch strategy, callback wire, called operations, command record, execution context, gpu, prepared environment, storage config, worker config/ownership
 │   ├── operation_config/   # Command/resource/environment configuration schemas
 │   ├── orchestration/      # Pipeline/step config + result schemas
 │   ├── provenance/         # Provenance edge + lineage-mapping schemas
@@ -204,14 +219,26 @@ src/artisan/                # Framework (domain-agnostic)
 ├── storage/                # Artifact storage and persistence
 │   ├── cache/              # Cache lookup
 │   ├── core/               # Artifact store, provenance store, table schemas
-│   └── io/                 # Sealed deliveries, selected terminal plans, verification + repair
+│   ├── io/                 # Sealed deliveries, selected terminal plans, verification + repair
+│   ├── external_access.py  # External artifact descriptor and mount verification
+│   └── publication.py      # Portable read-only publication store export
 ├── utils/                  # Hashing, paths, filenames, external tools, dotenv, logging
 ├── visualization/          # Provenance graphs and analytics
 │   ├── graph/              # Micro/macro provenance rendering (Graphviz) + interactive stepper
-│   ├── inspect.py          # Pipeline/step/metric/CSV/failure inspection readers
+│   ├── inspect.py          # Pipeline/step/metric/CSV/array/command/failure/worker-log readers (inspect_arrays, inspect_commands, inspect_worker_log, ...)
+│   ├── outcomes.py         # Metric observation and outcome assessment readers
+│   ├── comparison.py       # Run comparison readers
 │   └── timing.py           # Timing analytics
-├── cli.py                  # Operation commands, inspection, replay + store repair
+├── cli.py                  # Operation commands, inspection, guide, evidence export (_inspection_cli.py), replay + store repair
 └── errors.py               # ArtisanError base + domain exception hierarchy
+
+src/artisan_mcp/            # Optional read-only MCP server (dexterity-artisan[mcp])
+├── cli.py                  # `artisan-mcp` CLI entry point
+├── config.py               # Server configuration (--delta-root, --load-module)
+├── server.py               # FastMCP server assembly
+├── prompts.py              # MCP prompts
+├── resources/              # Read-only catalog, lineage, and run resources
+└── tools/                  # Read-only artifact, catalog, log, outcome, provenance, and run tools
 ```
 
 `artisan.modal` contains the Modal runner. Install the `modal` extra for its
@@ -225,7 +252,7 @@ dependencies remain declared independently of provider placement.
 
 ```
 docs/
-├── getting-started/             # Installation, first pipeline, core concepts
+├── getting-started/             # Installation, Pixi, orientation, coding agents
 ├── tutorials/                   # Interactive notebooks (Diataxis)
 │   ├── 01-getting-started/      # First pipeline, exploring results
 │   ├── 02-pipeline-design/      # Sources, branching, filtering, multi-input, diamonds, composites
@@ -233,13 +260,13 @@ docs/
 │   ├── 04-batching/             # Two-level batching, per-artifact dispatch
 │   ├── 05-errors-and-control/   # Step overrides, error visibility, pipeline cancellation
 │   ├── 06-storage/              # Layout, logging, external files
-│   ├── 07-compute-backends/     # Compute routing, external runners, Modal
+│   ├── 07-compute-backends/     # Compute routing, Modal
 │   ├── 08-analysis/             # Provenance graphs, lineage tracing, timing
 │   └── 09-writing-operations/   # Writing operations and composites
 ├── concepts/                    # Architecture, design principles, provenance, execution flow
 ├── how-to-guides/               # Writing operations, configuring execution, provenance
 ├── reference/                   # Positioning, Python API, glossary, comparison to alternatives
-└── contributing/                # Writing docs, coding conventions, tooling decisions
+└── contributing/                # Contributor tasks, writing docs, coding conventions, tooling decisions
 ```
 
 ---
@@ -249,6 +276,7 @@ docs/
 - [ ] Code: no debug prints, no commented-out code
 - [ ] Tests pass (`~/.pixi/bin/pixi run --locked -e dev test`), new code has tests
 - [ ] Formatted and linted (`~/.pixi/bin/pixi run --locked -e dev fmt`)
+- [ ] Pre-commit checks pass (`~/.pixi/bin/pixi run --locked -e dev pre-commit run --all-files`)
 - [ ] Docs build (`~/.pixi/bin/pixi run --locked -e docs docs-build`)
 - [ ] Commits are atomic with proper messages
 - [ ] Self-reviewed all changes

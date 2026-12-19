@@ -48,10 +48,12 @@ and [execution flow](../concepts/execution-flow.md).
 
 ## Storage: Delta Lake and Polars
 
-Delta Lake stores table data and transaction logs on a filesystem or object
-store. It does not require a database server. Polars supplies dataframe queries
-and CSV processing. This suits workloads that already have shared storage and
-need to inspect artifacts, metrics, and provenance together.
+Delta Lake stores table data and transaction logs without requiring a database
+server. While Delta Lake itself supports both filesystems and object stores,
+Artisan currently restricts pipeline stores to local filesystems. Polars
+supplies dataframe queries and CSV processing. This suits workloads that already
+have local or shared filesystem storage and need to inspect artifacts, metrics,
+and provenance together.
 
 Delta transactions are atomic within one table. Artisan adds a completion record
 so supported readers expose related changes only after the logical commit
@@ -84,9 +86,12 @@ This lets operation discovery use descriptions maintained with the code. See
 
 ## Quality checks: Ruff, mypy, and pytest
 
-Ruff formats Python and checks lint rules. Mypy checks types. Pytest covers
-runtime contracts and pipeline integration, with pytest-xdist for selected
-parallel suites. Notebook tests execute the tutorial cells.
+Ruff formats Python and checks lint rules. Mypy checks types. Pre-commit also
+runs `check-repo-hygiene` (blocking machine-specific paths, hostnames, Modal
+IDs, and committed notebook outputs) along with documentation and metadata
+checks. Pytest covers runtime contracts and pipeline integration, with
+pytest-xdist for selected parallel suites. Notebook tests execute the tutorial
+cells.
 
 Notebook assertions check expected outcomes; execution alone catches only code
 failures. The docs build checks rendering. The

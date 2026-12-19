@@ -24,7 +24,7 @@ integration works at three levels of overhead:
 | Level | How it runs | When to use it |
 | --- | --- | --- |
 | Direct execution in Python | Runs native Python in-process or launches a managed tool subprocess, returning finalized outputs and validated lineage in memory (`run_operation`, `Executor`) | Unit tests, notebooks, and fast exploratory or agent loops that do not need store commits |
-| Bounded composition | Runs a static sequence of tools or a data-dependent loop under one worker, cache, and publication boundary while discarding temporary intermediates | Reusable multi-step methods or adaptive searches where only the final outputs belong in storage |
+| Bounded composition | Runs a static sequence of tools (`CompositeDefinition`) or a data-dependent loop (`CalledOperation`) under one outer cache and publication boundary while discarding temporary intermediates; static composites and worker-compatible callees share one worker, while foreign-environment `CalledOperation` callees run in isolated local child workers or remote Modal `CallbackWorker` deployments | Reusable multi-step methods or adaptive searches where only the final outputs belong in storage |
 | Tracked pipelines | Adds admission, two-level caching, batching, staged atomic commits to Delta Lake, crash recovery, replay, and remote workers (`PipelineManager`) | Campaigns that need durable history, cross-run reuse, crash recovery, or scaling across local, Modal, or Slurm compute |
 
 This split keeps teams from maintaining two parallel wrappers for the same
@@ -146,7 +146,7 @@ Account for these current boundaries when deciding where Artisan fits:
 - **Single-writer storage:** Only one pipeline controller or offline repair
   process may mutate a Delta store at a time. Today, teams collaborate by
   sharing versioned domain packages and by sharing read-only evidence through
-  S3 inspection or sanitized
+  sanitized
   [publication exports](../how-to-guides/exporting-publication-stores.md), not
   by running concurrent writers against one live store.
 - **Fixed store schemas:** Stores enforce exact schemas. Adding a new artifact

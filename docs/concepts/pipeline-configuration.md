@@ -12,14 +12,17 @@ Run-wide settings include:
 | Concern | Run-wide configuration |
 | --- | --- |
 | Identity | A human-readable name and a `pipeline_run_id` that identifies the run. |
-| Storage | Delta, staging, and managed external-file roots, plus filesystem and Delta storage options. Worker sandboxes always use a local working root. |
+| Storage | Local filesystem roots for Delta tables, staging, and managed external files (`require_local_storage()` restricts pipeline stores to local filesystems), plus local `StorageConfig` settings. Worker sandboxes also use a local working root. |
 | Application definitions | Trusted installed modules that register custom operations and artifact types. Workers load the same resolved selection. |
 | Execution defaults | The default lifecycle runner, failure policy, and cache policy. Steps and composites can override these defaults. |
 | Recovery and debugging | Whether selected recorded claims may finish recovery, whether committed staging and sandboxes are retained, and whether caches are bypassed. |
 
-Providers belong to pipeline defaults and explicit step overrides. Selecting
-Modal or Slurm places the complete lifecycle there; individual commands may
-use separate prepared environments inside that worker. See
+Providers belong to pipeline defaults and explicit step overrides. `ModalRunner`
+places creators and composites only (not curators, which run on `LocalRunner`
+or an external `CuratorRunner` provider such as Slurm). Within a creator or
+composite worker, individual commands may use separate prepared environments,
+while isolated `CalledOperation` callees run in separate local child workers or
+remote Modal `CallbackWorker` apps. See
 [Configure Execution](../how-to-guides/configuring-execution.md) for runner,
 environment, and policy choices.
 
@@ -38,8 +41,9 @@ changing a run's roots or defaults while workers are using copies of them.
 Build a new configuration and manager when you need different run-wide settings.
 
 The frozen model does not freeze external state or recursively protect every
-nested dictionary. Treat nested storage options as read-only too. Credentials,
-external files, and provider resources can change independently of the model.
+nested dictionary. Treat nested `StorageConfig` dictionaries as read-only too.
+Local store files, external file installations, and provider resources can
+change independently of the model.
 
 ## Load trusted application definitions
 

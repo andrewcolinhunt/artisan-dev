@@ -53,9 +53,13 @@ software does not imply shared Python memory or a resident model.
 
 ### Defaults belong to the submitted boundary
 
-A composite may declare resource, batching, and grouping defaults. Supplied
-fields on `pipeline.run(Composite, ...)` override those defaults for the outer
-step. The author chooses one worker allocation; child resource requests are not
+A composite may declare `runner_resources`, `batch_strategy`, and `group_by`
+defaults, plus the class-level flags `independent_input_streams` (allows root
+input roles of different lengths; cannot be combined with `group_by`) and
+`shared_input_roles` (required singleton input roles attached once to every root
+partition outside pairing). Supplied fields on `pipeline.run(Composite, ...)`
+override the resource, batching, and grouping defaults for the outer step. The
+author chooses one worker allocation; child resource requests are not
 automatically combined. `ctx.call` has no runner or cache settings.
 
 A nested composite expands inside its parent, so its own outer defaults do not
@@ -97,9 +101,11 @@ must be durable and independently reusable.
 
 All children of one composite unit already share a worker. Use
 `batch_strategy.units_per_worker` to group compatible units into an ordered
-worker assignment. `artifacts_per_unit` controls the input partition and
-therefore the persistence/cache boundary. Changing worker packing does not
-change which scientific inputs belong to a unit.
+worker assignment (on Modal, grouped units share an ephemeral transfer volume
+and run one sequential remote `Cls` call per unit). `artifacts_per_unit`
+controls the input partition and therefore the persistence/cache boundary.
+Changing worker packing does not change which scientific inputs belong to a
+unit.
 
 ## Nesting composites
 
@@ -117,12 +123,21 @@ and carry context across sequential calls. Both direct APIs return results in
 memory.
 
 When a creator needs to compute arguments from intermediate results and then
-invoke another creator, use a [`CalledOperation`](../how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration)
-(configured operation call). The parent receives each inner result in memory and
-declares its own outputs and lineage. Inner `CalledOperation` calls share the
-parent step's outer cache and recovery boundary; they have no independent child
-cache or recovery checkpoint. A static composite uses its declared wiring to
-select outputs and project lineage from child results.
+invoke another creator or a static `CompositeDefinition`, use a
+[`CalledOperation`](../how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration)
+(configured operation call). The parent calls `run_operation(selection_key=...)`,
+receives each inner result in memory, and declares its own outputs and lineage.
+Callees whose declared command environments match the parent worker run
+in-process; foreign-environment callees run in isolated local child workers or
+remote Modal `CallbackWorker` deployments and accept optional
+`runner_resources` overrides. Inside a prepared command subprocess with
+`calls_operations = True`, `run_operation(selection_key=...)` calls back to the
+parent worker over Unix-socket IPC (`ARTISAN_CALLBACK_*`), and the parent worker
+routes the call. Nesting is limited to depth 1 (callees cannot declare
+`calls_operations = True` or nest `called_operations`). Inner `CalledOperation`
+calls share the parent step's outer cache and recovery boundary; they have no
+independent child cache or recovery checkpoint. A static composite uses its
+declared wiring to select outputs and project lineage from child results.
 
 Direct calls, executor sessions and pipeline workers share plan interpretation,
 operation phases, artifact validation and in-memory lineage construction. Direct

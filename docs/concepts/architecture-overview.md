@@ -94,8 +94,10 @@ files; the orchestrator owns shared store writes.
 
 An admitted scientific unit binds the compiled operation or composite, exact
 input occurrences, parameters, and selected software. When configuration
-selects additional creator calls through `CalledOperation`, admission also
-captures those choices and their fixed parameters. Dispatch configuration
+selects additional creator or static `CompositeDefinition` calls through
+`CalledOperation`, admission also captures those choices, their fixed
+parameters, and any `runner_resources` overrides for isolated or remote
+callees (nested callbacks beyond depth 1 are rejected). Dispatch configuration
 supplies storage and working locations. A curator has its own admitted
 store-bound request. Both use the same controller acceptance rules.
 
@@ -108,20 +110,24 @@ its rows only after completion. See
 ### Step runners
 
 A runner places a worker and retains ownership of its transport and processes.
-Artisan supplies `LocalRunner` and an optional Modal runner. External providers
-use the contracts exported by `artisan.orchestration.runner_api`.
+Artisan supplies `LocalRunner` (creators, composites, and curators) and an
+optional `ModalRunner` (creators and composites only: it implements
+`AssignmentRunner`, not `CuratorRunner`). External providers use the contracts
+exported by `artisan.orchestration.runner_api`.
 
 | Runner | Worker placement |
 | --- | --- |
-| Local | Owned processes on the controller's host |
-| `artisan.modal.ModalRunner` | Prepared worker image on Modal |
+| `LocalRunner` | Owned processes on the controller's host |
+| `artisan.modal.ModalRunner` | Pre-deployed Modal `Cls` workers (`AssignmentWorker`, plus `CallbackWorker` for isolated callees) bound with call-time `Cls.with_options()` over ephemeral Modal v2 volumes |
 | `artisan-submitit` | Scheduled Slurm allocation |
 
 (scale-is-transparent)=
-Each execution unit has its own result handle. A worker may run several compatible
-units sequentially, and its owner remains active until shared resources close.
-Result delivery and worker closure are separate facts. The worker uses the shared
-Artisan lifecycle; providers do not implement their own persistence rules.
+Each execution unit has its own result handle. A local or Slurm worker may run
+several compatible units sequentially; Modal invokes one store-blind single-unit
+remote call per unit sequentially over a shared ephemeral transfer volume, and
+the group's owner remains active until shared resources close. Result delivery
+and worker closure are separate facts. The worker uses the shared Artisan
+lifecycle; providers do not implement their own persistence rules.
 
 Scheduling, filesystem access, credentials, and evidence of cancellation
 depend on the provider. Verify the application and its required tools in each
@@ -209,9 +215,9 @@ For declarations, matching helpers, parent groups, and traversal, see
 ### Storage: Delta Lake and artifact locations
 
 Delta Lake tables store artifact content, metadata, provenance, and execution
-history as Parquet files on local or object storage. Local pipelines need no
-database service. External artifact bytes remain at separately recorded,
-verified locations.
+history as Parquet files on the local filesystem (enforced by
+`require_local_storage()`). Pipelines need no database service. External
+artifact bytes remain at separately recorded, verified locations.
 
 `ArtifactStore` and `ProvenanceStore` expose accepted results. For table layout,
 commit visibility, and recovery, see
@@ -226,8 +232,11 @@ directly in memory via `run_operation` and `Executor`). It selects the outputs
 to retain; Artisan derives their lineage from the children's ordinary
 declarations. When a multi-step method needs a data-dependent loop that inspects
 intermediate results to choose arguments for the next call, a creator can invoke
-other creators through configured [`CalledOperation`](../how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration)
-parameters under the parent step's boundary. See
+other creators or static `CompositeDefinition`s through configured
+[`CalledOperation`](../how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration)
+parameters under the parent step's cache and persistence boundary, with
+optional `runner_resources` overrides for isolated or remote callees (depth-1
+nesting only). See
 [Composites and Composition](composites-and-composition.md) for boundaries and
 [Writing Composite Operations](../how-to-guides/writing-composite-operations.md)
 for a complete example.

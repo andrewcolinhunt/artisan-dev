@@ -200,7 +200,7 @@ written. Those checks should still apply when private helpers move or disappear.
 
 Markers distinguish pipeline integration from resource requirements. The
 [development task list](contributor-tasks.md#dev-environment) describes
-which suites need Docker, object storage, or Modal credentials. Run the checks
+which suites need Docker or Modal credentials. Run the checks
 appropriate to the change and the repository's required pre-PR checks.
 
 CI runs the full tutorial suite on Linux and the first pipeline tutorial on
@@ -237,5 +237,5 @@ also require these container checks; `test-unit` remains service-free.
 
 Native platform checks and these container checks run in CI. Live Modal
 checks use the
-[qualification harness](../../tests/qualification/modal/final_launch.py).
+[qualification harness](https://github.com/dexterity-systems/artisan/blob/main/tests/qualification/modal/final_launch.py).
 They require a configured account and allocate temporary cloud resources.

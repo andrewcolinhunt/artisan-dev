@@ -44,8 +44,7 @@ If bundled source is unavailable, locate the installed implementation with
 them from `artisan.schemas`. Also inspect the downstream package's existing
 models and exports. Source inspection does not make internal helpers public:
 authoring imports come from `artisan.schemas`, `artisan.storage`, and
-`artisan.utils`, as applicable. The guide's conceptual `canonical_json_bytes`
-calls are not a public helper to import.
+`artisan.utils`, as applicable.
 
 ## Authoring decisions
 

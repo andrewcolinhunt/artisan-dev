@@ -221,7 +221,8 @@ pixi run -e dev test
 pixi run -e dev test-unit
 ```
 
-`test` includes local notebooks and requires Docker for container checks. Modal
+`test` runs unit, integration (including `large_deposit` RSS qualification on
+Linux), container, and local notebook tests; it requires local Docker. Modal
 checks are separate. See the
 [development task list](docs/contributing/contributor-tasks.md#dev-environment)
 for focused suites and their resource requirements.

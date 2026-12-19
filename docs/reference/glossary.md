@@ -18,10 +18,13 @@ individual tables. Artisan coordinates multi-table result visibility through
 ## Artifact
 
 Typed data identified by a hash of its type, canonical content, and
-semantic metadata. Artifacts start as mutable drafts;
-[finalization](#glossary-draft-finalize) protects their durable state.
-External storage locations do not affect
-identity. See [artifact types](../concepts/artifacts-and-content-addressing.md#artifact-types).
+semantic metadata. Built-in types are `MetricArtifact`,
+`ExecutionConfigArtifact`, `CSVArtifact`, `FileRefArtifact`,
+`AppendableArtifact`, and `ArrayArtifact`; applications can register custom
+types via [ArtifactTypeDef](#glossary-artifact-type-def). Artifacts start as
+mutable drafts; [finalization](#glossary-draft-finalize) protects their durable
+state. External storage locations do not affect identity. See
+[artifact types](../concepts/artifacts-and-content-addressing.md#artifact-types).
 
 ---
 
@@ -61,8 +64,11 @@ and reader that uses it must load the definition; see
 ## Step runner
 
 An execution component that places scientific or curator workers and owns their
-transport and process resources. Artisan includes `LocalRunner` and the optional
-`artisan.modal.ModalRunner`. The separate `artisan-submitit` package supplies
+transport and process resources. Artisan includes `LocalRunner` (creators,
+composites, and curators) and the optional `artisan.modal.ModalRunner`
+(`AssignmentRunner` only: creators and composites, not curators; invokes
+pre-deployed Modal `Cls` workers via `Cls.with_options()` over ephemeral Modal
+v2 transfer volumes). The separate `artisan-submitit` package supplies
 `SlurmRunner` and `SlurmIntraRunner`.
 Providers implement software resolution and worker launch using the contracts
 exported by `artisan.orchestration.runner_api`. Unit result handles and the shared
@@ -94,9 +100,16 @@ and skipped attempts never qualify.
 (glossary-called-operation)=
 ## CalledOperation
 
-A creator definition and its fixed settings, selected by key when you prepare
-and submit a step. The running operation uses that key to call the creator
-inside its own step. See
+A creator `OperationDefinition` or static `CompositeDefinition` paired with
+fixed parameters (and optional `runner_resources` overrides for isolated or
+remote callees), selected by key when you prepare and submit a step. The
+running operation invokes `run_operation(selection_key=...)` under the parent
+step's outer cache and persistence boundary; calls from a Process-2 prepared
+command (`calls_operations = True`) travel back to the parent worker over
+Unix-socket IPC (`ARTISAN_CALLBACK_*`). The parent worker routes
+worker-compatible callees in-process and dispatches foreign-environment callees
+to isolated local child workers or remote Modal `CallbackWorker` deployments.
+Callback nesting is limited to depth 1. See
 [Select calls through run configuration](../how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration).
 
 ---
@@ -115,11 +128,17 @@ See [cancellation](../concepts/error-handling.md#cancellation-and-uncertain-clea
 (glossary-composite)=
 ## Composite
 
-A reusable composition of operations with declared inputs and outputs. Defined
-by subclassing `CompositeDefinition` and implementing `compose()`. Running a
-composite with `pipeline.run()` executes its children in one worker per unit.
-Each `ctx.call()` declares internal wiring; `ctx.output()` chooses the outputs
-retained at the outer persistence and cache boundary.
+A reusable static composition of creators with declared inputs and outputs.
+Defined by subclassing `CompositeDefinition` and implementing `compose()`.
+A composite can run directly in Python (`run_operation` or
+[Executor](#glossary-executor)), as a static callee in
+[CalledOperation](#glossary-called-operation), or as a tracked pipeline step
+(`pipeline.run()` / `submit()`), where its children run sequentially in one
+worker per unit. `CompositeDefinition` supports `runner_resources`,
+`batch_strategy`, `group_by`, `independent_input_streams`, and
+`shared_input_roles`. Each `ctx.call()` declares internal wiring;
+`ctx.output()` chooses the outputs retained at the outer persistence and cache
+boundary.
 
 ---
 
@@ -211,18 +230,22 @@ the required installation or image before execution. See
 (glossary-execution-config)=
 ## BatchStrategy
 
-Per-operation configuration controlling how work is divided and distributed.
-Fields include `artifacts_per_unit`, `units_per_worker`, `max_workers`, and
-`estimated_seconds` (available to runners as a scheduling hint). Set
-as the `batch_strategy` attribute on an [OperationDefinition](#glossary-operation-definition).
+Per-operation or per-composite configuration controlling how work is divided
+and distributed. Fields include `artifacts_per_unit`, `units_per_worker`,
+`max_workers`, and `estimated_seconds` (available to runners as a scheduling
+hint). Set as the `batch_strategy` attribute on an
+[OperationDefinition](#glossary-operation-definition) or
+[CompositeDefinition](#glossary-composite).
 
 ---
 
 (glossary-execution-context)=
 ## ExecutionContext
 
-A frozen dataclass carrying an execution's identities, worker and step details,
-store reference, and staging location.
+A frozen dataclass used in store-bound curator execution and replay capture,
+carrying execution identities, worker and step details, a store reference, and
+staging location. Store-blind creator and composite workers use
+`AssignmentDispatch` and `WorkerExecutionContext` instead.
 
 ---
 
@@ -260,11 +283,16 @@ software. See [direct operation calls](../how-to-guides/writing-creator-operatio
 ## FailurePolicy
 
 Controls how the framework handles individual execution failures within a step.
-`CONTINUE` (default) logs failures and commits successful items, reporting
-failure counts in [StepResult](#glossary-step-result). `FAIL_FAST` makes an
-observed failure return a failed step result with no downstream outputs. The
-failure diagnostic and any previously accepted sibling results remain available
-for inspection.
+`CONTINUE` (default) logs scientific failures and commits successful units,
+reporting failure counts in [StepResult](#glossary-step-result) and producing a
+`partial` step when both successes and scientific failures occur. On a closed
+unit infrastructure failure (`AssignmentInfrastructureError`), `CONTINUE` halts
+new dispatches and marks remaining same-pack and queued units failed while
+letting healthy active sibling packs drain and commit for audit and cache
+reuse, then publishes the step as `failed`. `FAIL_FAST` stops and cancels active
+sibling work on an observed unit failure or infrastructure error and returns a
+`failed` step result with no downstream outputs; any previously accepted sibling
+results remain available for inspection.
 
 ---
 
@@ -272,9 +300,10 @@ for inspection.
 ## GroupByStrategy
 
 The strategy for pairing input [roles](#glossary-role) before dispatch, set via
-`OperationDefinition.group_by`: `ZIP`, `LINEAGE`, `CROSS_PRODUCT`, or `NAME`.
-See [Pairing strategies](../concepts/operations-model.md#pairing-strategies) for
-matching rules, unmatched inputs, and ambiguity handling.
+`group_by` on an [OperationDefinition](#glossary-operation-definition) or
+[CompositeDefinition](#glossary-composite): `ZIP`, `LINEAGE`, `CROSS_PRODUCT`,
+or `NAME`. See [Pairing strategies](../concepts/operations-model.md#pairing-strategies)
+for matching rules, unmatched inputs, and ambiguity handling.
 
 ---
 
@@ -448,11 +477,12 @@ static role mapping.
 
 A separate directory tree created for each
 [creator operation](#glossary-creator-operation) execution. Contains three
-phase subdirectories: `preprocess/` (input adaptation), `execute/` (computation
-outputs), and `postprocess/` (draft artifact construction). Materialized inputs
-live separately in `materialized_inputs/`. This organizes files; it is not a
-security boundary. `preserve_working=True` retains working directories for
-inspection. Interrupted work may also leave directories behind; see
+phase subdirectories (`preprocess/`, `execute/`, and `postprocess/`),
+`materialized_inputs/` for materialized input files, `files_outputs/` for
+retained external output files, and `tool_output.log` for captured tool
+stdout and stderr. This organizes files; it is not a security boundary.
+`preserve_working=True` retains working directories for inspection. Interrupted
+work may also leave directories behind; see
 [debugging executions](../how-to-guides/debugging-executions.md).
 
 ---
@@ -545,8 +575,10 @@ operation. `None` for pure-Python operations.
 (glossary-worker-config)=
 ## WorkerConfig
 
-An internal configuration model for storage access, scratch paths, cleanup
-preferences, and worker metadata. Software dependencies belong to
+An internal configuration model used by curator execution and replay capture
+for storage access, scratch paths, cleanup preferences, and worker metadata.
+Store-blind creator and composite workers use `AssignmentDispatch` and
+`WorkerExecutionContext` instead. Software dependencies belong to
 [Environment](#glossary-environment) declarations.
 
 ---
