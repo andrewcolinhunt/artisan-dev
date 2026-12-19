@@ -4,7 +4,19 @@ on:
   push:
     branches: [main]
     paths:
+      - .github/workflows/docker.yaml
       - docker/artisan-worker/**
+      - docker/examples/data_generator/**
+      - src/**
+      - skills/pipeline-operate/**
+      - pyproject.toml
+      - pixi.lock
+      - README.md # the Dockerfile copies it
+  pull_request:
+    paths:
+      - .github/workflows/docker.yaml
+      - docker/artisan-worker/**
+      - docker/examples/data_generator/**
       - src/**
       - skills/pipeline-operate/**
       - pyproject.toml
@@ -18,24 +30,59 @@ concurrency:
 
 jobs:
   artisan-worker:
-    # Publish only from the upstream repo — forks lack push rights to the
-    # dexterity-systems ghcr namespace, and a fork's main is a sync mirror.
-    if: github.repository == 'dexterity-systems/artisan'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: docker/login-action@v3
+      - name: Build artisan-worker image
+        run: >-
+          docker build
+          -f docker/artisan-worker/Dockerfile
+          -t artisan-worker:ci
+          .
+
+      - name: Smoke-test artisan-worker image
+        run: |
+          docker run --rm artisan-worker:ci python - <<'PY'
+          import artisan
+          from artisan.inspection import list_operating_guides, read_operating_guide
+
+          catalog = list_operating_guides()
+          assert catalog.origin == "package", catalog.origin
+          assert catalog.artisan_version == artisan.__version__
+          for entry in catalog.topics:
+              guide = read_operating_guide(entry.topic)
+              assert guide.content_bytes == entry.content_bytes
+          print("Verified artisan-worker image:", artisan.__version__)
+          PY
+          docker run --rm \
+            -v "$PWD/docker/examples/data_generator/demo_in_container.py:/app/demo_in_container.py:ro" \
+            artisan-worker:ci \
+            python /app/demo_in_container.py
+
+      # Publish only from the upstream repo's main branch — forks lack push
+      # rights to the dexterity-systems ghcr namespace.
+      - name: Log in to GitHub Container Registry
+        if: >-
+          github.repository == 'dexterity-systems/artisan'
+          && github.ref == 'refs/heads/main'
+          && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # latest follows development; sha-<short> selects a specific commit build.
-      - uses: docker/metadata-action@v5
+      - name: Extract Docker metadata
+        if: >-
+          github.repository == 'dexterity-systems/artisan'
+          && github.ref == 'refs/heads/main'
+          && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: docker/metadata-action@v5
         id: meta
         with:
           images: ghcr.io/dexterity-systems/artisan-worker
@@ -43,7 +90,12 @@ jobs:
             type=raw,value=latest
             type=sha
 
-      - uses: docker/build-push-action@v6
+      - name: Push artisan-worker image
+        if: >-
+          github.repository == 'dexterity-systems/artisan'
+          && github.ref == 'refs/heads/main'
+          && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: docker/artisan-worker/Dockerfile
