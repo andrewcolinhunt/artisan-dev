@@ -247,7 +247,7 @@ markers = [
 # without it and with `files = ["src", "tests"]` mypy sees the same file
 # under both `src.artisan.*` and `artisan.*` and aborts.
 mypy_path = "src"
-files = ["src/artisan", "tests"]
+files = ["src/artisan", "src/artisan_mcp", "tests"]
 exclude = "^_dev/"
 python_version = "3.12"
 warn_return_any = true
@@ -310,7 +310,7 @@ extend-select = [
   "PL",       # pylint
   "PT",       # flake8-pytest-style
   # PTH (flake8-use-pathlib) disabled: framework uses str paths + os.path
-  # to support cloud URIs (S3/GCS).
+  # for fsspec filesystem interoperability.
   "RET",      # flake8-return
   "RUF",      # Ruff-specific
   "SIM",      # flake8-simplify
@@ -338,9 +338,6 @@ extend-immutable-calls = ["typer.Option", "typer.Argument"]
 # relies on the signature shape, so renaming the arg or dropping it is
 # not an option.
 "src/**" = ["ARG001", "ARG002"]
-# No future-annotations: cloudpickled route handlers are rebuilt in the
-# endpoint container, where string annotations cannot resolve.
-"src/artisan/execution/tool_endpoint/deploy.py" = ["I002"]
 # Tests: allow unused fixture args (ARG — capsys/monkeypatch declared to
 # activate), late imports (E402 — rootutils setup before project imports),
 # prints (T20 — diagnostic output in debugging tests), pytest-style rules

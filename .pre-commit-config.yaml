@@ -91,7 +91,6 @@ repos:
         pass_filenames: false
         args: ["src/artisan", "src/artisan_mcp", "tests"]
         additional_dependencies:
-          - botocore
           - cloudpickle
           - fastapi==0.135.4
           - fastmcp>=3.4.0
