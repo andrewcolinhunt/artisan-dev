@@ -733,7 +733,9 @@ class ProvenanceStore:
                     )
                     .unique()
                 )
-                stop_types = list(set(stop_at_types)) if stop_at_types else []
+                stop_types = (
+                    [str(t) for t in set(stop_at_types)] if stop_at_types else []
+                )
                 visited = seeds_df.select(
                     pl.col("root_id"), pl.col("root_id").alias("node_id")
                 )
