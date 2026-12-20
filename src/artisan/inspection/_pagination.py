@@ -36,6 +36,7 @@ def paginate(
     omitted_fields: list[str] | None = None,
     budget: int = MAX_PAYLOAD_BYTES,
     hint: str | None = None,
+    limit_key: str = "limit",
 ) -> dict[str, Any]:
     """Return a whole-row page, including a portable continuation.
 
@@ -90,7 +91,11 @@ def paginate(
             if next_cursor is None
             else {
                 "capability": capability,
-                "arguments": {**arguments, "limit": limit, "cursor": next_cursor},
+                "arguments": {
+                    **arguments,
+                    limit_key: limit,
+                    "cursor": next_cursor,
+                },
             }
         )
         return {

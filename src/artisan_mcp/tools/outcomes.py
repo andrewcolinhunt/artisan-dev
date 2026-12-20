@@ -11,16 +11,21 @@ from pydantic import Field
 from artisan.inspection.models import (
     AssessmentResult,
     ComparisonResult,
+    InspectMetricsResult,
     output_schema,
 )
 from artisan.inspection.requests import (
+    MetricsView,
     PageLimit,
+    StepNumber,
 )
 from artisan.visualization.comparison import ComparisonSpec
 from artisan.visualization.outcomes import (
     ArtifactId,
     AssessmentSpec,
     Label,
+    MetadataKey,
+    MetricPath,
     OutcomeSelection,
 )
 from artisan_mcp._boundary import inspection_tool
@@ -29,6 +34,44 @@ from artisan_mcp._common import READ_ONLY
 
 def register(mcp: FastMCP) -> None:
     """Register individual read-only tools using the core request definitions."""
+
+    @mcp.tool(annotations=READ_ONLY, output_schema=output_schema(InspectMetricsResult))
+    def artisan_inspect_metrics(
+        ctx: Context,
+        pipeline_run_id: Label,
+        step_name: Label | None = None,
+        step_number: StepNumber | None = None,
+        step_run_id: ArtifactId | None = None,
+        role: Label | None = None,
+        view: MetricsView = "schema",
+        metric_paths: list[MetricPath] | None = None,
+        metadata_keys: list[MetadataKey] | None = None,
+        limit: PageLimit = 50,
+        cursor: str | None = None,
+    ) -> ToolResult:
+        """Describe metric JSON keys and ranges or read exact unrounded metric values.
+
+        Call view='schema' before artisan_assess_outcomes or artisan_compare_runs to
+        discover exact nested metric_paths, value_types, unrounded min/max ranges, and
+        metadata_keys_present. Role is optional when the step emits one metric role;
+        multi-role steps fail fast listing available_roles. View='values' pages unrounded JSON.
+        """
+        return inspection_tool(
+            "inspect_metrics",
+            {
+                "pipeline_run_id": pipeline_run_id,
+                "step_name": step_name,
+                "step_number": step_number,
+                "step_run_id": step_run_id,
+                "role": role,
+                "view": view,
+                "metric_paths": metric_paths,
+                "metadata_keys": metadata_keys,
+                "limit": limit,
+                "cursor": cursor,
+            },
+            ctx=ctx,
+        )
 
     @mcp.tool(annotations=READ_ONLY, output_schema=output_schema(AssessmentResult))
     def artisan_assess_outcomes(

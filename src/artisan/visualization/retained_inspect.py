@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import Any
 
 import polars as pl
 from pydantic import ValidationError
@@ -29,13 +30,13 @@ from artisan.storage.core.execution_source import (
     read_execution_source,
 )
 from artisan.storage.core.step_history import (
-    read_named_current_step,
     read_step_history,
     select_current_steps,
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.utils.log_paths import failure_log_relative_path
 from artisan.utils.path import uri_join, uri_parent
+from artisan.visualization._read import select_step_attempt
 from artisan.visualization.inspect import _FAILURES_SCHEMA
 
 
@@ -65,13 +66,49 @@ def retained_failures(
 
 
 def retained_step_failures(
-    committer: RetainedCommitter, *, pipeline_run_id: str, step_name: str
+    committer: RetainedCommitter,
+    *,
+    pipeline_run_id: str,
+    step_name: str | None = None,
+    step_number: int | None = None,
+    step_run_id: str | None = None,
+    out_attempt: dict[str, Any] | None = None,
 ) -> pl.DataFrame:
-    """Read failure-log membership at the highest matching current position."""
+    """Read failure-log membership for one selected step attempt."""
     with committer._read_snapshot() as snapshot:
-        state = read_named_current_step(snapshot, pipeline_run_id, step_name)
+        _, attempts = read_step_history(snapshot)
+        state = select_step_attempt(
+            attempts,
+            pipeline_run_id=pipeline_run_id,
+            step_name=step_name,
+            step_number=step_number,
+            step_run_id=step_run_id,
+            allow_missing=True,
+        )
+        if state is not None and out_attempt is not None:
+            out_attempt["step_name"] = state.step_name
+            out_attempt["step_number"] = state.step_number
+            out_attempt["step_run_id"] = state.step_run_id
         members = _execution_membership(snapshot, [state]) if state is not None else ()
         return _failure_rows(committer, members)
+
+
+def retained_delivery_diagnostics(
+    committer: RetainedCommitter, execution_run_id: str
+) -> DeliveryDiagnostics | None:
+    """Read validated ``DeliveryDiagnostics`` for one completed execution.
+
+    Returns None when optional diagnostics are absent or for curator executions.
+    Raises ``FileNotFoundError`` for an unknown execution and
+    ``StoreIntegrityError`` on seal or diagnostic-contract mismatch.
+    """
+    source = read_execution_source(committer, execution_run_id)
+    if source is None:
+        msg = f"Completed execution {execution_run_id!r} not found"
+        raise FileNotFoundError(msg)
+    if isinstance(source, CuratorExecutionSource):
+        return None
+    return _scientific_diagnostics(committer, source)
 
 
 def _failure_rows(

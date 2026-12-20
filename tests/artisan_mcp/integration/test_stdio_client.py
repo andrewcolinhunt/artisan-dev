@@ -44,6 +44,11 @@ _READ_TOOLS = {
     "artisan_get_step_logs",
     "artisan_get_provenance_graph",
     "artisan_diagnose_run",
+    "artisan_inspect_metrics",
+    "artisan_inspect_artifact",
+    "artisan_inspect_arrays",
+    "artisan_get_run_timings",
+    "artisan_get_execution_diagnostics",
 }
 
 
@@ -170,6 +175,7 @@ async def _catalog(session: ClientSession) -> dict[str, Any]:
     capabilities = await _call(session, "artisan_capabilities")
     assert capabilities["read_only"] is True
     assert capabilities["delta_root"] is None
+    assert capabilities["files_root"] is None
     assert capabilities["error_count"] == 0
     assert capabilities["name_collision_count"] == 0
     sources = await _call(session, "artisan_capabilities", {"view": "sources"})

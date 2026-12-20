@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import dataclass
 
 import polars as pl
 
@@ -99,9 +100,86 @@ def _references_for_states(
     return _references(snapshot, selected, pipeline_run_id)
 
 
-def _step_exports(
+@dataclass(frozen=True)
+class StepArtifactQueryResult:
+    """Accepted step exports preserving each item's output role and attempt identity."""
+
+    state: StepState | None
+    available_roles: tuple[str, ...]
+    items: tuple[tuple[str, ArtifactRef], ...]
+
+
+def query_step_artifacts(
+    committer: RetainedCommitter,
+    *,
+    pipeline_run_id: str,
+    step_name: str | None = None,
+    step_number: int | None = None,
+    step_run_id: str | None = None,
+    role: str | None = None,
+    artifact_type: str | None = None,
+) -> StepArtifactQueryResult:
+    """List accepted exports for one selected step attempt, preserving output role.
+
+    Distinct output roles remain separate entries even when they reference the
+    same artifact ID; repeated occurrences within the same ``(step, role, id)``
+    collapse deterministically.
+    """
+    from artisan.visualization._read import select_step_attempt
+
+    with committer._read_snapshot() as snapshot:
+        _, attempts = read_step_history(snapshot)
+        state = select_step_attempt(
+            attempts,
+            pipeline_run_id=pipeline_run_id,
+            step_name=step_name,
+            step_number=step_number,
+            step_run_id=step_run_id,
+            allow_missing=True,
+        )
+        if state is None:
+            return StepArtifactQueryResult(state=None, available_roles=(), items=())
+        if state.status not in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:
+            return StepArtifactQueryResult(state=state, available_roles=(), items=())
+
+        available = tuple(sorted(state.output_roles))
+        selected_roles: dict[tuple[int, str, str], str] = {}
+        selected_ids: dict[tuple[int, str], str] = {}
+        for export_role, item in _step_exports_with_roles(snapshot, state, role=role):
+            if artifact_type is not None and item.artifact_type != artifact_type:
+                continue
+            role_key = (state.step_number, export_role, item.artifact_id)
+            if (
+                role_key in selected_roles
+                and selected_roles[role_key] != item.artifact_type
+            ):
+                msg = "Exported content has conflicting artifact types"
+                raise StoreIntegrityError(msg)
+            selected_roles[role_key] = item.artifact_type
+            id_key = (state.step_number, item.artifact_id)
+            if id_key in selected_ids and selected_ids[id_key] != item.artifact_type:
+                msg = "Exported content has conflicting artifact types"
+                raise StoreIntegrityError(msg)
+            selected_ids[id_key] = item.artifact_type
+
+        refs = {
+            (ref.current_step_number, ref.artifact_id): ref
+            for ref in _references(snapshot, selected_ids, pipeline_run_id)
+        }
+        items = tuple(
+            (export_role, refs[(step_num, artifact_id)])
+            for step_num, export_role, artifact_id in sorted(selected_roles)
+        )
+        return StepArtifactQueryResult(
+            state=state,
+            available_roles=available,
+            items=items,
+        )
+
+
+def _step_exports_with_roles(
     snapshot: RetainedReadSnapshot, state: StepState, *, role: str | None = None
-) -> Iterator[ProjectedOccurrence]:
+) -> Iterator[tuple[str, ProjectedOccurrence]]:
     plan = snapshot.completed_control_plan(f"step_result:{state.step_run_id}")
     if not isinstance(plan, (StepResultPlan, CuratorCommitPlan, CuratorReusePlan)):
         msg = "Current step has no matching terminal selection plan"
@@ -126,7 +204,8 @@ def _step_exports(
             occurrences = {item.address: item for item in projection.occurrences}
             for group in projection.exports:
                 if role is None or group.role == role:
-                    yield from (occurrences[address] for address in group.occurrences)
+                    for address in group.occurrences:
+                        yield group.role, occurrences[address]
         return
     curator, _ = read_curator_source_metadata(snapshot, plan, terminal)
     occurrences = {
@@ -135,7 +214,15 @@ def _step_exports(
     }
     for group in curator.projection.outputs:
         if role is None or group.role == role:
-            yield from (occurrences[address] for address in group.occurrences)
+            for address in group.occurrences:
+                yield group.role, occurrences[address]
+
+
+def _step_exports(
+    snapshot: RetainedReadSnapshot, state: StepState, *, role: str | None = None
+) -> Iterator[ProjectedOccurrence]:
+    for _, occurrence in _step_exports_with_roles(snapshot, state, role=role):
+        yield occurrence
 
 
 def _references(
