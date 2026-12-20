@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Self
 from artisan.execution.assignment_reply import AssignmentReply, AssignmentReplyContext
 from artisan.execution.assignment_transport import AdmittedAssignment
 from artisan.execution.local_call import InertWorkerCall, LocalCallHandle
+from artisan.execution.runtime_compatibility import overlay_package_versions
 from artisan.execution.unit_command_gate import PackedUnitGate
 from artisan.execution.worker_bootstrap import serialize_worker_call
 from artisan.schemas.execution.assignment import AssignmentAttempt, SealedDelivery
@@ -122,6 +123,7 @@ class LocalAssignmentHandle(LocalCallHandle[SealedDelivery]):
             compatibility=request.bindings.compatibility,
             kwargs={"working_root": directory / "worker"},
             application_modules=request.bindings.application_modules,
+            overlay_packages=overlay_package_versions(request.bindings.worker),
         )
         self._check_cancelled()
         context = AssignmentReplyContext(

@@ -663,6 +663,12 @@ def _publication_unit_counts(
 def _exports(
     manifest: RetainedInspectionManifest, state: StepState
 ) -> tuple[ProjectedOccurrence, ...]:
+    return tuple(item for _, item in _role_exports(manifest, state))
+
+
+def _role_exports(
+    manifest: RetainedInspectionManifest, state: StepState
+) -> tuple[tuple[str, ProjectedOccurrence], ...]:
     if state.status not in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:
         return ()
     assert manifest.runs is not None
@@ -681,13 +687,13 @@ def _exports(
             for item in source.projection.occurrences
         }
         return tuple(
-            inventory[address]
+            (group.role, inventory[address])
             for group in source.projection.outputs
             for address in group.occurrences
         )
     assert isinstance(selected, InspectedCurrentUnits)
     sources = {item.delivery.delivery_id: item for item in manifest.sources}
-    exported: list[ProjectedOccurrence] = []
+    exported: list[tuple[str, ProjectedOccurrence]] = []
     for unit in selected.units:
         if unit.error is None:
             assert unit.execution_run_id is not None
@@ -696,7 +702,7 @@ def _exports(
                 item.address: item for item in scientific.projection.occurrences
             }
             exported.extend(
-                inventory[address]
+                (group.role, inventory[address])
                 for group in scientific.projection.exports
                 for address in group.occurrences
             )

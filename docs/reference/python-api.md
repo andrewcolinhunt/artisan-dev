@@ -35,9 +35,9 @@ signature and docstring for arguments, defaults, return values, and exceptions.
 | Expose read-only inspection over MCP | `artisan_mcp` | `build_mcp_app` |
 | Read installed operating guidance | `artisan.inspection` | `list_operating_guides`, `read_operating_guide` |
 | Save and reload complete reports | `artisan.inspection` | `export_evidence`, `load_evidence_export` |
-| Assess recorded metrics or compare selected attempts | `artisan.visualization` | `OutcomeSelection`, `AssessmentSpec`, `assess_outcomes`, `ComparisonSpec`, `compare_runs` |
-| Traverse provenance | `artisan.provenance` | `provenance_edges`, `walk_forward`, `walk_backward` |
-| Read direct retained edges, with optional role and execution filters | `artisan.storage` | `ArtifactStore.provenance.load_direct_edges_df` |
+| Assess recorded metrics, export exact metric DataFrames, or compare selected attempts | `artisan.visualization` | `OutcomeSelection`, `read_metric_observations`, `MetricObservationSet.to_dataframe`, `AssessmentSpec`, `assess_outcomes`, `ComparisonSpec`, `MetadataKeyMatch`, `compare_runs` |
+| Traverse provenance and project cardinality-checked lineage tables | `artisan.provenance` | `project_lineage`, `AnchorSpec`, `AncestorSpec`, `DescendantSpec`, `LineageHopSpec`, `LineageAmbiguityError`, `provenance_edges`, `walk_forward`, `walk_backward` |
+| Read run-scoped membership, batch multi-hop lineage, and direct retained edges | `artisan.storage` | `ArtifactStore.provenance.load_accepted_membership_df`, `trace_ancestors_df`, `trace_descendants_df`, `load_direct_edges_df` |
 | Implement a runner provider | `artisan.orchestration.runner_api` | `LocalRunner`, `AssignmentAttempt`, `AssignmentHandle`, `CuratorHandle`, `WorkerOwner`, `PreparedCalledOperation` |
 | Emit single-unit in-flight diagnostic progress | `artisan.execution.progress` | `report_progress`, `PROGRESS_FILE_ENV` |
 | Prepare and run workers on Modal | `artisan.modal` | `ModalRunner`, `ModalVolumeBinding`, `CANONICAL_MODAL_GPU_TYPES` |

@@ -13,13 +13,11 @@ operation catalog (`artisan op list --load-module <app>` and
 use installed definitions and examples. Do not infer role names from class
 names.
 
-Use [Build a Pipeline](../../docs/how-to-guides/building-a-pipeline.md) for maintained
-examples, [Configure Execution](../../docs/how-to-guides/configuring-execution.md)
-for policies and resources, and
-[Run Remote Workers](../../docs/how-to-guides/running-remote-workers.md) or the
-portable [Modal execution reference](references/modal-execution.md) for remote
-deployments. In an installed application, use the published guides and installed
-public docstrings instead of requiring repository source paths.
+Use [execution and policies](references/execution-and-policies.md) for wiring
+examples, execution policies, batching, caching, and software preparation, and
+the [Modal execution reference](references/modal-execution.md) for remote Modal
+deployments. Use `artisan op describe` and installed public docstrings for exact
+operation signatures.
 
 ## Choose durable boundaries
 
@@ -43,19 +41,24 @@ Operation declarations independently select their command environments.
 
 Call the chosen runner's preparation methods for the definitions and effective
 parameters before execution when software must be built or installed. When a
-step uses [configured creator calls](../../docs/how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration),
-pass the same `called_operations` mapping to preparation and submission. See
-[Prepare Execute Environments](../../docs/how-to-guides/execute-environments.md).
+step uses configured creator calls (`CalledOperation`; see the
+`operation-write` skill), pass the same `called_operations` mapping to
+preparation and submission. See
+[execution and policies](references/execution-and-policies.md).
 Use provider documentation for its preparation, credentials, storage access, and
 resource requirements. Core does not reconstruct arbitrary provider instances.
 
-Keep runtime data and model weights separate from dependency declarations. Supply
-credentials through the supported live storage/runtime configuration, not durable
-operation params or output labels. Storage access depends on the provider: Modal
-keeps the authoritative store and managed files local on the controller and
-transfers each unit's frozen inputs and staged outputs through an ephemeral Modal
-volume, whereas Slurm (`artisan-submitit`) requires node-visible access to the
-same authoritative store and managed files. Never invent a custom local mirror
+Keep runtime data and model weights separate from dependency declarations.
+Storage, runner, and cloud-provider credentials live exclusively in the
+driver/controller environment (for example, host Modal tokens or `StorageConfig`
+for local/controller access) — never in durable operation params, output labels,
+or canonical software declarations. Scientific workers are store-blind: they
+never receive personal shell credentials and never write directly to the
+authoritative store. Storage access depends on the provider: Modal keeps the
+authoritative store and managed files local on the controller and transfers each
+unit's frozen inputs and staged outputs through an ephemeral Modal volume,
+whereas Slurm (`artisan-submitit`) requires node-visible access to the same
+authoritative store and managed files. Never invent a custom local mirror
 fallback.
 
 For Modal pipelines, configure one `ModalRunner` per distinct tool-environment

@@ -185,7 +185,7 @@ def _lookup_modal_cls(callee: RemoteModalCalledOperation) -> Any:
         callee.method_name,
         callee.function,
         environment_name=callee.environment_name,
-        max_containers=None,
+        max_containers=callee.max_containers,
     )
 
 

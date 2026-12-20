@@ -11,7 +11,7 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from artisan.execution.environments import _wheel_builder
 from artisan.execution.environments.native_activation import (
@@ -33,7 +33,10 @@ from artisan.execution.environments.pixi import (
     run_pixi,
 )
 from artisan.execution.environments.preparation_lock import preparation_lock
-from artisan.execution.environments.source import read_environment_inputs
+from artisan.execution.environments.source import (
+    read_environment_inputs,
+    resolve_overlay_roots,
+)
 from artisan.execution.environments.source_membership import (
     MembershipCache,
     source_matches,
@@ -53,15 +56,15 @@ _StatStamp = tuple[int, int, int, int, int, int]
 _RACY_WINDOW_NS = 50_000_000
 _MAX_LOOKUP_CACHE = 128
 
+_LookupCacheKey = tuple[str, str, str, tuple[str, ...], str, str, str]
+
 _NATIVE_LOOKUP_CACHE_LOCK = threading.RLock()
-_NATIVE_LOOKUP_CACHE: OrderedDict[
-    tuple[str, str, str, str, str, str], _CachedLookup
-] = OrderedDict()
+_NATIVE_LOOKUP_CACHE: OrderedDict[_LookupCacheKey, _CachedLookup] = OrderedDict()
 
 
 @dataclass(frozen=True)
 class _LookupValidationSnapshot:
-    source_root: Path
+    source_roots: tuple[Path, ...]
     regular_files: tuple[tuple[str, _StatStamp], ...]
     directories: tuple[tuple[str, _StatStamp], ...]
     absent_paths: tuple[str, ...]
@@ -78,7 +81,7 @@ class _LookupValidationSnapshot:
         is_reg = stat.S_ISREG
         is_dir = stat.S_ISDIR
         try:
-            if self.source_root.resolve() != self.source_root:
+            if any(root.resolve() != root for root in self.source_roots):
                 return False
             current_script, current_hatch = _wheel_builder.builder_recipe_key()
             if (
@@ -163,7 +166,11 @@ def prepare_native_environment(
                 install_locked(
                     workspace / captured.source.manifest_name,
                     declaration.name,
-                    skip=tuple(package.name for package in inputs.packages),
+                    skip=tuple(
+                        package.name
+                        for package in inputs.packages
+                        if not package.is_overlay
+                    ),
                 )
                 prefix = workspace / ".pixi/envs" / declaration.name
                 if paths:
@@ -219,12 +226,13 @@ def lookup_native_environment(
     selected_platform = native_platform()
     resolved_cache = cache_root.resolve()
     backend_script, hatch_version = _wheel_builder.builder_recipe_key()
-    cache_key: tuple[str, str, str, str, str, str] | None = None
+    cache_key: _LookupCacheKey | None = None
     if isinstance(declaration.manifest, Path):
         cache_key = (
             str(resolved_cache),
             str(declaration.manifest),
             declaration.name,
+            tuple(str(path) for path in declaration.extra_packages),
             selected_platform,
             hatch_version,
             backend_script,
@@ -242,6 +250,7 @@ def lookup_native_environment(
                     del _NATIVE_LOOKUP_CACHE[cache_key]
 
     inputs = read_environment_inputs(declaration, platform=selected_platform)
+    expected_package_roots = frozenset(package.root for package in inputs.packages)
     builder_digest = _wheel_builder.wheel_builder_digest(selected_platform)
     membership_cache: MembershipCache = {}
     root = resolved_cache / "native"
@@ -258,6 +267,7 @@ def lookup_native_environment(
             builder_digest=builder_digest,
             selected_manifest_sha256=inputs.selected_manifest_sha256,
             selected_lock_sha256=inputs.selected_lock_sha256,
+            expected_package_roots=expected_package_roots,
         ):
             continue
         if source_matches(inputs, target.source, _membership_cache=membership_cache):
@@ -299,11 +309,14 @@ def _candidate_matches_header(
     builder_digest: str,
     selected_manifest_sha256: str,
     selected_lock_sha256: str,
+    expected_package_roots: frozenset[str],
 ) -> bool:
     if (
         target.platform != selected_platform
         or target.source.name != declaration.name
         or target.source.manifest_name != declaration.manifest.name
+        or {package.root for package in target.source.packages}
+        != expected_package_roots
     ):
         return False
     if target.wheels and any(
@@ -502,7 +515,15 @@ def _capture_lookup_snapshot(
     racy_dirs: dict[str, tuple[tuple[str, str], ...]] = {}
 
     try:
+        overlay_roots = resolve_overlay_roots(declaration)
+        source_roots = (source_root, *overlay_roots.values())
+        if any(root.resolve() != root for root in source_roots):
+            return None
         _record_dir(dir_map, source_root, capture_ns=capture_ns, racy_dirs=racy_dirs)
+        for overlay_root in overlay_roots.values():
+            _record_dir(
+                dir_map, overlay_root, capture_ns=capture_ns, racy_dirs=racy_dirs
+            )
         _record_reg(reg_map, manifest, capture_ns=capture_ns, racy_files=racy_files)
         _record_reg(
             reg_map,
@@ -511,27 +532,41 @@ def _capture_lookup_snapshot(
             racy_files=racy_files,
         )
         for item in target.source.files:
-            _record_path_components_and_file(
-                source_root,
-                item.path,
-                reg_map=reg_map,
-                dir_map=dir_map,
-                capture_ns=capture_ns,
-                racy_files=racy_files,
-                racy_dirs=racy_dirs,
-            )
+            parts = PurePosixPath(item.path).parts
+            overlay_prefix = f"{parts[0]}/{parts[1]}" if len(parts) > 2 else ""
+            if overlay_prefix in overlay_roots:
+                _record_path_components_and_file(
+                    overlay_roots[overlay_prefix],
+                    "/".join(parts[2:]),
+                    reg_map=reg_map,
+                    dir_map=dir_map,
+                    capture_ns=capture_ns,
+                    racy_files=racy_files,
+                    racy_dirs=racy_dirs,
+                )
+            else:
+                _record_path_components_and_file(
+                    source_root,
+                    item.path,
+                    reg_map=reg_map,
+                    dir_map=dir_map,
+                    capture_ns=capture_ns,
+                    racy_files=racy_files,
+                    racy_dirs=racy_dirs,
+                )
         for package in target.source.packages:
-            pkg_root = (
-                source_root
-                if package.root == "."
-                else _record_dir_chain(
+            if package.root in overlay_roots:
+                pkg_root = overlay_roots[package.root]
+            elif package.root == ".":
+                pkg_root = source_root
+            else:
+                pkg_root = _record_dir_chain(
                     source_root,
                     package.root,
                     dir_map=dir_map,
                     capture_ns=capture_ns,
                     racy_dirs=racy_dirs,
                 )
-            )
             _record_dir(dir_map, pkg_root, capture_ns=capture_ns, racy_dirs=racy_dirs)
             for scan_root in package.scan_roots:
                 _record_scan_root(
@@ -596,7 +631,7 @@ def _capture_lookup_snapshot(
     except (OSError, ValueError):
         return None
     return _LookupValidationSnapshot(
-        source_root=source_root,
+        source_roots=source_roots,
         regular_files=tuple(reg_map.items()),
         directories=tuple(dir_map.items()),
         absent_paths=tuple(sorted(absent_lstat)),

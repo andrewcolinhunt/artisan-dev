@@ -81,6 +81,42 @@ class OperatingGuideTopic(_OperatingGuide, _GuideMetadata):
     markdown: str
 
 
+class GuideTopicMetadata(_GuideMetadata):
+    """Per-topic metadata for one guide in the generalized guide catalog."""
+
+
+class GuideSummary(_StrictModel):
+    """One discovered skill's guide metadata without Markdown text."""
+
+    guide_id: str
+    distribution: str
+    package_version: str
+    origin: _Origin
+    description: str
+    default_topic: str
+    topics: tuple[GuideTopicMetadata, ...]
+
+
+class GuideCatalog(_StrictModel):
+    """Catalog of all installed Artisan and downstream skill guides."""
+
+    guidance_format_version: Literal["1"] = "1"
+    artisan_version: str
+    guides: tuple[GuideSummary, ...]
+
+
+class GuideTopic(_GuideMetadata):
+    """One complete UTF-8 guide topic from any installed Artisan or downstream skill."""
+
+    guidance_format_version: Literal["1"] = "1"
+    artisan_version: str
+    distribution: str
+    package_version: str
+    guide_id: str
+    origin: _Origin
+    markdown: str
+
+
 def _unavailable() -> ArtisanError:
     return ArtisanError(
         ErrorCode.OPERATING_GUIDANCE_UNAVAILABLE,
@@ -191,6 +227,83 @@ def read_operating_guide(topic: str = "workflow") -> OperatingGuideTopic:
         artisan_version=__version__,
         origin=origin,
         markdown=markdown,
+    )
+    ensure_fits(
+        result.model_dump(mode="python"),
+        hint="The complete guide topic exceeds the budget; split its authored content.",
+    )
+    return result
+
+
+def list_guides() -> GuideCatalog:
+    """List all installed Artisan and downstream skill guides without store access.
+
+    Returns:
+        Sorted guide catalog with distribution, version, origin, and topic digests.
+
+    Raises:
+        ArtisanError: Skills are unavailable/colliding or exceed the 48 KiB JSON budget.
+    """
+    from artisan.skills._discovery import discover_skills
+
+    summaries = tuple(
+        GuideSummary(
+            guide_id=skill.name,
+            distribution=skill.distribution,
+            package_version=skill.package_version,
+            origin=skill.origin,
+            description=skill.description,
+            default_topic=skill.default_topic,
+            topics=tuple(
+                GuideTopicMetadata(
+                    topic=topic.topic,
+                    title=topic.title,
+                    resource=topic.resource,
+                    digest_algorithm=topic.digest_algorithm,
+                    content_digest=topic.content_digest,
+                    content_bytes=topic.content_bytes,
+                )
+                for topic in skill.topics
+            ),
+        )
+        for skill in discover_skills()
+    )
+    catalog = GuideCatalog(artisan_version=__version__, guides=summaries)
+    ensure_fits(catalog.model_dump(mode="python"))
+    return catalog
+
+
+def read_guide(guide_id: str, topic: str | None = None) -> GuideTopic:
+    """Read one complete Markdown topic from any installed skill guide.
+
+    Args:
+        guide_id: Installed skill name (for example ``"pipeline-operate"`` or
+            ``"pipeline-write"``).
+        topic: Topic name. Defaults to ``"workflow"`` for ``"pipeline-operate"``
+            and ``"overview"`` (``SKILL.md``) for all other guides.
+
+    Returns:
+        Complete decoded UTF-8 Markdown with distribution attribution and digest.
+
+    Raises:
+        ArtisanError: Guide or topic is unknown, unavailable, or exceeds 48 KiB JSON.
+    """
+    from artisan.skills._discovery import read_skill_topic
+
+    content = read_skill_topic(guide_id, topic, default_to_overview=False)
+    result = GuideTopic(
+        artisan_version=__version__,
+        distribution=content.distribution,
+        package_version=content.package_version,
+        guide_id=content.name,
+        origin=content.origin,
+        topic=content.topic,
+        title=content.title,
+        resource=content.resource,
+        digest_algorithm=content.digest_algorithm,
+        content_digest=content.content_digest,
+        content_bytes=content.content_bytes,
+        markdown=content.markdown,
     )
     ensure_fits(
         result.model_dump(mode="python"),

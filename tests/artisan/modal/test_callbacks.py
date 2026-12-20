@@ -1037,3 +1037,49 @@ def test_remote_callback_dispatcher_cancel_hook_wakes_poll_backoff_and_deduplica
     assert elapsed < 1.0
     assert get_count == 1
     assert cancelled == [False]
+
+
+@pytest.mark.parametrize("max_containers", [None, 6])
+def test_lookup_modal_cls_forwards_callee_max_containers(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    max_containers: int | None,
+) -> None:
+    import artisan.modal._cls_workers as cls_workers
+
+    image, _, _ = prepared
+    callee = _make_remote_callee(
+        image, CalledOperation(ZeroBlobCallee), key="zero"
+    ).model_copy(update={"max_containers": max_containers})
+    captured: dict[str, object] = {}
+
+    def _fake_bind(*args: object, **kwargs: object) -> object:
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return "bound-fn"
+
+    monkeypatch.setattr(cls_workers, "bind_worker_cls", _fake_bind)
+    assert callbacks._lookup_modal_cls(callee) == "bound-fn"
+    assert captured["args"] == (
+        callee.app_name,
+        callee.cls_name,
+        callee.method_name,
+        callee.function,
+    )
+    assert captured["kwargs"] == {
+        "environment_name": callee.environment_name,
+        "max_containers": max_containers,
+    }
+
+
+@pytest.mark.parametrize("bad_max", [0, -2, True, False, "4"])
+def test_remote_modal_called_operation_rejects_invalid_max_containers(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    bad_max: object,
+) -> None:
+    image, _, _ = prepared
+    callee = _make_remote_callee(image, CalledOperation(ZeroBlobCallee), key="zero")
+    with pytest.raises(ValueError):
+        RemoteModalCalledOperation.model_validate(
+            {**callee.model_dump(), "max_containers": bad_max}
+        )

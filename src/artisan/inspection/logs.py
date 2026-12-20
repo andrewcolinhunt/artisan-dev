@@ -33,9 +33,11 @@ logger = logging.getLogger(__name__)
 def logs_payload(
     root: str,
     pipeline_run_id: str,
-    step_name: str,
+    step_name: str | None = None,
     tail_lines: int = 200,
     *,
+    step_number: int | None = None,
+    step_run_id: str | None = None,
     files_root: str | None = None,
     storage: StorageConfig | None = None,
 ) -> dict[str, Any]:
@@ -49,10 +51,14 @@ def logs_payload(
         minimum=1,
         maximum=MAX_TAIL_LINES,
     )
+    attempt_info: dict[str, Any] = {}
     failures = retained_step_failures(
         open_configured_store(root, files_root=files_root, storage=storage),
         pipeline_run_id=pipeline_run_id,
         step_name=step_name,
+        step_number=step_number,
+        step_run_id=step_run_id,
+        out_attempt=attempt_info,
     )
     logs_root = os.path.join(os.path.dirname(root.rstrip("/")), "logs", "failures")
     paths: list[str] = []
@@ -63,7 +69,12 @@ def logs_payload(
         if os.path.exists(path):
             paths.append(path)
 
-    return _tail_logs(paths, tail_lines)
+    header = {
+        "step_name": attempt_info.get("step_name", step_name),
+        "step_number": attempt_info.get("step_number", step_number),
+        "step_run_id": attempt_info.get("step_run_id", step_run_id),
+    }
+    return _tail_logs(paths, tail_lines, header=header)
 
 
 def _contained_log_path(logs_root: str, relative_path: str) -> str:
@@ -76,11 +87,18 @@ def _contained_log_path(logs_root: str, relative_path: str) -> str:
     return resolved_path
 
 
-def _excerpt(lines: list[str], reasons: set[str], partial: bool) -> dict[str, Any]:
+def _excerpt(
+    lines: list[str],
+    reasons: set[str],
+    partial: bool,
+    *,
+    header: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Build the complete excerpt envelope before measuring its encoded bytes."""
     return {
         "projection_version": "1",
         "follow_up": None,
+        **(header or {}),
         "lines": lines,
         "truncated": bool(reasons),
         "truncation_reasons": sorted(reasons),
@@ -88,7 +106,12 @@ def _excerpt(lines: list[str], reasons: set[str], partial: bool) -> dict[str, An
     }
 
 
-def _tail_logs(paths: list[str], tail_lines: StrictInt) -> dict[str, Any]:
+def _tail_logs(
+    paths: list[str],
+    tail_lines: StrictInt,
+    *,
+    header: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Tail newest files within source-read, line and serialized-response bounds."""
     selected = paths[-MAX_LOG_FILES:]
     chunks: list[bytes] = []
@@ -116,21 +139,29 @@ def _tail_logs(paths: list[str], tail_lines: StrictInt) -> dict[str, Any]:
         lines = lines[-tail_lines:]
         partial = False
         reasons.add("lines")
-    return _fit_excerpt(lines, reasons, partial)
+    return fit_text_excerpt(lines, reasons, partial, header=header)
 
 
-def _fit_excerpt(lines: list[str], reasons: set[str], partial: bool) -> dict[str, Any]:
+def fit_text_excerpt(
+    lines: list[str],
+    reasons: set[str],
+    partial: bool,
+    *,
+    header: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Drop oldest whole lines, then shorten only an indivisible final line."""
     while (
         len(lines) > 1
-        and len(encode_json(_excerpt(lines, reasons, partial))) > MAX_PAYLOAD_BYTES
+        and len(encode_json(_excerpt(lines, reasons, partial, header=header)))
+        > MAX_PAYLOAD_BYTES
     ):
         lines = lines[1:]
         partial = False
         reasons.add("bytes")
     if (
         lines
-        and len(encode_json(_excerpt(lines, reasons, partial))) > MAX_PAYLOAD_BYTES
+        and len(encode_json(_excerpt(lines, reasons, partial, header=header)))
+        > MAX_PAYLOAD_BYTES
     ):
         reasons.add("bytes")
         partial = True
@@ -139,14 +170,41 @@ def _fit_excerpt(lines: list[str], reasons: set[str], partial: bool) -> dict[str
         while low < high:
             middle = (low + high) // 2
             if (
-                len(encode_json(_excerpt([line[middle:]], reasons, partial)))
+                len(
+                    encode_json(
+                        _excerpt([line[middle:]], reasons, partial, header=header)
+                    )
+                )
                 <= MAX_PAYLOAD_BYTES
             ):
                 high = middle
             else:
                 low = middle + 1
         lines = [line[low:]]
-    return _excerpt(lines, reasons, partial)
+    return _excerpt(lines, reasons, partial, header=header)
+
+
+def tail_text_string(
+    text: str,
+    tail_lines: int,
+    *,
+    header: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Tail an in-memory text string within byte, line, and payload limits."""
+    raw = text.encode("utf-8")
+    reasons: set[str] = set()
+    partial = False
+    if len(raw) > MAX_LOG_BYTES:
+        start = len(raw) - MAX_LOG_BYTES
+        partial = raw[start - 1 : start] != b"\n"
+        raw = raw[start:]
+        reasons.add("bytes")
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    if len(lines) > tail_lines:
+        lines = lines[-tail_lines:]
+        partial = False
+        reasons.add("lines")
+    return fit_text_excerpt(lines, reasons, partial, header=header)
 
 
 def _tail_bytes(path: str, byte_limit: StrictInt) -> tuple[bytes, int, bool, bool]:

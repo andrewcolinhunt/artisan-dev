@@ -236,6 +236,7 @@ def _build_parser() -> argparse.ArgumentParser:
     modal_cancel.set_defaults(func=_modal_cancel)
 
     _add_inspection_commands(sub)
+    _add_skills_commands(sub)
     return parser
 
 
@@ -255,12 +256,16 @@ def _add_inspection_commands(sub: Any) -> None:
     _add_store_args(run)
     run.set_defaults(func=_inspection_command)
 
-    guide = sub.add_parser("guide", help="Read installed operating guidance")
+    guide = sub.add_parser("guide", help="Read installed skill guidance")
     guides = guide.add_subparsers(dest="inspection_command", required=True)
-    guide_list = guides.add_parser("list", help="List installed guidance topics")
-    show = guides.add_parser("show", help="Read one operating guide topic")
-    show.add_argument("guide_id", choices=["pipeline-operate"])
-    show.add_argument("--topic", default="workflow")
+    guide_list = guides.add_parser("list", help="List installed guides and topics")
+    show = guides.add_parser("show", help="Read one installed guide topic")
+    show.add_argument("guide_id", help="Installed skill/guide identifier")
+    show.add_argument(
+        "--topic",
+        default=None,
+        help="Topic identifier (defaults to 'workflow' for pipeline-operate, 'overview' otherwise)",
+    )
     for command in (guide_list, show):
         command.add_argument("--json", action="store_true", help="Emit JSON")
         command.set_defaults(func=_inspection_command)
@@ -276,6 +281,106 @@ def _add_inspection_commands(sub: Any) -> None:
     export.add_argument("--expected-evidence-id")
     _add_store_args(export)
     export.set_defaults(func=_inspection_command)
+
+
+def _add_skills_commands(sub: Any) -> None:
+    """Register cross-agent skill discovery, sync, and validation commands."""
+    skills = sub.add_parser(
+        "skills", help="Discover, inspect, sync, and validate installed skills"
+    )
+    commands = skills.add_subparsers(dest="skills_command", required=True)
+
+    skills_list = commands.add_parser("list", help="List installed skills")
+    skills_list.add_argument(
+        "--target-dir",
+        type=Path,
+        default=None,
+        help="Workspace skill directory to check sync status against (default: .agents/skills)",
+    )
+    skills_list.add_argument("--json", action="store_true", help="Emit JSON")
+    skills_list.set_defaults(func=_skills_command)
+
+    skills_show = commands.add_parser(
+        "show", help="Print SKILL.md or a reference topic from an installed skill"
+    )
+    skills_show.add_argument("name", help="Installed skill name")
+    skills_show.add_argument(
+        "--topic",
+        default=None,
+        help="Reference stem or topic name (defaults to SKILL.md)",
+    )
+    skills_show.add_argument("--json", action="store_true", help="Emit JSON")
+    skills_show.set_defaults(func=_skills_command)
+
+    skills_sync = commands.add_parser(
+        "sync", help="Materialize installed skills into the workspace"
+    )
+    skills_sync.add_argument(
+        "--target-dir",
+        type=Path,
+        default=None,
+        help="Canonical managed directory (default: .agents/skills)",
+    )
+    skills_sync.add_argument(
+        "--claude",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable .claude/skills projections (sticky once enabled)",
+    )
+    skills_sync.add_argument(
+        "--windsurf",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable .windsurf/skills projections (sticky once enabled)",
+    )
+    skills_sync.add_argument(
+        "--all-agents",
+        action="store_true",
+        help="Enable all supported agent projections (.claude/skills, .windsurf/skills)",
+    )
+    mode_group = skills_sync.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--copy",
+        dest="copy",
+        action="store_true",
+        default=None,
+        help="Materialize projections as copied files instead of relative symlinks",
+    )
+    mode_group.add_argument(
+        "--symlink",
+        dest="copy",
+        action="store_false",
+        default=None,
+        help="Materialize projections as relative symlinks (default)",
+    )
+    skills_sync.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify workspace skills match installed packages without writing files",
+    )
+    skills_sync.add_argument(
+        "--force",
+        action="store_true",
+        help="Adopt colliding unmanaged directories in target or projection paths",
+    )
+    skills_sync.add_argument("--json", action="store_true", help="Emit JSON")
+    skills_sync.set_defaults(func=_skills_command)
+
+    skills_validate = commands.add_parser(
+        "validate", help="Validate skill frontmatter, links, layout, and guide budget"
+    )
+    skills_validate.add_argument(
+        "path", type=Path, help="Skill directory or parent skills/ directory"
+    )
+    skills_validate.add_argument("--json", action="store_true", help="Emit JSON")
+    skills_validate.set_defaults(func=_skills_command)
+
+
+def _skills_command(args: argparse.Namespace) -> int:
+    """Enter the skills CLI handler lazily after parsing."""
+    from artisan.skills._cli import run_skills_command
+
+    return run_skills_command(args)
 
 
 def _inspection_command(args: argparse.Namespace) -> int:

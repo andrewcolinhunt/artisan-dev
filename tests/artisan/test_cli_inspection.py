@@ -329,6 +329,7 @@ def test_unexpected_defect_propagates_without_json(
             ["guide", "show", "pipeline-operate", "--topic", "../private"],
             ErrorCode.UNKNOWN_OPERATING_GUIDE_TOPIC,
         ),
+        (["guide", "show", "unknown"], ErrorCode.UNKNOWN_SKILL),
     ],
 )
 def test_known_errors_have_single_envelope(
@@ -355,7 +356,6 @@ def test_guide_human_output_preserves_markdown(
     [
         ["inspect"],
         ["inspect", "run"],
-        ["guide", "show", "unknown"],
         ["evidence", "export", "list_runs"],
     ],
 )

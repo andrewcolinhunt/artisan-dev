@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+from artisan.errors import LineageAmbiguityError
+from artisan.provenance.projection import (
+    AncestorSpec,
+    AnchorSpec,
+    DescendantSpec,
+    LineageHopSpec,
+    project_lineage,
+)
 from artisan.visualization.comparison import (
     ComparisonCoverage,
     ComparisonDiagnostic,
@@ -30,6 +38,7 @@ from artisan.visualization.inspect import (
     inspect_arrays,
     inspect_commands,
     inspect_csv,
+    inspect_delivery_diagnostics,
     inspect_failures,
     inspect_metrics,
     inspect_pipeline,
@@ -44,19 +53,24 @@ from artisan.visualization.outcomes import (
     AssessmentSpec,
     CountAssessment,
     MetricEvidenceRef,
+    MetricFieldSchema,
     MetricMeasurement,
     MetricObservation,
     MetricObservationSet,
+    MetricSchema,
     OutcomeAssessment,
     OutcomeSelection,
     ResolvedOutcomeSelection,
     SelectedMetadata,
     assess_outcomes,
     read_metric_observations,
+    read_metric_schema,
 )
 from artisan.visualization.timing import PipelineTimings
 
 __all__ = [
+    "AncestorSpec",
+    "AnchorSpec",
     "AssessmentCheck",
     "AssessmentCheckResult",
     "AssessmentCheckSummary",
@@ -71,13 +85,18 @@ __all__ = [
     "ComparisonSide",
     "ComparisonSpec",
     "CountAssessment",
+    "DescendantSpec",
     "ExplicitPair",
     "ExplicitPairsMatch",
+    "LineageAmbiguityError",
+    "LineageHopSpec",
     "MetadataKeyMatch",
     "MetricEvidenceRef",
+    "MetricFieldSchema",
     "MetricMeasurement",
     "MetricObservation",
     "MetricObservationSet",
+    "MetricSchema",
     "OutcomeAssessment",
     "OutcomeSelection",
     "PipelineTimings",
@@ -93,12 +112,15 @@ __all__ = [
     "inspect_arrays",
     "inspect_commands",
     "inspect_csv",
+    "inspect_delivery_diagnostics",
     "inspect_failures",
     "inspect_metrics",
     "inspect_pipeline",
     "inspect_step",
     "inspect_worker_log",
+    "project_lineage",
     "read_metric_observations",
+    "read_metric_schema",
     "render_macro_graph",
     "render_micro_graph",
     "render_micro_graph_steps",
