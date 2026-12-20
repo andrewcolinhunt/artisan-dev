@@ -22,7 +22,7 @@ signature and docstring for arguments, defaults, return values, and exceptions.
 | Select creator or static composite calls at preparation and submission (with optional `runner_resources`) | `artisan.execution` | `CalledOperation`, `run_operation(selection_key=...)` |
 | Retain generated external files | `artisan.schemas` | `ExecuteInput`, `PostprocessInput`, `FileRefArtifact` |
 | Reference external file installations in place | `artisan.schemas.external_artifacts`, `artisan.storage.external_access` | `ExternalFilesArtifact`, `ModelWeightsArtifact`, `ExternalFilesDescriptor`, `ExternalFile`, `prepare_external_files`, `expected_receipt_digest`, `verify_prepared_external_files` |
-| Load and discover registered application operations | `artisan.orchestration`, `artisan.registry` | `PipelineManager.create(application_modules=...)`, `bootstrap_applications`, `discover`, `list_operations`, `describe`, `capabilities` |
+| Load and discover registered application operations and preview retention | `artisan.orchestration`, `artisan.registry` | `PipelineManager.create(application_modules=...)`, `bootstrap_applications`, `discover`, `list_operations`, `describe`, `describe_retention`, `capabilities` |
 | Resolve typed configuration dependencies | `artisan.schemas` | `InputSpec.resolve_references`, `PreprocessInput.referenced_artifacts`, `PostprocessInput.referenced_artifacts`, `ArtifactResult.referenced_artifacts` |
 | Run a command inside an operation | `artisan.utils` | `run_command`, `format_args` |
 | Reuse built-in operations | `artisan.operations.curator`, `artisan.operations.examples` | `Filter`, `Merge`, `DataGenerator` |

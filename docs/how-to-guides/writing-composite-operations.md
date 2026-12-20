@@ -120,6 +120,19 @@ dependent step and `.result()` returns the completed step result.
 
 ## Choose what persists
 
+Artisan follows one three-bucket retention rule for every submitted step:
+
+1. **Persisted scientific artifacts:** Only outputs declared on the outer
+   submitted step — plus support artifacts transitively referenced by those
+   outputs via `ArtifactTypeDef.reference_policy()` — commit to the store.
+2. **Ephemeral intermediates:** Internal composite child outputs not bound to
+   `ctx.output(...)` and callback outputs not re-emitted on the outer step stay
+   in worker memory/scratch and are discarded; Artisan contracts lineage across
+   discarded intermediates.
+3. **Diagnostics only:** Execution timings, `CommandRecording`, bounded
+   `tool_output`, GPU/resource observations, failure logs, and replay snapshots
+   live under `_artisan/diagnostics/` and are excluded from `PublicationExport`.
+
 This example exports both the transformed dataset and its metric, preserving
 their direct relationship. To keep only metrics, remove the dataset output role,
 its `OutputSpec`, and its `ctx.output` call. Intermediate datasets then disappear
@@ -135,6 +148,30 @@ merely because they contributed to that metric's values.
 `ctx.output(role, [first, second])` concatenates compatible output streams in
 order. Repeating a reference preserves repeated occurrences. Every declared
 output role must be bound once. An optional output can be explicitly empty.
+
+### Inspect composite wiring and retention before running
+
+Composites register alongside operations in `artisan.registry`, `artisan op`,
+and `artisan-mcp` with `kind="composite"`. Document every `Params` field using
+`Field(description=...)` or a Google-style `Attributes:` docstring section (just
+like `OperationDefinition`), and set `internal = True` on private helper
+operations so catalog listings remain deterministic.
+
+Preview persisted outputs, support-reference policies, and ephemeral child
+outputs statically (without workers or a store) before submitting a step:
+
+```bash
+artisan op list --kind composite --load-module artisan.composites.examples
+artisan op describe generate_and_score --retention --load-module artisan.composites.examples
+artisan op describe generate_and_score --retention --params '{"count": 3}' --json --load-module artisan.composites.examples
+```
+
+From Python, call `artisan.registry.describe_retention(Definition, params=...)`
+for the typed `RetentionSummary` (and `.format_text()` for terminal output).
+When a composite has required `Params` without defaults, `artisan op describe`
+reports `composition.status == "requires_params"` with `required_params`; pass
+`--params JSON` (or `params=...` to `describe_retention` / `describe`) to
+compile its exact parameter-dependent call graph.
 
 ## Add parameters
 
