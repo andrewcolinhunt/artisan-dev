@@ -18,6 +18,7 @@ from artisan.execution.environments.source import (
 from artisan.schemas.execution.prepared_environment import (
     DEFAULT_LICENSE_PATTERNS,
     NATIVE_BINDING_FILENAME,
+    NATIVE_OVERLAY_DIRECTORY,
     NATIVE_WHEEL_DIRECTORY,
     EnvironmentSource,
 )
@@ -32,6 +33,7 @@ _EXCLUDED_TOP_LEVEL = frozenset(
         NATIVE_BINDING_FILENAME,
         NATIVE_ACTIVATION_FILENAME,
         NATIVE_WHEEL_DIRECTORY,
+        NATIVE_OVERLAY_DIRECTORY,
     }
 )
 
@@ -109,6 +111,9 @@ def _current_source(
 
 def package_root(inputs: EnvironmentInputs, name: str) -> Path:
     """Resolve the filesystem root of a bounded local source package."""
+    overlay = dict(inputs.overlay_roots).get(name)
+    if overlay is not None:
+        return overlay
     root = inputs.root if name == "." else source_entry(inputs.root, name)
     if not isinstance(root, Path):
         msg = "Local source builds require filesystem packages; use a published wheel for packaged resources"
@@ -188,7 +193,9 @@ def source_membership(
         else:
             if any((parent / name).exists() for parent in root.parents):
                 msg = (
-                    "Local source ignore rules outside the package root are unsupported"
+                    f"Local source ignore rules ({name}) outside package root {root} "
+                    f"are unsupported; add a local {name} inside {root}, move the "
+                    "package outside the parent repository, or supply a built .whl"
                 )
                 raise ValueError(msg)
             entries[name] = "missing"

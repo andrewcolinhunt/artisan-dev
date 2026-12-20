@@ -28,8 +28,12 @@ class QueryView(Protocol):
     def step_names(self, pipeline_run_id: str | None) -> dict[int, str]: ...
 
     def accepted_artifact_ids_by_step(
-        self, artifact_type: str
+        self, artifact_type: str, *, pipeline_run_id: str | None = None
     ) -> dict[int, set[str]]: ...
+
+    def accepted_membership_df(
+        self, *, pipeline_run_id: str | None = None
+    ) -> pl.DataFrame: ...
 
 
 class QueryScope(Protocol):

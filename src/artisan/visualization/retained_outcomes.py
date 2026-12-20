@@ -93,7 +93,9 @@ def compare_retained_runs(
     if spec.assessment is not None:
         paths.extend(check.metric_path for check in spec.assessment.checks)
     metadata_keys = (
-        [spec.matching.key] if isinstance(spec.matching, MetadataKeyMatch) else []
+        list(spec.matching.match_keys)
+        if isinstance(spec.matching, MetadataKeyMatch)
+        else []
     )
     sides = _read_populations(
         committer, (baseline, candidate), paths, metadata_keys=metadata_keys

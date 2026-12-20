@@ -214,6 +214,58 @@ class MetricObservationSet(StrictModel):
     observations: list[MetricObservation]
     evidence_id: str
 
+    def to_dataframe(
+        self,
+        *,
+        layout: Literal["wide", "tidy"] = "wide",
+        include_status: bool = False,
+        allow_unavailable: bool = False,
+    ) -> pl.DataFrame:
+        """Convert exact unrounded metric observations to a Polars DataFrame.
+
+        Args:
+            layout: ``"wide"`` returns one row per ``artifact_id`` with one
+                unrounded ``Float64``/``Int64`` column per dot-joined metric
+                path; ``"tidy"`` returns one row per ``(artifact_id,
+                metric_path)`` with ``metric_path``, ``status``, ``value``,
+                and ``reason`` columns.
+            include_status: When True in ``"wide"`` layout, appends
+                ``<path>__status`` and ``<path>__reason`` columns for each
+                metric path. Ignored in ``"tidy"`` layout where ``status`` and
+                ``reason`` are always included.
+            allow_unavailable: When False (default), raises
+                ``OutcomeSelectionError`` if ``population_status`` is
+                ``"unavailable"``. When True, returns a 0-row DataFrame with
+                the expected schema.
+
+        Returns:
+            Polars DataFrame preserving exact identity columns
+            (``pipeline_run_id``, ``step_name``, ``step_number``,
+            ``step_run_id``, ``role``, ``artifact_id``, ``origin_step_number``,
+            ``original_name``), ``meta.<key>`` columns, and unrounded metric
+            values.
+
+        Raises:
+            OutcomeSelectionError: Population is unavailable and
+                ``allow_unavailable`` is False.
+            ValueError: Layout is unsupported, dot-joined metric paths collide
+                in wide layout, or an integer value exceeds 64-bit range.
+        """
+        if layout not in {"wide", "tidy"}:
+            msg = f"Unsupported layout {layout!r}; expected 'wide' or 'tidy'"
+            raise ValueError(msg)
+        if self.population_status == "unavailable" and not allow_unavailable:
+            reason = self.reason or "unavailable"
+            msg = (
+                "Cannot convert unavailable metric observation population to "
+                f"DataFrame (reason={reason!r}); pass allow_unavailable=True "
+                "to obtain an empty schema-valid table"
+            )
+            raise OutcomeSelectionError(msg, field="population_status")
+        if layout == "tidy":
+            return _observations_to_tidy_df(self)
+        return _observations_to_wide_df(self, include_status=include_status)
+
 
 class AssessmentCheckResult(StrictModel):
     """One criterion's result and the exact numeric evidence used."""
@@ -997,3 +1049,229 @@ def _evaluate_observations(
         reason=reason,
         observations=rows,
     )
+
+
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
+_OBSERVATION_BASE_COLUMNS: dict[str, pl.DataType | type[pl.DataType]] = {
+    "pipeline_run_id": pl.String,
+    "step_name": pl.String,
+    "step_number": pl.Int32,
+    "step_run_id": pl.String,
+    "role": pl.String,
+    "artifact_id": pl.String,
+    "origin_step_number": pl.Int32,
+    "original_name": pl.String,
+}
+
+
+def _fits_int64(value: int) -> bool:
+    return _INT64_MIN <= value <= _INT64_MAX
+
+
+def _to_finite_float(value: int | float, *, column: str) -> float:
+    try:
+        converted = float(value)
+    except OverflowError as exc:
+        msg = f"Metric value in column {column!r} overflows float64"
+        raise ValueError(msg) from exc
+    if not math.isfinite(converted):
+        msg = f"Metric value in column {column!r} is not finite"
+        raise ValueError(msg)
+    return converted
+
+
+def _series_from_metadata(values: list[Any], name: str) -> pl.Series:
+    non_null = [v for v in values if v is not None]
+    if not non_null:
+        return pl.Series(name, [None] * len(values), dtype=pl.String)
+    if any(isinstance(v, (dict, list)) for v in non_null):
+        encoded = [
+            None
+            if v is None
+            else (
+                json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                if isinstance(v, (dict, list))
+                else str(v)
+            )
+            for v in values
+        ]
+        return pl.Series(name, encoded, dtype=pl.String)
+    types = {type(v) for v in non_null}
+    if types == {bool}:
+        return pl.Series(name, values, dtype=pl.Boolean)
+    if types == {int} and all(_fits_int64(v) for v in non_null):
+        return pl.Series(name, values, dtype=pl.Int64)
+    if types <= {int, float} and float in types:
+        try:
+            floats = [
+                None if v is None else _to_finite_float(v, column=name) for v in values
+            ]
+        except ValueError:
+            return pl.Series(
+                name, [None if v is None else str(v) for v in values], dtype=pl.String
+            )
+        return pl.Series(name, floats, dtype=pl.Float64)
+    if types == {str}:
+        return pl.Series(name, values, dtype=pl.String)
+    return pl.Series(
+        name, [None if v is None else str(v) for v in values], dtype=pl.String
+    )
+
+
+def _series_from_numeric_column(
+    values: list[int | float | None], name: str
+) -> pl.Series:
+    non_null = [v for v in values if v is not None]
+    if not non_null:
+        return pl.Series(name, [None] * len(values), dtype=pl.Float64)
+    if all(type(v) is int and _fits_int64(v) for v in non_null):
+        return pl.Series(name, values, dtype=pl.Int64)
+    floats = [None if v is None else _to_finite_float(v, column=name) for v in values]
+    return pl.Series(name, floats, dtype=pl.Float64)
+
+
+def _metadata_value(observation: MetricObservation, key: str) -> Any:
+    selected = observation.metadata.get(key)
+    if selected is None or selected.status != "present":
+        return None
+    return selected.value
+
+
+def _base_and_meta_series(
+    observations: list[MetricObservation], metadata_keys: list[str]
+) -> list[pl.Series]:
+    series: list[pl.Series] = [
+        pl.Series(
+            col,
+            [getattr(obs, col) for obs in observations],
+            dtype=dtype,
+        )
+        for col, dtype in _OBSERVATION_BASE_COLUMNS.items()
+    ]
+    for key in metadata_keys:
+        series.append(
+            _series_from_metadata(
+                [_metadata_value(obs, key) for obs in observations],
+                f"meta.{key}",
+            )
+        )
+    return series
+
+
+def _wide_metric_columns(
+    metric_paths: list[list[str]],
+    reserved: set[str],
+    *,
+    include_status: bool,
+) -> list[tuple[tuple[str, ...], str]]:
+    columns: list[tuple[tuple[str, ...], str]] = []
+    seen: dict[str, list[str]] = {}
+    for path in metric_paths:
+        col = ".".join(path)
+        if col in seen:
+            msg = (
+                f"Metric paths {seen[col]!r} and {path!r} collide under "
+                f"wide column name {col!r}; use layout='tidy'"
+            )
+            raise ValueError(msg)
+        if col in reserved:
+            msg = (
+                f"Metric path {path!r} collides with reserved column {col!r}; "
+                "use layout='tidy'"
+            )
+            raise ValueError(msg)
+        if include_status and (
+            f"{col}__status" in reserved or f"{col}__reason" in reserved
+        ):
+            msg = (
+                f"Metric path {path!r} status columns collide with existing "
+                f"columns for {col!r}; use layout='tidy'"
+            )
+            raise ValueError(msg)
+        seen[col] = path
+        columns.append((tuple(path), col))
+    return columns
+
+
+def _observations_to_wide_df(
+    obs_set: MetricObservationSet, *, include_status: bool
+) -> pl.DataFrame:
+    reserved = set(_OBSERVATION_BASE_COLUMNS) | {
+        f"meta.{key}" for key in obs_set.metadata_keys
+    }
+    metric_cols = _wide_metric_columns(
+        obs_set.metric_paths, reserved, include_status=include_status
+    )
+    observations = obs_set.observations
+    series = _base_and_meta_series(observations, obs_set.metadata_keys)
+    by_obs = [
+        {tuple(item.metric_path): item for item in obs.measurements}
+        for obs in observations
+    ]
+    for path_key, col in metric_cols:
+        measurements = [lookup.get(path_key) for lookup in by_obs]
+        values = [
+            item.value if item is not None and item.status == "valid" else None
+            for item in measurements
+        ]
+        series.append(_series_from_numeric_column(values, col))
+        if include_status:
+            series.append(
+                pl.Series(
+                    f"{col}__status",
+                    [
+                        item.status if item is not None else None
+                        for item in measurements
+                    ],
+                    dtype=pl.String,
+                )
+            )
+            series.append(
+                pl.Series(
+                    f"{col}__reason",
+                    [
+                        item.reason if item is not None else None
+                        for item in measurements
+                    ],
+                    dtype=pl.String,
+                )
+            )
+    return pl.DataFrame(series)
+
+
+def _observations_to_tidy_df(obs_set: MetricObservationSet) -> pl.DataFrame:
+    repeated: list[MetricObservation] = []
+    metric_paths: list[str] = []
+    statuses: list[str | None] = []
+    values: list[float | None] = []
+    reasons: list[str | None] = []
+    path_pairs = [(tuple(path), ".".join(path)) for path in obs_set.metric_paths]
+    for obs in obs_set.observations:
+        lookup = {tuple(item.metric_path): item for item in obs.measurements}
+        for path_key, joined in path_pairs:
+            item = lookup.get(path_key)
+            repeated.append(obs)
+            metric_paths.append(joined)
+            if item is None:
+                statuses.append(None)
+                values.append(None)
+                reasons.append(None)
+            else:
+                statuses.append(item.status)
+                values.append(
+                    _to_finite_float(item.value, column="value")
+                    if item.status == "valid" and item.value is not None
+                    else None
+                )
+                reasons.append(item.reason)
+    series = _base_and_meta_series(repeated, obs_set.metadata_keys)
+    series.extend(
+        [
+            pl.Series("metric_path", metric_paths, dtype=pl.String),
+            pl.Series("status", statuses, dtype=pl.String),
+            pl.Series("value", values, dtype=pl.Float64),
+            pl.Series("reason", reasons, dtype=pl.String),
+        ]
+    )
+    return pl.DataFrame(series)

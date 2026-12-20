@@ -6,6 +6,7 @@ loading, step/type maps, and ancestor/descendant lookups.
 
 from __future__ import annotations
 
+from collections.abc import Collection, Sequence
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
@@ -369,17 +370,24 @@ class ProvenanceStore:
 
     @with_read_scope
     def load_accepted_artifact_ids_by_step(
-        self, artifact_type: str
+        self,
+        artifact_type: str,
+        *,
+        pipeline_run_id: str | None = None,
     ) -> dict[int, set[str]]:
         """Return accepted exported IDs grouped by current logical step.
 
-        An admitted curator queries its owning run at its frozen view. Ordinary
-        stores select the latest run. Reused content keeps its original artifact
-        identity and may occur in several accepted steps. This query reads exact
-        terminal selections, without hydrating payloads or finding associations.
+        An admitted curator queries its owning run at its frozen view when
+        ``pipeline_run_id`` is None. Ordinary stores select the latest run.
+        Reused content keeps its original artifact identity and may occur in
+        several accepted steps. This query reads exact terminal selections,
+        without hydrating payloads or finding associations.
 
         Args:
             artifact_type: Registered artifact type to select.
+            pipeline_run_id: Exact run to query. None selects the admitted
+                curator's owning run, or the latest authoritative run for
+                ordinary store reads.
 
         Returns:
             Nonempty sets of accepted IDs keyed by logical step number.
@@ -388,7 +396,55 @@ class ProvenanceStore:
         if view is None:
             msg = "Accepted membership requires an active query scope"
             raise RuntimeError(msg)
-        return view.accepted_artifact_ids_by_step(artifact_type)
+        return view.accepted_artifact_ids_by_step(
+            artifact_type, pipeline_run_id=pipeline_run_id
+        )
+
+    @with_read_scope
+    def load_accepted_membership_df(
+        self,
+        *,
+        pipeline_run_id: str | None = None,
+        step_numbers: Sequence[int] | None = None,
+        step_names: Sequence[str] | None = None,
+        artifact_type: str | None = None,
+        role: str | None = None,
+    ) -> pl.DataFrame:
+        """Return run-scoped accepted step exports with roles and origin steps.
+
+        Reads authoritative step membership from the active view (live store
+        or portable ``PublicationExport``) without hydrating artifact payloads.
+        Filters AND together.
+
+        Args:
+            pipeline_run_id: Exact run to query. None selects the admitted
+                curator's owning run, or the latest authoritative run for
+                ordinary store reads.
+            step_numbers: Optional logical step numbers to keep.
+            step_names: Optional logical step names to keep.
+            artifact_type: Optional artifact type filter.
+            role: Optional output role filter.
+
+        Returns:
+            DataFrame with columns ``[pipeline_run_id, step_number, step_name,
+            step_run_id, role, artifact_type, artifact_id, origin_step_number]``
+            sorted by ``(step_number, role, artifact_id)``. Empty with exact
+            schema when no rows match.
+        """
+        view = self._view
+        if view is None:
+            msg = "Accepted membership requires an active query scope"
+            raise RuntimeError(msg)
+        df = view.accepted_membership_df(pipeline_run_id=pipeline_run_id)
+        if step_numbers is not None:
+            df = df.filter(pl.col("step_number").is_in(list(step_numbers)))
+        if step_names is not None:
+            df = df.filter(pl.col("step_name").is_in(list(step_names)))
+        if artifact_type is not None:
+            df = df.filter(pl.col("artifact_type") == artifact_type)
+        if role is not None:
+            df = df.filter(pl.col("role") == role)
+        return df
 
     @with_read_scope
     def load_step_name_map(self, pipeline_run_id: str | None = None) -> dict[int, str]:
@@ -576,6 +632,267 @@ class ProvenanceStore:
             ]
 
         return ancestor_ids
+
+    def _trace_graph_df(
+        self,
+        artifact_ids: Collection[str] | pl.Series,
+        *,
+        frontier_col: str,
+        collect_col: str,
+        edge_type_col: str,
+        output_id_col: str,
+        output_type_col: str,
+        include_self: bool,
+        target_type: str | None,
+        max_depth: int | None,
+        stop_at_types: Sequence[str] | None,
+        execution_ids: Sequence[str] | set[str] | None,
+    ) -> pl.DataFrame:
+        """Single-scan iterative Polars BFS returning all reachable pairs with min hops."""
+        if isinstance(artifact_ids, str):
+            msg = "artifact_ids must be a collection of artifact IDs, not a bare string"
+            raise TypeError(msg)
+        if isinstance(stop_at_types, str):
+            msg = "stop_at_types must be a sequence of type names, not a bare string"
+            raise TypeError(msg)
+        if max_depth is not None and max_depth < 0:
+            msg = f"max_depth must be non-negative, got {max_depth}"
+            raise ValueError(msg)
+
+        output_schema: dict[str, pl.DataType | type[pl.DataType]] = {
+            "artifact_id": pl.String,
+            output_id_col: pl.String,
+            output_type_col: pl.String,
+            "min_hops": pl.Int32,
+        }
+        empty = pl.DataFrame(schema=output_schema)
+
+        seed_series = (
+            artifact_ids.cast(pl.String).drop_nulls().unique()
+            if isinstance(artifact_ids, pl.Series)
+            else pl.Series(
+                "root_id", list(dict.fromkeys(artifact_ids)), dtype=pl.String
+            )
+        )
+        if seed_series.is_empty():
+            return empty
+        seeds_df = pl.DataFrame({"root_id": seed_series})
+
+        if max_depth == 0 and not include_self:
+            return empty
+        if execution_ids is not None and not execution_ids and not include_self:
+            return empty
+
+        index_df = (
+            self._scan(TablePath.ARTIFACT_INDEX)
+            .select("artifact_id", "artifact_type")
+            .collect()
+        )
+        reached_frames: list[pl.DataFrame] = []
+
+        if include_self:
+            self_rows = seeds_df.join(
+                index_df, left_on="root_id", right_on="artifact_id", how="inner"
+            ).select(
+                pl.col("root_id"),
+                pl.col("root_id").alias("node_id"),
+                pl.col("artifact_type").alias("node_type"),
+                pl.lit(0, dtype=pl.Int32).alias("min_hops"),
+            )
+            if not self_rows.is_empty():
+                reached_frames.append(self_rows)
+
+        should_walk = (max_depth is None or max_depth > 0) and (
+            execution_ids is None or bool(execution_ids)
+        )
+        if should_walk:
+            edges_query = self._scan(TablePath.ARTIFACT_EDGES)
+            if execution_ids is not None:
+                edges_query = edges_query.filter(
+                    pl.col("execution_run_id").is_in(list(execution_ids))
+                )
+            edges_df = (
+                edges_query.select(frontier_col, collect_col, edge_type_col)
+                .unique()
+                .collect()
+            )
+            if not edges_df.is_empty():
+                edges_typed = (
+                    edges_df.join(
+                        index_df.rename({"artifact_type": "_index_type"}),
+                        left_on=collect_col,
+                        right_on="artifact_id",
+                        how="left",
+                    )
+                    .select(
+                        pl.col(frontier_col),
+                        pl.col(collect_col),
+                        pl.coalesce(
+                            [pl.col("_index_type"), pl.col(edge_type_col)]
+                        ).alias("node_type"),
+                    )
+                    .unique()
+                )
+                stop_types = list(set(stop_at_types)) if stop_at_types else []
+                visited = seeds_df.select(
+                    pl.col("root_id"), pl.col("root_id").alias("node_id")
+                )
+                frontier = visited
+                depth = 0
+                while not frontier.is_empty():
+                    if max_depth is not None and depth >= max_depth:
+                        break
+                    depth += 1
+                    stepped = (
+                        frontier.join(
+                            edges_typed,
+                            left_on="node_id",
+                            right_on=frontier_col,
+                            how="inner",
+                        )
+                        .select(
+                            pl.col("root_id"),
+                            pl.col(collect_col).alias("node_id"),
+                            pl.col("node_type"),
+                        )
+                        .unique()
+                    )
+                    if stepped.is_empty():
+                        break
+                    stepped = stepped.join(
+                        visited, on=["root_id", "node_id"], how="anti"
+                    )
+                    if stepped.is_empty():
+                        break
+                    reached_frames.append(
+                        stepped.with_columns(
+                            pl.lit(depth, dtype=pl.Int32).alias("min_hops")
+                        )
+                    )
+                    visited = pl.concat([visited, stepped.select("root_id", "node_id")])
+                    if stop_types:
+                        frontier = stepped.filter(
+                            ~pl.col("node_type").is_in(stop_types)
+                        ).select("root_id", "node_id")
+                    else:
+                        frontier = stepped.select("root_id", "node_id")
+
+        if not reached_frames:
+            return empty
+
+        result = pl.concat(reached_frames)
+        if target_type is not None:
+            result = result.filter(pl.col("node_type") == target_type)
+        if result.is_empty():
+            return empty
+
+        return result.rename(
+            {
+                "root_id": "artifact_id",
+                "node_id": output_id_col,
+                "node_type": output_type_col,
+            }
+        ).sort("artifact_id", "min_hops", output_id_col)
+
+    @with_read_scope
+    def trace_ancestors_df(
+        self,
+        artifact_ids: Collection[str] | pl.Series,
+        *,
+        include_self: bool = False,
+        ancestor_type: str | None = None,
+        max_depth: int | None = None,
+        stop_at_types: Sequence[str] | None = None,
+        execution_ids: Sequence[str] | set[str] | None = None,
+    ) -> pl.DataFrame:
+        """Batch-trace transitive ancestors for many artifacts in one edge scan.
+
+        Uses iterative Polars frontier joins with visited-pair anti-joins and
+        preserves all reachable ancestors without dropping multi-parent ties.
+        When ``stop_at_types`` is set, nodes of those types are still recorded
+        when reached, but traversal does not expand past them.
+
+        Args:
+            artifact_ids: Starting artifact IDs.
+            include_self: When True, include indexed starting artifacts at
+                ``min_hops == 0``.
+            ancestor_type: Optional artifact type filter on returned ancestors.
+            max_depth: Optional maximum hop count (non-negative).
+            stop_at_types: Optional artifact types acting as traversal barriers
+                (reached nodes of these types are not expanded further; seed
+                nodes at depth 0 are always expanded).
+            execution_ids: Optional restriction to edges produced by these
+                execution IDs.
+
+        Returns:
+            DataFrame with columns ``[artifact_id, ancestor_id, ancestor_type,
+            min_hops]`` sorted by ``(artifact_id, min_hops, ancestor_id)``.
+        """
+        return self._trace_graph_df(
+            artifact_ids,
+            frontier_col="target_artifact_id",
+            collect_col="source_artifact_id",
+            edge_type_col="source_artifact_type",
+            output_id_col="ancestor_id",
+            output_type_col="ancestor_type",
+            include_self=include_self,
+            target_type=ancestor_type,
+            max_depth=max_depth,
+            stop_at_types=stop_at_types,
+            execution_ids=execution_ids,
+        )
+
+    @with_read_scope
+    def trace_descendants_df(
+        self,
+        artifact_ids: Collection[str] | pl.Series,
+        *,
+        include_self: bool = False,
+        descendant_type: str | None = None,
+        max_depth: int | None = None,
+        stop_at_types: Sequence[str] | None = None,
+        execution_ids: Sequence[str] | set[str] | None = None,
+    ) -> pl.DataFrame:
+        """Batch-trace transitive descendants for many artifacts in one edge scan.
+
+        Uses iterative Polars frontier joins with visited-pair anti-joins and
+        preserves all reachable descendants without dropping ties. When
+        ``stop_at_types`` is set, nodes of those types are still recorded when
+        reached, but traversal does not expand past them (for example, stopping
+        at child entities while collecting 2-hop metrics through intermediate
+        arrays).
+
+        Args:
+            artifact_ids: Starting artifact IDs.
+            include_self: When True, include indexed starting artifacts at
+                ``min_hops == 0``.
+            descendant_type: Optional artifact type filter on returned
+                descendants.
+            max_depth: Optional maximum hop count (non-negative).
+            stop_at_types: Optional artifact types acting as traversal barriers
+                (reached nodes of these types are not expanded further; seed
+                nodes at depth 0 are always expanded).
+            execution_ids: Optional restriction to edges produced by these
+                execution IDs.
+
+        Returns:
+            DataFrame with columns ``[artifact_id, descendant_id,
+            descendant_type, min_hops]`` sorted by ``(artifact_id, min_hops,
+            descendant_id)``.
+        """
+        return self._trace_graph_df(
+            artifact_ids,
+            frontier_col="source_artifact_id",
+            collect_col="target_artifact_id",
+            edge_type_col="target_artifact_type",
+            output_id_col="descendant_id",
+            output_type_col="descendant_type",
+            include_self=include_self,
+            target_type=descendant_type,
+            max_depth=max_depth,
+            stop_at_types=stop_at_types,
+            execution_ids=execution_ids,
+        )
 
     @with_read_scope
     def get_descendant_ids(

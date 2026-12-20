@@ -145,7 +145,7 @@ def query_step_artifacts(
         available = tuple(sorted(state.output_roles))
         selected_roles: dict[tuple[int, str, str], str] = {}
         selected_ids: dict[tuple[int, str], str] = {}
-        for export_role, item in _step_exports_with_roles(snapshot, state, role=role):
+        for export_role, item in _step_role_exports(snapshot, state, role=role):
             if artifact_type is not None and item.artifact_type != artifact_type:
                 continue
             role_key = (state.step_number, export_role, item.artifact_id)
@@ -177,7 +177,14 @@ def query_step_artifacts(
         )
 
 
-def _step_exports_with_roles(
+def _step_exports(
+    snapshot: RetainedReadSnapshot, state: StepState, *, role: str | None = None
+) -> Iterator[ProjectedOccurrence]:
+    for _, item in _step_role_exports(snapshot, state, role=role):
+        yield item
+
+
+def _step_role_exports(
     snapshot: RetainedReadSnapshot, state: StepState, *, role: str | None = None
 ) -> Iterator[tuple[str, ProjectedOccurrence]]:
     plan = snapshot.completed_control_plan(f"step_result:{state.step_run_id}")
@@ -204,8 +211,10 @@ def _step_exports_with_roles(
             occurrences = {item.address: item for item in projection.occurrences}
             for group in projection.exports:
                 if role is None or group.role == role:
-                    for address in group.occurrences:
-                        yield group.role, occurrences[address]
+                    yield from (
+                        (group.role, occurrences[address])
+                        for address in group.occurrences
+                    )
         return
     curator, _ = read_curator_source_metadata(snapshot, plan, terminal)
     occurrences = {
@@ -214,15 +223,9 @@ def _step_exports_with_roles(
     }
     for group in curator.projection.outputs:
         if role is None or group.role == role:
-            for address in group.occurrences:
-                yield group.role, occurrences[address]
-
-
-def _step_exports(
-    snapshot: RetainedReadSnapshot, state: StepState, *, role: str | None = None
-) -> Iterator[ProjectedOccurrence]:
-    for _, occurrence in _step_exports_with_roles(snapshot, state, role=role):
-        yield occurrence
+            yield from (
+                (group.role, occurrences[address]) for address in group.occurrences
+            )
 
 
 def _references(

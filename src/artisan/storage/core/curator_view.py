@@ -19,6 +19,7 @@ from artisan.schemas.execution.curator_admission import (
 from artisan.schemas.execution.curator_cache import CuratorCacheExclusion
 from artisan.storage.core.committed_scan import _visibility_expression
 from artisan.storage.core.curator_membership import (
+    ACCEPTED_MEMBERSHIP_SCHEMA,
     ACCEPTED_STEP_VIEW,
     accepted_step_frame,
     current_states,
@@ -143,11 +144,17 @@ class CuratorView:
             raise StoreIntegrityError(msg)
         self._admission = admission
 
-    def accepted_artifact_ids_by_step(self, artifact_type: str) -> dict[int, set[str]]:
-        """Return accepted exports in the bound run, preserving repeated membership."""
+    def accepted_artifact_ids_by_step(
+        self, artifact_type: str, *, pipeline_run_id: str | None = None
+    ) -> dict[int, set[str]]:
+        """Return accepted exports in the selected run, preserving repeated membership."""
+        if pipeline_run_id is None:
+            frame = self.scan(ACCEPTED_STEP_VIEW)
+        else:
+            self._observe(TablePath.STEPS.value)
+            frame = accepted_step_frame(self, pipeline_run_id=pipeline_run_id).lazy()
         rows = (
-            self.scan(ACCEPTED_STEP_VIEW)
-            .filter(pl.col("artifact_type") == artifact_type)
+            frame.filter(pl.col("artifact_type") == artifact_type)
             .select("step_number", "artifact_id")
             .collect()
         )
@@ -155,6 +162,34 @@ class CuratorView:
         for number, artifact_id in rows.iter_rows():
             selected.setdefault(number, set()).add(artifact_id)
         return selected
+
+    def accepted_membership_df(
+        self, *, pipeline_run_id: str | None = None
+    ) -> pl.DataFrame:
+        """Return run-scoped accepted membership rows with roles and origin steps."""
+        if pipeline_run_id is None:
+            base = (
+                self.scan(ACCEPTED_STEP_VIEW)
+                .filter(pl.col("artifact_id").is_not_null())
+                .collect()
+            )
+        else:
+            self._observe(TablePath.STEPS.value)
+            base = accepted_step_frame(self, pipeline_run_id=pipeline_run_id).filter(
+                pl.col("artifact_id").is_not_null()
+            )
+        if base.is_empty():
+            return pl.DataFrame(schema=ACCEPTED_MEMBERSHIP_SCHEMA)
+        index = (
+            self.scan(TablePath.ARTIFACT_INDEX)
+            .select("artifact_id", "origin_step_number")
+            .collect()
+        )
+        return (
+            base.join(index, on="artifact_id", how="left")
+            .select(list(ACCEPTED_MEMBERSHIP_SCHEMA))
+            .sort("step_number", "role", "artifact_id")
+        )
 
     def exclude_cache(self, reason: CuratorCacheExclusion) -> None:
         """Record an unsupported authored dependency without preventing execution."""
