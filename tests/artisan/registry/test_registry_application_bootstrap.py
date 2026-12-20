@@ -12,7 +12,12 @@ import pytest
 
 from artisan.errors import ApplicationRegistrationError
 from artisan.operations.base import OperationDefinition
-from artisan.registry import bootstrap_applications, discover
+from artisan.registry import (
+    bootstrap_applications,
+    bootstrapped_applications,
+    discover,
+)
+from artisan.registry.discovery import _reset_bootstrapped_applications
 from artisan.schemas.execution.worker_config import WorkerConfig
 from artisan.schemas.orchestration.pipeline_config import PipelineConfig
 from artisan.utils.application_modules import resolve_application_modules
@@ -297,3 +302,62 @@ def test_bootstrap_rejects_dependency_with_pending_registrations_on_other_thread
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_bootstrapped_applications_records_order_and_deduplicates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("bootstrapped_a", "bootstrapped_b", "bootstrapped_c"):
+        (tmp_path / f"{name}.py").write_text("VALUE = 1\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("ARTISAN_LOAD_MODULES", "env_should_not_appear")
+    previous = _reset_bootstrapped_applications()
+    try:
+        assert bootstrapped_applications() == ()
+        bootstrap_applications(("bootstrapped_b", "bootstrapped_a"))
+        assert bootstrapped_applications() == ("bootstrapped_b", "bootstrapped_a")
+        bootstrap_applications(("bootstrapped_a", "bootstrapped_c"))
+        assert bootstrapped_applications() == (
+            "bootstrapped_b",
+            "bootstrapped_a",
+            "bootstrapped_c",
+        )
+    finally:
+        _reset_bootstrapped_applications(previous)
+
+
+def test_bootstrapped_applications_excludes_failed_bootstraps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "bootstrapped_ok.py").write_text("VALUE = 1\n")
+    (tmp_path / "bootstrapped_fail.py").write_text("raise RuntimeError('boom')\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    previous = _reset_bootstrapped_applications()
+    try:
+        bootstrap_applications(("bootstrapped_ok",))
+        with pytest.raises(ApplicationRegistrationError):
+            bootstrap_applications(("bootstrapped_fail",))
+        assert bootstrapped_applications() == ("bootstrapped_ok",)
+    finally:
+        _reset_bootstrapped_applications(previous)
+
+
+def test_bootstrapped_applications_strictly_scoped_inside_worker_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from artisan.execution.application_bootstrap import worker_application_scope
+
+    for name in ("scope_outer_a", "scope_outer_b"):
+        (tmp_path / f"{name}.py").write_text("VALUE = 1\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    previous = _reset_bootstrapped_applications()
+    try:
+        bootstrap_applications(("scope_outer_a", "scope_outer_b"))
+        assert bootstrapped_applications() == ("scope_outer_a", "scope_outer_b")
+        with worker_application_scope(("scope_outer_a",)):
+            assert bootstrapped_applications() == ("scope_outer_a",)
+        with worker_application_scope(()):
+            assert bootstrapped_applications() == ()
+        assert bootstrapped_applications() == ("scope_outer_a", "scope_outer_b")
+    finally:
+        _reset_bootstrapped_applications(previous)
