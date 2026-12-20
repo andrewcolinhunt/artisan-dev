@@ -374,7 +374,7 @@ class ModalRunner:
             if item.route != "isolated":
                 continue
             callee_names, callee_tools = callee_requirements(
-                item, providers, applications
+                item, providers, applications, self.environment
             )
             try:
                 callee_image = lookup_image(
@@ -533,7 +533,7 @@ class ModalRunner:
             if item.route != "isolated":
                 continue
             callee_names, callee_tools = callee_requirements(
-                item, providers, applications
+                item, providers, applications, self.environment
             )
             callee_selected = lookup_image(
                 self.environment,
