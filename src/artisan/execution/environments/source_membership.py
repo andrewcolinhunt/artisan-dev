@@ -188,7 +188,9 @@ def source_membership(
         else:
             if any((parent / name).exists() for parent in root.parents):
                 msg = (
-                    "Local source ignore rules outside the package root are unsupported"
+                    f"Local source ignore rules ({name}) outside package root {root} "
+                    f"are unsupported; add a local {name} inside {root}, move the "
+                    "package outside the parent repository, or supply a built .whl"
                 )
                 raise ValueError(msg)
             entries[name] = "missing"
