@@ -712,3 +712,150 @@ def test_compare_runs_shared_integrity_failure_is_not_a_quality_verdict():
         pytest.raises(ArtifactIntegrityError, match="Corrupt metadata"),
     ):
         compare_runs("unused", _selection("baseline"), _selection("candidate"), _spec())
+
+
+def test_metadata_key_match_composite_validation_and_bounds():
+    match = MetadataKeyMatch(keys=["config_id", "seed"])
+    assert match.match_keys == ("config_id", "seed")
+    assert MetadataKeyMatch(key="case").match_keys == ("case",)
+
+    with pytest.raises(ValidationError, match="exactly one"):
+        MetadataKeyMatch()
+    with pytest.raises(ValidationError, match="exactly one"):
+        MetadataKeyMatch(key="case", keys=["config_id", "seed"])
+    with pytest.raises(ValidationError):
+        MetadataKeyMatch(keys=[])
+    with pytest.raises(ValidationError):
+        MetadataKeyMatch(keys=["k1", "k2", "k3", "k4", "k5", "k6"])
+    with pytest.raises(ValidationError, match="unique"):
+        MetadataKeyMatch(keys=["seed", "seed"])
+
+
+def test_compare_runs_composite_metadata_keys_multi_seed_pairing_and_export(
+    tmp_path: Path,
+):
+    from artisan.inspection import export_evidence, load_evidence_export
+
+    root = tmp_path / "store"
+    baseline_artifacts = [
+        MetricArtifact.draft(
+            {"score": 0.70},
+            "b-c1-401.json",
+            0,
+            metadata={"config_id": "cfg-1", "seed": 401},
+        ).finalize(),
+        MetricArtifact.draft(
+            {"score": 0.75},
+            "b-c1-402.json",
+            0,
+            metadata={"config_id": "cfg-1", "seed": 402},
+        ).finalize(),
+        MetricArtifact.draft(
+            {"score": 0.60},
+            "b-c2-401.json",
+            0,
+            metadata={"config_id": "cfg-2", "seed": "401"},
+        ).finalize(),
+        MetricArtifact.draft(
+            {"score": 0.50},
+            "b-missing.json",
+            0,
+            metadata={"config_id": "cfg-3"},
+        ).finalize(),
+    ]
+    candidate_artifacts = [
+        MetricArtifact.draft(
+            {"score": 0.80},
+            "c-c1-401.json",
+            0,
+            metadata={"config_id": "cfg-1", "seed": 401},
+        ).finalize(),
+        MetricArtifact.draft(
+            {"score": 0.72},
+            "c-c1-402.json",
+            0,
+            metadata={"config_id": "cfg-1", "seed": 402},
+        ).finalize(),
+        MetricArtifact.draft(
+            {"score": 0.65},
+            "c-c2-401.json",
+            0,
+            metadata={"config_id": "cfg-2", "seed": 401},
+        ).finalize(),
+    ]
+    baseline = append_metric_attempt(
+        root, baseline_artifacts, pipeline_run_id="baseline"
+    )
+    candidate = append_metric_attempt(
+        root, candidate_artifacts, pipeline_run_id="candidate"
+    )
+    spec = ComparisonSpec(
+        label="Per-seed comparison",
+        matching=MetadataKeyMatch(keys=["config_id", "seed"]),
+        metrics=[_metric()],
+    )
+    report = compare_runs(str(root), baseline, candidate, spec)
+    assert report.comparison_status == "compared"
+    assert [pair.key for pair in report.pairs] == [["cfg-1", 401], ["cfg-1", 402]]
+    assert report.coverage.matched_pair_count == 2
+    # ("cfg-2", "401") and ("cfg-2", 401) have distinct types so stay unmatched
+    assert report.coverage.baseline_unmatched_count == 1
+    assert report.coverage.candidate_unmatched_count == 1
+    assert report.coverage.baseline_invalid_key_count == 1
+    assert report.metrics[0].improved_count == 1
+    assert report.metrics[0].regressed_count == 1
+
+    # Complete JSON export / reload round-trip preserves composite keys
+    bundle = tmp_path / "evidence"
+    export_evidence(report, bundle)
+    reloaded = load_evidence_export(bundle)
+    assert reloaded == report
+
+
+def test_compare_runs_composite_metadata_keys_rejects_duplicates_as_ambiguous(
+    tmp_path: Path,
+):
+    root = tmp_path / "store"
+    baseline = append_metric_attempt(
+        root,
+        [
+            MetricArtifact.draft(
+                {"score": 0.70},
+                "dup-1.json",
+                0,
+                metadata={"config_id": "cfg-1", "seed": 401},
+            ).finalize(),
+            MetricArtifact.draft(
+                {"score": 0.71},
+                "dup-2.json",
+                0,
+                metadata={"config_id": "cfg-1", "seed": 401},
+            ).finalize(),
+        ],
+        pipeline_run_id="baseline",
+    )
+    candidate = append_metric_attempt(
+        root,
+        [
+            MetricArtifact.draft(
+                {"score": 0.80},
+                "c-1.json",
+                0,
+                metadata={"config_id": "cfg-1", "seed": 401},
+            ).finalize(),
+        ],
+        pipeline_run_id="candidate",
+    )
+    spec = ComparisonSpec(
+        label="Duplicate composite key",
+        matching=MetadataKeyMatch(keys=["config_id", "seed"]),
+        metrics=[_metric()],
+    )
+    report = compare_runs(str(root), baseline, candidate, spec)
+    assert report.comparison_status == "ambiguous"
+    assert report.coverage.ambiguous_key_count == 1
+    assert report.coverage.baseline_ambiguous_count == 2
+    assert report.coverage.candidate_ambiguous_count == 1
+    assert all(item.key == ["cfg-1", 401] for item in report.invalid)
+    assert report.metrics[0].comparable_count is None
+    assert report.metrics[0].reason == "ambiguous_matching"

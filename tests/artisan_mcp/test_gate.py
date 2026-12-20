@@ -17,11 +17,16 @@ _READ_TOOLS = {
     "artisan_get_step_logs",
     "artisan_get_provenance_graph",
     "artisan_diagnose_run",
+    "artisan_inspect_metrics",
+    "artisan_inspect_artifact",
+    "artisan_inspect_arrays",
+    "artisan_get_run_timings",
+    "artisan_get_execution_diagnostics",
 }
 
 
 class TestReadOnlySurface:
-    def test_read_only_registers_twelve_tools(self, make_app, tool_names) -> None:
+    def test_read_only_registers_seventeen_tools(self, make_app, tool_names) -> None:
         assert tool_names(make_app()) == _READ_TOOLS
 
     def test_capabilities_report_read_only(self, make_app, invoke) -> None:

@@ -12,13 +12,14 @@ typed dense or sparse n-body arrays, and domain artifacts for specialized
 representations. When an `ArrayAxis` binds `subject_id` to an upstream artifact,
 include that subject artifact occurrence in the operation's declared inputs or
 direct parents so `resolve_array_references` resolves exact references at
-execution time. Inspect a relevant installed operation or repository
-example before writing; existing operations illustrate lifecycle structure,
-not permission to copy ad-hoc log or manifest ZIP outputs. Start with the maintained
-[creator guide](../../docs/how-to-guides/writing-creator-operations.md) or
-[curator guide](../../docs/how-to-guides/writing-curator-operations.md), then check
-installed docstrings for the exact lifecycle arguments. Do not duplicate a full
-signature or configuration catalog in the new operation.
+execution time. Inspect a relevant installed operation (`artisan op list --load-module <app>`,
+`artisan op describe <name> --load-module <app>`) before writing; existing
+operations illustrate lifecycle structure, not permission to copy ad-hoc log or
+manifest ZIP outputs. Start with
+[lifecycles and callbacks](references/lifecycles-and-callbacks.md) and
+[environments and hygiene](references/environments-and-hygiene.md), then check
+installed docstrings (`inspect.getdoc`) for the exact lifecycle arguments. Do
+not duplicate a full signature or configuration catalog in the new operation.
 
 ## Choose the lifecycle
 
@@ -39,7 +40,7 @@ calls.
 
 When a creator needs data-dependent nested calls under one outer step boundary,
 bind them with `CalledOperation` and invoke `run_operation`; see
-[configured creator calls](../../docs/how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration).
+[lifecycles and callbacks](references/lifecycles-and-callbacks.md).
 `CalledOperation` accepts creators and static `CompositeDefinition`s (bind all
 required composite parameters in `CalledOperation.params` so composition
 compiles statically at capture time). Command parents calling `run_operation` (including
@@ -117,7 +118,7 @@ and `FileRefArtifact` carriers are immutable protected evidence. Uncompressed
 operational paths inside artifacts cause `export_publication(..., redact=...)`
 to fail with `ValueError`; DEFLATE-zipping them defeats raw-byte redaction
 checks and leaks private paths. See
-[exporting publication stores](../../docs/how-to-guides/exporting-publication-stores.md).
+[environments and hygiene](references/environments-and-hygiene.md).
 
 Let child tools write operational logs to `stdout` and `stderr` so Artisan
 captures them into `tool_output.log`, which is framework-reserved via
@@ -151,7 +152,7 @@ performs no installation. Choose the packaging tier that fits the dependency:
    paths as 0-byte placeholders so each environment bundles only its selected
    wheels, while re-locking updates all environments in that manifest together.
 
-See [Prepare Execute Environments](../../docs/how-to-guides/execute-environments.md).
+See [environments and hygiene](references/environments-and-hygiene.md).
 
 `EnvironmentSource` hashes only the selected environment and platform slices
 (`selected_manifest_sha256`, `selected_lock_sha256`) and narrows
@@ -195,7 +196,7 @@ initializer modules through `application_modules` to pipeline create/resume and
 runner preparation when registrations are needed. Workers verify that code's
 software coverage before decoding live calls; a driver-only import or a stored
 module name is insufficient authorization. See
-[application loading](../../docs/how-to-guides/configuring-execution.md#load-application-definitions-in-every-process).
+[lifecycles and callbacks](references/lifecycles-and-callbacks.md).
 
 Make every user-facing operation discoverable through the application's single
 catalog contract: list its module path in `__artisan_operations__` on the
@@ -205,7 +206,7 @@ or optional runtime dependencies out of module top-level imports, and keep a
 static completeness test so new operations cannot drift out of discovery.
 Verify discovery with `artisan op list --load-module <app>` or
 `artisan.registry.discover(["<app>"], include_environment=False)`. See
-[Make the operation discoverable](../../docs/how-to-guides/writing-creator-operations.md#make-the-operation-discoverable).
+[lifecycles and callbacks](references/lifecycles-and-callbacks.md).
 
 Test pure scientific logic directly when useful, then check the actual lifecycle.
 Use `run_operation` or `Executor.run` for local creator/composite execution and

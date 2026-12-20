@@ -595,3 +595,21 @@ def test_build_details_array_and_inspect_arrays(root: Path) -> None:
         ).height
         == 2
     )
+
+
+def test_inspect_metrics_round_digits_none_preserves_unrounded_floats(
+    root: Path,
+) -> None:
+    precise = 0.123456789012345
+    commit_inspection_attempt(
+        root,
+        number=0,
+        outputs={"metrics": [_metric({"score": precise}, name="item_metrics.json")]},
+    )
+    rounded = inspect_metrics(root, pipeline_run_id="source-run")
+    assert rounded["score"].to_list() == [0.123]
+    assert rounded.columns == ["name", "step", "score"]
+
+    unrounded = inspect_metrics(root, pipeline_run_id="source-run", round_digits=None)
+    assert unrounded.columns == ["name", "step", "score"]
+    assert abs(unrounded["score"][0] - precise) < 1e-15

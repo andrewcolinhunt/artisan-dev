@@ -26,7 +26,7 @@ for name in ("pyproject.toml", "README.md", "LICENSE"):
     path = checkout / name
     if path.exists():
         shutil.copy2(path, core / name)
-for name in ("src/artisan", "src/artisan_mcp", "skills/pipeline-operate"):
+for name in ("src/artisan", "src/artisan_mcp", "skills"):
     path = checkout / name
     if path.exists():
         shutil.copytree(

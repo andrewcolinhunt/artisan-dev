@@ -567,3 +567,174 @@ def test_rejected_cancellation_remains_running_unavailable(tmp_path) -> None:
     assert result.selection.execution_status is StepStatus.RUNNING
     assert result.selection.cancellation_status is CancellationStatus.REJECTED
     assert result.observation_count is None
+
+
+def test_observation_set_to_dataframe_wide_exact_precision_and_metadata(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "store"
+    precise_a = 0.1234567890123456
+    precise_b = 0.9876543210987654
+    exact_int = 9007199254740993
+    selection = append_metric_attempt(
+        root,
+        [
+            _metric(
+                {"nested": {"score": precise_a}, "count": exact_int},
+                "first",
+                metadata={
+                    "config_id": "cfg-1",
+                    "seed": 401,
+                    "flag": True,
+                    "tags": ["a", "b"],
+                },
+            ),
+            _metric(
+                {"nested": {"score": precise_b}, "count": 42},
+                "second",
+                metadata={
+                    "config_id": "cfg-1",
+                    "seed": 402,
+                    "flag": False,
+                    "tags": {"k": 1},
+                },
+            ),
+            _metric(
+                {"nested": {"score": "bad"}},
+                "third",
+                metadata={"config_id": "cfg-2"},
+            ),
+        ],
+    )
+    obs = read_metric_observations(
+        str(root),
+        selection,
+        [["nested", "score"], ["count"]],
+        metadata_keys=["config_id", "seed", "flag", "tags"],
+    )
+
+    wide = obs.to_dataframe()
+    assert wide.height == 3
+    assert wide.columns == [
+        "pipeline_run_id",
+        "step_name",
+        "step_number",
+        "step_run_id",
+        "role",
+        "artifact_id",
+        "origin_step_number",
+        "original_name",
+        "meta.config_id",
+        "meta.flag",
+        "meta.seed",
+        "meta.tags",
+        "count",
+        "nested.score",
+    ]
+    assert wide.schema["step_number"] == pl.Int32
+    assert wide.schema["origin_step_number"] == pl.Int32
+    assert wide.schema["count"] == pl.Int64
+    assert wide.schema["nested.score"] == pl.Float64
+    assert wide.schema["meta.seed"] == pl.Int64
+    assert wide.schema["meta.flag"] == pl.Boolean
+    assert wide.schema["meta.tags"] == pl.String
+
+    by_name = {row["original_name"]: row for row in wide.iter_rows(named=True)}
+    assert abs(by_name["first"]["nested.score"] - precise_a) < 1e-15
+    assert abs(by_name["second"]["nested.score"] - precise_b) < 1e-15
+    assert by_name["first"]["count"] == exact_int
+    assert by_name["third"]["nested.score"] is None
+    assert by_name["third"]["count"] is None
+    assert by_name["third"]["meta.seed"] is None
+    assert json.loads(by_name["first"]["meta.tags"]) == ["a", "b"]
+    assert json.loads(by_name["second"]["meta.tags"]) == {"k": 1}
+
+    with_status = obs.to_dataframe(include_status=True)
+    status_by_name = {
+        row["original_name"]: row for row in with_status.iter_rows(named=True)
+    }
+    assert status_by_name["first"]["nested.score__status"] == "valid"
+    assert status_by_name["first"]["nested.score__reason"] is None
+    assert status_by_name["third"]["nested.score__status"] == "unassessed"
+    assert status_by_name["third"]["nested.score__reason"] == "non_numeric_value"
+    assert status_by_name["third"]["count__status"] == "unassessed"
+    assert status_by_name["third"]["count__reason"] == "missing_key"
+
+
+def test_observation_set_to_dataframe_tidy_and_unavailable_policy(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "store"
+    selection = append_metric_attempt(
+        root,
+        [
+            _metric({"a": 0.123456789012345, "b": 5}, "one", metadata={"case": "x"}),
+            _metric({"a": None}, "two", metadata={"case": "y"}),
+        ],
+    )
+    obs = read_metric_observations(
+        str(root), selection, [["a"], ["b"]], metadata_keys=["case"]
+    )
+    tidy = obs.to_dataframe(layout="tidy")
+    assert tidy.height == 4
+    assert tidy.columns == [
+        "pipeline_run_id",
+        "step_name",
+        "step_number",
+        "step_run_id",
+        "role",
+        "artifact_id",
+        "origin_step_number",
+        "original_name",
+        "meta.case",
+        "metric_path",
+        "status",
+        "value",
+        "reason",
+    ]
+    assert tidy.schema["value"] == pl.Float64
+    rows = {
+        (row["original_name"], row["metric_path"]): row
+        for row in tidy.iter_rows(named=True)
+    }
+    assert abs(rows[("one", "a")]["value"] - 0.123456789012345) < 1e-15
+    assert rows[("one", "b")]["value"] == 5.0
+    assert rows[("two", "a")]["status"] == "unassessed"
+    assert rows[("two", "a")]["reason"] == "null_value"
+    assert rows[("two", "b")]["reason"] == "missing_key"
+
+    unavailable_sel = append_metric_attempt(
+        root, [], pipeline_run_id="unfinished", status="running"
+    )
+    unavailable_obs = read_metric_observations(
+        str(root), unavailable_sel, [["a"]], metadata_keys=["case"]
+    )
+    assert unavailable_obs.population_status == "unavailable"
+    with pytest.raises(OutcomeSelectionError, match="execution_incomplete"):
+        unavailable_obs.to_dataframe()
+    empty_wide = unavailable_obs.to_dataframe(
+        allow_unavailable=True, include_status=True
+    )
+    assert empty_wide.is_empty()
+    assert "a" in empty_wide.columns
+    assert "a__status" in empty_wide.columns
+    assert "meta.case" in empty_wide.columns
+    assert empty_wide.schema["a"] == pl.Float64
+
+    empty_tidy = unavailable_obs.to_dataframe(layout="tidy", allow_unavailable=True)
+    assert empty_tidy.is_empty()
+    assert empty_tidy.columns[-4:] == ["metric_path", "status", "value", "reason"]
+
+
+def test_observation_set_to_dataframe_rejects_wide_path_collision(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "store"
+    selection = append_metric_attempt(
+        root, [_metric({"a": {"b": 1.0}, "a.b": 2.0}, "collide")]
+    )
+    obs = read_metric_observations(str(root), selection, [["a", "b"], ["a.b"]])
+    with pytest.raises(ValueError, match="collide"):
+        obs.to_dataframe(layout="wide")
+    tidy = obs.to_dataframe(layout="tidy")
+    assert tidy.height == 2

@@ -458,3 +458,134 @@ def test_membership_detects_new_root_license_without_reading_unrelated_bytes(
         # Default Hatchling license glob matches LICENSE at root.
         (local_source / "LICENSE").write_text("new license")
         assert source_membership(local_source, selected.source.scan_roots) != before
+
+
+@pytest.mark.parametrize("ignore_name", [".gitignore", ".hgignore"])
+def test_ancestor_ignore_error_reports_root_and_remedies(
+    tmp_path: Path, ignore_name: str
+) -> None:
+    parent = tmp_path / "repo"
+    pkg = parent / "experiments" / "nested_exp"
+    (pkg / "nested_exp").mkdir(parents=True)
+    (parent / ignore_name).write_text("*.cif\n")
+    (pkg / "pyproject.toml").write_text(
+        '[build-system]\nrequires=["hatchling==1.31.0"]\nbuild-backend="hatchling.build"\n'
+        '[project]\nname="nested-exp"\nversion="0.1.0"\nrequires-python=">=3.12"\n'
+        '[tool.hatch.build.targets.wheel]\npackages=["nested_exp"]\n'
+    )
+    (pkg / "nested_exp/__init__.py").write_text("VALUE = 1\n")
+
+    with pytest.raises(ValueError) as membership_err:
+        source_membership(pkg, ("nested_exp",))
+    message = str(membership_err.value)
+    assert ignore_name in message
+    assert str(pkg) in message
+    assert f"add a local {ignore_name}" in message
+    assert ".whl" in message
+
+    locked = LocalPackageInput(
+        root=".",
+        name="nested-exp",
+        version="0.1.0",
+        requirements=(),
+        requires_python=">=3.12",
+    )
+    with (
+        patch(
+            "artisan.execution.environments.local_packages.source_membership",
+            return_value="a" * 64,
+        ),
+        patch(
+            "artisan.execution.environments.local_packages.backend_command",
+            return_value={
+                "files": [
+                    {
+                        "source": "nested_exp/__init__.py",
+                        "target": "nested_exp/__init__.py",
+                    }
+                ],
+                "license_files": [],
+            },
+        ),
+        pytest.raises(ValueError) as select_err,
+    ):
+        select_local_package(pkg, locked, builder_python=Path("/unused/python"))
+    select_message = str(select_err.value)
+    assert ignore_name in select_message
+    assert str(pkg) in select_message
+    assert f"add a local {ignore_name}" in select_message
+    assert ".whl" in select_message
+
+
+def test_real_hatchling_nested_gitignore_matches_isolated_build(
+    tmp_path: Path,
+) -> None:
+    import platform
+    import sys
+    from zipfile import ZipFile
+
+    from artisan.execution.environments.local_packages import backend_command
+    from artisan.execution.environments.native_target import native_executable
+    from artisan.execution.environments.pixi import native_platform
+    from artisan.orchestration.runners import LocalRunner
+
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        pytest.skip("Real Hatchling builder check requires Linux x86-64")
+
+    builder = _wheel_builder.prepare_wheel_builder(
+        LocalRunner().cache_root, native_platform()
+    )
+    builder_python = native_executable(builder, "python")
+
+    repo = tmp_path / "parent_repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".gitignore").write_text("*.cif\nparent_ignored.txt\n")
+    pkg = repo / "experiments" / "nested_exp"
+    (pkg / "nested_exp").mkdir(parents=True)
+    (pkg / ".gitignore").write_text("local_ignored.txt\n")
+    (pkg / "pyproject.toml").write_text(
+        '[build-system]\nrequires=["hatchling==1.31.0"]\nbuild-backend="hatchling.build"\n'
+        '[project]\nname="nested-exp"\nversion="0.1.0"\nrequires-python=">=3.12"\n'
+        '[tool.hatch.build.targets.wheel]\npackages=["nested_exp"]\n'
+    )
+    (pkg / "nested_exp/__init__.py").write_text("VALUE = 1\n")
+    (pkg / "nested_exp/sample.cif").write_text("data_sample\n")
+    (pkg / "nested_exp/parent_ignored.txt").write_text("included\n")
+    (pkg / "nested_exp/local_ignored.txt").write_text("ignored\n")
+
+    locked = LocalPackageInput(
+        root=".",
+        name="nested-exp",
+        version="0.1.0",
+        requirements=(),
+        requires_python=">=3.12",
+    )
+    selection = select_local_package(pkg, locked, builder_python=builder_python)
+    selected_targets = sorted(payload.path for payload in selection.source.payloads)
+    assert selected_targets == [
+        "nested_exp/__init__.py",
+        "nested_exp/parent_ignored.txt",
+        "nested_exp/sample.cif",
+    ]
+    assert ".gitignore" in selection.source.files
+    assert "nested_exp/local_ignored.txt" not in selection.source.files
+
+    isolated = tmp_path / "isolated_build"
+    for rel in selection.source.files:
+        dst = isolated / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes((pkg / rel).read_bytes())
+
+    isolated_select = backend_command(builder_python, "select", isolated)
+    assert sorted(item["target"] for item in isolated_select["files"]) == (
+        selected_targets
+    )
+    wheel_out = tmp_path / "wheels"
+    wheel_out.mkdir()
+    built = backend_command(builder_python, "build", isolated, output=wheel_out)
+    (wheel_path,) = built["wheels"]
+    with ZipFile(wheel_path) as archive:
+        wheel_payloads = sorted(
+            name for name in archive.namelist() if ".dist-info/" not in name
+        )
+    assert wheel_payloads == selected_targets

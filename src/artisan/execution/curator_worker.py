@@ -22,6 +22,7 @@ from artisan.execution.recording.curator_replay import capture_curator_replay
 from artisan.execution.recording.durable import configuration_recorder
 from artisan.execution.recording.parquet_writer import StagingResult
 from artisan.execution.recording.replay_snapshot import runtime_roots
+from artisan.execution.runtime_compatibility import overlay_package_versions
 from artisan.execution.runtime_injections import runtime_injections
 from artisan.execution.worker_bootstrap import serialize_worker_call
 from artisan.execution.worker_directory import resolve_worker_directory
@@ -287,6 +288,7 @@ class LocalCuratorHandle(LocalCallHandle[StagingResult]):
             args=(self._curator, self._software, self._storage_dispatch),
             kwargs={"working_root": directory / "worker"},
             application_modules=self._software.application_modules,
+            overlay_packages=overlay_package_versions(self._software.worker),
         )
         self._check_cancelled()
         context = CuratorReplyContext(

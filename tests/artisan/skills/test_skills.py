@@ -1,0 +1,539 @@
+"""Tests for skill discovery, entry points, syncing, validation, and generalized guides."""
+
+from __future__ import annotations
+
+import importlib.metadata
+import json
+import os
+import subprocess
+import sys
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from artisan.cli import main
+from artisan.errors import ArtisanError, ErrorCode
+from artisan.inspection import (
+    list_guides,
+    list_operating_guides,
+    read_guide,
+    read_operating_guide,
+)
+from artisan.inspection._evidence import MAX_PAYLOAD_BYTES
+from artisan.skills import (
+    SKILL_ENTRY_POINT_GROUP,
+    SkillProviderRoot,
+    discover_skills,
+    read_skill_topic,
+    resolve_package_skills_root,
+    sync_skills,
+    validate_skills,
+)
+from artisan.skills import _discovery as discovery_mod
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _write_skill_dir(
+    root: Path,
+    name: str,
+    *,
+    description: str = "Example skill description.",
+    body: str = "# Example Skill\n\nBody text.\n",
+    references: dict[str, str] | None = None,
+    frontmatter_name: str | None = None,
+) -> Path:
+    skill_dir = root / name
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    fm_name = name if frontmatter_name is None else frontmatter_name
+    skill_md = f"---\nname: {fm_name}\ndescription: {description}\n---\n\n{body}"
+    (skill_dir / "SKILL.md").write_text(skill_md, encoding="utf-8")
+    if references:
+        ref_dir = skill_dir / "references"
+        ref_dir.mkdir(exist_ok=True)
+        for filename, content in references.items():
+            ref_path = ref_dir / filename
+            ref_path.parent.mkdir(parents=True, exist_ok=True)
+            ref_path.write_text(content, encoding="utf-8")
+    return skill_dir
+
+
+@dataclass(frozen=True)
+class _FakeDist:
+    name: str
+    version: str
+
+
+class _FakeEntryPoint:
+    def __init__(
+        self,
+        name: str,
+        factory: Any,
+        *,
+        dist_name: str,
+        version: str = "1.2.3",
+        value: str = "fake_pkg._skills:get_skills_root",
+    ) -> None:
+        self.name = name
+        self.value = value
+        self.group = SKILL_ENTRY_POINT_GROUP
+        self.dist = _FakeDist(name=dist_name, version=version)
+        self._factory = factory
+
+    def load(self) -> Any:
+        return self._factory
+
+
+def test_discover_builtin_artisan_skills() -> None:
+    skills = discover_skills()
+    names = [skill.name for skill in skills]
+    assert names == [
+        "artifact-write",
+        "composite-write",
+        "operation-write",
+        "pipeline-operate",
+        "pipeline-write",
+    ]
+    for skill in skills:
+        assert skill.distribution == "dexterity-artisan"
+        assert skill.origin in {"package", "source_checkout"}
+        assert len(skill.content_digest) == 32
+        assert "SKILL.md" in skill.files
+
+
+def test_resolve_package_skills_root_packaged_and_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pkg_dir = tmp_path / "pkg"
+    _write_skill_dir(pkg_dir / "_skills", "demo-skill")
+    monkeypatch.setattr(importlib.resources, "files", lambda _: pkg_dir)
+
+    resolved = resolve_package_skills_root("fake_pkg", dist_name="fake-pkg")
+    assert resolved.origin == "package"
+    assert resolved.root == pkg_dir / "_skills"
+
+    # Archive-backed Traversable also works cleanly.
+    archive = tmp_path / "pkg.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr(
+            "fake_pkg/_skills/demo-skill/SKILL.md",
+            "---\nname: demo-skill\ndescription: Demo.\n---\n# Demo\n",
+        )
+    with zipfile.ZipFile(archive) as zf:
+        zip_pkg = zipfile.Path(zf, at="fake_pkg/")
+        monkeypatch.setattr(importlib.resources, "files", lambda _: zip_pkg)
+        archived = resolve_package_skills_root("fake_pkg", dist_name="fake-pkg")
+        assert archived.origin == "package"
+        assert archived.root.joinpath("demo-skill", "SKILL.md").is_file()
+
+
+def test_resolve_package_skills_root_invalid_bundle_never_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pkg_dir = tmp_path / "pkg"
+    pkg_dir.mkdir()
+    (pkg_dir / "_skills").write_text("not a dir", encoding="utf-8")
+    monkeypatch.setattr(importlib.resources, "files", lambda _: pkg_dir)
+
+    with pytest.raises(ArtisanError) as caught:
+        resolve_package_skills_root("fake_pkg", dist_name="fake-pkg")
+    assert caught.value.code == ErrorCode.OPERATING_GUIDANCE_UNAVAILABLE
+
+
+def test_entry_point_discovery_and_generalized_guides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downstream_root = tmp_path / "downstream_skills"
+    _write_skill_dir(
+        downstream_root,
+        "domain-pipeline",
+        description="Domain-specific pipeline authoring.",
+        body="# Domain Pipeline\n\nSee [details](references/details.md).\n",
+        references={"details.md": "# Domain Details\n\nExact contract.\n"},
+    )
+    ep = _FakeEntryPoint(
+        "domain-pkg",
+        lambda: SkillProviderRoot(root=downstream_root, origin="package"),
+        dist_name="domain-pkg",
+        version="0.9.0",
+    )
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda *, group: [ep] if group == SKILL_ENTRY_POINT_GROUP else [],
+    )
+
+    skills = {skill.name: skill for skill in discover_skills()}
+    assert "domain-pipeline" in skills
+    domain = skills["domain-pipeline"]
+    assert domain.distribution == "domain-pkg"
+    assert domain.package_version == "0.9.0"
+    assert domain.origin == "package"
+    assert [topic.topic for topic in domain.topics] == ["details", "overview"]
+
+    catalog = list_guides()
+    by_id = {entry.guide_id: entry for entry in catalog.guides}
+    assert "domain-pipeline" in by_id
+    assert by_id["pipeline-operate"].default_topic == "workflow"
+    assert by_id["domain-pipeline"].default_topic == "overview"
+
+    # Generalized guide reads both built-in and downstream topics.
+    domain_overview = read_guide("domain-pipeline")
+    assert domain_overview.topic == "overview"
+    assert domain_overview.distribution == "domain-pkg"
+    assert domain_overview.package_version == "0.9.0"
+    assert "# Domain Pipeline" in domain_overview.markdown
+
+    domain_details = read_guide("domain-pipeline", "details")
+    assert domain_details.resource == "references/details.md"
+    assert "# Domain Details" in domain_details.markdown
+
+    # pipeline-operate keeps default topic="workflow" and exact legacy compatibility.
+    op_default = read_guide("pipeline-operate")
+    legacy_default = read_operating_guide()
+    assert op_default.topic == "workflow"
+    assert op_default.markdown == legacy_default.markdown
+    assert op_default.content_digest == legacy_default.content_digest
+    assert [t.topic for t in list_operating_guides().topics] == [
+        "assessment-and-comparison",
+        "evidence-exports",
+        "workflow",
+    ]
+
+    # artisan skills show defaults to SKILL.md while accepting --topic stem/workflow.
+    skill_overview = read_skill_topic("pipeline-operate", default_to_overview=True)
+    assert skill_overview.resource == "SKILL.md"
+    skill_wf_by_stem = read_skill_topic("pipeline-operate", "operating-guide")
+    assert skill_wf_by_stem.resource == "references/operating-guide.md"
+    assert skill_wf_by_stem.topic == "workflow"
+
+
+def test_entry_point_accepts_plain_path_and_detects_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root_a = tmp_path / "pkg_a"
+    root_b = tmp_path / "pkg_b"
+    _write_skill_dir(root_a, "shared-skill")
+    _write_skill_dir(root_b, "shared-skill")
+
+    # Plain Path return works when unique.
+    ep_a = _FakeEntryPoint("pkg-a", lambda: root_a, dist_name="pkg-a", version="1.0.0")
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda *, group: [ep_a] if group == SKILL_ENTRY_POINT_GROUP else [],
+    )
+    assert "shared-skill" in {skill.name for skill in discover_skills()}
+
+    # Duplicate across packages raises SKILL_NAME_COLLISION naming both dists.
+    ep_b = _FakeEntryPoint("pkg-b", lambda: root_b, dist_name="pkg-b", version="2.0.0")
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda *, group: [ep_a, ep_b] if group == SKILL_ENTRY_POINT_GROUP else [],
+    )
+    with pytest.raises(ArtisanError) as caught:
+        discover_skills()
+    assert caught.value.code == ErrorCode.SKILL_NAME_COLLISION
+    assert caught.value.envelope.recovery_hint == "CHECK_INPUT"
+    assert "pkg-a" in str(caught.value)
+    assert "pkg-b" in str(caught.value)
+
+
+def test_skills_discovery_avoids_heavy_imports(tmp_path: Path) -> None:
+    script = """
+import sys
+from artisan.skills import discover_skills
+skills = discover_skills()
+assert len(skills) >= 5
+blocked = ('artisan.storage', 'artisan.orchestration', 'artisan.registry',
+           'artisan_mcp', 'fastmcp', 'polars', 'deltalake', 'modal')
+loaded = [m for m in sys.modules if any(m == b or m.startswith(b + '.') for b in blocked)]
+assert not loaded, f'Unexpected heavy imports: {loaded}'
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_sync_default_only_writes_agents_dir_and_manifest_is_portable(
+    tmp_path: Path,
+) -> None:
+    target_dir = tmp_path / ".agents" / "skills"
+    report = sync_skills(target_dir=target_dir)
+    assert report.in_sync is True
+    assert report.projections == ()
+    assert report.projection_mode == "symlink"
+    assert not (tmp_path / ".claude").exists()
+    assert not (tmp_path / ".windsurf").exists()
+
+    manifest_path = target_dir / ".artisan-skills.json"
+    raw_manifest = manifest_path.read_text(encoding="utf-8")
+    assert str(tmp_path) not in raw_manifest
+    assert str(_REPO_ROOT) not in raw_manifest
+    manifest = json.loads(raw_manifest)
+    assert manifest["format_version"] == 1
+    assert manifest["projections"] == []
+    assert sorted(manifest["skills"]) == [
+        "artifact-write",
+        "composite-write",
+        "operation-write",
+        "pipeline-operate",
+        "pipeline-write",
+    ]
+    for skill_name in manifest["skills"]:
+        copied_dir = target_dir / skill_name
+        assert copied_dir.is_dir()
+        assert not copied_dir.is_symlink()
+        assert (copied_dir / "SKILL.md").is_file()
+
+    # Check passes cleanly with zero writes.
+    check_report = sync_skills(target_dir=target_dir, check=True)
+    assert check_report.in_sync is True
+    assert not check_report.missing
+    assert not check_report.outdated
+
+
+def test_sync_sticky_projections_copy_mode_and_opt_out(tmp_path: Path) -> None:
+    target_dir = tmp_path / ".agents" / "skills"
+    claude_dir = tmp_path / ".claude" / "skills"
+    windsurf_dir = tmp_path / ".windsurf" / "skills"
+
+    # Unmanaged local skill inside .claude/skills must never be deleted.
+    unmanaged_claude = claude_dir / "my-local-claude-skill"
+    unmanaged_claude.mkdir(parents=True)
+    (unmanaged_claude / "SKILL.md").write_text("# Local\n", encoding="utf-8")
+
+    # Opt in to --claude (relative symlinks).
+    report = sync_skills(target_dir=target_dir, claude=True)
+    assert report.in_sync is True
+    assert report.projections == ("claude",)
+    assert report.projection_mode == "symlink"
+    link = claude_dir / "pipeline-write"
+    assert link.is_symlink()
+    assert os.readlink(link) == "../../.agents/skills/pipeline-write"
+    assert (link / "SKILL.md").is_file()
+
+    # Subsequent plain sync and --check preserve sticky --claude automatically.
+    plain_again = sync_skills(target_dir=target_dir)
+    assert plain_again.projections == ("claude",)
+    assert sync_skills(target_dir=target_dir, check=True).in_sync is True
+
+    # Breaking a symlink is detected by --check without modifying disk.
+    link.unlink()
+    broken = sync_skills(target_dir=target_dir, check=True)
+    assert broken.in_sync is False
+    assert "pipeline-write" in broken.broken_projection
+    assert not link.exists()
+
+    # Switching to --all-agents --copy writes real copies to both projections.
+    copied = sync_skills(target_dir=target_dir, all_agents=True, copy=True)
+    assert copied.in_sync is True
+    assert copied.projections == ("claude", "windsurf")
+    assert copied.projection_mode == "copy"
+    assert (claude_dir / "pipeline-write").is_dir()
+    assert not (claude_dir / "pipeline-write").is_symlink()
+    assert (windsurf_dir / "pipeline-write").is_dir()
+    assert not (windsurf_dir / "pipeline-write").is_symlink()
+
+    # --no-claude removes managed claude entries, leaves unmanaged intact, keeps windsurf.
+    removed = sync_skills(target_dir=target_dir, claude=False)
+    assert removed.in_sync is True
+    assert removed.projections == ("windsurf",)
+    assert not (claude_dir / "pipeline-write").exists()
+    assert (unmanaged_claude / "SKILL.md").is_file()
+    assert (windsurf_dir / "pipeline-write" / "SKILL.md").is_file()
+
+
+def test_sync_preserves_unmanaged_local_skills_prunes_stale_and_detects_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target_dir = tmp_path / ".agents" / "skills"
+
+    # Create both a unique workspace-local skill and a colliding local override.
+    unique_local = target_dir / "experiment-notes"
+    unique_local.mkdir(parents=True)
+    (unique_local / "SKILL.md").write_text("# Local experiment\n", encoding="utf-8")
+
+    override_local = target_dir / "pipeline-write"
+    override_local.mkdir(parents=True)
+    (override_local / "SKILL.md").write_text("# Custom override\n", encoding="utf-8")
+
+    # Initial sync preserves both unmanaged directories; --check passes.
+    synced = sync_skills(target_dir=target_dir)
+    assert synced.in_sync is True
+    assert synced.local_override == ("pipeline-write",)
+    assert (unique_local / "SKILL.md").read_text() == "# Local experiment\n"
+    assert (override_local / "SKILL.md").read_text() == "# Custom override\n"
+    assert sync_skills(target_dir=target_dir, check=True).in_sync is True
+
+    # Editing a managed file is detected as outdated by --check.
+    managed_file = target_dir / "artifact-write" / "SKILL.md"
+    managed_file.write_text("# Tampered\n", encoding="utf-8")
+    drifted = sync_skills(target_dir=target_dir, check=True)
+    assert drifted.in_sync is False
+    assert "artifact-write" in drifted.outdated
+
+    # --force adopts the colliding local override while preserving unique_local.
+    forced = sync_skills(target_dir=target_dir, force=True)
+    assert forced.in_sync is True
+    assert forced.local_override == ()
+    assert (unique_local / "SKILL.md").read_text() == "# Local experiment\n"
+    assert "Write an Artisan Pipeline" in (override_local / "SKILL.md").read_text()
+
+    # Simulate a downstream skill added then removed: prune removes managed copy only.
+    extra_root = tmp_path / "extra_pkg"
+    _write_skill_dir(extra_root, "ephemeral-skill")
+    ep = _FakeEntryPoint(
+        "extra-pkg",
+        lambda: SkillProviderRoot(root=extra_root, origin="package"),
+        dist_name="extra-pkg",
+    )
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda *, group: [ep] if group == SKILL_ENTRY_POINT_GROUP else [],
+    )
+    assert sync_skills(target_dir=target_dir, claude=True).in_sync is True
+    assert (target_dir / "ephemeral-skill" / "SKILL.md").is_file()
+    assert (tmp_path / ".claude" / "skills" / "ephemeral-skill").is_symlink()
+
+    # Uninstall extra-pkg -> --check reports extra_managed; sync prunes it.
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda *, group: [])
+    extra_check = sync_skills(target_dir=target_dir, check=True)
+    assert extra_check.in_sync is False
+    assert extra_check.extra_managed == ("ephemeral-skill",)
+
+    pruned = sync_skills(target_dir=target_dir)
+    assert pruned.in_sync is True
+    assert not (target_dir / "ephemeral-skill").exists()
+    assert not (tmp_path / ".claude" / "skills" / "ephemeral-skill").exists()
+    assert (unique_local / "SKILL.md").is_file()
+
+
+def test_validate_skills_passes_builtin_and_catches_all_violations(
+    tmp_path: Path,
+) -> None:
+    builtin = validate_skills(_REPO_ROOT / "skills")
+    assert builtin.valid is True
+    assert builtin.issues == ()
+    assert len(builtin.checked_skills) == 5
+
+    # Single skill directory mode works too.
+    single = validate_skills(_REPO_ROOT / "skills" / "pipeline-write")
+    assert single.valid is True
+    assert single.checked_skills == ("pipeline-write",)
+
+    # Links inside fenced code blocks and inline backticks are ignored.
+    clean_root = tmp_path / "clean"
+    _write_skill_dir(
+        clean_root,
+        "code-example",
+        body=(
+            "# Code Example\n\n"
+            "Inline `[ignored](../../outside.md)` and valid [ref](references/doc.md).\n\n"
+            "```markdown\n[also-ignored](../../outside.md)\n```\n"
+        ),
+        references={"doc.md": "# Doc\n\nValid.\n"},
+    )
+    assert validate_skills(clean_root).valid is True
+
+    # Violations: bad name, escaping link, broken link, nested ref, >500 lines, budget.
+    bad_root = tmp_path / "bad"
+    bad_skill = _write_skill_dir(
+        bad_root,
+        "broken-skill",
+        frontmatter_name="wrong-name",
+        body=(
+            "# Broken\n"
+            + "\n".join(f"line {i}" for i in range(510))
+            + "\nSee [escape](../../outside.md) and [missing](references/missing.md).\n"
+        ),
+        references={"sub/nested.md": "# Nested\n"},
+    )
+    (bad_skill / "references" / "huge.md").write_text(
+        "# Huge\n" + ("x" * MAX_PAYLOAD_BYTES), encoding="utf-8"
+    )
+    report = validate_skills(bad_root)
+    assert report.valid is False
+    codes = {issue.code for issue in report.issues}
+    assert {
+        "invalid_frontmatter",
+        "skill_md_too_long",
+        "escaping_link",
+        "broken_link",
+        "nested_references_dir",
+        "exceeds_guide_budget",
+    }.issubset(codes)
+
+
+def test_cli_skills_and_guide_end_to_end(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / ".agents" / "skills"
+
+    # skills validate
+    assert main(["skills", "validate", str(_REPO_ROOT / "skills"), "--json"]) == 0
+    val_payload = json.loads(capfd.readouterr().out)
+    assert val_payload["valid"] is True
+
+    # skills sync --check fails before initial sync
+    assert (
+        main(["skills", "sync", "--target-dir", str(target), "--check", "--json"]) == 1
+    )
+    before_payload = json.loads(capfd.readouterr().out)
+    assert before_payload["in_sync"] is False
+    assert len(before_payload["missing"]) == 5
+
+    # skills sync --claude succeeds, then --check passes
+    assert (
+        main(["skills", "sync", "--target-dir", str(target), "--claude", "--json"]) == 0
+    )
+    sync_payload = json.loads(capfd.readouterr().out)
+    assert sync_payload["in_sync"] is True
+    assert sync_payload["projections"] == ["claude"]
+
+    assert (
+        main(["skills", "sync", "--target-dir", str(target), "--check", "--json"]) == 0
+    )
+    assert json.loads(capfd.readouterr().out)["in_sync"] is True
+
+    # skills list reflects synced status
+    assert main(["skills", "list", "--target-dir", str(target), "--json"]) == 0
+    list_payload = json.loads(capfd.readouterr().out)
+    assert all(item["sync_state"] == "synced" for item in list_payload["skills"])
+
+    # skills show and guide show work across all skills
+    assert (
+        main(
+            ["skills", "show", "pipeline-write", "--topic", "modal-execution", "--json"]
+        )
+        == 0
+    )
+    show_payload = json.loads(capfd.readouterr().out)
+    assert show_payload["resource"] == "references/modal-execution.md"
+
+    assert (
+        main(
+            ["guide", "show", "pipeline-write", "--topic", "modal-execution", "--json"]
+        )
+        == 0
+    )
+    guide_payload = json.loads(capfd.readouterr().out)
+    assert guide_payload["guide_id"] == "pipeline-write"
+    assert guide_payload["topic"] == "modal-execution"
+    assert guide_payload["distribution"] == "dexterity-artisan"
+
+    # Unknown skill emits structured error envelope under --json
+    assert main(["skills", "show", "nonexistent-skill", "--json"]) == 1
+    err_payload = json.loads(capfd.readouterr().out)
+    assert err_payload["code"] == ErrorCode.UNKNOWN_SKILL
+    assert discovery_mod.SKILL_ENTRY_POINT_GROUP == "artisan.skills"

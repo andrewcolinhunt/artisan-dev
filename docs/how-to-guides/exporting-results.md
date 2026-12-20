@@ -51,9 +51,37 @@ metrics = inspect_metrics(delta_root, pipeline_run_id=run_id)
 metrics.write_parquet(output_dir / "metrics.parquet")
 ```
 
-Add `step_number` to select one logical step. This display-oriented reader rounds
-floats; choose `round_digits` for the precision you need. Load metric artifacts
-directly when you need their original payloads.
+Add `step_number` to select one logical step. This display-oriented helper
+rounds floats to 3 decimals by default; pass `round_digits=None` to disable
+rounding while keeping its display schema.
+
+For exact analysis tables with `artifact_id`, `role`, `origin_step_number`,
+metadata columns, and unrounded `Float64`/`Int64` values, convert
+`read_metric_observations` directly to a Polars DataFrame or use
+[`project_lineage`](inspecting-provenance.md#project-multi-hop-lineage-into-a-polars-dataframe)
+to join metrics with upstream and downstream lineage:
+
+```python
+import polars as pl
+
+from artisan.visualization import OutcomeSelection, read_metric_observations
+
+observations = read_metric_observations(
+    delta_root,
+    OutcomeSelection(pipeline_run_id=run_id, step_name="score", role="metrics"),
+    [["distribution", "median"]],
+    metadata_keys=["config_id", "seed"],
+)
+per_seed = observations.to_dataframe()
+per_seed.write_parquet(output_dir / "metrics_exact.parquet")
+
+# Aggregate across seeds explicitly in Polars rather than silently collapsing rows.
+by_config = per_seed.group_by("meta.config_id").agg(
+    pl.len().alias("n_seeds"),
+    pl.col("distribution.median").mean().alias("mean_median"),
+    pl.col("distribution.median").min().alias("min_median"),
+)
+```
 
 ## Export arrays
 
@@ -207,8 +235,19 @@ Verify that both runs use the declared measurement, version, and unit. These
 fields record your comparison criteria. Artisan checks artifact identity and
 exact case keys, treating integers and strings as distinct. Duplicate keys
 make correspondence ambiguous and suppress numeric comparison.
-When no shared key exists, use `ExplicitPairsMatch`
-with known artifact IDs and unique case labels.
+
+To pair multi-seed or multi-factor populations 1:1 without collapsing seeds or
+inventing concatenated string keys, pass up to 5 metadata keys to
+`MetadataKeyMatch(keys=...)`:
+
+```python
+matching = MetadataKeyMatch(keys=["config_id", "seed"])
+```
+
+Composite keys preserve exact element types (for example, `["cfg-1", 401]` is
+distinct from `["cfg-1", "401"]`) and keep the same strict duplicate-key
+ambiguity refusal. When no shared key exists, use `ExplicitPairsMatch` with
+known artifact IDs and unique case labels.
 
 Read pair coverage, unmatched cases and regressions before interpreting a mean
 delta. A better mean can contain regressions. Missing numeric values remain

@@ -195,6 +195,7 @@ class RemoteModalCalledOperation(_ClosedModel):
     cls_name: Literal["CallbackWorker"] = "CallbackWorker"
     method_name: Literal["callback"] = "callback"
     environment_name: str | None = None
+    max_containers: int | None = Field(default=None, ge=1, strict=True)
     image_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     base_image: str = Field(pattern=r"^.+@sha256:[0-9a-f]{64}$")
     builder_version: Literal["2025.06"] = "2025.06"

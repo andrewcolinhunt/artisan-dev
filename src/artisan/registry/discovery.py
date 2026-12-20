@@ -19,6 +19,7 @@ from collections.abc import Sequence
 from typing import Literal
 
 from artisan._registration import (
+    _commit_lock,
     concurrent_registration_modules,
     pending_registrations,
     register,
@@ -43,6 +44,7 @@ type _SourceKind = Literal["builtin", "manual", "application"]
 
 _BUILTIN_MODULES = ("artisan.operations.curator",)
 _OPERATIONS_ATTR = "__artisan_operations__"
+_bootstrapped_modules: list[str] = []
 _failed_imports: dict[str, str] = {}
 _rolled_back_modules: set[str] = set()
 _import_collisions: dict[str, list[tuple[str, str, str]]] = {}
@@ -288,6 +290,48 @@ def bootstrap_applications(modules: Sequence[str], *, purpose: str = "runtime") 
             if any(module_is_within(rejected_module, name) for name in selected):
                 msg = f"Conflicting operation registrations in authorized applications prevent {purpose}"
                 raise ApplicationRegistrationError(msg)
+    if resolved:
+
+        def record_bootstrapped() -> bool:
+            recorded = registration_view(_bootstrapped_modules)
+            added = False
+            for name in resolved:
+                if name not in recorded:
+                    recorded.append(name)
+                    added = True
+            return added
+
+        register(None, record_bootstrapped)
+
+
+def bootstrapped_applications() -> tuple[str, ...]:
+    """Return active trusted application modules for the current execution scope.
+
+    Inside ``worker_application_scope``, returns strictly that worker's
+    qualified ``application_modules`` tuple without widening it with
+    process-wide bootstrapped modules. Outside a worker scope, returns the
+    deduplicated modules loaded via ``bootstrap_applications()`` in
+    registration order.
+    """
+    from artisan.execution.application_bootstrap import _live_applications
+
+    live = _live_applications.get()
+    if live is not None:
+        return live
+    with _commit_lock:
+        return tuple(dict.fromkeys(registration_view(_bootstrapped_modules)))
+
+
+def _reset_bootstrapped_applications(
+    modules: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """Replace process-wide bootstrapped modules for test isolation."""
+    validated = validate_application_modules(modules)
+    with _commit_lock:
+        previous = tuple(_bootstrapped_modules)
+        _bootstrapped_modules.clear()
+        _bootstrapped_modules.extend(validated)
+        return previous
 
 
 def _check_startup_state(selected: Sequence[str], purpose: str) -> None:

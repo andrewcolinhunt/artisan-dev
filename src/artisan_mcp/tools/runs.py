@@ -11,13 +11,17 @@ from artisan.inspection.models import (
     DiagnosisResult,
     PageResponse,
     RunRow,
+    RunTimingsResult,
     StatusResponse,
     output_schema,
 )
 from artisan.inspection.requests import (
     DiagnosisView,
     PageLimit,
+    StepNumber,
+    TimingsView,
 )
+from artisan.visualization.outcomes import ArtifactId, Label
 from artisan_mcp._boundary import inspection_tool
 from artisan_mcp._common import READ_ONLY
 
@@ -80,6 +84,38 @@ def register(mcp: FastMCP) -> None:
                 "pipeline_run_id": pipeline_run_id,
                 "view": view,
                 "detail": detail,
+                "limit": limit,
+                "cursor": cursor,
+            },
+            ctx=ctx,
+        )
+
+    @mcp.tool(annotations=READ_ONLY, output_schema=output_schema(RunTimingsResult))
+    def artisan_get_run_timings(
+        ctx: Context,
+        pipeline_run_id: Label,
+        view: TimingsView = "steps",
+        step_name: Label | None = None,
+        step_number: StepNumber | None = None,
+        step_run_id: ArtifactId | None = None,
+        limit: PageLimit = 50,
+        cursor: str | None = None,
+    ) -> ToolResult:
+        """Report step timings, execution phase stats, or outer execution membership.
+
+        Use view='steps' for per-step durations and phase timings, view='execution_stats'
+        for fresh-execution mean/std/min/max phase breakdowns, and view='executions' to
+        discover outer execution_run_id values (including successful units), cache hits,
+        and gpu_host or execution_resources summaries before calling diagnostics.
+        """
+        return inspection_tool(
+            "get_run_timings",
+            {
+                "pipeline_run_id": pipeline_run_id,
+                "view": view,
+                "step_name": step_name,
+                "step_number": step_number,
+                "step_run_id": step_run_id,
                 "limit": limit,
                 "cursor": cursor,
             },

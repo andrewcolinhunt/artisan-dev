@@ -37,6 +37,7 @@ from artisan.orchestration.runner_api import (
     controller_worker_sources,
     observed_controller_sources,
     observed_definition_sources,
+    overlay_package_versions,
     seal_callee_payload,
     select_runtime_compatibility,
     select_tool_environments,
@@ -109,12 +110,14 @@ def callee_requirements(
     item: ClassifiedCalledOperation,
     providers: tuple[type, ...],
     applications: tuple[str, ...],
+    worker_environment: Environment | None = None,
 ) -> tuple[tuple[str, ...], tuple[Environment, ...]]:
     """Collect packages and foreign tool environments for one isolated callee."""
     names, _ = observed_definition_sources(
         callee_definitions(item.captured),
         providers,
         application_modules=applications,
+        worker_environment=worker_environment,
     )
     return names, item.tool_environments
 
@@ -182,7 +185,11 @@ def controller_compatibility(
         msg = "Prepared Modal image worker lacks runtime compatibility metadata"
         raise ValueError(msg)
     selected = select_runtime_compatibility(compatibility, names)
-    verify_runtime_compatibility(selected)
+    overlay_packages = overlay_package_versions(image.startup.worker)
+    if overlay_packages:
+        verify_runtime_compatibility(selected, overlay_packages=overlay_packages)
+    else:
+        verify_runtime_compatibility(selected)
     return selected
 
 
@@ -206,7 +213,11 @@ def callee_controller_compatibility(
         msg = "Prepared Modal image worker lacks runtime compatibility metadata"
         raise ValueError(msg)
     selected = select_runtime_compatibility(compatibility, names)
-    verify_runtime_compatibility(selected)
+    overlay_packages = overlay_package_versions(image.startup.worker)
+    if overlay_packages:
+        verify_runtime_compatibility(selected, overlay_packages=overlay_packages)
+    else:
+        verify_runtime_compatibility(selected)
     return selected
 
 
@@ -229,6 +240,7 @@ def bind_remote_callee(
     applications: tuple[str, ...],
     external_files: Mapping[str, PreparedExternalFiles] | None = None,
     environment_name: str | None = None,
+    max_containers: int | None = None,
 ) -> RemoteModalCalledOperation:
     """Bind and seal one isolated callee for its standalone Modal callback app."""
     image = selected.image
@@ -290,6 +302,7 @@ def bind_remote_callee(
         cls_name="CallbackWorker",
         method_name="callback",
         environment_name=environment_name,
+        max_containers=max_containers,
         image_digest=image.digest,
         base_image=image.base_image,
         builder_version=image.builder_version,

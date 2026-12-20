@@ -74,6 +74,7 @@ from artisan.execution.recording.commands import CommandRecorder
 from artisan.execution.recording.parquet_writer import StagingResult
 from artisan.execution.runtime_compatibility import (
     capture_runtime_compatibility,
+    overlay_package_versions,
     select_runtime_compatibility,
     verify_runtime_compatibility,
 )
@@ -223,6 +224,7 @@ __all__ = [
     "merge_runner_resources",
     "observed_controller_sources",
     "observed_definition_sources",
+    "overlay_package_versions",
     "prepare_command_witness",
     "seal_callee_payload",
     "select_runtime_compatibility",
