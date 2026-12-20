@@ -34,6 +34,7 @@ _PUBLIC_MODULES = {
     "artisan.registry",
     "artisan.schemas",
     "artisan.schemas.external_artifacts",
+    "artisan.skills",
     "artisan.storage",
     "artisan.storage.external_access",
     "artisan.utils",
