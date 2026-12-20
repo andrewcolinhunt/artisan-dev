@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib
 import json
 import platform
@@ -15,16 +14,14 @@ import pytest
 
 from artisan.execution.environments import _wheel_builder, container_source, native
 from artisan.execution.environments.native import (
-    BINDING_FILENAME,
     _NATIVE_LOOKUP_CACHE,
+    BINDING_FILENAME,
     _workspace,
     lookup_native_environment,
 )
-from artisan.execution.environments.native_target import native_executable
 from artisan.execution.environments.observed_sources import observed_editable_sources
 from artisan.execution.environments.pixi import native_platform
 from artisan.execution.environments.source import (
-    capture_environment_source,
     read_environment_inputs,
     relative_path,
 )
@@ -50,8 +47,6 @@ from artisan.orchestration.runner_api import compile_definition
 from artisan.orchestration.runners import LocalRunner
 from artisan.schemas.execution.prepared_environment import (
     NATIVE_OVERLAY_DIRECTORY,
-    DerivedWheel,
-    EnvironmentSource,
     LocalPackageSource,
     PreparedNativeEnvironment,
     SourcePayload,
@@ -601,9 +596,7 @@ def test_driver_ownership_and_modal_compatibility_without_installing_overlay(
         )
         overlay_versions = overlay_package_versions(target)
         assert overlay_versions == {"uninstalled-overlay": "0.3.0"}
-        verify_runtime_compatibility(
-            selected_compat, overlay_packages=overlay_versions
-        )
+        verify_runtime_compatibility(selected_compat, overlay_packages=overlay_versions)
         with pytest.raises(ValueError, match="not installed"):
             verify_runtime_compatibility(selected_compat)
         with pytest.raises(ValueError, match="differs from prepared metadata"):

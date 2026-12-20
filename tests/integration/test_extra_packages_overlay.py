@@ -10,6 +10,7 @@ from pathlib import Path
 from textwrap import dedent
 
 import pytest
+from fixtures.pipeline_store import pipeline_store
 
 from artisan.composites.base.composite_definition import CompositeDefinition
 from artisan.execution.environments.native import lookup_native_environment
@@ -22,7 +23,6 @@ from artisan.schemas.artifact.metric import MetricArtifact
 from artisan.schemas.operation_config.environment import Environment
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.storage.core.artifact_store import ArtifactStore
-from fixtures.pipeline_store import pipeline_store
 
 pytestmark = pytest.mark.integration
 

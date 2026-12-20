@@ -819,9 +819,7 @@ def _read_overlay_packages(
     )
     base_names = set(base_versions) | {pkg.name for pkg in base_packages}
 
-    parsed: list[
-        tuple[str, Path, str, str, Version, tuple[str, ...], str | None]
-    ] = []
+    parsed: list[tuple[str, Path, str, str, Version, tuple[str, ...], str | None]] = []
     overlay_versions: dict[str, Version | None] = {}
     for overlay_dir in extra_packages:
         if not overlay_dir.is_dir():
@@ -846,38 +844,38 @@ def _read_overlay_packages(
             raise ValueError(msg)
         parsed_version = _try_parse_version(raw_version)
         if parsed_version is None:
-            msg = f"Overlay package {raw_name!r} has an invalid version: {raw_version!r}"
-            raise ValueError(msg)
-        canonical = canonicalize_name(raw_name)
-        if canonical in base_names:
             msg = (
-                f"Overlay package {canonical!r} collides with a package already "
+                f"Overlay package {raw_name!r} has an invalid version: {raw_version!r}"
+            )
+            raise ValueError(msg)
+        canonical_name: str = str(canonicalize_name(raw_name))
+        if canonical_name in base_names:
+            msg = (
+                f"Overlay package {canonical_name!r} collides with a package already "
                 "present in the base environment"
             )
             raise ValueError(msg)
-        if canonical in overlay_versions:
-            msg = f"Duplicate overlay package name: {canonical!r}"
+        if canonical_name in overlay_versions:
+            msg = f"Duplicate overlay package name: {canonical_name!r}"
             raise ValueError(msg)
         optional_deps = project.get("optional-dependencies")
         if optional_deps:
             msg = (
-                f"Overlay package {canonical!r} cannot declare [project.optional-dependencies]; "
+                f"Overlay package {canonical_name!r} cannot declare [project.optional-dependencies]; "
                 "remove optional-dependencies or give the experiment its own pixi.lock"
             )
             raise ValueError(msg)
-        dependencies = _strings(
-            project.get("dependencies", []), "overlay dependencies"
-        )
+        dependencies = _strings(project.get("dependencies", []), "overlay dependencies")
         requires_python = project.get("requires-python")
         if requires_python is not None and not isinstance(requires_python, str):
-            msg = f"Overlay package {canonical!r} requires-python must be a string"
+            msg = f"Overlay package {canonical_name!r} requires-python must be a string"
             raise ValueError(msg)
-        overlay_versions[canonical] = parsed_version
+        overlay_versions[canonical_name] = parsed_version
         parsed.append(
             (
-                overlay_root_for(canonical),
+                overlay_root_for(canonical_name),
                 overlay_dir,
-                canonical,
+                canonical_name,
                 raw_version,
                 parsed_version,
                 dependencies,
@@ -894,7 +892,7 @@ def _read_overlay_packages(
     for (
         virtual_root,
         overlay_dir,
-        canonical,
+        overlay_name,
         raw_version,
         _parsed_version,
         dependencies,
@@ -906,7 +904,7 @@ def _read_overlay_packages(
             and python_version not in SpecifierSet(requires_python)
         ):
             msg = (
-                f"Overlay package {canonical!r} requires Python {requires_python!r}, "
+                f"Overlay package {overlay_name!r} requires Python {requires_python!r}, "
                 f"which is not satisfied by the base environment (Python {python_version})"
             )
             raise ValueError(msg)
@@ -914,7 +912,7 @@ def _read_overlay_packages(
             req = Requirement(raw_dep)
             if req.url is not None:
                 msg = (
-                    f"Overlay package {canonical!r} cannot declare URL dependency "
+                    f"Overlay package {overlay_name!r} cannot declare URL dependency "
                     f"{raw_dep!r}; remove the dependency or give the experiment "
                     "its own pixi.lock"
                 )
@@ -922,7 +920,7 @@ def _read_overlay_packages(
             dep_name = canonicalize_name(req.name)
             if dep_name not in available_versions:
                 msg = (
-                    f"Overlay package {canonical!r} requires {raw_dep!r}, which is "
+                    f"Overlay package {overlay_name!r} requires {raw_dep!r}, which is "
                     "not in the base environment; remove the dependency or give "
                     "the experiment its own pixi.lock"
                 )
@@ -934,7 +932,7 @@ def _read_overlay_packages(
                 and dep_version not in req.specifier
             ):
                 msg = (
-                    f"Overlay package {canonical!r} requires {raw_dep!r}, which is "
+                    f"Overlay package {overlay_name!r} requires {raw_dep!r}, which is "
                     f"not satisfied by the base environment ({dep_name}=={dep_version}); "
                     "adjust the dependency or give the experiment its own pixi.lock"
                 )
@@ -942,7 +940,7 @@ def _read_overlay_packages(
         overlay_inputs.append(
             LocalPackageInput(
                 root=virtual_root,
-                name=canonical,
+                name=overlay_name,
                 version=raw_version,
                 requirements=dependencies,
                 requires_python=requires_python,

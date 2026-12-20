@@ -87,17 +87,11 @@ class Environment(BaseModel):
         ):
             msg = "Environment extra_packages must be a sequence of explicit absolute paths"
             raise ValueError(msg)
-        converted: list[Path] = []
-        for entry in extra_packages:
-            if isinstance(entry, str):
-                converted.append(Path(entry))
-            elif isinstance(entry, Path):
-                converted.append(entry)
-            else:
-                msg = "Environment extra_packages entries must be str or Path"
-                raise ValueError(msg)
+        converted = tuple(
+            Path(entry) if isinstance(entry, str) else entry for entry in extra_packages
+        )
         return cls(
             manifest=Path(manifest) if isinstance(manifest, str) else manifest,
             name=name,
-            extra_packages=tuple(converted),
+            extra_packages=converted,
         )
