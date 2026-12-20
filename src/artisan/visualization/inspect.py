@@ -483,7 +483,12 @@ def inspect_step(
     fs: AbstractFileSystem | None = None,
     files_root: str | None = None,
 ) -> pl.DataFrame:
-    """One-row-per-artifact summary for a given step.
+    """One-row-per-artifact human-display summary for a given step.
+
+    This helper is intended for quick terminal or notebook inspection and
+    omits exact artifact IDs, roles, and metadata. For exact programmatic
+    analysis, use ``ArtifactStore.provenance.load_accepted_membership_df``,
+    ``read_metric_observations(...).to_dataframe()``, or ``project_lineage``.
 
     Args:
         delta_root: Path to Delta Lake root.
@@ -557,12 +562,18 @@ def inspect_metrics(
     *,
     pipeline_run_id: str | None = None,
     step_run_id: str | None = None,
-    round_digits: int = 3,
+    round_digits: int | None = 3,
     storage_options: dict[str, str] | None = None,
     fs: AbstractFileSystem | None = None,
     files_root: str | None = None,
 ) -> pl.DataFrame:
-    """Parse metric artifacts into a human-readable table.
+    """Parse metric artifacts into a human-readable display table.
+
+    This display helper omits ``artifact_id``, ``role``,
+    ``origin_step_number``, and artifact metadata, trims trailing
+    ``_metrics`` from names, and rounds floats by default. For exact
+    unrounded analysis tables with full identity and lineage, use
+    ``read_metric_observations(...).to_dataframe()`` or ``project_lineage``.
 
     Args:
         delta_root: Path to Delta Lake root.
@@ -572,7 +583,8 @@ def inspect_metrics(
             None includes metrics across all runs at their origin steps.
         step_run_id: Exact attempt, including history. Must match any supplied
             run or step; omitted positions are inferred from this attempt.
-        round_digits: Decimal places for float rounding.
+        round_digits: Decimal places for float rounding, or None to disable
+            rounding while keeping the display schema.
         storage_options: Delta-rs storage options for cloud backends.
         fs: Filesystem for existence checks. Local if None.
         files_root: Managed carrier root; required for nonlocal/custom storage.
@@ -631,7 +643,7 @@ def inspect_metrics(
 
         entry: dict[str, Any] = {"name": name, "step": display_step}
         for k, v in flat.items():
-            if isinstance(v, float):
+            if round_digits is not None and isinstance(v, float):
                 entry[k] = round(v, round_digits)
             else:
                 entry[k] = v
@@ -639,13 +651,14 @@ def inspect_metrics(
 
     result = pl.DataFrame(parsed_rows)
 
-    float_cols = [
-        c for c in result.columns if result[c].dtype in (pl.Float64, pl.Float32)
-    ]
-    if float_cols:
-        result = result.with_columns(
-            [pl.col(c).round(round_digits) for c in float_cols]
-        )
+    if round_digits is not None:
+        float_cols = [
+            c for c in result.columns if result[c].dtype in (pl.Float64, pl.Float32)
+        ]
+        if float_cols:
+            result = result.with_columns(
+                [pl.col(c).round(round_digits) for c in float_cols]
+            )
 
     return result.sort("step", "name")
 
@@ -661,7 +674,11 @@ def inspect_csv(
     fs: AbstractFileSystem | None = None,
     files_root: str | None = None,
 ) -> pl.DataFrame:
-    """Read CSVArtifact CSV content as a Polars DataFrame.
+    """Read CSVArtifact CSV content as a display-oriented Polars DataFrame.
+
+    This helper concatenates CSV rows for quick inspection using ``_source``
+    names rather than artifact IDs. For exact artifact identity and lineage
+    joins, use ``ArtifactStore`` or ``project_lineage``.
 
     Args:
         delta_root: Path to Delta Lake root.
