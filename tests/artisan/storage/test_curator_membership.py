@@ -293,3 +293,15 @@ def test_frozen_membership_reads_curator_reuse_without_hydration(
         1: {artifact_id},
         2: {artifact_id},
     }
+    membership = _store(view).provenance.load_accepted_membership_df()
+    assert membership.select(
+        "step_number",
+        "step_name",
+        "role",
+        "artifact_type",
+        "artifact_id",
+        "origin_step_number",
+    ).rows() == [
+        (1, "observed_dynamic", "found", "csv", artifact_id, 1),
+        (2, "observed_dynamic", "found", "csv", artifact_id, 1),
+    ]
