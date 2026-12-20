@@ -99,9 +99,7 @@ class LocalPackageSource(_PreparedModel):
             first_part = PurePosixPath(self.root).parts[0]
             if first_part == NATIVE_OVERLAY_DIRECTORY:
                 if self.root != overlay_root_for(self.name):
-                    msg = (
-                        "Overlay package root must match its canonical distribution name"
-                    )
+                    msg = "Overlay package root must match its canonical distribution name"
                     raise ValueError(msg)
             elif first_part in _RESERVED_TOP_LEVEL:
                 msg = "Local package root cannot use a reserved Artisan top-level directory"

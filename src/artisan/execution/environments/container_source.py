@@ -320,9 +320,7 @@ def _deps_install_commands(
     workspace: Path,
     builder_workspace: Path,
 ) -> tuple[tuple[str, ...], ...]:
-    base_wheels = [
-        wheel for wheel in wheels if not is_overlay_root(wheel.source_root)
-    ]
+    base_wheels = [wheel for wheel in wheels if not is_overlay_root(wheel.source_root)]
     commands = [
         [
             str(CONTAINER_PIXI),
