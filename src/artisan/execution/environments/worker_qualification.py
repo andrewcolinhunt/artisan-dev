@@ -10,6 +10,7 @@ from artisan.composites.base.compiled import CompiledPlan
 from artisan.composites.base.composite_definition import CompositeDefinition
 from artisan.execution.local_assignment import qualify_local_worker
 from artisan.execution.runtime_compatibility import (
+    overlay_package_versions,
     select_runtime_compatibility,
     verify_runtime_compatibility,
 )
@@ -125,7 +126,9 @@ def _select_qualification(
     assert worker.compatibility is not None
     selected = select_runtime_compatibility(worker.compatibility, names)
     if verify_current:
-        verify_runtime_compatibility(selected)
+        verify_runtime_compatibility(
+            selected, overlay_packages=overlay_package_versions(worker)
+        )
     return worker.model_copy(update={"compatibility": selected})
 
 

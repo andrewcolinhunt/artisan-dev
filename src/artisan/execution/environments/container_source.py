@@ -27,6 +27,7 @@ from artisan.schemas.execution.prepared_environment import (
     DerivedWheel,
     EnvironmentSource,
     PreparedNativeEnvironment,
+    is_overlay_root,
 )
 from artisan.schemas.operation_config.environment import Environment
 
@@ -75,10 +76,12 @@ def capture_container_inputs(
 def _base_dependency_paths(
     input_paths: tuple[str, ...], source: EnvironmentSource
 ) -> tuple[str, ...]:
-    """Select manifest, lock, assets, and package metadata without local code."""
+    """Select manifest, lock, assets, and base package metadata without local code."""
     source_paths = {record.path for record in source.files}
     selected = {source.manifest_name, "pixi.lock", *input_paths}
     for package in source.packages:
+        if is_overlay_root(package.root):
+            continue
         manifest = (
             "pyproject.toml"
             if package.root == "."
@@ -317,6 +320,9 @@ def _deps_install_commands(
     workspace: Path,
     builder_workspace: Path,
 ) -> tuple[tuple[str, ...], ...]:
+    base_wheels = [
+        wheel for wheel in wheels if not is_overlay_root(wheel.source_root)
+    ]
     commands = [
         [
             str(CONTAINER_PIXI),
@@ -327,7 +333,7 @@ def _deps_install_commands(
             str(workspace / source.manifest_name),
             "--environment",
             source.name,
-            *[item for wheel in wheels for item in ("--skip", wheel.name)],
+            *[item for wheel in base_wheels for item in ("--skip", wheel.name)],
         ]
     ]
     if wheels:

@@ -68,7 +68,10 @@ from artisan.execution.local_packing import (
     launch_local_assignments,
 )
 from artisan.execution.local_worker import LocalAssignmentHandle, LocalAssignmentRequest
-from artisan.execution.runtime_compatibility import verify_runtime_compatibility
+from artisan.execution.runtime_compatibility import (
+    overlay_package_versions,
+    verify_runtime_compatibility,
+)
 from artisan.execution.worker_requirements import (
     observed_controller_sources,
 )
@@ -308,7 +311,10 @@ class LocalRunner:
         if not isinstance(software, PreparedLocalBindings):
             msg = "Local curator dispatch requires resolved local software"
             raise ValueError(msg)
-        verify_runtime_compatibility(software.compatibility)
+        verify_runtime_compatibility(
+            software.compatibility,
+            overlay_packages=overlay_package_versions(software.worker),
+        )
         validate_worker_applications(
             dispatch.application_modules,
             qualified_modules=software.application_modules,
@@ -434,7 +440,10 @@ class LocalRunner:
             raise ValueError(msg)
         for assignment in assignments:
             verify_assignment(assignment, software)
-        verify_runtime_compatibility(software.compatibility)
+        verify_runtime_compatibility(
+            software.compatibility,
+            overlay_packages=overlay_package_versions(software.worker),
+        )
         validate_worker_applications(
             dispatch.application_modules,
             qualified_modules=software.application_modules,

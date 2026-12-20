@@ -18,6 +18,7 @@ from artisan.schemas.execution.worker_transport import PayloadFile, RuntimeCompa
 from artisan.utils.hashing import canonical_json_bytes
 
 NATIVE_WHEEL_DIRECTORY = ".artisan-wheels"
+NATIVE_OVERLAY_DIRECTORY = ".artisan-overlays"
 NATIVE_BINDING_FILENAME = ".artisan-native.json"
 NATIVE_PENDING_FILENAME = ".artisan-native.pending.json"
 NATIVE_ACTIVATION_FILENAME = ".artisan-activation.json"
@@ -32,11 +33,23 @@ _RESERVED_TOP_LEVEL = frozenset(
     {
         ".pixi",
         NATIVE_WHEEL_DIRECTORY,
+        NATIVE_OVERLAY_DIRECTORY,
         NATIVE_BINDING_FILENAME,
         NATIVE_PENDING_FILENAME,
         NATIVE_ACTIVATION_FILENAME,
     }
 )
+
+
+def is_overlay_root(root: str) -> bool:
+    """Return whether a captured package root belongs to an overlay package."""
+    parts = PurePosixPath(root).parts
+    return len(parts) == 2 and parts[0] == NATIVE_OVERLAY_DIRECTORY
+
+
+def overlay_root_for(canonical_name: str) -> str:
+    """Return the host-path-free virtual root for one canonical overlay package."""
+    return f"{NATIVE_OVERLAY_DIRECTORY}/{canonical_name}"
 
 
 class _PreparedModel(BaseModel):
@@ -83,6 +96,16 @@ class LocalPackageSource(_PreparedModel):
         )
         if self.root != ".":
             paths.append(self.root)
+            first_part = PurePosixPath(self.root).parts[0]
+            if first_part == NATIVE_OVERLAY_DIRECTORY:
+                if self.root != overlay_root_for(self.name):
+                    msg = (
+                        "Overlay package root must match its canonical distribution name"
+                    )
+                    raise ValueError(msg)
+            elif first_part in _RESERVED_TOP_LEVEL:
+                msg = "Local package root cannot use a reserved Artisan top-level directory"
+                raise ValueError(msg)
         for value in paths:
             path = PurePosixPath(value)
             if (

@@ -12,16 +12,21 @@ from typing import Any, Literal, cast
 
 import tomli
 import yaml  # type: ignore[import-untyped]
+from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion, Version
 
 from artisan.schemas.execution.prepared_environment import (
     NATIVE_ACTIVATION_FILENAME,
     NATIVE_BINDING_FILENAME,
+    NATIVE_OVERLAY_DIRECTORY,
     NATIVE_PENDING_FILENAME,
     NATIVE_WHEEL_DIRECTORY,
     EnvironmentFile,
     EnvironmentSource,
     LocalPackageSource,
+    overlay_root_for,
 )
 from artisan.schemas.operation_config.environment import Environment
 from artisan.utils.hashing import canonical_json_bytes
@@ -66,13 +71,14 @@ _PROJECT_PACKAGING_KEYS = (
 
 @dataclass(frozen=True)
 class LocalPackageInput:
-    """One local package selected by the canonical lock for this platform."""
+    """One local package selected by the canonical lock or extra_packages overlay."""
 
     root: str
     name: str
     version: str | None
     requirements: tuple[str, ...]
     requires_python: str | None
+    is_overlay: bool = False
 
 
 @dataclass(frozen=True)
@@ -87,6 +93,7 @@ class EnvironmentInputs:
     selected_lock_sha256: str = ""
     raw_files: tuple[tuple[str, bytes], ...] = ()
     placeholders: tuple[str, ...] = ()
+    overlay_roots: tuple[tuple[str, Path], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -138,6 +145,7 @@ def relative_path(value: str, *, allow_root: bool = False) -> str:
             NATIVE_PENDING_FILENAME,
             NATIVE_ACTIVATION_FILENAME,
             NATIVE_WHEEL_DIRECTORY,
+            NATIVE_OVERLAY_DIRECTORY,
         }
         or any(character in value for character in "*?[]")
         or str(path) != value
@@ -193,6 +201,22 @@ def read_environment_inputs(
         sorted({relative_path(path) for path in placeholders} - set(canonical_paths))
     )
     has_root_local_package = any(package.root == "." for package in packages)
+    overlay_packages: tuple[LocalPackageInput, ...] = ()
+    overlay_roots: tuple[tuple[str, Path], ...] = ()
+    if declaration.extra_packages:
+        overlay_packages, overlay_roots = _read_overlay_packages(
+            declaration.extra_packages,
+            lock=lock,
+            environment=declaration.name,
+            platform=platform,
+            base_root=root,
+            base_document=document,
+            base_manifest_name=manifest_name,
+            base_packages=packages,
+        )
+        packages = tuple(
+            sorted((*packages, *overlay_packages), key=lambda item: item.root)
+        )
     selected_manifest_sha256 = _project_manifest_digest(
         document,
         manifest_name=manifest_name,
@@ -215,7 +239,38 @@ def read_environment_inputs(
         selected_lock_sha256=selected_lock_sha256,
         raw_files=raw_files,
         placeholders=placeholder_paths,
+        overlay_roots=overlay_roots,
     )
+
+
+def resolve_overlay_roots(declaration: Environment) -> dict[str, Path]:
+    """Map each declared overlay package's virtual root to its host directory."""
+    if not declaration.extra_packages:
+        return {}
+    roots: dict[str, Path] = {}
+    for overlay_dir in declaration.extra_packages:
+        if not overlay_dir.is_dir():
+            msg = f"Overlay package directory does not exist: {overlay_dir}"
+            raise ValueError(msg)
+        if overlay_dir.resolve() != overlay_dir:
+            msg = f"Overlay package root must be resolved and free of symbolic links: {overlay_dir}"
+            raise ValueError(msg)
+        pyproject = source_entry(overlay_dir, "pyproject.toml")
+        if not pyproject.is_file():
+            msg = f"Overlay package requires a pyproject.toml: {overlay_dir}"
+            raise ValueError(msg)
+        document = tomli.loads(pyproject.read_bytes().decode("utf-8"))
+        project = _table(document.get("project", {}), "overlay project")
+        raw_name = project.get("name")
+        if not isinstance(raw_name, str) or not raw_name:
+            msg = f"Overlay package pyproject.toml requires a non-empty [project].name: {overlay_dir}"
+            raise ValueError(msg)
+        virtual_root = overlay_root_for(canonicalize_name(raw_name))
+        if virtual_root in roots:
+            msg = f"Duplicate overlay package name: {canonicalize_name(raw_name)!r}"
+            raise ValueError(msg)
+        roots[virtual_root] = overlay_dir
+    return roots
 
 
 def capture_environment_source(
@@ -232,20 +287,29 @@ def capture_environment_source(
         "Literal['pixi.toml', 'pyproject.toml']",
         inputs.declaration.manifest.name,
     )
-    paths = set(inputs.paths)
+    overlay_map = dict(inputs.overlay_roots)
+    entries: dict[str, Path | Traversable] = {
+        path: source_entry(inputs.root, path) for path in inputs.paths
+    }
     for package in packages:
+        overlay_dir = overlay_map.get(package.root)
         for path in package.files:
-            paths.add(str(PurePosixPath(package.root) / relative_path(path)))
-    if manifest_name in paths or "pixi.lock" in paths:
+            rel = relative_path(path)
+            virtual = str(PurePosixPath(package.root) / rel)
+            if overlay_dir is not None:
+                entries[virtual] = source_entry(overlay_dir, rel)
+            else:
+                entries[virtual] = source_entry(inputs.root, virtual)
+    if manifest_name in entries or "pixi.lock" in entries:
         msg = (
             "Environment source files must not duplicate raw manifest or lock; "
             "they are tracked by selected_manifest_sha256 and selected_lock_sha256"
         )
         raise ValueError(msg)
-    placeholder_paths = tuple(sorted(set(inputs.placeholders) - paths))
+    placeholder_paths = tuple(sorted(set(inputs.placeholders) - entries.keys()))
     records, contents = [], []
-    for name in sorted(paths):
-        entry = source_entry(inputs.root, name)
+    for name in sorted(entries):
+        entry = entries[name]
         if not entry.is_file():
             msg = f"Declared environment input is not a regular file: {name}"
             raise ValueError(msg)
@@ -641,3 +705,249 @@ def _validate_unselected_metadata(
         ):
             msg = "Unselected local dependencies require static Hatch metadata for canonical lock validation; supply an ordinary wheel"
             raise ValueError(msg)
+
+
+def _try_parse_version(raw: object) -> Version | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return Version(raw)
+    except InvalidVersion:
+        return None
+
+
+def _parse_conda_filename(url: str) -> tuple[str | None, Version | None]:
+    filename = url.rsplit("/", 1)[-1]
+    for suffix in (".conda", ".tar.bz2"):
+        if filename.endswith(suffix):
+            filename = filename.removesuffix(suffix)
+            break
+    parts = filename.rsplit("-", 2)
+    if len(parts) != 3:
+        return None, None
+    return parts[0], _try_parse_version(parts[1])
+
+
+def _base_locked_package_versions(
+    lock: object,
+    *,
+    environment: str,
+    platform: str,
+    base_root: Path | Traversable,
+    base_document: dict[str, Any],
+    base_manifest_name: str,
+    base_packages: tuple[LocalPackageInput, ...],
+) -> tuple[dict[str, Version | None], Version | None]:
+    """Collect canonical Python package versions already locked in the base env."""
+    document = _table(lock, "Pixi lock")
+    environments = _table(document.get("environments"), "locked environments")
+    selected_env = _table(environments[environment], "locked environment")
+    by_platform = _table(selected_env.get("packages"), "locked platform packages")
+    selected_platform = _locked_platform_key(document, by_platform, platform)
+    references = by_platform[selected_platform]
+    conda_refs = {ref["conda"] for ref in references if "conda" in ref}
+    pypi_refs = {ref["pypi"] for ref in references if "pypi" in ref}
+
+    versions: dict[str, Version | None] = {}
+    python_version: Version | None = None
+    for record in document.get("packages", []):
+        pypi_ref = record.get("pypi")
+        if pypi_ref is not None and pypi_ref in pypi_refs:
+            raw_name = record.get("name")
+            if isinstance(raw_name, str) and raw_name:
+                versions[canonicalize_name(raw_name)] = _try_parse_version(
+                    record.get("version")
+                )
+            continue
+        conda_ref = record.get("conda")
+        if conda_ref is not None and conda_ref in conda_refs:
+            conda_name, conda_ver = _parse_conda_filename(str(conda_ref))
+            if conda_name == "python" and conda_ver is not None:
+                python_version = conda_ver
+            for purl in record.get("purls") or ():
+                if not isinstance(purl, str) or not purl.startswith("pkg:pypi/"):
+                    continue
+                body = purl.removeprefix("pkg:pypi/").split("?", 1)[0]
+                purl_name, _, purl_ver = body.partition("@")
+                if not purl_name:
+                    continue
+                parsed = _try_parse_version(purl_ver) or conda_ver
+                versions.setdefault(canonicalize_name(purl_name), parsed)
+
+    for pkg in base_packages:
+        if versions.get(pkg.name) is not None:
+            continue
+        if pkg.root == "." and base_manifest_name == "pyproject.toml":
+            project = base_document.get("project", {})
+            if isinstance(project, dict):
+                versions[pkg.name] = _try_parse_version(project.get("version"))
+        else:
+            pyproject_rel = (
+                "pyproject.toml"
+                if pkg.root == "."
+                else str(PurePosixPath(pkg.root) / "pyproject.toml")
+            )
+            entry = source_entry(base_root, pyproject_rel)
+            if entry.is_file():
+                pkg_doc = tomli.loads(entry.read_bytes().decode("utf-8"))
+                project = pkg_doc.get("project", {})
+                if isinstance(project, dict):
+                    versions[pkg.name] = _try_parse_version(project.get("version"))
+    return versions, python_version
+
+
+def _read_overlay_packages(
+    extra_packages: tuple[Path, ...],
+    *,
+    lock: object,
+    environment: str,
+    platform: str,
+    base_root: Path | Traversable,
+    base_document: dict[str, Any],
+    base_manifest_name: str,
+    base_packages: tuple[LocalPackageInput, ...],
+) -> tuple[tuple[LocalPackageInput, ...], tuple[tuple[str, Path], ...]]:
+    """Validate pure-Python overlay packages against the locked base environment."""
+    base_versions, python_version = _base_locked_package_versions(
+        lock,
+        environment=environment,
+        platform=platform,
+        base_root=base_root,
+        base_document=base_document,
+        base_manifest_name=base_manifest_name,
+        base_packages=base_packages,
+    )
+    base_names = set(base_versions) | {pkg.name for pkg in base_packages}
+
+    parsed: list[
+        tuple[str, Path, str, str, Version, tuple[str, ...], str | None]
+    ] = []
+    overlay_versions: dict[str, Version | None] = {}
+    for overlay_dir in extra_packages:
+        if not overlay_dir.is_dir():
+            msg = f"Overlay package directory does not exist: {overlay_dir}"
+            raise ValueError(msg)
+        if overlay_dir.resolve() != overlay_dir:
+            msg = f"Overlay package root must be resolved and free of symbolic links: {overlay_dir}"
+            raise ValueError(msg)
+        pyproject = source_entry(overlay_dir, "pyproject.toml")
+        if not pyproject.is_file():
+            msg = f"Overlay package requires a pyproject.toml: {overlay_dir}"
+            raise ValueError(msg)
+        document = tomli.loads(pyproject.read_bytes().decode("utf-8"))
+        project = _table(document.get("project", {}), "overlay project")
+        raw_name = project.get("name")
+        raw_version = project.get("version")
+        if not isinstance(raw_name, str) or not raw_name:
+            msg = f"Overlay package pyproject.toml requires a non-empty [project].name: {overlay_dir}"
+            raise ValueError(msg)
+        if not isinstance(raw_version, str) or not raw_version:
+            msg = f"Overlay package pyproject.toml requires a static [project].version: {overlay_dir}"
+            raise ValueError(msg)
+        parsed_version = _try_parse_version(raw_version)
+        if parsed_version is None:
+            msg = f"Overlay package {raw_name!r} has an invalid version: {raw_version!r}"
+            raise ValueError(msg)
+        canonical = canonicalize_name(raw_name)
+        if canonical in base_names:
+            msg = (
+                f"Overlay package {canonical!r} collides with a package already "
+                "present in the base environment"
+            )
+            raise ValueError(msg)
+        if canonical in overlay_versions:
+            msg = f"Duplicate overlay package name: {canonical!r}"
+            raise ValueError(msg)
+        optional_deps = project.get("optional-dependencies")
+        if optional_deps:
+            msg = (
+                f"Overlay package {canonical!r} cannot declare [project.optional-dependencies]; "
+                "remove optional-dependencies or give the experiment its own pixi.lock"
+            )
+            raise ValueError(msg)
+        dependencies = _strings(
+            project.get("dependencies", []), "overlay dependencies"
+        )
+        requires_python = project.get("requires-python")
+        if requires_python is not None and not isinstance(requires_python, str):
+            msg = f"Overlay package {canonical!r} requires-python must be a string"
+            raise ValueError(msg)
+        overlay_versions[canonical] = parsed_version
+        parsed.append(
+            (
+                overlay_root_for(canonical),
+                overlay_dir,
+                canonical,
+                raw_version,
+                parsed_version,
+                dependencies,
+                requires_python,
+            )
+        )
+
+    available_versions: dict[str, Version | None] = {
+        **base_versions,
+        **overlay_versions,
+    }
+    overlay_inputs: list[LocalPackageInput] = []
+    overlay_roots: list[tuple[str, Path]] = []
+    for (
+        virtual_root,
+        overlay_dir,
+        canonical,
+        raw_version,
+        _parsed_version,
+        dependencies,
+        requires_python,
+    ) in sorted(parsed, key=lambda item: item[0]):
+        if (
+            requires_python is not None
+            and python_version is not None
+            and python_version not in SpecifierSet(requires_python)
+        ):
+            msg = (
+                f"Overlay package {canonical!r} requires Python {requires_python!r}, "
+                f"which is not satisfied by the base environment (Python {python_version})"
+            )
+            raise ValueError(msg)
+        for raw_dep in dependencies:
+            req = Requirement(raw_dep)
+            if req.url is not None:
+                msg = (
+                    f"Overlay package {canonical!r} cannot declare URL dependency "
+                    f"{raw_dep!r}; remove the dependency or give the experiment "
+                    "its own pixi.lock"
+                )
+                raise ValueError(msg)
+            dep_name = canonicalize_name(req.name)
+            if dep_name not in available_versions:
+                msg = (
+                    f"Overlay package {canonical!r} requires {raw_dep!r}, which is "
+                    "not in the base environment; remove the dependency or give "
+                    "the experiment its own pixi.lock"
+                )
+                raise ValueError(msg)
+            dep_version = available_versions[dep_name]
+            if (
+                req.specifier
+                and dep_version is not None
+                and dep_version not in req.specifier
+            ):
+                msg = (
+                    f"Overlay package {canonical!r} requires {raw_dep!r}, which is "
+                    f"not satisfied by the base environment ({dep_name}=={dep_version}); "
+                    "adjust the dependency or give the experiment its own pixi.lock"
+                )
+                raise ValueError(msg)
+        overlay_inputs.append(
+            LocalPackageInput(
+                root=virtual_root,
+                name=canonical,
+                version=raw_version,
+                requirements=dependencies,
+                requires_python=requires_python,
+                is_overlay=True,
+            )
+        )
+        overlay_roots.append((virtual_root, overlay_dir))
+    return tuple(overlay_inputs), tuple(overlay_roots)
