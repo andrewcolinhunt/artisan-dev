@@ -73,18 +73,41 @@ queries inspect physical rows and can include incomplete writes; see
 
 ## Read metrics and data
 
-Metric keys become columns, including flattened nested keys such as
-`distribution.median`:
+`inspect_metrics` is a display-oriented helper that strips trailing `_metrics`
+from names, omits artifact IDs and metadata, and rounds floats by default:
 
 ```python
 # All metrics accepted by this run.
 metrics = inspect_metrics(delta_root, pipeline_run_id=run_id)
 
-# Metrics at one logical step, with display rounding.
+# Metrics at one logical step, with custom rounding (or round_digits=None to disable rounding).
 metrics_at_step = inspect_metrics(
     delta_root, step_number=2, pipeline_run_id=run_id, round_digits=4
 )
 ```
+
+For exact, unrounded tables with `artifact_id`, `role`, `origin_step_number`,
+and selected metadata columns, read one step role with
+`read_metric_observations` and convert it with `.to_dataframe()`:
+
+```python
+from artisan.visualization import OutcomeSelection, read_metric_observations
+
+observations = read_metric_observations(
+    delta_root,
+    OutcomeSelection(pipeline_run_id=run_id, step_name="score", role="metrics"),
+    [["distribution", "median"], ["summary", "row_count"]],
+    metadata_keys=["config_id", "seed"],
+)
+
+# Exact unrounded Float64/Int64 columns; raises OutcomeSelectionError if unavailable.
+exact_wide = observations.to_dataframe()
+exact_tidy = observations.to_dataframe(layout="tidy")
+```
+
+Pass `include_status=True` in wide layout to include per-path `<path>__status`
+and `<path>__reason` columns, or `allow_unavailable=True` to receive an empty
+schema-valid DataFrame when the step has no accepted population.
 
 Read stored CSV content with `inspect_csv`. A step query concatenates matching
 datasets and adds `_source` to identify each artifact's name:
@@ -209,6 +232,107 @@ To compare two artifacts:
 ancestors_a = set(store.provenance.get_ancestor_ids(artifact_a_id))
 ancestors_b = set(store.provenance.get_ancestor_ids(artifact_b_id))
 shared = ancestors_a & ancestors_b
+```
+
+### Batch membership and multi-hop traversal
+
+For an entire cohort, avoid calling `get_ancestor_ids` or `get_descendant_ids`
+in a Python loop. Use run-scoped membership and single-scan batch traversal
+instead:
+
+```python
+# Authoritative run-scoped membership with exact roles and step names.
+membership = store.provenance.load_accepted_membership_df(
+    pipeline_run_id=run_id,
+    step_names=["transform"],
+)
+anchor_ids = membership["artifact_id"]
+
+# Single-scan batch walks returning [artifact_id, ancestor_id/descendant_id, type, min_hops].
+ancestors = store.provenance.trace_ancestors_df(anchor_ids)
+metrics = store.provenance.trace_descendants_df(
+    anchor_ids,
+    descendant_type="metric",
+    stop_at_types=("csv",),
+)
+```
+
+`stop_at_types` records nodes of those types if reached, then stops expanding
+past them—letting a forward walk traverse intermediate outputs into 2-hop
+metrics without crossing into downstream child entities. Both
+`load_accepted_membership_df` and `trace_*_df` work identically on live stores
+and portable `PublicationExport.open_store()` bundles.
+
+### Project multi-hop lineage into a Polars DataFrame
+
+Use `project_lineage` to assemble an anchor step, upstream ancestors, and
+downstream metrics into one exact Polars DataFrame inside a single read scope:
+
+```python
+import polars as pl
+
+from artisan.provenance import (
+    AncestorSpec,
+    AnchorSpec,
+    DescendantSpec,
+    project_lineage,
+)
+from artisan.storage import ArtifactStore
+
+store = ArtifactStore(delta_root)
+table = project_lineage(
+    store,
+    anchor=AnchorSpec(
+        pipeline_run_id=run_id,
+        step_name="refold",
+        metadata_keys=["config_id", "seed"],
+    ),
+    ancestors={
+        "config": AncestorSpec(
+            step_name="make_config",
+            include_name=True,
+            metadata_keys=["condition"],
+        ),
+        "design": AncestorSpec(step_name="design", include_name=True),
+    },
+    descendants={
+        "pred": DescendantSpec(
+            step_name="refold_score",
+            artifact_type="metric",
+            stop_at_types=("csv",),
+        ),
+        "rmsd": DescendantSpec(
+            step_name="alignment_rmsd",
+            artifact_type="metric",
+            edge_source_role="mobile",
+        ),
+    },
+)
+```
+
+Key guarantees of `project_lineage`:
+
+- **Fail-fast cardinality:** Projections default to `multi="error"` and raise
+  `LineageAmbiguityError` naming the alias, offending anchors, and conflicting
+  `(step_number, step_name, role)` matches whenever an anchor resolves to more
+  than one target. Disambiguate with `step_name`, `step_number`, `role`,
+  `edge_source_role`, or `edge_target_role`, or opt into `multi="rows"` (expand
+  one row per match) or `multi="list"` (aggregate IDs into list columns).
+- **Coverage preservation:** Left joins keep anchors even when an ancestor or
+  descendant match is absent.
+- **Exact replicate-level metrics:** Metric hops preserve unrounded `Float64`,
+  `Int64`, `Boolean`, and `String` columns (converting non-finite floats to
+  `null` and JSON-encoding compound lists/dicts under `{alias}::{key}__json`).
+
+Aggregate across seeds or replicates explicitly in Polars so reduction choices
+stay visible:
+
+```python
+per_design = table.group_by(["design::artifact_id", "config::meta::condition"]).agg(
+    pl.len().alias("n_replicates"),
+    pl.col("pred::confidence").mean().alias("mean_confidence"),
+    pl.col("rmsd::backbone_rmsd").min().alias("min_rmsd"),
+)
 ```
 
 ### Inspect a limited neighborhood
