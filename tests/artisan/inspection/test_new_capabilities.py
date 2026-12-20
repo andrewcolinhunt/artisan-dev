@@ -18,8 +18,7 @@ from artisan.execution.recording.delivery_diagnostics import (
 from artisan.inspection import inspect_evidence
 from artisan.operations.examples import (
     DataGenerator,
-    DataTransformerConfig,
-    DataTransformerScript,
+    DataTransformer,
     MetricCalculator,
 )
 from artisan.orchestration import PipelineManager, StepStatus
@@ -31,6 +30,7 @@ from artisan.schemas import (
     FileRefArtifact,
     MetricArtifact,
 )
+from artisan.schemas.execution.command_record import CommandRecording
 from artisan.schemas.execution.delivery_diagnostics import (
     DeliveryDiagnostics,
     ExecutionResourcesObservation,
@@ -495,29 +495,20 @@ def test_run_timings_and_execution_diagnostics_end_to_end(tmp_path: Path) -> Non
         gen = pipeline.run(
             DataGenerator, name="generate", params={"count": 2, "seed": 7}
         )
-        cfg = pipeline.run(
-            DataTransformerConfig,
-            name="make_config",
+        transformed = pipeline.run(
+            DataTransformer,
+            name="transform",
             inputs={"dataset": gen.output("datasets")},
-            params={"scale_factors": [2.0], "noise_amplitudes": [0.0], "seed": 7},
-        )
-        script = pipeline.run(
-            DataTransformerScript,
-            name="script_transform",
-            inputs={
-                "dataset": gen.output("datasets"),
-                "config": cfg.output("config"),
-            },
+            params={"scale_factor": 2.0, "noise_amplitude": 0.0, "seed": 7},
         )
         scored = pipeline.run(
             MetricCalculator,
             name="metrics",
-            inputs={"dataset": script.output("dataset")},
+            inputs={"dataset": transformed.output("dataset")},
         )
         run_id = pipeline.config.pipeline_run_id
     assert gen.status is StepStatus.SUCCEEDED
-    assert cfg.status is StepStatus.SUCCEEDED
-    assert script.status is StepStatus.SUCCEEDED
+    assert transformed.status is StepStatus.SUCCEEDED
     assert scored.status is StepStatus.SUCCEEDED
 
     # Steps and execution_stats views work cleanly.
@@ -528,8 +519,7 @@ def test_run_timings_and_execution_diagnostics_end_to_end(tmp_path: Path) -> Non
     )
     assert [row.step_name for row in steps_resp.items] == [
         "generate",
-        "make_config",
-        "script_transform",
+        "transform",
         "metrics",
     ]
 
@@ -538,7 +528,7 @@ def test_run_timings_and_execution_diagnostics_end_to_end(tmp_path: Path) -> Non
         {
             "pipeline_run_id": run_id,
             "view": "execution_stats",
-            "step_name": "script_transform",
+            "step_name": "transform",
         },
         delta_root=str(delta),
     )
@@ -550,7 +540,7 @@ def test_run_timings_and_execution_diagnostics_end_to_end(tmp_path: Path) -> Non
         {
             "pipeline_run_id": run_id,
             "view": "executions",
-            "step_name": "script_transform",
+            "step_name": "transform",
         },
         delta_root=str(delta),
     )
@@ -565,8 +555,39 @@ def test_run_timings_and_execution_diagnostics_end_to_end(tmp_path: Path) -> Non
     assert diag is not None
     assert diag.outcome == "success"
 
-    # Enrich DeliveryDiagnostics with gpu_host + execution_resources + tool_output
-    # and write a provider worker log to exercise all 4 views completely.
+    # Enrich DeliveryDiagnostics with command recording, gpu_host,
+    # execution_resources, and tool_output, and write a provider worker log
+    # to exercise all 4 views completely.
+    recorded_command = CommandRecording.model_validate(
+        {
+            "status": "complete",
+            "missing_invocations": [],
+            "omitted_commands": 0,
+            "omitted_missing_invocations": 0,
+            "unavailable_reason": None,
+            "commands": [
+                {
+                    "invocation": 0,
+                    "sequence": 0,
+                    "location": "local",
+                    "requested_argv": ["python", "-m", "transform"],
+                    "argv": ["python", "-m", "transform"],
+                    "cwd": "/work",
+                    "tool": None,
+                    "environment": {
+                        "type": "native",
+                        "identity": {},
+                        "variable_names": [],
+                    },
+                    "outcome": "succeeded",
+                    "returncode": 0,
+                    "redacted_fields": [],
+                    "required_environment": [],
+                    "launch_seconds": 0.1,
+                }
+            ],
+        }
+    )
     enriched = DeliveryDiagnostics.model_validate(
         {
             **diag.model_dump(mode="python"),
@@ -589,7 +610,12 @@ def test_run_timings_and_execution_diagnostics_end_to_end(tmp_path: Path) -> Non
                 image_id="im-0123456789abcdef",
             ),
             "invocations": tuple(
-                inv.model_copy(update={"tool_output": "step ok\nline 2\n"})
+                inv.model_copy(
+                    update={
+                        "command_recording": recorded_command,
+                        "tool_output": "step ok\nline 2\n",
+                    }
+                )
                 for inv in diag.invocations
             ),
         }
@@ -650,7 +676,7 @@ def test_run_timings_and_execution_diagnostics_end_to_end(tmp_path: Path) -> Non
         {
             "pipeline_run_id": run_id,
             "view": "executions",
-            "step_name": "script_transform",
+            "step_name": "transform",
         },
         delta_root=str(delta),
     )
