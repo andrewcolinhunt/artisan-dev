@@ -8,6 +8,7 @@ generation, and the operation registry live here.
 from __future__ import annotations
 
 import json
+import sys
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -22,15 +23,13 @@ if TYPE_CHECKING:
 from pydantic import BaseModel, ConfigDict
 
 from artisan._registration import register, registration_view
-from artisan.errors import ArtisanError, ErrorCode
-from artisan.operations.base._param_docs import (
-    _extract_arg_descriptions,
-    _params_class,
-)
+from artisan.operations.base._param_docs import validate_params_documented
 from artisan.operations.base._role_docs import (
     append_role_docs,
     get_registered,
+    validate_registry_metadata,
     validate_role_enums,
+    validate_spec_mapping,
 )
 from artisan.operations.base.operation_example import OperationExample
 from artisan.schemas.enums import GroupByStrategy
@@ -103,6 +102,14 @@ class OperationDefinition(BaseModel):
 
     tags: ClassVar[list[str]] = []
     """Free-form tags for agent-side filtering (e.g. ``"source"``, ``"transform"``)."""
+
+    internal: ClassVar[bool] = False
+    """When True, exclude from default ``list_operations()`` listings.
+
+    Internal building-block operations remain registered for direct lookup via
+    ``OperationDefinition.get(name)``, ``compile_definition()``, and explicit
+    ``describe(name)`` calls.
+    """
 
     inputs: ClassVar[dict[str, InputSpec]] = {}
     """Input specification for this operation.
@@ -533,7 +540,16 @@ class OperationDefinition(BaseModel):
     @staticmethod
     def _register_class(operation: type[OperationDefinition]) -> bool:
         operations = registration_view(OperationDefinition._registry)
-        existing = operations.get(operation.name)
+        existing: type[Any] | None = operations.get(operation.name)
+        if existing is None:
+            composite_mod = sys.modules.get(
+                "artisan.composites.base.composite_definition"
+            )
+            composite_base = getattr(composite_mod, "CompositeDefinition", None)
+            if composite_base is not None:
+                existing = registration_view(composite_base._registry).get(
+                    operation.name
+                )
         if existing is None:
             operations[operation.name] = operation
         elif existing is not operation:
@@ -546,35 +562,7 @@ class OperationDefinition(BaseModel):
     @classmethod
     def _validate_registry_metadata(cls) -> None:
         """Validate metadata consumed by registry serialization and discovery."""
-        for field_name in ("name", "version"):
-            value = getattr(cls, field_name)
-            if not isinstance(value, str) or not value.strip():
-                msg = f"{cls.__name__}.{field_name} must be a non-empty string (got {value!r})"
-                raise TypeError(msg)
-        description: object = cls.description
-        if not isinstance(description, str):
-            msg = f"{cls.__name__}.description must be a string (got {description!r})"
-            raise TypeError(msg)
-        tags: object = cls.tags
-        if not isinstance(tags, list) or not all(
-            isinstance(tag, str) and bool(tag.strip()) for tag in tags
-        ):
-            msg = (
-                f"{cls.__name__}.tags must be a list of non-empty strings "
-                f"(got {tags!r})"
-            )
-            raise TypeError(msg)
-        examples: object = cls.examples
-        if not isinstance(examples, list) or not all(
-            isinstance(example, OperationExample) for example in examples
-        ):
-            msg = (
-                f"{cls.__name__}.examples must be a list of OperationExample instances "
-                f"(got {examples!r})"
-            )
-            raise TypeError(msg)
-        cls._validate_spec_mapping("inputs", cls.inputs, InputSpec)
-        cls._validate_spec_mapping("outputs", cls.outputs, OutputSpec)
+        validate_registry_metadata(cls)
 
     @classmethod
     def _validate_spec_mapping(
@@ -584,15 +572,7 @@ class OperationDefinition(BaseModel):
         spec_type: type[InputSpec] | type[OutputSpec],
     ) -> None:
         """Validate a role-to-spec mapping used by registry payloads."""
-        if not isinstance(value, dict) or not all(
-            isinstance(role, str) and isinstance(spec, spec_type)
-            for role, spec in value.items()
-        ):
-            msg = (
-                f"{cls.__name__}.{field_name} must be a dict mapping strings to "
-                f"{spec_type.__name__} instances (got {value!r})"
-            )
-            raise TypeError(msg)
+        validate_spec_mapping(cls, field_name, value, spec_type)
 
     @classmethod
     def _validate_lineage_roles(cls) -> None:
@@ -764,39 +744,8 @@ class OperationDefinition(BaseModel):
 
     @classmethod
     def _validate_params_documented(cls) -> None:
-        """Fail-fast if any ``Params`` field lacks a description source.
-
-        A description must come from either ``Field(description=...)`` or
-        the class docstring (``Attributes:`` or ``Args:`` section). Parameter-less
-        ops and ops with empty ``Params`` short-circuit; otherwise import
-        fails with ``ArtisanError(code=OP_PARAMS_UNDOCUMENTED)`` before the
-        op reaches the registry — so the gap surfaces at the contributor's
-        editor, not on the agent wire.
-        """
-        params_cls = _params_class(cls)
-        if params_cls is None or not params_cls.model_fields:
-            return
-        described = _extract_arg_descriptions(params_cls)
-        missing = [
-            name
-            for name, f in params_cls.model_fields.items()
-            if not f.description and name not in described
-        ]
-        if not missing:
-            return
-        raise ArtisanError(
-            code=ErrorCode.OP_PARAMS_UNDOCUMENTED,
-            error_type="config",
-            operation_name=cls.name,
-            message=(
-                f"Operation {cls.name!r}: Params fields {missing} have no "
-                f"description. Add a Google-style 'Attributes:' section to "
-                f"the Params docstring (or 'Args:'), or use "
-                f"Field(description=...) per field."
-            ),
-            hint="Document each Params field.",
-            recovery_hint="CHECK_INPUT",
-        )
+        """Fail-fast if any ``Params`` field lacks a description source."""
+        validate_params_documented(cls, label="Operation")
 
     @classmethod
     def _copy_examples(cls) -> list[OperationExample]:
@@ -827,35 +776,26 @@ class OperationDefinition(BaseModel):
     @classmethod
     def to_metadata(cls) -> OperationMetadata:
         """Return the full ``OperationMetadata`` for ``describe(name)``."""
-        from artisan.registry.models import (
-            InputSpecMetadata,
-            OperationMetadata,
-            OutputSpecMetadata,
+        from artisan.registry.models import OperationMetadata
+        from artisan.registry.schemas import (
+            input_spec_metadata,
+            output_spec_metadata,
+            params_schema_for,
         )
-        from artisan.registry.schemas import params_schema_for
 
         return OperationMetadata(
             **cls.to_summary().model_dump(),
             inputs={
-                role: InputSpecMetadata(
-                    artifact_type=spec.artifact_type,
-                    required=spec.required,
-                    description=spec.description,
-                    materialize=spec.materialize,
-                )
-                for role, spec in cls.inputs.items()
+                role: input_spec_metadata(spec) for role, spec in cls.inputs.items()
             },
             outputs={
-                role: OutputSpecMetadata(
-                    artifact_type=spec.artifact_type,
-                    required=spec.required,
-                    description=spec.description,
-                )
-                for role, spec in cls.outputs.items()
+                role: output_spec_metadata(spec) for role, spec in cls.outputs.items()
             },
             params_schema=params_schema_for(cls),
             examples=cls._copy_examples(),
             source_module=cls.__module__,
+            calls_operations=cls.calls_operations,
+            composition=None,
         )
 
     @classmethod

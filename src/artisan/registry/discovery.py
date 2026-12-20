@@ -24,6 +24,7 @@ from artisan._registration import (
     register,
     registration_view,
 )
+from artisan.composites.base.composite_definition import CompositeDefinition
 from artisan.errors import ApplicationRegistrationError
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.registry.models import (
@@ -93,7 +94,7 @@ def _run_discovery(
     sources: list[DiscoverySource] = []
     errors: list[DiscoveryError] = []
     visited: set[str] = set()
-    unattributed: dict[str, type[OperationDefinition]] = {}
+    unattributed: dict[str, type[OperationDefinition] | type[CompositeDefinition]] = {}
 
     def visit(module_path: str, kind: _SourceKind) -> None:
         if module_path in visited:
@@ -119,8 +120,15 @@ def _run_discovery(
     for module_path in manual:
         visit(module_path, "manual")
 
+    public_ops = sum(
+        1 for cls in OperationDefinition.get_all().values() if not cls.internal
+    )
+    public_composites = sum(
+        1 for cls in CompositeDefinition.get_all().values() if not cls.internal
+    )
     return DiscoveryReport(
-        operations_count=len(OperationDefinition.get_all()),
+        operations_count=public_ops + public_composites,
+        composites_count=public_composites,
         sources=sources,
         errors=errors,
         name_collisions=collisions,
@@ -167,7 +175,7 @@ def _import_and_attribute(
     kind: _SourceKind,
     errors: list[DiscoveryError],
     collisions: list[NameCollision],
-    unattributed: dict[str, type[OperationDefinition]],
+    unattributed: dict[str, type[OperationDefinition] | type[CompositeDefinition]],
 ) -> DiscoverySource | None:
     """Import one module, capturing failures and attributing new registrations.
 
@@ -195,10 +203,14 @@ def _import_and_attribute(
             )
             return None
 
-    operation_collisions = OperationDefinition._name_collisions
-    new_collisions = committed.view(operation_collisions)[
-        len(committed.before(operation_collisions)) :
-    ]
+    new_collisions: list[tuple[str, str, str]] = []
+    for collision_list in (
+        OperationDefinition._name_collisions,
+        CompositeDefinition._name_collisions,
+    ):
+        new_collisions.extend(
+            committed.view(collision_list)[len(committed.before(collision_list)) :]
+        )
     if new_collisions:
 
         def record_collisions() -> bool:
@@ -214,10 +226,11 @@ def _import_and_attribute(
             NameCollision(name=name, first_module=first, second_module=second)
             for name, first, second in new_collisions
         )
-    registry_before = committed.before(OperationDefinition._registry)
-    for name, cls in committed.view(OperationDefinition._registry).items():
-        if name not in registry_before:
-            unattributed[name] = cls
+    for registry in (OperationDefinition._registry, CompositeDefinition._registry):
+        registry_before = committed.before(registry)
+        for name, cls in committed.view(registry).items():
+            if name not in registry_before:
+                unattributed[name] = cls
 
     matched = [
         name
@@ -267,12 +280,14 @@ def bootstrap_applications(modules: Sequence[str], *, purpose: str = "runtime") 
     ):
         msg = f"Conflicting operation registrations in authorized applications prevent {purpose}"
         raise ApplicationRegistrationError(msg)
-    for _, _, rejected_module in registration_view(
-        OperationDefinition._name_collisions
+    for collision_list in (
+        OperationDefinition._name_collisions,
+        CompositeDefinition._name_collisions,
     ):
-        if any(module_is_within(rejected_module, name) for name in selected):
-            msg = f"Conflicting operation registrations in authorized applications prevent {purpose}"
-            raise ApplicationRegistrationError(msg)
+        for _, _, rejected_module in registration_view(collision_list):
+            if any(module_is_within(rejected_module, name) for name in selected):
+                msg = f"Conflicting operation registrations in authorized applications prevent {purpose}"
+                raise ApplicationRegistrationError(msg)
 
 
 def _check_startup_state(selected: Sequence[str], purpose: str) -> None:
