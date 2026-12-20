@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from collections import deque
@@ -11,8 +12,9 @@ from collections.abc import Iterator, Sequence
 from concurrent.futures import CancelledError, Future
 from contextlib import suppress
 from dataclasses import replace
+from datetime import UTC, datetime
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from artisan.composites.base.compiled import CompiledPlan
@@ -25,10 +27,13 @@ from artisan.execution.exceptions import (
     AssignmentInfrastructureError,
 )
 from artisan.execution.external_access import capture_external_access
+from artisan.execution.progress import MAX_PROGRESS_BYTES
 from artisan.execution.recording.commands import CommandRecorder
 from artisan.execution.recording.delivery_diagnostics import (
     publish_delivery_diagnostics,
 )
+from artisan.execution.recording.dispatch_receipts import write_dispatch_receipt
+from artisan.execution.recording.progress_diagnostics import write_unit_progress
 from artisan.execution.recording.retained_replay import (
     record_replay_configuration,
     record_replay_diagnostic,
@@ -55,6 +60,8 @@ from artisan.schemas.enums import CachePolicy, FailurePolicy
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import AssignmentAttempt
 from artisan.schemas.execution.batch_strategy import BatchStrategy
+from artisan.schemas.execution.dispatch_receipt import DispatchEvent, DispatchReceipt
+from artisan.schemas.execution.progress import UnitProgress
 from artisan.schemas.execution.retained_replay import RetainedReplayDiagnostic
 from artisan.schemas.execution.step_admission import StepAdmission
 from artisan.schemas.execution.storage_config import StorageConfig
@@ -93,6 +100,7 @@ if TYPE_CHECKING:
     from artisan.orchestration._step_queue import RunSteps
 
 _LOGGER = logging.getLogger(__name__)
+LOCAL_PROGRESS_POLL_SECONDS = 2.0
 
 
 class CreatorStep:
@@ -282,6 +290,12 @@ class CreatorStep:
         self._observed_failures: dict[
             int, tuple[AssignmentHandle, StepUnitFailure]
         ] = {}
+        self._dispatch_receipts: dict[int, DispatchReceipt] = {}
+        self._step_dispatch = replace(
+            dispatch,
+            on_dispatch_event=self._handle_dispatch_event,
+            on_unit_progress=self._handle_unit_progress,
+        )
 
     @classmethod
     def from_replay(
@@ -393,6 +407,9 @@ class CreatorStep:
         )
         active: list[tuple[AssignmentHandle, ...]] = []
         observed: set[AssignmentAttempt] = set()
+        progress_poll: dict[
+            AssignmentAttempt, tuple[float, tuple[int, int] | None]
+        ] = {}
         failures: dict[int, StepUnitFailure] = {}
         failed_pack_attempts: set[AssignmentAttempt] = set()
         stop_dispatch = False
@@ -427,6 +444,9 @@ class CreatorStep:
                             infrastructure_error = unit_infra_error
                         stop_dispatch = True
                         failed_pack_attempts.update(item.attempt for item in running)
+                for handle in running:
+                    if handle.attempt not in observed:
+                        self._poll_local_handle_progress(handle, progress_poll)
             retained = []
             for running in active:
                 ownership = self._pack_ownership(running)
@@ -496,7 +516,7 @@ class CreatorStep:
             self._launching = attempts
         try:
             handles = self.runner.launch(
-                pack, software=software, dispatch=self.dispatch
+                pack, software=software, dispatch=self._step_dispatch
             )
         except AssignmentLaunchError as error:
             with self.lock:
@@ -531,7 +551,177 @@ class CreatorStep:
             if actual != attempts:
                 msg = "Runner returned changed or incomplete assignment ownership"
                 raise ValueError(msg)
+        if self.runner.name != "modal":
+            for handle in handles:
+                self._record_fallback_dispatch(handle.attempt, ended=False)
         return handles
+
+    def _progress_sensitive_values(self) -> tuple[str, ...]:
+        return tuple(
+            dict.fromkeys(
+                (
+                    *self.recorder.sensitive_values,
+                    *self.dispatch.runtime_env.values(),
+                )
+            )
+        )
+
+    def _handle_unit_progress(
+        self, attempt: AssignmentAttempt, progress: UnitProgress
+    ) -> None:
+        """Mirror validated diagnostic progress from a provider callback."""
+        committer = self.tracker.committer
+        unit_index = attempt.assignment.unit_index
+        snapshot = write_unit_progress(
+            committer.delta_root,
+            self.record.step_run_id,
+            unit_index,
+            progress,
+            fs=committer.fs,
+            sensitive_values=self._progress_sensitive_values(),
+        )
+        if snapshot is not None and self.progress is not None:
+            self.progress.observe_progress(unit_index, snapshot)
+
+    def _poll_local_handle_progress(
+        self,
+        handle: AssignmentHandle,
+        poll_state: dict[AssignmentAttempt, tuple[float, tuple[int, int] | None]],
+    ) -> None:
+        progress_path_fn = getattr(handle, "progress_file_path", None)
+        if not callable(progress_path_fn):
+            return
+        now = time.monotonic()
+        last_checked, last_stat = poll_state.get(handle.attempt, (0.0, None))
+        if last_checked > 0.0 and (now - last_checked) < LOCAL_PROGRESS_POLL_SECONDS:
+            return
+        path = progress_path_fn()
+        if path is None:
+            return
+        try:
+            st = path.stat()
+        except OSError:
+            return
+        stat_key = (st.st_mtime_ns, st.st_size)
+        poll_state[handle.attempt] = (now, stat_key)
+        if stat_key == last_stat:
+            return
+        try:
+            with path.open("rb") as stream:
+                raw = stream.read(MAX_PROGRESS_BYTES + 1)
+        except OSError:
+            return
+        committer = self.tracker.committer
+        unit_index = handle.attempt.assignment.unit_index
+        snapshot = write_unit_progress(
+            committer.delta_root,
+            self.record.step_run_id,
+            unit_index,
+            raw,
+            fs=committer.fs,
+            sensitive_values=self._progress_sensitive_values(),
+        )
+        if snapshot is not None and self.progress is not None:
+            self.progress.observe_progress(unit_index, snapshot)
+
+    def _handle_dispatch_event(self, event: DispatchEvent) -> None:
+        """Persist provider-reported dispatch handles immediately as diagnostic JSON."""
+        unit_index = event.attempt.assignment.unit_index
+        now = datetime.now(UTC)
+        with self.lock:
+            existing = self._dispatch_receipts.get(unit_index)
+            submitted_at = existing.submitted_at if existing is not None else now
+            ended_at = (
+                now
+                if event.ended
+                else (existing.ended_at if existing is not None else None)
+            )
+            receipt = DispatchReceipt(
+                pipeline_run_id=self.tracker._pipeline_run_id,
+                step_run_id=self.record.step_run_id,
+                step_number=self.record.step_number,
+                unit_index=unit_index,
+                assignment_id=event.attempt.assignment.assignment_id,
+                attempt=event.attempt.attempt,
+                generation=event.attempt.generation,
+                driver_pid=os.getpid(),
+                submitted_at=submitted_at,
+                ended_at=ended_at,
+                provider=event.provider,
+                remote_handle_id=(
+                    event.remote_handle_id
+                    if event.remote_handle_id is not None
+                    else (existing.remote_handle_id if existing else None)
+                ),
+                task_id=(
+                    event.task_id
+                    if event.task_id is not None
+                    else (existing.task_id if existing else None)
+                ),
+                app_name=(
+                    event.app_name
+                    if event.app_name is not None
+                    else (existing.app_name if existing else None)
+                ),
+                environment_name=(
+                    event.environment_name
+                    if event.environment_name is not None
+                    else (existing.environment_name if existing else None)
+                ),
+                callback_apps=(
+                    dict(event.callback_apps)
+                    if event.callback_apps
+                    else (dict(existing.callback_apps) if existing else {})
+                ),
+                last_observed_phase=(
+                    event.last_observed_phase
+                    if event.last_observed_phase is not None
+                    else (existing.last_observed_phase if existing else None)
+                ),
+                ownership_state=(
+                    event.ownership_state
+                    if event.ownership_state is not None
+                    else (existing.ownership_state if existing else None)
+                ),
+            )
+            self._dispatch_receipts[unit_index] = receipt
+        try:
+            write_dispatch_receipt(
+                receipt,
+                delta_root=self.tracker.committer.delta_root,
+                fs=self.tracker.committer.fs,
+            )
+        except Exception as error:
+            with suppress(Exception):
+                _LOGGER.warning(
+                    "Dispatch receipt write failed for %s unit %d (%s)",
+                    self.record.step_run_id,
+                    unit_index,
+                    type(error).__name__,
+                )
+
+    def _record_fallback_dispatch(
+        self,
+        attempt: AssignmentAttempt,
+        *,
+        ended: bool,
+        ownership_state: Literal["pending", "closed", "unknown"] = "pending",
+    ) -> None:
+        unit_index = attempt.assignment.unit_index
+        with self.lock:
+            existing = self._dispatch_receipts.get(unit_index)
+            if not ended and existing is not None:
+                return
+            if ended and existing is not None and existing.ended_at is not None:
+                return
+        self._handle_dispatch_event(
+            DispatchEvent(
+                attempt=attempt,
+                provider=self.runner.name,
+                ownership_state=ownership_state,
+                ended=ended,
+            )
+        )
 
     def _retain_owners(
         self,
@@ -556,6 +746,18 @@ class CreatorStep:
 
     def _publish_handle_diagnostics(self, handle: AssignmentHandle) -> None:
         """Persist optional inline worker diagnostics without affecting result authority."""
+        ownership = handle.ownership_state()
+        self._record_fallback_dispatch(
+            handle.attempt,
+            ended=True,
+            ownership_state=(
+                "closed"
+                if ownership == OwnershipState.CLOSED
+                else "unknown"
+                if ownership == OwnershipState.UNKNOWN
+                else "pending"
+            ),
+        )
         committer = self.tracker.committer
         try:
             diagnostics = handle.delivery_diagnostics()

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Self
+from typing import TYPE_CHECKING, Self
 
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.execution.compute.prepared import freeze_runtime_injections
@@ -14,6 +14,10 @@ from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import AssignmentAttempt
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.utils.application_modules import validate_application_modules
+
+if TYPE_CHECKING:
+    from artisan.schemas.execution.dispatch_receipt import DispatchEvent
+    from artisan.schemas.execution.progress import UnitProgress
 
 
 def _require_absolute_path(path: object, label: str) -> None:
@@ -59,6 +63,12 @@ class AssignmentDispatch:
     application_modules: tuple[str, ...] = ()
     preserve_working: bool = False
     preserve_staging: bool = False
+    on_dispatch_event: Callable[[DispatchEvent], None] | None = field(
+        default=None, repr=False, compare=False
+    )
+    on_unit_progress: Callable[[AssignmentAttempt, UnitProgress], None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -88,6 +98,12 @@ class CuratorDispatch:
     application_modules: tuple[str, ...] = ()
     preserve_working: bool = False
     preserve_staging: bool = False
+    on_dispatch_event: Callable[[DispatchEvent], None] | None = field(
+        default=None, repr=False, compare=False
+    )
+    on_unit_progress: Callable[[AssignmentAttempt, UnitProgress], None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         object.__setattr__(
