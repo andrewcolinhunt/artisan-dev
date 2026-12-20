@@ -56,7 +56,10 @@ def serialize_worker_call[ResultT](
     overlay_packages: Mapping[str, str] | None = None,
 ) -> PreparedProcessCall[ResultT]:
     """Verify controller compatibility, then capture its authorized live call."""
-    verify_runtime_compatibility(compatibility, overlay_packages=overlay_packages)
+    if overlay_packages:
+        verify_runtime_compatibility(compatibility, overlay_packages=overlay_packages)
+    else:
+        verify_runtime_compatibility(compatibility)
     bootstrap = _CallBootstrap(application_modules=application_modules)
     validate_worker_applications(
         bootstrap.application_modules,
