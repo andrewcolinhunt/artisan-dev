@@ -391,6 +391,19 @@ def test_trace_ancestors_and_descendants_df_semantics_and_single_scan(
     }
     assert store.trace_descendants_df([design.artifact_id], execution_ids=[]).is_empty()
 
+    # Mixed StrEnum and plain str stop_at_types must coerce cleanly for Polars is_in
+    from artisan.schemas.artifact.types import ArtifactTypes
+
+    mixed_stop = store.trace_descendants_df(
+        [design.artifact_id],
+        descendant_type="metric",
+        stop_at_types=(ArtifactTypes.CONFIG, "csv"),
+    )
+    assert set(mixed_stop["descendant_id"].to_list()) == {
+        direct_metric.artifact_id,
+        hop2_metric.artifact_id,
+    }
+
     # Validation errors
     with pytest.raises(TypeError, match="bare string"):
         store.trace_ancestors_df(design.artifact_id)
