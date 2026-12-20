@@ -126,9 +126,11 @@ def _select_qualification(
     assert worker.compatibility is not None
     selected = select_runtime_compatibility(worker.compatibility, names)
     if verify_current:
-        verify_runtime_compatibility(
-            selected, overlay_packages=overlay_package_versions(worker)
-        )
+        overlay_packages = overlay_package_versions(worker)
+        if overlay_packages:
+            verify_runtime_compatibility(selected, overlay_packages=overlay_packages)
+        else:
+            verify_runtime_compatibility(selected)
     return worker.model_copy(update={"compatibility": selected})
 
 

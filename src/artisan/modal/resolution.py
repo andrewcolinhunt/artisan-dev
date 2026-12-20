@@ -185,9 +185,11 @@ def controller_compatibility(
         msg = "Prepared Modal image worker lacks runtime compatibility metadata"
         raise ValueError(msg)
     selected = select_runtime_compatibility(compatibility, names)
-    verify_runtime_compatibility(
-        selected, overlay_packages=overlay_package_versions(image.startup.worker)
-    )
+    overlay_packages = overlay_package_versions(image.startup.worker)
+    if overlay_packages:
+        verify_runtime_compatibility(selected, overlay_packages=overlay_packages)
+    else:
+        verify_runtime_compatibility(selected)
     return selected
 
 
@@ -211,9 +213,11 @@ def callee_controller_compatibility(
         msg = "Prepared Modal image worker lacks runtime compatibility metadata"
         raise ValueError(msg)
     selected = select_runtime_compatibility(compatibility, names)
-    verify_runtime_compatibility(
-        selected, overlay_packages=overlay_package_versions(image.startup.worker)
-    )
+    overlay_packages = overlay_package_versions(image.startup.worker)
+    if overlay_packages:
+        verify_runtime_compatibility(selected, overlay_packages=overlay_packages)
+    else:
+        verify_runtime_compatibility(selected)
     return selected
 
 

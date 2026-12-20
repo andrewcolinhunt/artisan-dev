@@ -311,10 +311,13 @@ class LocalRunner:
         if not isinstance(software, PreparedLocalBindings):
             msg = "Local curator dispatch requires resolved local software"
             raise ValueError(msg)
-        verify_runtime_compatibility(
-            software.compatibility,
-            overlay_packages=overlay_package_versions(software.worker),
-        )
+        overlay_packages = overlay_package_versions(getattr(software, "worker", None))
+        if overlay_packages:
+            verify_runtime_compatibility(
+                software.compatibility, overlay_packages=overlay_packages
+            )
+        else:
+            verify_runtime_compatibility(software.compatibility)
         validate_worker_applications(
             dispatch.application_modules,
             qualified_modules=software.application_modules,
@@ -440,10 +443,13 @@ class LocalRunner:
             raise ValueError(msg)
         for assignment in assignments:
             verify_assignment(assignment, software)
-        verify_runtime_compatibility(
-            software.compatibility,
-            overlay_packages=overlay_package_versions(software.worker),
-        )
+        overlay_packages = overlay_package_versions(getattr(software, "worker", None))
+        if overlay_packages:
+            verify_runtime_compatibility(
+                software.compatibility, overlay_packages=overlay_packages
+            )
+        else:
+            verify_runtime_compatibility(software.compatibility)
         validate_worker_applications(
             dispatch.application_modules,
             qualified_modules=software.application_modules,
