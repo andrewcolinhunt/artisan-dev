@@ -224,7 +224,7 @@ class TestParams:
             }
 
             class Params(BaseModel):
-                threshold: float = Field(default=0.5)
+                threshold: float = Field(default=0.5, description="Score threshold.")
 
             params: Params = Params()
 
@@ -247,7 +247,7 @@ class TestParams:
             }
 
             class Params(BaseModel):
-                mode: str = "fast"
+                mode: str = Field(default="fast", description="Execution mode.")
 
             params: Params = Params()
 
@@ -270,3 +270,49 @@ class TestDocs:
         cls = _make_valid_composite("test_role_docs")
         assert "Input Roles:" in cls.__doc__
         assert "Output Roles:" in cls.__doc__
+
+    def test_undocumented_params_raises_artisan_error(self):
+        from artisan.errors import ArtisanError, ErrorCode
+
+        with pytest.raises(ArtisanError) as exc_info:
+
+            class UndocumentedComposite(CompositeDefinition):
+                name = "test_undocumented_composite_params"
+                description = "Composite with undocumented param"
+
+                class OutputRole(StrEnum):
+                    OUT = "out"
+
+                outputs: ClassVar[dict[str, OutputSpec]] = {
+                    "out": OutputSpec(artifact_type="csv"),
+                }
+
+                class Params(BaseModel):
+                    secret_knob: int = 1
+
+                params: Params = Params()
+
+                def compose(self, ctx):
+                    pass
+
+        assert exc_info.value.code == ErrorCode.OP_PARAMS_UNDOCUMENTED
+        assert "secret_knob" in str(exc_info.value)
+
+    def test_invalid_registry_metadata_rejected(self):
+        with pytest.raises(TypeError, match="tags must be a list"):
+
+            class BadTagsComposite(CompositeDefinition):
+                name = "test_bad_tags_composite"
+                tags: ClassVar[list[str]] = [""]
+
+                def compose(self, ctx):
+                    pass
+
+        with pytest.raises(TypeError, match="internal must be a bool"):
+
+            class BadInternalComposite(CompositeDefinition):
+                name = "test_bad_internal_composite"
+                internal: ClassVar[bool] = "yes"  # type: ignore[assignment]
+
+                def compose(self, ctx):
+                    pass

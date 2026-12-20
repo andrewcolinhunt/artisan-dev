@@ -226,7 +226,7 @@ class Iterate(PredictMeasure):
     name = "composition_iterate"
 
     class Params(BaseModel):
-        cycles: int = Field(default=3, ge=1)
+        cycles: int = Field(default=3, ge=1, description="Number of refinement cycles.")
 
     params: Params = Field(default_factory=Params)
 

@@ -197,6 +197,12 @@ def test_required_command_parameters_survive_direct_and_composite_submission(
         name = "required_params_composite"
 
         class Params(BaseModel):
+            """Fixture composite parameters.
+
+            Attributes:
+                count: Number of requested items.
+            """
+
             count: int
 
         params: Params

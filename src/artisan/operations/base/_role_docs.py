@@ -9,6 +9,10 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from artisan.operations.base.operation_example import OperationExample
+from artisan.schemas.specs.input_spec import InputSpec
+from artisan.schemas.specs.output_spec import OutputSpec
+
 _ROLE_SECTION_RE = re.compile(
     r"\n?\s*(Input Roles|Output Roles):.*?(?=\n\s*\S|\n\s*\n|\Z)",
     re.DOTALL,
@@ -107,3 +111,55 @@ def get_registered(
         msg = f"Unknown {label}: {name!r}. Registered: {list(registry.keys())}"
         raise KeyError(msg)
     return registry[name]
+
+
+def validate_registry_metadata(cls: type) -> None:
+    """Validate metadata consumed by registry serialization and discovery."""
+    for field_name in ("name", "version"):
+        value = getattr(cls, field_name)
+        if not isinstance(value, str) or not value.strip():
+            msg = f"{cls.__name__}.{field_name} must be a non-empty string (got {value!r})"
+            raise TypeError(msg)
+    description: object = cls.description  # type: ignore[attr-defined]
+    if not isinstance(description, str):
+        msg = f"{cls.__name__}.description must be a string (got {description!r})"
+        raise TypeError(msg)
+    internal: object = cls.internal  # type: ignore[attr-defined]
+    if not isinstance(internal, bool):
+        msg = f"{cls.__name__}.internal must be a bool (got {internal!r})"
+        raise TypeError(msg)
+    tags: object = cls.tags  # type: ignore[attr-defined]
+    if not isinstance(tags, list) or not all(
+        isinstance(tag, str) and bool(tag.strip()) for tag in tags
+    ):
+        msg = f"{cls.__name__}.tags must be a list of non-empty strings (got {tags!r})"
+        raise TypeError(msg)
+    examples: object = cls.examples  # type: ignore[attr-defined]
+    if not isinstance(examples, list) or not all(
+        isinstance(example, OperationExample) for example in examples
+    ):
+        msg = (
+            f"{cls.__name__}.examples must be a list of OperationExample instances "
+            f"(got {examples!r})"
+        )
+        raise TypeError(msg)
+    validate_spec_mapping(cls, "inputs", cls.inputs, InputSpec)  # type: ignore[attr-defined]
+    validate_spec_mapping(cls, "outputs", cls.outputs, OutputSpec)  # type: ignore[attr-defined]
+
+
+def validate_spec_mapping(
+    cls: type,
+    field_name: str,
+    value: Any,
+    spec_type: type[InputSpec] | type[OutputSpec],
+) -> None:
+    """Validate a role-to-spec mapping used by registry payloads."""
+    if not isinstance(value, dict) or not all(
+        isinstance(role, str) and isinstance(spec, spec_type)
+        for role, spec in value.items()
+    ):
+        msg = (
+            f"{cls.__name__}.{field_name} must be a dict mapping strings to "
+            f"{spec_type.__name__} instances (got {value!r})"
+        )
+        raise TypeError(msg)

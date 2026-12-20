@@ -21,6 +21,8 @@ from __future__ import annotations
 import griffe
 from pydantic import BaseModel
 
+from artisan.errors import ArtisanError, ErrorCode
+
 
 def _params_class(op_cls: type[BaseModel]) -> type[BaseModel] | None:
     """Resolve the op's ``Params`` class via the single lookup rule.
@@ -72,3 +74,40 @@ def _extract_arg_descriptions(model_cls: type[BaseModel]) -> dict[str, str]:
         elif section.kind is griffe.DocstringSectionKind.attributes:
             attrs.update({a.name: a.description for a in section.value})
     return {**args, **attrs}
+
+
+def validate_params_documented(
+    cls: type[BaseModel], *, label: str = "Operation"
+) -> None:
+    """Fail-fast if any ``Params`` field lacks a description source.
+
+    A description must come from either ``Field(description=...)`` or the
+    class docstring (``Attributes:`` or ``Args:`` section). Parameter-less
+    definitions and definitions with empty ``Params`` short-circuit; otherwise
+    import fails with ``ArtisanError(code=OP_PARAMS_UNDOCUMENTED)``.
+    """
+    params_cls = _params_class(cls)
+    if params_cls is None or not params_cls.model_fields:
+        return
+    described = _extract_arg_descriptions(params_cls)
+    missing = [
+        name
+        for name, field in params_cls.model_fields.items()
+        if not field.description and name not in described
+    ]
+    if not missing:
+        return
+    definition_name = str(getattr(cls, "name", cls.__name__))
+    raise ArtisanError(
+        code=ErrorCode.OP_PARAMS_UNDOCUMENTED,
+        error_type="config",
+        operation_name=definition_name,
+        message=(
+            f"{label} {definition_name!r}: Params fields {missing} have no "
+            "description. Add a Google-style 'Attributes:' section to "
+            "the Params docstring (or 'Args:'), or use "
+            "Field(description=...) per field."
+        ),
+        hint="Document each Params field.",
+        recovery_hint="CHECK_INPUT",
+    )
