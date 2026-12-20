@@ -25,26 +25,21 @@ new type:
 
 ## Find the current contract
 
-Resolve these paths relative to this skill's canonical package, not the user's
-working directory:
+Read [contracts and examples](references/contracts-and-examples.md) for the
+complete descriptor-validation, row-codec, application-loading, and
+external-carrier reference.
 
-- [Custom-artifact guide](../../docs/how-to-guides/creating-artifact-types.md):
-  the detailed model, registration, serialization, and testing example.
-- [Artifact base](../../src/artisan/schemas/artifact/base.py) and
-  [registry](../../src/artisan/schemas/artifact/registry.py): read before authoring.
-- [CSVArtifact](../../src/artisan/schemas/artifact/csv.py): embedded CSV bytes,
-  derived descriptors, and structured column encoding. Inspect
-  [ArrayArtifact](../../src/artisan/schemas/artifact/array.py) when subclassing
-  or modeling typed arrays, or the nearest existing model for other representations.
-- [Identity and hydration](../../docs/concepts/artifacts-and-content-addressing.md):
-  read when separating semantic content, descriptors, and locations.
+Inspect the installed base classes and built-in models directly in the active
+Python environment instead of assuming a source checkout:
 
-If bundled source is unavailable, locate the installed implementation with
-`inspect.getfile(Artifact)` and `inspect.getfile(ArtifactTypeDef)` after importing
-them from `artisan.schemas`. Also inspect the downstream package's existing
-models and exports. Source inspection does not make internal helpers public:
-authoring imports come from `artisan.schemas`, `artisan.storage`, and
-`artisan.utils`, as applicable.
+```bash
+python -c "import inspect; from artisan.schemas import Artifact, ArtifactTypeDef, CSVArtifact, ArrayArtifact, FileRefArtifact; print('\n'.join(f'{c.__name__}: {inspect.getfile(c)}' for c in (Artifact, ArtifactTypeDef, CSVArtifact, ArrayArtifact, FileRefArtifact)))"
+```
+
+Also inspect the downstream package's existing models and exports. Source
+inspection does not make internal helpers public: authoring imports come from
+`artisan.schemas`, `artisan.schemas.external_artifacts`, `artisan.storage`,
+`artisan.registry`, and `artisan.utils`, as applicable.
 
 ## Authoring decisions
 
@@ -58,8 +53,8 @@ authoring imports come from `artisan.schemas`, `artisan.storage`, and
   without eagerly importing operations. List operation modules separately as
   plain strings in `__artisan_operations__` so store readers and workers can
   load artifact types without importing heavy operation dependencies.
-  Workers, inspection, repair, and replay need these trusted definitions. See
-  [application loading](../../docs/how-to-guides/configuring-execution.md#load-application-definitions-in-every-process).
+  Workers, inspection, repair, and replay need these trusted definitions (see
+  [contracts and examples](references/contracts-and-examples.md)).
 - **Reference state:** Construction with only `artifact_id` and `artifact_type`
   must work. Content, names, descriptors, and locators normally default to
   `None`; the draft factory supplies hydrated values. Validators must accept
@@ -202,9 +197,10 @@ Distinguish two external-data patterns before adding a custom model:
 
 Write generated `FileRefArtifact` files under the operation's `files_dir` so the
 creator lifecycle relocates them to `files_root` and updates `path`. Other
-external locators stay where they are. Read the
-[file reference implementation](../../src/artisan/schemas/artifact/file_ref.py)
-before introducing a domain-specific external type or subclass.
+external locators stay where they are. Inspect `FileRefArtifact` in the active
+environment (`inspect.getfile(FileRefArtifact)`) and review
+[contracts and examples](references/contracts-and-examples.md) before
+introducing a domain-specific external type or subclass.
 
 FileRef hydration streams integrity verification without caching all bytes.
 Materialization streams to an artifact-ID subdirectory while preserving the
@@ -226,7 +222,7 @@ Reserve `FileRefArtifact` for scientific payloads, not operational logs or
 runtime telemetry. `PublicationExport` omits `_artisan/diagnostics/` while
 treating scientific artifacts and `FileRefArtifact` carriers as immutable
 protected evidence (see
-[exporting publication stores](../../docs/how-to-guides/exporting-publication-stores.md)).
+[contracts and examples](references/contracts-and-examples.md)).
 Compressed archive carriers bypass raw-byte redaction scanning during export,
 so any scientific archive must normalize member order and timestamps and
 exclude operational paths.
@@ -256,7 +252,7 @@ Exercise behavior appropriate to the changed representation:
   both must have the custom model type, with content absent only in the former.
   Materialize the hydrated artifact and compare bytes.
 
-If the request includes a producing operation, consult
-[operation-write](../operation-write/SKILL.md) for its lifecycle. Keep smoke
-packages and stores in temporary directories; add domain tests alongside the
-authored model rather than permanent sample types to Artisan core.
+If the request includes a producing operation, use the `operation-write` skill
+for its lifecycle. Keep smoke packages and stores in temporary directories; add
+domain tests alongside the authored model rather than permanent sample types to
+Artisan core.

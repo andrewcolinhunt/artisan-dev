@@ -11,14 +11,18 @@ from pydantic import BaseModel, Field
 from artisan import __version__
 from artisan.errors import ArtisanError, ErrorCode
 from artisan.inspection import (
+    artifact_detail,
     artifacts,
+    diagnostics,
     logs,
+    metrics,
     models,
     operations,
     outcomes,
     provenance,
     requests,
     runs,
+    timings,
 )
 from artisan.inspection._evidence import ensure_fits, json_ready
 
@@ -93,14 +97,14 @@ DEFINITIONS = (
     ),
     InspectionDefinition(
         "get_step_result",
-        "Inspect accepted output references at the highest current position with this name.",
+        "Inspect accepted output references and roles for one selected step attempt.",
         requests.StepResultRequest,
-        ArtifactPage,
+        models.StepResultResponse,
         lambda **kwargs: artifacts.named_step_artifact_payload(**kwargs),
     ),
     InspectionDefinition(
         "get_step_logs",
-        "Read bounded failure logs at the highest current position with this name.",
+        "Read bounded failure logs for one selected step attempt.",
         requests.StepLogsRequest,
         models.LogsResponse,
         lambda **kwargs: logs.logs_payload(**kwargs),
@@ -111,6 +115,41 @@ DEFINITIONS = (
         requests.ProvenanceRequest,
         models.ProvenanceResponse,
         lambda **kwargs: provenance.provenance_payload(**kwargs),
+    ),
+    InspectionDefinition(
+        "inspect_metrics",
+        "Discover exact metric JSON schemas or read exact unrounded metric values.",
+        requests.InspectMetricsRequest,
+        models.InspectMetricsResult,
+        lambda **kwargs: metrics.inspect_metrics_payload(**kwargs),
+    ),
+    InspectionDefinition(
+        "inspect_artifact",
+        "Inspect one committed artifact's descriptor summary or bounded inline content.",
+        requests.InspectArtifactRequest,
+        models.InspectArtifactResult,
+        lambda **kwargs: artifact_detail.inspect_artifact_payload(**kwargs),
+    ),
+    InspectionDefinition(
+        "inspect_arrays",
+        "List ArrayArtifact descriptors across a run or step without reading binary payloads.",
+        requests.InspectArraysRequest,
+        models.InspectArraysResponse,
+        lambda **kwargs: artifact_detail.inspect_arrays_payload(**kwargs),
+    ),
+    InspectionDefinition(
+        "get_run_timings",
+        "Inspect step timings, execution phase statistics, and outer execution membership.",
+        requests.RunTimingsRequest,
+        models.RunTimingsResult,
+        lambda **kwargs: timings.run_timings_payload(**kwargs),
+    ),
+    InspectionDefinition(
+        "get_execution_diagnostics",
+        "Inspect DeliveryDiagnostics, commands, tool output, or worker log for one execution.",
+        requests.ExecutionDiagnosticsRequest,
+        models.ExecutionDiagnosticsResult,
+        lambda **kwargs: diagnostics.execution_diagnostics_payload(**kwargs),
     ),
     InspectionDefinition(
         "assess_outcomes",

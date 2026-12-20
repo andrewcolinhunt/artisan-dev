@@ -55,15 +55,41 @@ directly.
 
 ### Downstream repos
 
-In a project that depends on Artisan, install the desired skill packages from
-`skills/` using your agent's documented skill installation mechanism. Copy each
-complete folder, including `references/` when present. You can also point the
-agent to the skills in an Artisan checkout. Follow each skill's instructions for
-locating the relevant source and documentation in a downstream project.
+All five Artisan skills are bundled inside the `dexterity-artisan` wheel and
+discovered automatically alongside downstream packages that register the
+`artisan.skills` entry-point group. In any project whose Python environment
+includes Artisan (and optional domain packages), sync lockfile-matched copies
+into your workspace:
 
-Installing Artisan or its Python MCP extra does not install skills in your
-agent. Claude Code users can also use the
-[optional plugin setup](#optional-claude-code-plugin).
+```bash
+# Default: materialize canonical copies into .agents/skills/ only
+pixi run artisan skills sync
+
+# Opt in to Claude Code projections (.claude/skills/ -> ../../.agents/skills/*)
+pixi run artisan skills sync --claude
+
+# Verify zero drift in CI or pre-commit (writes nothing, exits 1 on mismatch)
+pixi run artisan skills sync --check
+```
+
+`artisan skills sync` writes deterministic copies into `.agents/skills/` and
+records managed entries and sticky projections in
+`.agents/skills/.artisan-skills.json` (with no host-specific paths or
+timestamps). Unmanaged workspace-local skills in `.agents/skills/` or
+`.claude/skills/` are preserved untouched; pass `--windsurf`, `--all-agents`,
+`--copy`, `--no-claude`, or `--force` as needed.
+
+You can also inspect installed skills directly without writing files:
+
+```bash
+pixi run artisan skills list
+pixi run artisan skills show pipeline-write --topic modal-execution
+pixi run artisan skills validate skills/
+```
+
+If you previously enabled the [optional Claude Code plugin](#optional-claude-code-plugin),
+disable it when using `artisan skills sync --claude` so Claude Code does not
+load duplicate skill entries from both sources.
 
 ### Inspect existing runs
 
@@ -78,14 +104,19 @@ in your terminal from the project directory.
 ```bash
 pixi run artisan guide list --json
 pixi run artisan guide show pipeline-operate
+pixi run artisan guide show pipeline-write --topic modal-execution
 pixi run artisan inspect list --json
-pixi run artisan inspect describe assess_outcomes --json
+pixi run artisan inspect describe inspect_metrics --json
 ```
 
-The guide reports the package version, text source, and digest. In an editable
-checkout, guide edits can change the digest without changing the package
-version. Check the installed request and response schemas for supported calls
-and arguments.
+`artisan guide` reads from the same installed `artisan.skills` registry, so
+every installed Artisan and downstream skill is addressable offline by name
+(with `references/<stem>.md` exposed via `--topic <stem>`, and
+`pipeline-operate` keeping `"workflow"` as its default topic). The guide
+reports the distribution, package version, text source, and digest. In an
+editable checkout, guide edits can change the digest without changing the
+package version. Check the installed request and response schemas for supported
+calls and arguments.
 
 You can read individual topics in the same terminal.
 

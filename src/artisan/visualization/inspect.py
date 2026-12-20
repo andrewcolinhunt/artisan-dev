@@ -33,6 +33,7 @@ from artisan.utils.log_paths import worker_log_path
 if TYPE_CHECKING:
     from polars.datatypes import DataType, DataTypeClass
 
+    from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
     from artisan.schemas.execution.storage_config import StorageConfig
     from artisan.storage.core.curator_view import CuratorView
     from artisan.storage.io.retained_commit import RetainedCommitter
@@ -114,6 +115,43 @@ def inspect_commands(
         ),
         execution_run_id,
     ).model_dump(mode="json")
+
+
+def inspect_delivery_diagnostics(
+    delta_root: str,
+    execution_run_id: str,
+    *,
+    fs: AbstractFileSystem | None = None,
+    files_root: str | None = None,
+    storage_options: dict[str, str] | None = None,
+) -> DeliveryDiagnostics | None:
+    """Read validated optional ``DeliveryDiagnostics`` for one completed execution.
+
+    Args:
+        delta_root: Root of the current-format Artisan store.
+        execution_run_id: Completed execution attempt ID.
+        fs: Filesystem for store access; defaults to local storage.
+        files_root: Managed carrier root; required for nonlocal/custom storage.
+        storage_options: Delta-rs options for cloud storage.
+
+    Returns:
+        Validated ``DeliveryDiagnostics`` (including ``gpu_host``,
+        ``execution_resources``, ``duration_seconds``, and per-invocation
+        ``tool_output`` / timings / commands), or ``None`` when optional
+        diagnostics are absent or the execution is a curator.
+
+    Raises:
+        FileNotFoundError: No completed execution has this ID.
+        StoreIntegrityError: The seal or diagnostic payload is inconsistent.
+    """
+    from artisan.visualization.retained_inspect import retained_delivery_diagnostics
+
+    return retained_delivery_diagnostics(
+        open_configured_store(
+            delta_root, files_root=files_root, fs=fs, storage_options=storage_options
+        ),
+        execution_run_id,
+    )
 
 
 def inspect_pipeline(

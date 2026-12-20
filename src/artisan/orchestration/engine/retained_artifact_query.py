@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import dataclass
 
 import polars as pl
 
@@ -97,6 +98,83 @@ def _references_for_states(
                     raise StoreIntegrityError(msg)
                 selected[key] = item.artifact_type
     return _references(snapshot, selected, pipeline_run_id)
+
+
+@dataclass(frozen=True)
+class StepArtifactQueryResult:
+    """Accepted step exports preserving each item's output role and attempt identity."""
+
+    state: StepState | None
+    available_roles: tuple[str, ...]
+    items: tuple[tuple[str, ArtifactRef], ...]
+
+
+def query_step_artifacts(
+    committer: RetainedCommitter,
+    *,
+    pipeline_run_id: str,
+    step_name: str | None = None,
+    step_number: int | None = None,
+    step_run_id: str | None = None,
+    role: str | None = None,
+    artifact_type: str | None = None,
+) -> StepArtifactQueryResult:
+    """List accepted exports for one selected step attempt, preserving output role.
+
+    Distinct output roles remain separate entries even when they reference the
+    same artifact ID; repeated occurrences within the same ``(step, role, id)``
+    collapse deterministically.
+    """
+    from artisan.visualization._read import select_step_attempt
+
+    with committer._read_snapshot() as snapshot:
+        _, attempts = read_step_history(snapshot)
+        state = select_step_attempt(
+            attempts,
+            pipeline_run_id=pipeline_run_id,
+            step_name=step_name,
+            step_number=step_number,
+            step_run_id=step_run_id,
+            allow_missing=True,
+        )
+        if state is None:
+            return StepArtifactQueryResult(state=None, available_roles=(), items=())
+        if state.status not in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:
+            return StepArtifactQueryResult(state=state, available_roles=(), items=())
+
+        available = tuple(sorted(state.output_roles))
+        selected_roles: dict[tuple[int, str, str], str] = {}
+        selected_ids: dict[tuple[int, str], str] = {}
+        for export_role, item in _step_role_exports(snapshot, state, role=role):
+            if artifact_type is not None and item.artifact_type != artifact_type:
+                continue
+            role_key = (state.step_number, export_role, item.artifact_id)
+            if (
+                role_key in selected_roles
+                and selected_roles[role_key] != item.artifact_type
+            ):
+                msg = "Exported content has conflicting artifact types"
+                raise StoreIntegrityError(msg)
+            selected_roles[role_key] = item.artifact_type
+            id_key = (state.step_number, item.artifact_id)
+            if id_key in selected_ids and selected_ids[id_key] != item.artifact_type:
+                msg = "Exported content has conflicting artifact types"
+                raise StoreIntegrityError(msg)
+            selected_ids[id_key] = item.artifact_type
+
+        refs = {
+            (ref.current_step_number, ref.artifact_id): ref
+            for ref in _references(snapshot, selected_ids, pipeline_run_id)
+        }
+        items = tuple(
+            (export_role, refs[(step_num, artifact_id)])
+            for step_num, export_role, artifact_id in sorted(selected_roles)
+        )
+        return StepArtifactQueryResult(
+            state=state,
+            available_roles=available,
+            items=items,
+        )
 
 
 def _step_exports(

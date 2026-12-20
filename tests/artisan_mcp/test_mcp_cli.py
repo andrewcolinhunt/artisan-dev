@@ -42,18 +42,61 @@ class TestCLI:
             [
                 "--delta-root",
                 "/tmp/example",
+                "--files-root",
+                "/tmp/files",
                 "--load-module",
                 "example.ops",
                 "--print-config",
             ],
-            env={"ARTISAN_DELTA_ROOT": None, "ARTISAN_LOAD_MODULES": None},
+            env={
+                "ARTISAN_DELTA_ROOT": None,
+                "ARTISAN_FILES_ROOT": None,
+                "ARTISAN_LOAD_MODULES": None,
+                "ARTISAN_MCP_ENABLE_SKILLS": None,
+            },
         )
 
         assert result.exit_code == 0
         assert json.loads(result.stdout) == {
             "delta_root": "/tmp/example",
+            "files_root": "/tmp/files",
             "load_modules": ["example.ops"],
+            "enable_skills": True,
         }
+
+    def test_files_root_and_enable_skills_flags_override_env(self, app) -> None:
+        result = runner.invoke(
+            app,
+            [
+                "--files-root",
+                "/tmp/flag-files",
+                "--no-enable-skills",
+                "--print-config",
+            ],
+            env={
+                "ARTISAN_DELTA_ROOT": "/tmp/env-delta",
+                "ARTISAN_FILES_ROOT": "/tmp/env-files",
+                "ARTISAN_MCP_ENABLE_SKILLS": "true",
+            },
+        )
+        assert result.exit_code == 0
+        payload = json.loads(result.stdout)
+        assert payload["delta_root"] == "/tmp/env-delta"
+        assert payload["files_root"] == "/tmp/flag-files"
+        assert payload["enable_skills"] is False
+
+    def test_non_local_files_root_rejected_by_cli(self, app) -> None:
+        result = runner.invoke(
+            app,
+            [
+                "--delta-root",
+                "/tmp/delta",
+                "--files-root",
+                "s3://bucket/files",
+                "--print-config",
+            ],
+        )
+        assert result.exit_code == 1
 
     def test_load_module_merges_with_env_without_mutating_environ(
         self, app, monkeypatch

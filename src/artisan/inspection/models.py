@@ -27,7 +27,9 @@ from artisan.registry.models import (
     OutputSpecMetadata,
 )
 from artisan.schemas.execution.command_record import CommandRecording
-from artisan.schemas.orchestration.step_lifecycle import StepStatus
+from artisan.schemas.execution.delivery_diagnostics import ExecutionResourcesObservation
+from artisan.schemas.execution.gpu import ObservedGPUHost
+from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.visualization.comparison import (
     ComparisonCoverage,
     ComparisonDiagnostic,
@@ -44,6 +46,7 @@ from artisan.visualization.outcomes import (
     AssessmentSpec,
     CountAssessment,
     CountingBasis,
+    MetricFieldSchema,
     ResolvedOutcomeSelection,
 )
 
@@ -103,6 +106,7 @@ class CapabilityBase(Response):
     artisan_version: str
     read_only: Literal[True]
     delta_root: None = None
+    files_root: None = None
     operations_count: int
     source_count: int
     error_count: int
@@ -233,6 +237,28 @@ class ArtifactSelected(ArtifactIdentity):
     """An artifact occurrence carrying only requested metadata keys."""
 
     metadata: dict[str, JsonValue]
+
+
+class StepArtifactIdentity(ArtifactIdentity):
+    """One accepted step output occurrence preserving its exact output role."""
+
+    role: str
+
+
+class StepArtifactSelected(ArtifactSelected):
+    """One accepted step output occurrence carrying its role and selected metadata."""
+
+    role: str
+
+
+class StepResultResponse(PageResponse[StepArtifactIdentity | StepArtifactSelected]):
+    """Accepted step outputs with resolved attempt identity and available roles."""
+
+    pipeline_run_id: str
+    step_name: str | None = None
+    step_number: int | None = None
+    step_run_id: str | None = None
+    available_roles: list[str]
 
 
 class RunRow(Projection):
@@ -401,10 +427,269 @@ DiagnosisResult = DiagnosisSummary | DiagnosisFailures | DiagnosisRuns | Diagnos
 class LogsResponse(Response):
     """A bounded failure-log excerpt, never a complete-log assertion."""
 
+    step_name: str | None = None
+    step_number: int | None = None
+    step_run_id: str | None = None
     lines: list[str]
     truncated: bool
     truncation_reasons: list[Literal["bytes", "lines", "files"]]
     partial_first_line: bool
+
+
+class MetricValueIdentity(Projection):
+    """One accepted metric artifact with exact unrounded JSON values."""
+
+    artifact_id: str
+    original_name: str | None = None
+    origin_step_number: int | None = None
+    values: dict[str, JsonValue]
+
+
+class MetricValueSelected(MetricValueIdentity):
+    """One accepted metric artifact with selected metadata keys."""
+
+    metadata: dict[str, JsonValue]
+
+
+class InspectMetricsHeader(Response):
+    """Resolved step attempt and metric role header shared by schema and values views."""
+
+    selection: ResolvedOutcomeSelection
+    available_roles: list[str]
+    population_status: Literal["available", "unavailable"]
+    role_validation: Literal["validated", "deferred", "unavailable"]
+    reason: str | None = None
+
+
+class InspectMetricsSchemaResponse(InspectMetricsHeader):
+    """Complete metric-key schema and metadata-key discovery for one metric role."""
+
+    view: Literal["schema"] = "schema"
+    observation_count: int | None
+    metric_fields: list[MetricFieldSchema]
+    metadata_keys_present: list[str]
+
+
+class InspectMetricsValuesResponse(
+    InspectMetricsHeader, Page[MetricValueIdentity | MetricValueSelected]
+):
+    """One page of exact unrounded metric values."""
+
+    view: Literal["values"] = "values"
+
+
+InspectMetricsResult = InspectMetricsSchemaResponse | InspectMetricsValuesResponse
+
+
+class ArtifactDetailHeader(Response):
+    """Identity and metadata summary shared across single-artifact inspection views."""
+
+    artifact_id: str
+    artifact_type: str
+    original_name: str | None = None
+    extension: str | None = None
+    origin_step_number: int | None = None
+    metadata_keys_present: list[str]
+    metadata: dict[str, JsonValue] | None = None
+    content_available_inline: bool
+
+
+class ArtifactSummaryResponse(ArtifactDetailHeader):
+    """Bounded descriptor summary for one committed artifact without raw payloads."""
+
+    view: Literal["summary"] = "summary"
+    summary: dict[str, JsonValue]
+
+
+class ArtifactJsonContentResponse(ArtifactDetailHeader):
+    """Complete inline JSON payload for a metric or execution-config artifact."""
+
+    view: Literal["content"] = "content"
+    content_kind: Literal["metric", "config"]
+    artifact_references: list[str] | None = None
+    content: dict[str, JsonValue]
+
+
+class ArtifactCsvContentResponse(ArtifactDetailHeader, Page[dict[str, JsonValue]]):
+    """Paged CSV rows with column names and dtypes for a CSV artifact."""
+
+    view: Literal["content"] = "content"
+    content_kind: Literal["csv"] = "csv"
+    columns: list[str]
+    dtypes: dict[str, str]
+    row_count: int
+
+
+InspectArtifactResult = (
+    ArtifactSummaryResponse | ArtifactJsonContentResponse | ArtifactCsvContentResponse
+)
+
+
+class ArrayDescriptorRow(Projection):
+    """Descriptor metadata for one ArrayArtifact without reading binary buffers."""
+
+    artifact_id: str
+    name: str
+    artifact_type: str
+    step: int | None
+    array_name: str | None = None
+    n_body: int | None = None
+    layout: str | None = None
+    dtype: str | None = None
+    shape: list[int] | None = None
+    value_shape: list[int] | None = None
+    axis_types: list[str] | None = None
+    units: str | None = None
+    symmetry: str | None = None
+    missing_semantics: str | None = None
+    categories: list[str] | None = None
+
+
+class InspectArraysResponse(PageResponse[ArrayDescriptorRow]):
+    """Paged ArrayArtifact descriptors across a run or selected step."""
+
+    pipeline_run_id: str
+    step_name: str | None = None
+    step_number: int | None = None
+    step_run_id: str | None = None
+
+
+class StepTimingRow(Projection):
+    """Step-level timing summary for one current or selected step attempt."""
+
+    step_number: int
+    step_name: str
+    step_run_id: str
+    status: StepStatus
+    disposition: StepDisposition | None = None
+    duration_seconds: float | None = None
+    timings: dict[str, float]
+
+
+class ExecutionPhaseStatRow(Projection):
+    """Aggregate phase statistics across fresh successful executions of a step."""
+
+    step_number: int
+    step_name: str
+    step_run_id: str
+    phase: str
+    mean: float | None = None
+    std: float | None = None
+    min: float | None = None
+    max: float | None = None
+    observed_count: int
+    total_count: int
+
+
+class ExecutionTimingRow(Projection):
+    """One outer execution's identity, cache status, duration, and hardware summary."""
+
+    step_number: int
+    step_name: str
+    step_run_id: str
+    execution_run_id: str
+    operation_name: str
+    unit_index: int | None = None
+    cache_hit: bool
+    outcome: str
+    duration_seconds: float | None = None
+    diagnostics_status: Literal["complete", "partial", "unavailable"]
+    gpu_host: ObservedGPUHost | None = None
+    execution_resources: ExecutionResourcesObservation | None = None
+
+
+class RunTimingsStepsResponse(PageResponse[StepTimingRow]):
+    """Paged step-level timings and dispositions."""
+
+    pipeline_run_id: str
+    view: Literal["steps"] = "steps"
+
+
+class RunTimingsStatsResponse(PageResponse[ExecutionPhaseStatRow]):
+    """Paged execution phase statistics."""
+
+    pipeline_run_id: str
+    view: Literal["execution_stats"] = "execution_stats"
+
+
+class RunTimingsExecutionsResponse(PageResponse[ExecutionTimingRow]):
+    """Paged outer execution membership, including succeeded and failed units."""
+
+    pipeline_run_id: str
+    view: Literal["executions"] = "executions"
+
+
+RunTimingsResult = (
+    RunTimingsStepsResponse | RunTimingsStatsResponse | RunTimingsExecutionsResponse
+)
+
+
+class InvocationDiagnosticSummary(Projection):
+    """Header summary for one observed invocation without raw tool output text."""
+
+    invocation_id: str
+    call_path: list[str]
+    operation_name: str
+    operation_version: str
+    succeeded: bool
+    cleanup: Literal["closed", "unknown"]
+    duration_seconds: float
+    timings: dict[str, float]
+    command_status: Literal["complete", "partial", "unavailable"]
+    command_count: int
+    has_tool_output: bool
+    phase: str | None = None
+    error: str | None = None
+
+
+class ExecutionDiagnosticSummaryResponse(Response):
+    """Delivery diagnostic header for one execution without raw log bodies."""
+
+    view: Literal["summary"] = "summary"
+    execution_run_id: str
+    execution_kind: Literal["scientific", "curator"]
+    operation_name: str
+    diagnostics_status: Literal["complete", "partial", "unavailable"]
+    outcome: str | None = None
+    cleanup: Literal["closed", "unknown"] | None = None
+    timestamp_start: datetime | None = None
+    duration_seconds: float | None = None
+    gpu_host: ObservedGPUHost | None = None
+    execution_resources: ExecutionResourcesObservation | None = None
+    omitted_invocations: int | None = None
+    invocations: list[InvocationDiagnosticSummary]
+    worker_log_available: bool
+
+
+class ExecutionCommandsResponse(PageResponse[InvocationCommands]):
+    """Validated command recordings for one execution, paged by invocation."""
+
+    view: Literal["commands"] = "commands"
+    execution_run_id: str
+    status: Literal["complete", "partial", "unavailable"]
+    recording: CommandRecording | None = None
+    omitted_invocations: int | None = None
+
+
+class ExecutionTextLogResponse(Response):
+    """Bounded tail excerpt of sanitized tool_output or provider worker_log."""
+
+    view: Literal["tool_output", "worker_log"]
+    execution_run_id: str
+    diagnostics_status: Literal["complete", "partial", "unavailable"]
+    invocation_id: str | None = None
+    available: bool
+    lines: list[str]
+    truncated: bool
+    truncation_reasons: list[Literal["bytes", "lines", "files"]]
+    partial_first_line: bool
+
+
+ExecutionDiagnosticsResult = (
+    ExecutionDiagnosticSummaryResponse
+    | ExecutionCommandsResponse
+    | ExecutionTextLogResponse
+)
 
 
 class AssessmentFacts(Projection):

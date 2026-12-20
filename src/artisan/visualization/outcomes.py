@@ -32,8 +32,8 @@ from artisan.schemas.orchestration.step_lifecycle import (
     StepStatus,
 )
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.storage.core.step_history import select_current_steps, select_named_step
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
+from artisan.visualization._read import select_step_attempt
 
 
 def _utf8_bound(value: str, maximum: int = 256) -> str:
@@ -78,6 +78,9 @@ SchemaVersion = Annotated[Literal[1], BeforeValidator(_version)]
 CountingBasis = Literal["unique_attempt_role_artifact"]
 CheckStatus = Literal["pass", "fail", "unassessed", "evaluation_error"]
 AssessmentStatus = Literal["pass", "fail", "incomplete", "unassessed"]
+MetricValueType = Literal[
+    "integer", "number", "boolean", "string", "null", "array", "object"
+]
 
 
 class StrictModel(BaseModel):
@@ -323,6 +326,96 @@ class OutcomeAssessment(StrictModel):
     observations: list[AssessmentObservation]
 
 
+class MetricFieldSchema(StrictModel):
+    """Discovered leaf metric path with observed JSON types and unrounded range."""
+
+    path: list[str]
+    value_types: list[MetricValueType]
+    observed_count: int = Field(strict=True, ge=0)
+    min: Numeric | None = None
+    max: Numeric | None = None
+
+
+class MetricSchema(StrictModel):
+    """Exact metric-key and metadata-key discovery over one selected step role."""
+
+    selection: ResolvedOutcomeSelection
+    available_roles: list[str]
+    population_status: Literal["available", "unavailable"]
+    role_validation: Literal["validated", "deferred", "unavailable"]
+    reason: str | None = None
+    observation_count: int | None
+    metric_fields: list[MetricFieldSchema]
+    metadata_keys_present: list[str]
+
+
+class MetricValueRecord(StrictModel):
+    """One accepted metric artifact with exact unrounded JSON values."""
+
+    artifact_id: str
+    original_name: str | None = None
+    origin_step_number: int | None = None
+    values: dict[str, JsonValue]
+    metadata: dict[str, JsonValue] | None = None
+
+
+class MetricValueSet(StrictModel):
+    """Resolved step selection and exact unrounded metric rows."""
+
+    selection: ResolvedOutcomeSelection
+    available_roles: list[str]
+    population_status: Literal["available", "unavailable"]
+    role_validation: Literal["validated", "deferred", "unavailable"]
+    reason: str | None = None
+    records: list[MetricValueRecord]
+
+
+def read_metric_schema(
+    delta_root: str,
+    pipeline_run_id: str,
+    *,
+    step_name: str | None = None,
+    step_number: int | None = None,
+    step_run_id: str | None = None,
+    role: str | None = None,
+    storage: StorageConfig | None = None,
+    files_root: str | None = None,
+) -> MetricSchema:
+    """Discover exact metric JSON paths, types, unrounded min/max, and metadata keys.
+
+    Args:
+        delta_root: Store containing Artisan's committed tables.
+        pipeline_run_id: Required pipeline run identifier.
+        step_name: Optional step name (highest current position when alone).
+        step_number: Optional current step position.
+        step_run_id: Optional exact current or historical attempt ID.
+        role: Optional metric output role. Auto-selected when the resolved step
+            emits exactly one metric role; fails fast listing ``available_roles``
+            when multiple or zero metric roles exist.
+        storage: Filesystem and storage options; local by default.
+        files_root: Managed carrier root; required for nonlocal/custom storage.
+
+    Returns:
+        ``MetricSchema`` with resolved selection, sorted ``metric_fields``, and
+        sorted ``metadata_keys_present``.
+
+    Raises:
+        OutcomeSelectionError: Selectors are invalid, ambiguous, or match no metric role.
+        ArtifactIntegrityError: Persisted metric rows are malformed or inconsistent.
+    """
+    from artisan.storage.io.retained_store import open_configured_store
+    from artisan.visualization.retained_outcomes import read_retained_metric_schema
+
+    return read_retained_metric_schema(
+        open_configured_store(delta_root, files_root=files_root, storage=storage),
+        pipeline_run_id=pipeline_run_id,
+        step_name=step_name,
+        step_number=step_number,
+        step_run_id=step_run_id,
+        role=role,
+    )
+
+
 def read_metric_observations(
     delta_root: str,
     selection: OutcomeSelection,
@@ -430,33 +523,15 @@ class _Projection(StrictModel):
 def _resolve_selection(
     states: list[StepState], selection: OutcomeSelection
 ) -> tuple[StepState, ResolvedOutcomeSelection]:
-    if selection.step_run_id is None:
-        state = select_named_step(
-            select_current_steps(states, selection.pipeline_run_id),
-            selection.step_name,
-            step_number=selection.step_number,
-        )
-    else:
-        state = next(
-            (
-                state
-                for state in states
-                if state.step_run_id == selection.step_run_id
-                and state.pipeline_run_id == selection.pipeline_run_id
-                and state.step_name == selection.step_name
-                and (
-                    selection.step_number is None
-                    or state.step_number == selection.step_number
-                )
-            ),
-            None,
-        )
-    if state is None:
-        msg = "No attempt matches the supplied run and step"
-        raise OutcomeSelectionError(msg)
-    if state.replay_of_execution_run_id is not None:
-        msg = "Diagnostic replay attempts are not assessable"
-        raise OutcomeSelectionError(msg)
+    state = select_step_attempt(
+        states,
+        pipeline_run_id=selection.pipeline_run_id,
+        step_name=selection.step_name,
+        step_number=selection.step_number,
+        step_run_id=selection.step_run_id,
+        allow_missing=False,
+    )
+    assert state is not None
     resolved = ResolvedOutcomeSelection(
         **selection.model_dump(exclude={"step_number", "step_run_id"}),
         step_number=state.step_number,
@@ -469,7 +544,181 @@ def _resolve_selection(
     return state, resolved
 
 
-def _population_state(state: StepState, role: str) -> tuple[str, str, str | None]:
+def _json_value_type(value: Any) -> MetricValueType:
+    if value is None:
+        return "null"
+    if type(value) is bool:
+        return "boolean"
+    if type(value) is int:
+        return "integer"
+    if type(value) is float:
+        return "number"
+    if type(value) is str:
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    return "object"
+
+
+def _walk_metric_object(
+    obj: dict[str, Any],
+    prefix: tuple[str, ...],
+    seen_in_artifact: dict[tuple[str, ...], Any],
+) -> None:
+    for key, val in obj.items():
+        path = (*prefix, key)
+        if isinstance(val, dict) and val:
+            _walk_metric_object(val, path, seen_in_artifact)
+        else:
+            seen_in_artifact[path] = val
+
+
+def _summarize_metric_schema_rows(
+    rows: pl.DataFrame,
+    origins: dict[str, int | None],
+) -> tuple[int, list[MetricFieldSchema], list[str]]:
+    """Aggregate exact JSON leaf paths, types, unrounded ranges, and metadata keys."""
+    counts = rows.group_by("artifact_id").len() if rows.height else None
+    if origins and (
+        counts is None
+        or set(counts["artifact_id"]) != set(origins)
+        or counts.filter(pl.col("len") != 1).height
+    ):
+        msg = "Accepted metric rows are missing or duplicated"
+        raise ArtifactIntegrityError(msg)
+
+    field_types: dict[tuple[str, ...], set[MetricValueType]] = {}
+    field_counts: dict[tuple[str, ...], int] = {}
+    field_min: dict[tuple[str, ...], int | float] = {}
+    field_max: dict[tuple[str, ...], int | float] = {}
+    metadata_keys: set[str] = set()
+    observation_count = 0
+
+    for row in rows.sort("artifact_id").iter_rows(named=True):
+        artifact = _hydrate_metric(row, origins[row["artifact_id"]])
+        observation_count += 1
+        metadata_keys.update(artifact.metadata.keys())
+        values, parsing_reason = (
+            _decode_content(artifact.content)
+            if artifact.content is not None
+            else (None, "missing_content")
+        )
+        if parsing_reason is not None or values is None:
+            msg = f"Persisted metric JSON is invalid ({parsing_reason})"
+            raise ArtifactIntegrityError(msg)
+        leaves: dict[tuple[str, ...], Any] = {}
+        _walk_metric_object(values, (), leaves)
+        for path, val in leaves.items():
+            field_types.setdefault(path, set()).add(_json_value_type(val))
+            field_counts[path] = field_counts.get(path, 0) + 1
+            if type(val) in {int, float} and (
+                not isinstance(val, float) or math.isfinite(val)
+            ):
+                if path not in field_min or val < field_min[path]:
+                    field_min[path] = val
+                if path not in field_max or val > field_max[path]:
+                    field_max[path] = val
+
+    fields = [
+        MetricFieldSchema(
+            path=list(path),
+            value_types=sorted(field_types[path]),
+            observed_count=field_counts[path],
+            min=field_min.get(path),
+            max=field_max.get(path),
+        )
+        for path in sorted(field_types)
+    ]
+    return observation_count, fields, sorted(metadata_keys)
+
+
+def _extract_selected_paths(
+    values: dict[str, Any], metric_paths: list[list[str]]
+) -> dict[str, Any]:
+    """Build a nested dict containing only the requested literal object paths."""
+    projected: dict[str, Any] = {}
+    for path in metric_paths:
+        cursor: Any = values
+        found = True
+        for key in path:
+            if not isinstance(cursor, dict) or key not in cursor:
+                found = False
+                break
+            cursor = cursor[key]
+        if not found:
+            continue
+        target = projected
+        for key in path[:-1]:
+            nested = target.get(key)
+            if not isinstance(nested, dict):
+                nested = {}
+                target[key] = nested
+            target = nested
+        target[path[-1]] = cursor
+    return projected
+
+
+def _value_records_from_rows(
+    rows: pl.DataFrame,
+    origins: dict[str, int | None],
+    *,
+    metric_paths: list[list[str]] | None = None,
+    metadata_keys: list[str] | None = None,
+) -> list[MetricValueRecord]:
+    """Hydrate verified metric rows into exact unrounded JSON value records."""
+    counts = rows.group_by("artifact_id").len() if rows.height else None
+    if origins and (
+        counts is None
+        or set(counts["artifact_id"]) != set(origins)
+        or counts.filter(pl.col("len") != 1).height
+    ):
+        msg = "Accepted metric rows are missing or duplicated"
+        raise ArtifactIntegrityError(msg)
+
+    selected_meta = sorted(set(metadata_keys or []))
+    records: list[MetricValueRecord] = []
+    for row in rows.sort("artifact_id").iter_rows(named=True):
+        artifact = _hydrate_metric(row, origins[row["artifact_id"]])
+        values, parsing_reason = (
+            _decode_content(artifact.content)
+            if artifact.content is not None
+            else (None, "missing_content")
+        )
+        if parsing_reason is not None or values is None:
+            msg = f"Persisted metric JSON is invalid ({parsing_reason})"
+            raise ArtifactIntegrityError(msg)
+        projected = (
+            _extract_selected_paths(values, metric_paths)
+            if metric_paths is not None
+            else values
+        )
+        metadata: dict[str, JsonValue] | None = None
+        if selected_meta:
+            metadata = {
+                key: artifact.metadata[key]
+                for key in selected_meta
+                if key in artifact.metadata
+            }
+        assert artifact.artifact_id is not None
+        records.append(
+            MetricValueRecord(
+                artifact_id=artifact.artifact_id,
+                original_name=artifact.original_name,
+                origin_step_number=artifact.origin_step_number,
+                values=projected,
+                metadata=metadata,
+            )
+        )
+    return records
+
+
+def _population_state(
+    state: StepState, role: str
+) -> tuple[
+    Literal["available", "unavailable"],
+    Literal["validated", "deferred", "unavailable"],
+    str | None,
+]:
     if state.status in {StepStatus.PENDING, StepStatus.RUNNING}:
         return "unavailable", "deferred", "execution_incomplete"
     if state.status not in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:

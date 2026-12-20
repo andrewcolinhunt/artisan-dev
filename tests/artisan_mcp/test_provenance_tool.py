@@ -103,20 +103,23 @@ class TestLineageResource:
     ) -> None:
         from artisan.visualization.graph import macro
 
-        seen: list[str] = []
+        seen: list[tuple[str, str | None]] = []
 
-        def build_graph(_root: str, *, pipeline_run_id: str) -> SimpleNamespace:
-            seen.append(pipeline_run_id)
+        def build_graph(
+            _root: str, *, pipeline_run_id: str, files_root: str | None = None
+        ) -> SimpleNamespace:
+            seen.append((pipeline_run_id, files_root))
             return SimpleNamespace(source="digraph pipeline {}")
 
         monkeypatch.setattr(macro, "build_macro_graph", build_graph)
 
         content = read_resource(
-            make_app(delta_root=tmp_path), "artisan://lineage/run/requested-run"
+            make_app(delta_root=tmp_path, files_root=tmp_path / "custom-files"),
+            "artisan://lineage/run/requested-run",
         )
 
         assert "digraph pipeline" in content.text
-        assert seen == ["requested-run"]
+        assert seen == [("requested-run", str(tmp_path / "custom-files"))]
 
     def test_oversized_graph_returns_bounded_dot(
         self, make_app, read_resource, monkeypatch, tmp_path
@@ -126,7 +129,9 @@ class TestLineageResource:
         monkeypatch.setattr(
             macro,
             "build_macro_graph",
-            lambda _root, *, pipeline_run_id: SimpleNamespace(source="x" * 100_000),
+            lambda _root, *, pipeline_run_id, files_root=None: SimpleNamespace(
+                source="x" * 100_000
+            ),
         )
 
         content = read_resource(
