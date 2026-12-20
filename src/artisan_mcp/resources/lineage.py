@@ -7,7 +7,7 @@ import asyncio
 from fastmcp import Context, FastMCP
 
 from artisan.inspection._evidence import MAX_PAYLOAD_BYTES
-from artisan_mcp._boundary import capture, require_delta_root
+from artisan_mcp._boundary import capture, require_store_roots
 
 _OVERSIZED_GRAPH = """digraph pipeline {
   label="Macro lineage omitted: response exceeds the byte budget. Discover run artifacts, then inspect selected provenance walks; those are not macro graph pagination. Use Python for the complete macro graph.";
@@ -31,8 +31,10 @@ def register(mcp: FastMCP) -> None:
         def payload() -> str:
             from artisan.visualization.graph.macro import build_macro_graph
 
-            root = require_delta_root(ctx.lifespan_context)
-            source = build_macro_graph(root, pipeline_run_id=pipeline_run_id).source
+            root, files_root = require_store_roots(ctx.lifespan_context)
+            source = build_macro_graph(
+                root, pipeline_run_id=pipeline_run_id, files_root=files_root
+            ).source
             return (
                 source
                 if len(source.encode("utf-8")) <= MAX_PAYLOAD_BYTES
