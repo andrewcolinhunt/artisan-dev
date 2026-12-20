@@ -6,12 +6,18 @@ from fsspec import AbstractFileSystem
 from fsspec.utils import get_protocol
 
 from artisan.schemas.artifact.external import validate_persistable_uri
+from artisan.storage.io.abandon import AbandonStepResult, abandon_unfinished_step
 from artisan.storage.io.repair_report import RepairReport
 from artisan.storage.io.retained_recovery import apply_retained_repair
 from artisan.storage.io.retained_repair import inspect_retained_store
 from artisan.storage.io.retained_store import open_configured_store
 
-__all__ = ["RepairReport", "repair_store"]
+__all__ = [
+    "AbandonStepResult",
+    "RepairReport",
+    "abandon_unfinished_step",
+    "repair_store",
+]
 
 
 def repair_store(
