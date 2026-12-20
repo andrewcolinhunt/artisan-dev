@@ -1067,3 +1067,22 @@ def test_pixi_toml_with_root_pyproject_retains_root_pyproject_in_source_files(
     assert (dest / "pixi.lock").is_file()
     assert (dest / "pyproject.toml").is_file()
     assert (dest / "src/toolpkg/__init__.py").is_file()
+
+
+@pytest.mark.parametrize("bad_dep", ["../sibling", "/abs/path/pkg"])
+def test_escaping_locked_local_dependency_error_suggests_remedies(
+    source: Path, bad_dep: str
+) -> None:
+    lock = json.loads((source / "pixi.lock").read_text())
+    lock["environments"]["default"]["packages"]["linux-64"] = [{"pypi": bad_dep}]
+    lock["packages"] = [{"pypi": bad_dep, "name": "external-pkg"}]
+    (source / "pixi.lock").write_text(json.dumps(lock))
+    with pytest.raises(ValueError) as raised:
+        read_environment_inputs(
+            Environment.from_pixi(source / "pixi.toml"), platform="linux-64"
+        )
+    message = str(raised.value)
+    assert "canonical relative paths" in message
+    assert "extra_packages" in message
+    assert ".whl" in message
+    assert "Git URL" in message
