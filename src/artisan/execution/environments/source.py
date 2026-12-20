@@ -142,7 +142,10 @@ def relative_path(value: str, *, allow_root: bool = False) -> str:
         or any(character in value for character in "*?[]")
         or str(path) != value
     ):
-        msg = "Environment inputs must use exact canonical relative paths inside their root"
+        msg = (
+            f"Environment input {value!r} must use exact canonical relative paths "
+            "inside the manifest root"
+        )
         raise ValueError(msg)
     return value
 
@@ -532,7 +535,17 @@ def _locked_local_inputs(
         is_selected = path in selected
         if path.startswith("./"):
             path = path[2:] or "."
-        path = relative_path(path, allow_root=True)
+        try:
+            path = relative_path(path, allow_root=True)
+        except ValueError as error:
+            msg = (
+                f"Locked local dependency {path!r} must use exact canonical relative "
+                "paths inside the manifest root; use "
+                "Environment.from_pixi(..., extra_packages=[...]) for pure-Python "
+                "overlays, or pin a Git URL, PEP 503 wheel index, or in-root .whl "
+                "for standalone environments"
+            )
+            raise ValueError(msg) from error
         if path.endswith(".whl"):
             if PurePosixPath(path).name == ".whl":
                 msg = "Environment inputs must name an ordinary wheel file"

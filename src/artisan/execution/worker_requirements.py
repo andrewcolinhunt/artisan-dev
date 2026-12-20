@@ -162,7 +162,12 @@ def collect_definition_packages(
             and resolved in _owned_paths(candidate, selection_paths, distribution_paths)
         }
         if len(matches) != 1:
-            msg = f"Worker module {name!r} has no unique qualified distribution owner"
+            msg = (
+                f"Worker module {name!r} has no unique qualified distribution owner; "
+                "install the package into the active environment or declare it via "
+                "Environment.from_pixi(..., extra_packages=[...]); bare PYTHONPATH "
+                "without a declared package owner is unsupported"
+            )
             raise ValueError(msg)
         packages.update(matches)
     return tuple(sorted(packages))
