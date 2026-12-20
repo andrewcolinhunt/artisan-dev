@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import math
 import os
@@ -12,7 +13,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import CancelledError, Future, TimeoutError
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from pathlib import Path
 from typing import Any, Literal, Protocol
 from uuid import uuid4
@@ -21,6 +22,7 @@ from pydantic import ValidationError
 
 from artisan.errors import StoreIntegrityError
 from artisan.execution.exceptions import AssignmentInfrastructureError
+from artisan.execution.recording.progress_diagnostics import parse_progress_bytes
 from artisan.modal import transport
 from artisan.modal._polling import (
     POLL_INITIAL_BACKOFF_SECONDS,
@@ -48,6 +50,8 @@ from artisan.orchestration.runner_api import (
 )
 from artisan.schemas.execution.admission import AdmissionRecord
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
+from artisan.schemas.execution.dispatch_receipt import DispatchEvent
+from artisan.schemas.execution.progress import UnitProgress
 from artisan.schemas.execution.retained_result import StagedResultManifest
 from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
 from artisan.utils.hashing import (
@@ -66,6 +70,8 @@ _DOWNLOAD_BACKOFF_SECONDS = 0.1
 _POLL_RETRY_BUDGET_SECONDS = POLL_RETRY_BUDGET_SECONDS
 _POLL_INITIAL_BACKOFF_SECONDS = POLL_INITIAL_BACKOFF_SECONDS
 _POLL_MAX_BACKOFF_SECONDS = POLL_MAX_BACKOFF_SECONDS
+_PROGRESS_POLL_INTERVAL_SECONDS = 15.0
+_PROGRESS_OBSERVER_JOIN_SECONDS = 1.0
 _CALL_ID_PATTERN = re.compile(r"^fc-[A-Za-z0-9]+$")
 _TASK_ID_PATTERN = re.compile(r"^ta-[A-Za-z0-9]+$")
 
@@ -141,7 +147,7 @@ def _list_remote_files(volume: Any, remote_dir: str, temp_dir: Path) -> set[str]
 
 
 def _clear_transfer_volume(volume: Any) -> None:
-    for path in ("/inputs", "/outputs", "/callbacks"):
+    for path in ("/inputs", "/outputs", "/callbacks", "/progress"):
         try:
             volume.remove_file(path, recursive=True)
         except FileNotFoundError:
@@ -172,6 +178,7 @@ class ModalUnitOwner:
         self._diagnostic_write_error: str | None = None
         self._future: Future[SealedDelivery] = Future()
         self._diagnostics: DeliveryDiagnostics | None = None
+        self._latest_progress: UnitProgress | None = None
         self._status: Literal[
             "queued", "running", "downloading", "finished", "skipped"
         ] = "queued"
@@ -191,6 +198,15 @@ class ModalUnitOwner:
     def delivery_diagnostics(self) -> DeliveryDiagnostics | None:
         with self._lock:
             return self._diagnostics
+
+    def latest_progress(self) -> UnitProgress | None:
+        """Return the most recent bounded Layer B progress snapshot, if any."""
+        with self._lock:
+            return self._latest_progress
+
+    def _set_progress(self, progress: UnitProgress) -> None:
+        with self._lock:
+            self._latest_progress = progress
 
     def ownership_state(self) -> OwnershipState:
         return self._group.ownership_state()
@@ -229,6 +245,12 @@ class ModalUnitOwner:
         ):
             with self._lock:
                 self._call_id = call_id
+            self._group._emit_dispatch_event(
+                self._index,
+                last_observed_phase="submit",
+                ownership_state="pending",
+                ended=False,
+            )
 
     def _set_task_id(self, task_id: str | None) -> None:
         if (
@@ -310,6 +332,8 @@ class ModalGroupOwner:
         function: ModalFunction,
         *,
         volume_factory: Callable[[], AbstractContextManager[Any]] | None = None,
+        app_name: str | None = None,
+        environment_name: str | None = None,
     ) -> None:
         if not assignments:
             msg = "Modal group must contain at least one assignment"
@@ -318,6 +342,14 @@ class ModalGroupOwner:
         self._software = software
         self._dispatch = dispatch
         self._function = function
+        self._app_name = app_name
+        self._environment_name = environment_name
+        raw_callees = getattr(software, "remote_callees", ())
+        self._callback_apps: dict[str, str] = (
+            {item.contract.key: item.app_name for item in raw_callees}
+            if isinstance(raw_callees, (tuple, list))
+            else {}
+        )
         self._sensitive_values = sensitive_values(dispatch)
         self._volume_factory = volume_factory or _default_volume_factory
         self._lock = threading.RLock()
@@ -819,17 +851,29 @@ class ModalGroupOwner:
                 self._start_sdk_cancel(unit, call, terminate_containers=force_cancel)
 
             unit._observe("receive")
-            received = _poll_call_result(
-                call,
-                stop_event=unit._stop_event,
-                deadline_fn=self._current_close_deadline,
-                observe=lambda retry_error: unit._observe(
-                    "receive_retry", error=retry_error
-                ),
-                budget_seconds=_POLL_RETRY_BUDGET_SECONDS,
-                initial_backoff_seconds=_POLL_INITIAL_BACKOFF_SECONDS,
-                max_backoff_seconds=_POLL_MAX_BACKOFF_SECONDS,
+            unit_done = threading.Event()
+            progress_observer = threading.Thread(
+                target=self._observe_unit_progress,
+                args=(index, unit, admitted, volume, unit_done),
+                name="artisan-modal-progress-observer",
+                daemon=True,
             )
+            progress_observer.start()
+            try:
+                received = _poll_call_result(
+                    call,
+                    stop_event=unit._stop_event,
+                    deadline_fn=self._current_close_deadline,
+                    observe=lambda retry_error: unit._observe(
+                        "receive_retry", error=retry_error
+                    ),
+                    budget_seconds=_POLL_RETRY_BUDGET_SECONDS,
+                    initial_backoff_seconds=_POLL_INITIAL_BACKOFF_SECONDS,
+                    max_backoff_seconds=_POLL_MAX_BACKOFF_SECONDS,
+                )
+            finally:
+                unit_done.set()
+                progress_observer.join(timeout=_PROGRESS_OBSERVER_JOIN_SECONDS)
 
             unit._observe("decode")
             if not isinstance(received, bytes):
@@ -867,6 +911,12 @@ class ModalGroupOwner:
                         )
             if force_call is not None:
                 self._start_sdk_cancel(unit, force_call, terminate_containers=True)
+            self._emit_dispatch_event(
+                index,
+                last_observed_phase="failed",
+                ownership_state="unknown" if submitted else "closed",
+                ended=True,
+            )
             return False, submitted
 
         return self._settle_unit_outcome(index, unit, admitted, outcome, volume), True
@@ -905,6 +955,12 @@ class ModalGroupOwner:
                     unit._cancel_status = CancellationStatus.CONFIRMED
                     if not unit._future.done():
                         unit._future.set_exception(CancelledError())
+                    self._emit_dispatch_event(
+                        index,
+                        last_observed_phase="cancel_returned",
+                        ownership_state="closed",
+                        ended=True,
+                    )
                     return not self._group_stopped
                 else:
                     unit._call = None
@@ -919,9 +975,21 @@ class ModalGroupOwner:
                                 )
                             )
                         )
+                    self._emit_dispatch_event(
+                        index,
+                        last_observed_phase="failed",
+                        ownership_state="closed",
+                        ended=True,
+                    )
                     return False
             if force_call is not None:
                 self._start_sdk_cancel(unit, force_call, terminate_containers=True)
+            self._emit_dispatch_event(
+                index,
+                last_observed_phase="failed",
+                ownership_state="unknown",
+                ended=True,
+            )
             return False
 
         try:
@@ -970,6 +1038,12 @@ class ModalGroupOwner:
                     unit._future.set_result(local_receipt)
                 stopped = self._group_stopped
             unit._observe("complete")
+            self._emit_dispatch_event(
+                index,
+                last_observed_phase="complete",
+                ownership_state="closed",
+                ended=True,
+            )
             return not stopped
 
         try:
@@ -1001,9 +1075,85 @@ class ModalGroupOwner:
             )
         if reply.kind == "science":
             unit._observe("complete")
+            self._emit_dispatch_event(
+                index,
+                last_observed_phase="complete",
+                ownership_state="closed",
+                ended=True,
+            )
             return not stopped
         unit._observe("failed", error=failure)
+        self._emit_dispatch_event(
+            index,
+            last_observed_phase="failed",
+            ownership_state="unknown" if reply.kind == "ownership" else "closed",
+            ended=True,
+        )
         return False
+
+    def _emit_dispatch_event(
+        self,
+        index: int,
+        *,
+        last_observed_phase: str | None = None,
+        ownership_state: Literal["pending", "closed", "unknown"] | None = None,
+        ended: bool = False,
+    ) -> None:
+        callback = self._dispatch.on_dispatch_event
+        if callback is None:
+            return
+        admitted = self._assignments[index]
+        unit = self._units[index]
+        with unit._lock:
+            call_id = unit._call_id
+            task_id = unit._task_id
+        event = DispatchEvent(
+            attempt=admitted.attempt,
+            provider="modal",
+            remote_handle_id=call_id,
+            task_id=task_id,
+            app_name=self._app_name,
+            environment_name=self._environment_name,
+            callback_apps=dict(self._callback_apps),
+            last_observed_phase=last_observed_phase,
+            ownership_state=ownership_state,
+            ended=ended,
+        )
+        with suppress(Exception):
+            callback(event)
+
+    def _observe_unit_progress(
+        self,
+        index: int,
+        unit: ModalUnitOwner,
+        admitted: AdmittedAssignment,
+        volume: Any,
+        stop_event: threading.Event,
+    ) -> None:
+        remote_path = f"/progress/unit-{index}.json"
+        last_raw: bytes | None = None
+        while not stop_event.wait(_PROGRESS_POLL_INTERVAL_SECONDS):
+            try:
+                buf = io.BytesIO()
+                volume.read_file_into_fileobj(remote_path, buf)
+                raw = buf.getvalue()
+                if not raw or raw == last_raw:
+                    continue
+                last_raw = raw
+                snapshot = parse_progress_bytes(
+                    raw, sensitive_values=self._sensitive_values
+                )
+                if snapshot is None:
+                    continue
+                unit._set_progress(snapshot)
+                sink = self._dispatch.on_unit_progress
+                if sink is not None and isinstance(admitted, AdmittedAssignment):
+                    with suppress(Exception):
+                        sink(admitted.attempt, snapshot)
+            except FileNotFoundError:
+                continue
+            except Exception:
+                continue
 
     def _download_and_publish(
         self, volume: Any, unit_index: int, receipt: SealedDelivery
