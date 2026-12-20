@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.enums import CachePolicy, FailurePolicy, TablePath
@@ -144,6 +152,15 @@ class InspectedRuns(_Record):
     failed_sources: tuple[InspectedFailedResult, ...]
     redactions: tuple[InspectedRedaction, ...]
     ownership_resolutions: tuple[InspectedOwnershipResolution, ...] = ()
+
+    @model_serializer(mode="wrap")
+    def _serialize_runs(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # Omit empty ownership_resolutions so manifests without abandoned steps
+        # stay byte-identical to pre-existing schema_version=1 exports.
+        data = dict(handler(self))
+        if not self.ownership_resolutions:
+            data.pop("ownership_resolutions", None)
+        return data
 
     @model_validator(mode="after")
     def _inventory(self) -> InspectedRuns:

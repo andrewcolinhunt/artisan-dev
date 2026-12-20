@@ -472,3 +472,11 @@ def test_publication_store_membership_and_batch_traversal_parity(
     assert pub_store.provenance.trace_descendants_df(all_ids, include_self=True).equals(
         live_store.provenance.trace_descendants_df(all_ids, include_self=True)
     )
+
+    # Manifests with zero ownership resolutions omit the optional key so
+    # pre-existing schema_version=1 publication archives verify unchanged.
+    manifest_json = json.loads((publication.directory / "inspection.json").read_bytes())
+    assert manifest_json["runs"] is not None
+    assert "ownership_resolutions" not in manifest_json["runs"]
+    assert publication.metadata().runs is not None
+    assert publication.metadata().runs.ownership_resolutions == ()
