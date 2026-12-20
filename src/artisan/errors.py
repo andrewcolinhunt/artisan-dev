@@ -201,6 +201,7 @@ class ErrorCode:
     OUTPUT_DELIVERY_FAILED = "output_delivery_failed"
 
     ARTIFACT_VALIDATION_FAILED = "artifact_validation_failed"
+    LINEAGE_AMBIGUOUS = "lineage_ambiguous"
     LINEAGE_INCOMPLETE = "lineage_incomplete"
     LINEAGE_INTEGRITY_FAILED = "lineage_integrity_failed"
     PASSTHROUGH_VALIDATION_FAILED = "passthrough_validation_failed"
@@ -350,6 +351,27 @@ class PersistenceIntegrityError(ArtisanError):
             message=message,
             error_type="io",
             recovery_hint="REPORT_TO_USER",
+        )
+
+
+class LineageAmbiguityError(ArtisanError):
+    """Raised when a scalar lineage lookup resolves to multiple conflicting artifacts."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        field: str | None = None,
+        hint: str | None = None,
+    ) -> None:
+        """Identify ambiguous multi-target lineage matches."""
+        super().__init__(
+            code=ErrorCode.LINEAGE_AMBIGUOUS,
+            message=message,
+            error_type="validation",
+            field=field,
+            hint=hint,
+            recovery_hint="CHECK_INPUT",
         )
 
 

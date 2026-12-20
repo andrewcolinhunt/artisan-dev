@@ -427,3 +427,48 @@ def test_captured_readonly_descriptor_can_transfer_to_its_caller(
     finally:
         raw.close()
     assert raw.closed
+
+
+def test_publication_store_membership_and_batch_traversal_parity(
+    tmp_path: Path,
+) -> None:
+    from artisan.storage.core.curator_membership import ACCEPTED_MEMBERSHIP_SCHEMA
+
+    case = retained_case(tmp_path / "original", kind="file")
+    committer = create_retained_store(
+        str(tmp_path / "store"),
+        str(tmp_path / "files"),
+        fs=StorageConfig().filesystem(),
+    )
+    results, admitted, receipts = prepare_scientific(committer, case)
+    committer.accept(receipts[0])
+    results.publish_step_result(admitted.step_run_id)
+
+    live_store = ArtifactStore(committer.delta_root, files_root=committer.files_root)
+    publication = export_publication(live_store, tmp_path / "bundle", redact=())
+    pub_store = publication.open_store()
+
+    live_mem = live_store.provenance.load_accepted_membership_df()
+    pub_mem = pub_store.provenance.load_accepted_membership_df()
+    assert dict(pub_mem.schema) == ACCEPTED_MEMBERSHIP_SCHEMA
+    assert pub_mem.equals(live_mem)
+
+    run_id = live_mem["pipeline_run_id"][0]
+    assert pub_store.provenance.load_accepted_artifact_ids_by_step(
+        "csv", pipeline_run_id=run_id
+    ) == live_store.provenance.load_accepted_artifact_ids_by_step(
+        "csv", pipeline_run_id=run_id
+    )
+    assert pub_store.provenance.load_accepted_membership_df(
+        pipeline_run_id="other"
+    ).is_empty()
+
+    all_ids = sorted(
+        {_id(a) for a in [*case.boundary.values(), *case.artifacts.values()]}
+    )
+    assert pub_store.provenance.trace_ancestors_df(all_ids, include_self=True).equals(
+        live_store.provenance.trace_ancestors_df(all_ids, include_self=True)
+    )
+    assert pub_store.provenance.trace_descendants_df(all_ids, include_self=True).equals(
+        live_store.provenance.trace_descendants_df(all_ids, include_self=True)
+    )

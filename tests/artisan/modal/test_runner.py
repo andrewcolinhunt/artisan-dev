@@ -825,3 +825,132 @@ def test_callback_app_names_rejects_unknown_in_process_and_colliding_apps(
     assert isinstance(resolved, ModalSoftware)
     assert resolved.remote_callees[0].app_name == "apd-shared-tool"
     assert resolved.remote_callees[0].environment_name == "science-env"
+    assert resolved.remote_callees[0].max_containers is None
+
+
+def test_modal_runner_validates_callback_max_containers_without_inheriting_parent_cap(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    image, worker, tool = prepared
+    worker_image = _worker_only_image(image)
+    publish_image(worker_image, cache_root=tmp_path)
+    publish_image(image, cache_root=tmp_path)
+    monkeypatch.setattr(ModalRunner, "_providers", lambda _self: (ModalRunner,))
+    monkeypatch.setattr(
+        runner,
+        "controller_compatibility",
+        lambda *_args: worker_image.startup.worker.compatibility,
+    )
+    monkeypatch.setattr(
+        runner,
+        "callee_controller_compatibility",
+        lambda *_args: image.startup.worker.compatibility,
+    )
+    monkeypatch.setattr(
+        ModalRunner, "_check_deployment", lambda _self, _app, exp: ("match", exp)
+    )
+    monkeypatch.setattr(
+        "artisan.execution.worker_bootstrap.verify_runtime_compatibility", Mock()
+    )
+
+    with pytest.raises(TypeError, match="callback_max_containers"):
+        ModalRunner(
+            worker,
+            "sample",
+            cache_root=tmp_path,
+            callback_max_containers=["echo"],  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="non-empty strings"):
+        ModalRunner(
+            worker,
+            "sample",
+            cache_root=tmp_path,
+            callback_max_containers={"": 2},
+        )
+    for bad_cap in (0, -1, True, False, "2"):
+        with pytest.raises(ValueError, match="callback_max_containers"):
+            ModalRunner(
+                worker,
+                "sample",
+                cache_root=tmp_path,
+                callback_max_containers={"echo": bad_cap},  # type: ignore[dict-item]
+            )
+
+    resources = RunnerResources(cpus=1, memory_gb=1, gpus=0, time_limit="00:01:00")
+    foreign_plan = compile_definition(
+        StreamingEcho, called_operations={"echo": CalledOperation(StreamingEcho)}
+    )
+    foreign_plan = replace(
+        foreign_plan,
+        called_operations=(
+            replace(foreign_plan.called_operations[0], environment=tool),
+        ),
+    )
+
+    # Unknown callback key fails fast on resolve and prepare.
+    bad_unknown = ModalRunner(
+        worker,
+        "sample",
+        cache_root=tmp_path,
+        callback_max_containers={"typo": 4},
+    )
+    with pytest.raises(ValueError, match="do not match any isolated"):
+        bad_unknown.resolve(foreign_plan, resources)
+
+    # Key targeting an in-process callee fails fast.
+    in_proc_plan = compile_definition(
+        DataTransformer, called_operations={"local": CalledOperation(DataGenerator)}
+    )
+    bad_in_proc = ModalRunner(
+        worker,
+        "sample",
+        cache_root=tmp_path,
+        callback_max_containers={"local": 4},
+    )
+    with pytest.raises(ValueError, match="in-process"):
+        bad_in_proc.resolve(in_proc_plan, resources)
+
+    # Parent max_containers is NOT inherited by omitted isolated callbacks.
+    parent_only_cap = ModalRunner(
+        worker,
+        "sample",
+        cache_root=tmp_path,
+        max_containers=24,
+    )
+    resolved_uninherited = parent_only_cap.resolve(foreign_plan, resources)
+    assert isinstance(resolved_uninherited, ModalSoftware)
+    assert resolved_uninherited.remote_callees[0].max_containers is None
+
+    # Explicit int caps CallbackWorker; explicit None leaves it uncapped; digest invariant.
+    explicit_int = ModalRunner(
+        worker,
+        "sample",
+        cache_root=tmp_path,
+        max_containers=24,
+        callback_max_containers={"echo": 8},
+    )
+    assert explicit_int.callback_max_containers == {"echo": 8}
+    with pytest.raises(TypeError):
+        explicit_int.callback_max_containers["other"] = 2  # type: ignore[index]
+    resolved_int = explicit_int.resolve(foreign_plan, resources)
+    assert isinstance(resolved_int, ModalSoftware)
+    assert resolved_int.remote_callees[0].max_containers == 8
+
+    explicit_none = ModalRunner(
+        worker,
+        "sample",
+        cache_root=tmp_path,
+        max_containers=24,
+        callback_max_containers={"echo": None},
+    )
+    resolved_none = explicit_none.resolve(foreign_plan, resources)
+    assert isinstance(resolved_none, ModalSoftware)
+    assert resolved_none.remote_callees[0].max_containers is None
+
+    assert (
+        resolved_uninherited.software_digest
+        == resolved_int.software_digest
+        == resolved_none.software_digest
+    )

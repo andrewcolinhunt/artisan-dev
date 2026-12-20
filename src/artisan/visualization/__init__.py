@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+from artisan.errors import LineageAmbiguityError
+from artisan.provenance.projection import (
+    AncestorSpec,
+    AnchorSpec,
+    DescendantSpec,
+    LineageHopSpec,
+    project_lineage,
+)
 from artisan.visualization.comparison import (
     ComparisonCoverage,
     ComparisonDiagnostic,
@@ -61,6 +69,8 @@ from artisan.visualization.outcomes import (
 from artisan.visualization.timing import PipelineTimings
 
 __all__ = [
+    "AncestorSpec",
+    "AnchorSpec",
     "AssessmentCheck",
     "AssessmentCheckResult",
     "AssessmentCheckSummary",
@@ -75,8 +85,11 @@ __all__ = [
     "ComparisonSide",
     "ComparisonSpec",
     "CountAssessment",
+    "DescendantSpec",
     "ExplicitPair",
     "ExplicitPairsMatch",
+    "LineageAmbiguityError",
+    "LineageHopSpec",
     "MetadataKeyMatch",
     "MetricEvidenceRef",
     "MetricFieldSchema",
@@ -105,6 +118,7 @@ __all__ = [
     "inspect_pipeline",
     "inspect_step",
     "inspect_worker_log",
+    "project_lineage",
     "read_metric_observations",
     "read_metric_schema",
     "render_macro_graph",
