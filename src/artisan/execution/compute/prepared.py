@@ -208,36 +208,33 @@ class CallbackCommandEnvironment:
 
     def wrap_command(self, command: list[str], cwd: str | None = None) -> list[str]:
         wrapped = self.environment.wrap_command(command, cwd)
-        # If the inner environment uses `pixi run ... /usr/bin/env -u ARTISAN_CALLBACK_*`,
-        # append the callback env overrides right after the unset flags.
+        # If the inner environment uses `pixi run ... /usr/bin/env -u ...`,
+        # drop unsets for overridden keys and insert overrides AFTER all
+        # remaining `-u <KEY>` options (GNU env requires options before NAME=VALUE).
         if (
             isinstance(self.environment, PreparedCommandEnvironment)
             and self.environment._activation_env is None
         ):
             system_env = str(self.environment.system_env)
             if system_env in wrapped:
-                idx = wrapped.index(system_env) + 1
+                start = wrapped.index(system_env) + 1
                 override_keys = set(self.callback_env)
-                stripped = [
-                    item
-                    for i, item in enumerate(wrapped)
-                    if not (
-                        i >= idx
-                        and (
-                            item in override_keys
-                            or (
-                                item == "-u"
-                                and i + 1 < len(wrapped)
-                                and wrapped[i + 1] in override_keys
-                            )
-                        )
-                    )
-                ]
-                insert_at = stripped.index(system_env) + 1
+                remaining_unsets: list[str] = []
+                cursor = start
+                while cursor + 1 < len(wrapped) and wrapped[cursor] == "-u":
+                    key = wrapped[cursor + 1]
+                    if key not in override_keys:
+                        remaining_unsets.extend(["-u", key])
+                    cursor += 2
                 injections = [
                     f"{key}={value}" for key, value in self.callback_env.items()
                 ]
-                return [*stripped[:insert_at], *injections, *stripped[insert_at:]]
+                return [
+                    *wrapped[:start],
+                    *remaining_unsets,
+                    *injections,
+                    *wrapped[cursor:],
+                ]
         return wrapped
 
     def prepare_container_argv(

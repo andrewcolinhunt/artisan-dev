@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from fsspec.implementations.local import LocalFileSystem
 
-from artisan.execution.compute.prepared import freeze_runtime_injections
+from artisan.execution.callback_client import CALLBACK_ENV
+from artisan.execution.compute.prepared import (
+    CallbackCommandEnvironment,
+    PreparedCommandEnvironment,
+    freeze_runtime_injections,
+)
 from artisan.execution.environments.observed_worker import observe_current_worker
 from artisan.execution.progress import (
     MAX_PROGRESS_BYTES,
@@ -27,6 +35,10 @@ from artisan.execution.recording.progress_diagnostics import (
     write_unit_progress,
 )
 from artisan.orchestration._run_display import StepProgress
+from artisan.schemas.execution.prepared_environment import (
+    EnvironmentSource,
+    PreparedNativeEnvironment,
+)
 from artisan.schemas.execution.progress import UnitProgress
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 
@@ -300,3 +312,105 @@ def test_step_progress_row_appends_active_unit_heartbeat() -> None:
     row_done = progress.row()
     assert "1 / 1 units finished" in row_done.detail
     assert "beam_checkpoint_40" not in row_done.detail
+
+
+def _fallback_command_environment(
+    tmp_path: Path,
+) -> tuple[PreparedCommandEnvironment, Path]:
+    """Build a fallback PreparedCommandEnvironment (no static activation cache)."""
+    workspace = tmp_path / "env-ws"
+    prefix = workspace / ".pixi" / "envs" / "default"
+    bin_dir = prefix / "bin"
+    bin_dir.mkdir(parents=True)
+    probe = bin_dir / "probe"
+    probe.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        'print(json.dumps({"argv": sys.argv[1:], "env": dict(os.environ)}))\n'
+    )
+    probe.chmod(0o755)
+    target = PreparedNativeEnvironment(
+        source=EnvironmentSource(
+            manifest_name="pixi.toml",
+            name="default",
+            selected_manifest_sha256="a" * 64,
+            selected_lock_sha256="b" * 64,
+        ),
+        platform="linux-64",
+        workspace=workspace,
+        prefix=prefix,
+    )
+    system_env = Path(shutil.which("env") or "/usr/bin/env")
+    command_env = PreparedCommandEnvironment(
+        target,
+        tmp_path / "pixi",
+        system_env,
+        tmp_path / "scratch",
+    )
+    assert command_env._activation_env is None
+    return command_env, system_env
+
+
+def test_callback_command_env_places_remaining_unsets_before_assignments(
+    tmp_path: Path,
+) -> None:
+    """GNU /usr/bin/env requires every -u option to precede NAME=VALUE assignments."""
+    command_env, system_env = _fallback_command_environment(tmp_path)
+    progress_file = tmp_path / "progress.json"
+
+    # Case 1: non-callback command op overriding only ARTISAN_PROGRESS_FILE.
+    wrapped_env = CallbackCommandEnvironment(
+        command_env, {PROGRESS_FILE_ENV: str(progress_file)}
+    )
+    argv = wrapped_env.wrap_command(["probe", "-u", PROGRESS_FILE_ENV])
+    env_tail = argv[argv.index(str(system_env)) + 1 :]
+
+    # All remaining -u options must precede the first NAME=VALUE assignment.
+    first_assign = next(i for i, token in enumerate(env_tail) if "=" in token)
+    unset_prefix = env_tail[:first_assign]
+    assert unset_prefix == [token for key in CALLBACK_ENV for token in ("-u", key)]
+    assert f"{PROGRESS_FILE_ENV}={progress_file}" in env_tail[first_assign:]
+    # Literal command arguments matching -u or the env key must not be stripped.
+    assert env_tail[-2:] == ["-u", PROGRESS_FILE_ENV]
+
+    # Exercise real /usr/bin/env to confirm exit 0, progress set, callback vars unset.
+    proc = subprocess.run(
+        [str(system_env), *env_tail],
+        env={
+            "PATH": os.defpath,
+            "ARTISAN_CALLBACK_SOCKET": "/leaked/sock",
+            "ARTISAN_CALLBACK_TOKEN": "leaked-token",
+            "ARTISAN_CALLBACK_DIR": "/leaked/dir",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    observed = json.loads(proc.stdout)
+    assert observed["argv"] == ["-u", PROGRESS_FILE_ENV]
+    assert observed["env"][PROGRESS_FILE_ENV] == str(progress_file)
+    for key in CALLBACK_ENV:
+        assert key not in observed["env"]
+
+    # Case 2: callback-calling command op overriding both progress and callback vars.
+    full_overrides = {
+        PROGRESS_FILE_ENV: str(progress_file),
+        "ARTISAN_CALLBACK_SOCKET": "/run/cb.sock",
+        "ARTISAN_CALLBACK_TOKEN": "tok-123",
+        "ARTISAN_CALLBACK_DIR": "/run/cb",
+    }
+    full_argv = CallbackCommandEnvironment(command_env, full_overrides).wrap_command(
+        ["probe"]
+    )
+    full_tail = full_argv[full_argv.index(str(system_env)) + 1 :]
+    assert "-u" not in full_tail[:10]
+    full_proc = subprocess.run(
+        [str(system_env), *full_tail],
+        env={"PATH": os.defpath},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    full_observed = json.loads(full_proc.stdout)
+    for key, value in full_overrides.items():
+        assert full_observed["env"][key] == value
