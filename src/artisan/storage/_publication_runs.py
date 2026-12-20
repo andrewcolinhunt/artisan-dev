@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.enums import CachePolicy, FailurePolicy, TablePath
 from artisan.schemas.execution.assignment import ContentDigest, DeliveryIdentity
 from artisan.schemas.execution.retained_result import RetainedTableFile
 from artisan.schemas.orchestration.step_lifecycle import (
+    CancellationStatus,
     StepDisposition,
     StepStatus,
     classify_step_status,
@@ -114,9 +115,25 @@ class InspectedRedaction(_Record):
     """An explicitly transformed diagnostic field, never a changed source ID."""
 
     step_run_id: ContentDigest
-    location: Literal["lifecycle", "result", "unit", "selection"]
+    location: Literal[
+        "lifecycle", "result", "unit", "selection", "ownership_resolution"
+    ]
     index: int = Field(ge=0, strict=True)
-    field: Literal["error", "input_refs_json", "infrastructure_error"]
+    field: Literal["error", "input_refs_json", "infrastructure_error", "reason"]
+
+
+class InspectedOwnershipResolution(_Record):
+    """Sanitized operator attestation exported alongside an unknown cancellation."""
+
+    step_run_id: ContentDigest
+    resolved_at: AwareDatetime
+    resolution: Literal["operator_confirmed_terminated"] = (
+        "operator_confirmed_terminated"
+    )
+    termination_evidence: Literal["provider_verified", "operator_confirmed"]
+    reason: str = Field(min_length=1, max_length=1024)
+    prior_status: StepStatus
+    prior_cancellation_status: CancellationStatus | None = None
 
 
 class InspectedRuns(_Record):
@@ -126,6 +143,7 @@ class InspectedRuns(_Record):
     selections: tuple[InspectedStep, ...]
     failed_sources: tuple[InspectedFailedResult, ...]
     redactions: tuple[InspectedRedaction, ...]
+    ownership_resolutions: tuple[InspectedOwnershipResolution, ...] = ()
 
     @model_validator(mode="after")
     def _inventory(self) -> InspectedRuns:
@@ -138,10 +156,12 @@ class InspectedRuns(_Record):
             (item.step_run_id, item.location, item.index, item.field)
             for item in self.redactions
         ]
+        resolutions = [item.step_run_id for item in self.ownership_resolutions]
         if (
             selections != sorted(set(selections))
             or failed != sorted(set(failed))
             or redactions != sorted(set(redactions))
+            or resolutions != sorted(set(resolutions))
         ):
             msg = "Run inspection inventories must be canonical and unique"
             raise ValueError(msg)

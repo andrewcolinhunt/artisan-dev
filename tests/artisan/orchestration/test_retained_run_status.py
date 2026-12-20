@@ -113,7 +113,13 @@ def test_live_unknown_and_rollup_follow_authoritative_timestamps(
         StepStatus.PENDING,
         StepStatus.RUNNING,
     ]
-    assert all(step.produced == step.duration == "-" for step in result.steps)
+    assert all(step.produced == "-" for step in result.steps)
+    assert all(
+        step.elapsed_seconds is not None
+        and step.elapsed_seconds >= 0.0
+        and step.duration.endswith("s")
+        for step in result.steps
+    )
     assert (
         tracker.current_state(running.step_run_id).cancellation_status
         == CancellationStatus.UNKNOWN

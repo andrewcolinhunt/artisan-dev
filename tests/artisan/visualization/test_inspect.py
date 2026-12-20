@@ -187,7 +187,14 @@ def test_inspect_pipeline_basic_and_distinct_role_counts(root: Path) -> None:
         },
     )
     result = inspect_pipeline(root)
-    assert result.columns == ["step", "operation", "status", "produced", "duration"]
+    assert result.columns == [
+        "step",
+        "operation",
+        "status",
+        "progress",
+        "produced",
+        "duration",
+    ]
     assert result["produced"].to_list() == ["3 csv", "3 metric"]
     assert result["operation"].to_list() == ["data_generator", "metric_calculator"]
 
@@ -222,7 +229,12 @@ def test_inspect_pipeline_preserves_authoritative_status(
     row = inspect_pipeline(root).row(0, named=True)
     assert row["status"] == status
     assert row["produced"] == "-"
-    assert row["duration"] == ("1.0s" if status in {"succeeded", "partial"} else "-")
+    if status in {"succeeded", "partial", "failed", "cancelled"}:
+        assert row["duration"] == "1.0s"
+    elif status in {"pending", "running"}:
+        assert row["duration"].endswith("s")
+    else:
+        assert row["duration"] == "-"
 
 
 def test_initialized_empty_inspection_has_typed_empty_results(

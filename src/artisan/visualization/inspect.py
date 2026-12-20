@@ -134,9 +134,9 @@ def inspect_pipeline(
         files_root: Managed carrier root; required for nonlocal/custom storage.
 
     Returns:
-        DataFrame with columns: step, operation, status, produced, duration.
-        ``status`` uses the authoritative lifecycle vocabulary, including
-        pending and running attempts.
+        DataFrame with columns: step, operation, status, progress, produced,
+        duration. ``status`` uses the authoritative lifecycle vocabulary,
+        including pending and running attempts.
 
     Raises:
         FileNotFoundError: If steps table doesn't exist.
@@ -146,7 +146,10 @@ def inspect_pipeline(
     from artisan.orchestration.engine.retained_artifact_query import (
         _references_for_states,
     )
-    from artisan.orchestration.run_status import _step_status
+    from artisan.orchestration.engine.retained_run_status import (
+        build_retained_step_statuses,
+    )
+    from artisan.orchestration.run_status import format_step_progress
     from artisan.storage.core.step_history import (
         read_step_history,
         select_current_steps,
@@ -156,7 +159,7 @@ def inspect_pipeline(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
     )
     with committer._read_snapshot() as snapshot:
-        _, attempts = read_step_history(snapshot)
+        rows, attempts = read_step_history(snapshot)
         states = select_current_steps(attempts, pipeline_run_id)
         counts: dict[int, Counter[str]] = {}
         if states:
@@ -167,15 +170,16 @@ def inspect_pipeline(
                 counts.setdefault(reference.current_step_number, Counter())[
                     reference.artifact_type
                 ] += 1
-        summaries = [
-            _step_status(state, counts.get(state.step_number, {})) for state in states
-        ]
+        summaries = build_retained_step_statuses(
+            committer, snapshot, rows, states, counts
+        )
     return pl.DataFrame(
         [
             {
                 "step": item.step_number,
                 "operation": item.name,
                 "status": item.status.value,
+                "progress": format_step_progress(item),
                 "produced": item.produced,
                 "duration": item.duration,
             }
@@ -185,6 +189,7 @@ def inspect_pipeline(
             "step": pl.Int32,
             "operation": pl.String,
             "status": pl.String,
+            "progress": pl.String,
             "produced": pl.String,
             "duration": pl.String,
         },

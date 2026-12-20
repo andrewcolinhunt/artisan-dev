@@ -47,10 +47,14 @@ def register(mcp: FastMCP) -> None:
     ) -> ToolResult:
         """Get the run rollup and a page of current per-step lifecycle statuses.
 
-        Pending and running attempts remain visible; an unknown run has an empty
-        steps page. last_status is the latest updated step, not overall success.
-        The current reader omits separate cancellation evidence: failed status
-        does not prove external work stopped. Use diagnosis to inspect failures.
+        Pending and running attempts remain visible, including durable unit
+        counts, live elapsed time, cancellation_status, ownership_resolved, and
+        bounded best-effort active_progress heartbeats from local diagnostics.
+        An unknown run has an empty steps page. last_status is the latest
+        updated step, not overall success. This tool reads only local store and
+        diagnostic files and never queries remote cloud providers; failed or
+        unknown status does not prove remote work stopped. Use diagnosis to
+        inspect failures.
         """
         return inspection_tool(
             "get_run_status",
