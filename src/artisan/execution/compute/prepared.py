@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -29,6 +30,12 @@ from artisan.execution.local_software import (
     LOCAL_SOFTWARE_ENV,
     LocalSoftware,
     local_software_scope,
+)
+from artisan.execution.progress import (
+    MAX_PROGRESS_BYTES,
+    PROGRESS_FILE_ENV,
+    _atomic_write_bytes,
+    active_progress_file,
 )
 from artisan.execution.recording.commands import invocation_scope, reserve_invocations
 from artisan.execution.scientific_failure import scientific_phase
@@ -65,6 +72,7 @@ def freeze_runtime_injections(environment: Mapping[str, str]) -> Mapping[str, st
         "TMPDIR",
         "VIRTUAL_ENV",
         LOCAL_SOFTWARE_ENV,
+        PROGRESS_FILE_ENV,
         *COMMAND_ATTACHMENT_ENV,
         *CALLBACK_ENV,
     }
@@ -135,7 +143,7 @@ class PreparedCommandEnvironment:
             **(self.local_software.environment() if self.local_software else {}),
         }
         unset_args: list[str] = []
-        for key in CALLBACK_ENV:
+        for key in (*CALLBACK_ENV, PROGRESS_FILE_ENV):
             unset_args.extend(["-u", key])
         return [
             str(self.pixi),
@@ -174,7 +182,7 @@ class PreparedCommandEnvironment:
                 **native_gpu_environment(self.gpu, self.env),
                 **(self.local_software.environment() if self.local_software else {}),
             }
-            for key in CALLBACK_ENV:
+            for key in (*CALLBACK_ENV, PROGRESS_FILE_ENV):
                 env.pop(key, None)
             return env
         return {
@@ -209,17 +217,18 @@ class CallbackCommandEnvironment:
             system_env = str(self.environment.system_env)
             if system_env in wrapped:
                 idx = wrapped.index(system_env) + 1
+                override_keys = set(self.callback_env)
                 stripped = [
                     item
                     for i, item in enumerate(wrapped)
                     if not (
                         i >= idx
                         and (
-                            item in CALLBACK_ENV
+                            item in override_keys
                             or (
                                 item == "-u"
                                 and i + 1 < len(wrapped)
-                                and wrapped[i + 1] in CALLBACK_ENV
+                                and wrapped[i + 1] in override_keys
                             )
                         )
                     )
@@ -336,6 +345,24 @@ class PreparedExecuteRouter(ExecuteRouter):
                 with ExitStack() as launch_stack:
                     launch_env = environment
                     launch_sensitive = self.sensitive_values
+                    extra_env: dict[str, str] = {}
+                    is_container = isinstance(environment, _ContainerCommandEnvironment)
+                    unit_progress = active_progress_file()
+                    sandbox_progress = (
+                        Path(sandbox_root) / "command-runtime" / "progress.json"
+                    )
+                    if not is_container and (
+                        unit_progress is not None or self.command_environment is None
+                    ):
+                        target_progress = unit_progress or sandbox_progress
+                        target_progress.parent.mkdir(parents=True, exist_ok=True)
+                        extra_env[PROGRESS_FILE_ENV] = str(target_progress)
+                    elif (
+                        unit_progress is not None and unit_progress != sandbox_progress
+                    ):
+                        launch_stack.enter_context(
+                            _mirror_progress_file(sandbox_progress, unit_progress)
+                        )
                     if (
                         self.callback_router is not None
                         and self.callback_router.prepared
@@ -351,10 +378,10 @@ class PreparedExecuteRouter(ExecuteRouter):
                                 / "callbacks",
                             )
                         )
-                        launch_env = CallbackCommandEnvironment(
-                            environment, server.env_vars()
-                        )
+                        extra_env.update(server.env_vars())
                         launch_sensitive = (*launch_sensitive, server.token)
+                    if extra_env:
+                        launch_env = CallbackCommandEnvironment(environment, extra_env)
                     try:
                         result = run_command(
                             launch_env,
@@ -375,3 +402,36 @@ class PreparedExecuteRouter(ExecuteRouter):
                     witness.verify_exit(result.returncode)
                 results.append(None)
         return results
+
+
+@contextmanager
+def _mirror_progress_file(source: Path, target: Path) -> Iterator[None]:
+    """Best-effort mirror from container-mounted sandbox progress to the unit path."""
+    stop = threading.Event()
+    last_stat: tuple[int, int] | None = None
+
+    def _sync_once() -> None:
+        nonlocal last_stat
+        with suppress(OSError):
+            st = source.stat()
+            key = (st.st_mtime_ns, st.st_size)
+            if key == last_stat:
+                return
+            with source.open("rb") as stream:
+                raw = stream.read(MAX_PROGRESS_BYTES + 1)
+            if len(raw) <= MAX_PROGRESS_BYTES:
+                _atomic_write_bytes(target, raw)
+            last_stat = key
+
+    def _loop() -> None:
+        while not stop.wait(1.0):
+            _sync_once()
+
+    thread = threading.Thread(target=_loop, name="artisan-progress-mirror", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=0.5)
+        _sync_once()

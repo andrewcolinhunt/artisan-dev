@@ -110,6 +110,7 @@ def observe_current_worker(names: Sequence[str]) -> ObservedWorker:
     """Measure this interpreter and selected packages without qualifying a child."""
     from artisan.execution.callback_client import CALLBACK_ENV
     from artisan.execution.local_software import LOCAL_SOFTWARE_ENV
+    from artisan.execution.progress import PROGRESS_FILE_ENV
     from artisan.utils.command_supervisor import strip_internal_attachment
 
     _require_observed_worker_platform()
@@ -117,7 +118,7 @@ def observe_current_worker(names: Sequence[str]) -> ObservedWorker:
     if not executable.is_file() or not os.access(executable, os.X_OK):
         msg = "The current Python executable is unavailable"
         raise ValueError(msg)
-    excluded = {LOCAL_SOFTWARE_ENV, *CALLBACK_ENV}
+    excluded = {LOCAL_SOFTWARE_ENV, PROGRESS_FILE_ENV, *CALLBACK_ENV}
     worker = ObservedWorker(
         executable,
         Path(sys.prefix),
@@ -325,6 +326,7 @@ class ObservedCommandEnvironment:
         """Preserve observed activation while replacing owned scratch and injections."""
         from artisan.execution.callback_client import CALLBACK_ENV
         from artisan.execution.environments.native_gpu import native_gpu_environment
+        from artisan.execution.progress import PROGRESS_FILE_ENV
 
         home, temporary = self.scratch / "home", self.scratch / "tmp"
         home.mkdir(parents=True, exist_ok=True)
@@ -337,7 +339,7 @@ class ObservedCommandEnvironment:
             **native_gpu_environment(self.gpu, self.env),
             **(self.local_software.environment() if self.local_software else {}),
         }
-        for key in CALLBACK_ENV:
+        for key in (*CALLBACK_ENV, PROGRESS_FILE_ENV):
             env.pop(key, None)
         return env
 
