@@ -38,6 +38,13 @@ def _build_app() -> Any:
                 "Delta Lake root the store-reading tools read. Overrides ARTISAN_DELTA_ROOT."
             ),
         ),
+        files_root: str | None = typer.Option(
+            None,
+            "--files-root",
+            help=(
+                "Managed artifact carrier root for FileRefArtifact reads. Overrides ARTISAN_FILES_ROOT."
+            ),
+        ),
         load_module: list[str] | None = typer.Option(
             None,
             "--load-module",
@@ -45,6 +52,11 @@ def _build_app() -> Any:
                 "Installed trusted application or operation module to load "
                 "(repeatable). Merges with ARTISAN_LOAD_MODULES."
             ),
+        ),
+        enable_skills: bool | None = typer.Option(
+            None,
+            "--enable-skills/--no-enable-skills",
+            help="Expose installed skills as skill:// MCP resources (overrides ARTISAN_MCP_ENABLE_SKILLS).",
         ),
         transport: Transport = typer.Option(
             Transport.STDIO,
@@ -58,6 +70,7 @@ def _build_app() -> Any:
         ),
     ) -> None:
         """Resolve configuration from flags and environment, then run."""
+        from artisan.storage.io.retained_store import require_local_storage
         from artisan.utils.application_modules import resolve_application_modules
         from artisan_mcp.config import ArtisanMCPConfig
         from artisan_mcp.server import build_mcp_app
@@ -66,7 +79,22 @@ def _build_app() -> Any:
         overrides: dict[str, Any] = {"ARTISAN_LOAD_MODULES": resolved_modules}
         if delta_root is not None:
             overrides["ARTISAN_DELTA_ROOT"] = delta_root
+        if files_root is not None:
+            overrides["ARTISAN_FILES_ROOT"] = files_root
+        if enable_skills is not None:
+            overrides["ARTISAN_MCP_ENABLE_SKILLS"] = enable_skills
         config = ArtisanMCPConfig(**overrides)
+        roots = tuple(
+            value
+            for value in (config.delta_root, config.files_root)
+            if value is not None
+        )
+        if roots:
+            try:
+                require_local_storage(roots=roots)
+            except ValueError as exc:
+                typer.echo(str(exc), err=True)
+                raise typer.Exit(code=1) from None
         if print_config:
             typer.echo(json.dumps(config.model_dump(), indent=2))
             return

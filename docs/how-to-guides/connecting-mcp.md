@@ -63,6 +63,7 @@ Check the resolved configuration without starting a session:
 ```bash
 /absolute/path/to/.venv/bin/artisan-mcp \
   --delta-root /absolute/path/to/runs/delta \
+  --files-root /absolute/path/to/runs/files \
   --load-module artisan.operations.examples \
   --print-config
 ```
@@ -73,6 +74,9 @@ operation modules; this option imports modules and does not install packages.
 Include modules that register custom artifact types used by the store as well
 as the applications whose operations you want to discover (packages declaring
 `__artisan_operations__` expand their declared operations automatically).
+Pass `--files-root` when managed externally backed files live outside the
+default sibling `files` directory next to `--delta-root`. Both roots must be
+local filesystem paths.
 
 You can provide the same settings through the server entry's environment:
 
@@ -82,21 +86,26 @@ You can provide the same settings through the server entry's environment:
   "args": ["--transport", "stdio"],
   "env": {
     "ARTISAN_DELTA_ROOT": "/absolute/path/to/runs/delta",
+    "ARTISAN_FILES_ROOT": "/absolute/path/to/runs/files",
     "ARTISAN_LOAD_MODULES": "artisan.operations.examples"
   }
 }
 ```
 
 `ARTISAN_LOAD_MODULES` accepts a comma-separated module list. `--delta-root`
-overrides `ARTISAN_DELTA_ROOT`, while repeated `--load-module` flags merge
-after `ARTISAN_LOAD_MODULES` (deduplicated in order).
+overrides `ARTISAN_DELTA_ROOT`, `--files-root` overrides `ARTISAN_FILES_ROOT`,
+and repeated `--load-module` flags merge after `ARTISAN_LOAD_MODULES`
+(deduplicated in order).
 The server discovers modules at startup. Restart it after changing its module
 configuration. Discovery reports import failures; store-reading calls fail until
 the configured application definitions load successfully.
 
-Store-reading tools support a local Delta root with the default sibling `files`
-directory. Use the [inspection CLI or Python API](inspecting-evidence.md#read-a-store-with-a-custom-files-root)
-for a local store with a custom managed files root.
+At startup, `artisan-mcp` sends concise read-only navigation guidance in MCP
+`InitializeResult.instructions` and exposes concrete installed skill roots as
+`skill://` MCP resources (pass `--no-enable-skills` or set
+`ARTISAN_MCP_ENABLE_SKILLS=false` to disable `skill://` resources). Local
+workspace sync (`artisan skills sync`) remains the primary cross-agent skill
+delivery mechanism.
 
 ---
 
@@ -106,12 +115,17 @@ Start the server through your client and inspect it in this order:
 
 | Task | Tool and selection | Verify |
 |---|---|---|
-| Check discovery | `artisan_capabilities` | `read_only: true`; check `error_count` and `name_collision_count`. The configured root is withheld. Use `view="errors"` or `view="name_collisions"` for details. |
+| Check discovery | `artisan_capabilities` | `read_only: true`; check `error_count` and `name_collision_count`. Both `delta_root` and `files_root` are withheld. Use `view="errors"` or `view="name_collisions"` for details. |
 | Find an operation | `artisan_list_operations`, `query="data_transformer"` | The example transformer appears when its module was loaded. |
 | Inspect its contract | `artisan_describe_operation`, `name="data_transformer"` | Complete input/output and parameter contracts, including `scale_factor`. |
 | Choose a run | `artisan_list_runs` | A page of run IDs from your store. |
 | Inspect the run | `artisan_get_run_status`, `pipeline_run_id` | Current statuses in `steps.items`. `last_status` describes the latest updated step, not overall quality. |
-| Inspect outputs | `artisan_get_step_result`, run ID and step name | A flat `items` page of accepted artifact references. |
+| Inspect outputs | `artisan_get_step_result`, run ID and step selector | Role-tagged `items` plus `available_roles`; filter by `role`, `step_number`, or `step_run_id`. |
+| Discover metrics | `artisan_inspect_metrics`, run ID and step selector | `view="schema"` discovers exact nested `metric_paths` and unrounded ranges; `view="values"` reads exact JSON numbers. |
+| Inspect one artifact | `artisan_inspect_artifact`, `artifact_id` | `view="summary"` for descriptors across all types; `view="content"` for metrics, configs, or paged CSV rows. |
+| Inspect arrays | `artisan_inspect_arrays`, `pipeline_run_id` | Lists `ArrayArtifact` descriptors with zero binary payload reads. |
+| Inspect timings & units | `artisan_get_run_timings`, `pipeline_run_id` | `view="steps"`, `view="execution_stats"`, or `view="executions"` (exposes succeeded and failed `execution_run_id`s). |
+| Inspect execution details | `artisan_get_execution_diagnostics`, `execution_run_id` | `summary` (`gpu_host`, `execution_resources`), `commands`, `tool_output`, or `worker_log`. |
 | Diagnose failures | `artisan_diagnose_run`, run ID | A summary of execution failures and coverage; use `view="failures"` for their details. |
 
 For agent instructions that guide this inspection, install the
@@ -185,9 +199,13 @@ Use selectors to avoid transporting unrelated or oversized values:
   `metadata_keys=["case"]` to include that exact top-level key. Selected values
   are returned whole; missing keys are not synthesized. Check `omitted_fields`
   to distinguish omitted metadata from present empty values.
-- Step results and failure-log excerpts use the shared
-  [name-only selection rule](inspecting-evidence.md#select-a-named-step)
-  for repeated step names.
+- Step results, failure logs, metrics, arrays, and timings accept `step_name`,
+  `step_number`, and/or exact `step_run_id` selectors (`step_name` alone selects
+  the highest current position with that name).
+- `artisan_inspect_metrics` accepts an optional `role` (auto-selecting when the
+  step emits exactly one metric role and failing fast listing `available_roles`
+  when multiple metric roles exist). `artisan_assess_outcomes` and
+  `artisan_compare_runs` always require an explicit pinned `role`.
 - For an operation, use `section="summary"` to orient yourself, then select
   `inputs`, `outputs`, `params`, `examples`, or `tags`. The `params` section
   preserves the complete schema, including definitions needed by references.

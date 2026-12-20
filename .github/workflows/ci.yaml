@@ -400,7 +400,13 @@ jobs:
           import tempfile
 
           from artisan import __version__
-          from artisan.inspection import inspect_evidence, list_operating_guides, read_operating_guide
+          from artisan.inspection import (
+              inspect_evidence,
+              list_guides,
+              list_operating_guides,
+              read_guide,
+              read_operating_guide,
+          )
           from artisan.modal import ModalRunner
           from artisan.operations.examples import DataGenerator
           from artisan.orchestration import PipelineManager
@@ -427,11 +433,31 @@ jobs:
               assert result.digest_algorithm == entry.digest_algorithm == "xxh3_128"
           console = Path(sys.executable).parent / "artisan"
           output = subprocess.check_output([str(console), "guide", "list", "--json"], text=True)
-          assert json.loads(output) == catalog.model_dump(mode="json")
+          assert json.loads(output) == list_guides().model_dump(mode="json")
           output = subprocess.check_output(
               [str(console), "guide", "show", "pipeline-operate", "--json"], text=True,
           )
-          assert json.loads(output) == read_operating_guide().model_dump(mode="json")
+          assert json.loads(output) == read_guide("pipeline-operate").model_dump(mode="json")
+          output = subprocess.check_output(
+              [str(console), "guide", "show", "pipeline-write", "--topic", "modal-execution", "--json"],
+              text=True,
+          )
+          assert json.loads(output)["origin"] == origin
+          output = subprocess.check_output([str(console), "skills", "list", "--json"], text=True)
+          skills_payload = json.loads(output)
+          assert len(skills_payload["skills"]) == 5
+          assert all(item["origin"] == origin for item in skills_payload["skills"])
+          sync_workspace = Path(tempfile.mkdtemp(prefix="skills-sync-", dir=Path(expected_path).parent))
+          subprocess.run(
+              [str(console), "skills", "sync", "--target-dir", str(sync_workspace / ".agents/skills"), "--claude"],
+              check=True,
+              capture_output=True,
+          )
+          subprocess.run(
+              [str(console), "skills", "sync", "--target-dir", str(sync_workspace / ".agents/skills"), "--check"],
+              check=True,
+              capture_output=True,
+          )
           subprocess.run([str(console), "inspect", "list", "--json"], check=True, capture_output=True)
           subprocess.run(
               [str(console), "inspect", "describe", "assess_outcomes", "--json"],
