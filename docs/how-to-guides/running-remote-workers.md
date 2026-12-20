@@ -54,17 +54,29 @@ dependencies.
 For [configuration-selected calls](writing-creator-operations.md#select-calls-through-run-configuration)
 on Modal, pass the same `called_operations` mapping to preparation and
 submission. Worker-environment callbacks run in-process on the parent
-container; omit worker-only callees from `callback_app_names` (passing an
-in-process key raises `ValueError`). Isolated foreign-environment callbacks
-route to a deployed `CallbackWorker` app in the same `environment_name`,
-selected through `callback_app_names` (for foreign-tool callees only) or the
-derived `<app_name>-cb-<key>` default (within Modal's 64-character app-name
-limit). Set `CalledOperation.runner_resources` to override CPU, memory, GPU, or
-`gpu_type` placement on an isolated `CallbackWorker` app (in-process callees
-share the parent container and reject `runner_resources` overrides). Distinct
-foreign tool environments cannot share an `(environment_name, app_name)` target,
-and Modal allows at most one distinct foreign tool environment on the parent
-and at most one per isolated callback entry.
+container; omit worker-only callees from `callback_app_names` and
+`callback_max_containers` (passing an in-process or unknown key raises
+`ValueError`). Isolated foreign-environment callbacks route to a deployed
+`CallbackWorker` app in the same `environment_name`, selected through
+`callback_app_names` (for foreign-tool callees only) or the derived
+`<app_name>-cb-<key>` default (within Modal's 64-character app-name limit). Set
+`CalledOperation.runner_resources` to override CPU, memory, GPU, or `gpu_type`
+placement on an isolated `CallbackWorker` app (in-process callees share the
+parent container and reject `runner_resources` overrides). Distinct foreign tool
+environments cannot share an `(environment_name, app_name)` target, and Modal
+allows at most one distinct foreign tool environment on the parent and at most
+one per isolated callback entry.
+
+Use `callback_max_containers` to cap isolated `CallbackWorker` concurrency per
+callee key (for example `max_containers=24, callback_max_containers={"scorer": 24}`).
+`ModalRunner.max_containers` caps only the parent `AssignmentWorker` pool and
+is not inherited by isolated callbacks; omitted isolated callbacks remain
+uncapped (`None`). Modal enforces `max_containers` per distinct `with_options`
+profile on an app, while workspace GPU quotas are shared account-wide. If parent
+containers occupy 100% of your workspace GPU quota, isolated GPU callbacks
+cannot start and will deadlock until parents time out. Keep parent
+`max_containers` strictly below your workspace GPU quota and budget parent and
+callback pools together.
 
 When preparing several tool-family runners in one script, warm the shared
 worker base image serially first, then prepare the remaining families in
@@ -132,8 +144,8 @@ images, or deploying functions, and never rewrites it:
   placement is required.
 
 Changing operational placement knobs (`cpus`, `memory_gb`, `time_limit`,
-`volumes`, `app_name`, `image_id`, `max_containers`) does not change the
-scientific cache key; Artisan records observed placement in
+`volumes`, `app_name`, `image_id`, `max_containers`, `callback_max_containers`)
+does not change the scientific cache key; Artisan records observed placement in
 `_artisan/diagnostics/`. Changing `(gpu_count, gpu_type)` when `gpus > 0` or
 changing scientific software inputs (base image, builder version, worker or tool
 environments, or remote callback definitions) invalidates the cache key.
@@ -166,6 +178,36 @@ The runner owns partition selection, allocations, and node launch. The site's
 chosen Pixi or Apptainer targets must be prepared and reachable on the nodes.
 Validate against the site's actual launcher and filesystem configuration; a
 local image build does not prove scheduled execution works.
+
+## Execution contexts and credential boundaries
+
+Every step in an Artisan pipeline runs in one of four execution contexts. Only
+the local driver holds storage and cloud credentials or writes to Delta tables.
+
+| Execution context | Code that runs here | Filesystem and mounts visible | Credentials and environment | Permitted side effects |
+| --- | --- | --- | --- | --- |
+| **1. Authenticated Local Driver** | User script, `PipelineManager`, runner `prepare()`, `ArtifactStore` reads, external exports and uploads | Full local filesystem; local Artisan store (`delta`, `files`, `staging`, `working`); sole Delta writer | Full user shell environment and real `$HOME` (`~/.modal.toml`, `MODAL_TOKEN_*`, cloud/storage credentials) | Pipeline submission, software preparation, post-commit exports and cloud uploads |
+| **2. Local Curator Worker** (`LocalCuratorHandle` -> `python -I`) | `execute_curator()` (`Ingest*`, `Filter`, `Merge`, domain curators) | Read-only `CuratorView` of local store; writes only to `staging_root` and unit `scratch` (`HOME=scratch/home`) | Isolated `python -I`; `$HOME` replaced with `scratch/home` (hides `~/.modal.toml`); prepared `LocalRunner(environment=...)` strips ambient env vars | Pure store-snapshot curation staged for controller commit |
+| **3. Isolated Local Creator Worker and Tool Subprocess** (`LocalAssignmentHandle` -> `python -I`) | Creator `preprocess()`, `execute_function()`, `postprocess()`; local tool `execute_command()` | Store-blind. Staged unit inputs, read-only `external_files`, and unit `scratch` (`HOME=scratch/home`, `TMPDIR=scratch/tmp`) | Same strict isolation; `PreparedCommandEnvironment` strips all ambient and credential env vars (keeps GPU passthrough and explicit `runtime_env` only) | Pure artifact computation returning `ArtifactResult` |
+| **4. Remote Modal Parent / Callback Container and Tool Subprocess** (`AssignmentWorker` / `CallbackWorker`) | Worker layer (`/opt/artisan/worker`): `preprocess()`, `execute_function()`, `postprocess()`, composite orchestration. Tool subprocess (`/opt/artisan/environments/<digest>`): `execute_command()` | Store-blind. Ephemeral transfer volume (framework-managed); read-only `volumes` at logical mount paths (do not call `.resolve()` or `os.path.realpath()`); container `/tmp` scratch | Worker entrypoint preserves container `MODAL_*` tokens strictly for Artisan transport and `CallbackWorker` dispatch; `PreparedCommandEnvironment` strips all `MODAL_*` and ambient env vars from tool subprocesses | Pure artifact computation; callbacks talk to parent only through Artisan Callback IPC |
+
+Follow three operational rules across these boundaries:
+
+- **Do not use `MODAL_*` tokens inside operations.** Container `MODAL_*`
+  environment variables exist solely for Artisan's transfer volume and callback
+  transport. Calling cloud SDK uploads (such as `modal.Volume.batch_upload()`)
+  inside `preprocess()`, `execute_function()`, or `postprocess()` breaks
+  local/Modal parity, bypasses Artisan's cache and commit boundary, and leaves
+  unrecorded side effects on retries or failed steps.
+- **Persist scientific intermediates through step outputs; upload from the
+  driver.** Declare scientifically needed intermediates as step or composite
+  outputs (or split into separate pipeline steps when independent checkpoints
+  are needed). Run external archival, volume uploads, or reporting in the local
+  driver after `pipeline.run(...)` commits.
+- **Use a prepared local worker for cacheable pipelines.** Pass
+  `default_step_runner=LocalRunner(environment=worker_env, cache_root=cache_root)`
+  to `PipelineManager.create(...)` when running Modal steps downstream of local
+  curators or creators so upstream steps remain cacheable.
 
 ## Choose worker packing and checkpoints
 

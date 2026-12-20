@@ -63,7 +63,7 @@ packages = ["src/artisan", "src/artisan_mcp"]
 exclude = ["/src/artisan/_version.py"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"skills/pipeline-operate" = "artisan/inspection/_skills/pipeline-operate"
+"skills" = "artisan/inspection/_skills"
 
 [tool.hatch.build.targets.sdist]
 exclude = ["/.agents/skills", "/.claude", "/src/artisan/_version.py"]

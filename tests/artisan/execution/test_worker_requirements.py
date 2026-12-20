@@ -618,3 +618,32 @@ def test_installed_packages_distributions_stat_cache_invalidates_on_edits(
     (egg / "installed-files.txt").write_text("../egg_mod_v2/__init__.py\n")
     seventh = _distribution_index.installed_packages_distributions()
     assert seventh.get("egg_mod_v2") == ["dynamic-egg"]
+
+
+def test_pythonpath_only_module_error_suggests_install_or_extra_packages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+
+    from artisan.operations.base import OperationDefinition
+    from artisan.orchestration.runners import LocalRunner
+
+    pkg = tmp_path / "loose_pythonpath_pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text(
+        "from artisan.operations.examples.data_generator import DataGenerator\n"
+        "class LooseOp(DataGenerator):\n"
+        "    name = 'loose_pythonpath_op'\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = importlib.import_module("loose_pythonpath_pkg")
+    try:
+        with pytest.raises(ValueError) as raised:
+            collect_definition_packages((module.LooseOp,), (LocalRunner,))
+        message = str(raised.value)
+        assert "no unique qualified distribution owner" in message
+        assert "extra_packages" in message
+        assert "PYTHONPATH" in message
+    finally:
+        sys.modules.pop("loose_pythonpath_pkg", None)
+        OperationDefinition._registry.pop("loose_pythonpath_op", None)

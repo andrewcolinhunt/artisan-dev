@@ -21,14 +21,24 @@ if TYPE_CHECKING:
     from artisan.inspection.export_models import EvidenceExportReceipt
     from artisan.inspection.exports import export_evidence, load_evidence_export
     from artisan.inspection.guidance import (
+        GuideCatalog,
+        GuideSummary,
+        GuideTopic,
+        GuideTopicMetadata,
         OperatingGuideCatalog,
         OperatingGuideTopic,
+        list_guides,
         list_operating_guides,
+        read_guide,
         read_operating_guide,
     )
 
 __all__ = [
     "EvidenceExportReceipt",
+    "GuideCatalog",
+    "GuideSummary",
+    "GuideTopic",
+    "GuideTopicMetadata",
     "InspectionCatalog",
     "InspectionDescription",
     "OperatingGuideCatalog",
@@ -36,14 +46,20 @@ __all__ = [
     "describe_inspection",
     "export_evidence",
     "inspect_evidence",
+    "list_guides",
     "list_inspections",
     "list_operating_guides",
     "load_evidence_export",
+    "read_guide",
     "read_operating_guide",
 ]
 
 _EXPORT_MODULES = {
     "EvidenceExportReceipt": "export_models",
+    "GuideCatalog": "guidance",
+    "GuideSummary": "guidance",
+    "GuideTopic": "guidance",
+    "GuideTopicMetadata": "guidance",
     "InspectionCatalog": "catalog",
     "InspectionDescription": "catalog",
     "OperatingGuideCatalog": "guidance",
@@ -51,9 +67,11 @@ _EXPORT_MODULES = {
     "describe_inspection": "catalog",
     "export_evidence": "exports",
     "inspect_evidence": "api",
+    "list_guides": "guidance",
     "list_inspections": "catalog",
     "list_operating_guides": "guidance",
     "load_evidence_export": "exports",
+    "read_guide": "guidance",
     "read_operating_guide": "guidance",
 }
 

@@ -1,0 +1,127 @@
+# Pipeline Execution, Policies, and Preparation
+
+Use this reference alongside `SKILL.md` for complete pipeline wiring, execution
+policies, software preparation, and store recovery patterns.
+
+## Minimal pipeline and step wiring
+
+```python
+from pathlib import Path
+
+from artisan.operations.examples import (
+    DataGenerator,
+    DataTransformer,
+    MetricCalculator,
+)
+from artisan.orchestration import PipelineManager, StepStatus
+
+run_root = Path("runs").resolve()
+with PipelineManager.create(
+    name="quickstart",
+    delta_root=str(run_root / "delta"),
+    staging_root=str(run_root / "staging"),
+) as pipeline:
+    generated = pipeline.run(
+        DataGenerator, name="generate", params={"count": 5, "seed": 42}
+    )
+    assert generated.status is StepStatus.SUCCEEDED, generated.error
+    transformed = pipeline.run(
+        DataTransformer,
+        name="transform",
+        inputs={"dataset": generated.output("datasets")},
+        params={"scale_factor": 2.0, "noise_amplitude": 0.0},
+    )
+    pipeline.run(
+        MetricCalculator,
+        name="metrics",
+        inputs={"dataset": transformed.output("dataset")},
+    )
+```
+
+- **Exact output references:** Wire steps with `StepResult.output(role)` or
+  `StepFuture.output(role)`. `pipeline.output(name, role)` selects the current
+  attempt at the highest matching `step_number` (pass `step_number=` to pin a
+  position).
+- **Cross-run reuse in the same store:** Use
+  `pipeline.get_step(step_number, pipeline_run_id=...).output(role)`. Lookup is
+  read-only and does not resume the source run. Wait on any pending future owned
+  by another manager before submitting consumers.
+- **Ingestion:** Bring external files into the store with a curator such as
+  `IngestCSV` or `IngestFiles` (`artisan.operations.curator`). Cross-store
+  `IngestPipelineStep` requires local source roots and local storage
+  (`require_local_storage()` rejects remote store URIs).
+- **Direct unpersisted calls:** Use `run_operation` or `Executor` from
+  `artisan.execution` for exploratory loops that do not need a durable store.
+
+## Runners, batching, caching, and failure policies
+
+### Local runners and software preparation
+
+- `LocalRunner()` observes the current Python interpreter and sets
+  `software_cacheable = False`, minting fresh producer attribution on every run.
+  Running any upstream creator or curator on bare `LocalRunner()` therefore
+  cascades cache misses into all downstream steps (including cacheable Modal
+  steps). Use a prepared `LocalRunner(environment=...)` whenever downstream
+  cache reuse is expected.
+- Call `runner.prepare(Definition, ...)` explicitly before running steps that
+  declare a command `Environment.from_pixi(...)` or require a prepared worker
+  environment. Pass the same `params` (if composition depends on them) and the
+  exact same `called_operations` mapping to both `prepare()` and submission.
+- Containerized local command execution uses the same operation `Environment`
+  declaration with `LocalRunner(tool_backend="docker", docker=DockerRuntime(...))`
+  or `tool_backend="apptainer"` (with `ApptainerRuntime(...)` and a base image).
+- Set `PIXI_OFFLINE=true` to restrict native Pixi preparation to already cached
+  packages.
+
+### Batching and overrides
+
+```python
+from artisan.schemas import BatchStrategy, CachePolicy, FailurePolicy, RunnerResources
+
+resources = RunnerResources(cpus=4, memory_gb=16, time_limit="01:00:00")
+batch = BatchStrategy(artifacts_per_unit=10, units_per_worker=2, max_workers=2)
+```
+
+- `artifacts_per_unit` defines the scientific persistence and cache boundary.
+- `units_per_worker` packs sequential units onto one worker assignment without
+  merging their cache keys or accepted results.
+- Submission overrides (`runner_resources`, `batch_strategy`, `group_by`) patch
+  only supplied fields over operation or composite defaults; `None` as the whole
+  option keeps the default, while `None` inside a mapping resets a nullable
+  field. `RunnerResources.extra` is replaced as a whole when supplied.
+
+### Caching and failure semantics
+
+| Policy | Behavior |
+| --- | --- |
+| `CachePolicy.ALL_SUCCEEDED` | Reuses whole-step succeeded attempts; for partial history, reuses eligible succeeded units and retries missing ones. |
+| `CachePolicy.STEP_COMPLETED` | Reuses succeeded or partial whole-step attempts (preserving partial status and accepted outputs). |
+| `skip_cache=True` | Forces recomputation for that submission. `cacheable=False` on a definition (or child inside a composite) disables reuse for the whole submitted boundary. |
+| `FailurePolicy.CONTINUE` | Allows independent units to complete after scientific unit failures (`StepStatus.PARTIAL`). On a closed unit infrastructure failure (`AssignmentInfrastructureError`), stops dispatching new packs, fails queued units, drains active sibling packs so accepted unit results commit for cache reuse on retry, and finishes the step as `StepStatus.FAILED`. |
+| `FailurePolicy.FAIL_FAST` | Stops further work after any observed failure; exposes no downstream outputs while keeping failure evidence and already-accepted unit results. |
+
+## Configured calls, remote runners, and recovery
+
+- **Configured creator calls (`CalledOperation`):** Bind callback targets in
+  `called_operations={"key": CalledOperation(Target, params=...)}` and supply
+  the same mapping to `runner.prepare(...)` and `pipeline.run(...)` /
+  `pipeline.submit(...)`. On `ModalRunner`, omit worker-compatible in-process
+  callees from `callback_app_names` and use `callback_app_names` (or the derived
+  `<app_name>-cb-<key>` default) for foreign-tool `CallbackWorker` apps.
+- **Remote providers:** Modal (`artisan.modal.ModalRunner`, see
+  [modal-execution.md](modal-execution.md)) keeps the authoritative store local
+  on the controller and transfers unit inputs/outputs over an ephemeral Modal
+  volume; Slurm (`artisan-submitit`) requires node-visible access to the shared
+  authoritative store and managed files. Keep driver/provider credentials in the
+  controller environment only — workers remain store-blind.
+- **Application definitions:** Pass `application_modules=("my_application",)` on
+  `PipelineManager.create`, `PipelineManager.resume`, and `runner.prepare`, and
+  use `bootstrap_applications(("my_application",))` or `--load-module` when
+  reading, inspecting, repairing, or replaying the store.
+- **Diagnostics and store repair:** Set `preserve_working=True` or
+  `preserve_staging=True` only when retaining local scratch for diagnosis. To
+  inspect or finish claimed publications after a crash (with writers stopped):
+  ```bash
+  artisan store repair --delta-root runs/delta --staging-root runs/staging
+  artisan store repair --delta-root runs/delta --staging-root runs/staging --apply
+  ```

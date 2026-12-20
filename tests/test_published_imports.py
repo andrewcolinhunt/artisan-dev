@@ -35,6 +35,7 @@ _PUBLIC_MODULES = {
     "artisan.registry",
     "artisan.schemas",
     "artisan.schemas.external_artifacts",
+    "artisan.skills",
     "artisan.storage",
     "artisan.storage.external_access",
     "artisan.utils",
@@ -358,8 +359,7 @@ def test_canonical_skills_are_discoverable_and_portable(tmp_path: Path) -> None:
             assert reference.is_relative_to(copied.resolve())
             assert reference.is_file()
             assert reference.read_text().strip()
-        if skill_name == "pipeline-operate":
-            _assert_portable_links(skill_md, copied)
+        _assert_portable_links(skill_md, copied)
         if references_dir.is_dir():
             reference_files = sorted(references_dir.rglob("*.md"))
             assert reference_files

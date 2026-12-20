@@ -30,6 +30,7 @@ from artisan.storage._retained_publication import (
     _validate_artifact_index,
 )
 from artisan.storage.core.artifact_store import ArtifactStore
+from artisan.storage.core.curator_membership import ACCEPTED_MEMBERSHIP_SCHEMA
 from artisan.storage.core.curator_provenance import artifact_edges, execution_edges
 from artisan.storage.core.table_schemas import (
     ARTIFACT_EDGES_SCHEMA,
@@ -356,7 +357,9 @@ class _PublicationView:
             for state in select_current_steps(attempts, pipeline_run_id)
         }
 
-    def accepted_artifact_ids_by_step(self, artifact_type: str) -> dict[int, set[str]]:
+    def accepted_artifact_ids_by_step(
+        self, artifact_type: str, *, pipeline_run_id: str | None = None
+    ) -> dict[int, set[str]]:
         """Read current accepted exports from the captured publication inventory."""
         from artisan.orchestration.engine.publication_runs import (
             _exports,
@@ -366,8 +369,48 @@ class _PublicationView:
 
         attempts = _validate_run_rows(self.manifest, self._lifecycle().collect())
         selected: dict[int, set[str]] = {}
-        for state in select_current_steps(attempts):
+        for state in select_current_steps(attempts, pipeline_run_id):
             for item in _exports(self.manifest, state):
                 if item.artifact_type == artifact_type:
                     selected.setdefault(state.step_number, set()).add(item.artifact_id)
         return selected
+
+    def accepted_membership_df(
+        self, *, pipeline_run_id: str | None = None
+    ) -> pl.DataFrame:
+        """Read run-scoped accepted membership with roles and origin steps."""
+        from artisan.orchestration.engine.publication_runs import (
+            _role_exports,
+            _validate_run_rows,
+        )
+        from artisan.storage.core.step_history import select_current_steps
+
+        attempts = _validate_run_rows(self.manifest, self._lifecycle().collect())
+        states = select_current_steps(attempts, pipeline_run_id)
+        rows = [
+            (
+                state.pipeline_run_id,
+                state.step_number,
+                state.step_name,
+                state.step_run_id,
+                role,
+                item.artifact_type,
+                item.artifact_id,
+            )
+            for state in states
+            for role, item in _role_exports(self.manifest, state)
+        ]
+        if not rows:
+            return pl.DataFrame(schema=ACCEPTED_MEMBERSHIP_SCHEMA)
+        base_schema = {
+            k: v
+            for k, v in ACCEPTED_MEMBERSHIP_SCHEMA.items()
+            if k != "origin_step_number"
+        }
+        base = pl.DataFrame(rows, schema=base_schema, orient="row").unique()
+        index = self._artifact_index().select("artifact_id", "origin_step_number")
+        return (
+            base.join(index, on="artifact_id", how="left")
+            .select(list(ACCEPTED_MEMBERSHIP_SCHEMA))
+            .sort("step_number", "role", "artifact_id")
+        )

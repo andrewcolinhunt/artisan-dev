@@ -161,12 +161,14 @@ def seal_callee_payload(
     application_modules: tuple[str, ...] = (),
 ) -> PreparedCalleePayload:
     """Seal an isolated or remote callee target and bindings with worker bootstrap."""
+    from artisan.execution.runtime_compatibility import overlay_package_versions
     from artisan.execution.worker_bootstrap import serialize_worker_call
 
     prepared = serialize_worker_call(
         partial(_unpack_callee_target, captured, bindings),
         compatibility=compatibility,
         application_modules=application_modules,
+        overlay_packages=overlay_package_versions(bindings.worker),
     )
     return PreparedCalleePayload(header=prepared.header, payload=prepared.payload)
 

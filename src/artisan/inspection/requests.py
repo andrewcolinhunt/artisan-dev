@@ -11,9 +11,18 @@ from artisan.inspection._boundary import invalid_input
 from artisan.inspection._evidence import evidence_error
 from artisan.inspection._pagination import reject_cursor
 from artisan.visualization.comparison import ComparisonSpec
-from artisan.visualization.outcomes import AssessmentSpec, OutcomeSelection
+from artisan.visualization.outcomes import (
+    ArtifactId,
+    AssessmentSpec,
+    Label,
+    MetadataKey,
+    MetricPath,
+    OutcomeSelection,
+)
 
 PageLimit = Annotated[int, Field(strict=True, ge=1, le=100)]
+RowLimit = Annotated[int, Field(strict=True, ge=1, le=100)]
+StepNumber = Annotated[int, Field(strict=True, ge=0)]
 TailLines = Annotated[int, Field(strict=True, ge=1, le=1_000)]
 ProvenanceDepth = Annotated[int, Field(strict=True, ge=1, le=10)]
 CapabilityView = Literal["summary", "sources", "errors", "name_collisions"]
@@ -21,6 +30,10 @@ OperationSection = Literal[
     "all", "summary", "inputs", "outputs", "params", "examples", "tags"
 ]
 DiagnosisView = Literal["summary", "failures", "similar_runs", "upstream_edges"]
+MetricsView = Literal["schema", "values"]
+ArtifactView = Literal["summary", "content"]
+TimingsView = Literal["steps", "execution_stats", "executions"]
+DiagnosticsView = Literal["summary", "commands", "tool_output", "worker_log"]
 
 
 class Request(BaseModel):
@@ -118,18 +131,141 @@ class QueryArtifactsRequest(PagedRequest):
 
 
 class StepResultRequest(QueryArtifactsRequest):
-    """Select accepted artifact references at the highest current position with this name."""
+    """Select accepted artifact references for one step attempt and optional role."""
 
     pipeline_run_id: str
-    step_name: str
+    step_name: str | None = None
+    step_number: StepNumber | None = None
+    step_run_id: ArtifactId | None = None
+    role: str | None = None
+
+    @model_validator(mode="after")
+    def validate_step_selector(self) -> Self:
+        _require_step_selector(self.step_name, self.step_number, self.step_run_id)
+        return self
 
 
 class StepLogsRequest(Request):
-    """Request a bounded failure-log excerpt at the highest current position with this name."""
+    """Request a bounded failure-log excerpt for one selected step attempt."""
 
     pipeline_run_id: str
-    step_name: str
+    step_name: str | None = None
+    step_number: StepNumber | None = None
+    step_run_id: ArtifactId | None = None
     tail_lines: TailLines = 200
+
+    @model_validator(mode="after")
+    def validate_step_selector(self) -> Self:
+        _require_step_selector(self.step_name, self.step_number, self.step_run_id)
+        return self
+
+
+class InspectMetricsRequest(PagedRequest):
+    """Discover metric schema or read exact unrounded values for one step attempt."""
+
+    pipeline_run_id: Label
+    step_name: Label | None = None
+    step_number: StepNumber | None = None
+    step_run_id: ArtifactId | None = None
+    role: Label | None = None
+    view: MetricsView = "schema"
+    metric_paths: list[MetricPath] | None = None
+    metadata_keys: list[MetadataKey] | None = None
+
+    @field_validator("metadata_keys")
+    @classmethod
+    def normalize_keys(cls, value: list[MetadataKey] | None) -> list[MetadataKey]:
+        return sorted(set(value or []))
+
+    @field_validator("metric_paths")
+    @classmethod
+    def normalize_paths(cls, value: list[MetricPath] | None) -> list[MetricPath] | None:
+        if value is None:
+            return None
+        unique = [list(path) for path in sorted({tuple(path) for path in value})]
+        if len(unique) > 40:
+            invalid_input(
+                "metric_paths", "At most 40 distinct metric_paths may be selected"
+            )
+        return unique
+
+    @model_validator(mode="after")
+    def validate_request(self) -> Self:
+        _require_step_selector(self.step_name, self.step_number, self.step_run_id)
+        if self.view == "schema":
+            reject_cursor(self.cursor)
+        elif self.cursor is not None and self.step_run_id is None:
+            raise evidence_error(
+                ErrorCode.INVALID_EVIDENCE_CURSOR,
+                field="cursor",
+                hint="Continue with the exact step_run_id from the previous response.",
+            )
+        return self
+
+
+class InspectArtifactRequest(Request):
+    """Inspect one committed artifact's summary descriptors or bounded inline content."""
+
+    artifact_id: ArtifactId
+    view: ArtifactView = "summary"
+    metadata_keys: list[MetadataKey] | None = None
+    row_limit: RowLimit = 25
+    cursor: str | None = None
+
+    @field_validator("metadata_keys")
+    @classmethod
+    def normalize_keys(cls, value: list[MetadataKey] | None) -> list[MetadataKey]:
+        return sorted(set(value or []))
+
+    @model_validator(mode="after")
+    def validate_view(self) -> Self:
+        if self.view == "summary":
+            reject_cursor(self.cursor)
+        return self
+
+
+class InspectArraysRequest(PagedRequest):
+    """List ArrayArtifact descriptors across a run or selected step without payload reads."""
+
+    pipeline_run_id: Label
+    step_name: Label | None = None
+    step_number: StepNumber | None = None
+    step_run_id: ArtifactId | None = None
+    array_name: str | None = None
+    artifact_type: str | None = None
+
+
+class RunTimingsRequest(PagedRequest):
+    """Inspect step timings, execution phase stats, or outer execution membership."""
+
+    pipeline_run_id: Label
+    view: TimingsView = "steps"
+    step_name: Label | None = None
+    step_number: StepNumber | None = None
+    step_run_id: ArtifactId | None = None
+
+
+class ExecutionDiagnosticsRequest(PagedRequest):
+    """Inspect delivery diagnostics, commands, tool output, or worker log for one execution."""
+
+    execution_run_id: Label
+    view: DiagnosticsView = "summary"
+    invocation_id: Label | None = None
+    tail_lines: TailLines = 200
+
+    @model_validator(mode="after")
+    def validate_view(self) -> Self:
+        if self.view in {"summary", "tool_output", "worker_log"}:
+            reject_cursor(self.cursor)
+        if self.invocation_id is not None and self.view not in {
+            "commands",
+            "tool_output",
+        }:
+            invalid_input(
+                "invocation_id",
+                "invocation_id is available only for commands and tool_output views",
+            )
+        return self
 
 
 class ProvenanceRequest(PagedRequest):
@@ -164,6 +300,18 @@ class ComparisonRequest(PagedRequest):
     def validate_view(self) -> Self:
         _validate_attempts(self.view, self.cursor, self.baseline, self.candidate)
         return self
+
+
+def _require_step_selector(
+    step_name: str | None,
+    step_number: int | None,
+    step_run_id: str | None,
+) -> None:
+    if step_name is None and step_number is None and step_run_id is None:
+        invalid_input(
+            "step_name",
+            "Provide at least one of step_name, step_number, or step_run_id",
+        )
 
 
 def _validate_attempts(

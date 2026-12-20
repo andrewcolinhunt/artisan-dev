@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import os
 import sys
 import sysconfig
 from collections.abc import Iterator, Mapping, Sequence
@@ -12,6 +13,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import cast, get_args
 
+import tomli
 from packaging.utils import canonicalize_name
 from pydantic import BaseModel
 
@@ -28,10 +30,17 @@ from artisan.execution.environments.observed_sources import (
     observed_editable_owners,
     observed_editable_sources,
 )
-from artisan.execution.environments.source import source_entry
+from artisan.execution.environments.source import (
+    relative_path,
+    resolve_overlay_roots,
+    source_entry,
+)
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.artifact.registry import ArtifactTypeDef
-from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
+from artisan.schemas.execution.prepared_environment import (
+    PreparedNativeEnvironment,
+    is_overlay_root,
+)
 from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
 from artisan.schemas.operation_config.environment import Environment
 from artisan.utils.application_modules import validate_application_modules
@@ -51,6 +60,7 @@ def observed_controller_sources(
         _plan_definitions(plan, worker_environment=worker_environment),
         provider_types,
         application_modules=application_modules,
+        worker_environment=worker_environment,
     )
 
 
@@ -59,6 +69,7 @@ def observed_definition_sources(
     provider_types: Sequence[type],
     *,
     application_modules: Sequence[str] = (),
+    worker_environment: Environment | None = None,
 ) -> tuple[tuple[str, ...], dict[str, dict[str, Path]]]:
     """Collect observed import ownership for trusted live definition roots."""
     owners = installed_packages_distributions()
@@ -82,6 +93,14 @@ def observed_definition_sources(
         sources = observed_editable_sources(candidate_names, owners=owners)
     else:
         sources = observed_editable_sources(candidate_names)
+    if worker_environment is not None and worker_environment.extra_packages:
+        for overlay_name, overlay_files in _declared_overlay_sources(
+            worker_environment.extra_packages
+        ).items():
+            if overlay_name in sources:
+                msg = f"Overlay package {overlay_name!r} collides with an installed editable distribution"
+                raise ValueError(msg)
+            sources[overlay_name] = overlay_files
     names = collect_definition_packages(
         definitions,
         provider_types,
@@ -162,7 +181,12 @@ def collect_definition_packages(
             and resolved in _owned_paths(candidate, selection_paths, distribution_paths)
         }
         if len(matches) != 1:
-            msg = f"Worker module {name!r} has no unique qualified distribution owner"
+            msg = (
+                f"Worker module {name!r} has no unique qualified distribution owner; "
+                "install the package into the active environment or declare it via "
+                "Environment.from_pixi(..., extra_packages=[...]); bare PYTHONPATH "
+                "without a declared package owner is unsupported"
+            )
             raise ValueError(msg)
         packages.update(matches)
     return tuple(sorted(packages))
@@ -171,15 +195,35 @@ def collect_definition_packages(
 def qualified_controller_sources(
     declaration: Environment, target: PreparedNativeEnvironment
 ) -> dict[str, dict[str, Path]]:
-    """Bind controller editables to the prepared worker's exact source selection.
+    """Bind controller editables and overlays to the prepared worker's exact selection.
 
     Environment resolution has already checked the declared source fingerprint.
     This maps that selection to the controller's import paths without hashing
     the same source again. Ordinary installed wheels use metadata ownership.
     """
     root = cast("Path | Traversable", getattr(declaration.manifest, "parent", None))
+    overlay_roots = (
+        resolve_overlay_roots(declaration) if declaration.extra_packages else {}
+    )
     sources = {}
     for package in target.source.packages:
+        if is_overlay_root(package.root):
+            overlay_dir = overlay_roots.get(package.root)
+            if overlay_dir is None:
+                msg = (
+                    f"Prepared overlay package {package.name!r} is not declared on "
+                    "the worker environment"
+                )
+                raise ValueError(msg)
+            overlay_files: dict[str, Path] = {}
+            for payload in package.payloads:
+                entry = source_entry(overlay_dir, payload.source)
+                if not isinstance(entry, Path):
+                    msg = "Overlay worker code requires a filesystem source package"
+                    raise ValueError(msg)
+                overlay_files[payload.path] = entry
+            sources[package.name] = overlay_files
+            continue
         try:
             distribution = importlib.metadata.distribution(package.name)
         except importlib.metadata.PackageNotFoundError:
@@ -196,6 +240,73 @@ def qualified_controller_sources(
             files[payload.path] = entry
         sources[package.name] = files
     return sources
+
+
+def _declared_overlay_sources(
+    extra_packages: tuple[Path, ...],
+) -> dict[str, dict[str, Path]]:
+    """Map driver-imported files inside declared overlay packages to their owners."""
+    sources: dict[str, dict[str, Path]] = {}
+    for overlay_dir in extra_packages:
+        if not overlay_dir.is_dir() or overlay_dir.resolve() != overlay_dir:
+            msg = f"Overlay package root must be a resolved directory without symbolic links: {overlay_dir}"
+            raise ValueError(msg)
+        pyproject = source_entry(overlay_dir, "pyproject.toml")
+        if not pyproject.is_file():
+            msg = f"Overlay package requires a pyproject.toml: {overlay_dir}"
+            raise ValueError(msg)
+        document = tomli.loads(pyproject.read_bytes().decode("utf-8"))
+        project = document.get("project", {})
+        raw_name = project.get("name") if isinstance(project, dict) else None
+        if not isinstance(raw_name, str) or not raw_name:
+            msg = f"Overlay package requires a non-empty [project].name: {overlay_dir}"
+            raise ValueError(msg)
+        canonical = canonicalize_name(raw_name)
+        if canonical in sources:
+            msg = f"Duplicate overlay package name: {canonical!r}"
+            raise ValueError(msg)
+        wheel = (
+            document.get("tool", {})
+            .get("hatch", {})
+            .get("build", {})
+            .get("targets", {})
+            .get("wheel", {})
+        )
+        scan_roots = (
+            *wheel.get("packages", ()),
+            *wheel.get("only-include", ()),
+            *wheel.get("force-include", {}).keys(),
+        )
+        files: dict[str, Path] = {}
+        for scan_root in scan_roots:
+            entry = source_entry(overlay_dir, relative_path(scan_root))
+            if not isinstance(entry, Path):
+                continue
+            if entry.is_file():
+                files[scan_root] = entry
+            elif entry.is_dir():
+                _scan_overlay_directory(entry, scan_root, files)
+        sources[canonical] = files
+    return sources
+
+
+def _scan_overlay_directory(
+    directory: Path, prefix: str, files: dict[str, Path]
+) -> None:
+    with os.scandir(directory) as entries:
+        ordered = sorted(entries, key=lambda item: item.name)
+    for item in ordered:
+        if item.name == "__pycache__":
+            continue
+        if item.is_symlink():
+            msg = "Overlay package source trees cannot contain symbolic links"
+            raise ValueError(msg)
+        rel = f"{prefix}/{item.name}"
+        path = Path(item.path)
+        if item.is_dir(follow_symlinks=False):
+            _scan_overlay_directory(path, rel, files)
+        elif item.is_file(follow_symlinks=False):
+            files[rel] = path
 
 
 def _required_modules(

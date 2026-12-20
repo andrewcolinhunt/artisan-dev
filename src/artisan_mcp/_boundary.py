@@ -120,6 +120,13 @@ def require_delta_root(state: dict[str, Any]) -> str:
     return require_root(state["config"].delta_root)
 
 
+def require_store_roots(state: dict[str, Any]) -> tuple[str, str | None]:
+    """Bootstrap trusted applications and return ``(delta_root, files_root)``."""
+    root = require_delta_root(state)
+    files_root = getattr(state["config"], "files_root", None)
+    return root, files_root
+
+
 def inspection_tool(
     capability: str, arguments: dict[str, Any], *, ctx: Context | None = None
 ) -> ToolResult:
@@ -129,9 +136,15 @@ def inspection_tool(
     def payload() -> Any:
         prepared = _prepare_inspection(capability, json_ready(arguments))
         state = ctx.lifespan_context if ctx is not None else {}
-        root = require_delta_root(state) if prepared.definition.requires_store else None
+        if prepared.definition.requires_store:
+            root, files_root = require_store_roots(state)
+        else:
+            root, files_root = None, None
         return _dispatch_inspection(
-            prepared, delta_root=root, discovery=state.get("discovery")
+            prepared,
+            delta_root=root,
+            files_root=files_root,
+            discovery=state.get("discovery"),
         )
 
     return _render_wire(*_payload(capture(payload), json_ready))

@@ -38,7 +38,8 @@ def run_command(args: argparse.Namespace) -> int:
         sys.stderr.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     elif args.command == "guide" and args.inspection_command == "show":
         sys.stdout.write(
-            f"Artisan {payload['artisan_version']} | {payload['origin']} | "
+            f"{payload['distribution']} {payload['package_version']} | "
+            f"{payload['guide_id']}:{payload['topic']} | {payload['origin']} | "
             f"{payload['digest_algorithm']}:{payload['content_digest']}\n\n"
             + payload["markdown"]
         )
@@ -49,11 +50,11 @@ def run_command(args: argparse.Namespace) -> int:
 
 def _dispatch(args: argparse.Namespace) -> BaseModel:
     if args.command == "guide":
-        from artisan.inspection import list_operating_guides, read_operating_guide
+        from artisan.inspection import list_guides, read_guide
 
         if args.inspection_command == "list":
-            return list_operating_guides()
-        return read_operating_guide(args.topic)
+            return list_guides()
+        return read_guide(args.guide_id, args.topic)
 
     from artisan.inspection import describe_inspection, list_inspections
 
