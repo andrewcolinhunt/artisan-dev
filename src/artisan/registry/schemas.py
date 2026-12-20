@@ -13,23 +13,32 @@ there is no flat-form branch in any consumer.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from artisan.operations.base._param_docs import (
     _extract_arg_descriptions,
     _params_class,
 )
-from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.registry.models import InputSpecMetadata, OutputSpecMetadata
+
+if TYPE_CHECKING:
+    from artisan.composites.base.composite_definition import CompositeDefinition
+    from artisan.operations.base.operation_definition import OperationDefinition
+    from artisan.schemas.specs.input_spec import InputSpec
+    from artisan.schemas.specs.output_spec import OutputSpec
 
 
-def params_schema_for(op_cls: type[OperationDefinition]) -> dict[str, Any]:
-    """JSON Schema for an op's ``Params``, with docstring descriptions merged.
+def params_schema_for(
+    op_cls: type[OperationDefinition] | type[CompositeDefinition],
+) -> dict[str, Any]:
+    """JSON Schema for an op or composite's ``Params``, with docstrings merged.
 
     Args:
-        op_cls: The ``OperationDefinition`` subclass to inspect.
+        op_cls: The ``OperationDefinition`` or ``CompositeDefinition`` subclass
+            to inspect.
 
     Returns:
-        JSON Schema dict. For parameter-less ops (no ``params`` field
+        JSON Schema dict. For parameter-less definitions (no ``params`` field
         declared, or annotation is not a ``BaseModel``), returns the empty
         closed empty-object shape: ``{"type": "object", "title": "Params",
         "properties": {}, "additionalProperties": false}``.
@@ -48,3 +57,32 @@ def params_schema_for(op_cls: type[OperationDefinition]) -> dict[str, Any]:
         if "description" not in schema and prop_name in descriptions:
             schema["description"] = descriptions[prop_name]
     return base
+
+
+def input_spec_metadata(spec: InputSpec) -> InputSpecMetadata:
+    """Convert a declared ``InputSpec`` to its v1 registry metadata shape."""
+    return InputSpecMetadata(
+        artifact_type=spec.artifact_type,
+        required=spec.required,
+        description=spec.description,
+        materialize=spec.materialize,
+        hydrate=spec.hydrate,
+        with_associated=list(spec.with_associated),
+        resolve_references=spec.resolve_references,
+        has_default=spec.default is not None,
+    )
+
+
+def output_spec_metadata(spec: OutputSpec) -> OutputSpecMetadata:
+    """Convert a declared ``OutputSpec`` to its v1 registry metadata shape."""
+    return OutputSpecMetadata(
+        artifact_type=spec.artifact_type,
+        required=spec.required,
+        description=spec.description,
+        derives_from=(
+            {kind: list(roles) for kind, roles in spec.derives_from.items()}
+            if spec.derives_from is not None
+            else None
+        ),
+        optional_parent_roles=list(spec.optional_parent_roles),
+    )

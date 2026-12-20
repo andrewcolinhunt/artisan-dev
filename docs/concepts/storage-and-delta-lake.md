@@ -102,6 +102,26 @@ The orchestrator writes pending and running step snapshots directly. A terminal
 snapshot that accepts persisted results is staged with those results and becomes
 visible through their logical commit.
 
+### What persists to the store
+
+Every submitted step divides its data into three buckets:
+
+1. **Persisted scientific artifacts:** Only outputs declared on the outer
+   submitted step — plus support artifacts transitively referenced by those
+   outputs via `ArtifactTypeDef.reference_policy()` — commit to the scientific
+   artifact and provenance tables.
+2. **Ephemeral intermediates:** Internal composite child outputs not wired to
+   `ctx.output(...)` and callback outputs not re-emitted on the outer step stay
+   in worker memory/scratch and are never written to the store. Artisan
+   contracts lineage across discarded intermediates.
+3. **Diagnostics only:** Execution timings, `CommandRecording`, bounded
+   `tool_output`, GPU/resource observations, failure logs, and replay snapshots
+   live under `_artisan/diagnostics/` and are excluded from `PublicationExport`.
+
+To verify which outputs persist or stay ephemeral before executing a step, run
+`artisan op describe <name> --retention [--params JSON]` or call
+`artisan.registry.describe_retention()` in Python.
+
 ### The artifact index
 
 The `index` table maps each `artifact_id` to its type and origin step number.

@@ -80,7 +80,9 @@ def test_operation_sections_preserve_complete_schema_and_declared_order(metadata
         summary["output_count"],
         summary["example_count"],
         summary["tag_count"],
-    ) == (2, 1, 2, 2)
+        summary["calls_operations"],
+        summary["composition_status"],
+    ) == (2, 1, 2, 2, False, None)
     assert "params_schema" not in summary
     inputs = operation_payload("test_operation", "inputs", limit=1)
     assert inputs["items"][0]["role"] == "a"
@@ -268,3 +270,80 @@ def test_failure_identity_narrows_without_reconstructing_redacted_diagnostics(
     identity = diagnosis_payload("/store", "run", "failures", "identity")
     assert "error" not in identity["items"][0]
     assert identity["items"][0]["code"] == "commit_failed"
+
+
+def test_operation_retention_section_and_composite_summary() -> None:
+    from artisan.composites.examples import GenerateAndScore
+    from artisan.inspection.api import inspect_evidence
+
+    _ = GenerateAndScore
+    summary = inspect_evidence(
+        "describe_operation", {"name": "generate_and_score", "section": "summary"}
+    )
+    summary_data = summary.model_dump(mode="json")
+    assert summary_data["kind"] == "composite"
+    assert summary_data["composition_status"] == "compiled_defaults"
+    assert summary_data["calls_operations"] is False
+
+    retention = inspect_evidence(
+        "describe_operation",
+        {
+            "name": "generate_and_score",
+            "section": "retention",
+            "params": {"count": 1},
+        },
+    )
+    retention_data = retention.model_dump(mode="json")
+    assert retention_data["section"] == "retention"
+    assert retention_data["kind"] == "composite"
+    assert [o["role"] for o in retention_data["persisted_outputs"]] == [
+        "dataset",
+        "metrics",
+    ]
+    assert [
+        (e["call_path"], e["role"])
+        for e in retention_data["ephemeral_composite_outputs"]
+    ] == [(["generate"], "datasets")]
+
+    with pytest.raises(ArtisanError) as caught:
+        inspect_evidence(
+            "describe_operation",
+            {"name": "generate_and_score", "section": "all", "params": {"count": 1}},
+        )
+    assert caught.value.code == ErrorCode.PARAM_TYPE_MISMATCH
+    assert caught.value.envelope.field == "params"
+
+    with pytest.raises(ArtisanError) as cursor_err:
+        inspect_evidence(
+            "describe_operation",
+            {"name": "generate_and_score", "section": "retention", "cursor": "0"},
+        )
+    assert cursor_err.value.code == ErrorCode.PARAM_TYPE_MISMATCH
+    assert cursor_err.value.envelope.field == "cursor"
+
+
+def test_retention_section_sanitizes_invalid_param_values() -> None:
+    from artisan.composites.examples import GenerateAndScore
+    from artisan.inspection.api import inspect_evidence
+
+    _ = GenerateAndScore
+    with pytest.raises(ArtisanError) as caught:
+        inspect_evidence(
+            "describe_operation",
+            {
+                "name": "generate_and_score",
+                "section": "retention",
+                "params": {"secret_unknown": "PRIVATE-VALUE-DO-NOT-ECHO"},
+            },
+        )
+    assert caught.value.code == ErrorCode.PARAM_TYPE_MISMATCH
+    assert "PRIVATE-VALUE-DO-NOT-ECHO" not in str(
+        caught.value.to_dict(include_cause=False)
+    )
+
+
+def test_capability_payload_reports_composites_count() -> None:
+    report = DiscoveryReport(operations_count=5, composites_count=2, sources=[])
+    summary = capability_payload(report)
+    assert summary["operations_count"] == 5
+    assert summary["composites_count"] == 2

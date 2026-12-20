@@ -52,7 +52,7 @@ class TransformScore(CompositeDefinition):
     }
 
     class Params(BaseModel):
-        scale_factor: float = 2.0
+        scale_factor: float = Field(default=2.0, description="Transform scale factor.")
 
     params: Params = Field(default_factory=Params)
 
@@ -121,7 +121,7 @@ class IterateAndSummarize(TransformScore):
     name = "compiler_iterate"
 
     class Params(BaseModel):
-        cycles: int = Field(default=2, ge=1)
+        cycles: int = Field(default=2, ge=1, description="Number of cycles.")
 
     params: Params = Field(default_factory=Params)
 
@@ -162,14 +162,16 @@ class EmptyOutput(CompositeDefinition):
 
 
 class NestedOptions(BaseModel):
-    factor: float = Field(default=1, alias="gain")
+    factor: float = Field(default=1, alias="gain", description="Nested scale factor.")
 
 
 class ParameterizedEmpty(EmptyOutput):
     name = "compiler_parameterized_empty"
 
     class Params(BaseModel):
-        options: NestedOptions = Field(default_factory=NestedOptions)
+        options: NestedOptions = Field(
+            default_factory=NestedOptions, description="Nested options model."
+        )
 
     params: Params = Field(default_factory=Params)
 
@@ -445,6 +447,14 @@ def test_compile_restores_strict_json_parameter_types() -> None:
         name = "compiler_strict_parameters"
 
         class Params(BaseModel):
+            """Strict typed parameters.
+
+            Attributes:
+                tags: Ordered strict string tags.
+                day: Strict date value.
+                identifier: Strict UUID value.
+            """
+
             model_config = ConfigDict(strict=True)
 
             tags: tuple[str, ...] = ("second", "first")
@@ -466,14 +476,14 @@ def test_compile_restores_strict_json_parameter_types() -> None:
 def test_compile_rejects_malformed_composite_parameter_pairs() -> None:
     class MissingField(EmptyOutput):
         class Params(BaseModel):
-            count: int = 1
+            count: int = Field(default=1, description="Fixture count.")
 
     class MissingModel(EmptyOutput):
         params: NestedOptions = Field(default_factory=NestedOptions)
 
     class WrongAnnotation(ParameterizedEmpty):
         class Params(BaseModel):
-            count: int = 1
+            count: int = Field(default=1, description="Fixture count.")
 
         params: NestedOptions = Field(default_factory=NestedOptions)
 
@@ -484,7 +494,7 @@ def test_compile_rejects_malformed_composite_parameter_pairs() -> None:
 
     class WrongDefault(ParameterizedEmpty):
         class Params(BaseModel):
-            count: int = 1
+            count: int = Field(default=1, description="Fixture count.")
 
         params: Params = Field(default_factory=dict)
 
@@ -508,6 +518,14 @@ def test_compile_canonicalizes_scalar_sets_without_sorting_sequences() -> None:
         name = "compiler_unordered_parameters"
 
         class Params(BaseModel):
+            """Unordered parameter fixtures.
+
+            Attributes:
+                tags: Set of tag names.
+                groups: Mapping of group names to frozensets.
+                order: Ordered sequence of strings.
+            """
+
             tags: set[str] = {"pear", "apple", "plum"}
             groups: dict[str, frozenset[int]] = {"group": frozenset({3, 1, 2})}
             order: list[str] = ["second", "first"]
@@ -531,7 +549,7 @@ def test_compile_preserves_lossless_custom_parameter_serialization() -> None:
         name = "compiler_custom_parameters"
 
         class Params(BaseModel):
-            label: str = "pear;apple"
+            label: str = Field(default="pear;apple", description="Custom label.")
 
             @field_serializer("label", when_used="json")
             def serialize_label(self, label: str) -> str:
@@ -554,7 +572,7 @@ def test_compile_rejects_lossy_serialization_and_structured_sets() -> None:
         name = "compiler_lossy_parameters"
 
         class Params(BaseModel):
-            count: int = 3
+            count: int = Field(default=3, description="Lossy counter.")
 
             @field_serializer("count")
             def serialize_count(self, count: int) -> int:
@@ -566,7 +584,9 @@ def test_compile_rejects_lossy_serialization_and_structured_sets() -> None:
         name = "compiler_structured_sets"
 
         class Params(BaseModel):
-            pairs: set[tuple[int, int]] = {(1, 2), (3, 4)}
+            pairs: set[tuple[int, int]] = Field(
+                default={(1, 2), (3, 4)}, description="Structured set fixture."
+            )
 
         params: Params = Field(default_factory=Params)
 
@@ -645,7 +665,9 @@ def test_compile_rejects_nonstring_mapping_keys_before_losing_key_types() -> Non
         name = "compiler_numeric_keys"
 
         class Params(BaseModel):
-            groups: dict[int, set[str]] = {1: {"pear", "apple"}}
+            groups: dict[int, set[str]] = Field(
+                default={1: {"pear", "apple"}}, description="Numeric key mapping."
+            )
 
         params: Params = Field(default_factory=Params)
 
@@ -661,7 +683,9 @@ def test_compile_rejects_hash_seed_dependent_custom_set_serialization(
         name = "compiler_custom_set"
 
         class Params(BaseModel):
-            tags: set[str] = {"pear", "apple", "plum"}
+            tags: set[str] = Field(
+                default={"pear", "apple", "plum"}, description="Custom-serialized set."
+            )
 
             @field_serializer("tags", when_used=when_used)
             def serialize_tags(self, tags: set[str]) -> str:

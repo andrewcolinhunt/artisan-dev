@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    field_validator,
+    model_validator,
+)
 
 from artisan.errors import ErrorCode
 from artisan.inspection._boundary import invalid_input
@@ -27,7 +34,7 @@ TailLines = Annotated[int, Field(strict=True, ge=1, le=1_000)]
 ProvenanceDepth = Annotated[int, Field(strict=True, ge=1, le=10)]
 CapabilityView = Literal["summary", "sources", "errors", "name_collisions"]
 OperationSection = Literal[
-    "all", "summary", "inputs", "outputs", "params", "examples", "tags"
+    "all", "summary", "inputs", "outputs", "params", "examples", "tags", "retention"
 ]
 DiagnosisView = Literal["summary", "failures", "similar_runs", "upstream_edges"]
 MetricsView = Literal["schema", "values"]
@@ -65,7 +72,7 @@ class ListOperationsRequest(PagedRequest):
     """Select registered operations with normalized case-insensitive queries."""
 
     query: str | None = None
-    kind: Literal["creator", "curator"] | None = None
+    kind: Literal["creator", "curator", "composite"] | None = None
     tag: str | None = None
     detail: Literal["summary", "identity"] = "summary"
 
@@ -76,15 +83,21 @@ class ListOperationsRequest(PagedRequest):
 
 
 class DescribeOperationRequest(PagedRequest):
-    """Select complete operation metadata or one paged metadata section."""
+    """Select complete operation metadata, retention preview, or one paged section."""
 
     name: str
     section: OperationSection = "all"
+    params: dict[str, JsonValue] | None = None
 
     @model_validator(mode="after")
     def validate_section(self) -> Self:
-        if self.section in {"all", "summary", "params"}:
+        if self.section in {"all", "summary", "params", "retention"}:
             reject_cursor(self.cursor)
+        if self.params is not None and self.section != "retention":
+            invalid_input(
+                "params",
+                "Parameters are accepted only when section is 'retention'",
+            )
         return self
 
 

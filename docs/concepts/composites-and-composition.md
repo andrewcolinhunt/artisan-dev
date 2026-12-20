@@ -79,11 +79,25 @@ owned work to close; an unavailable closure acknowledgement remains uncertain.
 
 ## Persistence, lineage, and caching
 
-`ctx.output` selects exported occurrences. Artisan also retains any support
-artifacts required by their artifact types. It projects lineage across discarded
-intermediates to preserve ancestry between retained inputs and outputs. Direct
-relationships between retained artifacts remain distinct from ancestry created
-by collapsing a path.
+Artifact retention follows one three-bucket boundary across operations and
+composites:
+
+- **Persisted scientific artifacts:** Only outputs declared on the outer
+  submitted step (`ctx.output` for composites) plus support artifacts
+  transitively referenced by those outputs through
+  `ArtifactTypeDef.reference_policy()` commit to the store.
+- **Ephemeral intermediates:** Unexported composite child outputs and callback
+  outputs not re-emitted on the outer step remain temporary in worker memory or
+  scratch. Artisan projects lineage across discarded intermediates to preserve
+  ancestry between retained inputs and outputs, while keeping direct
+  relationships distinct from collapsed ancestry.
+- **Diagnostics only:** Execution timings, `CommandRecording`, bounded
+  `tool_output`, GPU/resource observations, failure logs, and replay snapshots
+  live under `_artisan/diagnostics/` and are excluded from `PublicationExport`.
+
+Preview a composite's persisted and ephemeral roles before running via
+`artisan.registry.describe_retention(Composite, params=...)` or
+`artisan op describe <name> --retention [--params JSON]`.
 
 For prediction followed by measurement, export the structure and its metric to
 keep their direct relationship. For repeated refinement, export the final

@@ -66,6 +66,15 @@ class TestParamsSchemaFor:
             "additionalProperties": False,
         }
 
+    def test_composite_params_schema_supported(self) -> None:
+        from artisan.composites.examples import TransformAndScore
+
+        schema = params_schema_for(TransformAndScore)
+        assert (
+            schema["properties"]["scale_factor"]["description"]
+            == "CSV coordinate multiplier"
+        )
+
 
 class TestFieldPrecedence:
     """``Field(description=...)`` always wins over docstring extraction."""

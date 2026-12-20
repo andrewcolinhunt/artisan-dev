@@ -49,7 +49,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     op_list = op_sub.add_parser("list", help="List registered operations")
     op_list.add_argument(
-        "--kind", choices=["creator", "curator"], help="Restrict to one op kind"
+        "--kind",
+        choices=["creator", "curator", "composite"],
+        help="Restrict to one definition kind",
     )
     op_list.add_argument(
         "--query", help="Substring match on name or description (case-insensitive)"
@@ -62,9 +64,19 @@ def _build_parser() -> argparse.ArgumentParser:
     op_list.set_defaults(func=_op_list)
 
     describe = op_sub.add_parser(
-        "describe", help="Full metadata for one operation (schemas, examples)"
+        "describe", help="Full metadata or retention preview for one operation"
     )
-    describe.add_argument("operation", help="Registered operation name")
+    describe.add_argument("operation", help="Registered operation or composite name")
+    describe.add_argument(
+        "--params",
+        default=None,
+        help="Parameters JSON object for composite compilation or --retention",
+    )
+    describe.add_argument(
+        "--retention",
+        action="store_true",
+        help="Show static pre-execution persistence and ephemeral-output summary",
+    )
     _add_load_module_arg(
         describe,
         help_text="Load an installed trusted application or operation module (repeatable)",
@@ -422,8 +434,11 @@ def _render(payload: Any, *, json_mode: bool) -> str:
     if isinstance(payload, pl.DataFrame):
         return str(payload)
     if isinstance(payload, BaseModel):
+        format_text = getattr(payload, "format_text", None)
+        if callable(format_text):
+            return str(format_text())
         return json.dumps(payload.model_dump(), indent=2, default=str)
-    lines = [f"{s.name:<32} {s.kind:<8} {s.description}" for s in payload]
+    lines = [f"{s.name:<32} {s.kind:<10} {s.description}" for s in payload]
     return "\n".join(lines) if lines else "(no operations registered)"
 
 
@@ -458,17 +473,67 @@ def _op_list(args: argparse.Namespace) -> int:
 
 
 def _op_describe(args: argparse.Namespace) -> int:
-    """Full ``OperationMetadata`` for one op (examples included)."""
+    """Full ``OperationMetadata`` or static ``RetentionSummary`` for one definition."""
 
     def payload() -> Any:
+        from pydantic import ValidationError
+
         from artisan import registry
+        from artisan.errors import ArtisanError, ErrorCode
         from artisan.utils.application_modules import resolve_application_modules
 
+        parsed_params = _parse_cli_params(args.params)
         modules = resolve_application_modules(args.load_module)
         registry.discover(modules, include_environment=False)
-        return registry.describe(args.operation)
+        try:
+            if args.retention:
+                return registry.describe_retention(args.operation, params=parsed_params)
+            if parsed_params is not None:
+                return registry.describe(args.operation, params=parsed_params)
+            return registry.describe(args.operation)
+        except ArtisanError:
+            raise
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise ArtisanError(
+                ErrorCode.PARAM_TYPE_MISMATCH,
+                str(exc),
+                error_type="validation",
+                operation_name=args.operation,
+                field="params",
+                hint="Pass valid parameters matching the operation's Params schema with --params.",
+                recovery_hint="CHECK_INPUT",
+            ) from exc
 
     return _emit(args, payload, bootstrap_store=False)
+
+
+def _parse_cli_params(raw_params: str | None) -> dict[str, Any] | None:
+    """Parse an optional ``--params`` JSON object into a dict."""
+    if raw_params is None:
+        return None
+    from artisan.errors import ArtisanError, ErrorCode
+
+    try:
+        parsed = json.loads(raw_params)
+    except ValueError as exc:
+        raise ArtisanError(
+            ErrorCode.PARAM_TYPE_MISMATCH,
+            f"Invalid JSON for --params: {exc}",
+            error_type="validation",
+            field="params",
+            hint="Pass a valid JSON object for --params.",
+            recovery_hint="CHECK_INPUT",
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ArtisanError(
+            ErrorCode.PARAM_TYPE_MISMATCH,
+            "--params must be a JSON object",
+            error_type="validation",
+            field="params",
+            hint='Pass a JSON object (e.g. \'{"key": "value"}\').',
+            recovery_hint="CHECK_INPUT",
+        )
+    return parsed
 
 
 def _runs(args: argparse.Namespace) -> int:

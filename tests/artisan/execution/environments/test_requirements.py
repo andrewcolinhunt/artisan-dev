@@ -39,8 +39,10 @@ class CommandLoop(CompositeDefinition):
     outputs: ClassVar = {"output": OutputSpec(artifact_type="csv")}
 
     class Params(BaseModel):
-        count: int = Field(default=2, ge=1)
-        seconds: int = Field(default=1, ge=1)
+        count: int = Field(default=2, ge=1, description="Number of loop iterations.")
+        seconds: int = Field(
+            default=1, ge=1, description="Wait duration per tool call."
+        )
 
     params: Params = Field(default_factory=Params)
 

@@ -6,6 +6,7 @@ from typing import Literal
 
 from fastmcp import Context, FastMCP
 from fastmcp.tools import ToolResult
+from pydantic import JsonValue
 
 from artisan.inspection.models import (
     CapabilityResult,
@@ -18,6 +19,7 @@ from artisan.inspection.requests import (
     OperationSection,
     PageLimit,
 )
+from artisan.registry.models import DefinitionKind
 from artisan_mcp._boundary import inspection_tool
 from artisan_mcp._common import READ_ONLY
 
@@ -46,18 +48,18 @@ def register(mcp: FastMCP) -> None:
     @mcp.tool(annotations=READ_ONLY, output_schema=output_schema(OperationList))
     def artisan_list_operations(
         query: str | None = None,
-        kind: Literal["creator", "curator"] | None = None,
+        kind: DefinitionKind | None = None,
         tag: str | None = None,
         detail: Literal["summary", "identity"] = "summary",
         limit: PageLimit = 50,
         cursor: str | None = None,
     ) -> ToolResult:
-        """List registered operations using AND-combined query, kind and tag filters.
+        """List registered operations and composites using query, kind and tag filters.
 
         Summary rows contain descriptions and roles, never parameter schemas.
-        Use detail='identity' if one summary is too large. Each page reports its
-        selected total, omissions and continuation. Use artisan_describe_operation
-        for a candidate's complete contract or selected metadata section.
+        Filter kind by creator, curator or composite. Use detail='identity' if
+        one summary is too large. Each page reports its selected total,
+        omissions and continuation. Use artisan_describe_operation for contracts.
         """
         return inspection_tool(
             "list_operations",
@@ -75,17 +77,24 @@ def register(mcp: FastMCP) -> None:
     def artisan_describe_operation(
         name: str,
         section: OperationSection = "all",
+        params: dict[str, JsonValue] | None = None,
         limit: PageLimit = 50,
         cursor: str | None = None,
     ) -> ToolResult:
-        """Describe an operation's contracts, parameters and declared usage examples.
+        """Describe an operation or composite's contracts, parameters and retention.
 
         The all section returns complete metadata when it fits. Select summary,
-        inputs, outputs, params, examples or tags to narrow evidence. Role/example
-        lists page; parameter schemas remain whole with their references. An
-        oversized indivisible section requires source or Python inspection.
+        inputs, outputs, params, examples, tags or retention to narrow evidence.
+        Pass params with section='retention' to preview static persistence and
+        ephemeral outputs under explicit parameters without launching workers.
         """
         return inspection_tool(
             "describe_operation",
-            {"name": name, "section": section, "limit": limit, "cursor": cursor},
+            {
+                "name": name,
+                "section": section,
+                "params": params,
+                "limit": limit,
+                "cursor": cursor,
+            },
         )
