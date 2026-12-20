@@ -35,7 +35,8 @@ from artisan.visualization.outcomes import (
 )
 
 COMPARISON_EVALUATOR_VERSION = "1"
-type CaseKey = int | str
+type ScalarCaseKey = int | str
+type CaseKey = ScalarCaseKey | list[ScalarCaseKey]
 type Direction = Literal["higher", "lower", "neutral"]
 type Classification = Literal["improved", "regressed", "unchanged", "changed"]
 type ComparisonStatus = Literal["unavailable", "ambiguous", "no_pairs", "compared"]
@@ -64,10 +65,29 @@ class ComparisonMetric(StrictModel):
 
 
 class MetadataKeyMatch(StrictModel):
-    """Match observations by one exact, typed artifact metadata value."""
+    """Match observations by one or more exact, typed artifact metadata values."""
 
     kind: Literal["metadata_key"] = "metadata_key"
-    key: MetadataKey
+    key: MetadataKey | None = None
+    keys: Annotated[list[MetadataKey], Field(min_length=1, max_length=5)] | None = None
+
+    @model_validator(mode="after")
+    def _validate_keys(self) -> MetadataKeyMatch:
+        if (self.key is None) == (self.keys is None):
+            msg = "MetadataKeyMatch requires exactly one of 'key' or 'keys'"
+            raise ValueError(msg)
+        if self.keys is not None and len(set(self.keys)) != len(self.keys):
+            msg = "Composite metadata keys must be unique"
+            raise ValueError(msg)
+        return self
+
+    @property
+    def match_keys(self) -> tuple[str, ...]:
+        """Return the ordered metadata keys used to pair observations."""
+        if self.key is not None:
+            return (self.key,)
+        assert self.keys is not None
+        return tuple(self.keys)
 
 
 class ExplicitPair(StrictModel):
@@ -387,9 +407,7 @@ def _match_observations(
     if isinstance(rule, ExplicitPairsMatch):
         matches = _match_explicit(baseline.observations, candidate.observations, rule)
     else:
-        matches = _match_metadata(
-            baseline.observations, candidate.observations, rule.key
-        )
+        matches = _match_metadata(baseline.observations, candidate.observations, rule)
     matches.unmatched.sort(
         key=lambda row: (row.side != "baseline", row.observation.artifact_id)
     )
@@ -419,24 +437,40 @@ def _diagnostic(
     )
 
 
-def _key_groups(
-    observations: list[MetricObservation],
-    side: _Side,
-    metadata_key: str,
-    matches: _Matches,
-) -> dict[CaseKey, list[MetricObservation]]:
-    groups: dict[CaseKey, list[MetricObservation]] = {}
-    for observation in observations:
-        selected = observation.metadata[metadata_key]
+def _extract_case_key(
+    observation: MetricObservation, metadata_keys: tuple[str, ...]
+) -> tuple[tuple[ScalarCaseKey, ...] | None, str | None]:
+    parts: list[ScalarCaseKey] = []
+    for metadata_key in metadata_keys:
+        selected = observation.metadata.get(metadata_key)
+        if selected is None:
+            return None, "missing_key"
         value = selected.value
         if selected.status == "present" and (
             type(value) is int or (isinstance(value, str) and value)
         ):
-            groups.setdefault(value, []).append(observation)
+            parts.append(value)
         else:
             reason = selected.reason or (
                 "missing_key" if selected.status == "missing" else "invalid_key_type"
             )
+            return None, reason
+    return tuple(parts), None
+
+
+def _key_groups(
+    observations: list[MetricObservation],
+    side: _Side,
+    metadata_keys: tuple[str, ...],
+    matches: _Matches,
+) -> dict[tuple[ScalarCaseKey, ...], list[MetricObservation]]:
+    groups: dict[tuple[ScalarCaseKey, ...], list[MetricObservation]] = {}
+    for observation in observations:
+        key_tuple, reason = _extract_case_key(observation, metadata_keys)
+        if key_tuple is not None:
+            groups.setdefault(key_tuple, []).append(observation)
+        else:
+            assert reason is not None
             matches.invalid.append(
                 _diagnostic(observation, side, "invalid_key", reason)
             )
@@ -444,26 +478,33 @@ def _key_groups(
 
 
 def _match_metadata(
-    baseline: list[MetricObservation], candidate: list[MetricObservation], key: str
+    baseline: list[MetricObservation],
+    candidate: list[MetricObservation],
+    rule: MetadataKeyMatch,
 ) -> _Matches:
     matches = _Matches()
-    baseline_groups = _key_groups(baseline, "baseline", key, matches)
-    candidate_groups = _key_groups(candidate, "candidate", key, matches)
+    metadata_keys = rule.match_keys
+    composite = rule.keys is not None
+    baseline_groups = _key_groups(baseline, "baseline", metadata_keys, matches)
+    candidate_groups = _key_groups(candidate, "candidate", metadata_keys, matches)
     keys = sorted(
         baseline_groups.keys() | candidate_groups.keys(),
-        key=lambda value: (isinstance(value, str), value),
+        key=lambda parts: tuple((isinstance(part, str), part) for part in parts),
     )
-    for value in keys:
-        left, right = baseline_groups.get(value, []), candidate_groups.get(value, [])
+    for parts in keys:
+        reported_key: CaseKey = list(parts) if composite else parts[0]
+        left, right = baseline_groups.get(parts, []), candidate_groups.get(parts, [])
         if len(left) > 1 or len(right) > 1:
             matches.ambiguous_key_count += 1
             for side, observations in zip(_SIDES, (left, right), strict=True):
                 matches.invalid.extend(
-                    _diagnostic(item, side, "ambiguous_key", "duplicate_key", value)
+                    _diagnostic(
+                        item, side, "ambiguous_key", "duplicate_key", reported_key
+                    )
                     for item in observations
                 )
         elif left and right:
-            matches.pairs.append(_StructuralPair(left[0], right[0], key=value))
+            matches.pairs.append(_StructuralPair(left[0], right[0], key=reported_key))
         else:
             side = "baseline" if left else "candidate"
             observations = left if left else right
@@ -473,7 +514,7 @@ def _match_metadata(
                     side,
                     "unmatched",
                     "key_absent_on_other_side",
-                    value,
+                    reported_key,
                 )
             )
     return matches

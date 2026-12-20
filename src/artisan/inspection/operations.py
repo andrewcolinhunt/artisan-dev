@@ -29,6 +29,7 @@ def capability_payload(
         "artisan_version": __version__,
         "read_only": True,
         "delta_root": None,
+        "files_root": None,
         "view": view,
         "operations_count": report["operations_count"],
         "composites_count": report["composites_count"],

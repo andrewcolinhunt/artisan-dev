@@ -34,7 +34,12 @@ Configure one `ModalRunner` per distinct tool-environment family:
 cached below worker dependencies and local packages) into the local prepared
 Modal image cache, verifies controller compatibility, and deploys fixed-name
 `AssignmentWorker` and `CallbackWorker` classes tagged with `artisan_image_id`.
-Deployment does not bake `gpu`, `volumes`, or `max_containers` into the app.
+Deployment does not bake `gpu`, `volumes`, `max_containers`, or
+`callback_max_containers` into the app. For pure-Python experiment packages
+that reuse the base worker environment's locked dependencies, pass
+`Environment.from_pixi(base_manifest, name="default", extra_packages=(pkg_dir,))`;
+overlay wheels install in the top `worker-code` layer while reusing cached
+`tool_dirs` and `worker-deps` layers.
 
 `prepare()` still validates `runner_resources` before building or deploying.
 When preparing GPU operations whose defaults omit `gpu_type`, pass either
@@ -117,7 +122,7 @@ image binding, hydrates `Cls.from_name(...)` for both `AssignmentWorker` and
 `verify_modal_function()` and `capture_worker_gpu()` (checking `nvidia-smi`
 hardware class, device count, and CUDA loader) before unpickling the assignment.
 
-## Remote callbacks (`called_operations` and `callback_app_names`)
+## Remote callbacks (`called_operations`, `callback_app_names`, `callback_max_containers`)
 
 When a parent creator invokes configured callees via `run_operation`, pass the
 exact same `called_operations` mapping to `runner.prepare(...)` and pipeline
@@ -129,6 +134,17 @@ submission:
 - **`callback_app_names`:** Map only isolated callee keys to explicit app names.
   Passing a key that targets an in-process callee or an unknown key raises
   `ValueError`.
+- **`callback_max_containers`:** Map isolated callee keys to a positive integer
+  or `None` to cap each `CallbackWorker` pool independently (rejects in-process
+  keys, unknown keys, `bool`, and values `< 1`). `ModalRunner.max_containers`
+  caps only the parent `AssignmentWorker` pool and is **not** inherited by
+  isolated callbacks; omitted callbacks remain `None`.
+- **Workspace GPU quota deadlock warning:** Modal enforces `max_containers` per
+  distinct `with_options` profile on an app, while workspace GPU quotas are
+  shared account-wide. If parent containers fill 100% of the workspace GPU
+  quota, isolated GPU callbacks cannot start and deadlock until parents time
+  out. Always keep parent `max_containers < workspace GPU quota` and budget
+  `max_containers` and `callback_max_containers` together.
 - **Fallback names and collisions:** Isolated callees omitted from
   `callback_app_names` derive `<app_name>-cb-<key>` (sanitized) and fail if the
   derived name exceeds Modal's 64-character limit. Distinct images cannot share
@@ -143,6 +159,11 @@ submission:
   foreign tool environment per isolated callback entry. Nested callbacks
   (`calls_operations = True` inside a callee or composite callback) are
   forbidden.
+- **Driver-only credentials:** Container `MODAL_*` variables are an internal
+  Artisan transport detail (and stripped from tool subprocesses). Operations
+  must remain pure and must never upload to Modal volumes or external services
+  inside `preprocess()`, `execute_function()`, or `postprocess()`; perform
+  external uploads from the local driver after `pipeline.run(...)` commits.
 
 ## Parallel multi-family preparation
 
@@ -236,7 +257,8 @@ def prepare_families(
   callees).
 - **Excluded from `ModalSoftware.software_digest`:** operational placement knobs
   — `cpus` (`milli_cpu`), `memory_gb` (`memory_mb`), `time_limit`
-  (`timeout_seconds`), `volumes`, `app_name`, `image_id`, and `max_containers`.
+  (`timeout_seconds`), `volumes`, `app_name`, `image_id`, `max_containers`, and
+  `callback_max_containers`.
   Changing these reuses cached results while recording the actual placement of
   newly executed units in `ExecutionResourcesObservation` under
   `_artisan/diagnostics/` (omitted from `PublicationExport`).

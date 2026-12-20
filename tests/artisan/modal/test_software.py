@@ -296,12 +296,17 @@ def test_software_accepts_in_process_and_remote_callbacks_and_rejects_mismatches
         function,
         remote_callees=(remote_callee,),
     )
-    # Operational timeout change on remote callee does NOT bust software_digest.
+    # Operational timeout and max_containers changes on remote callee do NOT bust software_digest.
     changed_timeout_remote = remote_callee.model_copy(
         update={"function": function.model_copy(update={"timeout_seconds": 120})}
     )
     assert (
         replace(valid_remote, remote_callees=(changed_timeout_remote,)).software_digest
+        == valid_remote.software_digest
+    )
+    changed_cap_remote = remote_callee.model_copy(update={"max_containers": 12})
+    assert (
+        replace(valid_remote, remote_callees=(changed_cap_remote,)).software_digest
         == valid_remote.software_digest
     )
     # Scientific GPU change on remote callee DOES bust software_digest.

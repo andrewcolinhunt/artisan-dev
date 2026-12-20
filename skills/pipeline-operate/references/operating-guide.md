@@ -45,14 +45,14 @@ known, use a small `list_runs` page and the conversation to identify it. Ask whe
 several targets fit. Choose the newest only when requested; an empty response
 alone establishes neither target existence nor success.
 
-Within a run, a name-only step result or log read selects the current attempt
-at the highest logical step number that matches the name, even when that
-attempt has no outputs or failure logs. For another current position, query
-accepted artifact references and match `current_step_number`. Assessment and
-comparison selectors accept `step_number` to require a position. Python's
-`inspect_step`, `inspect_csv`, `inspect_metrics` and `inspect_arrays` accept
-`step_run_id` for historical artifact reads. State when the available log reader
-cannot select the requested occurrence.
+Within a run, a name-only step selector selects the current attempt at the
+highest logical step number that matches the name, even when that attempt has
+no outputs or failure logs. Pass `step_number` to target an earlier current
+position, or `step_run_id` to pin a specific current or historical attempt
+across `get_step_result`, `get_step_logs`, `inspect_metrics`, `inspect_arrays`,
+`get_run_timings`, `assess_outcomes`, and `compare_runs`. Python's
+`inspect_step`, `inspect_csv`, `inspect_metrics`, `inspect_arrays`, and
+`read_metric_schema` accept the same step/attempt coordinates.
 
 Keep returned exact `step_run_id` values for assessment/comparison follow-ups.
 Never invent an attempt ID. Historical selections and current attempts answer
@@ -72,8 +72,13 @@ from live schemas rather than treating this table as a signature catalogue.
 | Find a run | `list_runs` | Retain the selected ID for subsequent reads. |
 | Inspect progress | `get_run_status` | `last_status` is the most recently updated step/attempt, not whole-run success. |
 | Diagnose a failure | `diagnose_run` | Suggested actions are hypotheses to verify against logs and provenance. |
-| Inspect accepted outputs | `query_artifacts`, `get_step_result` | Membership references are neither metric payloads nor a quality verdict. |
-| Read failure output | `get_step_logs` | Bounded local failure-log tails, not complete or successful-execution logs. |
+| Inspect accepted outputs | `query_artifacts`, `get_step_result` | `get_step_result` preserves each output `role` and lists `available_roles`; membership references are not quality verdicts. |
+| Discover metric schema & values | `inspect_metrics` | `view="schema"` discovers exact nested paths and unrounded min/max before `assess_outcomes`; `view="values"` reads exact unrounded JSON (`role` auto-selects if unique). |
+| Inspect one artifact | `inspect_artifact` | `view="summary"` gives descriptors for all types; `view="content"` gives exact metric/config JSON or paged CSV rows (binary/array content requires Python hydration). |
+| List array descriptors | `inspect_arrays` | Lists `ArrayArtifact` descriptors with zero binary buffer reads. |
+| Inspect timings & executions | `get_run_timings` | `steps`, `execution_stats`, or `executions` (exposes succeeded and failed outer `execution_run_id`s). |
+| Inspect execution diagnostics | `get_execution_diagnostics` | `summary` (`gpu_host`, `execution_resources`), `commands`, `tool_output` (success or failure), or `worker_log` for one `execution_run_id`. |
+| Read failure output | `get_step_logs` | Bounded local failure-log tails across failed executions in a step attempt. |
 | Trace an artifact | `get_provenance_graph` | Direction, seed, depth and coverage limits remain relevant. |
 | Assess a goal | `assess_outcomes` | Explicit criteria assess the complete selected accepted population. |
 | Compare results | `compare_runs` | Explicit correspondence and comparable measurements are required. |
@@ -141,11 +146,12 @@ cannot append more steps.
 
 ## Inspect commands, worker logs, execution diagnostics and replay
 
-For one exact `execution_run_id`, `inspect_commands(delta_root, execution_run_id)`
-and `inspect_worker_log(delta_root, execution_run_id)` from
-`artisan.visualization` return recorded command invocations (argv, working
-directory, tool metadata, exit codes, redacted environment variable names) and
-the provider/worker log (`None` when absent).
+For one exact `execution_run_id`, `inspect_commands`, `inspect_worker_log`, and
+`inspect_delivery_diagnostics` from `artisan.visualization` (or the bounded
+`get_execution_diagnostics` capability) return recorded command invocations
+(argv, working directory, tool metadata, exit codes, redacted environment
+variable names), provider/worker logs, and `DeliveryDiagnostics` (`gpu_host`,
+`execution_resources`, sanitized `tool_output`, and per-invocation timings).
 
 To reproduce one committed execution unit in a fresh diagnostic directory
 without touching ordinary cache entries, run:

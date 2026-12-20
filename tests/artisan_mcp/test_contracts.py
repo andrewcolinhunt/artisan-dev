@@ -60,7 +60,7 @@ def test_all_advertised_schemas_include_typed_success_and_error_branches(make_ap
     async def check():
         async with Client(make_app()) as client:
             tools = await client.list_tools()
-            assert len(tools) == 12
+            assert len(tools) == 17
             for tool in tools:
                 schema = tool.outputSchema
                 assert schema["type"] == "object", tool.name
@@ -120,6 +120,25 @@ def test_advertised_schemas_validate_existing_tool_views(make_app, seeded_run):
                 {"pipeline_run_id": seeded_run.run_id, "step_name": "transform"},
             ),
             ("artisan_get_provenance_graph", {"artifact_id": "a" * 32}),
+            (
+                "artisan_inspect_artifact",
+                {"artifact_id": seeded_run.metric_id, "view": "summary"},
+            ),
+            (
+                "artisan_inspect_artifact",
+                {"artifact_id": seeded_run.metric_id, "view": "content"},
+            ),
+            (
+                "artisan_inspect_arrays",
+                {"pipeline_run_id": seeded_run.run_id},
+            ),
+        ]
+        + [
+            (
+                "artisan_get_run_timings",
+                {"pipeline_run_id": seeded_run.run_id, "view": view},
+            )
+            for view in ("steps", "execution_stats", "executions")
         ]
         + [
             (

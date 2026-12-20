@@ -14,6 +14,7 @@ from artisan.orchestration.runner_api import (
     AssignmentReplyContext,
     WorkerExecutionContext,
     execute_staged_assignment,
+    overlay_package_versions,
     serialize_worker_call,
     strip_isolated_called_operations,
 )
@@ -75,6 +76,7 @@ def prepare_call(
         compatibility=software.compatibility,
         args=(stripped, software, context),
         application_modules=software.application_modules,
+        overlay_packages=overlay_package_versions(software.local.worker),
     )
     redacted = tuple(dict.fromkeys((*sensitive, *context.runtime_env.values())))
     reply_context = AssignmentReplyContext(

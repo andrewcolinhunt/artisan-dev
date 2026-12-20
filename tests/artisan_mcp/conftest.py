@@ -36,16 +36,28 @@ def make_app(monkeypatch) -> Callable[..., FastMCP]:
     def _make(
         *,
         delta_root: Path | str | None = None,
+        files_root: Path | str | None = None,
         load_modules: str | None = _DEFAULT_LOAD,
+        enable_skills: bool | None = None,
     ) -> FastMCP:
         if delta_root is not None:
             monkeypatch.setenv("ARTISAN_DELTA_ROOT", str(delta_root))
         else:
             monkeypatch.delenv("ARTISAN_DELTA_ROOT", raising=False)
+        if files_root is not None:
+            monkeypatch.setenv("ARTISAN_FILES_ROOT", str(files_root))
+        else:
+            monkeypatch.delenv("ARTISAN_FILES_ROOT", raising=False)
         if load_modules:
             monkeypatch.setenv("ARTISAN_LOAD_MODULES", load_modules)
         else:
             monkeypatch.delenv("ARTISAN_LOAD_MODULES", raising=False)
+        if enable_skills is not None:
+            monkeypatch.setenv(
+                "ARTISAN_MCP_ENABLE_SKILLS", "true" if enable_skills else "false"
+            )
+        else:
+            monkeypatch.delenv("ARTISAN_MCP_ENABLE_SKILLS", raising=False)
         return build_mcp_app(ArtisanMCPConfig())
 
     return _make
