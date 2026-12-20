@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError
 from contextlib import ExitStack
+from typing import Any
 
 import polars as pl
 
@@ -335,6 +336,7 @@ class RetainedStepResults:
         duration_seconds: float | None = None,
         failure_policy: FailurePolicy = FailurePolicy.CONTINUE,
         infrastructure_error: str | None = None,
+        extra_metadata: Mapping[str, Any] | None = None,
     ) -> StepResult:
         """Fence observed failures and publish one current, complete step summary."""
         with self.committer._lock, self.tracker._lock:
@@ -398,7 +400,11 @@ class RetainedStepResults:
                     output_roles=state.output_roles if usable else frozenset(),
                     output_types=state.output_types if usable else {},
                     duration_seconds=duration_seconds,
-                    metadata={**state.metadata, ADMISSION_DIGEST: admission.digest},
+                    metadata={
+                        **state.metadata,
+                        **(dict(extra_metadata) if extra_metadata else {}),
+                        ADMISSION_DIGEST: admission.digest,
+                    },
                 )
                 if not journal_mutated:
                     terminal, controls, control_state = (

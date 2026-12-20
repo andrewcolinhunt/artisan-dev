@@ -17,6 +17,7 @@ from artisan.orchestration._display_failures import (
 )
 from artisan.orchestration._run_output import RunOutput, StepRow
 from artisan.schemas.execution.assignment import DeliveryIdentity
+from artisan.schemas.execution.progress import UnitProgress
 from artisan.schemas.orchestration.step_lifecycle import (
     CancellationStatus,
     StepDisposition,
@@ -51,6 +52,7 @@ class StepProgress:
         self.first_delivery: DeliveryIdentity | None = None
         self.curator_log: tuple[str, datetime] | None = None
         self.cancelling = False
+        self._active_progress: dict[int, UnitProgress] = {}
         self._lock = Lock()
 
     def start(self) -> None:
@@ -68,6 +70,14 @@ class StepProgress:
                     detail += f" · {self.counts['failed']:,} failed"
                 if self.counts["reused"]:
                     detail += f" · {self.counts['reused']:,} reused"
+                if self._active_progress:
+                    primary = self._active_progress[min(self._active_progress)]
+                    phase_detail = safe_text(primary.phase)
+                    if primary.current is not None and primary.total is not None:
+                        phase_detail += f" ({primary.current:,}/{primary.total:,})"
+                    elif primary.current is not None:
+                        phase_detail += f" ({primary.current:,})"
+                    detail += f" · {phase_detail}"
             return StepRow(
                 self.number,
                 self.name,
@@ -85,6 +95,14 @@ class StepProgress:
                     self.counts[old] -= 1
                 self.slots[index] = status
                 self.counts[status] += 1
+                self._active_progress.pop(index, None)
+
+    def observe_progress(self, index: int, progress: UnitProgress) -> None:
+        """Record the latest bounded diagnostic heartbeat for one active unit."""
+        if self.output:
+            with self._lock:
+                if index not in self.slots:
+                    self._active_progress[index] = progress
 
     def failure(
         self,
@@ -178,6 +196,7 @@ class StepProgress:
             with suppress(Exception):
                 self.output.settled(row)
         self.slots.clear()
+        self._active_progress.clear()
 
     def unsettled(self) -> None:
         if self.output:

@@ -17,6 +17,7 @@ from artisan.execution.environments.container_runtime import (
 )
 from artisan.execution.environments.container_source import CONTAINER_PIXI
 from artisan.execution.environments.external_preflight import write_external_preflight
+from artisan.execution.progress import PROGRESS_FILE_ENV
 from artisan.schemas.artifact.external_descriptor import PreparedExternalFiles
 from artisan.schemas.execution.container_environment import (
     PreparedOCIEnvironment,
@@ -127,6 +128,7 @@ class PreparedContainerCommandEnvironment:
         values = {
             "HOME": str(self.scratch / "home"),
             "TMPDIR": str(self.scratch / "tmp"),
+            PROGRESS_FILE_ENV: str(self.scratch / "progress.json"),
             **self.env,
         }
         docker_uid = os.getuid() if isinstance(self.runtime, DockerRuntime) else None

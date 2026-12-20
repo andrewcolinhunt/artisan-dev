@@ -24,6 +24,7 @@ from artisan.execution.lineage.validation import (
     validate_lineage_completeness,
     validate_lineage_integrity,
 )
+from artisan.execution.progress import report_progress
 from artisan.execution.recording.commands import sanitize_diagnostic
 from artisan.execution.recording.tool_output import _read_tool_output
 from artisan.execution.scientific_failure import scientific_phase
@@ -117,13 +118,18 @@ def invoke_operation(
         _validate_operation_outputs(type(operation))
         _validate_captured_context(operation, context)
         setup_elapsed = timings.get("setup", 0.0)
+        emit_progress = _should_emit_framework_progress()
         with phase_timer("setup", timings):
+            if emit_progress:
+                report_progress("setup")
             _materialize_inputs(
                 operation, context, paths.materialized, materialization_references, fs
             )
         timings["setup"] += setup_elapsed
 
         with phase_timer("preprocess", timings), scientific_phase("preprocess"):
+            if emit_progress:
+                report_progress("preprocess")
             values = operation.preprocess(
                 PreprocessInput(preprocess_dir=paths.preprocess, _context=context)
             )
@@ -138,9 +144,13 @@ def invoke_operation(
             },
         )
         with phase_timer("execute", timings):
+            if emit_progress:
+                report_progress("execute")
             completed_calls = _execute_calls(operation, calls, execute_router, paths)
         check_command_scope()
         with phase_timer("postprocess", timings):
+            if emit_progress:
+                report_progress("postprocess")
             memory_outputs, file_outputs = _collect_execute_results(completed_calls)
             with scientific_phase("postprocess"):
                 result = operation.postprocess(
@@ -445,6 +455,13 @@ def split_prepared_inputs(
         else:
             result[key] = value
     return result
+
+
+def _should_emit_framework_progress() -> bool:
+    """Avoid overwriting parent callback progress during in-process callbacks."""
+    from artisan.execution.callback_router import is_inside_callback
+
+    return not is_inside_callback()
 
 
 def _validate_operation_outputs(operation_class: type) -> None:

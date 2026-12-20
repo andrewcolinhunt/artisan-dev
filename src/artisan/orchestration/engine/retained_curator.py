@@ -266,7 +266,11 @@ class CuratorResults:
             return completed
 
     def finish_without_execution(
-        self, reference: CuratorAdmissionReference, *, error: str
+        self,
+        reference: CuratorAdmissionReference,
+        *,
+        error: str,
+        extra_metadata: Mapping[str, Any] | None = None,
     ) -> StepResult:
         """Publish cancellation or infrastructure failure without a worker result."""
         with self.committer._lock, self.tracker._lock:
@@ -296,6 +300,10 @@ class CuratorResults:
                     succeeded_count=0,
                     failed_count=0 if cancelled else 1,
                     error=error,
+                    metadata={
+                        **state.metadata,
+                        **(dict(extra_metadata) if extra_metadata else {}),
+                    },
                 )
                 terminal = self.tracker._terminal_candidate(
                     state.step_run_id,

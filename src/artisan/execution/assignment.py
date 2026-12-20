@@ -19,6 +19,7 @@ from artisan.execution.compute.prepared import freeze_runtime_injections
 from artisan.execution.exceptions import AssignmentExecutionError
 from artisan.execution.executor import Executor
 from artisan.execution.external_access import verify_external_access
+from artisan.execution.progress import active_progress_file, progress_file_scope
 from artisan.execution.recording.delivery_diagnostics import (
     capture_delivery_diagnostics,
 )
@@ -157,6 +158,9 @@ def execute_assignment(
         if isinstance(raw_resources, ExecutionResourcesObservation)
         else None
     )
+    progress_file = active_progress_file() or (
+        working_root / "command-runtime" / "progress.json"
+    )
     with (
         capture_delivery_diagnostics(
             delivery,
@@ -167,6 +171,7 @@ def execute_assignment(
             execution_resources=execution_resources,
         ) as diagnostics,
         runtime_injections(runtime_env),
+        progress_file_scope(progress_file),
     ):
         executor = Executor(
             working_root=working_root / delivery.delivery_id,

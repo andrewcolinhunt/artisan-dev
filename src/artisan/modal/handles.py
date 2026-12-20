@@ -12,6 +12,7 @@ from artisan.orchestration.runner_api import (
     SealedDelivery,
 )
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
+from artisan.schemas.execution.progress import UnitProgress
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,9 @@ class ModalAssignmentHandle:
 
     def delivery_diagnostics(self) -> DeliveryDiagnostics | None:
         return self.worker_owner.delivery_diagnostics()
+
+    def latest_progress(self) -> UnitProgress | None:
+        return self.worker_owner.latest_progress()
 
     def done(self) -> bool:
         return self.worker_owner.done()

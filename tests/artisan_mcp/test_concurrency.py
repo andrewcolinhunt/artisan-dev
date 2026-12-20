@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import threading
 
@@ -44,7 +45,7 @@ async def _request(client: Client, surface: str):
 def test_blocked_reader_allows_capabilities_and_independent_arguments(
     make_app, monkeypatch, tmp_path, surface
 ):
-    import artisan.orchestration.run_status as readers
+    readers = importlib.import_module("artisan.orchestration.run_status")
 
     async def check():
         loop = asyncio.get_running_loop()
@@ -102,7 +103,7 @@ def test_blocked_reader_allows_capabilities_and_independent_arguments(
 def test_client_cancellation_does_not_terminate_read_worker(
     make_app, monkeypatch, tmp_path
 ):
-    import artisan.orchestration.run_status as readers
+    readers = importlib.import_module("artisan.orchestration.run_status")
 
     async def check():
         loop = asyncio.get_running_loop()

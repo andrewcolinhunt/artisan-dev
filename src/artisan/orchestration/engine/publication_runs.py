@@ -18,12 +18,16 @@ from artisan.orchestration.engine.retained_execution_query import (
     ExecutionMembership,
     _step_members,
 )
-from artisan.orchestration.engine.retained_run_status import _summarize_runs
+from artisan.orchestration.engine.retained_run_status import (
+    _started_at_by_attempt,
+    _summarize_runs,
+)
 from artisan.orchestration.run_status import RunStatus, _iso, _step_status
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_lifecycle import (
     TERMINAL_STEP_STATUSES,
     CancellationStatus,
+    StepDisposition,
     StepStatus,
 )
 from artisan.schemas.orchestration.step_result import StepResult
@@ -35,6 +39,7 @@ from artisan.storage._publication_runs import (
     InspectedCuratorSelection,
     InspectedCurrentUnits,
     InspectedFailedResult,
+    InspectedOwnershipResolution,
     InspectedRedaction,
     InspectedRuns,
     InspectedSelection,
@@ -68,6 +73,10 @@ from artisan.storage.core.table_schemas import STEPS_SCHEMA
 from artisan.storage.io.curator_control import CandidatePlan
 from artisan.storage.io.curator_plan import CuratorCommitPlan
 from artisan.storage.io.curator_reuse_plan import CuratorReusePlan
+from artisan.storage.io.ownership_resolution import (
+    is_valid_ownership_resolution,
+    read_all_ownership_resolutions,
+)
 from artisan.storage.io.repair_report import RepairItem
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_repair import _assignment_items, _plans
@@ -87,6 +96,7 @@ class _CapturedRuns:
     selections: tuple[InspectedStep, ...]
     failed_sources: tuple[InspectedFailedResult, ...]
     redactions: tuple[InspectedRedaction, ...]
+    ownership_resolutions: tuple[InspectedOwnershipResolution, ...]
     fingerprint: str
 
 
@@ -113,6 +123,7 @@ def export_retained_runs(
             selections=captured.selections,
             failed_sources=captured.failed_sources,
             redactions=captured.redactions,
+            ownership_resolutions=captured.ownership_resolutions,
         )
         fresh = _capture_runs(reader.committer, policy)
         if fresh.fingerprint != captured.fingerprint:
@@ -133,10 +144,24 @@ def _capture_runs(
 ) -> _CapturedRuns:
     with committer._read_snapshot() as read:
         rows, attempts = read_step_history(read)
+        raw_resolutions = read_all_ownership_resolutions(
+            committer.delta_root, committer.fs
+        )
+        attempts_by_id = {state.step_run_id: state for state in attempts}
+        for step_id, record in raw_resolutions.items():
+            target = attempts_by_id.get(step_id)
+            if target is None or not is_valid_ownership_resolution(record, target):
+                msg = "Ownership resolution does not match a terminal unknown-cancellation attempt"
+                raise StoreIntegrityError(msg)
         if read.controls.filter(pl.col("state") != "complete").height or any(
             state.status not in TERMINAL_STEP_STATUSES
-            or state.cancellation_status
-            in {CancellationStatus.REQUESTED, CancellationStatus.UNKNOWN}
+            or state.cancellation_status == CancellationStatus.REQUESTED
+            or (
+                state.cancellation_status == CancellationStatus.UNKNOWN
+                and not is_valid_ownership_resolution(
+                    raw_resolutions.get(state.step_run_id), state
+                )
+            )
             for state in attempts
         ):
             msg = "Run publication requires all owners and attempts quiescent"
@@ -194,6 +219,33 @@ def _capture_runs(
             .unique()
             .sort("step_run_id", "state_sequence")
         )
+        ownership_resolutions: list[InspectedOwnershipResolution] = []
+        for step_id in sorted(raw_resolutions):
+            record = raw_resolutions[step_id]
+            sanitized_reason = policy.text(record.reason)
+            if sanitized_reason != record.reason:
+                redactions.append(
+                    InspectedRedaction(
+                        step_run_id=record.step_run_id,
+                        location="ownership_resolution",
+                        index=0,
+                        field="reason",
+                    )
+                )
+            inspected_res = InspectedOwnershipResolution(
+                step_run_id=record.step_run_id,
+                resolved_at=record.resolved_at,
+                resolution=record.resolution,
+                termination_evidence=record.termination_evidence,
+                reason=sanitized_reason,
+                prior_status=record.prior_status,
+                prior_cancellation_status=record.prior_cancellation_status,
+            )
+            policy.protected(
+                inspected_res.model_dump(mode="json"),
+                "ownership resolution assertions",
+            )
+            ownership_resolutions.append(inspected_res)
         view = capture_curator_view(committer, _read=read)
         fingerprint = compute_content_digest(
             canonical_json_bytes(
@@ -204,6 +256,9 @@ def _capture_runs(
                     ).to_dicts(),
                     "selections": [item.model_dump(mode="json") for item in selections],
                     "failed_sources": [item.model_dump(mode="json") for item in failed],
+                    "ownership_resolutions": [
+                        item.model_dump(mode="json") for item in ownership_resolutions
+                    ],
                     "assignments": [
                         (
                             state.attempt.assignment.assignment_id,
@@ -251,6 +306,7 @@ def _capture_runs(
                     ),
                 )
             ),
+            tuple(ownership_resolutions),
             fingerprint,
         )
 
@@ -412,15 +468,16 @@ def _validate_run_rows(
     if not rows.equals(rows.unique().sort("step_run_id", "state_sequence")):
         msg = "Inspection lifecycle must be unique and canonically ordered"
         raise StoreIntegrityError(msg)
+    resolved_ids = {item.step_run_id for item in runs.ownership_resolutions}
     attempts = []
     for group in rows.partition_by("step_run_id", maintain_order=True):
         if group["state_sequence"].to_list() != list(range(group.height)):
             msg = "Inspection lifecycle has a sequence gap"
             raise StoreIntegrityError(msg)
         state = decode_step_history(group.to_dicts())
-        if (
-            state.status not in TERMINAL_STEP_STATUSES
-            or state.cancellation_status == CancellationStatus.UNKNOWN
+        if state.status not in TERMINAL_STEP_STATUSES or (
+            state.cancellation_status == CancellationStatus.UNKNOWN
+            and state.step_run_id not in resolved_ids
         ):
             msg = "Inspection lifecycle is not quiescent"
             raise StoreIntegrityError(msg)
@@ -432,9 +489,20 @@ def _validate_run_rows(
 def _validate_terminals(runs: InspectedRuns, attempts: list[StepState]) -> None:
     states = {state.step_run_id: state for state in attempts}
     selected = {item.step_run_id: item for item in runs.selections}
+    resolved = {item.step_run_id: item for item in runs.ownership_resolutions}
     if selected.keys() - states.keys():
         msg = "Inspection selection has no lifecycle attempt"
         raise StoreIntegrityError(msg)
+    for owner, res in resolved.items():
+        target = states.get(owner)
+        if (
+            target is None
+            or target.status not in TERMINAL_STEP_STATUSES
+            or target.cancellation_status != CancellationStatus.UNKNOWN
+            or res.prior_cancellation_status != CancellationStatus.UNKNOWN
+        ):
+            msg = "Inspection ownership resolution has no matching unknown attempt"
+            raise StoreIntegrityError(msg)
     for owner, state in states.items():
         step = selected.get(owner)
         if step is not None and step.result != state.to_step_result():
@@ -453,6 +521,14 @@ def _validate_terminals(runs: InspectedRuns, attempts: list[StepState]) -> None:
                 or marker.index > states[marker.step_run_id].state_sequence
             ):
                 msg = "Invalid lifecycle redaction observation"
+                raise StoreIntegrityError(msg)
+        elif marker.location == "ownership_resolution":
+            if (
+                marker.step_run_id not in resolved
+                or marker.field != "reason"
+                or marker.index != 0
+            ):
+                msg = "Invalid ownership resolution redaction observation"
                 raise StoreIntegrityError(msg)
         elif marker.step_run_id not in selected:
             msg = "Redaction observation has no selection"
@@ -519,16 +595,69 @@ def publication_run_status(
         .filter(pl.col("pipeline_run_id") == pipeline_run_id)
         .row(0, named=True)
     )
+    assert read.manifest.runs is not None
+    selections = {item.step_run_id: item for item in read.manifest.runs.selections}
+    resolved_ids = {
+        item.step_run_id for item in read.manifest.runs.ownership_resolutions
+    }
+    started_at_map = _started_at_by_attempt(read.rows)
+    step_statuses = []
+    for state in states:
+        total_units, accepted_units, reused_units, failed_units, running_units = (
+            _publication_unit_counts(state, selections.get(state.step_run_id))
+        )
+        step_statuses.append(
+            _step_status(
+                state,
+                counts.get(state.step_number, {}),
+                started_at=started_at_map.get(state.step_run_id) or state.timestamp,
+                ownership_resolved=(state.step_run_id in resolved_ids),
+                total_units=total_units,
+                accepted_units=accepted_units,
+                reused_units=reused_units,
+                failed_units=failed_units,
+                running_units=running_units,
+            )
+        )
     return RunStatus(
         pipeline_run_id=pipeline_run_id,
         last_status=row["last_status"],
         step_count=row["step_count"],
         started_at=_iso(row["started_at"]),
         ended_at=_iso(row["ended_at"]),
-        steps=[
-            _step_status(state, counts.get(state.step_number, {})) for state in states
-        ],
+        steps=step_statuses,
     )
+
+
+def _publication_unit_counts(
+    state: StepState, inspected: InspectedStep | None
+) -> tuple[int | None, int | None, int | None, int | None, int | None]:
+    if inspected is not None and isinstance(inspected.selection, InspectedCurrentUnits):
+        units = inspected.selection.units
+        total = len(units)
+        reused = sum(1 for u in units if u.error is None and u.reused)
+        accepted = sum(1 for u in units if u.error is None and not u.reused)
+        failed = sum(1 for u in units if u.error is not None)
+        return total, accepted, reused, failed, 0
+    if inspected is not None and isinstance(inspected.selection, InspectedWholeReuse):
+        return (
+            state.total_count,
+            0,
+            state.succeeded_count or 0,
+            state.failed_count or 0,
+            0,
+        )
+    if state.total_count is not None:
+        succeeded = state.succeeded_count or 0
+        is_cache_hit = state.disposition == StepDisposition.CACHE_HIT
+        return (
+            state.total_count,
+            0 if is_cache_hit else succeeded,
+            succeeded if is_cache_hit else 0,
+            state.failed_count or 0,
+            0,
+        )
+    return None, None, None, None, None
 
 
 def _exports(

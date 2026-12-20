@@ -85,6 +85,10 @@ from artisan.storage.core.step_history import (
     select_current_steps,
     select_named_step,
 )
+from artisan.storage.io.ownership_resolution import (
+    is_valid_ownership_resolution,
+    read_all_ownership_resolutions,
+)
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import (
     create_retained_store,
@@ -452,9 +456,15 @@ class PipelineManager:
         attempts = [
             state for state in all_attempts if state.pipeline_run_id == pipeline_run_id
         ]
+        resolutions = read_all_ownership_resolutions(committer.delta_root, committer.fs)
         if any(
             state.status in {StepStatus.PENDING, StepStatus.RUNNING}
-            or state.cancellation_status == CancellationStatus.UNKNOWN
+            or (
+                state.cancellation_status == CancellationStatus.UNKNOWN
+                and not is_valid_ownership_resolution(
+                    resolutions.get(state.step_run_id), state
+                )
+            )
             for state in attempts
         ):
             msg = "Resolve unfinished pipeline ownership before resuming submissions"
