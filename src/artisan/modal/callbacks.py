@@ -40,6 +40,7 @@ from artisan.execution.callback_wire import (
 from artisan.execution.inputs.local_context import capture_local_context
 from artisan.execution.local_assignment import PreparedLocalBindings
 from artisan.execution.local_execution import execute_local_call, local_inputs
+from artisan.execution.progress import report_progress
 from artisan.execution.unit_command_gate import UnitCommandGate
 from artisan.execution.worker_bootstrap import PreparedProcessCall, execute_worker_call
 from artisan.modal._polling import (
@@ -530,6 +531,16 @@ class RemoteModalCallbackDispatcher:
                 request=request,
             )
             call = fn.spawn(modal_call.model_dump_json().encode())
+            remote_call_id = getattr(call, "object_id", None)
+            if isinstance(remote_call_id, str) and remote_call_id:
+                report_progress(
+                    f"callback_running:{selection_key}",
+                    message=f"Waiting on remote callback {selection_key}",
+                    metrics={
+                        "callback_key": selection_key,
+                        "remote_call_id": remote_call_id,
+                    },
+                )
             stop_event = threading.Event()
             cancel_lock = threading.Lock()
             cancel_sent = False

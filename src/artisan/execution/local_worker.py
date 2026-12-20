@@ -96,6 +96,14 @@ class LocalAssignmentHandle(LocalCallHandle[SealedDelivery]):
         """Return inline worker diagnostics captured from the decoded reply."""
         return self._diagnostics
 
+    def progress_file_path(self) -> Path | None:
+        """Return the active unit's local progress file path, or None if unavailable."""
+        with self._lock:
+            directory = self._call_directory
+        if directory is None:
+            return None
+        return directory / "worker" / "command-runtime" / "progress.json"
+
     def _preflight(self) -> None:
         from artisan.execution.assignment import verify_assignment
 
