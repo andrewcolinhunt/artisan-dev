@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any
 
-from pydantic import StrictInt
+from pydantic import JsonValue, StrictInt, ValidationError
 
-from artisan.inspection._boundary import validate_int_range
+from artisan.errors import ArtisanError, ErrorCode
+from artisan.inspection._boundary import invalid_input, validate_int_range
 from artisan.inspection._evidence import MAX_PAYLOAD_BYTES, ensure_fits, json_ready
 from artisan.inspection._pagination import paginate, reject_cursor
 from artisan.inspection.requests import CapabilityView, OperationSection
-from artisan.registry.models import DiscoveryReport
+from artisan.registry.models import DefinitionKind, DiscoveryReport
 
 
 def capability_payload(
@@ -30,6 +31,7 @@ def capability_payload(
         "delta_root": None,
         "view": view,
         "operations_count": report["operations_count"],
+        "composites_count": report["composites_count"],
         "source_count": len(report["sources"]),
         "error_count": len(report["errors"]),
         "name_collision_count": len(report["name_collisions"]),
@@ -56,7 +58,7 @@ def capability_payload(
 
 def operation_list_payload(
     query: str | None,
-    kind: Literal["creator", "curator"] | None,
+    kind: DefinitionKind | None,
     tag: str | None,
     detail: str,
     limit: StrictInt,
@@ -96,13 +98,47 @@ def operation_payload(
     section: OperationSection = "all",
     limit: StrictInt = 50,
     cursor: str | None = None,
+    params: dict[str, JsonValue] | None = None,
     *,
     budget: int = MAX_PAYLOAD_BYTES,
 ) -> dict[str, Any]:
-    """Return a complete metadata section or one whole-row section page."""
-    from artisan.registry import describe
+    """Return a complete metadata section, retention summary, or paged section."""
+    from artisan.registry import describe, describe_retention
 
     validate_int_range(limit, field="limit", minimum=1, maximum=100)
+    if params is not None and section != "retention":
+        invalid_input(
+            "params", "Parameters are accepted only when section is 'retention'"
+        )
+    if section == "retention":
+        reject_cursor(cursor)
+        try:
+            summary = describe_retention(name, params=params)
+        except ArtisanError:
+            raise
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise _retention_params_error(name, exc) from exc
+        retention = json_ready(summary)
+        result = {
+            "projection_version": "1",
+            "follow_up": None,
+            "name": retention["name"],
+            "kind": retention["kind"],
+            "source_module": retention["source_module"],
+            "section": "retention",
+            "calls_operations": retention["calls_operations"],
+            "persisted_outputs": retention["persisted_outputs"],
+            "ephemeral_composite_outputs": retention["ephemeral_composite_outputs"],
+            "ephemeral_callback_outputs": retention["ephemeral_callback_outputs"],
+            "callback_note": retention["callback_note"],
+            "diagnostics_only": retention["diagnostics_only"],
+        }
+        return ensure_fits(
+            result,
+            budget=budget,
+            hint="Inspect retention via Python describe_retention() when a large composite retention summary exceeds the payload cap.",
+        )
+
     metadata = json_ready(describe(name))
     header = {
         "name": metadata["name"],
@@ -117,6 +153,10 @@ def operation_payload(
         elif section == "params":
             result = {**header, "params_schema": metadata["params_schema"]}
         else:
+            composition = metadata.get("composition")
+            composition_status = (
+                composition["status"] if isinstance(composition, dict) else None
+            )
             result = {
                 **header,
                 "description": metadata["description"],
@@ -124,11 +164,13 @@ def operation_payload(
                 "output_count": len(metadata["outputs"]),
                 "example_count": len(metadata["examples"]),
                 "tag_count": len(metadata["tags"]),
+                "calls_operations": metadata.get("calls_operations", False),
+                "composition_status": composition_status,
             }
         return ensure_fits(
             {"projection_version": "1", "follow_up": None, **result},
             budget=budget,
-            hint="Select section='summary', 'inputs', 'outputs', 'params', 'examples' or 'tags'; an oversized parameter schema requires source/Python inspection.",
+            hint="Select section='summary', 'inputs', 'outputs', 'params', 'examples', 'tags' or 'retention'; an oversized parameter schema requires source/Python inspection.",
         )
     if section in {"inputs", "outputs"}:
         rows = [
@@ -146,4 +188,33 @@ def operation_payload(
         header=header,
         budget=budget,
         hint="Inspect the operation source/Python metadata when one complete role, example or tag cannot fit.",
+    )
+
+
+def _retention_params_error(name: str, exc: Exception) -> ArtisanError:
+    """Return fixed parameter guidance without echoing caller-supplied values."""
+    if isinstance(exc, ValidationError):
+        fields: list[str] = []
+        for issue in exc.errors(include_input=False):
+            loc = issue.get("loc", ())
+            if loc:
+                fields.append(".".join(str(part) for part in loc))
+        unique = list(dict.fromkeys(fields))
+        if unique:
+            message = (
+                f"Invalid or missing parameters for retention preview: "
+                f"{', '.join(unique)}"
+            )
+        else:
+            message = "Invalid or missing parameters for retention preview"
+    else:
+        message = "Invalid parameters for retention preview"
+    return ArtisanError(
+        ErrorCode.PARAM_TYPE_MISMATCH,
+        message,
+        error_type="validation",
+        operation_name=name,
+        field="params",
+        hint="Inspect section='params' and pass a valid params object.",
+        recovery_hint="CHECK_INPUT",
     )
