@@ -7,7 +7,8 @@ signature and docstring for arguments, defaults, return values, and exceptions.
 
 | Task | Public package | Start with |
 | --- | --- | --- |
-| Run a pipeline, inspect status, or list runs | `artisan.orchestration` | `PipelineManager`, `PipelineConfig`, `StepFuture`, `StepResult`, `StepStatus`, `StepDisposition`, `CancellationStatus`, `list_runs` |
+| Run a pipeline, inspect status, or list runs | `artisan.orchestration` | `PipelineManager`, `PipelineConfig`, `StepFuture`, `StepResult`, `StepStatus`, `StepDisposition`, `CancellationStatus`, `list_runs`, `run_status`, `RunStatus`, `RunStepStatus`, `ActiveUnitProgress` |
+| Abandon an interrupted step or resolve unknown ownership | `artisan.orchestration`, `artisan.storage.io.repair` | `abandon_unfinished_step`, `AbandonStepResult`, `repair_store`, `RepairReport` |
 | Reuse a saved step in the same store | `artisan.orchestration` | `PipelineManager.get_step`, `OutputReference`, `StepResult.output`, `StepFuture.output` |
 | Cancel a pipeline or a dispatched unit | `artisan.orchestration` | `StepFuture.dispatched_attempts`, `PipelineManager.cancel_unit`, `PipelineManager.cancel` |
 | Replay a single failed or completed execution | `artisan.orchestration` | `replay_execution`, `ReplayResult` |
@@ -38,8 +39,9 @@ signature and docstring for arguments, defaults, return values, and exceptions.
 | Traverse provenance | `artisan.provenance` | `provenance_edges`, `walk_forward`, `walk_backward` |
 | Read direct retained edges, with optional role and execution filters | `artisan.storage` | `ArtifactStore.provenance.load_direct_edges_df` |
 | Implement a runner provider | `artisan.orchestration.runner_api` | `LocalRunner`, `AssignmentAttempt`, `AssignmentHandle`, `CuratorHandle`, `WorkerOwner`, `PreparedCalledOperation` |
+| Emit single-unit in-flight diagnostic progress | `artisan.execution.progress` | `report_progress`, `PROGRESS_FILE_ENV` |
 | Prepare and run workers on Modal | `artisan.modal` | `ModalRunner`, `ModalVolumeBinding`, `CANONICAL_MODAL_GPU_TYPES` |
-| Inspect a Modal worker boundary | `artisan.modal` | `ModalSoftware`, `CallObservation`, `modal_owner_observations` |
+| Inspect a Modal worker boundary or live calls | `artisan.modal` | `ModalSoftware`, `CallObservation`, `modal_owner_observations`, `inspect_modal_run`, `cancel_modal_run`, `ModalRunInspection`, `ModalCancelResult` |
 
 For structured error definitions, see `artisan.errors`: `ArtisanError`,
 `ArtisanErrorEnvelope`, and `ErrorCode`. See

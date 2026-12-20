@@ -58,10 +58,11 @@ The store separates artifact content, provenance, and orchestration history:
 ```
 delta_root/
 ├── _artisan/
-│   ├── store.json          Store format and version manifest
-│   ├── diagnostics/        Per-delivery diagnostics (<assignment_id>/<attempt>/<generation>/<delivery_id>/execution.json)
-│   ├── ...                 Immutable admissions, seals, and commit plans
-│   └── worker_logs/        Provider logs keyed by execution run ID
+│   ├── store.json              Store format and version manifest
+│   ├── ownership-resolutions/  Immutable operator confirmations for unknown cancellation states
+│   ├── diagnostics/            Non-authoritative delivery, progress, dispatch, and abandonment diagnostics
+│   ├── ...                     Immutable admissions, seals, and commit plans
+│   └── worker_logs/            Provider logs keyed by execution run ID
 ├── artifacts/              Content and metadata for every artifact
 │   ├── index/              Type and origin lookup (artifact_id → type)
 │   ├── locations/          Verified artifact identity → URI mappings
@@ -363,6 +364,22 @@ Confirm that the previous writer has stopped before recovery. Use
 [explicit store repair](../how-to-guides/configuring-execution.md#recovering-from-crashes)
 to inspect evidence read-only, then apply eligible recovery deliberately. The
 supported repair path does not modify incompatible store manifests or fabricate missing decisions.
+
+When a driver crash leaves a step `pending` or `running` with no frozen terminal
+plan, or when mid-flight cancellation times out into `failed` with
+`cancellation_status=unknown`, `PipelineManager.resume()` blocks new
+submissions until the operator confirms worker termination and runs
+`artisan store abandon-step --confirm-terminated --reason ...` (or
+`abandon_unfinished_step()`). Abandonment fences unresolved assignments so late
+worker seals remain ineligible, publishes a terminal `failed` plan that
+preserves already-accepted winning units for cache reuse, and — when
+`cancellation_status` is `unknown` — writes an immutable `OwnershipResolution`
+record under `_artisan/ownership-resolutions/<step_run_id>.json` without
+mutating historical `steps` rows or fabricating `confirmed` cancellation proof.
+`export_publication()` accepts validated ownership-resolution records, exporting
+a sanitized resolution summary while preserving historical
+`cancellation_status="unknown"` and omitting `_artisan/diagnostics/` (including
+any cloud handle IDs).
 
 ---
 

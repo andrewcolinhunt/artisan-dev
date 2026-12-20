@@ -220,3 +220,60 @@ accepted outputs, tool activation, and cleanup. Exercise cancellation as well as
 success. GPU availability and host driver integration need their own check.
 See [Configure Execution](configuring-execution.md) and
 [Prepare Execute Environments](execute-environments.md).
+
+## Inspect live Modal calls and recover interrupted runs
+
+Every dispatched Modal unit writes a bounded diagnostic `DispatchReceipt`
+immediately upon `spawn()` to:
+
+```text
+<delta_root>/_artisan/diagnostics/dispatch/<step_run_id>/unit-<unit_index>.json
+```
+
+The receipt records the remote call handle (`fc-*`), Modal app and environment
+names, configured callback apps, local driver PID hint, and settlement status.
+Dispatch receipts live strictly under `_artisan/diagnostics/` and are never
+copied into `PublicationExport` bundles.
+
+When checking a long-running or disconnected Modal run, inspect all four
+independent states before taking action:
+
+```bash
+artisan modal status --delta-root runs/delta --run "$RUN_ID" --json
+```
+
+`artisan modal status` (and `inspect_modal_run()` in `artisan.modal`) separates:
+
+1. **Local driver process:** whether the recorded `driver_pid` is alive on the
+   current host (a same-host hint only, not distributed liveness proof).
+2. **Remote parent call (`AssignmentWorker`):** call status (`PENDING`,
+   `RUNNING`, `SUCCESS`, `FAILURE`, `TERMINATED`, `TIMEOUT`, or
+   `EXPIRED_OR_NOT_FOUND`) alongside the latest mirrored Layer B heartbeat.
+3. **Remote callback calls (`CallbackWorker`):** child call counts and any
+   active or failed child IDs from Modal's best-effort `get_call_graph()`
+   (explicitly noting truncation or retention expiry).
+4. **Committed store state:** durable step status, `cancellation_status`,
+   `ownership_resolved`, durable unit counts, and whether a terminal plan
+   exists.
+
+If a local driver died while remote containers remain active, cancel the
+orphaned Modal calls explicitly before abandoning the step:
+
+```bash
+artisan modal cancel --delta-root runs/delta --step-run-id "$STEP_RUN_ID" --terminate-containers
+artisan store repair --delta-root runs/delta --staging-root runs/staging --apply
+artisan store abandon-step \
+  --delta-root runs/delta \
+  --staging-root runs/staging \
+  --step-run-id "$STEP_RUN_ID" \
+  --confirm-terminated \
+  --reason "Driver host restarted; verified remote Modal calls terminated"
+```
+
+`artisan store abandon-step` verifies recorded Modal calls (unless
+`--skip-remote-check` is passed), refuses if any remote call is still active or
+if unrecovered winners/plans need `artisan store repair --apply`, fences
+unresolved assignments, preserves already-committed winning units for automatic
+cache reuse, and unblocks `PipelineManager.resume()`. The MCP server
+(`artisan-mcp`) stays strictly read-only over local store and diagnostic files
+and never makes live Modal network calls.

@@ -209,6 +209,66 @@ enter scientific cache keys. Cache hits do not spawn workers or write new
 `execution.json` files; diagnostics remain attached to the original producing
 execution. `PublicationExport` omits `_artisan/diagnostics/`.
 
+## Monitor in-step progress
+
+Inspect durable unit-level progress and live elapsed time while a step is
+running:
+
+```bash
+artisan status --delta-root runs/delta --run "$RUN_ID" --json
+```
+
+In Python, call `run_status(delta_root, run_id)` from `artisan.orchestration`
+or `inspect_pipeline(delta_root, pipeline_run_id=run_id)` from
+`artisan.visualization`. For `running` creator steps, Artisan computes
+`total_units`, `accepted_units`, `reused_units`, `failed_units`, and
+`running_units` directly from persisted admissions and assignment decisions
+without hydrating artifact payloads. `dispatched_units` reports how many
+unsettled units currently have active provider dispatch receipts. Terminal
+steps report durable unit counts and durations (including `failed` and
+`cancelled` steps), and `inspect_pipeline` renders a concise `progress` column.
+
+### Emit single-unit in-flight progress (`ARTISAN_PROGRESS_FILE`)
+
+Long-running single units (both native Python phases and isolated command
+subprocesses) can emit bounded diagnostic heartbeats to the path given by the
+reserved environment variable `ARTISAN_PROGRESS_FILE` (located under
+`command-runtime/progress.json`, outside `execute_dir`, so output collection
+never captures it):
+
+- **Python operations:** call `report_progress(...)` from
+  `artisan.execution.progress`.
+- **Isolated command tools (stdlib-only):** write an atomic JSON file
+  (tempfile + `os.replace`) to `os.environ["ARTISAN_PROGRESS_FILE"]` with
+  `schema_version: 1`, `sequence`, `updated_at` (ISO-8601 UTC), `phase`
+  (<= 64 chars), optional `message` (<= 256 chars), `current`/`total`
+  (non-negative ints), `unit` (<= 32 chars), and up to 16 flat scalar
+  `metrics` (finite floats only, total payload <= 4,096 UTF-8 bytes).
+
+```python
+from artisan.execution.progress import report_progress
+
+report_progress(
+    "checkpoint",
+    message="Evaluating batch candidates",
+    current=40,
+    total=60,
+    unit="step",
+    metrics={"seed": 101},
+)
+```
+
+Even without operation-level instrumentation, Artisan emits coarse lifecycle
+transitions (`setup`, `preprocess`, `execute`, `postprocess`) and callback
+transitions (`callback_running:<key>`, `callbacks_completed`). The controller
+validates, redacts runtime secrets, mirrors heartbeats to
+`<delta_root>/_artisan/diagnostics/progress/<step_run_id>/unit-<unit_index>.json`,
+and surfaces up to 5 active units per step in `RunStepStatus.active_progress`
+(with `active_progress_omitted` counting any remainder). Progress files are
+strictly diagnostic: malformed or oversized payloads are ignored without failing
+execution, never affect cache keys or artifact digests, and are excluded from
+`PublicationExport`.
+
 ## Inspect commands from an execution
 
 After an execution commits, read the commands it attempted:
