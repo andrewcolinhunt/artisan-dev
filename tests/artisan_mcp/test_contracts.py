@@ -101,6 +101,7 @@ def test_advertised_schemas_validate_existing_tool_views(make_app, seeded_run):
                 "outputs",
                 "examples",
                 "tags",
+                "retention",
             )
         ]
         + [

@@ -9,8 +9,9 @@ from textwrap import dedent
 
 import pytest
 
+from artisan.composites.base.composite_definition import CompositeDefinition
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.registry import discover
+from artisan.registry import discover, list_operations
 from artisan.utils.application_modules import resolve_application_modules
 
 
@@ -27,7 +28,11 @@ class TestDiscoverBuiltIn:
 
     def test_operations_count_matches_registry(self) -> None:
         report = discover()
-        assert report.operations_count == len(OperationDefinition._registry)
+        public_composites = sum(
+            1 for cls in CompositeDefinition.get_all().values() if not cls.internal
+        )
+        assert report.operations_count == len(list_operations())
+        assert report.composites_count == public_composites
 
     def test_idempotent_repeated_call_same_counts(self) -> None:
         first = discover()
@@ -171,7 +176,7 @@ def test_failed_import_restores_every_registry_in_fresh_process(tmp_path: Path) 
 
 
         class ValidComposite(CompositeDefinition):
-            name = "valid"
+            name = "valid_composite"
 
             def compose(self, ctx):
                 pass
@@ -201,12 +206,12 @@ def test_failed_import_restores_every_registry_in_fresh_process(tmp_path: Path) 
             name = "failed"
 
 
-        class ReplacementComposite(ValidComposite):
-            name = "valid"
+        class CollidingComposite(ValidComposite):
+            name = "valid_composite"
 
 
         class NewComposite(ValidComposite):
-            name = "failed"
+            name = "failed_composite"
 
 
         class NewArtifact(ValidArtifact):
@@ -220,7 +225,8 @@ def test_failed_import_restores_every_registry_in_fresh_process(tmp_path: Path) 
 
 
         assert ValidOp.get("failed") is NewOp
-        assert ValidComposite.get("valid") is ReplacementComposite
+        assert ValidComposite.get("valid_composite") is ValidComposite
+        assert ValidComposite.get("failed_composite") is NewComposite
         assert ValidType.get("failed_artifact") is NewType
         assert ArtifactTypes.FAILED_ARTIFACT == "failed_artifact"
         ArtifactTypes.register("CSV")
@@ -243,15 +249,16 @@ def test_failed_import_restores_every_registry_in_fresh_process(tmp_path: Path) 
         from valid_plugin import ValidComposite, ValidOp, ValidType
 
         assert report.sources[-1].module == "valid_plugin"
-        assert report.sources[-1].classes_registered == ["valid"]
+        assert report.sources[-1].classes_registered == ["valid", "valid_composite"]
         assert [(e.error_type, e.error_message) for e in report.errors] == [
             ("RuntimeError", "failure after registrations"),
         ]
         assert report.name_collisions == []
         assert OperationDefinition.get("valid") is ValidOp
         assert "failed" not in OperationDefinition.get_all()
-        assert CompositeDefinition.get("valid") is ValidComposite
-        assert "failed" not in CompositeDefinition.get_all()
+        assert CompositeDefinition.get("valid_composite") is ValidComposite
+        assert "failed_composite" not in CompositeDefinition.get_all()
+        assert CompositeDefinition._name_collisions == []
         assert ArtifactTypeDef.get("valid_artifact") is ValidType
         assert "failed_artifact" not in ArtifactTypeDef.get_all()
         assert ArtifactTypes.VALID_ARTIFACT == "valid_artifact"
@@ -603,5 +610,148 @@ class TestDeclaredOperations:
                 assert "restart" in str(exc)
             else:
                 raise AssertionError("Poisoned application was accepted by bootstrap")
+        """)
+        _run_fresh(script, tmp_path)
+
+
+class TestCompositeDiscoveryAndCrossRegistryCollisions:
+    @pytest.mark.parametrize("op_first", [True, False])
+    def test_cross_registry_collision_keeps_first_and_records_collision(
+        self, tmp_path: Path, op_first: bool
+    ) -> None:
+        (tmp_path / "first_pkg.py").write_text(
+            dedent("""
+            from artisan.operations.base import OperationDefinition
+
+            class FirstOp(OperationDefinition):
+                name = "shared_collision_name"
+                description = "Winning op."
+                def execute_function(self, inputs):
+                    return None
+            """)
+            if op_first
+            else dedent("""
+            from artisan.composites import CompositeDefinition
+
+            class FirstComposite(CompositeDefinition):
+                name = "shared_collision_name"
+                description = "Winning composite."
+                def compose(self, ctx):
+                    pass
+            """)
+        )
+        (tmp_path / "second_pkg.py").write_text(
+            dedent("""
+            from artisan.composites import CompositeDefinition
+
+            class SecondComposite(CompositeDefinition):
+                name = "shared_collision_name"
+                description = "Losing composite."
+                def compose(self, ctx):
+                    pass
+            """)
+            if op_first
+            else dedent("""
+            from artisan.operations.base import OperationDefinition
+
+            class SecondOp(OperationDefinition):
+                name = "shared_collision_name"
+                description = "Losing op."
+                def execute_function(self, inputs):
+                    return None
+            """)
+        )
+        script = dedent("""
+            import sys
+            from artisan.composites import CompositeDefinition
+            from artisan.errors import ApplicationRegistrationError
+            from artisan.operations.base import OperationDefinition
+            from artisan.registry import bootstrap_applications, describe, discover
+
+            sys.path.insert(0, sys.argv[1])
+            op_first = sys.argv[2] == "True"
+            report = discover(["first_pkg", "second_pkg"], include_environment=False)
+            assert len(report.name_collisions) == 1
+            col = report.name_collisions[0]
+            assert (col.name, col.first_module, col.second_module) == (
+                "shared_collision_name",
+                "first_pkg",
+                "second_pkg",
+            )
+            if op_first:
+                assert "shared_collision_name" in OperationDefinition.get_all()
+                assert "shared_collision_name" not in CompositeDefinition.get_all()
+                assert describe("shared_collision_name").kind == "creator"
+            else:
+                assert "shared_collision_name" in CompositeDefinition.get_all()
+                assert "shared_collision_name" not in OperationDefinition.get_all()
+                assert describe("shared_collision_name").kind == "composite"
+
+            try:
+                bootstrap_applications(("second_pkg",), purpose="worker startup")
+            except ApplicationRegistrationError as exc:
+                assert "Conflicting" in str(exc)
+            else:
+                raise AssertionError("Cross-registry collision was accepted by bootstrap")
+        """)
+        _run_fresh(script, tmp_path, str(op_first))
+
+    def test_discovery_attributes_composites_and_excludes_internal_from_counts(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "comp_pkg.py").write_text(
+            dedent("""
+            from enum import StrEnum, auto
+            from typing import ClassVar
+            from artisan.composites import CompositeContext, CompositeDefinition
+            from artisan.operations.base import OperationDefinition
+            from artisan.schemas import OutputSpec
+
+            class InternalHelper(OperationDefinition):
+                name = "comp_pkg_internal_helper"
+                description = "Internal helper."
+                internal: ClassVar[bool] = True
+
+                class OutputRole(StrEnum):
+                    metrics = auto()
+
+                outputs: ClassVar[dict[str, OutputSpec]] = {
+                    OutputRole.metrics: OutputSpec(
+                        artifact_type="metric", derives_from={"inputs": []}
+                    )
+                }
+
+                def execute_function(self, inputs):
+                    return None
+
+            class PublicComposite(CompositeDefinition):
+                name = "comp_pkg_public_composite"
+                description = "Public composite."
+
+                class OutputRole(StrEnum):
+                    metrics = auto()
+
+                outputs: ClassVar[dict[str, OutputSpec]] = {
+                    OutputRole.metrics: OutputSpec(artifact_type="metric")
+                }
+
+                def compose(self, ctx: CompositeContext) -> None:
+                    h = ctx.call(InternalHelper, name="helper")
+                    ctx.output("metrics", h.output("metrics"))
+            """)
+        )
+        script = dedent("""
+            import sys
+            from artisan.registry import discover, list_operations
+
+            sys.path.insert(0, sys.argv[1])
+            report = discover(["comp_pkg"], include_environment=False)
+            assert report.errors == []
+            assert report.operations_count == len(list_operations())
+            assert report.composites_count == len(list_operations(kind="composite"))
+            assert report.composites_count == 1
+            by_mod = {s.module: s for s in report.sources}
+            assert "comp_pkg_public_composite" in by_mod["comp_pkg"].classes_registered
+            assert "comp_pkg_internal_helper" not in {s.name for s in list_operations()}
         """)
         _run_fresh(script, tmp_path)

@@ -5,11 +5,13 @@ description: Write or update an Artisan pipeline script that submits operations 
 
 # Write an Artisan Pipeline
 
-Build the requested workflow from existing operations where possible. Inspect
-available operations, input/output roles, and parameter contracts through the
-operation catalog (`artisan op list --load-module <app>` and
-`artisan op describe <name> --load-module <app>`, or
-`artisan inspect run list_operations --load-module <app> --json`); otherwise
+Build the requested workflow from existing operations and composites where
+possible. Inspect available definitions, input/output roles, parameter
+contracts, and static retention boundaries through the catalog
+(`artisan op list [--kind {creator,curator,composite}] --load-module <app>`,
+`artisan op describe <name> [--params JSON] [--retention] --load-module <app>`,
+`artisan.registry.describe_retention(...)`, or
+`artisan inspect run describe_operation --load-module <app> --json`); otherwise
 use installed definitions and examples. Do not infer role names from class
 names.
 
@@ -21,11 +23,26 @@ operation signatures.
 
 ## Choose durable boundaries
 
-A pipeline submission is one operation or composite boundary. Use a composite
-when creators should share a worker and temporary intermediates; use separate
-steps for independently retained and recoverable results. Submit both with
-`pipeline.run` or `pipeline.submit`. There is no separate composite submission API.
-Curators such as ingestion, `Filter`, and `Merge` remain top-level steps.
+Every submitted step follows one three-bucket retention rule:
+
+1. **Persisted scientific artifacts:** Only outputs declared on the outer
+   submitted step — plus support artifacts transitively referenced by those
+   outputs via `ArtifactTypeDef.reference_policy()` — commit to the store.
+2. **Ephemeral intermediates:** Unexported composite child outputs and callback
+   outputs not re-emitted on the outer step stay temporary and are discarded,
+   with lineage contracted across them.
+3. **Diagnostics only:** Execution timings, `CommandRecording`, bounded
+   `tool_output`, GPU/resource observations, failure logs, and replay snapshots
+   live under `_artisan/diagnostics/` and are excluded from `PublicationExport`.
+
+Use a composite when creators should share a worker and temporary intermediates;
+use separate steps for independently retained and recoverable results. Before
+paying for compute, check what a step persists and discards with
+`artisan op describe <name> --retention [--params JSON]` (or
+`describe_retention(Definition, params=..., called_operations=...)` in Python).
+Submit both operations and composites with `pipeline.run` or `pipeline.submit`.
+There is no separate composite submission API. Curators such as ingestion,
+`Filter`, and `Merge` remain top-level steps.
 
 Before execution, identify the operations, role wiring, software, runner,
 store/staging/files roots, and required runtime inputs. Preserve explicit user
