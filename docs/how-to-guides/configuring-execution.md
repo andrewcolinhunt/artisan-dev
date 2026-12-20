@@ -277,3 +277,25 @@ unresolved evidence; it does not invent missing claims. On an incompatible
 manifest, `artisan store repair` leaves files unchanged and exits with status 1
 (writing an error message to stderr, or an Artisan JSON error envelope to stdout
 with `--json`); in Python, `repair_store()` raises `IncompatibleStoreError`.
+
+If a run still contains an unfinished `pending`/`running` step without a frozen
+terminal plan, or a terminal step with `cancellation_status=unknown`, verify
+that all local and remote worker processes have exited, run `artisan store
+repair --apply` to commit any already-selected winners, and then explicitly
+abandon or resolve the step before calling `PipelineManager.resume()`:
+
+```bash
+artisan store abandon-step \
+  --delta-root runs/delta \
+  --staging-root runs/staging \
+  --step-run-id STEP_RUN_ID \
+  --confirm-terminated \
+  --reason "Confirmed all worker processes stopped after driver interruption"
+```
+
+When Modal dispatch receipts exist for the step, `abandon-step` checks Modal
+before mutating the store and refuses if any remote parent or callback call is
+still active (pass `--skip-remote-check` only when remote inspection is
+unavailable after independently confirming termination). Already-accepted unit
+winners remain committed and are automatically reused from cache when the
+resumed pipeline re-submits the step.
