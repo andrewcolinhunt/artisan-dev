@@ -111,6 +111,35 @@ def _freeze_callback_app_names(
     return MappingProxyType(frozen)
 
 
+def _validate_max_containers(value: object, *, label: str) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or value < 1:
+        message = f"{label} must be None or a positive integer"
+        raise ValueError(message)
+    return value
+
+
+def _freeze_callback_max_containers(
+    values: object,
+) -> Mapping[str, int | None]:
+    if not isinstance(values, Mapping):
+        message = (
+            "Modal callback_max_containers must be a mapping from callee key "
+            "to None or a positive integer"
+        )
+        raise TypeError(message)
+    frozen: dict[str, int | None] = {}
+    for key, value in sorted(values.items()):
+        if not isinstance(key, str) or not key:
+            message = "Modal callback_max_containers keys must be non-empty strings"
+            raise ValueError(message)
+        frozen[key] = _validate_max_containers(
+            value, label=f"Modal callback_max_containers for {key!r}"
+        )
+    return MappingProxyType(frozen)
+
+
 def _fallback_callback_app_name(parent_app_name: str, key: str) -> str:
     sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", key).strip("-") or "callee"
     candidate = f"{parent_app_name}-cb-{sanitized}"
@@ -148,6 +177,7 @@ class ModalRunner:
     environment_name: str | None = None
     callback_app_names: Mapping[str, str] = field(default_factory=dict)
     max_containers: int | None = None
+    callback_max_containers: Mapping[str, int | None] = field(default_factory=dict)
     name: ClassVar[str] = "modal"
 
     def __post_init__(self) -> None:
@@ -168,11 +198,12 @@ class ModalRunner:
             "callback_app_names",
             _freeze_callback_app_names(self.callback_app_names),
         )
-        if self.max_containers is not None and (
-            type(self.max_containers) is not int or self.max_containers < 1
-        ):
-            message = "Modal max_containers must be None or a positive integer"
-            raise ValueError(message)
+        _validate_max_containers(self.max_containers, label="Modal max_containers")
+        object.__setattr__(
+            self,
+            "callback_max_containers",
+            _freeze_callback_max_containers(self.callback_max_containers),
+        )
 
     def _providers(self) -> tuple[type, ...]:
         import modal
@@ -222,6 +253,45 @@ class ModalRunner:
             )
         return resolved
 
+    def _resolve_callback_max_containers(
+        self, classified: tuple[ClassifiedCalledOperation, ...]
+    ) -> dict[str, int | None]:
+        isolated_keys = {
+            item.captured.contract.key
+            for item in classified
+            if item.route == "isolated"
+        }
+        in_process_keys = {
+            item.captured.contract.key
+            for item in classified
+            if item.route != "isolated"
+        }
+        configured = set(self.callback_max_containers)
+        in_process_configured = sorted(configured & in_process_keys)
+        if in_process_configured:
+            keys = ", ".join(repr(key) for key in in_process_configured)
+            message = (
+                "Modal callback_max_containers targets in-process called_operations "
+                f"that do not use remote callback apps: {keys}"
+            )
+            raise ValueError(message)
+        unknown = sorted(configured - isolated_keys)
+        if unknown:
+            keys = ", ".join(repr(key) for key in unknown)
+            message = (
+                "Modal callback_max_containers contains keys that do not match any "
+                f"isolated called_operations entry: {keys}"
+            )
+            raise ValueError(message)
+        # Omitted isolated callbacks remain None; parent max_containers is not inherited.
+        return {
+            item.captured.contract.key: self.callback_max_containers.get(
+                item.captured.contract.key
+            )
+            for item in classified
+            if item.route == "isolated"
+        }
+
     def _validate_app_image_collisions(
         self, bindings: Sequence[tuple[str, str]]
     ) -> None:
@@ -267,6 +337,7 @@ class ModalRunner:
     ) -> None:
         classified = validate_modal_plan(plan, self.environment, resources)
         callback_apps = self._resolve_callback_app_names(classified)
+        self._resolve_callback_max_containers(classified)
         resolve_volume_mounts(self.volumes)
         providers = self._providers()
 
@@ -431,6 +502,7 @@ class ModalRunner:
     ) -> ModalSoftware:
         classified = validate_modal_plan(plan, self.environment, resources)
         callback_apps = self._resolve_callback_app_names(classified)
+        callback_caps = self._resolve_callback_max_containers(classified)
         mounts = resolve_volume_mounts(self.volumes)
         providers = self._providers()
         names, tools = requirements(plan, providers, applications, self.environment)
@@ -510,6 +582,7 @@ class ModalRunner:
                     applications=applications,
                     external_files=self.external_files,
                     environment_name=self.environment_name,
+                    max_containers=callback_caps[item.captured.contract.key],
                 )
             )
 

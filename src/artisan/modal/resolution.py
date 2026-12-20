@@ -229,6 +229,7 @@ def bind_remote_callee(
     applications: tuple[str, ...],
     external_files: Mapping[str, PreparedExternalFiles] | None = None,
     environment_name: str | None = None,
+    max_containers: int | None = None,
 ) -> RemoteModalCalledOperation:
     """Bind and seal one isolated callee for its standalone Modal callback app."""
     image = selected.image
@@ -290,6 +291,7 @@ def bind_remote_callee(
         cls_name="CallbackWorker",
         method_name="callback",
         environment_name=environment_name,
+        max_containers=max_containers,
         image_digest=image.digest,
         base_image=image.base_image,
         builder_version=image.builder_version,
