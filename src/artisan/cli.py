@@ -94,6 +94,13 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_store_args(runs)
     runs.set_defaults(func=_runs)
 
+    status = sub.add_parser("status", help="Show current step progress and run status")
+    _add_store_args(status)
+    status.add_argument(
+        "--run", help="Pipeline run id (defaults to the most recent run)"
+    )
+    status.set_defaults(func=_status)
+
     failures = sub.add_parser(
         "failures", help="Failure report — one row per failed execution"
     )
@@ -162,6 +169,71 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Keep staged files after verified commitment",
     )
     repair.set_defaults(func=_store_repair)
+
+    abandon = store_sub.add_parser(
+        "abandon-step",
+        help="Abandon an unfinished step or resolve unknown ownership after confirmed termination",
+    )
+    _add_store_args(abandon)
+    abandon.add_argument("--staging-root", required=True, help="Worker staging root")
+    abandon.add_argument(
+        "--step-run-id", required=True, help="Exact step attempt identifier"
+    )
+    abandon.add_argument(
+        "--confirm-terminated",
+        action="store_true",
+        help="Attest that all local and remote worker processes for this step terminated",
+    )
+    abandon.add_argument(
+        "--reason",
+        required=True,
+        help="Auditable reason for abandoning this step or resolving unknown ownership",
+    )
+    abandon.add_argument(
+        "--skip-remote-check",
+        action="store_true",
+        help="Skip live Modal remote call verification before abandoning",
+    )
+    abandon.set_defaults(func=_store_abandon_step)
+
+    modal_parser = sub.add_parser(
+        "modal", help="Read-only Modal call inspection and explicit cancellation"
+    )
+    modal_sub = modal_parser.add_subparsers(dest="modal_command", required=True)
+    modal_status = modal_sub.add_parser(
+        "status",
+        help="Compare local driver, remote Modal calls, callbacks, and store state",
+    )
+    _add_store_args(modal_status)
+    modal_status.add_argument("--run", help="Filter to one pipeline run id")
+    modal_status.add_argument("--step-run-id", help="Filter to one step attempt id")
+    modal_status.add_argument(
+        "--timeout",
+        type=float,
+        default=10.0,
+        help="Per-call Modal RPC timeout in seconds",
+    )
+    modal_status.set_defaults(func=_modal_status)
+
+    modal_cancel = modal_sub.add_parser(
+        "cancel",
+        help="Cancel recorded remote Modal calls for a step or run",
+    )
+    _add_store_args(modal_cancel)
+    modal_cancel.add_argument("--run", help="Target pipeline run id")
+    modal_cancel.add_argument("--step-run-id", help="Target step attempt id")
+    modal_cancel.add_argument(
+        "--terminate-containers",
+        action="store_true",
+        help="Terminate active remote containers immediately",
+    )
+    modal_cancel.add_argument(
+        "--timeout",
+        type=float,
+        default=10.0,
+        help="Per-call Modal RPC timeout in seconds",
+    )
+    modal_cancel.set_defaults(func=_modal_cancel)
 
     _add_inspection_commands(sub)
     return parser
@@ -381,6 +453,37 @@ def _runs(args: argparse.Namespace) -> int:
     return _emit(args, payload)
 
 
+def _status(args: argparse.Namespace) -> int:
+    """Show run rollup, Layer A unit progress, and bounded Layer B heartbeats."""
+
+    def payload() -> Any:
+        from artisan.errors import ArtisanError, ErrorCode
+        from artisan.orchestration.run_history import list_runs
+        from artisan.orchestration.run_status import run_status
+
+        delta_root = _require_delta_root(args)
+        storage = _storage_config(args)
+        run_id = args.run
+        if not run_id:
+            runs_df = list_runs(delta_root, files_root=args.files_root, storage=storage)
+            if runs_df.is_empty():
+                raise ArtisanError(
+                    ErrorCode.STORE_NOT_FOUND,
+                    "No pipeline runs recorded in this store",
+                    error_type="io",
+                    recovery_hint="CHECK_INPUT",
+                )
+            run_id = str(runs_df["pipeline_run_id"][0])
+        return run_status(
+            delta_root,
+            run_id,
+            files_root=args.files_root,
+            storage=storage,
+        )
+
+    return _emit(args, payload)
+
+
 def _failures(args: argparse.Namespace) -> int:
     """Failure report with deserialized envelope columns."""
 
@@ -562,6 +665,94 @@ def _store_repair(args: argparse.Namespace) -> int:
     if exit_code == 0 and report is not None and report.unresolved:
         return 1
     return exit_code
+
+
+def _store_abandon_step(args: argparse.Namespace) -> int:
+    """Abandon an unfinished step or resolve unknown ownership after confirmation."""
+
+    def payload() -> Any:
+        from artisan.errors import ArtisanError, ErrorCode
+        from artisan.storage.io.repair import abandon_unfinished_step
+
+        storage = _storage_config(args)
+        try:
+            return abandon_unfinished_step(
+                _require_delta_root(args),
+                step_run_id=args.step_run_id,
+                staging_root=args.staging_root,
+                confirmed_terminated=bool(args.confirm_terminated),
+                reason=args.reason,
+                files_root=args.files_root,
+                storage=storage,
+                verify_remote=not args.skip_remote_check,
+            )
+        except ValueError as exc:
+            raise ArtisanError(
+                ErrorCode.STORE_INTEGRITY_FAILED,
+                str(exc),
+                error_type="validation",
+                recovery_hint="CHECK_INPUT",
+            ) from exc
+
+    return _emit(args, payload)
+
+
+def _modal_status(args: argparse.Namespace) -> int:
+    """Inspect live Modal calls alongside local driver hints and store state."""
+
+    def payload() -> Any:
+        from artisan.errors import ArtisanError, ErrorCode
+        from artisan.modal.inspect import inspect_modal_run
+
+        storage = _storage_config(args)
+        try:
+            return inspect_modal_run(
+                _require_delta_root(args),
+                pipeline_run_id=args.run,
+                step_run_id=args.step_run_id,
+                files_root=args.files_root,
+                storage=storage,
+                timeout_seconds=args.timeout,
+            )
+        except (RuntimeError, ValueError) as exc:
+            raise ArtisanError(
+                ErrorCode.STORE_INTEGRITY_FAILED,
+                str(exc),
+                error_type="config",
+                recovery_hint="CHECK_INPUT",
+            ) from exc
+
+    return _emit(args, payload)
+
+
+def _modal_cancel(args: argparse.Namespace) -> int:
+    """Cancel recorded remote Modal calls for a step or run."""
+
+    def payload() -> Any:
+        from artisan.errors import ArtisanError, ErrorCode
+        from artisan.modal.inspect import cancel_modal_run
+
+        storage = _storage_config(args)
+        try:
+            return cancel_modal_run(
+                _require_delta_root(args),
+                pipeline_run_id=args.run,
+                step_run_id=args.step_run_id,
+                confirm_cancel=True,
+                terminate_containers=bool(args.terminate_containers),
+                files_root=args.files_root,
+                storage=storage,
+                timeout_seconds=args.timeout,
+            )
+        except (RuntimeError, ValueError) as exc:
+            raise ArtisanError(
+                ErrorCode.STORE_INTEGRITY_FAILED,
+                str(exc),
+                error_type="config",
+                recovery_hint="CHECK_INPUT",
+            ) from exc
+
+    return _emit(args, payload)
 
 
 def _file_shaped(inputs: dict[str, Any]) -> dict[str, list[str]]:

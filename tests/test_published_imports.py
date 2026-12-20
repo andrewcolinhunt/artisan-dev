@@ -20,6 +20,7 @@ _PUBLIC_MODULES = {
     "artisan.composites",
     "artisan.composites.examples",
     "artisan.execution",
+    "artisan.execution.progress",
     "artisan.inspection",
     "artisan.modal",
     "artisan.operations.base",

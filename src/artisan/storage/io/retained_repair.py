@@ -13,7 +13,12 @@ from artisan.errors import (
     StoreIntegrityError,
 )
 from artisan.schemas.enums import TablePath
-from artisan.schemas.orchestration.step_lifecycle import CancellationStatus, StepStatus
+from artisan.schemas.orchestration.ownership_resolution import OwnershipResolution
+from artisan.schemas.orchestration.step_lifecycle import (
+    TERMINAL_STEP_STATUSES,
+    CancellationStatus,
+    StepStatus,
+)
 from artisan.storage.core.committed_scan import (
     audit_table_owners,
     verify_snapshot_effect,
@@ -32,6 +37,10 @@ from artisan.storage.io.input_registration_plan import (
     registration_directory,
 )
 from artisan.storage.io.logical_control import control_for
+from artisan.storage.io.ownership_resolution import (
+    is_valid_ownership_resolution,
+    read_all_ownership_resolutions,
+)
 from artisan.storage.io.published_effects import capture_table_effects
 from artisan.storage.io.repair_report import RepairItem, RepairReport
 from artisan.storage.io.retained_commit import RetainedCommitter
@@ -105,7 +114,10 @@ def inspect_retained_store(
                     for admission in plan.decision_admissions
                 }
                 items.extend(_assignment_items(states, plans, resolved))
-                items.extend(_lifecycle_items(snapshot, plans))
+                resolutions = read_all_ownership_resolutions(
+                    committer.delta_root, committer.fs
+                )
+                items.extend(_lifecycle_items(snapshot, plans, resolutions))
         except _EVIDENCE_ERRORS as error:
             items.append(_corrupt("retained-store", error))
         items.extend(_orphan_seals(committer, staging_root, selected_seals))
@@ -207,7 +219,12 @@ def _plan_item(snapshot: RetainedReadSnapshot, plan: CandidatePlan) -> RepairIte
             )
         if isinstance(plan, (StepResultPlan, CuratorCommitPlan, CuratorReusePlan)):
             terminal = read_terminal_metadata(snapshot, plan)
-            if isinstance(plan, (CuratorCommitPlan, CuratorReusePlan)):
+            if isinstance(plan, CuratorCommitPlan) and (
+                plan.table(TablePath.EXECUTIONS.value) is None
+                and terminal.status in {StepStatus.FAILED, StepStatus.CANCELLED}
+            ):
+                pass
+            elif isinstance(plan, (CuratorCommitPlan, CuratorReusePlan)):
                 read_curator_source_metadata(snapshot, plan, terminal)
         _verify_carriers(snapshot.committer, plan)
         return RepairItem(
@@ -272,16 +289,42 @@ def _assignment_items(
 
 
 def _lifecycle_items(
-    snapshot: RetainedReadSnapshot, plans: dict[str, CandidatePlan]
+    snapshot: RetainedReadSnapshot,
+    plans: dict[str, CandidatePlan],
+    resolutions: dict[str, OwnershipResolution] | None = None,
 ) -> Iterator[RepairItem]:
     _, states = read_step_history(snapshot)
+    resolution_map = resolutions or {}
+    states_by_id = {state.step_run_id: state for state in states}
+    for step_run_id, record in sorted(resolution_map.items()):
+        target = states_by_id.get(step_run_id)
+        if target is None or not is_valid_ownership_resolution(record, target):
+            yield RepairItem(
+                evidence_id=f"ownership_resolution:{step_run_id}",
+                classification="corrupt",
+                detail="Ownership resolution does not match a terminal unknown-cancellation step attempt",
+            )
     for state in states:
         if state.cancellation_status == CancellationStatus.UNKNOWN:
-            yield RepairItem(
-                evidence_id=f"step:{state.step_run_id}",
-                classification="unknown_owner",
-                detail="Recorded worker cleanup is unresolved; inspection cannot authorize retry",
-            )
+            resolution = resolution_map.get(state.step_run_id)
+            if state.status in TERMINAL_STEP_STATUSES and is_valid_ownership_resolution(
+                resolution, state
+            ):
+                assert resolution is not None
+                yield RepairItem(
+                    evidence_id=f"step:{state.step_run_id}",
+                    classification="abandoned",
+                    detail=(
+                        "Recorded worker cleanup was unknown; operator confirmed "
+                        f"termination ({resolution.termination_evidence})"
+                    ),
+                )
+            else:
+                yield RepairItem(
+                    evidence_id=f"step:{state.step_run_id}",
+                    classification="unknown_owner",
+                    detail="Recorded worker cleanup is unresolved; inspection cannot authorize retry",
+                )
         elif state.status in {StepStatus.PENDING, StepStatus.RUNNING} and (
             f"step_result:{state.step_run_id}" not in plans
         ):
