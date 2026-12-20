@@ -6,29 +6,52 @@ collect all reachable targets. Strict input matching has separate rules.
 
 from __future__ import annotations
 
+from typing import Literal
+
 import polars as pl
+
+from artisan.errors import LineageAmbiguityError
 
 
 def walk_backward(
     candidates: pl.DataFrame,
     targets: pl.DataFrame,
     edges: pl.DataFrame,
+    *,
+    on_multiple: Literal["first", "all", "error"] = "first",
 ) -> pl.DataFrame:
     """Walk backward from candidates through provenance edges to find targets.
 
     Iterative backward walk: frontier starts as candidates, each iteration
-    joins on edges to step backward one hop, checks for target matches,
-    continues with unmatched candidates. First-match semantics.
+    joins on edges to step backward one hop, checks for target matches, and
+    continues with unmatched candidates.
 
     Args:
         candidates: DataFrame with at least an ``artifact_id`` column.
         targets: DataFrame with at least an ``artifact_id`` column.
         edges: DataFrame with ``source_artifact_id``, ``target_artifact_id``.
+        on_multiple: Policy when a candidate reaches multiple distinct targets
+            at its nearest matching depth: ``"first"`` keeps one match per
+            candidate (default), ``"all"`` returns every tied nearest target,
+            and ``"error"`` raises ``LineageAmbiguityError``.
 
     Returns:
         DataFrame with columns [candidate_id, target_id] for matched pairs.
         Candidates without a matching target are omitted.
+
+    Raises:
+        ValueError: ``on_multiple`` is not ``"first"``, ``"all"``, or
+            ``"error"``.
+        LineageAmbiguityError: ``on_multiple == "error"`` and at least one
+            candidate matches multiple targets at its nearest depth.
     """
+    if on_multiple not in {"first", "all", "error"}:
+        msg = (
+            f"Unsupported on_multiple policy {on_multiple!r}; "
+            "expected 'first', 'all', or 'error'"
+        )
+        raise ValueError(msg)
+
     empty = pl.DataFrame(schema={"candidate_id": pl.String, "target_id": pl.String})
 
     if candidates.is_empty() or targets.is_empty():
@@ -100,16 +123,26 @@ def walk_backward(
         )
 
         if not new_matches.is_empty():
-            new_matches = new_matches.unique(
-                subset=["candidate_id"], keep="first"
-            ).select(
-                pl.col("candidate_id"),
-                pl.col("current_node").alias("target_id"),
-            )
-            all_matched.append(new_matches)
+            if on_multiple == "first":
+                resolved_matches = new_matches.unique(
+                    subset=["candidate_id"], keep="first"
+                ).select(
+                    pl.col("candidate_id"),
+                    pl.col("current_node").alias("target_id"),
+                )
+            else:
+                resolved_matches = new_matches.unique(
+                    subset=["candidate_id", "current_node"], maintain_order=True
+                ).select(
+                    pl.col("candidate_id"),
+                    pl.col("current_node").alias("target_id"),
+                )
+                if on_multiple == "error":
+                    _raise_if_multiple_targets(resolved_matches)
+            all_matched.append(resolved_matches)
 
             stepped = stepped.join(
-                new_matches.select("candidate_id"),
+                resolved_matches.select("candidate_id").unique(),
                 on="candidate_id",
                 how="anti",
             )
@@ -122,6 +155,31 @@ def walk_backward(
         return empty
 
     return pl.concat(all_matched)
+
+
+def _raise_if_multiple_targets(matches: pl.DataFrame) -> None:
+    counts = matches.group_by("candidate_id").len().filter(pl.col("len") > 1)
+    if counts.is_empty():
+        return
+    offending = sorted(counts["candidate_id"].to_list())
+    details: list[str] = []
+    for candidate_id in offending[:5]:
+        targets = sorted(
+            matches.filter(pl.col("candidate_id") == candidate_id)[
+                "target_id"
+            ].to_list()
+        )
+        details.append(f"  candidate {candidate_id!r}: {targets}")
+    suffix = f" (and {len(offending) - 5} more)" if len(offending) > 5 else ""
+    msg = (
+        f"Backward walk matched multiple targets for {len(offending)} "
+        f"candidate(s){suffix}:\n" + "\n".join(details)
+    )
+    raise LineageAmbiguityError(
+        msg,
+        field="on_multiple",
+        hint="Narrow targets or edges, or pass on_multiple='all' to retain all tied matches.",
+    )
 
 
 def walk_forward(

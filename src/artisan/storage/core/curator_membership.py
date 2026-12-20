@@ -25,10 +25,22 @@ if TYPE_CHECKING:
 
 
 ACCEPTED_STEP_VIEW = "curator/accepted_step_artifacts"
-_SCHEMA = {
+ACCEPTED_MEMBERSHIP_SCHEMA: dict[str, pl.DataType | type[pl.DataType]] = {
     "pipeline_run_id": pl.String,
-    "step_number": pl.Int64,
+    "step_number": pl.Int32,
     "step_name": pl.String,
+    "step_run_id": pl.String,
+    "role": pl.String,
+    "artifact_type": pl.String,
+    "artifact_id": pl.String,
+    "origin_step_number": pl.Int32,
+}
+_SCHEMA: dict[str, pl.DataType | type[pl.DataType]] = {
+    "pipeline_run_id": pl.String,
+    "step_number": pl.Int32,
+    "step_name": pl.String,
+    "step_run_id": pl.String,
+    "role": pl.String,
     "artifact_type": pl.String,
     "artifact_id": pl.String,
 }
@@ -107,20 +119,40 @@ def current_states(view: CuratorView, pipeline_run_id: str | None) -> list[StepS
     return select_current_steps(states, pipeline_run_id)
 
 
-def accepted_step_frame(view: CuratorView) -> pl.DataFrame:
+def accepted_step_frame(
+    view: CuratorView, *, pipeline_run_id: str | None = None
+) -> pl.DataFrame:
     """Include ownership and empty steps in the complete cache dependency."""
-    from artisan.orchestration.engine.retained_artifact_query import _step_exports
+    from artisan.orchestration.engine.retained_artifact_query import _step_role_exports
 
-    run_id = view._pipeline_run_id
+    run_id = view._pipeline_run_id if pipeline_run_id is None else pipeline_run_id
     states = current_states(view, run_id)
     if run_id is None and states:
         run_id = states[0].pipeline_run_id
-    rows: list[tuple[str | None, int | None, str | None, str | None, str | None]] = [
-        (run_id, None, None, None, None)
-    ]
+    rows: list[
+        tuple[
+            str | None,
+            int | None,
+            str | None,
+            str | None,
+            str | None,
+            str | None,
+            str | None,
+        ]
+    ] = [(run_id, None, None, None, None, None, None)]
     read = _FrozenMetadataRead(view)
     for state in states:
-        rows.append((run_id, state.step_number, state.step_name, None, None))
+        rows.append(
+            (
+                run_id,
+                state.step_number,
+                state.step_name,
+                state.step_run_id,
+                None,
+                None,
+                None,
+            )
+        )
         if state.status not in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:
             continue
         rows.extend(
@@ -128,9 +160,11 @@ def accepted_step_frame(view: CuratorView) -> pl.DataFrame:
                 run_id,
                 state.step_number,
                 state.step_name,
+                state.step_run_id,
+                role,
                 item.artifact_type,
                 item.artifact_id,
             )
-            for item in _step_exports(read, state)
+            for role, item in _step_role_exports(read, state)
         )
     return pl.DataFrame(rows, schema=_SCHEMA, orient="row").unique()

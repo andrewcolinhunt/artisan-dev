@@ -423,3 +423,44 @@ def test_forward_null_target_remains_unique_across_depths() -> None:
 
     assert result.height == 2
     assert set(result.rows()) == {("S", "M"), ("S", None)}
+
+
+def test_walk_backward_on_multiple_all_and_error() -> None:
+    from artisan.errors import ErrorCode, LineageAmbiguityError
+
+    edges = _edges(
+        [
+            ("far", "near-1"),
+            ("far", "near-2"),
+            ("near-1", "join"),
+            ("near-2", "join"),
+            ("join", "tip"),
+            ("solo-parent", "solo"),
+        ]
+    )
+    candidates = _df(["tip", "solo"])
+    targets = _df(["far", "near-1", "near-2", "solo-parent"])
+
+    all_matches = walk_backward(candidates, targets, edges, on_multiple="all")
+    assert set(all_matches.rows()) == {
+        ("tip", "near-1"),
+        ("tip", "near-2"),
+        ("solo", "solo-parent"),
+    }
+
+    # Unambiguous candidates succeed under on_multiple="error"
+    solo_only = walk_backward(_df(["solo"]), targets, edges, on_multiple="error")
+    assert solo_only.rows() == [("solo", "solo-parent")]
+
+    with pytest.raises(LineageAmbiguityError) as exc_info:
+        walk_backward(candidates, targets, edges, on_multiple="error")
+    err = exc_info.value
+    assert err.code == ErrorCode.LINEAGE_AMBIGUOUS
+    assert err.error_type == "validation"
+    assert err.envelope.recovery_hint == "CHECK_INPUT"
+    assert "tip" in str(err)
+    assert "near-1" in str(err)
+    assert "near-2" in str(err)
+
+    with pytest.raises(ValueError, match="Unsupported on_multiple"):
+        walk_backward(candidates, targets, edges, on_multiple="invalid")  # type: ignore[arg-type]

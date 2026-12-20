@@ -102,6 +102,13 @@ def _references_for_states(
 def _step_exports(
     snapshot: RetainedReadSnapshot, state: StepState, *, role: str | None = None
 ) -> Iterator[ProjectedOccurrence]:
+    for _, item in _step_role_exports(snapshot, state, role=role):
+        yield item
+
+
+def _step_role_exports(
+    snapshot: RetainedReadSnapshot, state: StepState, *, role: str | None = None
+) -> Iterator[tuple[str, ProjectedOccurrence]]:
     plan = snapshot.completed_control_plan(f"step_result:{state.step_run_id}")
     if not isinstance(plan, (StepResultPlan, CuratorCommitPlan, CuratorReusePlan)):
         msg = "Current step has no matching terminal selection plan"
@@ -126,7 +133,10 @@ def _step_exports(
             occurrences = {item.address: item for item in projection.occurrences}
             for group in projection.exports:
                 if role is None or group.role == role:
-                    yield from (occurrences[address] for address in group.occurrences)
+                    yield from (
+                        (group.role, occurrences[address])
+                        for address in group.occurrences
+                    )
         return
     curator, _ = read_curator_source_metadata(snapshot, plan, terminal)
     occurrences = {
@@ -135,7 +145,9 @@ def _step_exports(
     }
     for group in curator.projection.outputs:
         if role is None or group.role == role:
-            yield from (occurrences[address] for address in group.occurrences)
+            yield from (
+                (group.role, occurrences[address]) for address in group.occurrences
+            )
 
 
 def _references(
