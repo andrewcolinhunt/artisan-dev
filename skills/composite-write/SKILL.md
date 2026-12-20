@@ -6,11 +6,11 @@ description: Write, scaffold, or review an Artisan CompositeDefinition that conn
 # Write an Artisan Composite
 
 Implement the requested composition with the installed public API. Inspect the
-child operations' role, parameter, and lineage contracts before wiring them.
-See the [composite writing example](../../docs/how-to-guides/writing-composite-operations.md)
-and its [wiring methods](../../docs/how-to-guides/writing-composite-operations.md#composite-wiring-methods).
-In an installed application without this source tree,
-consult the corresponding published documentation and installed docstrings.
+child operations' role, parameter, and lineage contracts before wiring them
+(`artisan op describe <name> --load-module <app>` or `inspect.getdoc`).
+See [patterns and execution](references/patterns-and-execution.md) for a
+complete working example, wiring methods, retention rules, and direct or
+pipeline execution.
 
 ## Choose the boundary
 
@@ -48,9 +48,9 @@ roles attached once to every root partition.
 References contain wiring, not artifact values or futures. Loops and conditions
 may depend on parameters, but not on future output contents. For a
 data-dependent or adaptive loop under one outer boundary, write a creator with
-`CalledOperation` and configured `run_operation` calls instead (see
-`operation-write` and
-[configured creator calls](../../docs/how-to-guides/writing-creator-operations.md#select-calls-through-run-configuration)).
+`CalledOperation` and configured `run_operation` calls instead (use the
+`operation-write` skill and see
+[patterns and execution](references/patterns-and-execution.md)).
 Keep composition deterministic and free of provisioning, command execution, and
 filesystem I/O. Do not attach child runner, cache, retry, batching, or
 persistence settings. Base scientific wiring on `Params`, not on
@@ -69,8 +69,8 @@ survive. A history metric can remain an ordinary metric associated with the
 final structure; it does not require persisting every intermediate. Preserve
 exact occurrence identity when the same artifact appears more than once.
 
-See [Composites and Composition](../../docs/concepts/composites-and-composition.md)
-for projection and retention rules. Do not invent identifier rewriting or infer
+See [patterns and execution](references/patterns-and-execution.md) for
+projection and retention rules. Do not invent identifier rewriting or infer
 lineage from filenames.
 
 ## Execute and verify
@@ -109,8 +109,8 @@ For direct calls or local authoring checks without a store, call
 artifacts with local carriers. `Executor` retains temporary artifacts across
 sequential calls, and neither entry point writes to a store or provisions
 software. See
-[Prepare Execute Environments](../../docs/how-to-guides/execute-environments.md)
-when a child needs prepared software.
+[patterns and execution](references/patterns-and-execution.md) (and the
+`operation-write` skill) when a child needs prepared software.
 
 Verify the requested behavior with a small real invocation: selected output roles,
 ordered duplicates, optional empties, and relevant lineage/reference relationships.

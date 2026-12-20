@@ -8,7 +8,7 @@ on:
       - docker/artisan-worker/**
       - docker/examples/data_generator/**
       - src/**
-      - skills/pipeline-operate/**
+      - skills/**
       - pyproject.toml
       - pixi.lock
       - README.md # the Dockerfile copies it
@@ -18,7 +18,7 @@ on:
       - docker/artisan-worker/**
       - docker/examples/data_generator/**
       - src/**
-      - skills/pipeline-operate/**
+      - skills/**
       - pyproject.toml
       - pixi.lock
       - README.md # the Dockerfile copies it
