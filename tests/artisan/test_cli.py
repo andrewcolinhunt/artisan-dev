@@ -294,6 +294,103 @@ class TestOpDescribe:
         assert captured.out == ""
         assert "no_such_op_anywhere" in captured.err
 
+    def test_composite_list_describe_and_retention_cli(self, capsys):
+        from artisan.composites.examples import GenerateAndScore
+
+        _ = GenerateAndScore
+
+        rc = main(["op", "list", "--kind", "composite", "--json"])
+        assert rc == 0
+        listed = json.loads(capsys.readouterr().out)
+        assert any(item["name"] == "generate_and_score" for item in listed["items"])
+        assert all(item["kind"] == "composite" for item in listed["items"])
+
+        rc = main(["op", "list", "--kind", "composite"])
+        assert rc == 0
+        human_list = capsys.readouterr().out
+        assert "generate_and_score" in human_list
+        assert "composite " in human_list
+
+        rc = main(["op", "describe", "generate_and_score", "--retention"])
+        assert rc == 0
+        human_retention = capsys.readouterr().out
+        assert "Retention: generate_and_score (composite)" in human_retention
+        assert "Ephemeral composite outputs (1):" in human_retention
+        assert "_artisan/diagnostics/" in human_retention
+
+        rc = main(
+            [
+                "op",
+                "describe",
+                "generate_and_score",
+                "--retention",
+                "--params",
+                '{"count": 3}',
+                "--json",
+            ]
+        )
+        assert rc == 0
+        json_retention = json.loads(capsys.readouterr().out)
+        assert json_retention["name"] == "generate_and_score"
+        assert json_retention["kind"] == "composite"
+        assert len(json_retention["ephemeral_composite_outputs"]) == 1
+
+        rc = main(
+            [
+                "op",
+                "describe",
+                "generate_and_score",
+                "--params",
+                '{"count": 3}',
+                "--json",
+            ]
+        )
+        assert rc == 0
+        recompiled = json.loads(capsys.readouterr().out)
+        assert recompiled["composition"]["status"] == "compiled_params"
+
+    def test_describe_params_errors_emit_structured_envelopes(self, capsys):
+        from artisan.composites.examples import GenerateAndScore
+
+        _ = GenerateAndScore
+
+        rc = main(
+            ["op", "describe", "generate_and_score", "--params", "{bad", "--json"]
+        )
+        assert rc == 1
+        assert json.loads(capsys.readouterr().out)["code"] == "param_type_mismatch"
+
+        rc = main(["op", "describe", "generate_and_score", "--params", "[1]", "--json"])
+        assert rc == 1
+        assert json.loads(capsys.readouterr().out)["code"] == "param_type_mismatch"
+
+        rc = main(
+            [
+                "op",
+                "describe",
+                "cli_runner_op_test",
+                "--params",
+                '{"text": "x"}',
+                "--json",
+            ]
+        )
+        assert rc == 1
+        assert json.loads(capsys.readouterr().out)["code"] == "param_type_mismatch"
+
+        rc = main(
+            [
+                "op",
+                "describe",
+                "generate_and_score",
+                "--retention",
+                "--params",
+                '{"unknown_field": 1}',
+                "--json",
+            ]
+        )
+        assert rc == 1
+        assert json.loads(capsys.readouterr().out)["code"] == "param_type_mismatch"
+
 
 class TestRuns:
     """artisan runs."""

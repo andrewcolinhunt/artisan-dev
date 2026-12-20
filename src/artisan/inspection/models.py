@@ -18,6 +18,7 @@ from artisan.inspection._boundary import CommitErrorPayload, ErrorPayload
 from artisan.operations.base.operation_example import OperationExample
 from artisan.orchestration.run_status import RunStepStatus
 from artisan.registry.models import (
+    DefinitionKind,
     DiscoveryError,
     DiscoverySource,
     InputSpecMetadata,
@@ -25,6 +26,12 @@ from artisan.registry.models import (
     OperationMetadata,
     OperationSummary,
     OutputSpecMetadata,
+)
+from artisan.registry.retention import (
+    DiagnosticsRetention,
+    EphemeralCallbackRetention,
+    EphemeralCompositeOutputRetention,
+    PersistedOutputRetention,
 )
 from artisan.schemas.execution.command_record import CommandRecording
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
@@ -88,7 +95,7 @@ class OperationIdentity(Projection):
     """Smallest useful registered-operation identity."""
 
     name: str
-    kind: Literal["creator", "curator"]
+    kind: DefinitionKind
 
 
 class OperationList(PageResponse[OperationSummary | OperationIdentity]):
@@ -104,6 +111,7 @@ class CapabilityBase(Response):
     read_only: Literal[True]
     delta_root: None = None
     operations_count: int
+    composites_count: int = 0
     source_count: int
     error_count: int
     name_collision_count: int
@@ -148,7 +156,7 @@ class OperationHeader(Response):
     """Identity needed to interpret one metadata section."""
 
     name: str
-    kind: Literal["creator", "curator"]
+    kind: DefinitionKind
     source_module: str
 
 
@@ -161,6 +169,8 @@ class OperationOverview(OperationHeader):
     output_count: int
     example_count: int
     tag_count: int
+    calls_operations: bool = False
+    composition_status: Literal["compiled_defaults", "requires_params"] | None = None
 
 
 class OperationParameters(OperationHeader):
@@ -208,6 +218,18 @@ class OperationTags(OperationHeader, Page[str]):
     section: Literal["tags"] = "tags"
 
 
+class OperationRetention(OperationHeader):
+    """Static pre-execution retention boundary for one operation or composite."""
+
+    section: Literal["retention"] = "retention"
+    calls_operations: bool = False
+    persisted_outputs: list[PersistedOutputRetention]
+    ephemeral_composite_outputs: list[EphemeralCompositeOutputRetention]
+    ephemeral_callback_outputs: list[EphemeralCallbackRetention]
+    callback_note: str | None = None
+    diagnostics_only: DiagnosticsRetention
+
+
 OperationDescription = (
     OperationAll
     | OperationOverview
@@ -216,6 +238,7 @@ OperationDescription = (
     | OperationOutputs
     | OperationExamples
     | OperationTags
+    | OperationRetention
 )
 
 

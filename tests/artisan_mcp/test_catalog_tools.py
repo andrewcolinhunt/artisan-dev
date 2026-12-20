@@ -124,6 +124,53 @@ class TestDescribeOperation:
         assert env["code"] == "unknown_operation"
         assert "data_transformer" in env["suggestions"]
 
+    def test_lists_and_describes_composite_with_retention_and_params(
+        self, make_app, invoke, invoke_error
+    ) -> None:
+        app = make_app(
+            load_modules="artisan.operations.examples,artisan.composites.examples"
+        )
+        listed = invoke(
+            app,
+            "artisan_list_operations",
+            {"kind": "composite", "query": "and_score"},
+        )
+        names = {item["name"] for item in listed["items"]}
+        assert {"generate_and_score", "transform_and_score"} <= names
+        assert all(item["kind"] == "composite" for item in listed["items"])
+
+        retention = invoke(
+            app,
+            "artisan_describe_operation",
+            {
+                "name": "generate_and_score",
+                "section": "retention",
+                "params": {"count": 2},
+            },
+        )
+        assert retention["section"] == "retention"
+        assert retention["kind"] == "composite"
+        assert [o["role"] for o in retention["persisted_outputs"]] == [
+            "dataset",
+            "metrics",
+        ]
+        assert [
+            (e["call_path"], e["role"])
+            for e in retention["ephemeral_composite_outputs"]
+        ] == [(["generate"], "datasets")]
+
+        bad = invoke_error(
+            app,
+            "artisan_describe_operation",
+            {
+                "name": "generate_and_score",
+                "section": "all",
+                "params": {"count": 2},
+            },
+        )
+        assert bad["code"] == "param_type_mismatch"
+        assert bad["field"] == "params"
+
 
 class TestOperationResource:
     def test_reads_operation_metadata(self, make_app, read_resource) -> None:
