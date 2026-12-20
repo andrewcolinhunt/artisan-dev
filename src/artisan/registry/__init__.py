@@ -9,7 +9,11 @@ from __future__ import annotations
 
 from artisan.registry.api import describe, examples, list_operations
 from artisan.registry.capabilities import CapabilitiesPayload, capabilities
-from artisan.registry.discovery import bootstrap_applications, discover
+from artisan.registry.discovery import (
+    bootstrap_applications,
+    bootstrapped_applications,
+    discover,
+)
 from artisan.registry.models import (
     DiscoveryError,
     DiscoveryReport,
@@ -35,6 +39,7 @@ __all__ = [
     "OperationSummary",
     "OutputSpecMetadata",
     "bootstrap_applications",
+    "bootstrapped_applications",
     "capabilities",
     "describe",
     "discover",

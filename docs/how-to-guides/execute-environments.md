@@ -50,11 +50,12 @@ dependency:
    static Hatch profile: `build-system.requires` specifying `hatchling`
    compatible with `1.31.0`, static `project.name` and `project.version`,
    explicit `packages` or `only-include`, no `..` in `force-include`, no `/`
-   or `\` in `license-files`, an in-root `.gitignore` whenever a parent
-   directory has one, and no `[pypi-options] no-build = true` (which Pixi
-   0.83.0 rejects on local directory packages). Artisan builds deterministic
-   derived wheels on demand instead of committing prebuilt wrapper `.whl`
-   files.
+   or `\` in `license-files`, an in-root `.gitignore` (even empty) whenever any
+   parent directory has a `.gitignore` so Hatchling `1.31.0` stops at the
+   package root and reproduces identical file selection in isolated builds, and
+   no `[pypi-options] no-build = true` (which Pixi 0.83.0 rejects on local
+   directory packages). Artisan builds deterministic derived wheels on demand
+   instead of committing prebuilt wrapper `.whl` files.
 2. **Third-party or patched wheels shared across independent operations:**
    prefer PyPI or conda-forge, or publish immutable wheels to a static PEP 503
    simple index and declare `{ version = "==...", index = "https://<host>/simple/<channel>/" }`.
@@ -73,6 +74,63 @@ dependency:
    unselected wheel bytes into captured workspaces or container payloads.
    Re-locking the shared `pixi.lock` updates all environments declared in that
    manifest together.
+
+### Layer pure-Python packages with `extra_packages`
+
+When custom operations or composites only use dependencies already locked in a
+base Pixi environment, layer them onto that base environment with
+`Environment.from_pixi(..., extra_packages=...)` instead of duplicating
+`pixi.lock` or modifying the base manifest:
+
+```python
+from pathlib import Path
+
+from artisan.schemas import Environment
+
+worker_env = Environment.from_pixi(
+    Path("/path/to/base/pyproject.toml"),
+    name="default",
+    extra_packages=(Path("/path/to/my_experiment"),),
+)
+```
+
+Each entry in `extra_packages` must be an explicit absolute directory path
+without `..` or symlinks containing a minimal static Hatchling `1.31.0`
+`pyproject.toml` (and a local `.gitignore` if the directory sits inside a
+parent repository):
+
+```toml
+[build-system]
+requires = ["hatchling==1.31.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "my-experiment"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.hatch.build.targets.wheel]
+packages = ["my_experiment"]
+```
+
+Artisan validates every overlay against the locked base environment:
+
+- **No collisions:** overlay distribution names cannot collide with packages in
+  the base environment or with sibling overlays.
+- **No new third-party dependencies:** every entry in `[project].dependencies`
+  must already be satisfied in the base `pixi.lock` (or by a sibling overlay),
+  and `[project.optional-dependencies]` is unsupported. Give the package its own
+  standalone `pixi.lock` when it introduces new third-party libraries.
+- **Portable hashing and Modal layer reuse:** overlay files map to
+  `.artisan-overlays/<canonical-name>` inside `EnvironmentSource` with zero host
+  paths in `EnvironmentSource.digest`, build into deterministic wheels installed
+  via `--no-index --no-deps --no-compile`, and on Modal live solely in the top
+  `copy=True` `worker-code` layer so editing overlay code reuses cached
+  `tool_dirs` and `worker-deps` layers.
+- **No base `.pixi/envs/` mutation:** driver-imported overlay modules (for
+  example via `PYTHONPATH`) resolve through the declared overlay selection
+  without running `pip install` into the base environment.
 
 The field applies to `execute_command()` and the child process used by
 `run_function_as_command=True`. Preprocess and postprocess run in the Artisan worker.

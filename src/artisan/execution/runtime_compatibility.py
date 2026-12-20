@@ -6,9 +6,13 @@ import importlib.metadata
 import platform
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from artisan.schemas.execution.prepared_environment import (
+    PreparedNativeEnvironment,
+    is_overlay_root,
+)
 from artisan.schemas.execution.worker_transport import (
     DistributionMetadata,
     RuntimeCompatibility,
@@ -56,7 +60,23 @@ def select_runtime_compatibility(
     )
 
 
-def verify_runtime_compatibility(expected: RuntimeCompatibility) -> None:
+def overlay_package_versions(worker: object) -> dict[str, str] | None:
+    """Return prepared overlay package versions for controller-side verification."""
+    if not isinstance(worker, PreparedNativeEnvironment):
+        return None
+    versions = {
+        package.name: package.version
+        for package in worker.source.packages
+        if is_overlay_root(package.root)
+    }
+    return versions or None
+
+
+def verify_runtime_compatibility(
+    expected: RuntimeCompatibility,
+    *,
+    overlay_packages: Mapping[str, str] | None = None,
+) -> None:
     """Reject incompatible interpreter or package versions before live transport."""
     actual_python = (
         platform.python_implementation(),
@@ -71,11 +91,16 @@ def verify_runtime_compatibility(expected: RuntimeCompatibility) -> None:
         msg = "Worker Python does not match the prepared transport runtime"
         raise ValueError(msg)
     for package in expected.packages:
-        try:
-            observed = capture_distribution_metadata(package.name)
-        except importlib.metadata.PackageNotFoundError as error:
-            msg = f"Worker package {package.name!r} is not installed"
-            raise ValueError(msg) from error
+        if overlay_packages is not None and package.name in overlay_packages:
+            observed = DistributionMetadata(
+                name=package.name, version=overlay_packages[package.name]
+            )
+        else:
+            try:
+                observed = capture_distribution_metadata(package.name)
+            except importlib.metadata.PackageNotFoundError as error:
+                msg = f"Worker package {package.name!r} is not installed"
+                raise ValueError(msg) from error
         if observed != package:
             msg = f"Worker package {package.name!r} differs from prepared metadata"
             raise ValueError(msg)

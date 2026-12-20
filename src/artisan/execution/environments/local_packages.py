@@ -171,7 +171,12 @@ def select_local_package(
         if (root / ignore).is_file():
             files.add(ignore)
         elif any((parent / ignore).exists() for parent in root.parents):
-            _unsupported("ignore rules outside the local package root")
+            msg = (
+                f"Unsupported local source profile: ignore rules ({ignore}) outside "
+                f"the local package root {root}; add a local {ignore} inside {root}, "
+                "move the package outside the parent repository, or supply a built .whl"
+            )
+            raise ValueError(msg)
     for name in files:
         if not source_entry(root, name).is_file():
             _unsupported("non-file source input")
