@@ -73,6 +73,7 @@ class LocalCallHandle[ResultT](ABC):
         self._cancel_deadline: float | None = None
         self._cancel_unknown = False
         self._outcome: OwnershipOutcome | None = None
+        self._call_directory: Path | None = None
         self.gate = gate
         self._owner = gate if gate is not None else CommandSupervisor.start()
         self._thread = threading.Thread(target=self._run, name="artisan-local-call")
@@ -174,6 +175,8 @@ class LocalCallHandle[ResultT](ABC):
             directory = Path(
                 tempfile.mkdtemp(prefix="artisan-assignment-", dir=self._working_root)
             )
+            with self._lock:
+                self._call_directory = directory
             receipt = self._invoke(directory)
         except BaseException as failure:
             error = failure
@@ -197,6 +200,8 @@ class LocalCallHandle[ResultT](ABC):
                         "unknown", reason="Local dispatch exceeded its cleanup deadline"
                     )
             if outcome.state == "closed" and directory is not None:
+                with self._lock:
+                    self._call_directory = None
                 try:
                     self._cleanup(directory)
                 except OSError as failure:

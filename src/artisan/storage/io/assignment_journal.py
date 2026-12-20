@@ -164,10 +164,31 @@ class AssignmentJournal:
             return _read_state(self._snapshot(), assignment)
 
     def states(
-        self, assignments: Sequence[AssignmentIdentity]
+        self,
+        assignments: Sequence[AssignmentIdentity],
+        *,
+        use_watermark: bool = False,
     ) -> Mapping[AssignmentIdentity, AssignmentState | None]:
-        """Read queried histories once from a fresh locked snapshot, without caching."""
+        """Read queried histories from a fresh locked snapshot or incremental watermark."""
         with self._lock:
+            if use_watermark and self._is_local_watermark():
+                journal_state, _, _, _ = self._sync_incremental_journal()
+                if journal_state is not None:
+                    owners = {
+                        assignment.assignment_id: assignment
+                        for assignment in assignments
+                    }
+                    if len(owners) != len(set(assignments)):
+                        msg = "Distinct assignment identities have the same journal key"
+                        raise StoreIntegrityError(msg)
+                    return MappingProxyType(
+                        {
+                            assignment: _fold_assignment_state(
+                                journal_state, assignment
+                            )
+                            for assignment in assignments
+                        }
+                    )
             return MappingProxyType(_read_states(self._snapshot(), assignments))
 
     def all_states(self) -> tuple[AssignmentState, ...]:

@@ -56,6 +56,7 @@ from artisan.execution.inputs.local_context import capture_local_context
 from artisan.execution.invocation import InvocationPaths, invoke_operation
 from artisan.execution.local_profile import LocalWorkerProfile
 from artisan.execution.local_software import LocalSoftware
+from artisan.execution.progress import PROGRESS_FILE_ENV, report_progress
 from artisan.execution.recording.commands import operation_command_scope
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.artifact.base import Artifact
@@ -350,7 +351,7 @@ class IsolatedLocalCallbackDispatcher:
         ]
         argv = command_env.wrap_command(raw_argv, str(call_dir))
         env = command_env.prepare_env()
-        for key in CALLBACK_ENV:
+        for key in (*CALLBACK_ENV, PROGRESS_FILE_ENV):
             env.pop(key, None)
 
         try:
@@ -424,6 +425,37 @@ class CallbackRouter:
     preserve_working: bool = False
     parent_artifacts: Mapping[str, Artifact] = field(default_factory=dict)
     isolated_dispatcher: IsolatedCallbackDispatcher | None = None
+    _progress_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
+    _callbacks_completed: int = field(default=0, init=False, repr=False, compare=False)
+
+    @contextmanager
+    def _callback_progress_scope(self, selection_key: str) -> Iterator[None]:
+        with self._progress_lock:
+            completed = self._callbacks_completed
+        report_progress(
+            f"callback_running:{selection_key}",
+            message=f"Running callback {selection_key}",
+            metrics={
+                "callback_key": selection_key,
+                "callbacks_completed": completed,
+            },
+        )
+        try:
+            yield
+        finally:
+            with self._progress_lock:
+                self._callbacks_completed += 1
+                completed = self._callbacks_completed
+            report_progress(
+                "callbacks_completed",
+                message=f"Completed callback {selection_key}",
+                metrics={
+                    "callback_key": selection_key,
+                    "callbacks_completed": completed,
+                },
+            )
 
     def _lookup_entry(
         self,
@@ -535,25 +567,28 @@ class CallbackRouter:
         if entry.route == "in_process":
             work_root = call_dir / "work"
             uncertain = False
-            try:
-                result = self._execute_in_process(
-                    selection_key,
-                    params=params,
-                    inputs=inputs or {},
-                    associations=associations or {},
-                    config_references=config_references or {},
-                    external_files=external_files,
-                    work_root=work_root,
-                )
-                return _relocate_file_outputs(
-                    result, work_root=work_root, out_dir=call_dir / "out"
-                )
-            except CommandOwnershipError:
-                uncertain = True
-                raise
-            finally:
-                if not uncertain:
-                    _cleanup_work_dir(work_root, preserve_working=self.preserve_working)
+            with self._callback_progress_scope(selection_key):
+                try:
+                    result = self._execute_in_process(
+                        selection_key,
+                        params=params,
+                        inputs=inputs or {},
+                        associations=associations or {},
+                        config_references=config_references or {},
+                        external_files=external_files,
+                        work_root=work_root,
+                    )
+                    return _relocate_file_outputs(
+                        result, work_root=work_root, out_dir=call_dir / "out"
+                    )
+                except CommandOwnershipError:
+                    uncertain = True
+                    raise
+                finally:
+                    if not uncertain:
+                        _cleanup_work_dir(
+                            work_root, preserve_working=self.preserve_working
+                        )
         if self.isolated_dispatcher is None:
             msg = (
                 f"Isolated callback {selection_key!r} requires a configured "
@@ -578,12 +613,13 @@ class CallbackRouter:
             runtime_env=dict(self.runtime_env),
             preserve_working=self.preserve_working,
         )
-        response = self.isolated_dispatcher.invoke(
-            selection_key,
-            invocation_request,
-            call_dir=call_dir,
-            cancel_callback=lambda _hook: None,
-        )
+        with self._callback_progress_scope(selection_key):
+            response = self.isolated_dispatcher.invoke(
+                selection_key,
+                invocation_request,
+                call_dir=call_dir,
+                cancel_callback=lambda _hook: None,
+            )
         return hydrate_response_to_result(response, call_dir=call_dir)
 
     def handle_wire_request(
@@ -607,25 +643,28 @@ class CallbackRouter:
             )
             work_root = call_dir / "work"
             uncertain = False
-            try:
-                result = self._execute_in_process(
-                    request.selection_key,
-                    params=request.params,
-                    inputs=live_inputs,
-                    associations=live_assocs,
-                    config_references=live_refs,
-                    external_files=None,
-                    work_root=work_root,
-                )
-                return serialize_result_to_response(
-                    request.call_id, result, call_dir=call_dir
-                )
-            except CommandOwnershipError:
-                uncertain = True
-                raise
-            finally:
-                if not uncertain:
-                    _cleanup_work_dir(work_root, preserve_working=self.preserve_working)
+            with self._callback_progress_scope(request.selection_key):
+                try:
+                    result = self._execute_in_process(
+                        request.selection_key,
+                        params=request.params,
+                        inputs=live_inputs,
+                        associations=live_assocs,
+                        config_references=live_refs,
+                        external_files=None,
+                        work_root=work_root,
+                    )
+                    return serialize_result_to_response(
+                        request.call_id, result, call_dir=call_dir
+                    )
+                except CommandOwnershipError:
+                    uncertain = True
+                    raise
+                finally:
+                    if not uncertain:
+                        _cleanup_work_dir(
+                            work_root, preserve_working=self.preserve_working
+                        )
         if self.isolated_dispatcher is None:
             msg = (
                 f"Isolated callback {request.selection_key!r} requires a configured "
@@ -647,12 +686,13 @@ class CallbackRouter:
             runtime_env=dict(self.runtime_env),
             preserve_working=self.preserve_working,
         )
-        return self.isolated_dispatcher.invoke(
-            request.selection_key,
-            invocation_request,
-            call_dir=call_dir,
-            cancel_callback=register_cancel,
-        )
+        with self._callback_progress_scope(request.selection_key):
+            return self.isolated_dispatcher.invoke(
+                request.selection_key,
+                invocation_request,
+                call_dir=call_dir,
+                cancel_callback=register_cancel,
+            )
 
     def _resolve_parent_refs_for_wire(
         self,

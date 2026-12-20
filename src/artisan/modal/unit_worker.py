@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import threading
+import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal, Self
 from uuid import UUID, uuid4
@@ -15,6 +18,11 @@ from pydantic import (
     model_validator,
 )
 
+from artisan.execution.progress import (
+    MAX_PROGRESS_BYTES,
+    progress_file_scope,
+    validate_progress_payload,
+)
 from artisan.modal import transport
 from artisan.modal.callbacks import modal_callback_transfer_scope
 from artisan.modal.diagnostics import redacted_message
@@ -37,6 +45,10 @@ from artisan.schemas.execution.admission import AdmissionRecord
 from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
 
 _lease = threading.Lock()
+_PROGRESS_CHECK_INTERVAL_SECONDS = 2.0
+_PROGRESS_UPLOAD_MIN_INTERVAL_SECONDS = 10.0
+_PROGRESS_PHASE_UPLOAD_MIN_INTERVAL_SECONDS = 5.0
+_PROGRESS_JOIN_TIMEOUT_SECONDS = 0.5
 
 
 class ModalUnitCall(BaseModel):
@@ -212,6 +224,63 @@ _UnitPhase = Literal[
 ]
 
 
+def _watch_unit_progress(
+    volume: Any,
+    unit_index: int,
+    progress_path: Path,
+    sensitive_values: tuple[str, ...],
+    stop_event: threading.Event,
+) -> None:
+    """Best-effort watcher uploading bounded redacted progress to the transfer volume."""
+    last_stat: tuple[int, int] | None = None
+    last_encoded: bytes | None = None
+    last_phase: str | None = None
+    last_upload = 0.0
+    upload_copy = progress_path.parent / f".progress-upload-{unit_index}.json"
+    remote_path = f"/progress/unit-{unit_index}.json"
+    while not stop_event.wait(_PROGRESS_CHECK_INTERVAL_SECONDS):
+        try:
+            st = progress_path.stat()
+            stat_key = (st.st_mtime_ns, st.st_size)
+            if stat_key == last_stat:
+                continue
+            with progress_path.open("rb") as stream:
+                raw = stream.read(MAX_PROGRESS_BYTES + 1)
+            normalized = validate_progress_payload(
+                raw, sensitive_values=sensitive_values
+            )
+            if normalized is None:
+                last_stat = stat_key
+                continue
+            encoded = json.dumps(
+                normalized, sort_keys=True, separators=(",", ":"), allow_nan=False
+            ).encode("utf-8")
+            if encoded == last_encoded:
+                last_stat = stat_key
+                continue
+            now = time.monotonic()
+            phase_changed = last_phase is not None and normalized["phase"] != last_phase
+            min_interval = (
+                _PROGRESS_PHASE_UPLOAD_MIN_INTERVAL_SECONDS
+                if phase_changed
+                else _PROGRESS_UPLOAD_MIN_INTERVAL_SECONDS
+            )
+            if last_upload > 0.0 and (now - last_upload) < min_interval:
+                continue
+            upload_copy.parent.mkdir(parents=True, exist_ok=True)
+            upload_copy.write_bytes(encoded)
+            with volume.batch_upload(force=True) as batch:
+                batch.put_file(str(upload_copy), remote_path)
+            last_stat = stat_key
+            last_encoded = encoded
+            last_phase = normalized["phase"]
+            last_upload = time.monotonic()
+        except Exception:
+            continue
+    with suppress(OSError):
+        upload_copy.unlink()
+
+
 def _input_cancellation_closed(phase: _UnitPhase, control: InertCallControl) -> bool:
     """Confirm whether Modal InputCancellation left no unresolved child work."""
     if phase == "pre_execute":
@@ -263,10 +332,28 @@ def invoke_unit(encoded: bytes) -> bytes:
             )
 
         phase = "executing"
+        progress_path = unit_root / "command-runtime" / "progress.json"
+        stop_watcher = threading.Event()
+        watcher = threading.Thread(
+            target=_watch_unit_progress,
+            args=(
+                volume,
+                request.unit_index,
+                progress_path,
+                reply_context.sensitive_values,
+                stop_watcher,
+            ),
+            name="artisan-modal-progress-watcher",
+            daemon=True,
+        )
+        watcher.start()
         try:
-            with modal_callback_transfer_scope(
-                volume_id=request.transfer_volume_id,
-                prefix=f"/callbacks/unit-{request.unit_index}",
+            with (
+                progress_file_scope(progress_path),
+                modal_callback_transfer_scope(
+                    volume_id=request.transfer_volume_id,
+                    prefix=f"/callbacks/unit-{request.unit_index}",
+                ),
             ):
                 outcome = execute_call(request.call, control)
         except GPUProfileMismatchError as gpu_error:
@@ -287,6 +374,9 @@ def invoke_unit(encoded: bytes) -> bytes:
                 .model_dump_json()
                 .encode()
             )
+        finally:
+            stop_watcher.set()
+            watcher.join(timeout=_PROGRESS_JOIN_TIMEOUT_SECONDS)
 
         phase = (
             "post_execute_closed"

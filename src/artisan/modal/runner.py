@@ -668,6 +668,8 @@ class ModalRunner:
             dispatch,
             function,
             volume_factory=self._volume_factory,
+            app_name=self.app_name,
+            environment_name=self.environment_name,
         )
 
     def launch(
