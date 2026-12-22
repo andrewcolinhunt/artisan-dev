@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
@@ -47,7 +48,6 @@ class LineageSnapshot:
 
     canonical: Mapping[AcceptedProducer, AcceptedProducer]
     parents: Mapping[AcceptedProducer, tuple[AcceptedProducer, ...]]
-    step_numbers: Mapping[AcceptedProducer, int]
 
 
 def partition_occurrence_inputs(
@@ -72,13 +72,15 @@ def partition_occurrence_inputs(
         yield from partition_local_inputs(inputs, policy)
         return
     if policy.group_by == GroupByStrategy.NAME:
-        inputs = _by_name(inputs)
+        if len(inputs) > 1:
+            inputs = _by_name(inputs)
         policy = policy.model_copy(update={"group_by": GroupByStrategy.ZIP})
     elif policy.group_by == GroupByStrategy.LINEAGE:
-        if lineage is None:
-            msg = "LINEAGE grouping requires verified accepted occurrence ancestry"
-            raise ValueError(msg)
-        inputs = _by_lineage(inputs, lineage)
+        if len(inputs) > 1:
+            if lineage is None:
+                msg = "LINEAGE grouping requires verified accepted occurrence ancestry"
+                raise ValueError(msg)
+            inputs = _by_lineage(inputs, lineage)
         policy = policy.model_copy(update={"group_by": GroupByStrategy.ZIP})
     yield from partition_local_inputs(inputs, policy)
 
@@ -104,6 +106,43 @@ def _by_name(
     }
 
 
+def _strict_ancestors(
+    nodes: set[AcceptedProducer],
+    parents: Mapping[AcceptedProducer, tuple[AcceptedProducer, ...]],
+) -> set[AcceptedProducer]:
+    """Return all ancestors reachable at depth >= 1 from ``nodes``."""
+    ancestors: set[AcceptedProducer] = set()
+    pending = deque(parent for node in nodes for parent in parents.get(node, ()))
+    while pending:
+        parent = pending.popleft()
+        if parent in ancestors:
+            continue
+        ancestors.add(parent)
+        pending.extend(parents.get(parent, ()))
+    return ancestors
+
+
+def _resolve_lineage_roles(
+    inputs: Mapping[str, Sequence[InputSelection]],
+    snapshot: LineageSnapshot,
+) -> tuple[str, str]:
+    role_a, role_b = tuple(inputs)
+    nodes_a = {snapshot.canonical[item.accepted_producer()] for item in inputs[role_a]}
+    nodes_b = {snapshot.canonical[item.accepted_producer()] for item in inputs[role_b]}
+    b_descends_from_a = bool(_strict_ancestors(nodes_b, snapshot.parents) & nodes_a)
+    a_descends_from_b = bool(_strict_ancestors(nodes_a, snapshot.parents) & nodes_b)
+    if b_descends_from_a and not a_descends_from_b:
+        return role_a, role_b
+    if a_descends_from_b and not b_descends_from_a:
+        return role_b, role_a
+    if a_descends_from_b and b_descends_from_a:
+        msg = (
+            "LINEAGE grouping: roles have bidirectional ancestry and cannot be ordered"
+        )
+        raise RuntimeError(msg)
+    return role_a, role_b
+
+
 def _by_lineage(
     inputs: Mapping[str, Sequence[InputSelection]], snapshot: LineageSnapshot
 ) -> dict[str, tuple[InputSelection, ...]]:
@@ -115,13 +154,7 @@ def _by_lineage(
         raise ValueError(msg)
     if any(not items for items in inputs.values()):
         return dict.fromkeys(inputs, ())
-    roles = tuple(inputs)
-    first = [snapshot.canonical[inputs[role][0].accepted_producer()] for role in roles]
-    target, candidate = (
-        roles
-        if snapshot.step_numbers[first[0]] <= snapshot.step_numbers[first[1]]
-        else tuple(reversed(roles))
-    )
+    target, candidate = _resolve_lineage_roles(inputs, snapshot)
     targets = [snapshot.canonical[item.accepted_producer()] for item in inputs[target]]
     candidates = [
         snapshot.canonical[item.accepted_producer()] for item in inputs[candidate]
