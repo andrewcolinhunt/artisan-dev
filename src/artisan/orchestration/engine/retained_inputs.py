@@ -83,7 +83,9 @@ def prepare_step_inputs(
     associations = sources.associated(recipe, selected)
     lineage = (
         sources.lineage(paired)
-        if recipe.policy.group_by == GroupByStrategy.LINEAGE and any(paired.values())
+        if recipe.policy.group_by == GroupByStrategy.LINEAGE
+        and len(paired) > 1
+        and any(paired.values())
         else None
     )
     return tuple(
@@ -284,7 +286,6 @@ class _InputSources:
     def __init__(self, reader: RetainedReader) -> None:
         self.reader = reader
         self._receipts: dict[str, SealedDelivery] | None = None
-        self._steps: dict[str, int] = {}
         self._results: dict[str, AcceptedResult] = {}
         self._artifacts: dict[SelectionKey, Artifact] = {}
         self._inventory: dict[OccurrenceAddress, SelectionKey] = {}
@@ -330,9 +331,6 @@ class _InputSources:
             plans = self.reader.completed_plans(ordinary=False)
             self._receipts = {
                 plan.receipt.delivery.delivery_id: plan.receipt for plan in plans
-            }
-            self._steps = {
-                plan.receipt.delivery.delivery_id: plan.step_number for plan in plans
             }
         receipt = self._receipts.get(reference.delivery_id)
         if receipt is None or receipt.seal_digest != reference.seal_digest:
@@ -529,14 +527,6 @@ class _InputSources:
         return LineageSnapshot(
             MappingProxyType(dict(self._canonical)),
             MappingProxyType(parents),
-            MappingProxyType(
-                {
-                    item: self.curator_result(item).result.step_number
-                    if isinstance(item, AcceptedCuratorOccurrence)
-                    else self._steps[item.delivery_id]
-                    for item in parents
-                }
-            ),
         )
 
 

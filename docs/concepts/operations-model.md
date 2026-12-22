@@ -384,17 +384,23 @@ When your operation also declares [shared input roles](../how-to-guides/writing-
 (`shared_input_roles`), iterate the paired roles explicitly and read the shared
 artifact separately.
 
-`LINEAGE` requires exactly two paired roles backed by accepted upstream
-outputs. Artisan compares the producing steps of the first occurrence in each
-role. It uses the earlier role as targets, or the first supplied role if the
-step numbers tie, and walks backward from each candidate. For
-`root → transformed → metric`, if `root` and `transformed` are both targets,
-`transformed` is the nearer match. An unmatched candidate is dropped with a
-warning. Equally near targets raise an ambiguity error.
+When two non-shared roles are supplied, `LINEAGE` requires both roles to be
+backed by accepted upstream outputs. Artisan derives ancestor-descendant
+direction from the verified provenance DAG (raising `RuntimeError` if the two
+roles have bidirectional ancestry) and walks backward from each descendant
+candidate to its nearest target ancestor. When only one non-shared role is
+supplied (for example, when an optional second role is omitted), `LINEAGE`
+passes that role through without ancestry pairing. Supplying more than two
+non-shared roles raises `ValueError`. For `root → transformed → metric`, if
+`root` and `transformed` are both targets, `transformed` is the nearer match.
+An unmatched candidate is dropped with a warning. Equally near targets raise an
+ambiguity error.
 
-`NAME` strips all extensions before matching (`sample_001.csv` and
-`sample_001.json` both reduce to `sample_001`). Artisan pairs stems shared by
-all roles in sorted order. Duplicate stems within a role raise `ValueError`.
+When multiple non-shared roles are supplied, `NAME` strips all extensions before
+matching (`sample_001.csv` and `sample_001.json` both reduce to `sample_001`),
+pairs stems shared by all roles in sorted order, and raises `ValueError` on
+duplicate stems within a role. When only one non-shared role is supplied, `NAME`
+passes that role through unchanged.
 
 ### Behavioral flags
 
