@@ -1181,3 +1181,269 @@ def test_shared_unscoped_dependency_is_excluded_from_lineage_selection(
         assert all(
             attribution[address] == score.reference for address in roles["metric"]
         )
+
+
+@pytest.mark.parametrize("strategy", [GroupByStrategy.LINEAGE, GroupByStrategy.NAME])
+@pytest.mark.parametrize("artifacts_per_unit", [1, 2])
+@pytest.mark.parametrize("count", [1, 3])
+def test_single_non_shared_role_skips_pairing_for_lineage_and_name(
+    reader: RetainedReader,
+    strategy: GroupByStrategy,
+    artifacts_per_unit: int,
+    count: int,
+) -> None:
+    policy = InvocationPolicy(
+        group_by=strategy,
+        shared_input_roles=("reference",),
+        artifacts_per_unit=artifacts_per_unit,
+    )
+    recipe = _recipe("source", "state", "reference", policy=policy)
+    recipe = recipe.model_copy(
+        update={
+            "inputs": (
+                recipe.inputs[0],
+                recipe.inputs[1].model_copy(update={"required": False}),
+                recipe.inputs[2],
+            )
+        }
+    )
+    sources = [_csv(index, "same.csv") for index in range(count)]
+    dependency = _csv(99, "ref.csv")
+
+    units = prepare_step_inputs(
+        recipe,
+        {"source": sources, "reference": [dependency]},
+        step_run_id="b" * 32,
+        reader=reader,
+    )
+
+    expected_sizes = [artifacts_per_unit] * (count // artifacts_per_unit)
+    if count % artifacts_per_unit:
+        expected_sizes.append(count % artifacts_per_unit)
+    assert [len(unit.boundary.input_roles()["source"]) for unit in units] == (
+        expected_sizes
+    )
+    assert [
+        unit.artifacts[address].artifact_id
+        for unit in units
+        for address in unit.boundary.input_roles()["source"]
+    ] == [item.artifact_id for item in sources]
+    for unit in units:
+        roles = unit.boundary.input_roles()
+        assert "state" not in roles
+        assert len(roles["reference"]) == 1
+        assert (
+            unit.artifacts[roles["reference"][0]].artifact_id == dependency.artifact_id
+        )
+
+
+def _admit_step_roots(
+    reader: RetainedReader,
+    artifacts: list[Artifact],
+    *,
+    step_run_id: str,
+    step_number: int,
+) -> tuple[AcceptedArtifact, ...]:
+    graph = OccurrenceGraph()
+    roots = [graph.add_input("data", artifact) for artifact in artifacts]
+    outputs = [
+        _derive(graph, f"item_{index}", artifact, [root])
+        for index, (artifact, root) in enumerate(zip(artifacts, roots, strict=True))
+    ]
+    case = RetainedCase(
+        graph.project({"items": outputs}, {"items": OutputSpec()}),
+        dict(zip(roots, artifacts, strict=True)),
+        dict(zip(outputs, artifacts, strict=True)),
+    )
+    _, receipt = admit_read_case(
+        reader.committer, case, step_run_id=step_run_id, step_number=step_number
+    )
+    reader.committer.accept(receipt)
+    return reader.read(receipt).output("items")
+
+
+def _admit_step_children(
+    reader: RetainedReader,
+    parent_specs: list[tuple[AcceptedArtifact, Artifact]],
+    *,
+    step_run_id: str,
+    step_number: int,
+) -> tuple[AcceptedArtifact, ...]:
+    graph = OccurrenceGraph()
+    inputs = [graph.add_input("parent", parent.artifact) for parent, _ in parent_specs]
+    outputs = [
+        _derive(graph, f"child_{index}", child, [parent_addr])
+        for index, ((_, child), parent_addr) in enumerate(
+            zip(parent_specs, inputs, strict=True)
+        )
+    ]
+    case = RetainedCase(
+        graph.project(
+            {"children": outputs},
+            {"children": OutputSpec()},
+            input_attribution=tuple(
+                BoundaryInputAttribution(boundary=addr, producer=parent.reference)
+                for addr, (parent, _) in zip(inputs, parent_specs, strict=True)
+            ),
+        ),
+        {
+            addr: parent.artifact
+            for addr, (parent, _) in zip(inputs, parent_specs, strict=True)
+        },
+        {out: child for out, (_, child) in zip(outputs, parent_specs, strict=True)},
+    )
+    _, receipt = admit_read_case(
+        reader.committer, case, step_run_id=step_run_id, step_number=step_number
+    )
+    reader.committer.accept(receipt)
+    return reader.read(receipt).output("children")
+
+
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_lineage_pairing_handles_cross_run_step_number_inversion(
+    reader: RetainedReader,
+    reverse_order: bool,
+) -> None:
+    ancestors = _admit_step_roots(
+        reader,
+        [_csv(1, "cfg0.csv"), _csv(2, "cfg1.csv")],
+        step_run_id="1" * 32,
+        step_number=5,
+    )
+    descendants = _admit_step_children(
+        reader,
+        [
+            (ancestors[0], _csv(10, "s0.csv")),
+            (ancestors[0], _csv(11, "s1.csv")),
+            (ancestors[1], _csv(20, "s2.csv")),
+        ],
+        step_run_id="2" * 32,
+        step_number=2,
+    )
+    dependency = _csv(99, "ref.csv")
+    policy = InvocationPolicy(
+        group_by=GroupByStrategy.LINEAGE,
+        shared_input_roles=("reference",),
+        artifacts_per_unit=2,
+    )
+    recipe = _recipe("config", "state", "reference", policy=policy)
+    inputs = (
+        {"state": descendants, "config": ancestors, "reference": [dependency]}
+        if reverse_order
+        else {"config": ancestors, "state": descendants, "reference": [dependency]}
+    )
+
+    units = prepare_step_inputs(recipe, inputs, step_run_id="3" * 32, reader=reader)
+
+    assert [len(unit.boundary.input_roles()["config"]) for unit in units] == [2, 1]
+    paired_producers = []
+    for unit in units:
+        roles = unit.boundary.input_roles()
+        attribution = {
+            item.boundary: item.producer for item in unit.boundary.input_attribution
+        }
+        assert len(roles["reference"]) == 1
+        assert attribution[roles["reference"][0]] is None
+        for cfg_addr, state_addr in zip(roles["config"], roles["state"], strict=True):
+            paired_producers.append((attribution[cfg_addr], attribution[state_addr]))
+    assert paired_producers == [
+        (ancestors[0].reference, descendants[0].reference),
+        (ancestors[0].reference, descendants[1].reference),
+        (ancestors[1].reference, descendants[2].reference),
+    ]
+
+
+def test_lineage_pairing_same_step_reversed_dict_key_order(
+    reader: RetainedReader,
+) -> None:
+    _, receipt = _seed(reader)
+    result = reader.read(receipt)
+    first, other = result.output("structures")
+    score = result.output("metrics")[0]
+    recipe = _recipe(
+        "metric", "structure", policy=InvocationPolicy(group_by=GroupByStrategy.LINEAGE)
+    )
+    units = prepare_step_inputs(
+        recipe,
+        {"metric": [score], "structure": [other, first, first]},
+        step_run_id="b" * 32,
+        reader=reader,
+    )
+    assert len(units) == 2
+    for unit in units:
+        roles = unit.boundary.input_roles()
+        attribution = {
+            item.boundary: item.producer for item in unit.boundary.input_attribution
+        }
+        assert attribution[roles["structure"][0]] == first.reference
+        assert attribution[roles["metric"][0]] == score.reference
+
+
+def test_lineage_pairing_rejects_bidirectional_ancestry(
+    reader: RetainedReader,
+) -> None:
+    roots = _admit_step_roots(
+        reader,
+        [_csv(1, "a0.csv"), _csv(2, "b1.csv")],
+        step_run_id="1" * 32,
+        step_number=0,
+    )
+    children = _admit_step_children(
+        reader,
+        [(roots[0], _csv(10, "b0.csv")), (roots[1], _csv(20, "a1.csv"))],
+        step_run_id="2" * 32,
+        step_number=1,
+    )
+    recipe = _recipe(
+        "left", "right", policy=InvocationPolicy(group_by=GroupByStrategy.LINEAGE)
+    )
+    with pytest.raises(RuntimeError, match="bidirectional ancestry"):
+        prepare_step_inputs(
+            recipe,
+            {"left": [roots[0], children[1]], "right": [children[0], roots[1]]},
+            step_run_id="3" * 32,
+            reader=reader,
+        )
+
+
+def test_lineage_pairing_empty_role_and_three_non_shared_roles(
+    reader: RetainedReader,
+) -> None:
+    roots = _admit_step_roots(
+        reader, [_csv(1, "a0.csv")], step_run_id="1" * 32, step_number=0
+    )
+    children = _admit_step_children(
+        reader,
+        [(roots[0], _csv(2, "b0.csv")), (roots[0], _csv(3, "c0.csv"))],
+        step_run_id="2" * 32,
+        step_number=1,
+    )
+    dependency = _csv(99, "ref.csv")
+    policy = InvocationPolicy(
+        group_by=GroupByStrategy.LINEAGE, shared_input_roles=("reference",)
+    )
+
+    two_role_recipe = _recipe("source", "state", "reference", policy=policy)
+    assert (
+        prepare_step_inputs(
+            two_role_recipe,
+            {"source": roots, "state": [], "reference": [dependency]},
+            step_run_id="3" * 32,
+            reader=reader,
+        )
+        == ()
+    )
+
+    three_role_recipe = _recipe("a", "b", "c", "reference", policy=policy)
+    with pytest.raises(ValueError, match="exactly two input roles"):
+        prepare_step_inputs(
+            three_role_recipe,
+            {
+                "a": [roots[0]],
+                "b": [children[0]],
+                "c": [children[1]],
+                "reference": [dependency],
+            },
+            step_run_id="4" * 32,
+            reader=reader,
+        )
