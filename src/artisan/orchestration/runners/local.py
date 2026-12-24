@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -67,6 +66,7 @@ from artisan.execution.local_packing import (
     LocalPackStartupError,
     launch_local_assignments,
 )
+from artisan.execution.local_software import default_cache_root
 from artisan.execution.local_worker import LocalAssignmentHandle, LocalAssignmentRequest
 from artisan.execution.runtime_compatibility import (
     overlay_package_versions,
@@ -106,12 +106,7 @@ class LocalRunner:
     """
 
     environment: Environment | None = None
-    cache_root: Path = field(
-        default_factory=lambda: Path(
-            os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")
-        )
-        / "artisan/environments"
-    )
+    cache_root: Path = field(default_factory=default_cache_root)
     tool_backend: Literal["pixi", "docker", "apptainer"] = "pixi"
     pixi: Path = Path.home() / ".pixi/bin/pixi"
     system_env: Path = Path("/usr/bin/env")

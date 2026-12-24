@@ -12,6 +12,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, field_validator
 
 LOCAL_SOFTWARE_ENV = "_ARTISAN_LOCAL_SOFTWARE"
+CACHE_ROOT_ENV = "ARTISAN_CACHE_ROOT"
 _current: ContextVar[LocalSoftware | None] = ContextVar(
     "artisan_local_software", default=None
 )
@@ -69,10 +70,36 @@ def local_software() -> LocalSoftware:
             {key: os.environ[key] for key in payload.runtime_keys},
         )
     return LocalSoftware(
-        Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-        / "artisan/environments",
+        default_cache_root(),
         Path.home() / ".pixi/bin/pixi",
         Path("/usr/bin/env"),
+    )
+
+
+def configured_cache_root() -> Path | None:
+    """Read the cache location selected for this process, if any.
+
+    ``ARTISAN_CACHE_ROOT`` moves only Artisan's cache. ``XDG_CACHE_HOME`` also
+    moves the package caches of tools such as Pixi.
+
+    Raises:
+        ValueError: When ``ARTISAN_CACHE_ROOT`` is not an absolute path.
+    """
+    configured = os.environ.get(CACHE_ROOT_ENV)
+    if not configured:
+        return None
+    if not Path(configured).is_absolute():
+        msg = f"{CACHE_ROOT_ENV} must be an absolute path"
+        raise ValueError(msg)
+    return Path(configured)
+
+
+def default_cache_root() -> Path:
+    """Locate prepared software when the caller selects no cache."""
+    return (
+        configured_cache_root()
+        or Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+        / "artisan/environments"
     )
 
 

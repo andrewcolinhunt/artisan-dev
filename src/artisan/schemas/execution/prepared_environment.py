@@ -20,6 +20,7 @@ from artisan.utils.hashing import canonical_json_bytes
 NATIVE_WHEEL_DIRECTORY = ".artisan-wheels"
 NATIVE_OVERLAY_DIRECTORY = ".artisan-overlays"
 NATIVE_BINDING_FILENAME = ".artisan-native.json"
+NATIVE_DEPENDENCIES_FILENAME = ".artisan-dependencies.json"
 NATIVE_PENDING_FILENAME = ".artisan-native.pending.json"
 NATIVE_ACTIVATION_FILENAME = ".artisan-activation.json"
 DEFAULT_LICENSE_PATTERNS: Final[tuple[str, ...]] = (
@@ -35,6 +36,7 @@ _RESERVED_TOP_LEVEL = frozenset(
         NATIVE_WHEEL_DIRECTORY,
         NATIVE_OVERLAY_DIRECTORY,
         NATIVE_BINDING_FILENAME,
+        NATIVE_DEPENDENCIES_FILENAME,
         NATIVE_PENDING_FILENAME,
         NATIVE_ACTIVATION_FILENAME,
     }
@@ -252,8 +254,31 @@ class DerivedWheel(_PreparedModel):
         return value
 
 
+class PreparedDependencies(_PreparedModel):
+    """Installed third-party packages, without any local package code."""
+
+    name: str
+    manifest_name: Literal["pixi.toml", "pyproject.toml"]
+    platform: str = Field(min_length=1, strict=True)
+    pixi_version: Literal["0.83.0"] = "0.83.0"
+    workspace: Path
+    prefix: Path
+
+    @model_validator(mode="after")
+    def _validate_locations(self) -> PreparedDependencies:
+        _validate_installation(self.workspace, self.prefix, self.name)
+        return self
+
+
 class PreparedNativeEnvironment(_PreparedModel):
-    """Completed recipe and build identity with managed installation locations."""
+    """Completed recipe and build identity with managed installation locations.
+
+    ``workspace`` and ``prefix`` hold the installed dependencies. ``code`` is the
+    separate directory of a locally prepared target. It holds the completion record
+    and, when there are local packages, a Python environment layered over ``prefix``.
+    It is unset where dependencies and local packages share one prefix, as in
+    container images.
+    """
 
     source: EnvironmentSource
     platform: str = Field(min_length=1, strict=True)
@@ -262,14 +287,15 @@ class PreparedNativeEnvironment(_PreparedModel):
     compatibility: RuntimeCompatibility | None = None
     workspace: Path
     prefix: Path
+    # Container and image digests cover this whole model, so an unset location
+    # must not appear in its serialized form.
+    code: Path | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def _validate_locations(self) -> PreparedNativeEnvironment:
-        if not self.workspace.is_absolute() or not self.prefix.is_absolute():
+        _validate_installation(self.workspace, self.prefix, self.source.name)
+        if self.code is not None and not self.code.is_absolute():
             msg = "Prepared native paths must be absolute"
-            raise ValueError(msg)
-        if self.prefix != self.workspace / ".pixi" / "envs" / self.source.name:
-            msg = "Prepared native prefix must be installed at its final workspace path"
             raise ValueError(msg)
         packages = {package.root: package for package in self.source.packages}
         roots = [wheel.source_root for wheel in self.wheels]
@@ -284,6 +310,26 @@ class PreparedNativeEnvironment(_PreparedModel):
         return self
 
     @property
+    def dependencies(self) -> PreparedDependencies:
+        """Describe the installed dependencies this target runs on."""
+        return PreparedDependencies(
+            name=self.source.name,
+            manifest_name=self.source.manifest_name,
+            platform=self.platform,
+            pixi_version=self.pixi_version,
+            workspace=self.workspace,
+            prefix=self.prefix,
+        )
+
+    @property
+    def executable_directories(self) -> tuple[Path, ...]:
+        """List program directories in lookup order, local packages first."""
+        dependencies = self.prefix / "bin"
+        if self.code is None or not self.wheels:
+            return (dependencies,)
+        return (self.code / "bin", dependencies)
+
+    @property
     def digest(self) -> str:
         """Bind preparation inputs independently of runtime observations.
 
@@ -294,9 +340,18 @@ class PreparedNativeEnvironment(_PreparedModel):
         return _digest(
             "artisan.prepared-native",
             self.model_dump(
-                mode="json", exclude={"workspace", "prefix", "compatibility"}
+                mode="json", exclude={"workspace", "prefix", "code", "compatibility"}
             ),
         )
+
+
+def _validate_installation(workspace: Path, prefix: Path, name: str) -> None:
+    if not workspace.is_absolute() or not prefix.is_absolute():
+        msg = "Prepared native paths must be absolute"
+        raise ValueError(msg)
+    if prefix != workspace / ".pixi" / "envs" / name:
+        msg = "Prepared native prefix must be installed at its final workspace path"
+        raise ValueError(msg)
 
 
 def _digest(domain: str, descriptor: object) -> str:

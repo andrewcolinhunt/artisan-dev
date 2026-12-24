@@ -26,11 +26,14 @@ from artisan.execution.environments.observed_worker import (
 from artisan.execution.executor import Executor
 from artisan.execution.local_assignment import bind_local_software
 from artisan.execution.local_software import (
+    CACHE_ROOT_ENV,
     LOCAL_SOFTWARE_ENV,
     LocalSoftware,
+    default_cache_root,
     local_software,
     local_software_scope,
 )
+from artisan.orchestration.runners.local import LocalRunner
 from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
 from artisan.schemas.specs.input_models import FrozenInputContext
 from artisan.utils.command_supervisor import managed_invocation
@@ -251,3 +254,24 @@ def test_managed_native_parent_calls_command_with_its_selected_settings(
     assert measured["pid"] != os.getpid()
     assert measured["executable"] == sys.executable
     assert measured["token"] == "qualified-synthetic"
+
+
+def test_default_cache_root_prefers_artisan_setting(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.delenv(CACHE_ROOT_ENV, raising=False)
+    assert default_cache_root() == tmp_path / "xdg/artisan/environments"
+
+    monkeypatch.setenv(CACHE_ROOT_ENV, str(tmp_path / "artisan"))
+    assert default_cache_root() == tmp_path / "artisan"
+    assert LocalRunner().cache_root == tmp_path / "artisan"
+    assert LocalRunner(cache_root=tmp_path / "own").cache_root == tmp_path / "own"
+
+
+def test_default_cache_root_rejects_relative_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(CACHE_ROOT_ENV, "relative/cache")
+    with pytest.raises(ValueError, match="absolute path"):
+        default_cache_root()

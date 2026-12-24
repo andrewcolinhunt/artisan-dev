@@ -5,9 +5,11 @@ from __future__ import annotations
 import stat
 from pathlib import Path
 
+from artisan.execution.environments.cache_entries import use_entry
 from artisan.schemas.execution.prepared_environment import (
     NATIVE_ACTIVATION_FILENAME,
     NATIVE_BINDING_FILENAME,
+    NATIVE_DEPENDENCIES_FILENAME,
     EnvironmentSource,
     PreparedNativeEnvironment,
 )
@@ -22,8 +24,17 @@ __all__ = [
 
 
 def verify_native_environment(target: PreparedNativeEnvironment) -> None:
-    """Require the admitted completion record and usable installation paths."""
-    record = target.workspace / NATIVE_BINDING_FILENAME
+    """Require the admitted completion record and usable installation paths.
+
+    A locally prepared target is also kept from cleanup until this process exits.
+    """
+    if target.code is not None:
+        use_entry(target.workspace)
+        use_entry(target.code)
+        if not (target.workspace / NATIVE_DEPENDENCIES_FILENAME).is_file():
+            msg = "Prepared native dependencies are missing; prepare explicitly"
+            raise ValueError(msg)
+    record = _binding_path(target)
     if record.is_symlink() or not record.is_file():
         msg = "Prepared native completion record is missing; prepare explicitly"
         raise ValueError(msg)
@@ -32,6 +43,7 @@ def verify_native_environment(target: PreparedNativeEnvironment) -> None:
         completed.digest != target.digest
         or completed.workspace != target.workspace
         or completed.prefix != target.prefix
+        or completed.code != target.code
     ):
         msg = "Prepared native completion record differs from the selected target"
         raise ValueError(msg)
@@ -45,13 +57,23 @@ def verify_native_environment(target: PreparedNativeEnvironment) -> None:
 
 
 def native_executable(target: PreparedNativeEnvironment, name: str) -> Path:
-    """Resolve one existing executable within the selected managed prefix."""
+    """Resolve one existing executable within the selected prepared target.
+
+    Programs from local packages come before those from dependencies, so
+    ``python`` is the interpreter that can import both.
+
+    Raises:
+        FileNotFoundError: When no such program was prepared.
+        ValueError: When the program is not an executable inside the target.
+    """
     candidate = Path(name)
     if not candidate.is_absolute():
-        candidate = target.prefix / "bin" / candidate
+        candidates = [path / name for path in target.executable_directories]
+        candidate = next((path for path in candidates if path.exists()), candidates[-1])
     resolved = candidate.resolve(strict=True)
+    roots = [path.parent for path in target.executable_directories]
     if (
-        not resolved.is_relative_to(target.prefix)
+        not any(resolved.is_relative_to(root) for root in roots)
         or not resolved.is_file()
         or not stat.S_IMODE(resolved.stat().st_mode) & 0o111
     ):
@@ -62,23 +84,28 @@ def native_executable(target: PreparedNativeEnvironment, name: str) -> Path:
 
 def publish_native_environment(target: PreparedNativeEnvironment) -> None:
     """Publish completion after explicit installation and preparation checks."""
-    temporary = target.workspace / f"{NATIVE_BINDING_FILENAME}.tmp"
+    record = _binding_path(target)
+    temporary = record.with_name(f"{NATIVE_BINDING_FILENAME}.tmp")
     temporary.write_text(target.model_dump_json(indent=2))
-    temporary.replace(target.workspace / NATIVE_BINDING_FILENAME)
+    temporary.replace(record)
 
 
 def read_native_binding(
-    workspace: Path, source: EnvironmentSource, selected_platform: str
+    directory: Path, source: EnvironmentSource, selected_platform: str
 ) -> PreparedNativeEnvironment:
     """Read a native completion record bound to the expected preparation inputs."""
     target = PreparedNativeEnvironment.model_validate_json(
-        (workspace / NATIVE_BINDING_FILENAME).read_bytes()
+        (directory / NATIVE_BINDING_FILENAME).read_bytes()
     )
     if (
-        target.workspace != workspace
+        _binding_path(target).parent != directory
         or target.source != source
         or target.platform != selected_platform
     ):
         msg = "Prepared native binding does not match its source or final location"
         raise ValueError(msg)
     return target
+
+
+def _binding_path(target: PreparedNativeEnvironment) -> Path:
+    return (target.code or target.workspace) / NATIVE_BINDING_FILENAME

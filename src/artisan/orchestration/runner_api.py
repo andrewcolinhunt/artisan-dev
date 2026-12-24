@@ -49,7 +49,10 @@ from artisan.execution.environments.native_gpu import (
     capture_native_gpu,
     verify_native_gpu_loader,
 )
-from artisan.execution.environments.native_target import verify_native_environment
+from artisan.execution.environments.native_target import (
+    native_executable,
+    verify_native_environment,
+)
 from artisan.execution.environments.prepared_sif import verify_sif_environment
 from artisan.execution.environments.requirements import select_tool_environments
 from artisan.execution.environments.wheels import verify_wheel_installation
@@ -222,6 +225,7 @@ __all__ = [
     "launch_inert_calls",
     "load_staged_admission",
     "merge_runner_resources",
+    "native_executable",
     "observed_controller_sources",
     "observed_definition_sources",
     "overlay_package_versions",
