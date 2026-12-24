@@ -237,6 +237,7 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
         "in_process_called_definitions",
         "launch_inert_calls",
         "load_staged_admission",
+        "matching_failure_diagnostics",
         "merge_runner_resources",
         "native_executable",
         "observed_controller_sources",
