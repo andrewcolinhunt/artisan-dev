@@ -132,7 +132,7 @@ def _without_preparation() -> Iterator[None]:
                 (
                     "prepare_native_environment",
                     "install_locked",
-                    "_install_wheels",
+                    "_install_local_packages",
                 ),
             ),
             (_wheel_builder, ("prepare_wheel_builder", "build_wheels")),
