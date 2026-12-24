@@ -2,7 +2,7 @@
 
 This fixture exercises explicit preparation of one canonical Pixi manifest and
 lock. It builds two tiny local Hatch packages from captured source, installs
-ordinary wheels at their final prefix, and runs a console command after making
+ordinary wheels beside the shared dependencies, and runs a console command after making
 the original source directory unavailable.
 
 Run from a checkout with the development environment installed:

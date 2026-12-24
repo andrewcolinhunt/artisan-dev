@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
+from artisan.execution.environments.cache_entries import new_entry
 from artisan.execution.environments.native import prepare_native_environment
 from artisan.execution.environments.native_target import (
     native_executable,
@@ -78,15 +79,14 @@ def prepare_command_witness(cache_root: Path) -> PreparedCommandWitness:
                 compiler_version=identity[0],
                 compiler_files=identity[1],
             )
-            root.mkdir()
-            try:
+            with new_entry(root):
+                root.mkdir()
                 shutil.copyfile(build / "witness", target.executable)
                 target.executable.chmod(0o555)
-                (root / "binding.json").write_text(target.model_dump_json(indent=2))
+                temporary_binding = root / "binding.json.tmp"
+                temporary_binding.write_text(target.model_dump_json(indent=2))
+                temporary_binding.replace(root / "binding.json")
                 verify_command_witness(target)
-            except Exception:
-                shutil.rmtree(root)
-                raise
         return target
 
 

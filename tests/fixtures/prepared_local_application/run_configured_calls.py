@@ -16,6 +16,7 @@ from prepared_local_application.configured_command import ConfiguredCommand
 
 from artisan.execution import CalledOperation
 from artisan.execution.environments.native import lookup_native_environment
+from artisan.execution.environments.native_target import native_executable
 from artisan.execution.recording.delivery_diagnostics import read_delivery_diagnostics
 from artisan.operations.examples import (
     ConfiguredGenerator,
@@ -81,7 +82,7 @@ with PipelineManager.create(
     assert len({os.getpid(), worker_pid, command_pid}) == 3, output.values
     assert values == {
         "worker_python": sys.executable,
-        "command_python": str(target.prefix / "bin/python"),
+        "command_python": str(native_executable(target, "python")),
         "worker_count": 3,
         "command_counts": [3, 3],
     }, output.values

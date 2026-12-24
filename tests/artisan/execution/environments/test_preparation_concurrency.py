@@ -128,6 +128,21 @@ def _assert_other_target_proceeds(root: Path) -> None:
     assert (root / "other.work").exists()
 
 
+@pytest.mark.parametrize("kind", ["native", "builder", "witness"])
+def test_killed_preparation_is_repaired_by_the_next(
+    tmp_path: Path, kind: PreparationKind
+) -> None:
+    _source(tmp_path)
+    with _process(tmp_path, kind, "owner", fail_owner=False) as owner:
+        assert _read_line(owner) == "ready"
+        assert _read_line(owner) == "working"
+        owner.kill()
+        owner.wait(timeout=15)
+    with _process(tmp_path, kind, "contender", fail_owner=False) as contender:
+        _, error = contender.communicate(timeout=15)
+        assert contender.returncode == 0, error
+
+
 def test_surviving_installer_keeps_an_interrupted_entry_locked(tmp_path: Path) -> None:
     entry = tmp_path / "deps/entry"
     program = (
