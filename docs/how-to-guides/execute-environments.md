@@ -196,6 +196,27 @@ and runtime compatibility; it does not solve dependencies, install packages,
 build images, or deploy a provider. Missing preparation requires an explicit
 `prepare` call. There is no fallback to the worker's environment.
 
+### Know where prepared software is stored
+
+`LocalRunner` stores prepared software in `~/.cache/artisan/environments`, or in
+`$XDG_CACHE_HOME/artisan/environments` if that is set. To use another folder for
+every runner in a process, set `ARTISAN_CACHE_ROOT` to an absolute path. This does not move Pixi's
+own package cache. An explicit `cache_root=` on a runner takes precedence.
+
+An environment without local packages is one installation. Local packages, including
+`extra_packages`, are stored separately on top of it:
+
+- The locked dependencies are installed once, and every environment that locks the
+  same ones uses that installation.
+- Each version of your code gets its own small Python layer. After a code change,
+  `prepare` builds only this layer.
+
+Programs see one environment. `python` and the scripts that Python dependencies
+install can import your packages, and `sys.prefix` is the dependency installation.
+To find a program from Python, call `native_executable(target, name)` from
+`artisan.orchestration.runner_api` instead of building a path from `target.prefix`,
+because a program can be in either place.
+
 ### Treat prepared software as immutable
 
 Software identity comes from `EnvironmentSource` sliced hashing: the selected
