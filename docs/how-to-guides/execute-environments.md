@@ -39,6 +39,12 @@ supported package inputs. Additional source files can be listed under
 within the project; source paths cannot traverse symlinks. Installable packages
 and wheels are the portable packaging path.
 
+Activation settings and scripts can use only the captured files listed above, because
+`$PIXI_PROJECT_ROOT` is the installation of the dependencies, not your checkout. If
+one needs a file from a local package's source, list that file in `assets`.
+Preparation stops when an activation variable names such a file that is not listed.
+It cannot check settings that change on every activation.
+
 ### Choose how to package tool dependencies
 
 Keep `Environment.from_pixi(...)` confined to its manifest root (no `..`
@@ -213,6 +219,8 @@ An environment without local packages is one installation. Local packages, inclu
 
 Programs see one environment. `python` and the scripts that Python dependencies
 install can import your packages, and `sys.prefix` is the dependency installation.
+A local package cannot provide a top-level module name that a dependency also
+installs, because it would hide the dependency's modules.
 To find a program from Python, call `native_executable(target, name)` from
 `artisan.orchestration.runner_api` instead of building a path from `target.prefix`,
 because a program can be in either place.

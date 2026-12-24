@@ -23,6 +23,7 @@ from artisan.execution.environments.code_layer import create_code_layer
 from artisan.execution.environments.native_activation import (
     capture_native_activation,
     load_native_activation,
+    reject_activation_of_omitted_files,
     write_native_activation,
 )
 from artisan.execution.environments.native_target import (
@@ -149,6 +150,16 @@ class _CachedLookup:
     snapshot: _LookupValidationSnapshot
 
 
+@dataclass(frozen=True)
+class _DependencyInputs:
+    """The part of a captured project that its dependency entry holds."""
+
+    paths: tuple[str, ...]
+    placeholders: tuple[str, ...]
+    skipped: tuple[str, ...]
+    workspace_identity: tuple[str | None, ...]
+
+
 def prepare_native_environment(
     declaration: Environment,
     *,
@@ -212,13 +223,9 @@ def _prepare_dependencies(
     system_env: Path | None,
 ) -> PreparedDependencies:
     source = captured.source
-    paths = base_dependency_paths(inputs.paths, source)
-    skipped = tuple(item.name for item in inputs.packages if not item.is_overlay)
-    entry = (
-        cache_root
-        / DEPENDENCY_ENTRIES
-        / _dependency_key(source, paths, skipped, selected_platform)
-    )
+    selected = _select_dependency_inputs(inputs, source)
+    key = _dependency_key(source, selected, selected_platform)
+    entry = cache_root / DEPENDENCY_ENTRIES / key
     dependencies = PreparedDependencies(
         name=source.name,
         manifest_name=source.manifest_name,
@@ -230,25 +237,43 @@ def _prepare_dependencies(
         use_entry(entry)
         if not (entry / NATIVE_DEPENDENCIES_FILENAME).exists():
             with new_entry(entry):
-                captured.write(entry, only=paths)
+                captured.write(
+                    entry, only=selected.paths, placeholders=selected.placeholders
+                )
                 manifest = entry / source.manifest_name
                 _validate_manifest(manifest)
                 install_locked(
-                    manifest, source.name, skip=skipped, preparation_lock=lock
+                    manifest,
+                    source.name,
+                    skip=selected.skipped,
+                    preparation_lock=lock,
                 )
                 publish_dependencies(dependencies)
         verify_dependencies(dependencies)
         _ensure_native_activation(dependencies, pixi=pixi, system_env=system_env)
+    reject_activation_of_omitted_files(
+        dependencies,
+        {record.path for record in source.files} - set(selected.paths),
+    )
     return dependencies
 
 
+def _select_dependency_inputs(
+    inputs: EnvironmentInputs, source: EnvironmentSource
+) -> _DependencyInputs:
+    paths = base_dependency_paths(inputs.paths, source)
+    return _DependencyInputs(
+        paths=paths,
+        placeholders=tuple(sorted(set(inputs.placeholders) - set(paths))),
+        skipped=tuple(item.name for item in inputs.packages if not item.is_overlay),
+        workspace_identity=inputs.workspace_identity,
+    )
+
+
 def _dependency_key(
-    source: EnvironmentSource,
-    paths: tuple[str, ...],
-    skipped: tuple[str, ...],
-    selected_platform: str,
+    source: EnvironmentSource, selected: _DependencyInputs, selected_platform: str
 ) -> str:
-    """Identify what Pixi reads when it installs the dependencies."""
+    """Identify what Pixi reads when it installs and activates the dependencies."""
     return hashlib.sha256(
         b"artisan.native-dependencies\0"
         + canonical_json_bytes(
@@ -263,10 +288,11 @@ def _dependency_key(
                 "files": [
                     record.model_dump(mode="json")
                     for record in source.files
-                    if record.path in paths
+                    if record.path in selected.paths
                 ],
-                "placeholders": source.placeholders,
-                "skipped": sorted(skipped),
+                "placeholders": selected.placeholders,
+                "skipped": sorted(selected.skipped),
+                "workspace_identity": selected.workspace_identity,
             }
         )
     ).hexdigest()

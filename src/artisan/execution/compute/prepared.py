@@ -120,8 +120,10 @@ class PreparedCommandEnvironment:
         native_gpu_environment(self.gpu, self.env)
         activation = load_static_activation_env(self.target.dependencies)
         if activation is not None:
-            layered = [*map(str, self._layer_directories), activation["PATH"]]
-            activation = {**activation, "PATH": os.pathsep.join(layered)}
+            directories = activation["PATH"].split(os.pathsep)
+            position = directories.index(str(self.target.prefix / "bin"))
+            directories[position:position] = map(str, self._layer_directories)
+            activation = {**activation, "PATH": os.pathsep.join(directories)}
         object.__setattr__(self, "_activation_env", activation)
 
     @property
@@ -171,12 +173,17 @@ class PreparedCommandEnvironment:
         ]
 
     def _layer_path_wrapper(self) -> list[str]:
-        """Prepend layer programs after Pixi has replaced ``PATH``."""
+        """Put layer programs before dependency programs once Pixi has set ``PATH``."""
         if not self._layer_directories:
             return []
-        directories = os.pathsep.join(map(str, self._layer_directories))
-        program = 'PATH="$1:$PATH"; export PATH; shift; exec "$@"'
-        return ["/bin/sh", "-c", program, "sh", directories]
+        layers = os.pathsep.join(map(str, self._layer_directories))
+        program = (
+            'before=":$PATH:"; before="${before%%":$2:"*}"; '
+            'after=":$PATH:"; after="${after#"$before"}"; after="${after%:}"; '
+            'PATH="${before#:}${before:+:}$1$after"; '
+            'export PATH; shift 2; exec "$@"'
+        )
+        return ["/bin/sh", "-c", program, "sh", layers, str(self.target.prefix / "bin")]
 
     def prepare_env(self) -> dict[str, str]:
         """Build the launcher environment without inheriting worker activation."""

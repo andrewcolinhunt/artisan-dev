@@ -100,7 +100,7 @@ def prepare_wheel_builder(
             workspace.mkdir()
             manifest = workspace / "pixi.toml"
             manifest.write_bytes(manifest_bytes)
-            run_pixi(["lock", "--no-config"], manifest)
+            run_pixi(["lock", "--no-config"], manifest, pass_fds=(lock,))
             install_locked(manifest, "default", preparation_lock=lock)
             inputs = read_environment_inputs(
                 Environment.from_pixi(manifest), platform=selected_platform

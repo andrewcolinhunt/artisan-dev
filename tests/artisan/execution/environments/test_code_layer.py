@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import subprocess
@@ -12,7 +13,7 @@ import pytest
 from fixtures.wheels import write_wheel
 
 from artisan.execution.environments import _wheel_builder, code_layer
-from artisan.execution.environments.code_layer import _copy_launchers, create_code_layer
+from artisan.execution.environments.code_layer import _link_programs, create_code_layer
 from artisan.execution.environments.native_target import native_executable
 from artisan.execution.environments.pixi import native_platform
 from artisan.execution.environments.preparation_lock import preparation_lock
@@ -28,12 +29,15 @@ requires_conda_prefix = pytest.mark.skipif(
 )
 
 
-def _layer(root: Path, value: int = 1) -> Path:
+def _layer(
+    root: Path, value: int = 1, *, extra_files: dict[str, bytes] | None = None
+) -> Path:
     root.mkdir()
     wheel = write_wheel(
         root / "probe-0.1.0-py3-none-any.whl",
         extra_files={
-            "probe/__init__.py": f"VALUE = {value}\ndef main():\n    print(VALUE)\n".encode()
+            "probe/__init__.py": f"VALUE = {value}\ndef main():\n    print(VALUE)\n".encode(),
+            **(extra_files or {}),
         },
     )
     builder = _wheel_builder.prepare_wheel_builder(
@@ -101,31 +105,58 @@ def test_ignored_startup_file_fails_preparation(
         _layer(tmp_path / "a")
 
 
-def test_copy_launchers_selects_only_dependency_python_programs(
+@requires_conda_prefix
+def test_local_package_that_would_hide_dependency_modules_is_rejected(
     tmp_path: Path,
 ) -> None:
+    with pytest.raises(ValueError, match="both provide packaging"):
+        _layer(tmp_path / "a", extra_files={"packaging/extra.py": b""})
+
+
+def test_layer_starts_only_python_programs_of_the_dependencies(tmp_path: Path) -> None:
     prefix, layer = tmp_path / "prefix", tmp_path / "layer"
     for root in (prefix, layer):
         (root / "bin").mkdir(parents=True)
-    python = prefix / "bin/python3.12"
-    launchers = {
-        "direct": f"#!{python}\nimport tool\n",
+    python = prefix / "bin/python"
+    programs = {
+        "direct": f"#!{python}3.12\nimport tool\n",
         "indirect": f"#!/bin/sh\n'''exec' \"{python}\" \"$0\" \"$@\" #'''\nimport tool\n",
         "own": f"#!{python}\nimport dependency\n",
         "shell": "#!/bin/sh\necho hello\n",
-        "documented": f"#!/bin/sh\n\n# usage\n# calls {python}\n",
+        "caller": f'#!/bin/sh\nexec "{python}" -m tool "$@"\n',
     }
-    for name, text in launchers.items():
+    for name, text in programs.items():
         (prefix / "bin" / name).write_text(text)
     (prefix / "bin/binary").write_bytes(b"\x7fELF" + str(python).encode())
     (layer / "bin/own").write_text("local package program")
 
-    _copy_launchers(prefix, layer)
+    _link_programs(prefix, layer)
 
-    copied = {path.name: path.read_text() for path in (layer / "bin").iterdir()}
-    assert copied == {
-        "direct": launchers["direct"].replace(str(prefix), str(layer)),
-        "indirect": launchers["indirect"].replace(str(prefix), str(layer)),
-        "own": "local package program",
-    }
-    assert os.access(layer / "bin/direct", os.X_OK)
+    started = {path.name for path in (layer / "bin").iterdir()}
+    assert started == {"direct", "indirect", "own"}
+    assert (layer / "bin/own").read_text() == "local package program"
+
+
+@pytest.mark.parametrize("start", [(), ("python",), ("python", "-I")])
+def test_dependency_program_runs_where_it_is_installed(
+    tmp_path: Path, start: tuple[str, ...]
+) -> None:
+    prefix, layer = tmp_path / "shared prefix", tmp_path / "layer's own"
+    for root in (prefix, layer):
+        (root / "bin").mkdir(parents=True)
+        (root / "bin/python").symlink_to(sys.executable)
+    program, python = prefix / "bin/tool", layer / "bin/python"
+    program.write_text(
+        f"#!/bin/sh\n'''exec' \"{prefix / 'bin/python'}\" \"$0\" \"$@\"\n'''\n"
+        "import json, sys\n"
+        "print(json.dumps([sys.executable, __file__, sys.path[0], *sys.argv]))\n"
+    )
+    _link_programs(prefix, layer)
+
+    interpreter = (python, *start[1:]) if start else ()
+    output = _run(*interpreter, layer / "bin/tool", "a b", "c")
+    executable, file, search_path, *arguments = json.loads(output)
+
+    assert executable == str(python)
+    assert (search_path == str(program.parent)) == ("-I" not in start)
+    assert [file, *arguments] == [str(program), str(program), "a b", "c"]

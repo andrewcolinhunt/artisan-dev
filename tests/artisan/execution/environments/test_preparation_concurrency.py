@@ -12,7 +12,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 from unittest.mock import patch
@@ -143,31 +143,63 @@ def test_killed_preparation_is_repaired_by_the_next(
         assert contender.returncode == 0, error
 
 
-def test_surviving_installer_keeps_an_interrupted_entry_locked(tmp_path: Path) -> None:
-    entry = tmp_path / "deps/entry"
+_INSTALLERS = {
+    "dependencies": (
+        "with preparation_lock(entry) as lock:\n"
+        "    install_locked(entry / 'pixi.toml', 'default', preparation_lock=lock)\n"
+    ),
+    "local packages": (
+        "with preparation_lock(entry) as lock:\n"
+        "    _install_wheels(installer, installer, (), preparation_lock=lock)\n"
+    ),
+    "wheel builder": "prepare_wheel_builder(entry.parent.parent, 'linux-64')\n",
+}
+
+
+@pytest.mark.parametrize("installation", _INSTALLERS)
+def test_surviving_installer_keeps_an_interrupted_entry_locked(
+    tmp_path: Path, installation: str
+) -> None:
+    entry = tmp_path / "builders/entry"
+    entry.mkdir(parents=True)
+    installer = tmp_path / "bin/pixi"
+    installer.parent.mkdir()
+    installer.write_text(
+        '#!/bin/sh\ncd "$(dirname "$0")"\ntouch started\n'
+        "while [ ! -e stop ]; do sleep 0.05; done\n"
+    )
+    installer.chmod(0o755)
     program = (
-        "import subprocess, sys\n"
+        "import sys\n"
         "from pathlib import Path\n"
+        "from artisan.execution.environments._wheel_builder import (\n"
+        "    prepare_wheel_builder\n"
+        ")\n"
+        "from artisan.execution.environments.code_layer import _install_wheels\n"
+        "from artisan.execution.environments.pixi import install_locked\n"
         "from artisan.execution.environments.preparation_lock import preparation_lock\n"
-        "with preparation_lock(Path(sys.argv[1])) as lock:\n"
-        "    command = ['/bin/sh', '-c', 'echo installing; read _']\n"
-        "    subprocess.run(command, pass_fds=(lock,))\n"
+        "entry, installer = map(Path, sys.argv[1:])\n" + _INSTALLERS[installation]
     )
     with subprocess.Popen(
-        [sys.executable, "-c", program, str(entry)],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        text=True,
+        [sys.executable, "-c", program, str(entry), str(installer)],
+        env={**os.environ, "PATH": f"{installer.parent}:{os.environ['PATH']}"},
     ) as owner:
-        assert _read_line(owner) == "installing"
+        _wait_for(installer.with_name("started"))
         owner.kill()
         owner.wait(timeout=15)
-        with entry.with_name(".entry.lock").open("a") as lock:
-            with pytest.raises(BlockingIOError):
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            assert owner.stdin is not None
-            owner.stdin.close()
-            fcntl.flock(lock, fcntl.LOCK_EX)
+    (lock_file,) = entry.parent.glob(".*.lock")
+    with lock_file.open("a") as lock:
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        installer.with_name("stop").touch()
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+
+def _wait_for(path: Path) -> None:
+    deadline = monotonic() + 15
+    while not path.exists():
+        assert monotonic() < deadline, f"{path.name} did not appear"
+        sleep(0.02)
 
 
 def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> None:

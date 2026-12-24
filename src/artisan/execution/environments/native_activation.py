@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -297,6 +297,29 @@ def capture_native_activation(
     ):
         return _record_payload(dependencies, mode="dynamic_pixi_run", env={})
     return _record_payload(dependencies, mode="static", env=env_a)
+
+
+def reject_activation_of_omitted_files(
+    dependencies: PreparedDependencies, omitted: Collection[str]
+) -> None:
+    """Fail when activation refers to project files the dependencies do not include.
+
+    Local package source is installed with each target instead, so such a value
+    would silently name a missing path. Only static activation can be checked.
+    """
+    workspace = str(dependencies.workspace)
+    path_in_workspace = re.compile(re.escape(workspace) + r"/[^\s:;,'\"]+")
+    activation = load_static_activation_env(dependencies) or {}
+    for name, value in activation.items():
+        for match in path_in_workspace.findall(value):
+            path = os.path.relpath(match, workspace)
+            if any(file == path or file.startswith(f"{path}/") for file in omitted):
+                msg = (
+                    f"Activation variable {name} refers to {path}, which belongs to a "
+                    "local package and is not installed with the dependencies. List "
+                    "the files it needs in [tool.dexterity-artisan.environment] assets"
+                )
+                raise ValueError(msg)
 
 
 def write_native_activation(

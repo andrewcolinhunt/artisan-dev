@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from artisan.execution.environments.native import _dependency_key, _target_entry
+from artisan.execution.environments.native import (
+    _dependency_key,
+    _select_dependency_inputs,
+    _target_entry,
+)
 from artisan.execution.environments.native_target import (
     publish_dependencies,
     publish_native_environment,
@@ -12,7 +16,6 @@ from artisan.execution.environments.native_target import (
 from artisan.execution.environments.source import (
     CapturedEnvironment,
     EnvironmentInputs,
-    base_dependency_paths,
 )
 from artisan.schemas.execution.prepared_environment import (
     DerivedWheel,
@@ -30,10 +33,9 @@ def write_prepared_environment(
 ) -> PreparedNativeEnvironment:
     """Publish an empty dependency prefix and a target entry that refers to it."""
     source = captured.source
-    paths = base_dependency_paths(inputs.paths, source)
-    skipped = tuple(item.name for item in inputs.packages if not item.is_overlay)
-    workspace = cache_root / "deps" / _dependency_key(source, paths, skipped, platform)
-    captured.write(workspace, only=paths)
+    selected = _select_dependency_inputs(inputs, source)
+    workspace = cache_root / "deps" / _dependency_key(source, selected, platform)
+    captured.write(workspace, only=selected.paths, placeholders=selected.placeholders)
     prefix = workspace / ".pixi/envs" / source.name
     (prefix / "bin").mkdir(parents=True)
     code = _target_entry(cache_root, source, platform)

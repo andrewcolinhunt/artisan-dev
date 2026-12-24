@@ -4,20 +4,31 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+from artisan.execution.environments import cache_entries, native
+from artisan.execution.environments.cache_cleanup import prune_environments
 from artisan.execution.environments.cache_entries import discard_entry
 from artisan.execution.environments.native import (
     _dependency_key,
+    _DependencyInputs,
     lookup_native_environment,
     prepare_native_environment,
 )
 from artisan.execution.environments.native_activation import NativeActivation
 from artisan.execution.environments.native_target import verify_native_environment
 from artisan.execution.environments.pixi import install_locked, run_pixi
+from artisan.execution.environments.source import (
+    capture_environment_source,
+    read_environment_inputs,
+)
 from artisan.schemas.execution.prepared_environment import (
     EnvironmentFile,
     EnvironmentSource,
@@ -344,9 +355,15 @@ def test_dependency_key_changes_only_with_what_pixi_reads() -> None:
         files=(code, lock_input),
     )
 
-    def key(skipped: tuple[str, ...] = ("app",), **changes: object) -> str:
-        changed = source.model_copy(update=changes)
-        return _dependency_key(changed, (lock_input.path,), skipped, "linux-64")
+    selected = _DependencyInputs(
+        paths=(lock_input.path,),
+        placeholders=(),
+        skipped=("app",),
+        workspace_identity=("example", "1.0"),
+    )
+
+    def key(selection: _DependencyInputs = selected, **changes: object) -> str:
+        return _dependency_key(source.model_copy(update=changes), selection, "linux-64")
 
     edited_code = code.model_copy(update={"sha256": "5" * 64})
     edited_input = lock_input.model_copy(update={"sha256": "5" * 64})
@@ -356,7 +373,115 @@ def test_dependency_key_changes_only_with_what_pixi_reads() -> None:
         key(selected_lock_sha256="5" * 64),
         key(selected_manifest_sha256="5" * 64),
         key(name="other"),
-        key(placeholders=("wheels/other.whl",)),
-        key(skipped=()),
+        key(replace(selected, placeholders=("wheels/other.whl",))),
+        key(replace(selected, skipped=())),
+        key(replace(selected, workspace_identity=("other", "1.0"))),
+        key(replace(selected, workspace_identity=("example", "2.0"))),
     }
-    assert len(different | {key()}) == 7
+    assert len(different | {key()}) == 9
+
+
+@pytest.mark.parametrize(
+    ("manifest_name", "text"),
+    [
+        ("pixi.toml", '[workspace]\nname = "tool"\nversion = "2.0"\n'),
+        (
+            "pyproject.toml",
+            '[project]\nname = "tool"\nversion = "2.0"\n[tool.pixi.workspace]\n',
+        ),
+        (
+            "pyproject.toml",
+            '[project]\nname = "package"\nversion = "2.0"\n'
+            '[tool.pixi.workspace]\nname = "tool"\n',
+        ),
+    ],
+)
+def test_environment_inputs_name_the_workspace_as_activation_does(
+    declaration: Environment, manifest_name: str, text: str
+) -> None:
+    manifest = Path(declaration.manifest).with_name(manifest_name)
+    manifest.write_text(text)
+
+    inputs = read_environment_inputs(
+        Environment.from_pixi(manifest), platform="linux-64"
+    )
+
+    assert inputs.workspace_identity == ("tool", "2.0")
+
+
+def test_unused_wheel_inside_a_local_package_gets_a_placeholder(
+    declaration: Environment, tmp_path: Path
+) -> None:
+    wheel = "package/wheels/other.whl"
+    inputs = replace(
+        read_environment_inputs(declaration, platform="linux-64"), placeholders=(wheel,)
+    )
+    captured = capture_environment_source(inputs)
+    captured = replace(
+        captured,
+        source=captured.source.model_copy(
+            update={
+                "files": (EnvironmentFile(path=wheel, sha256="1" * 64, executable=0),),
+                "placeholders": (),
+            }
+        ),
+        contents=(b"captured with the package",),
+    )
+    observed: list[bytes] = []
+
+    def install(manifest: Path, name: str, **_: object) -> None:
+        observed.append((manifest.parent / wheel).read_bytes())
+        (manifest.parent / ".pixi/envs" / name).mkdir(parents=True)
+
+    with (
+        patch.object(native, "_validate_manifest"),
+        patch.object(native, "install_locked", side_effect=install),
+        patch.object(
+            native, "capture_native_activation", side_effect=_dynamic_activation
+        ),
+    ):
+        native._prepare_dependencies(
+            captured,
+            inputs,
+            cache_root=tmp_path / "cache",
+            selected_platform="linux-64",
+            pixi=None,
+            system_env=None,
+        )
+
+    assert observed == [b""]
+
+
+@pytest.mark.parametrize("step", ["verify_dependencies", "_verify_binding"])
+def test_cleanup_during_preparation_never_removes_a_reused_entry(
+    declaration: Environment, tmp_path: Path, step: str
+) -> None:
+    cache = tmp_path / "cache"
+
+    def install(manifest: Path, name: str, **_: object) -> None:
+        (manifest.parent / ".pixi/envs" / name).mkdir(parents=True)
+
+    def after_cleanup(original: Callable[..., object]) -> Callable[..., object]:
+        def run(*arguments: object) -> object:
+            result = prune_environments(cache, older_than=timedelta(seconds=-1))
+            assert result.removed == ()
+            return original(*arguments)
+
+        return run
+
+    with (
+        patch.object(native, "pixi_version"),
+        patch.object(native, "_validate_manifest"),
+        patch.object(native, "install_locked", side_effect=install),
+        patch.object(
+            native, "capture_native_activation", side_effect=_dynamic_activation
+        ),
+    ):
+        target = prepare_native_environment(declaration, cache_root=cache)
+        if step == "verify_dependencies":
+            assert target.code is not None
+            discard_entry(target.code)
+        for entry in [held for held in cache_entries._HELD if cache in held.parents]:
+            os.close(cache_entries._HELD.pop(entry))
+        with patch.object(native, step, after_cleanup(getattr(native, step))):
+            assert prepare_native_environment(declaration, cache_root=cache) == target

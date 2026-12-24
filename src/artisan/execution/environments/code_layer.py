@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -17,7 +18,23 @@ LAYER_STARTUP_FILENAME = "_artisan_layer.pth"
 # Some packages locate their data through sys.prefix, which a virtual
 # environment would otherwise point at the layer.
 LAYER_STARTUP = "import sys; sys.prefix = sys.exec_prefix = sys.base_prefix\n"
-_LAUNCHER_HEADER_LINES = 3
+# Installers start a Python program from a shell when its interpreter path is long.
+_SHELL_TRAMPOLINE = (b"#!/bin/sh\n", b"'''exec' ")
+_HEADER_BYTES = 4096
+# The shell runs the second line. Python reads it as a string, so that
+# `python path/to/starter` works like it does for the program itself.
+_STARTER = """\
+#!/bin/sh
+'''exec' {command} "$@"
+'''
+import sys
+
+__file__ = sys.argv[0] = {program!r}
+if sys.path[0] == {starter_directory!r}:
+    sys.path[0] = {program_directory!r}
+with open(__file__, "rb") as stream:
+    exec(compile(stream.read(), __file__, "exec"))
+"""
 
 
 def create_code_layer(
@@ -50,33 +67,61 @@ def create_code_layer(
     python = layer / "bin/python"
     _install_wheels(builder_python, python, wheels, preparation_lock=preparation_lock)
     verify_wheel_installation(wheels, interpreter=python)
-    _copy_launchers(prefix, layer)
-    _site_packages(python).joinpath(LAYER_STARTUP_FILENAME).write_text(LAYER_STARTUP)
+    site = _site_packages(python)
+    _reject_shared_names(site, _site_packages(prefix / "bin/python"))
+    _link_programs(prefix, layer)
+    (site / LAYER_STARTUP_FILENAME).write_text(LAYER_STARTUP)
     _verify_layer(layer, prefix=prefix, package_names=package_names)
 
 
-def _copy_launchers(prefix: Path, layer: Path) -> None:
-    """Let programs installed by dependencies import local packages.
+def _reject_shared_names(site: Path, dependency_site: Path) -> None:
+    """Fail when a local package would hide modules that a dependency installed."""
+    for entry in site.iterdir():
+        installed = dependency_site / entry.name
+        if entry.is_dir() and installed.is_dir():
+            hidden = _module_files(installed) - _module_files(entry)
+            if hidden:
+                msg = (
+                    f"A local package and a dependency both provide {entry.name}. "
+                    f"The local one would hide {min(hidden)}"
+                )
+                raise ValueError(msg)
 
-    Installed launchers name the interpreter they start in their first lines.
+
+def _module_files(folder: Path) -> set[str]:
+    return {
+        path.relative_to(folder.parent).as_posix()
+        for path in folder.rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts
+    }
+
+
+def _link_programs(prefix: Path, layer: Path) -> None:
+    """Let Python programs installed by dependencies import local packages.
+
+    Each program stays in the dependency prefix, next to any files it needs, and
+    the layer starts it with its own interpreter.
     """
     dependency_python = str(prefix / "bin/python").encode()
-    layer_python = str(layer / "bin/python").encode()
-    for launcher in (prefix / "bin").iterdir():
-        copy = layer / "bin" / launcher.name
-        if copy.exists() or not launcher.is_file():
+    for program in (prefix / "bin").iterdir():
+        starter = layer / "bin" / program.name
+        if starter.exists() or not program.is_file():
             continue
-        with launcher.open("rb") as stream:
-            if stream.read(2) != b"#!":
-                continue
-            stream.seek(0)
-            header = b"".join(stream.readline() for _ in range(_LAUNCHER_HEADER_LINES))
-            if dependency_python not in header:
-                continue
-            copy.write_bytes(
-                header.replace(dependency_python, layer_python) + stream.read()
+        with program.open("rb") as stream:
+            first, second = (stream.readline(_HEADER_BYTES) for _ in range(2))
+        shell, trampoline = _SHELL_TRAMPOLINE
+        if first == shell and second.startswith(trampoline):
+            first = b"#!" + second.removeprefix(trampoline).lstrip(b"\"'")
+        if first.startswith(b"#!" + dependency_python):
+            starter.write_text(
+                _STARTER.format(
+                    command=shlex.join([str(layer / "bin/python"), str(program)]),
+                    program=str(program),
+                    program_directory=str(program.parent),
+                    starter_directory=str(starter.parent),
+                )
             )
-        copy.chmod(0o755)
+            starter.chmod(0o755)
 
 
 def _verify_layer(layer: Path, *, prefix: Path, package_names: tuple[str, ...]) -> None:

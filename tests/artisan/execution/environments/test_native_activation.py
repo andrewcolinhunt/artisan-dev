@@ -31,6 +31,7 @@ from artisan.execution.environments.native_activation import (
     capture_native_activation,
     load_native_activation,
     load_static_activation_env,
+    reject_activation_of_omitted_files,
     write_native_activation,
 )
 from artisan.execution.environments.native_target import (
@@ -748,12 +749,31 @@ def test_capture_rejects_gpu_keys_in_activation(tmp_path: Path) -> None:
         prepare_native_environment(declaration, cache_root=cache_root)
 
 
+@pytest.mark.parametrize(
+    "value",
+    ["$PIXI_PROJECT_ROOT/src/app/table.json", "/data:$PIXI_PROJECT_ROOT/src:/more"],
+)
+def test_activation_of_local_package_source_is_rejected(
+    tmp_path: Path, value: str
+) -> None:
+    declaration = _create_offline_workspace(
+        tmp_path / "src", activation_env={"TABLE": value}
+    )
+    target = prepare_native_environment(declaration, cache_root=tmp_path / "cache")
+
+    reject_activation_of_omitted_files(target.dependencies, {"other/table.json"})
+    with pytest.raises(ValueError, match=r"TABLE refers to src.* assets"):
+        reject_activation_of_omitted_files(target.dependencies, {"src/app/table.json"})
+
+
 @pytest.mark.parametrize("script", ["", 'export DYN_VAL="pid-$$"\n'])
 @pytest.mark.parametrize("callbacks", [False, True])
-def test_local_programs_come_first_in_every_launch(
+def test_local_programs_come_just_before_dependency_programs_in_every_launch(
     tmp_path: Path, script: str, callbacks: bool
 ) -> None:
-    declaration = _create_offline_workspace(tmp_path / "src", activate_body=script)
+    declaration = _create_offline_workspace(
+        tmp_path / "src", activate_body=f'{script}export PATH="/project/tools:$PATH"\n'
+    )
     target = prepare_native_environment(declaration, cache_root=tmp_path / "cache")
     _install_pythonless_tool(target)
     assert target.code is not None
@@ -779,7 +799,8 @@ def test_local_programs_come_first_in_every_launch(
     )
 
     observed = _parse_nul_env(completed.stdout)
-    assert observed["PATH"].split(os.pathsep)[:2] == [
+    assert observed["PATH"].split(os.pathsep)[:3] == [
+        "/project/tools",
         str(target.code / "bin"),
         str(target.prefix / "bin"),
     ]

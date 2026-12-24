@@ -96,6 +96,7 @@ class EnvironmentInputs:
     raw_files: tuple[tuple[str, bytes], ...] = ()
     placeholders: tuple[str, ...] = ()
     overlay_roots: tuple[tuple[str, Path], ...] = ()
+    workspace_identity: tuple[str | None, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -106,13 +107,21 @@ class CapturedEnvironment:
     contents: tuple[bytes, ...]
     raw_files: tuple[tuple[str, bytes], ...] = ()
 
-    def write(self, destination: Path, *, only: Container[str] | None = None) -> None:
+    def write(
+        self,
+        destination: Path,
+        *,
+        only: Container[str] | None = None,
+        placeholders: tuple[str, ...] | None = None,
+    ) -> None:
         """Write captured bytes to a new owned workspace without reading sources.
 
         Args:
             destination: Directory to create.
             only: Source files to write besides the manifest and lock. Defaults to
                 all of them.
+            placeholders: Empty files to write for wheels that only other
+                environments install. Defaults to those the source records.
         """
         destination.mkdir(parents=True, exist_ok=False)
         for name, content in self.raw_files:
@@ -127,7 +136,9 @@ class CapturedEnvironment:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
             target.chmod(0o644 | record.executable)
-        for name in self.source.placeholders:
+        if placeholders is None:
+            placeholders = self.source.placeholders
+        for name in placeholders:
             target = destination / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(b"")
@@ -270,7 +281,20 @@ def read_environment_inputs(
         raw_files=raw_files,
         placeholders=placeholder_paths,
         overlay_roots=overlay_roots,
+        workspace_identity=_workspace_identity(document, manifest_name),
     )
+
+
+def _workspace_identity(
+    document: dict[str, Any], manifest_name: str
+) -> tuple[str | None, ...]:
+    """Read the workspace name and version, which activation exports to programs."""
+    if manifest_name == "pixi.toml":
+        project, defaults = document, {}
+    else:
+        project, defaults = document["tool"]["pixi"], document.get("project", {})
+    workspace = project.get("workspace", project.get("project", {}))
+    return tuple(workspace.get(key, defaults.get(key)) for key in ("name", "version"))
 
 
 def resolve_overlay_roots(declaration: Environment) -> dict[str, Path]:
