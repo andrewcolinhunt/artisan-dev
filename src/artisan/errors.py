@@ -188,6 +188,8 @@ class ErrorCode:
     REPLAY_REPLACEMENT_REQUIRED = "replay_replacement_required"
     REPLAY_CONFIGURATION_INVALID = "replay_configuration_invalid"
 
+    ENVIRONMENT_PRUNE_FAILED = "environment_prune_failed"
+
     DELTA_ROOT_UNSET = "delta_root_unset"
     STORE_NOT_FOUND = "store_not_found"
     ARTIFACT_INTEGRITY_FAILED = "artifact_integrity_failed"

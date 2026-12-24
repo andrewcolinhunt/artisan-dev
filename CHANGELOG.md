@@ -22,6 +22,9 @@ User-facing changes are recorded here using
   enforced.
 - Choose where runners store prepared software with `ARTISAN_CACHE_ROOT`. See
   [where prepared software is stored](docs/how-to-guides/execute-environments.md#know-where-prepared-software-is-stored).
+- `prepare` removes prepared environments that nothing has used for 14 days. Run
+  `artisan env prune` to do the same yourself or with other settings. See
+  [removing unused environments](docs/how-to-guides/execute-environments.md#remove-unused-environments).
 - Core `ArrayArtifact`, `ArrayAxis`, `resolve_array_references`, and
   `inspect_arrays()` for typed dense and sparse array outputs and local
   reference resolution.

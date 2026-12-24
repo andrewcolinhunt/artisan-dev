@@ -229,7 +229,7 @@ src/artisan/                # Framework (domain-agnostic)
 │   ├── outcomes.py         # Metric observation and outcome assessment readers
 │   ├── comparison.py       # Run comparison readers
 │   └── timing.py           # Timing analytics
-├── cli.py                  # Operation commands, inspection, guide, evidence export (_inspection_cli.py), replay + store repair
+├── cli.py                  # Operation commands, inspection, guide, evidence export (_inspection_cli.py), replay + store repair, environment cleanup
 └── errors.py               # ArtisanError base + domain exception hierarchy
 
 src/artisan_mcp/            # Optional read-only MCP server (dexterity-artisan[mcp])

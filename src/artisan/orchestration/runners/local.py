@@ -26,6 +26,7 @@ from artisan.execution.curator_worker import (
     LocalCuratorHandle,
     execute_admitted_curator,
 )
+from artisan.execution.environments.cache_cleanup import remove_unused_environments
 from artisan.execution.environments.called_operations import (
     callee_definitions,
     classify_called_operations,
@@ -151,7 +152,11 @@ class LocalRunner:
         runner_resources: RunnerResources | None = None,
         application_modules: tuple[str, ...] = (),
     ) -> None:
-        """Compile and explicitly provision unique worker/tool software requirements."""
+        """Compile and explicitly provision unique worker/tool software requirements.
+
+        Afterwards, environments in this cache that nothing has used for 14 days are
+        removed.
+        """
         application_modules = validate_application_modules(application_modules)
         bootstrap_applications(application_modules, purpose="worker preparation")
         plan = compile_definition(
@@ -231,6 +236,7 @@ class LocalRunner:
         for declaration in declarations:
             self._prepare_tool(declaration)
         self.resolve(plan, resources, application_modules=application_modules)
+        remove_unused_environments(self.cache_root)
 
     def prepare_curator(
         self,
@@ -239,7 +245,10 @@ class LocalRunner:
         runner_resources: RunnerResources | None = None,
         application_modules: tuple[str, ...] = (),
     ) -> None:
-        """Explicitly prepare only the worker needed by one trusted curator."""
+        """Explicitly prepare only the worker needed by one trusted curator.
+
+        Unused environments are removed as in :meth:`prepare`.
+        """
         resources = merge_runner_resources(operation.runner_resources, runner_resources)
         _validate_resources(resources)
         application_modules = validate_application_modules(application_modules)
@@ -271,6 +280,7 @@ class LocalRunner:
         self.resolve_curator(
             operation, resources, application_modules=application_modules
         )
+        remove_unused_environments(self.cache_root)
 
     def resolve_curator(
         self,

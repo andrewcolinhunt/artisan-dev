@@ -1,7 +1,8 @@
 """Artisan command-line interface.
 
 Expose operation discovery and execution, store inspection, diagnostic boundary
-replay, and selected-publication repair. Providers own software preparation.
+replay, selected-publication repair, and cleanup of unused prepared environments.
+Providers own software preparation.
 Use ``artisan --help`` and subcommand help for available commands and flags.
 
 Heavy artisan imports are deferred into the command functions so
@@ -16,8 +17,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
+from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -27,6 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from artisan.errors import ArtisanError
+    from artisan.execution.environments.container_runtime import DockerRuntime
     from artisan.operations.base.operation_definition import OperationDefinition
     from artisan.schemas.execution.storage_config import StorageConfig
 
@@ -247,9 +253,55 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     modal_cancel.set_defaults(func=_modal_cancel)
 
+    _add_env_commands(sub)
     _add_inspection_commands(sub)
     _add_skills_commands(sub)
     return parser
+
+
+def _add_env_commands(sub: Any) -> None:
+    """Register maintenance of the prepared environment cache."""
+    env = sub.add_parser("env", help="Prepared environment cache commands")
+    commands = env.add_subparsers(dest="env_command", required=True)
+    prune = commands.add_parser(
+        "prune", help="Remove prepared environments that have not been used recently"
+    )
+    prune.add_argument(
+        "--older-than",
+        type=_parse_days,
+        metavar="DAYS",
+        help="Remove environments unused for longer than this, such as 30d (default: 14d)",
+    )
+    prune.add_argument(
+        "--dry-run", action="store_true", help="Only show what would be removed"
+    )
+    prune.add_argument(
+        "--retired",
+        action="store_true",
+        help="Also remove every environment of earlier cache layouts, whatever its age; "
+        "an older Artisan may still be using them",
+    )
+    prune.add_argument(
+        "--images",
+        action="store_true",
+        help="Also remove Docker images that this cache prepared before the cutoff, "
+        "even if they were used since",
+    )
+    prune.add_argument(
+        "--cache-root",
+        type=Path,
+        help="Environment cache to clean (default: the cache that LocalRunner uses)",
+    )
+    prune.add_argument("--json", action="store_true", help="Emit JSON")
+    prune.set_defaults(func=_env_prune)
+
+
+def _parse_days(value: str) -> timedelta:
+    """Parse a whole number of days written as ``14d``."""
+    if not re.fullmatch(r"[0-9]{1,5}d", value):
+        msg = f"expected a number of days such as 14d, not {value!r}"
+        raise argparse.ArgumentTypeError(msg)
+    return timedelta(days=int(value[:-1]))
 
 
 def _add_inspection_commands(sub: Any) -> None:
@@ -923,6 +975,60 @@ def _modal_cancel(args: argparse.Namespace) -> int:
             ) from exc
 
     return _emit(args, payload)
+
+
+def _env_prune(args: argparse.Namespace) -> int:
+    """Remove unused prepared environments; exit with 1 if any could not be removed."""
+    result: dict[str, Any] = {}
+
+    def payload() -> Any:
+        from artisan.errors import ArtisanError, ErrorCode
+        from artisan.execution.environments.cache_cleanup import (
+            UNUSED_AFTER,
+            prune_environments,
+        )
+        from artisan.execution.local_software import default_cache_root
+
+        try:
+            report = prune_environments(
+                args.cache_root or default_cache_root(),
+                older_than=UNUSED_AFTER if args.older_than is None else args.older_than,
+                dry_run=args.dry_run,
+                retired=args.retired,
+                docker=_installed_docker() if args.images else None,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise ArtisanError(
+                ErrorCode.ENVIRONMENT_PRUNE_FAILED,
+                str(exc),
+                error_type="io",
+                recovery_hint="CHECK_INPUT",
+            ) from exc
+        result["report"] = report
+        return report
+
+    if args.retired:
+        sys.stderr.write(
+            "Warning: an older Artisan may still be using the earlier layouts, "
+            "including `native`. Its running processes hold no lock that this command "
+            "can see.\n"
+        )
+    exit_code = _emit(args, payload)
+    report = result.get("report")
+    if exit_code == 0 and report is not None and report.failures:
+        return 1
+    return exit_code
+
+
+def _installed_docker() -> DockerRuntime:
+    """Select the Docker client on ``PATH``."""
+    from artisan.execution.environments.container_runtime import DockerRuntime
+
+    executable = shutil.which("docker")
+    if executable is None:
+        msg = "--images needs the docker command, which is not on PATH"
+        raise FileNotFoundError(msg)
+    return DockerRuntime(Path(executable).absolute())
 
 
 def _file_shaped(inputs: dict[str, Any]) -> dict[str, list[str]]:

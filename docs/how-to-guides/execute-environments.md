@@ -254,6 +254,42 @@ The default local runner observes the current interpreter without claiming a
 locked dependency closure, so its results are not eligible for persistent cache
 reuse. Use a prepared worker `Environment` when you need that guarantee.
 
+### Remove unused environments
+
+After preparing software, `LocalRunner.prepare` and `LocalRunner.prepare_curator`
+remove environments from the same cache that nothing has used for 14 days. That
+includes environments that other projects prepared there. `ModalRunner` does not
+clean up.
+
+To see what can go, and then remove it yourself:
+
+```bash
+artisan env prune --dry-run
+artisan env prune
+```
+
+The command uses the same 14 days. Set another age
+with `--older-than 30d`, or another cache with `--cache-root`. An environment that
+a running process uses is always kept, and so are the installed dependencies of
+every environment that remains. If you need a removed environment again, call
+`prepare`.
+
+The reported size leaves out files that are also hard-linked from Pixi's package
+cache, because removing an environment does not free them.
+
+Two options remove more:
+
+- `--retired` removes all environments in folders that only earlier Artisan versions
+  used, whatever their age. Do not use it while a project on this machine still runs
+  such a version.
+- `--images` removes Docker images that `prepare` built in this cache before the
+  cutoff. Artisan does not record later uses of an image, so prepare it again if you
+  still need it. Docker's build cache can keep the disk space until you run
+  `docker builder prune`. Images that this cache has no record of are listed and
+  kept.
+
+Artisan does not remove Pixi's own package cache. Use `pixi clean cache` for that.
+
 ## Choose Pixi, Docker, or Apptainer
 
 `LocalRunner(tool_backend="pixi")` is the default. Container execution uses the
