@@ -102,7 +102,7 @@ def _python(program: str, *arguments: object) -> subprocess.Popen[str]:
     )
 
 
-@pytest.mark.parametrize("kind", ["targets", "deps", "sif"])
+@pytest.mark.parametrize("kind", ["targets", "deps", "sif-images"])
 def test_prune_removes_expired_entries_and_keeps_their_lock_files(
     root: Path, kind: str
 ) -> None:
@@ -121,7 +121,7 @@ def test_prune_removes_expired_entries_and_keeps_their_lock_files(
 
 
 def test_prune_honors_maximum_age(root: Path) -> None:
-    _entry(root, "sif", "a", days_unused=3)
+    _entry(root, "sif-images", "a", days_unused=3)
     assert prune_environments(root, older_than=timedelta(days=4)).removed == ()
     assert len(prune_environments(root, older_than=timedelta(days=2)).removed) == 1
 
@@ -155,14 +155,14 @@ def test_prune_starts_the_age_of_an_entry_without_readable_use(
 def test_prune_dry_run_changes_nothing(root: Path) -> None:
     dependencies = _dependencies(root, "a", days_unused=20)
     target = _target(root, "b", dependencies, days_unused=20)
-    unmarked = _entry(root, "sif", "c", days_unused=None)
+    unmarked = _entry(root, "sif-images", "c", days_unused=None)
     retired = _entry(root, "native", "d", days_unused=None)
     before = _snapshot(root)
 
     result = prune_environments(root, dry_run=True, retired=True)
 
     assert _snapshot(root) == before
-    assert result.kept == (f"sif/{unmarked.name}",)
+    assert result.kept == (f"sif-images/{unmarked.name}",)
     assert result.removed == tuple(
         f"{entry.parent.name}/{entry.name}" for entry in (target, dependencies, retired)
     )
@@ -259,7 +259,7 @@ def test_prune_sees_target_prepared_after_targets_were_checked(root: Path) -> No
 
 
 def test_interrupted_prune_is_finished_by_the_next_one(root: Path) -> None:
-    entries = [_entry(root, "sif", digit, days_unused=20) for digit in "ab"]
+    entries = [_entry(root, "sif-images", digit, days_unused=20) for digit in "ab"]
     with (
         patch.object(cache_cleanup, "delete_from_trash", side_effect=KeyboardInterrupt),
         pytest.raises(KeyboardInterrupt),
@@ -339,7 +339,7 @@ def test_prune_wrong_folder_changes_nothing(tmp_path: Path) -> None:
 
 
 def test_prune_retired_removes_only_earlier_layouts(root: Path) -> None:
-    names = ("native", "native-v2", "worker-qualification", "builders-v3")
+    names = ("native", "native-v2", "sif", "worker-qualification", "builders-v3")
     for name in names:
         _entry(root, name, "a", days_unused=None)
     current = _entry(root, "builders", "a", days_unused=None)
@@ -390,8 +390,8 @@ def test_prune_retired_leaves_unrelated_empty_folder(root: Path) -> None:
 def test_freed_size_counts_only_files_without_links_elsewhere(
     root: Path, tmp_path: Path
 ) -> None:
-    first = _entry(root, "sif", "a", days_unused=20)
-    second = _entry(root, "sif", "b", days_unused=20)
+    first = _entry(root, "sif-images", "a", days_unused=20)
+    second = _entry(root, "sif-images", "b", days_unused=20)
     (first / "nested").mkdir()
     (first / "nested/alone").write_bytes(b"1" * 10_000)
     (first / "within").write_bytes(b"2" * 20_000)

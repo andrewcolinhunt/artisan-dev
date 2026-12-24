@@ -326,7 +326,7 @@ def test_sif_prepare_cache_hit_must_match_requested_inputs(
             }
         )
     ).hexdigest()
-    binding = tmp_path / "sif" / key / "binding.json"
+    binding = tmp_path / "sif-images" / key / "binding.json"
     binding.parent.mkdir(parents=True)
     target = sif.model_copy(update={"sif": binding.parent / "environment.sif"})
     changed = {

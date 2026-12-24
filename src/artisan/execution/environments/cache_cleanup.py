@@ -53,6 +53,7 @@ _RETIRED = (
     "native",
     "native-v2",
     "native-v3",
+    "sif",
     "sif-v2",
     "sif-v3",
     "worker-qualification",

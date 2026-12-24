@@ -21,7 +21,7 @@ from pathlib import Path
 
 DEPENDENCY_ENTRIES = "deps"
 TARGET_ENTRIES = "targets"
-SIF_ENTRIES = "sif"
+SIF_ENTRIES = "sif-images"
 TRASH = "trash"
 
 _USED_FORMAT = "{:010d}\n"
