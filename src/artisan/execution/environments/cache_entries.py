@@ -75,9 +75,19 @@ def move_to_trash(entry: Path) -> Path:
     return entry.rename(trash / f"{entry.name}-{uuid.uuid4().hex}")
 
 
+def delete_from_trash(path: Path) -> None:
+    """Delete a trashed entry, even while another process is deleting it too."""
+    shutil.rmtree(path, onexc=_ignore_missing)
+
+
 def discard_entry(entry: Path) -> None:
     """Remove an entry without ever leaving a partial one under its own name."""
-    shutil.rmtree(move_to_trash(entry))
+    delete_from_trash(move_to_trash(entry))
+
+
+def _ignore_missing(_function: object, _path: str, error: BaseException) -> None:
+    if not isinstance(error, FileNotFoundError):
+        raise error
 
 
 def _open_use_file(path: Path) -> int | None:

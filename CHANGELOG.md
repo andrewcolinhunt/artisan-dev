@@ -20,6 +20,9 @@ User-facing changes are recorded here using
   supervised isolated local child workers (`_isolated_callback_worker`) and
   remote Modal `CallbackWorker` deployments, with depth-1 callback nesting
   enforced.
+- Remove prepared environments that have not been used recently with
+  `artisan env prune`. See
+  [removing unused environments](docs/how-to-guides/execute-environments.md#remove-unused-environments).
 - Core `ArrayArtifact`, `ArrayAxis`, `resolve_array_references`, and
   `inspect_arrays()` for typed dense and sparse array outputs and local
   reference resolution.
