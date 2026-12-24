@@ -164,6 +164,10 @@ User-facing changes are recorded here using
 
 ### Fixed
 
+- Runner providers that use `launch_inert_calls` can read the log, tool output, and
+  command records of a failed creator unit from its handle's
+  `delivery_diagnostics()`. Use `matching_failure_diagnostics` to pass them on in a
+  failed reply.
 - A curator that fails before it can record its execution returns its setup
   error to the caller. A curator that reports a staged execution still has
   its stored result verified.

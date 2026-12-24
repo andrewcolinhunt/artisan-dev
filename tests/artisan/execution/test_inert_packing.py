@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import CancelledError
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 from unittest.mock import Mock
@@ -25,12 +26,14 @@ from artisan.execution.local_packing import LocalPackStartupError, launch_inert_
 from artisan.execution.local_profile import LocalWorkerProfile
 from artisan.execution.runtime_compatibility import capture_runtime_compatibility
 from artisan.execution.worker_bootstrap import serialize_worker_call
+from artisan.execution.worker_reply import record_worker_diagnostics
 from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     AssignmentIdentity,
     DeliveryIdentity,
     SealedDelivery,
 )
+from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
 from artisan.schemas.orchestration.step_lifecycle import CancellationStatus
@@ -63,6 +66,22 @@ def worker() -> LocalWorkerProfile:
     )
 
 
+def _science_diagnostics(delivery: DeliveryIdentity) -> DeliveryDiagnostics:
+    return DeliveryDiagnostics(
+        delivery=delivery,
+        timestamp_start=datetime.now(UTC),
+        seal_digest=None,
+        outcome="science",
+        cleanup="closed",
+        duration_seconds=0.0,
+        invocations=(),
+        omitted_invocations=0,
+        phase="execute",
+        call_path=(),
+        error="Observed science failure",
+    )
+
+
 def _call(
     worker: LocalWorkerProfile,
     evidence: Path,
@@ -79,6 +98,8 @@ def _call(
         software_cacheable=False,
         input_context_digest="d" * 32,
     )
+
+    failure = _science_diagnostics(DeliveryIdentity.new(attempt))
 
     def run() -> SealedDelivery:
         from artisan.utils.command_supervisor import managed_invocation
@@ -138,8 +159,9 @@ def _call(
                 )
         if mode == "science":
             msg = f"Expected science failure: {os.environ.get('SYNTHETIC_ALLOCATION_VALUE')}"
+            record_worker_diagnostics(failure)
             raise AssignmentExecutionError(
-                msg, phase="execute", delivery=DeliveryIdentity.new(attempt)
+                msg, phase="execute", delivery=failure.delivery
             )
         return SealedDelivery(
             delivery=DeliveryIdentity.new(attempt),
@@ -242,6 +264,10 @@ def test_inert_pack_preserves_order_fresh_deliveries_and_one_actual_process(
             assert error.value.delivery is not None
             assert error.value.delivery.attempt.assignment.unit_index == 1
             assert error.value.delivery != first.receipt.delivery
+            diagnostics = handles[1].delivery_diagnostics()
+            assert diagnostics is not None
+            assert diagnostics.delivery == error.value.delivery
+            assert diagnostics.error == "Observed science failure"
         else:
             last = AssignmentReply.model_validate_json(handles[1].result(timeout=15))
             assert last.receipt is not None
@@ -263,6 +289,31 @@ def test_inert_pack_preserves_order_fresh_deliveries_and_one_actual_process(
         assert not list(scratch.iterdir())
     finally:
         _close(handles, evidence)
+
+
+def test_inert_call_drops_diagnostics_from_another_attempt(
+    worker: LocalWorkerProfile, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = _call(worker, tmp_path, 0)
+    attempt = AssignmentReplyContext.model_validate_json(call.reply_context).attempt
+    other = attempt.model_copy(update={"attempt": 1})
+    delivery = DeliveryIdentity.new(other)
+    reply = AssignmentReply.failed(
+        other,
+        AssignmentExecutionError("Other failure", phase="execute", delivery=delivery),
+        diagnostics=_science_diagnostics(delivery),
+    )
+    monkeypatch.setattr(
+        InertLocalCallHandle,
+        "_launch_worker",
+        lambda handle, _: handle._decode_reply(reply.model_dump_json().encode()),
+    )
+    handle = InertLocalCallHandle(
+        call, worker, working_root=tmp_path / "workers", runtime_env={}
+    )
+    with pytest.raises(ValueError, match="different admitted attempt"):
+        handle.result(timeout=15)
+    assert handle.delivery_diagnostics() is None
 
 
 @pytest.mark.parametrize("mode", ["command", "native"])

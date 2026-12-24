@@ -15,7 +15,6 @@ from artisan.execution.runtime_compatibility import overlay_package_versions
 from artisan.execution.unit_command_gate import PackedUnitGate
 from artisan.execution.worker_bootstrap import serialize_worker_call
 from artisan.schemas.execution.assignment import AssignmentAttempt, SealedDelivery
-from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.worker_ownership import WorkerOwner
 from artisan.utils.command_supervisor import reject_nested_native_scope
 
@@ -77,7 +76,6 @@ class LocalAssignmentHandle(LocalCallHandle[SealedDelivery]):
         gate: PackedUnitGate | None = None,
     ) -> None:
         self._request = request
-        self._diagnostics: DeliveryDiagnostics | None = None
         super().__init__(
             request.bindings.worker_profile,
             working_root=working_root,
@@ -92,10 +90,6 @@ class LocalAssignmentHandle(LocalCallHandle[SealedDelivery]):
     def attempt(self) -> AssignmentAttempt:
         """Expose the exact admitted unit for provider-neutral controller ownership."""
         return self._request.assignment.attempt
-
-    def delivery_diagnostics(self) -> DeliveryDiagnostics | None:
-        """Return inline worker diagnostics captured from the decoded reply."""
-        return self._diagnostics
 
     def progress_file_path(self) -> Path | None:
         """Return the active unit's local progress file path, or None if unavailable."""

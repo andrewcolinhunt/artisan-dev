@@ -6,7 +6,11 @@ from artisan.composites.base.compiled import CompiledPlan
 from artisan.composites.base.compiler import Definition, Parameters, compile_definition
 from artisan.execution.admitted_worker import execute_staged_assignment
 from artisan.execution.assignment import Assignment, PreparedAssignmentSoftware
-from artisan.execution.assignment_reply import AssignmentReply, AssignmentReplyContext
+from artisan.execution.assignment_reply import (
+    AssignmentReply,
+    AssignmentReplyContext,
+    matching_failure_diagnostics,
+)
 from artisan.execution.assignment_transport import (
     AdmittedAssignment,
     AssignmentDispatch,
@@ -224,6 +228,7 @@ __all__ = [
     "in_process_called_definitions",
     "launch_inert_calls",
     "load_staged_admission",
+    "matching_failure_diagnostics",
     "merge_runner_resources",
     "native_executable",
     "observed_controller_sources",

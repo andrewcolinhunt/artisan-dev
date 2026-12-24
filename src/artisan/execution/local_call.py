@@ -17,6 +17,7 @@ from pathlib import Path
 
 from artisan.execution.local_profile import LocalWorkerProfile
 from artisan.execution.unit_command_gate import PackedUnitGate
+from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.worker_ownership import OwnershipState, WorkerOwner
 from artisan.schemas.execution.worker_transport import WorkerTransportHeader
 from artisan.schemas.orchestration.step_lifecycle import (
@@ -74,6 +75,7 @@ class LocalCallHandle[ResultT](ABC):
         self._cancel_unknown = False
         self._outcome: OwnershipOutcome | None = None
         self._call_directory: Path | None = None
+        self._diagnostics: DeliveryDiagnostics | None = None
         self.gate = gate
         self._owner = gate if gate is not None else CommandSupervisor.start()
         self._thread = threading.Thread(target=self._run, name="artisan-local-call")
@@ -99,6 +101,10 @@ class LocalCallHandle[ResultT](ABC):
     def done(self) -> bool:
         """Report result availability; shared transport cleanup is separate."""
         return self._future.done()
+
+    def delivery_diagnostics(self) -> DeliveryDiagnostics | None:
+        """Return worker observations from a creator unit's reply, even if it failed."""
+        return self._diagnostics
 
     def ownership_state(self) -> OwnershipState:
         """Combine unit cleanup with the retained shared transport owner's state."""
@@ -390,13 +396,23 @@ class InertLocalCallHandle(LocalCallHandle[bytes]):
         self._call.write(directory, sensitive_values=self.sensitive_values)
 
     def _decode_reply(self, encoded: bytes) -> bytes:
-        from artisan.execution.worker_reply import parse_reply_context, validate_reply
-
-        validate_reply(
-            encoded,
-            parse_reply_context(self._call.reply_context),
-            sensitive_values=self.sensitive_values,
+        from artisan.execution.assignment_reply import (
+            AssignmentReply,
+            AssignmentReplyContext,
         )
+        from artisan.execution.curator_reply import CuratorReply
+        from artisan.execution.worker_reply import parse_reply_context
+
+        context = parse_reply_context(self._call.reply_context)
+        if isinstance(context, AssignmentReplyContext):
+            reply = AssignmentReply.model_validate_json(encoded)
+            if reply.attempt == context.attempt:
+                self._diagnostics = reply.diagnostics
+            reply.result(context.attempt, sensitive_values=self.sensitive_values)
+        else:
+            CuratorReply.model_validate_json(encoded).result(
+                context.admission, sensitive_values=self.sensitive_values
+            )
         return encoded
 
 

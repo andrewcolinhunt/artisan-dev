@@ -179,3 +179,32 @@ class AssignmentReply(BaseModel):
         if self.kind == "ownership":
             raise CommandOwnershipError(message)
         raise AssignmentInfrastructureError(message)
+
+
+def matching_failure_diagnostics(
+    diagnostics: DeliveryDiagnostics | None,
+    attempt: AssignmentAttempt,
+    error: Exception,
+) -> DeliveryDiagnostics | None:
+    """Return diagnostics only if they describe this attempt and failure.
+
+    A cancellation or cleanup error can replace the failure that the worker
+    observed. `AssignmentReply.failed` rejects diagnostics that disagree.
+    """
+    if diagnostics is None or diagnostics.delivery.attempt != attempt:
+        return None
+    if isinstance(error, AssignmentExecutionError):
+        if (
+            error.delivery is not None
+            and diagnostics.delivery == error.delivery
+            and diagnostics.outcome == "science"
+        ):
+            return diagnostics
+        return None
+    if isinstance(error, CommandOwnershipError):
+        if diagnostics.outcome == "ownership" and diagnostics.cleanup == "unknown":
+            return diagnostics
+        return None
+    if diagnostics.outcome in {"infrastructure", "cancelled"}:
+        return diagnostics
+    return None
