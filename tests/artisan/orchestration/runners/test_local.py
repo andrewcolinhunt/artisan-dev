@@ -223,9 +223,7 @@ def test_resolve_uses_only_existing_target_and_selected_qualification(
     plan = compile_definition(Transform)
     assert runner.resolve(plan, _resources()) is bound
     lookup.assert_called_once_with(runner.environment, cache_root=runner.cache_root)
-    qualification.assert_called_once_with(
-        raw, ("application",), cache_root=runner.cache_root
-    )
+    qualification.assert_called_once_with(raw, ("application",))
     assert binding.call_args.args == (plan, qualified)
 
 

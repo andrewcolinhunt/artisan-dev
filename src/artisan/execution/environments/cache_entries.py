@@ -15,6 +15,8 @@ import shutil
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 DEPENDENCY_ENTRIES = "deps"
@@ -66,6 +68,22 @@ def read_last_use(descriptor: int) -> int | None:
         return int(os.pread(descriptor, 64, 0).decode("ascii"))
     except ValueError:
         return None
+
+
+@contextmanager
+def new_entry(entry: Path) -> Iterator[None]:
+    """Build an entry from nothing, replacing what an interrupted attempt left.
+
+    Call this only while holding the entry's preparation lock.
+    """
+    if entry.exists():
+        discard_entry(entry)
+    try:
+        yield
+    except Exception:
+        if entry.exists():
+            discard_entry(entry)
+        raise
 
 
 def move_to_trash(entry: Path) -> Path:

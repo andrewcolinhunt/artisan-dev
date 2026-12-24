@@ -209,7 +209,6 @@ class LocalRunner:
             prepare_worker_qualification(
                 worker,
                 names,
-                cache_root=self.cache_root,
                 pixi=self.pixi,
                 system_env=self.system_env,
             )
@@ -226,7 +225,6 @@ class LocalRunner:
                 prepare_worker_qualification(
                     worker,
                     callee_names,
-                    cache_root=self.cache_root,
                     pixi=self.pixi,
                     system_env=self.system_env,
                 )
@@ -267,7 +265,6 @@ class LocalRunner:
             prepare_worker_qualification(
                 worker,
                 names,
-                cache_root=self.cache_root,
                 pixi=self.pixi,
                 system_env=self.system_env,
             )
@@ -400,9 +397,7 @@ class LocalRunner:
                 worker,
                 application_modules=application_modules,
             )
-            worker = lookup_worker_qualification(
-                worker, names, cache_root=self.cache_root
-            )
+            worker = lookup_worker_qualification(worker, names)
         return bind_local_software(
             plan,
             worker,

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
+from fixtures.prepared_layout import write_prepared_environment
 
 from artisan.execution.environments import _wheel_builder, container_source, native
 from artisan.execution.environments.local_packages import (
@@ -17,7 +19,7 @@ from artisan.execution.environments.local_packages import (
 )
 from artisan.execution.environments.native import (
     BINDING_FILENAME,
-    _workspace,
+    _target_entry,
     lookup_native_environment,
     prepare_native_environment,
 )
@@ -176,21 +178,10 @@ def prepared_local_target(
     declaration = Environment.from_pixi(local_source / "pyproject.toml")
     inputs = read_environment_inputs(declaration, platform="linux-64")
     captured = capture_environment_source(inputs, (selected.source,))
-    cache_root = tmp_path / "cache"
-    workspace = _workspace(cache_root, captured.source, "linux-64")
-    captured.write(workspace)
-    prefix = workspace / ".pixi/envs/default"
-    (prefix / "bin").mkdir(parents=True)
-    (prefix / "bin/tool").write_text("qualified payload")
-    wheel_content = b"synthetic derived wheel evidence"
-    wheel_directory = workspace / ".artisan-wheels"
-    wheel_directory.mkdir()
-    (wheel_directory / "probe.whl").write_bytes(wheel_content)
-    target = PreparedNativeEnvironment(
-        source=captured.source,
-        platform="linux-64",
-        workspace=workspace,
-        prefix=prefix,
+    return write_prepared_environment(
+        tmp_path / "cache",
+        inputs,
+        captured,
         wheels=(
             DerivedWheel(
                 name="probe",
@@ -199,12 +190,10 @@ def prepared_local_target(
                 source_digest="a" * 64,
                 builder_digest=wheel_builder_digest("linux-64"),
                 filename="probe.whl",
-                sha256=hashlib.sha256(wheel_content).hexdigest(),
+                sha256=hashlib.sha256(b"synthetic wheel evidence").hexdigest(),
             ),
         ),
     )
-    (workspace / BINDING_FILENAME).write_text(target.model_dump_json())
-    return target
 
 
 def test_lookup_source_package_never_executes_backend_or_installer(
@@ -249,7 +238,8 @@ def test_lookup_rejects_changed_builder_without_invalidating_admitted_target(
     target = prepared_local_target
     declaration = Environment.from_pixi(local_source / "pyproject.toml")
     cache_root = tmp_path / "cache"
-    record = target.workspace / BINDING_FILENAME
+    assert target.code is not None
+    record = target.code / BINDING_FILENAME
     completed = record.read_bytes()
     if change == "backend-bytes":
         backend = tmp_path / "changed_backend.py"
@@ -261,7 +251,7 @@ def test_lookup_rejects_changed_builder_without_invalidating_admitted_target(
         monkeypatch.setattr(
             "artisan.execution.environments._wheel_builder.HATCH_VERSION", "1.31.1"
         )
-    assert _workspace(cache_root, target.source, target.platform) != target.workspace
+    assert _target_entry(cache_root, target.source, target.platform) != target.code
     with (
         patch("subprocess.run", side_effect=AssertionError("subprocess")),
         patch("subprocess.Popen", side_effect=AssertionError("subprocess")),
@@ -279,14 +269,13 @@ def _dynamic_activation(
         activation_mode="dynamic_pixi_run",
         env={},
         env_sha256=hashlib.sha256(b"{}").hexdigest(),
-        target_digest=target.digest,
         workspace=target.workspace,
         prefix=target.prefix,
         pixi_version=target.pixi_version,
     )
 
 
-def test_explicit_prepare_reuses_local_source_then_prepares_changed_builder(
+def test_explicit_prepare_reuses_local_source_and_dependencies_after_builder_change(
     local_source: Path,
     selected: LocalPackageSelection,
     prepared_local_target: PreparedNativeEnvironment,
@@ -298,7 +287,9 @@ def test_explicit_prepare_reuses_local_source_then_prepares_changed_builder(
     cache_root = tmp_path / "cache"
     wheel = target.wheels[0]
 
-    def install(manifest: Path, name: str, *, skip: tuple[str, ...] = ()) -> None:
+    def install(
+        manifest: Path, name: str, *, skip: tuple[str, ...] = (), **_: object
+    ) -> None:
         assert skip == ("probe",)
         (manifest.parent / ".pixi/envs" / name).mkdir(parents=True)
 
@@ -321,10 +312,7 @@ def test_explicit_prepare_reuses_local_source_then_prepares_changed_builder(
         patch(
             "artisan.execution.environments.native.install_locked", side_effect=install
         ) as installer,
-        patch(
-            "artisan.execution.environments.native._install_wheels"
-        ) as wheel_installer,
-        patch("artisan.execution.environments.native.verify_wheel_installation"),
+        patch("artisan.execution.environments.native.create_code_layer") as layer,
         patch(
             "artisan.execution.environments.native.capture_native_activation",
             side_effect=_dynamic_activation,
@@ -345,14 +333,14 @@ def test_explicit_prepare_reuses_local_source_then_prepares_changed_builder(
         )
         build.return_value = ((changed_wheel,), (Path("/unused/probe.whl"),))
         changed = prepare_native_environment(declaration, cache_root=cache_root)
-        assert changed.workspace != target.workspace
+        assert changed.code != target.code
+        assert changed.workspace == target.workspace
         assert changed.digest != target.digest
         assert changed.source == target.source
         assert prepare_native_environment(declaration, cache_root=cache_root) == changed
-        assert (
-            build.call_count == installer.call_count == wheel_installer.call_count == 1
-        )
-        assert capturer.call_count == 2
+        assert build.call_count == layer.call_count == 1
+        installer.assert_not_called()
+        assert capturer.call_count == 1
     verify_native_environment(target)
     verify_native_environment(changed)
 
@@ -373,7 +361,9 @@ def test_native_and_container_preparation_bind_same_source_and_wheels(
         lock["packages"] = []
         lock_path.write_text(json.dumps(lock))
 
-    def install(manifest: Path, name: str, *, skip: tuple[str, ...] = ()) -> None:
+    def install(
+        manifest: Path, name: str, *, skip: tuple[str, ...] = (), **_: object
+    ) -> None:
         assert skip == (("probe",) if with_package else ())
         (manifest.parent / ".pixi/envs" / name).mkdir(parents=True)
 
@@ -386,7 +376,17 @@ def test_native_and_container_preparation_bind_same_source_and_wheels(
         wheel.write_bytes(b"wheel from captured source")
         return {"wheels": [str(wheel)]}
 
-    builder = Mock(return_value=prepared_local_target)
+    # Builders keep their source and installation in one directory.
+    builder_workspace = tmp_path / "builder"
+    shutil.copytree(local_source, builder_workspace)
+    builder_target = prepared_local_target.model_copy(
+        update={
+            "workspace": builder_workspace,
+            "prefix": builder_workspace / ".pixi/envs/default",
+            "code": None,
+        }
+    )
+    builder = Mock(return_value=builder_target)
     select = Mock(return_value=selected)
     pixi = tmp_path / "pixi-executable"
     pixi.write_bytes(b"fixture pixi")
@@ -402,8 +402,7 @@ def test_native_and_container_preparation_bind_same_source_and_wheels(
     monkeypatch.setattr(native, "_validate_manifest", Mock())
     monkeypatch.setattr(native, "install_locked", install)
     monkeypatch.setattr(native, "capture_native_activation", _dynamic_activation)
-    monkeypatch.setattr(native, "_install_wheels", Mock())
-    monkeypatch.setattr(native, "verify_wheel_installation", Mock())
+    monkeypatch.setattr(native, "create_code_layer", Mock())
     monkeypatch.setattr(container_source, "native_platform", native.native_platform)
     monkeypatch.setattr(container_source, "pixi_version", Mock())
     monkeypatch.setattr(
@@ -429,7 +428,7 @@ def test_native_and_container_preparation_bind_same_source_and_wheels(
     assert container.pixi_sha256 == hashlib.sha256(pixi.read_bytes()).hexdigest()
     if with_package:
         assert container.captured.source == prepared_local_target.source
-        assert container.builder == prepared_local_target
+        assert container.builder == builder_target
         (wheel,) = container.wheels
         (path,) = container.wheel_paths
         assert wheel.name == "probe"

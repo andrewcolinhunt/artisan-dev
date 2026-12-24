@@ -61,7 +61,7 @@ def resolve_curator_software(
             worker,
             application_modules=application_modules,
         )
-        worker = lookup_worker_qualification(worker, names, cache_root=cache_root)
+        worker = lookup_worker_qualification(worker, names)
     return bind_local_worker(
         worker,
         pixi=pixi,

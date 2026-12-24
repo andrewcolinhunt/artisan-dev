@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import stat
-from collections.abc import Mapping
+from collections.abc import Container, Mapping
 from dataclasses import dataclass
 from importlib.resources.abc import Traversable
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -20,12 +20,14 @@ from packaging.version import InvalidVersion, Version
 from artisan.schemas.execution.prepared_environment import (
     NATIVE_ACTIVATION_FILENAME,
     NATIVE_BINDING_FILENAME,
+    NATIVE_DEPENDENCIES_FILENAME,
     NATIVE_OVERLAY_DIRECTORY,
     NATIVE_PENDING_FILENAME,
     NATIVE_WHEEL_DIRECTORY,
     EnvironmentFile,
     EnvironmentSource,
     LocalPackageSource,
+    is_overlay_root,
     overlay_root_for,
 )
 from artisan.schemas.operation_config.environment import Environment
@@ -104,8 +106,14 @@ class CapturedEnvironment:
     contents: tuple[bytes, ...]
     raw_files: tuple[tuple[str, bytes], ...] = ()
 
-    def write(self, destination: Path) -> None:
-        """Write captured bytes to a new owned workspace without reading sources."""
+    def write(self, destination: Path, *, only: Container[str] | None = None) -> None:
+        """Write captured bytes to a new owned workspace without reading sources.
+
+        Args:
+            destination: Directory to create.
+            only: Source files to write besides the manifest and lock. Defaults to
+                all of them.
+        """
         destination.mkdir(parents=True, exist_ok=False)
         for name, content in self.raw_files:
             target = destination / name
@@ -113,6 +121,8 @@ class CapturedEnvironment:
             target.write_bytes(content)
             target.chmod(0o644)
         for record, content in zip(self.source.files, self.contents, strict=True):
+            if only is not None and record.path not in only:
+                continue
             target = destination / record.path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
@@ -122,6 +132,25 @@ class CapturedEnvironment:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(b"")
             target.chmod(0o644)
+
+
+def base_dependency_paths(
+    input_paths: tuple[str, ...], source: EnvironmentSource
+) -> tuple[str, ...]:
+    """Select manifest, lock, assets, and base package metadata without local code."""
+    source_paths = {record.path for record in source.files}
+    selected = {source.manifest_name, "pixi.lock", *input_paths}
+    for package in source.packages:
+        if is_overlay_root(package.root):
+            continue
+        manifest = (
+            "pyproject.toml"
+            if package.root == "."
+            else str(PurePosixPath(package.root) / "pyproject.toml")
+        )
+        if manifest in source_paths or manifest == source.manifest_name:
+            selected.add(manifest)
+    return tuple(sorted(selected))
 
 
 def relative_path(value: str, *, allow_root: bool = False) -> str:
@@ -142,6 +171,7 @@ def relative_path(value: str, *, allow_root: bool = False) -> str:
         in {
             ".pixi",
             NATIVE_BINDING_FILENAME,
+            NATIVE_DEPENDENCIES_FILENAME,
             NATIVE_PENDING_FILENAME,
             NATIVE_ACTIVATION_FILENAME,
             NATIVE_WHEEL_DIRECTORY,

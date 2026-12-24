@@ -11,16 +11,43 @@ from artisan.schemas.execution.prepared_environment import (
     NATIVE_BINDING_FILENAME,
     NATIVE_DEPENDENCIES_FILENAME,
     EnvironmentSource,
+    PreparedDependencies,
     PreparedNativeEnvironment,
 )
 
 __all__ = [
     "NATIVE_ACTIVATION_FILENAME",
     "native_executable",
+    "publish_dependencies",
     "publish_native_environment",
     "read_native_binding",
+    "use_native_environment",
+    "verify_dependencies",
     "verify_native_environment",
 ]
+
+
+def use_native_environment(target: PreparedNativeEnvironment) -> None:
+    """Keep a locally prepared target from cleanup until this process exits.
+
+    Dependencies come first, in the order preparation takes them.
+    """
+    if target.code is not None:
+        use_entry(target.workspace)
+        use_entry(target.code)
+
+
+def verify_dependencies(dependencies: PreparedDependencies) -> None:
+    """Require the completion record and paths of installed dependencies."""
+    record = dependencies.workspace / NATIVE_DEPENDENCIES_FILENAME
+    if record.is_symlink() or not record.is_file():
+        msg = "Prepared native dependencies are missing; prepare explicitly"
+        raise ValueError(msg)
+    completed = PreparedDependencies.model_validate_json(record.read_bytes())
+    if completed != dependencies:
+        msg = "Prepared native dependencies differ from the selected target"
+        raise ValueError(msg)
+    _verify_installation(dependencies)
 
 
 def verify_native_environment(target: PreparedNativeEnvironment) -> None:
@@ -28,12 +55,7 @@ def verify_native_environment(target: PreparedNativeEnvironment) -> None:
 
     A locally prepared target is also kept from cleanup until this process exits.
     """
-    if target.code is not None:
-        use_entry(target.workspace)
-        use_entry(target.code)
-        if not (target.workspace / NATIVE_DEPENDENCIES_FILENAME).is_file():
-            msg = "Prepared native dependencies are missing; prepare explicitly"
-            raise ValueError(msg)
+    use_native_environment(target)
     record = _binding_path(target)
     if record.is_symlink() or not record.is_file():
         msg = "Prepared native completion record is missing; prepare explicitly"
@@ -47,10 +69,18 @@ def verify_native_environment(target: PreparedNativeEnvironment) -> None:
     ):
         msg = "Prepared native completion record differs from the selected target"
         raise ValueError(msg)
+    if target.code is None:
+        _verify_installation(target.dependencies)
+    else:
+        verify_dependencies(target.dependencies)
+
+
+def _verify_installation(dependencies: PreparedDependencies) -> None:
+    prefix = dependencies.prefix
     if (
-        not target.prefix.is_dir()
-        or target.prefix.resolve() != target.prefix
-        or not (target.workspace / target.source.manifest_name).is_file()
+        not prefix.is_dir()
+        or prefix.resolve() != prefix
+        or not (dependencies.workspace / dependencies.manifest_name).is_file()
     ):
         msg = "Prepared native installation is unavailable; prepare explicitly"
         raise ValueError(msg)
@@ -84,9 +114,19 @@ def native_executable(target: PreparedNativeEnvironment, name: str) -> Path:
 
 def publish_native_environment(target: PreparedNativeEnvironment) -> None:
     """Publish completion after explicit installation and preparation checks."""
-    record = _binding_path(target)
-    temporary = record.with_name(f"{NATIVE_BINDING_FILENAME}.tmp")
-    temporary.write_text(target.model_dump_json(indent=2))
+    _publish(target, _binding_path(target))
+
+
+def publish_dependencies(dependencies: PreparedDependencies) -> None:
+    """Publish completion of a finished dependency installation."""
+    _publish(dependencies, dependencies.workspace / NATIVE_DEPENDENCIES_FILENAME)
+
+
+def _publish(
+    completed: PreparedNativeEnvironment | PreparedDependencies, record: Path
+) -> None:
+    temporary = record.with_name(f"{record.name}.tmp")
+    temporary.write_text(completed.model_dump_json(indent=2))
     temporary.replace(record)
 
 

@@ -452,6 +452,31 @@ def test_conflicting_target_identities_reject_before_payload_verification(
         selected.verify(_assignment(bindings).plan)
 
 
+def test_targets_with_their_own_code_can_share_one_prefix(
+    bindings: PreparedLocalBindings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from artisan.execution.local_assignment import PreparedToolBinding
+
+    other = bindings.worker.model_copy(
+        update={"platform": "linux-aarch64", "code": tmp_path / "other-code"}
+    )
+    selected = replace(
+        bindings,
+        tools=(PreparedToolBinding(("command",), other),),
+        command_witness=object(),
+    )
+    verified: list[object] = []
+    monkeypatch.setattr(LocalLauncherIdentity, "capture", lambda *_: bindings.launcher)
+    monkeypatch.setattr(
+        "artisan.execution.local_assignment.verify_native_environment", verified.append
+    )
+    monkeypatch.setattr(
+        "artisan.execution.local_assignment.verify_command_witness", lambda *_: None
+    )
+    selected._verify_payloads()
+    assert verified == [bindings.worker, other]
+
+
 @pytest.mark.parametrize("shares_worker", [False, True])
 def test_shared_commands_resolve_one_target_and_keep_distinct_bindings(
     tmp_path: Path,

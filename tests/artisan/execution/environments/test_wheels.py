@@ -15,6 +15,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 import pytest
+from fixtures.wheels import write_wheel
 
 from artisan.execution.environments.source import LocalPackageInput
 from artisan.execution.environments.wheels import (
@@ -23,42 +24,6 @@ from artisan.execution.environments.wheels import (
     verify_wheel_metadata,
     wheel_contents,
 )
-
-
-def _wheel(
-    path: Path,
-    *,
-    name: str = "probe",
-    version: str = "0.1.0",
-    dependency: str = "packaging>=24",
-    python: str = ">=3.12",
-    extra_files: dict[str, bytes] | None = None,
-) -> Path:
-    contents = {
-        "probe/__init__.py": b"def main():\n    return 0\n",
-        "probe-0.1.0.dist-info/METADATA": (
-            f"Metadata-Version: 2.4\nName: {name}\nVersion: {version}\nRequires-Dist: {dependency}\nRequires-Python: {python}\n"
-        ).encode(),
-        "probe-0.1.0.dist-info/entry_points.txt": b"[console_scripts]\nProbeCLI = probe:main\n",
-        "probe-0.1.0.dist-info/WHEEL": b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
-    }
-    contents.update(extra_files or {})
-    record = "probe-0.1.0.dist-info/RECORD"
-    buffer = io.StringIO()
-    writer = csv.writer(buffer)
-    for relative, content in contents.items():
-        checksum = (
-            base64.urlsafe_b64encode(hashlib.sha256(content).digest())
-            .rstrip(b"=")
-            .decode()
-        )
-        writer.writerow((relative, f"sha256={checksum}", len(content)))
-    writer.writerow((record, "", ""))
-    contents[record] = buffer.getvalue().encode()
-    with ZipFile(path, "w") as archive:
-        for relative, content in contents.items():
-            archive.writestr(relative, content)
-    return path
 
 
 @pytest.fixture
@@ -75,7 +40,7 @@ def locked() -> LocalPackageInput:
 def test_wheel_metadata_agrees_with_static_source_and_canonical_lock(
     tmp_path: Path, locked: LocalPackageInput
 ) -> None:
-    wheel = _wheel(tmp_path / "probe.whl")
+    wheel = write_wheel(tmp_path / "probe.whl")
     verify_wheel_metadata(wheel, locked, source_version="0.1.0")
     assert "probe/__init__.py" in wheel_contents(wheel)
 
@@ -95,7 +60,7 @@ def test_wheel_metadata_rejects_divergence(
     field: str,
     changed: str,
 ) -> None:
-    wheel = _wheel(tmp_path / "probe.whl", **{field: changed})
+    wheel = write_wheel(tmp_path / "probe.whl", **{field: changed})
     with pytest.raises(ValueError, match="differs|differ"):
         verify_wheel_metadata(wheel, locked, source_version="0.1.0")
 
@@ -103,7 +68,7 @@ def test_wheel_metadata_rejects_divergence(
 def test_wheel_requirements_compare_normalized_names_specifiers_and_markers(
     tmp_path: Path,
 ) -> None:
-    wheel = _wheel(
+    wheel = write_wheel(
         tmp_path / "probe.whl",
         dependency="Example_Name[extra] (>=1,<3); python_version >= '3.12'",
     )
@@ -118,7 +83,7 @@ def test_wheel_requirements_compare_normalized_names_specifiers_and_markers(
 
 
 def test_wheel_rejects_payload_not_covered_by_record(tmp_path: Path) -> None:
-    wheel = _wheel(tmp_path / "probe.whl")
+    wheel = write_wheel(tmp_path / "probe.whl")
     with ZipFile(wheel, "a") as archive:
         archive.writestr("probe/unregistered.py", "unexpected")
     with pytest.raises(ValueError, match="exact file set"):
@@ -130,7 +95,7 @@ def test_wheel_rejects_payload_not_covered_by_record(tmp_path: Path) -> None:
 def test_installed_wheel_checks_actual_payload_membership_wrapper_and_editability(
     tmp_path: Path, change: str | None, platform: str
 ) -> None:
-    wheel = _wheel(tmp_path / "probe.whl")
+    wheel = write_wheel(tmp_path / "probe.whl")
     prefix = tmp_path / "prefix"
     site = prefix / "lib/python3.12/site-packages"
     for name, content in wheel_contents(wheel).items():
@@ -173,7 +138,7 @@ def test_installed_wheel_verification_preserves_cold_prefix(
             "purelib", vars={"base": str(prefix), "platbase": str(prefix)}
         )
     )
-    wheel = _wheel(tmp_path / "probe.whl")
+    wheel = write_wheel(tmp_path / "probe.whl")
     for name, content in wheel_contents(wheel).items():
         path = site / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -227,7 +192,7 @@ def _install_script_wheel(
     script_python: str = "python",
 ) -> tuple[Path, Path, Path, Path]:
     member = f"probe-0.1.0.data/scripts/{script_name}"
-    wheel = _wheel(root / "probe.whl", extra_files={member: source})
+    wheel = write_wheel(root / "probe.whl", extra_files={member: source})
     with ZipFile(wheel) as archive:
         contents = {name: archive.read(name) for name in archive.namelist()}
     prefix = root / prefix_name
@@ -285,7 +250,7 @@ def _install_script_wheel(
 def test_source_wheel_capture_still_rejects_script_data(
     tmp_path: Path, locked: LocalPackageInput
 ) -> None:
-    wheel = _wheel(
+    wheel = write_wheel(
         tmp_path / "probe.whl",
         extra_files={"probe-0.1.0.data/scripts/probe": b"#!python\npass\n"},
     )
@@ -446,7 +411,7 @@ def test_installed_data_script_keeps_selected_spelling_with_quoted_canonical_pat
 def test_installed_wheel_rejects_unsupported_data_layouts(
     tmp_path: Path, name: str
 ) -> None:
-    wheel = _wheel(tmp_path / "probe.whl", extra_files={name: b"payload"})
+    wheel = write_wheel(tmp_path / "probe.whl", extra_files={name: b"payload"})
     prefix = tmp_path / "prefix"
     with (
         patch("subprocess.check_output", return_value=str(prefix / "site-packages")),

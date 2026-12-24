@@ -11,12 +11,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from fixtures.prepared_layout import write_prepared_environment
 
 from artisan.execution.environments import _wheel_builder, container_source, native
 from artisan.execution.environments.native import (
     _NATIVE_LOOKUP_CACHE,
-    BINDING_FILENAME,
-    _workspace,
     lookup_native_environment,
 )
 from artisan.execution.environments.observed_sources import observed_editable_sources
@@ -461,19 +460,16 @@ def test_native_lookup_cache_tracks_overlay_edits_and_separates_cache_keys(
     build_source = _wheel_builder.capture_build_source(
         inputs, cache_root=builder_cache, selected_platform=platform_name
     )
-    workspace = _workspace(env_cache, build_source.captured.source, platform_name)
-    build_source.captured.write(workspace)
-    wheels, _ = _wheel_builder.build_wheels(build_source, workspace)
-    prefix = workspace / ".pixi/envs/default"
-    prefix.mkdir(parents=True)
-    target = PreparedNativeEnvironment(
-        source=build_source.captured.source,
-        platform=platform_name,
+    build_workspace = tmp_path / "build"
+    build_source.captured.write(build_workspace)
+    wheels, _ = _wheel_builder.build_wheels(build_source, build_workspace)
+    target = write_prepared_environment(
+        env_cache,
+        inputs,
+        build_source.captured,
         wheels=wheels,
-        workspace=workspace,
-        prefix=prefix,
+        platform=platform_name,
     )
-    (workspace / BINDING_FILENAME).write_text(target.model_dump_json())
 
     monkeypatch.setattr(native, "native_platform", lambda: platform_name)
     with (

@@ -6,19 +6,24 @@ import hashlib
 import io
 import json
 import os
-import shutil
 import subprocess
 import tarfile
 import tempfile
 from pathlib import Path
 
 from artisan.execution.environments._wheel_builder import wheel_builders_match
+from artisan.execution.environments.cache_entries import (
+    SIF_ENTRIES,
+    new_entry,
+    use_entry,
+)
 from artisan.execution.environments.container_runtime import (
     ApptainerRuntime,
     DockerRuntime,
     file_digest,
 )
 from artisan.execution.environments.pixi import native_platform
+from artisan.execution.environments.preparation_lock import preparation_lock
 from artisan.execution.environments.prepared_oci import verify_oci_environment
 from artisan.execution.environments.source import read_environment_inputs
 from artisan.execution.environments.source_membership import source_matches
@@ -52,24 +57,28 @@ def prepare_sif_environment(
             }
         )
     ).hexdigest()
-    directory = cache_root.resolve() / "sif" / key
+    directory = cache_root.resolve() / SIF_ENTRIES / key
     binding = directory / "binding.json"
-    if binding.exists():
-        target = PreparedSIFEnvironment.model_validate_json(binding.read_bytes())
-        if (
-            target.oci != oci
-            or target.build_runtime != runtime
-            or target.sif != directory / "environment.sif"
+    with preparation_lock(directory) as lock:
+        use_entry(directory)
+        if binding.exists():
+            target = PreparedSIFEnvironment.model_validate_json(binding.read_bytes())
+            if (
+                target.oci != oci
+                or target.build_runtime != runtime
+                or target.sif != directory / "environment.sif"
+            ):
+                msg = "Prepared SIF binding disagrees with requested source, builder or locator"
+                raise ValueError(msg)
+            verify_sif_environment(target, apptainer=apptainer)
+            return target
+        with (
+            new_entry(directory),
+            tempfile.TemporaryDirectory(
+                prefix="sif-convert-", dir=cache_root
+            ) as temporary,
         ):
-            msg = "Prepared SIF binding disagrees with requested source, builder or locator"
-            raise ValueError(msg)
-        verify_sif_environment(target, apptainer=apptainer)
-        return target
-    directory.mkdir(parents=True, exist_ok=False)
-    try:
-        with tempfile.TemporaryDirectory(
-            prefix="sif-convert-", dir=cache_root
-        ) as temporary:
+            directory.mkdir()
             scratch = Path(temporary)
             derivation = _export_archive(docker, oci.image_id, scratch)
             for name in ("cache", "tmp", "config"):
@@ -93,6 +102,7 @@ def prepare_sif_environment(
                 env=environment,
                 check=True,
                 timeout=1200,
+                pass_fds=(lock,),
             )
             target = PreparedSIFEnvironment(
                 oci=oci,
@@ -106,9 +116,6 @@ def prepare_sif_environment(
             temporary_binding.write_text(target.model_dump_json(indent=2))
             temporary_binding.replace(binding)
             return target
-    except Exception:
-        shutil.rmtree(directory)
-        raise
 
 
 def lookup_sif_environment(
@@ -157,8 +164,12 @@ def lookup_sif_source_environment(
 def verify_sif_environment(
     target: PreparedSIFEnvironment, *, apptainer: ApptainerRuntime
 ) -> None:
-    """Require the selected completion record and managed SIF without auditing bytes."""
+    """Require the selected completion record and managed SIF without auditing bytes.
+
+    The image is also kept from cleanup until this process exits.
+    """
     target = PreparedSIFEnvironment.model_validate(target)
+    use_entry(target.sif.parent)
     if target.sif.is_symlink() or not target.sif.is_file():
         msg = "Prepared SIF is unavailable; prepare it explicitly"
         raise ValueError(msg)

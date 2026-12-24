@@ -13,17 +13,14 @@ from zipfile import Path as ZipPath
 from zipfile import ZipFile
 
 import pytest
+from fixtures.prepared_layout import write_prepared_environment
 
 from artisan.execution.environments import native, source_membership
 from artisan.execution.environments.native import (
     _NATIVE_LOOKUP_CACHE,
-    _workspace,
     lookup_native_environment,
 )
-from artisan.execution.environments.native_target import (
-    NATIVE_ACTIVATION_FILENAME,
-    publish_native_environment,
-)
+from artisan.execution.environments.native_target import NATIVE_ACTIVATION_FILENAME
 from artisan.execution.environments.source import (
     capture_environment_source,
     read_environment_inputs,
@@ -100,22 +97,10 @@ def _create_package_source(
         membership_sha256=membership,
     )
     captured = capture_environment_source(inputs, (pkg,))
-    cache_root = root / "cache"
-    workspace = _workspace(cache_root, captured.source, "linux-64")
-    captured.write(workspace)
-    prefix = workspace / ".pixi/envs/default"
-    (prefix / "bin").mkdir(parents=True)
-    (prefix / "bin/tool").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    (prefix / "bin/tool").chmod(0o755)
-    wheel_dir = workspace / ".artisan-wheels"
-    wheel_dir.mkdir()
-    wheel_bytes = b"synthetic wheel"
-    (wheel_dir / "probe.whl").write_bytes(wheel_bytes)
-    target = PreparedNativeEnvironment(
-        source=captured.source,
-        platform="linux-64",
-        workspace=workspace,
-        prefix=prefix,
+    target = write_prepared_environment(
+        root / "cache",
+        inputs,
+        captured,
         wheels=(
             DerivedWheel(
                 name="probe",
@@ -124,11 +109,10 @@ def _create_package_source(
                 source_digest="a" * 64,
                 builder_digest=wheel_builder_digest("linux-64"),
                 filename="probe.whl",
-                sha256=hashlib.sha256(wheel_bytes).hexdigest(),
+                sha256=hashlib.sha256(b"synthetic wheel").hexdigest(),
             ),
         ),
     )
-    publish_native_environment(target)
     return source_dir, declaration, target
 
 
@@ -141,25 +125,23 @@ def test_cold_lookup_prefilters_manifest_lock_and_deduplicates_membership(
 
     # Seed 10 stale native directories with same name/platform but different lock/manifest.
     for index in range(10):
-        stale_ws = cache_root / "native" / f"{index:064x}"
-        stale_ws.mkdir(parents=True)
+        stale_code = cache_root / "targets" / f"{index:064x}"
+        stale_code.mkdir()
         stale_source = target.source.model_copy(
             update={"selected_lock_sha256": f"{index:064x}"}
         )
         stale_target = target.model_copy(
-            update={
-                "source": stale_source,
-                "workspace": stale_ws,
-                "prefix": stale_ws / ".pixi/envs/default",
-            }
+            update={"source": stale_source, "code": stale_code}
         )
-        (stale_ws / NATIVE_BINDING_FILENAME).write_text(stale_target.model_dump_json())
+        (stale_code / NATIVE_BINDING_FILENAME).write_text(
+            stale_target.model_dump_json()
+        )
 
     # Seed 2 extra candidates that share manifest & pixi.lock hashes (different src/ files)
     # to test source_membership deduplication across matching candidates.
     for tag in ("0" * 63 + "a", "0" * 63 + "b"):
-        alt_ws = cache_root / "native" / tag
-        alt_ws.mkdir(parents=True)
+        alt_code = cache_root / "targets" / tag
+        alt_code.mkdir()
         alt_source = target.source.model_copy(
             update={
                 "files": tuple(
@@ -170,14 +152,8 @@ def test_cold_lookup_prefilters_manifest_lock_and_deduplicates_membership(
                 )
             }
         )
-        alt_target = target.model_copy(
-            update={
-                "source": alt_source,
-                "workspace": alt_ws,
-                "prefix": alt_ws / ".pixi/envs/default",
-            }
-        )
-        (alt_ws / NATIVE_BINDING_FILENAME).write_text(alt_target.model_dump_json())
+        alt_target = target.model_copy(update={"source": alt_source, "code": alt_code})
+        (alt_code / NATIVE_BINDING_FILENAME).write_text(alt_target.model_dump_json())
 
     match_calls = 0
     membership_calls = 0
@@ -400,14 +376,7 @@ def test_lookup_bypasses_cache_for_traversable_resources(tmp_path: Path) -> None
     inputs = read_environment_inputs(declaration, platform="linux-64")
     captured = capture_environment_source(inputs)
     cache_root = tmp_path / "cache"
-    ws = _workspace(cache_root, captured.source, "linux-64")
-    captured.write(ws)
-    prefix = ws / ".pixi/envs/default"
-    prefix.mkdir(parents=True)
-    target = PreparedNativeEnvironment(
-        source=captured.source, platform="linux-64", workspace=ws, prefix=prefix
-    )
-    publish_native_environment(target)
+    target = write_prepared_environment(cache_root, inputs, captured)
 
     archive = tmp_path / "pkg.zip"
     with ZipFile(archive, "w") as zf:
@@ -500,14 +469,7 @@ def test_lookup_cache_hits_when_unselected_wheel_in_subdir_changes(
     captured = capture_environment_source(inputs)
     assert captured.source.placeholders == ("wheels/other-1.0-py3-none-any.whl",)
     cache_root = tmp_path / "cache"
-    ws = _workspace(cache_root, captured.source, "linux-64")
-    captured.write(ws)
-    prefix = ws / ".pixi/envs/env-a"
-    prefix.mkdir(parents=True)
-    target = PreparedNativeEnvironment(
-        source=captured.source, platform="linux-64", workspace=ws, prefix=prefix
-    )
-    publish_native_environment(target)
+    target = write_prepared_environment(cache_root, inputs, captured)
 
     assert lookup_native_environment(declaration, cache_root=cache_root) == target
     unselected.write_bytes(b"mutated unselected wheel bytes")
@@ -517,3 +479,23 @@ def test_lookup_cache_hits_when_unselected_wheel_in_subdir_changes(
         side_effect=AssertionError("unselected wheel mutation missed lookup cache"),
     ):
         assert lookup_native_environment(declaration, cache_root=cache_root) == target
+
+
+def test_cached_lookup_marks_entries_in_use_before_checking_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _NATIVE_LOOKUP_CACHE.clear()
+    _source_dir, declaration, target = _create_package_source(tmp_path)
+    cache_root = tmp_path / "cache"
+    lookup_native_environment(declaration, cache_root=cache_root)
+    events: list[str] = []
+    monkeypatch.setattr(
+        native, "use_native_environment", lambda _: events.append("use")
+    )
+    monkeypatch.setattr(
+        native._LookupValidationSnapshot,
+        "is_valid",
+        lambda _: events.append("check") or True,
+    )
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
+    assert events == ["use", "check"]

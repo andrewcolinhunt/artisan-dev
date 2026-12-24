@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from artisan.execution.environments.native import _target_entry
 from artisan.schemas.execution.container_environment import (
     ContainerLauncherIdentity,
     OCIDerivation,
@@ -84,6 +85,14 @@ def oci(native: PreparedNativeEnvironment) -> PreparedOCIEnvironment:
 def test_native_digest_is_fixed(native: PreparedNativeEnvironment) -> None:
     assert native.digest == (
         "4f61d05b231f8a1be73f1ca1cbcc8a42a1ff4fba2345940ca44738f8490525e2"
+    )
+
+
+def test_target_key_is_fixed(native: PreparedNativeEnvironment) -> None:
+    source = native.source.model_copy(update={"files": (), "packages": ()})
+    assert _target_entry(Path("/cache"), source, "linux-64") == Path(
+        "/cache/targets/"
+        "b960d39e6c2da68cc2ad5d9fc1ee7a3ac21d904ac8192b8ce2b4d7830933607d"
     )
 
 

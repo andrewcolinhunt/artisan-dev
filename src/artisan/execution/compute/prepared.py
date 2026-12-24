@@ -118,9 +118,16 @@ class PreparedCommandEnvironment:
     def __post_init__(self) -> None:
         object.__setattr__(self, "env", freeze_runtime_injections(self.env))
         native_gpu_environment(self.gpu, self.env)
-        object.__setattr__(
-            self, "_activation_env", load_static_activation_env(self.target)
-        )
+        activation = load_static_activation_env(self.target.dependencies)
+        if activation is not None:
+            layered = [*map(str, self._layer_directories), activation["PATH"]]
+            activation = {**activation, "PATH": os.pathsep.join(layered)}
+        object.__setattr__(self, "_activation_env", activation)
+
+    @property
+    def _layer_directories(self) -> tuple[Path, ...]:
+        """Program directories that activation of the dependencies does not add."""
+        return self.target.executable_directories[:-1]
 
     def wrap_command(self, command: list[str], _cwd: str | None = None) -> list[str]:
         """Resolve the first executable inside the exact prepared target only."""
@@ -159,8 +166,17 @@ class PreparedCommandEnvironment:
             str(self.system_env),
             *unset_args,
             *[f"{key}={value}" for key, value in overrides.items()],
+            *self._layer_path_wrapper(),
             *resolved,
         ]
+
+    def _layer_path_wrapper(self) -> list[str]:
+        """Prepend layer programs after Pixi has replaced ``PATH``."""
+        if not self._layer_directories:
+            return []
+        directories = os.pathsep.join(map(str, self._layer_directories))
+        program = 'PATH="$1:$PATH"; export PATH; shift; exec "$@"'
+        return ["/bin/sh", "-c", program, "sh", directories]
 
     def prepare_env(self) -> dict[str, str]:
         """Build the launcher environment without inheriting worker activation."""

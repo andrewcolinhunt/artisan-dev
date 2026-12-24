@@ -20,7 +20,9 @@ from artisan.schemas.execution.worker_transport import (
 
 
 @pytest.fixture
-def qualified(oci: PreparedOCIEnvironment) -> PreparedNativeEnvironment:
+def qualified(oci: PreparedOCIEnvironment, tmp_path: Path) -> PreparedNativeEnvironment:
+    code = tmp_path / "target"
+    code.mkdir()
     compatibility = RuntimeCompatibility(
         python_implementation="CPython",
         python_version="3.12.12",
@@ -33,10 +35,10 @@ def qualified(oci: PreparedOCIEnvironment) -> PreparedNativeEnvironment:
             for name in sorted((*TRANSPORT_PACKAGES, "later-application"))
         ),
     )
-    return oci.native.model_copy(update={"compatibility": compatibility})
+    return oci.native.model_copy(update={"compatibility": compatibility, "code": code})
 
 
-def test_explicit_qualification_publishes_outside_target_then_lookup_is_pure(
+def test_explicit_qualification_publishes_in_target_entry_then_lookup_is_pure(
     tmp_path: Path,
     qualified: PreparedNativeEnvironment,
     monkeypatch: pytest.MonkeyPatch,
@@ -58,11 +60,9 @@ def test_explicit_qualification_publishes_outside_target_then_lookup_is_pure(
         "artisan.execution.environments.worker_qualification.verify_runtime_compatibility",
         lambda *args, **kwargs: verified.append(args),
     )
-    cache = tmp_path / "cache"
     assert prepare_worker_qualification(
         worker,
         names,
-        cache_root=cache,
         pixi=tmp_path / "pixi",
         system_env=Path("/usr/bin/env"),
     ) == qualified.model_copy(
@@ -94,7 +94,7 @@ def test_explicit_qualification_publishes_outside_target_then_lookup_is_pure(
         tuple(
             package.name
             for package in lookup_worker_qualification(
-                worker, names, cache_root=cache
+                worker, names
             ).compatibility.packages
         )
         == names
@@ -102,7 +102,6 @@ def test_explicit_qualification_publishes_outside_target_then_lookup_is_pure(
     assert prepare_worker_qualification(
         worker,
         names,
-        cache_root=cache,
         pixi=tmp_path / "pixi",
         system_env=Path("/usr/bin/env"),
     ) == qualified.model_copy(
@@ -117,7 +116,7 @@ def test_explicit_qualification_publishes_outside_target_then_lookup_is_pure(
         }
     )
     later = lookup_worker_qualification(
-        worker, tuple(sorted((*names, "later-application"))), cache_root=cache
+        worker, tuple(sorted((*names, "later-application")))
     )
     assert later == qualified
     assert len(measured) == 1
@@ -140,22 +139,22 @@ def test_missing_or_different_qualification_rejects_without_preparing(
         lambda *_args, **_kwargs: None,
     )
     with pytest.raises(ValueError, match="prepare explicitly"):
-        lookup_worker_qualification(worker, names, cache_root=tmp_path)
+        lookup_worker_qualification(worker, names)
     prepare_worker_qualification(
         worker,
         names,
-        cache_root=tmp_path,
         pixi=tmp_path / "pixi",
         system_env=Path("/usr/bin/env"),
     )
-    path = next((tmp_path / "worker-qualification").rglob("*.json"))
+    assert worker.code is not None
+    (path,) = worker.code.iterdir()
     workspace = tmp_path / "another-prepared-target"
     altered = qualified.model_copy(
         update={"workspace": workspace, "prefix": workspace / ".pixi/envs/default"}
     )
     path.write_text(altered.model_dump_json())
     with pytest.raises(ValueError, match="differs"):
-        lookup_worker_qualification(worker, names, cache_root=tmp_path)
+        lookup_worker_qualification(worker, names)
 
 
 def test_callback_qualification_checks_actual_target_packages_without_controller_versions(
@@ -177,7 +176,6 @@ def test_callback_qualification_checks_actual_target_packages_without_controller
     prepare_worker_qualification(
         worker,
         TRANSPORT_PACKAGES,
-        cache_root=tmp_path,
         pixi=tmp_path / "pixi",
         system_env=Path("/usr/bin/env"),
         verify_current=False,
@@ -190,7 +188,6 @@ def test_callback_qualification_checks_actual_target_packages_without_controller
         lookup_worker_qualification(
             worker,
             (*TRANSPORT_PACKAGES, "missing-application"),
-            cache_root=tmp_path,
             verify_current=False,
         )
 

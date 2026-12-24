@@ -9,14 +9,20 @@ from unittest.mock import patch
 
 import pytest
 
+from artisan.execution.environments.cache_entries import discard_entry
 from artisan.execution.environments.native import (
+    _dependency_key,
     lookup_native_environment,
     prepare_native_environment,
 )
 from artisan.execution.environments.native_activation import NativeActivation
 from artisan.execution.environments.native_target import verify_native_environment
 from artisan.execution.environments.pixi import install_locked, run_pixi
-from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
+from artisan.schemas.execution.prepared_environment import (
+    EnvironmentFile,
+    EnvironmentSource,
+    PreparedNativeEnvironment,
+)
 from artisan.schemas.operation_config.environment import Environment
 
 
@@ -41,7 +47,7 @@ def test_pixi_preserves_offline_policy(
         if command == "lock":
             run_pixi(["lock", "--no-config"], manifest)
         else:
-            install_locked(manifest, "default")
+            install_locked(manifest, "default", preparation_lock=0)
     environment = run.call_args.kwargs["env"]
     assert environment.get("PIXI_OFFLINE") == offline
     assert environment["PIXI_CACHE_DIR"] == str(tmp_path / "cache")
@@ -77,7 +83,6 @@ def _dynamic_activation(
         activation_mode="dynamic_pixi_run",
         env={},
         env_sha256=hashlib.sha256(b"{}").hexdigest(),
-        target_digest=target.digest,
         workspace=target.workspace,
         prefix=target.prefix,
         pixi_version=target.pixi_version,
@@ -89,7 +94,9 @@ def test_prepare_once_reuses_target_across_declarations(
 ) -> None:
     cache = tmp_path / "cache"
 
-    def install(manifest: Path, name: str, *, skip: tuple[str, ...] = ()) -> None:
+    def install(
+        manifest: Path, name: str, *, skip: tuple[str, ...] = (), **_: object
+    ) -> None:
         assert not skip
         prefix = manifest.parent / ".pixi/envs" / name
         prefix.mkdir(parents=True)
@@ -119,13 +126,17 @@ def test_prepare_once_reuses_target_across_declarations(
         assert first == second == third
         assert installer.call_count == 1
         assert capturer.call_count == 1
-    assert first.workspace.is_relative_to(cache / "native")
+    assert first.workspace.parent == cache / "deps"
+    assert first.code is not None
+    assert first.code.parent == cache / "targets"
 
 
 def test_bound_target_survives_authored_change_but_next_lookup_requires_preparation(
     declaration: Environment, tmp_path: Path
 ) -> None:
-    def install(manifest: Path, name: str, *, skip: tuple[str, ...] = ()) -> None:
+    def install(
+        manifest: Path, name: str, *, skip: tuple[str, ...] = (), **_: object
+    ) -> None:
         (manifest.parent / ".pixi/envs" / name).mkdir(parents=True)
 
     with (
@@ -263,3 +274,89 @@ def test_real_pixi_prepares_multi_env_with_unselected_wheel_placeholders(
     )
     with pytest.raises(subprocess.CalledProcessError):
         prepare_native_environment(declaration, cache_root=cache_root)
+
+
+def test_interrupted_installation_is_rebuilt_and_never_looks_complete(
+    declaration: Environment, tmp_path: Path
+) -> None:
+    cache = tmp_path / "cache"
+
+    def interrupted(manifest: Path, name: str, **_: object) -> None:
+        prefix = manifest.parent / ".pixi/envs" / name
+        prefix.mkdir(parents=True)
+        (prefix / "partial").touch()
+        raise KeyboardInterrupt
+
+    def install(manifest: Path, name: str, **_: object) -> None:
+        (manifest.parent / ".pixi/envs" / name).mkdir(parents=True)
+
+    module = "artisan.execution.environments.native"
+    with (
+        patch(f"{module}.pixi_version"),
+        patch(f"{module}._validate_manifest"),
+        patch(f"{module}.capture_native_activation", side_effect=_dynamic_activation),
+    ):
+        with (
+            patch(f"{module}.install_locked", side_effect=interrupted),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            prepare_native_environment(declaration, cache_root=cache)
+        with pytest.raises(ValueError, match="prepare explicitly"):
+            lookup_native_environment(declaration, cache_root=cache)
+        with patch(f"{module}.install_locked", side_effect=install):
+            target = prepare_native_environment(declaration, cache_root=cache)
+    assert list(target.prefix.iterdir()) == []
+    assert list((cache / "trash").iterdir()) == []
+    assert lookup_native_environment(declaration, cache_root=cache) == target
+
+
+def test_missing_dependencies_are_installed_again(
+    declaration: Environment, tmp_path: Path
+) -> None:
+    cache = tmp_path / "cache"
+
+    def install(manifest: Path, name: str, **_: object) -> None:
+        (manifest.parent / ".pixi/envs" / name).mkdir(parents=True)
+
+    module = "artisan.execution.environments.native"
+    with (
+        patch(f"{module}.pixi_version"),
+        patch(f"{module}._validate_manifest"),
+        patch(f"{module}.capture_native_activation", side_effect=_dynamic_activation),
+        patch(f"{module}.install_locked", side_effect=install) as installer,
+    ):
+        target = prepare_native_environment(declaration, cache_root=cache)
+        discard_entry(target.workspace)
+        with pytest.raises(ValueError, match="prepare explicitly"):
+            lookup_native_environment(declaration, cache_root=cache)
+        assert prepare_native_environment(declaration, cache_root=cache) == target
+        assert installer.call_count == 2
+
+
+def test_dependency_key_changes_only_with_what_pixi_reads() -> None:
+    lock_input = EnvironmentFile(path="wheels/tool.whl", sha256="3" * 64, executable=0)
+    code = EnvironmentFile(path="src/app.py", sha256="4" * 64, executable=0)
+    source = EnvironmentSource(
+        manifest_name="pixi.toml",
+        name="default",
+        selected_manifest_sha256="1" * 64,
+        selected_lock_sha256="2" * 64,
+        files=(code, lock_input),
+    )
+
+    def key(skipped: tuple[str, ...] = ("app",), **changes: object) -> str:
+        changed = source.model_copy(update=changes)
+        return _dependency_key(changed, (lock_input.path,), skipped, "linux-64")
+
+    edited_code = code.model_copy(update={"sha256": "5" * 64})
+    edited_input = lock_input.model_copy(update={"sha256": "5" * 64})
+    assert key(files=(edited_code, lock_input)) == key()
+    different = {
+        key(files=(code, edited_input)),
+        key(selected_lock_sha256="5" * 64),
+        key(selected_manifest_sha256="5" * 64),
+        key(name="other"),
+        key(placeholders=("wheels/other.whl",)),
+        key(skipped=()),
+    }
+    assert len(different | {key()}) == 7
