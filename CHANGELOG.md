@@ -20,6 +20,11 @@ User-facing changes are recorded here using
   supervised isolated local child workers (`_isolated_callback_worker`) and
   remote Modal `CallbackWorker` deployments, with depth-1 callback nesting
   enforced.
+- Choose where runners store prepared software with `ARTISAN_CACHE_ROOT`. See
+  [where prepared software is stored](docs/how-to-guides/execute-environments.md#know-where-prepared-software-is-stored).
+- `prepare` removes prepared environments that nothing has used for 14 days. Run
+  `artisan env prune` to do the same yourself or with other settings. See
+  [removing unused environments](docs/how-to-guides/execute-environments.md#remove-unused-environments).
 - Core `ArrayArtifact`, `ArrayAxis`, `resolve_array_references`, and
   `inspect_arrays()` for typed dense and sparse array outputs and local
   reference resolution.
@@ -60,6 +65,11 @@ User-facing changes are recorded here using
   and import `ModalRunner` from `artisan.modal`. Update the controller and
   prepare a matching worker deployment before running remote steps. See
   [Run Remote Workers](docs/how-to-guides/running-remote-workers.md).
+- Prepared local environments that lock the same dependencies now share one
+  installation, and local packages are installed in a separate layer. A code change
+  no longer reinstalls dependencies. Call `prepare` again after upgrading, also for
+  Apptainer images. Existing results stay reusable, because software identities are
+  unchanged. A provider that builds paths from `target.prefix` must call `native_executable` instead.
 - When several current steps share a name, pipeline wiring, named artifact
   inspection, failure logs and metric requests select the highest step number
   in the run. A pending or failed attempt at that position still takes
@@ -143,8 +153,8 @@ User-facing changes are recorded here using
 - Incremental storage commit proofs, version-keyed Delta snapshot caching,
   static native Pixi environment activation capture, and reduced package
   discovery and worker bootstrap scans.
-- Unversioned prepared-environment cache directories (`native`, `oci`, `sif`,
-  `modal/images`, `/opt/artisan/environments`) and `projection_version` reset
+- Unversioned prepared-environment cache directories (`deps`, `targets`, `oci`,
+  `sif-images`, `modal/images`, `/opt/artisan/environments`) and `projection_version` reset
   to `"1"` after removing pre-release version counters and compatibility shims.
 - Delta deposits, verification, and recovery process payloads in bounded batches
   using private local scratch files. Historical content is read only for relevant

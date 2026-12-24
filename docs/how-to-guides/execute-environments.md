@@ -39,6 +39,12 @@ supported package inputs. Additional source files can be listed under
 within the project; source paths cannot traverse symlinks. Installable packages
 and wheels are the portable packaging path.
 
+Activation settings and scripts can use only the captured files listed above, because
+`$PIXI_PROJECT_ROOT` is the installation of the dependencies, not your checkout. If
+one needs a file from a local package's source, list that file in `assets`.
+Preparation stops when an activation variable names such a file that is not listed.
+It cannot check settings that change on every activation.
+
 ### Choose how to package tool dependencies
 
 Keep `Environment.from_pixi(...)` confined to its manifest root (no `..`
@@ -196,6 +202,29 @@ and runtime compatibility; it does not solve dependencies, install packages,
 build images, or deploy a provider. Missing preparation requires an explicit
 `prepare` call. There is no fallback to the worker's environment.
 
+### Know where prepared software is stored
+
+`LocalRunner` stores prepared software in `~/.cache/artisan/environments`, or in
+`$XDG_CACHE_HOME/artisan/environments` if that is set. To use another folder for
+every runner in a process, set `ARTISAN_CACHE_ROOT` to an absolute path. This does not move Pixi's
+own package cache. An explicit `cache_root=` on a runner takes precedence.
+
+An environment without local packages is one installation. Local packages, including
+`extra_packages`, are stored separately on top of it:
+
+- The locked dependencies are installed once, and every environment that locks the
+  same ones uses that installation.
+- Each version of your code gets its own small Python layer. After a code change,
+  `prepare` builds only this layer.
+
+Programs see one environment. `python` and the scripts that Python dependencies
+install can import your packages, and `sys.prefix` is the dependency installation.
+A local package cannot provide a top-level module name that a dependency also
+installs, because it would hide the dependency's modules.
+To find a program from Python, call `native_executable(target, name)` from
+`artisan.orchestration.runner_api` instead of building a path from `target.prefix`,
+because a program can be in either place.
+
 ### Treat prepared software as immutable
 
 Software identity comes from `EnvironmentSource` sliced hashing: the selected
@@ -232,6 +261,42 @@ environment, they share its installation and resolved target.
 The default local runner observes the current interpreter without claiming a
 locked dependency closure, so its results are not eligible for persistent cache
 reuse. Use a prepared worker `Environment` when you need that guarantee.
+
+### Remove unused environments
+
+After preparing software, `LocalRunner.prepare` and `LocalRunner.prepare_curator`
+remove environments from the same cache that nothing has used for 14 days. That
+includes environments that other projects prepared there. `ModalRunner` does not
+clean up.
+
+To see what can go, and then remove it yourself:
+
+```bash
+artisan env prune --dry-run
+artisan env prune
+```
+
+The command uses the same 14 days. Set another age
+with `--older-than 30d`, or another cache with `--cache-root`. An environment that
+a running process uses is always kept, and so are the installed dependencies of
+every environment that remains. If you need a removed environment again, call
+`prepare`.
+
+The reported size leaves out files that are also hard-linked from Pixi's package
+cache, because removing an environment does not free them.
+
+Two options remove more:
+
+- `--retired` removes all environments in folders that only earlier Artisan versions
+  used, whatever their age. Do not use it while a project on this machine still runs
+  such a version.
+- `--images` removes Docker images that `prepare` built in this cache before the
+  cutoff. Artisan does not record later uses of an image, so prepare it again if you
+  still need it. Docker's build cache can keep the disk space until you run
+  `docker builder prune`. Images that this cache has no record of are listed and
+  kept.
+
+Artisan does not remove Pixi's own package cache. Use `pixi clean cache` for that.
 
 ## Choose Pixi, Docker, or Apptainer
 

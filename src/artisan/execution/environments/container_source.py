@@ -18,6 +18,7 @@ from artisan.execution.environments.pixi import (
 )
 from artisan.execution.environments.source import (
     CapturedEnvironment,
+    base_dependency_paths,
     read_environment_inputs,
 )
 from artisan.execution.environments.source_membership import verify_current_source
@@ -67,29 +68,10 @@ def capture_container_inputs(
     with pixi.open("rb") as stream:
         pixi_digest = hashlib.file_digest(stream, "sha256").hexdigest()
     verify_current_source(declaration, captured.source, selected_platform)
-    base_paths = _base_dependency_paths(inputs.paths, captured.source)
+    base_paths = base_dependency_paths(inputs.paths, captured.source)
     return ContainerBuildInputs(
         captured, wheels, paths, build_source.builder, pixi_digest, base_paths
     )
-
-
-def _base_dependency_paths(
-    input_paths: tuple[str, ...], source: EnvironmentSource
-) -> tuple[str, ...]:
-    """Select manifest, lock, assets, and base package metadata without local code."""
-    source_paths = {record.path for record in source.files}
-    selected = {source.manifest_name, "pixi.lock", *input_paths}
-    for package in source.packages:
-        if is_overlay_root(package.root):
-            continue
-        manifest = (
-            "pyproject.toml"
-            if package.root == "."
-            else str(PurePosixPath(package.root) / "pyproject.toml")
-        )
-        if manifest in source_paths or manifest == source.manifest_name:
-            selected.add(manifest)
-    return tuple(sorted(selected))
 
 
 def verify_container_source(
@@ -250,7 +232,7 @@ def write_worker_deps_payload(
         inferred = tuple(
             record.path for record in source.files if record.path not in package_files
         )
-        base_paths = _base_dependency_paths(inferred, source)
+        base_paths = base_dependency_paths(inferred, source)
     with tarfile.open(context / "worker-deps.tar.xz", "w:xz", preset=3) as archive:
         for rel_path in base_paths:
             _add_file_deterministic(

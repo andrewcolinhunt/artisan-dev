@@ -1,4 +1,4 @@
-"""Persist selected worker transport qualification outside immutable software roots."""
+"""Persist worker transport qualification beside the prepared target it describes."""
 
 from __future__ import annotations
 
@@ -67,20 +67,16 @@ def prepare_worker_qualification(
     worker: PreparedNativeEnvironment,
     names: tuple[str, ...],
     *,
-    cache_root: Path,
     pixi: Path,
     system_env: Path,
     verify_current: bool = True,
 ) -> PreparedNativeEnvironment:
     """Capture reusable environment metadata once, then select required packages."""
-    path = _qualification_path(cache_root, worker)
+    path = _qualification_path(worker)
     if path.exists():
-        return lookup_worker_qualification(
-            worker, names, cache_root=cache_root, verify_current=verify_current
-        )
+        return lookup_worker_qualification(worker, names, verify_current=verify_current)
     qualified = qualify_local_worker(worker, pixi=pixi, system_env=system_env)
     assert qualified.compatibility is not None
-    path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)
         stream.write(qualified.model_dump_json().encode())
@@ -95,11 +91,10 @@ def lookup_worker_qualification(
     worker: PreparedNativeEnvironment,
     names: tuple[str, ...],
     *,
-    cache_root: Path,
     verify_current: bool = True,
 ) -> PreparedNativeEnvironment:
     """Select package coverage from completed preparation without provisioning."""
-    path = _qualification_path(cache_root, worker)
+    path = _qualification_path(worker)
     if not path.is_file():
         msg = "Required worker transport packages are not qualified; prepare explicitly"
         raise ValueError(msg)
@@ -134,5 +129,8 @@ def _select_qualification(
     return worker.model_copy(update={"compatibility": selected})
 
 
-def _qualification_path(cache_root: Path, worker: PreparedNativeEnvironment) -> Path:
-    return cache_root / "worker-qualification" / worker.digest / "runtime.json"
+def _qualification_path(worker: PreparedNativeEnvironment) -> Path:
+    if worker.code is None:
+        msg = "Worker qualification requires a locally prepared target"
+        raise ValueError(msg)
+    return worker.code / "worker-qualification.json"

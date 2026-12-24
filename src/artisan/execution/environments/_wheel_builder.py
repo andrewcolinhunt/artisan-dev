@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import hashlib
-import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from artisan.execution.environments.cache_entries import new_entry
 from artisan.execution.environments.local_packages import (
     BACKEND_SCRIPT,
     HATCH_VERSION,
@@ -82,7 +82,7 @@ def prepare_wheel_builder(
     manifest_bytes = _builder_manifest(selected_platform)
     profile = hashlib.sha256(manifest_bytes).hexdigest()
     workspace = cache_root / "builders" / profile
-    with preparation_lock(workspace):
+    with preparation_lock(workspace) as lock:
         if (workspace / NATIVE_BINDING_FILENAME).exists():
             if (workspace / "pixi.toml").read_bytes() != manifest_bytes:
                 msg = "Prepared build backend differs from the qualified static profile"
@@ -96,12 +96,12 @@ def prepare_wheel_builder(
             )
             verify_native_environment(target)
             return target
-        workspace.mkdir(parents=True, exist_ok=False)
-        try:
+        with new_entry(workspace):
+            workspace.mkdir()
             manifest = workspace / "pixi.toml"
             manifest.write_bytes(manifest_bytes)
-            run_pixi(["lock", "--no-config"], manifest)
-            install_locked(manifest, "default")
+            run_pixi(["lock", "--no-config"], manifest, pass_fds=(lock,))
+            install_locked(manifest, "default", preparation_lock=lock)
             inputs = read_environment_inputs(
                 Environment.from_pixi(manifest), platform=selected_platform
             )
@@ -115,9 +115,6 @@ def prepare_wheel_builder(
             publish_native_environment(target)
             verify_native_environment(target)
             return target
-        except Exception:
-            shutil.rmtree(workspace)
-            raise
 
 
 def build_wheels(

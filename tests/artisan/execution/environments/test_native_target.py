@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 from pathlib import Path
 from typing import IO
@@ -9,13 +10,16 @@ from unittest.mock import patch
 
 import pytest
 
+from artisan.execution.environments.cache_entries import use_file
 from artisan.execution.environments.native_target import (
     native_executable,
+    publish_dependencies,
     publish_native_environment,
     verify_native_environment,
 )
 from artisan.schemas.execution.prepared_environment import (
     NATIVE_BINDING_FILENAME,
+    NATIVE_DEPENDENCIES_FILENAME,
     EnvironmentSource,
     PreparedNativeEnvironment,
 )
@@ -122,3 +126,61 @@ def test_native_completion_rejects_unknown_fields(
     data["unexpected"] = True
     with pytest.raises(ValueError, match="Extra inputs"):
         PreparedNativeEnvironment.model_validate(data)
+
+
+@pytest.fixture
+def layered(
+    target: PreparedNativeEnvironment, tmp_path: Path
+) -> PreparedNativeEnvironment:
+    """Move the completion record to a separate code location."""
+    (target.workspace / NATIVE_BINDING_FILENAME).unlink()
+    code = tmp_path / "code"
+    (code / "bin").mkdir(parents=True)
+    result = target.model_copy(update={"code": code})
+    publish_dependencies(result.dependencies)
+    publish_native_environment(result)
+    return result
+
+
+def test_native_executable_prefers_local_programs(
+    layered: PreparedNativeEnvironment,
+) -> None:
+    assert layered.code is not None
+    local = layered.code / "bin/tool"
+    local.write_text("#!/bin/sh\nexit 0\n")
+    local.chmod(0o755)
+    assert native_executable(layered, "tool") == layered.prefix / "bin/tool"
+
+    # Only targets with local packages have programs of their own.
+    with_packages = layered.model_copy(update={"wheels": (object(),)})
+    assert native_executable(with_packages, "tool") == local
+    assert native_executable(with_packages, "alias") == layered.prefix / "bin/alias"
+    (layered.code / "bin/escape").symlink_to("/bin/sh")
+    with pytest.raises(ValueError, match="inside the prepared"):
+        native_executable(with_packages, "escape")
+
+
+def test_verification_keeps_both_entries_in_use(
+    layered: PreparedNativeEnvironment,
+) -> None:
+    assert layered.code is not None
+    verify_native_environment(layered)
+    for entry in (layered.workspace, layered.code):
+        with (
+            use_file(entry).open("rb") as stream,
+            pytest.raises(BlockingIOError),
+        ):
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_missing_or_different_dependencies_require_preparation(
+    layered: PreparedNativeEnvironment,
+) -> None:
+    record = layered.workspace / NATIVE_DEPENDENCIES_FILENAME
+    changed = layered.dependencies.model_copy(update={"platform": "linux-aarch64"})
+    record.write_text(changed.model_dump_json())
+    with pytest.raises(ValueError, match="differ from the selected target"):
+        verify_native_environment(layered)
+    record.unlink()
+    with pytest.raises(ValueError, match="prepare explicitly"):
+        verify_native_environment(layered)

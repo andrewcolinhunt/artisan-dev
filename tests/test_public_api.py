@@ -238,6 +238,7 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
         "launch_inert_calls",
         "load_staged_admission",
         "merge_runner_resources",
+        "native_executable",
         "observed_controller_sources",
         "observed_definition_sources",
         "overlay_package_versions",

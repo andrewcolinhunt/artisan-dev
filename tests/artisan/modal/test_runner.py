@@ -60,6 +60,20 @@ def test_modal_runner_implements_assignment_runner_only(tmp_path: Path) -> None:
         assert not hasattr(selected, removed)
 
 
+def test_cache_root_follows_artisan_setting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = Environment.from_pixi(tmp_path / "pixi.toml")
+    monkeypatch.delenv("ARTISAN_CACHE_ROOT", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert (
+        ModalRunner(worker, "sample").cache_root
+        == tmp_path / ".cache/artisan/environments"
+    )
+    monkeypatch.setenv("ARTISAN_CACHE_ROOT", str(tmp_path / "artisan"))
+    assert ModalRunner(worker, "sample").cache_root == tmp_path / "artisan"
+
+
 @pytest.mark.parametrize("definition", [ResourceGenerator, ResourceComposite])
 @pytest.mark.parametrize("override", [None, RunnerResources(memory_gb=32)])
 def test_prepare_uses_the_same_resource_defaults_and_patch_as_submission(

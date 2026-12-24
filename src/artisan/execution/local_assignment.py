@@ -394,7 +394,7 @@ class PreparedLocalBindings:
         ):
             msg = "Qualified local launcher identity changed"
             raise ValueError(msg)
-        targets: dict[Path, PreparedNativeEnvironment] = {}
+        targets: dict[tuple[Path | None, Path], PreparedNativeEnvironment] = {}
         unique_targets = {
             target.digest: target
             for target in (
@@ -418,13 +418,11 @@ class PreparedLocalBindings:
                     raise ValueError(msg)
                 verify_sif_environment(target, apptainer=self.container_runtime)
                 continue
-            if (
-                target.prefix in targets
-                and targets[target.prefix].digest != target.digest
-            ):
+            location = (target.code, target.prefix)
+            if location in targets and targets[location].digest != target.digest:
                 msg = "One native prefix cannot have conflicting prepared identities"
                 raise ValueError(msg)
-            targets[target.prefix] = target
+            targets[location] = target
         has_commands = bool(self.tools) or any(
             contract_has_commands(item.contract)
             for item in self.called_operations
@@ -736,9 +734,7 @@ def _bind_isolated_local_callee(
             base_worker,
             application_modules=application_modules,
         )
-        callee_worker = lookup_worker_qualification(
-            base_worker, callee_names, cache_root=cache_root
-        )
+        callee_worker = lookup_worker_qualification(base_worker, callee_names)
 
     callee_resolved: dict[
         Environment,

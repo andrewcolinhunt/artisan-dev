@@ -19,13 +19,14 @@ from fixtures.docker_runtime import (
 if TYPE_CHECKING:
     from xdist.workermanage import WorkerController
 
-rootutils.setup_root(
+_ROOT = rootutils.setup_root(
     search_from=__file__,
     indicator=[".project-root", "pyproject.toml"],
     pythonpath=True,
     dotenv=True,
     cwd=False,
 )
+os.environ.setdefault("ARTISAN_CACHE_ROOT", str(_ROOT / ".pixi/test-environments"))
 
 
 _DOCKER_SOCKET_CANDIDATES: tuple[str, ...] = (

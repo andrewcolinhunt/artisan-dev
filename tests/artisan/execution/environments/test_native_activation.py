@@ -15,7 +15,9 @@ from unittest.mock import patch
 import pytest
 import yaml  # type: ignore[import-untyped]
 
+from artisan.execution.callback_client import CALLBACK_SOCKET_ENV
 from artisan.execution.compute.prepared import (
+    CallbackCommandEnvironment,
     PreparedCommandEnvironment,
     PreparedExecuteRouter,
 )
@@ -29,6 +31,7 @@ from artisan.execution.environments.native_activation import (
     capture_native_activation,
     load_native_activation,
     load_static_activation_env,
+    reject_activation_of_omitted_files,
     write_native_activation,
 )
 from artisan.execution.environments.native_target import (
@@ -52,6 +55,7 @@ from artisan.schemas.execution.gpu import (
 )
 from artisan.schemas.execution.prepared_environment import (
     NATIVE_BINDING_FILENAME,
+    NATIVE_DEPENDENCIES_FILENAME,
     PreparedNativeEnvironment,
 )
 from artisan.schemas.operation_config.environment import Environment
@@ -188,12 +192,11 @@ def test_live_static_capture_and_full_env_parity_with_pythonless_prefix(
     backfilled = prepare_native_environment(declaration, cache_root=cache_root)
     assert backfilled == target
 
-    record = load_native_activation(target)
+    record = load_native_activation(target.dependencies)
     assert record is not None
-    assert capture_native_activation(target) == record
+    assert capture_native_activation(target.dependencies) == record
     assert record is not None
     assert record.activation_mode == "static"
-    assert record.target_digest == target.digest
     assert record.workspace == target.workspace
     assert record.prefix == target.prefix
     assert len(activation_path.read_bytes()) < FRAME_LIMIT // 4
@@ -324,13 +327,13 @@ def test_dual_probe_routes_dynamic_activation_to_pixi_run_fallback(
     target = prepare_native_environment(declaration, cache_root=cache_root)
     _install_pythonless_tool(target)
 
-    record = load_native_activation(target)
+    record = load_native_activation(target.dependencies)
     assert record is not None
-    assert capture_native_activation(target) == record
+    assert capture_native_activation(target.dependencies) == record
     assert record is not None
     assert record.activation_mode == "dynamic_pixi_run"
     assert record.env == {}
-    assert load_static_activation_env(target) is None
+    assert load_static_activation_env(target.dependencies) is None
 
     scratch = tmp_path / f"scratch-{kind}"
     env_adapter = PreparedCommandEnvironment(
@@ -366,9 +369,9 @@ def test_oversized_static_env_falls_back_to_dynamic_pixi_run(tmp_path: Path) -> 
         activate_body=f'export BIG_STATIC_VAR="{big_value}"\n',
     )
     target = prepare_native_environment(declaration, cache_root=tmp_path / "cache")
-    record = load_native_activation(target)
+    record = load_native_activation(target.dependencies)
     assert record is not None
-    assert capture_native_activation(target) == record
+    assert capture_native_activation(target.dependencies) == record
     assert record is not None
     assert record.activation_mode == "dynamic_pixi_run"
     assert record.env == {}
@@ -401,7 +404,7 @@ def test_backfill_outside_rmtree_preserves_valid_workspace_on_capture_error(
 
     # Existing valid workspace and binding must stay intact!
     assert target.workspace.is_dir()
-    assert (target.workspace / NATIVE_BINDING_FILENAME).is_file()
+    assert (target.workspace / NATIVE_DEPENDENCIES_FILENAME).is_file()
     verify_native_environment(target)
     assert not activation_path.exists()
 
@@ -446,7 +449,6 @@ def test_activation_rejects_symlinks_tampering_and_same_tick_rewrites(
     tampered_cases = [
         {**base, "extra_field": "unexpected"},
         {**base, "env_sha256": "0" * 64},
-        {**base, "target_digest": "0" * 64},
         {**base, "workspace": str(tmp_path / "other-ws")},
         {**base, "prefix": str(target.workspace / ".pixi/envs/other")},
         {**base, "activation_mode": "dynamic_pixi_run"},  # non-empty env
@@ -504,13 +506,12 @@ def test_activation_rejects_symlinks_tampering_and_same_tick_rewrites(
         activation_mode="static",
         env=fresh_env,
         env_sha256=hashlib.sha256(canonical_json_bytes(fresh_env)).hexdigest(),
-        target_digest=target.digest,
         workspace=target.workspace,
         prefix=target.prefix,
         pixi_version=target.pixi_version,
     )
-    write_native_activation(target, valid_same_len)
-    loaded = load_static_activation_env(target)
+    write_native_activation(target.dependencies, valid_same_len)
+    loaded = load_static_activation_env(target.dependencies)
     assert loaded is not None
     assert loaded["SAME_LEN"] == "AAAA"
     # Overwrite with exact same byte length (corrupting a digit in env_sha256) in same tick.
@@ -523,15 +524,15 @@ def test_activation_rejects_symlinks_tampering_and_same_tick_rewrites(
     assert len(flipped) == len(raw_valid)
     activation_path.write_text(flipped, encoding="utf-8")
     with pytest.raises(ValueError, match="digest mismatch"):
-        load_static_activation_env(target)
+        load_static_activation_env(target.dependencies)
 
     # 4. Aged valid file (>60ms) populates _ACTIVATION_CACHE and hits cleanly.
     activation_path.write_bytes(original_bytes)
     aged = time.time() - 1.0
     os.utime(activation_path, (aged, aged))
     # Ensure cached lookup works without error.
-    first_env = load_static_activation_env(target)
-    second_env = load_static_activation_env(target)
+    first_env = load_static_activation_env(target.dependencies)
+    second_env = load_static_activation_env(target.dependencies)
     assert first_env == second_env
 
 
@@ -746,3 +747,62 @@ def test_capture_rejects_gpu_keys_in_activation(tmp_path: Path) -> None:
     cache_root = tmp_path / "cache"
     with pytest.raises(ValueError, match="GPU visibility"):
         prepare_native_environment(declaration, cache_root=cache_root)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["$PIXI_PROJECT_ROOT/src/app/table.json", "/data:$PIXI_PROJECT_ROOT/src:/more"],
+)
+def test_activation_of_local_package_source_is_rejected(
+    tmp_path: Path, value: str
+) -> None:
+    declaration = _create_offline_workspace(
+        tmp_path / "src", activation_env={"TABLE": value}
+    )
+    target = prepare_native_environment(declaration, cache_root=tmp_path / "cache")
+
+    reject_activation_of_omitted_files(target.dependencies, {"other/table.json"})
+    with pytest.raises(ValueError, match=r"TABLE refers to src.* assets"):
+        reject_activation_of_omitted_files(target.dependencies, {"src/app/table.json"})
+
+
+@pytest.mark.parametrize("script", ["", 'export DYN_VAL="pid-$$"\n'])
+@pytest.mark.parametrize("callbacks", [False, True])
+def test_local_programs_come_just_before_dependency_programs_in_every_launch(
+    tmp_path: Path, script: str, callbacks: bool
+) -> None:
+    declaration = _create_offline_workspace(
+        tmp_path / "src", activate_body=f'{script}export PATH="/project/tools:$PATH"\n'
+    )
+    target = prepare_native_environment(declaration, cache_root=tmp_path / "cache")
+    _install_pythonless_tool(target)
+    assert target.code is not None
+    (target.code / "bin").mkdir()
+    environment: PreparedCommandEnvironment | CallbackCommandEnvironment
+    environment = PreparedCommandEnvironment(
+        target.model_copy(update={"wheels": (SimpleNamespace(),)}),
+        Path(pixi_executable()),
+        Path("/usr/bin/env"),
+        tmp_path / "scratch",
+        env={"SELECTED": "a b"},
+    )
+    if callbacks:
+        environment = CallbackCommandEnvironment(
+            environment, {CALLBACK_SOCKET_ENV: "/tmp/callback"}
+        )
+
+    completed = subprocess.run(
+        environment.wrap_command(["envdump"]),
+        env=environment.prepare_env(),
+        capture_output=True,
+        check=True,
+    )
+
+    observed = _parse_nul_env(completed.stdout)
+    assert observed["PATH"].split(os.pathsep)[:3] == [
+        "/project/tools",
+        str(target.code / "bin"),
+        str(target.prefix / "bin"),
+    ]
+    assert observed["SELECTED"] == "a b"
+    assert observed.get(CALLBACK_SOCKET_ENV) == ("/tmp/callback" if callbacks else None)

@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import Any, ClassVar, Literal, cast
 
 from artisan.execution import CalledOperation
+from artisan.execution.local_software import configured_cache_root
 from artisan.modal.bindings import (
     ModalFunctionRuntime,
     PreparedModalImage,
@@ -169,7 +170,9 @@ class ModalRunner:
     environment: Environment
     app_name: str
     cache_root: Path = field(
-        default_factory=lambda: Path.home() / ".cache/artisan/environments"
+        default_factory=lambda: (
+            configured_cache_root() or Path.home() / ".cache/artisan/environments"
+        )
     )
     base_image: str = BASE_IMAGE
     volumes: tuple[ModalVolumeBinding, ...] = ()

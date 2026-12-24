@@ -663,7 +663,7 @@ def test_actual_prepared_cpu_tool_uses_existing_prefix(tmp_path: Path) -> None:
     assert len(commands) == 1
     assert commands[0].returncode == 0
     assert any(
-        str(Path(cache) / "native") in argument and COMPILER in argument
+        str(Path(cache) / "deps") in argument and COMPILER in argument
         for argument in commands[0].argv
     )
     assert executor.cleanup_complete

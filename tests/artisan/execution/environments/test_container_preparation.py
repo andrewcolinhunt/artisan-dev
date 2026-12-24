@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
+from artisan.execution.environments.cache_entries import use_file
 from artisan.execution.environments.container_runtime import (
     ApptainerRuntime,
     DockerRuntime,
@@ -97,6 +99,11 @@ def test_sif_checks_completion_and_labels_without_hashing_bytes(
             side_effect=AssertionError("installed SIF bytes read"),
         ):
             verify_sif_environment(sif, apptainer=runtime)
+    with (
+        use_file(sif.sif.parent).open("rb") as stream,
+        pytest.raises(BlockingIOError),
+    ):
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def test_oci_lookup_rejects_changed_source_without_building(
@@ -319,7 +326,7 @@ def test_sif_prepare_cache_hit_must_match_requested_inputs(
             }
         )
     ).hexdigest()
-    binding = tmp_path / "sif" / key / "binding.json"
+    binding = tmp_path / "sif-images" / key / "binding.json"
     binding.parent.mkdir(parents=True)
     target = sif.model_copy(update={"sif": binding.parent / "environment.sif"})
     changed = {

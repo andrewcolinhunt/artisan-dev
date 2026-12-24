@@ -4,19 +4,36 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+from artisan.execution.environments import cache_entries, native
+from artisan.execution.environments.cache_cleanup import prune_environments
+from artisan.execution.environments.cache_entries import discard_entry
 from artisan.execution.environments.native import (
+    _dependency_key,
+    _DependencyInputs,
     lookup_native_environment,
     prepare_native_environment,
 )
 from artisan.execution.environments.native_activation import NativeActivation
 from artisan.execution.environments.native_target import verify_native_environment
 from artisan.execution.environments.pixi import install_locked, run_pixi
-from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
+from artisan.execution.environments.source import (
+    capture_environment_source,
+    read_environment_inputs,
+)
+from artisan.schemas.execution.prepared_environment import (
+    EnvironmentFile,
+    EnvironmentSource,
+    PreparedNativeEnvironment,
+)
 from artisan.schemas.operation_config.environment import Environment
 
 
@@ -41,7 +58,7 @@ def test_pixi_preserves_offline_policy(
         if command == "lock":
             run_pixi(["lock", "--no-config"], manifest)
         else:
-            install_locked(manifest, "default")
+            install_locked(manifest, "default", preparation_lock=0)
     environment = run.call_args.kwargs["env"]
     assert environment.get("PIXI_OFFLINE") == offline
     assert environment["PIXI_CACHE_DIR"] == str(tmp_path / "cache")
@@ -77,7 +94,6 @@ def _dynamic_activation(
         activation_mode="dynamic_pixi_run",
         env={},
         env_sha256=hashlib.sha256(b"{}").hexdigest(),
-        target_digest=target.digest,
         workspace=target.workspace,
         prefix=target.prefix,
         pixi_version=target.pixi_version,
@@ -89,7 +105,9 @@ def test_prepare_once_reuses_target_across_declarations(
 ) -> None:
     cache = tmp_path / "cache"
 
-    def install(manifest: Path, name: str, *, skip: tuple[str, ...] = ()) -> None:
+    def install(
+        manifest: Path, name: str, *, skip: tuple[str, ...] = (), **_: object
+    ) -> None:
         assert not skip
         prefix = manifest.parent / ".pixi/envs" / name
         prefix.mkdir(parents=True)
@@ -119,13 +137,17 @@ def test_prepare_once_reuses_target_across_declarations(
         assert first == second == third
         assert installer.call_count == 1
         assert capturer.call_count == 1
-    assert first.workspace.is_relative_to(cache / "native")
+    assert first.workspace.parent == cache / "deps"
+    assert first.code is not None
+    assert first.code.parent == cache / "targets"
 
 
 def test_bound_target_survives_authored_change_but_next_lookup_requires_preparation(
     declaration: Environment, tmp_path: Path
 ) -> None:
-    def install(manifest: Path, name: str, *, skip: tuple[str, ...] = ()) -> None:
+    def install(
+        manifest: Path, name: str, *, skip: tuple[str, ...] = (), **_: object
+    ) -> None:
         (manifest.parent / ".pixi/envs" / name).mkdir(parents=True)
 
     with (
@@ -263,3 +285,203 @@ def test_real_pixi_prepares_multi_env_with_unselected_wheel_placeholders(
     )
     with pytest.raises(subprocess.CalledProcessError):
         prepare_native_environment(declaration, cache_root=cache_root)
+
+
+def test_interrupted_installation_is_rebuilt_and_never_looks_complete(
+    declaration: Environment, tmp_path: Path
+) -> None:
+    cache = tmp_path / "cache"
+
+    def interrupted(manifest: Path, name: str, **_: object) -> None:
+        prefix = manifest.parent / ".pixi/envs" / name
+        prefix.mkdir(parents=True)
+        (prefix / "partial").touch()
+        raise KeyboardInterrupt
+
+    def install(manifest: Path, name: str, **_: object) -> None:
+        (manifest.parent / ".pixi/envs" / name).mkdir(parents=True)
+
+    module = "artisan.execution.environments.native"
+    with (
+        patch(f"{module}.pixi_version"),
+        patch(f"{module}._validate_manifest"),
+        patch(f"{module}.capture_native_activation", side_effect=_dynamic_activation),
+    ):
+        with (
+            patch(f"{module}.install_locked", side_effect=interrupted),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            prepare_native_environment(declaration, cache_root=cache)
+        with pytest.raises(ValueError, match="prepare explicitly"):
+            lookup_native_environment(declaration, cache_root=cache)
+        with patch(f"{module}.install_locked", side_effect=install):
+            target = prepare_native_environment(declaration, cache_root=cache)
+    assert list(target.prefix.iterdir()) == []
+    assert list((cache / "trash").iterdir()) == []
+    assert lookup_native_environment(declaration, cache_root=cache) == target
+
+
+def test_missing_dependencies_are_installed_again(
+    declaration: Environment, tmp_path: Path
+) -> None:
+    cache = tmp_path / "cache"
+
+    def install(manifest: Path, name: str, **_: object) -> None:
+        (manifest.parent / ".pixi/envs" / name).mkdir(parents=True)
+
+    module = "artisan.execution.environments.native"
+    with (
+        patch(f"{module}.pixi_version"),
+        patch(f"{module}._validate_manifest"),
+        patch(f"{module}.capture_native_activation", side_effect=_dynamic_activation),
+        patch(f"{module}.install_locked", side_effect=install) as installer,
+    ):
+        target = prepare_native_environment(declaration, cache_root=cache)
+        discard_entry(target.workspace)
+        with pytest.raises(ValueError, match="prepare explicitly"):
+            lookup_native_environment(declaration, cache_root=cache)
+        assert prepare_native_environment(declaration, cache_root=cache) == target
+        assert installer.call_count == 2
+
+
+def test_dependency_key_changes_only_with_what_pixi_reads() -> None:
+    lock_input = EnvironmentFile(path="wheels/tool.whl", sha256="3" * 64, executable=0)
+    code = EnvironmentFile(path="src/app.py", sha256="4" * 64, executable=0)
+    source = EnvironmentSource(
+        manifest_name="pixi.toml",
+        name="default",
+        selected_manifest_sha256="1" * 64,
+        selected_lock_sha256="2" * 64,
+        files=(code, lock_input),
+    )
+
+    selected = _DependencyInputs(
+        paths=(lock_input.path,),
+        placeholders=(),
+        skipped=("app",),
+        workspace_identity=("example", "1.0"),
+    )
+
+    def key(selection: _DependencyInputs = selected, **changes: object) -> str:
+        return _dependency_key(source.model_copy(update=changes), selection, "linux-64")
+
+    edited_code = code.model_copy(update={"sha256": "5" * 64})
+    edited_input = lock_input.model_copy(update={"sha256": "5" * 64})
+    assert key(files=(edited_code, lock_input)) == key()
+    different = {
+        key(files=(code, edited_input)),
+        key(selected_lock_sha256="5" * 64),
+        key(selected_manifest_sha256="5" * 64),
+        key(name="other"),
+        key(replace(selected, placeholders=("wheels/other.whl",))),
+        key(replace(selected, skipped=())),
+        key(replace(selected, workspace_identity=("other", "1.0"))),
+        key(replace(selected, workspace_identity=("example", "2.0"))),
+    }
+    assert len(different | {key()}) == 9
+
+
+@pytest.mark.parametrize(
+    ("manifest_name", "text"),
+    [
+        ("pixi.toml", '[workspace]\nname = "tool"\nversion = "2.0"\n'),
+        (
+            "pyproject.toml",
+            '[project]\nname = "tool"\nversion = "2.0"\n[tool.pixi.workspace]\n',
+        ),
+        (
+            "pyproject.toml",
+            '[project]\nname = "package"\nversion = "2.0"\n'
+            '[tool.pixi.workspace]\nname = "tool"\n',
+        ),
+    ],
+)
+def test_environment_inputs_name_the_workspace_as_activation_does(
+    declaration: Environment, manifest_name: str, text: str
+) -> None:
+    manifest = Path(declaration.manifest).with_name(manifest_name)
+    manifest.write_text(text)
+
+    inputs = read_environment_inputs(
+        Environment.from_pixi(manifest), platform="linux-64"
+    )
+
+    assert inputs.workspace_identity == ("tool", "2.0")
+
+
+def test_unused_wheel_inside_a_local_package_gets_a_placeholder(
+    declaration: Environment, tmp_path: Path
+) -> None:
+    wheel = "package/wheels/other.whl"
+    inputs = replace(
+        read_environment_inputs(declaration, platform="linux-64"), placeholders=(wheel,)
+    )
+    captured = capture_environment_source(inputs)
+    captured = replace(
+        captured,
+        source=captured.source.model_copy(
+            update={
+                "files": (EnvironmentFile(path=wheel, sha256="1" * 64, executable=0),),
+                "placeholders": (),
+            }
+        ),
+        contents=(b"captured with the package",),
+    )
+    observed: list[bytes] = []
+
+    def install(manifest: Path, name: str, **_: object) -> None:
+        observed.append((manifest.parent / wheel).read_bytes())
+        (manifest.parent / ".pixi/envs" / name).mkdir(parents=True)
+
+    with (
+        patch.object(native, "_validate_manifest"),
+        patch.object(native, "install_locked", side_effect=install),
+        patch.object(
+            native, "capture_native_activation", side_effect=_dynamic_activation
+        ),
+    ):
+        native._prepare_dependencies(
+            captured,
+            inputs,
+            cache_root=tmp_path / "cache",
+            selected_platform="linux-64",
+            pixi=None,
+            system_env=None,
+        )
+
+    assert observed == [b""]
+
+
+@pytest.mark.parametrize("step", ["verify_dependencies", "_verify_binding"])
+def test_cleanup_during_preparation_never_removes_a_reused_entry(
+    declaration: Environment, tmp_path: Path, step: str
+) -> None:
+    cache = tmp_path / "cache"
+
+    def install(manifest: Path, name: str, **_: object) -> None:
+        (manifest.parent / ".pixi/envs" / name).mkdir(parents=True)
+
+    def after_cleanup(original: Callable[..., object]) -> Callable[..., object]:
+        def run(*arguments: object) -> object:
+            result = prune_environments(cache, older_than=timedelta(seconds=-1))
+            assert result.removed == ()
+            return original(*arguments)
+
+        return run
+
+    with (
+        patch.object(native, "pixi_version"),
+        patch.object(native, "_validate_manifest"),
+        patch.object(native, "install_locked", side_effect=install),
+        patch.object(
+            native, "capture_native_activation", side_effect=_dynamic_activation
+        ),
+    ):
+        target = prepare_native_environment(declaration, cache_root=cache)
+        if step == "verify_dependencies":
+            assert target.code is not None
+            discard_entry(target.code)
+        for entry in [held for held in cache_entries._HELD if cache in held.parents]:
+            os.close(cache_entries._HELD.pop(entry))
+        with patch.object(native, step, after_cleanup(getattr(native, step))):
+            assert prepare_native_environment(declaration, cache_root=cache) == target

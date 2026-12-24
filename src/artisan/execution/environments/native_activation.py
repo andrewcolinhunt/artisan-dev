@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -21,11 +21,11 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.execution.environments.native_target import (
     NATIVE_ACTIVATION_FILENAME,
-    verify_native_environment,
+    verify_dependencies,
 )
 from artisan.execution.environments.pixi import pixi_executable
 from artisan.execution.local_software import LOCAL_SOFTWARE_ENV
-from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
+from artisan.schemas.execution.prepared_environment import PreparedDependencies
 from artisan.utils._command_supervisor import FRAME_LIMIT
 from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
 from artisan.utils.hashing import canonical_json_bytes
@@ -66,20 +66,17 @@ class _CachedActivation:
 
 
 _ACTIVATION_CACHE_LOCK = threading.RLock()
-_ACTIVATION_CACHE: OrderedDict[tuple[str, str, str, str], _CachedActivation] = (
-    OrderedDict()
-)
+_ACTIVATION_CACHE: OrderedDict[tuple[str, str, str], _CachedActivation] = OrderedDict()
 
 
 class NativeActivation(BaseModel):
-    """Persisted activation sidecar bound to a prepared native workspace."""
+    """Persisted activation sidecar bound to installed dependencies."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     activation_mode: Literal["static", "dynamic_pixi_run"]
     env: dict[str, str] = Field(default_factory=dict, strict=True)
     env_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
-    target_digest: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
     workspace: Path
     prefix: Path
     pixi_version: Literal["0.83.0"]
@@ -190,7 +187,7 @@ def _parse_probe_output(raw: bytes) -> dict[str, str]:
 
 
 def _run_activation_probe(
-    target: PreparedNativeEnvironment,
+    dependencies: PreparedDependencies,
     *,
     pixi: Path,
     system_env: Path,
@@ -217,9 +214,9 @@ def _run_activation_probe(
             "--as-is",
             "--executable",
             "--manifest-path",
-            str(target.workspace / target.source.manifest_name),
+            str(dependencies.workspace / dependencies.manifest_name),
             "-e",
-            target.source.name,
+            dependencies.name,
             "/bin/sh",
             "-c",
             'exec "$1" -0 > "$2"',
@@ -247,7 +244,7 @@ def _contains_probe_path(env: Mapping[str, str], needles: tuple[str, ...]) -> bo
 
 
 def _record_payload(
-    target: PreparedNativeEnvironment,
+    dependencies: PreparedDependencies,
     *,
     mode: Literal["static", "dynamic_pixi_run"],
     env: dict[str, str],
@@ -256,21 +253,20 @@ def _record_payload(
         activation_mode=mode,
         env=env,
         env_sha256=_env_digest(env),
-        target_digest=target.digest,
-        workspace=target.workspace,
-        prefix=target.prefix,
-        pixi_version=target.pixi_version,
+        workspace=dependencies.workspace,
+        prefix=dependencies.prefix,
+        pixi_version=dependencies.pixi_version,
     )
 
 
 def capture_native_activation(
-    target: PreparedNativeEnvironment,
+    dependencies: PreparedDependencies,
     *,
     pixi: Path | None = None,
     system_env: Path | None = None,
 ) -> NativeActivation:
     """Capture activation twice under isolated probe dirs to verify determinism."""
-    verify_native_environment(target)
+    verify_dependencies(dependencies)
     pixi_path = _resolve_launcher(
         pixi if pixi is not None else Path(pixi_executable()),
         default=Path("/unused"),
@@ -281,15 +277,15 @@ def capture_native_activation(
         probe_a = probe_root / "probe_a"
         probe_b = probe_root / "probe_b"
         env_a = _run_activation_probe(
-            target, pixi=pixi_path, system_env=env_path, probe_dir=probe_a
+            dependencies, pixi=pixi_path, system_env=env_path, probe_dir=probe_a
         )
         env_b = _run_activation_probe(
-            target, pixi=pixi_path, system_env=env_path, probe_dir=probe_b
+            dependencies, pixi=pixi_path, system_env=env_path, probe_dir=probe_b
         )
     needles = (str(probe_a), str(probe_b))
     for captured in (env_a, env_b):
-        if captured.get("CONDA_PREFIX") != str(target.prefix) or str(
-            target.prefix / "bin"
+        if captured.get("CONDA_PREFIX") != str(dependencies.prefix) or str(
+            dependencies.prefix / "bin"
         ) not in captured.get("PATH", "").split(os.pathsep):
             msg = "Native activation probe did not activate the prepared prefix"
             raise ValueError(msg)
@@ -299,15 +295,38 @@ def capture_native_activation(
         or _contains_probe_path(env_b, needles)
         or len(canonical_json_bytes(env_a)) > _MAX_STATIC_ENV_BYTES
     ):
-        return _record_payload(target, mode="dynamic_pixi_run", env={})
-    return _record_payload(target, mode="static", env=env_a)
+        return _record_payload(dependencies, mode="dynamic_pixi_run", env={})
+    return _record_payload(dependencies, mode="static", env=env_a)
+
+
+def reject_activation_of_omitted_files(
+    dependencies: PreparedDependencies, omitted: Collection[str]
+) -> None:
+    """Fail when activation refers to project files the dependencies do not include.
+
+    Local package source is installed with each target instead, so such a value
+    would silently name a missing path. Only static activation can be checked.
+    """
+    workspace = str(dependencies.workspace)
+    path_in_workspace = re.compile(re.escape(workspace) + r"/[^\s:;,'\"]+")
+    activation = load_static_activation_env(dependencies) or {}
+    for name, value in activation.items():
+        for match in path_in_workspace.findall(value):
+            path = os.path.relpath(match, workspace)
+            if any(file == path or file.startswith(f"{path}/") for file in omitted):
+                msg = (
+                    f"Activation variable {name} refers to {path}, which belongs to a "
+                    "local package and is not installed with the dependencies. List "
+                    "the files it needs in [tool.dexterity-artisan.environment] assets"
+                )
+                raise ValueError(msg)
 
 
 def write_native_activation(
-    target: PreparedNativeEnvironment, activation: NativeActivation
+    dependencies: PreparedDependencies, activation: NativeActivation
 ) -> None:
     """Atomically write the verified activation sidecar without following symlinks."""
-    path = target.workspace / NATIVE_ACTIVATION_FILENAME
+    path = dependencies.workspace / NATIVE_ACTIVATION_FILENAME
     try:
         info = os.lstat(path)
     except FileNotFoundError:
@@ -317,7 +336,9 @@ def write_native_activation(
             msg = "Prepared native activation record cannot be a symbolic link"
             raise ValueError(msg)
     encoded = activation.model_dump_json(indent=2)
-    temporary = target.workspace / f"{NATIVE_ACTIVATION_FILENAME}.tmp.{os.getpid()}"
+    temporary = (
+        dependencies.workspace / f"{NATIVE_ACTIVATION_FILENAME}.tmp.{os.getpid()}"
+    )
     try:
         temporary.write_text(encoded, encoding="utf-8")
         temporary.replace(path)
@@ -349,31 +370,32 @@ def _read_regular_no_follow(path: Path) -> tuple[bytes, _StatStamp]:
 
 
 def load_native_activation(
-    target: PreparedNativeEnvironment,
+    dependencies: PreparedDependencies,
 ) -> NativeActivation | None:
     """Load and validate an existing activation sidecar, returning None if absent."""
-    path = target.workspace / NATIVE_ACTIVATION_FILENAME
+    path = dependencies.workspace / NATIVE_ACTIVATION_FILENAME
     try:
         raw, _ = _read_regular_no_follow(path)
     except FileNotFoundError:
         return None
     record = NativeActivation.model_validate_json(raw)
     if (
-        record.target_digest != target.digest
-        or record.workspace != target.workspace
-        or record.prefix != target.prefix
-        or record.pixi_version != target.pixi_version
+        record.workspace != dependencies.workspace
+        or record.prefix != dependencies.prefix
+        or record.pixi_version != dependencies.pixi_version
     ):
-        msg = "Prepared native activation record does not match the selected target"
+        msg = (
+            "Prepared native activation record does not match the selected dependencies"
+        )
         raise ValueError(msg)
     return record
 
 
 def load_static_activation_env(
-    target: PreparedNativeEnvironment,
+    dependencies: PreparedDependencies,
 ) -> Mapping[str, str] | None:
     """Return frozen static activation env if valid, None when absent or dynamic."""
-    path = target.workspace / NATIVE_ACTIVATION_FILENAME
+    path = dependencies.workspace / NATIVE_ACTIVATION_FILENAME
     try:
         info = os.lstat(path)
     except FileNotFoundError:
@@ -383,10 +405,9 @@ def load_static_activation_env(
         raise ValueError(msg)
     stamp = _stat_stamp(info)
     cache_key = (
-        str(target.workspace),
-        target.digest,
-        str(target.prefix),
-        target.pixi_version,
+        str(dependencies.workspace),
+        str(dependencies.prefix),
+        dependencies.pixi_version,
     )
     now_ns = time.time_ns()
     with _ACTIVATION_CACHE_LOCK:
@@ -394,7 +415,7 @@ def load_static_activation_env(
         if cached is not None and cached.stamp == stamp:
             _ACTIVATION_CACHE.move_to_end(cache_key)
             return cached.env
-    record = load_native_activation(target)
+    record = load_native_activation(dependencies)
     if record is None:
         return None
     env: Mapping[str, str] | None = (

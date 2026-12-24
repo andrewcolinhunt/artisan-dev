@@ -140,6 +140,21 @@ def test_resolve_binds_requested_gpu_before_worker_or_tool_launch(
     assert bind.call_args.kwargs["native_gpu"] is allocation
 
 
+def test_prepare_removes_unused_environments_after_everything_is_resolved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = LocalRunner(cache_root=tmp_path)
+    events: list[object] = []
+    for name in ("resolve", "resolve_curator"):
+        monkeypatch.setattr(
+            LocalRunner, name, lambda *_, **__: events.append("resolve")
+        )
+    monkeypatch.setattr(f"{MODULE}.remove_unused_environments", events.append)
+    runner.prepare(Transform)
+    runner.prepare_curator(Merge())
+    assert events == ["resolve", runner.cache_root] * 2
+
+
 def test_prepare_deduplicates_tool_sources_and_qualifies_worker_explicitly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -223,9 +238,7 @@ def test_resolve_uses_only_existing_target_and_selected_qualification(
     plan = compile_definition(Transform)
     assert runner.resolve(plan, _resources()) is bound
     lookup.assert_called_once_with(runner.environment, cache_root=runner.cache_root)
-    qualification.assert_called_once_with(
-        raw, ("application",), cache_root=runner.cache_root
-    )
+    qualification.assert_called_once_with(raw, ("application",))
     assert binding.call_args.args == (plan, qualified)
 
 

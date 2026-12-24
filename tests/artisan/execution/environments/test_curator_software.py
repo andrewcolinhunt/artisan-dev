@@ -186,6 +186,9 @@ def test_observed_curator_resolution_qualifies_collected_roots_without_preparati
 def test_prepared_curator_resolution_only_looks_up_existing_qualification(
     worker: PreparedNativeEnvironment, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    code = tmp_path / "target"
+    code.mkdir()
+    worker = worker.model_copy(update={"code": code})
     declaration = Environment.from_pixi(tmp_path / "pixi.toml", name="default")
     identity = LocalLauncherIdentity("pixi 0.83.0", "b" * 64, "c" * 64, ("glibc", "2"))
     names = tuple(sorted(TRANSPORT_PACKAGES))
@@ -216,7 +219,6 @@ def test_prepared_curator_resolution_only_looks_up_existing_qualification(
     prepare_worker_qualification(
         worker,
         names,
-        cache_root=tmp_path,
         pixi=tmp_path / "pixi",
         system_env=Path("/usr/bin/env"),
     )

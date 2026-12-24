@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -11,9 +12,9 @@ import sys
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from unittest.mock import patch
 
 import pytest
@@ -127,19 +128,92 @@ def _assert_other_target_proceeds(root: Path) -> None:
     assert (root / "other.work").exists()
 
 
+@pytest.mark.parametrize("kind", ["native", "builder", "witness"])
+def test_killed_preparation_is_repaired_by_the_next(
+    tmp_path: Path, kind: PreparationKind
+) -> None:
+    _source(tmp_path)
+    with _process(tmp_path, kind, "owner", fail_owner=False) as owner:
+        assert _read_line(owner) == "ready"
+        assert _read_line(owner) == "working"
+        owner.kill()
+        owner.wait(timeout=15)
+    with _process(tmp_path, kind, "contender", fail_owner=False) as contender:
+        _, error = contender.communicate(timeout=15)
+        assert contender.returncode == 0, error
+
+
+_INSTALLERS = {
+    "dependencies": (
+        "with preparation_lock(entry) as lock:\n"
+        "    install_locked(entry / 'pixi.toml', 'default', preparation_lock=lock)\n"
+    ),
+    "local packages": (
+        "with preparation_lock(entry) as lock:\n"
+        "    _install_wheels(installer, installer, (), preparation_lock=lock)\n"
+    ),
+    "wheel builder": "prepare_wheel_builder(entry.parent.parent, 'linux-64')\n",
+}
+
+
+@pytest.mark.parametrize("installation", _INSTALLERS)
+def test_surviving_installer_keeps_an_interrupted_entry_locked(
+    tmp_path: Path, installation: str
+) -> None:
+    entry = tmp_path / "builders/entry"
+    entry.mkdir(parents=True)
+    installer = tmp_path / "bin/pixi"
+    installer.parent.mkdir()
+    installer.write_text(
+        '#!/bin/sh\ncd "$(dirname "$0")"\ntouch started\n'
+        "while [ ! -e stop ]; do sleep 0.05; done\n"
+    )
+    installer.chmod(0o755)
+    program = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from artisan.execution.environments._wheel_builder import (\n"
+        "    prepare_wheel_builder\n"
+        ")\n"
+        "from artisan.execution.environments.code_layer import _install_wheels\n"
+        "from artisan.execution.environments.pixi import install_locked\n"
+        "from artisan.execution.environments.preparation_lock import preparation_lock\n"
+        "entry, installer = map(Path, sys.argv[1:])\n" + _INSTALLERS[installation]
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", program, str(entry), str(installer)],
+        env={**os.environ, "PATH": f"{installer.parent}:{os.environ['PATH']}"},
+    ) as owner:
+        _wait_for(installer.with_name("started"))
+        owner.kill()
+        owner.wait(timeout=15)
+    (lock_file,) = entry.parent.glob(".*.lock")
+    with lock_file.open("a") as lock:
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        installer.with_name("stop").touch()
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+
+def _wait_for(path: Path) -> None:
+    deadline = monotonic() + 15
+    while not path.exists():
+        assert monotonic() < deadline, f"{path.name} did not appear"
+        sleep(0.02)
+
+
 def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> None:
     from artisan.execution.environments import _wheel_builder, command_witness, native
     from artisan.execution.environments.native_activation import NativeActivation
     from artisan.schemas.execution.command_witness import PreparedCommandWitness
     from artisan.schemas.execution.prepared_environment import (
-        EnvironmentSource,
         PreparedNativeEnvironment,
     )
     from artisan.schemas.execution.worker_transport import PayloadFile
     from artisan.schemas.operation_config.environment import Environment
 
     announced = False
-    original_workspace = native._workspace
+    original_key = native._dependency_key
     original_manifest = _wheel_builder._builder_manifest
     original_recipe = command_witness._recipe_digest
     original_verify = command_witness.verify_command_witness
@@ -161,10 +235,8 @@ def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> No
             message = "Owner preparation failed"
             raise RuntimeError(message)
 
-    def workspace(
-        cache_root: Path, source: EnvironmentSource, selected_platform: str
-    ) -> Path:
-        result = original_workspace(cache_root, source, selected_platform)
+    def dependency_key(*arguments: Any) -> str:
+        result = original_key(*arguments)
         announce()
         return result
 
@@ -178,12 +250,14 @@ def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> No
         announce()
         return result
 
-    def install(path: Path, name: str, *, skip: tuple[str, ...] = ()) -> None:
+    def install(
+        path: Path, name: str, *, skip: tuple[str, ...] = (), **_: object
+    ) -> None:
         (path.parent / ".pixi/envs" / name).mkdir(parents=True)
         work()
         fail()
 
-    def lock(arguments: list[str], path: Path) -> None:
+    def lock(arguments: list[str], path: Path, **_: object) -> None:
         assert arguments == ["lock", "--no-config"]
         (path.parent / "pixi.lock").write_bytes(
             (root / "source/pixi.lock").read_bytes()
@@ -208,7 +282,6 @@ def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> No
             activation_mode="dynamic_pixi_run",
             env={},
             env_sha256=hashlib.sha256(b"{}").hexdigest(),
-            target_digest=target.digest,
             workspace=target.workspace,
             prefix=target.prefix,
             pixi_version=target.pixi_version,
@@ -228,7 +301,7 @@ def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> No
             stack.enter_context(replacement)
         if kind == "native":
             stack.enter_context(
-                patch.object(native, "_workspace", side_effect=workspace)
+                patch.object(native, "_dependency_key", side_effect=dependency_key)
             )
             source = "other-source" if role == "other" else "source"
             target = native.prepare_native_environment(

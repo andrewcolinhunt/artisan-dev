@@ -135,7 +135,8 @@ def _run_installed(
         {"value": 12, "activation": "qualified"},
     ]
     assert runtime["editable"] is False
-    assert Path(runtime["module"]).is_relative_to(target.prefix)
+    assert target.code is not None
+    assert Path(runtime["module"]).is_relative_to(target.code)
     assert runtime["cwd"] == str(scratch)
     return values, runtime
 

@@ -82,8 +82,11 @@ def test_container_lookup_rejects_changed_builder_without_builder_cache(
     change: str,
 ) -> None:
     selected_sif = sif.model_copy(update={"oci": local_oci})
-    for kind, target in (("oci", local_oci), ("sif", selected_sif)):
-        binding = tmp_path / f"{kind}/prepared/binding.json"
+    for kind, folder, target in (
+        ("oci", "oci", local_oci),
+        ("sif", "sif-images", selected_sif),
+    ):
+        binding = tmp_path / folder / "prepared/binding.json"
         binding.parent.mkdir(parents=True)
         binding.write_text(target.model_dump_json())
         module = f"artisan.execution.environments.prepared_{kind}"
