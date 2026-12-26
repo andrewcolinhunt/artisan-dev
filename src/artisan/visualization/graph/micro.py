@@ -213,8 +213,10 @@ def _read_graph_data(
             )
             .select("execution_run_id", "direction", "artifact_id")
         )
-        artifact_edges = artifact_edges.filter(
-            pl.col("execution_run_id").is_in(actual_ids)
+        artifact_edges = (
+            artifact_edges.filter(pl.col("execution_run_id").is_in(actual_ids))
+            .drop("execution_run_id")
+            .unique()
         )
         if pipeline_run_id is not None:
             included_ids = set(exec_edges["artifact_id"])

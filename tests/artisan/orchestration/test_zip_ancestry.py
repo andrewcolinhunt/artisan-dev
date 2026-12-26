@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from collections.abc import Iterator
+from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, ClassVar
@@ -18,7 +20,10 @@ from artisan.composites import CompositeContext, CompositeDefinition
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.operations.curator import DeclareLineage, Filter, Merge
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
-from artisan.orchestration.engine.zip_ancestry import misplaced_pairs
+from artisan.orchestration.engine.zip_ancestry import (
+    _lineage_pairs_once,
+    misplaced_pairs,
+)
 from artisan.orchestration.pipeline_manager import PipelineManager
 from artisan.schemas import (
     ArtifactResult,
@@ -37,7 +42,6 @@ from artisan.schemas.specs.input_models import (
     PostprocessInput,
     PreprocessInput,
 )
-from artisan.storage import ArtifactStore
 
 
 def _misplaced(
@@ -165,6 +169,104 @@ def test_consecutive_generations_are_accepted() -> None:
     assert _misplaced({"before": "g1 g2 g3", "after": "g2 g3 g4"}, chain) == []
 
 
+# Each round makes x and s from a design d; the next design comes from x.
+_ROUNDS = {
+    "x1": "d1", "s1": "d1", "d2": "x1",
+    "x2": "d2", "s2": "d2", "d3": "x2",
+    "x3": "d3", "s3": "d3",
+}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "ancestry"),
+    [
+        ("x1 x2 x3", "s1 s2 s3", _ROUNDS),
+        ("d1 d2 d3", "s1 s2 s3", _ROUNDS),
+        ("s1 s2", "s2 s3", _ROUNDS),
+        ("s1 s2", "d2 d3", _ROUNDS),
+        ("p1 q1", "p2 q2", {"p1": "a", "p2": "a", "a2": "p1", "q1": "a2", "q2": "a2"}),
+        (
+            "x1 x2",
+            "s1 s2",
+            {
+                "b1": "d1",
+                "x1": "b1",
+                "c1": "d1",
+                "s1": "c1",
+                "d2": "s1",
+                "b2": "d2",
+                "x2": "b2",
+                "c2": "d2",
+                "s2": "c2 b1",
+            },
+        ),
+    ],
+    ids=[
+        "same_round",
+        "design_and_score",
+        "scores_one_round_apart",
+        "score_and_next_design",
+        "parent_and_redesign",
+        "score_compares_with_the_round_before",
+    ],
+)
+def test_rounds_of_a_loop_are_accepted_in_order(
+    left: str, right: str, ancestry: dict[str, str]
+) -> None:
+    assert _misplaced({"a": left, "b": right}, ancestry) == []
+
+
+def test_rounds_of_a_loop_that_are_out_of_order_are_misplaced() -> None:
+    assert _misplaced({"a": "x1 x2 x3", "b": "s1 s3 s2"}, _ROUNDS) == [
+        (1, "b", "a", 2),
+        (2, "a", "b", 1),
+    ]
+
+
+def test_an_item_beside_its_own_partner_is_not_reported() -> None:
+    """x2 is closer to s3 than to s2, but s3 belongs with x3."""
+    assert _misplaced({"a": "x1 x2 x3", "b": "s3 s2 s1"}, _ROUNDS) == [
+        (0, "b", "a", 2),
+        (2, "a", "b", 0),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "ancestry", "expected"),
+    [
+        ("d1 d2 d3", "x2 x1 x3", _FAMILY, True),
+        ("x2 x1 x3", "d1 d2 d3", _FAMILY, True),
+        ("d1 d2 d3", "z2 z1 z3", _FAMILY, True),
+        ("d1 d2 d3", "x2 x3 x4", _FAMILY, False),
+        ("d1 d1 d2 d2", "x2 y2 x1 y1", _FAMILY, False),
+        ("x1 x2 x3", "y2 y1 y3", _FAMILY, False),
+        ("d1 d2 d3", "x3 x2 x1", _ROUNDS, False),
+        ("d1 d2 ?", "x2 x1 ?", _FAMILY, False),
+    ],
+    ids=[
+        "children",
+        "parents",
+        "grandchildren",
+        "lost_different_items",
+        "repeated_items",
+        "siblings",
+        "each_descends_from_the_other",
+        "no_producer",
+    ],
+)
+def test_lineage_is_suggested_only_if_it_pairs_every_item_once(
+    left: str, right: str, ancestry: dict[str, str], expected: bool
+) -> None:
+    streams = [
+        [None if item == "?" else item for item in value.split()]
+        for value in (left, right)
+    ]
+    parents = defaultdict(
+        tuple, {item: tuple(value.split()) for item, value in ancestry.items()}
+    )
+    assert _lineage_pairs_once(*streams, parents) is expected
+
+
 def test_every_pair_of_streams_is_compared() -> None:
     assert _misplaced({"a": "d1 d2", "b": "x1 x2", "c": "z1 z2"}, _FAMILY) == []
     found = _misplaced({"a": "d1 d2", "b": "x1 x2", "c": "z2 z1"}, _FAMILY)
@@ -179,9 +281,12 @@ def test_every_pair_of_streams_is_compared() -> None:
 def test_items_without_a_producer_are_never_judged() -> None:
     assert _misplaced({"a": "? ? ?", "b": "x1 x2 x3"}, _FAMILY) == []
     assert _misplaced({"a": "? d1 d2", "b": "x1 ? x2"}, _FAMILY) == []
-    assert _misplaced({"a": "? d2 d1", "b": "x2 x1 ?"}, _FAMILY) == [
-        (1, "a", "b", 0),
+    assert _misplaced({"a": "? d2 d1", "b": "x2 x1 ?"}, _FAMILY) == []
+    assert _misplaced({"a": "? d2 d1", "b": "? x1 x2"}, _FAMILY) == [
+        (1, "a", "b", 2),
         (1, "b", "a", 2),
+        (2, "a", "b", 1),
+        (2, "b", "a", 1),
     ]
 
 
@@ -323,6 +428,36 @@ class _Named(Transform):
         return result
 
 
+class _Predict(Transform):
+    """Make a structure and a score from each design."""
+
+    name = "zip_ancestry_predict"
+
+    class OutputRole(StrEnum):
+        structure = "structure"
+        score = "score"
+
+    outputs: ClassVar = {
+        role: OutputSpec(artifact_type="csv", derives_from={"inputs": ["structure"]})
+        for role in ("structure", "score")
+    }
+
+    def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
+        result = ArtifactResult()
+        for index, value in enumerate(inputs.memory_outputs["values"]):
+            for role, offset in (("structure", 1), ("score", 2)):
+                result.add_artifact(
+                    role,
+                    CSVArtifact.draft(
+                        f"coordinate\n{value + offset}\n".encode(),
+                        f"{role}.csv",
+                        inputs.step_number,
+                    ),
+                    sources={"structure": [inputs.ref("structure", index=index)]},
+                )
+        return result
+
+
 class _Store:
     """One pipeline with designs 1 to 6, at coordinates 100 to 600."""
 
@@ -377,17 +512,23 @@ class _Store:
         }
 
 
-@pytest.fixture
-def store(tmp_path: Path) -> Iterator[_Store]:
+@contextmanager
+def _open(root: Path) -> Iterator[_Store]:
     pipeline = PipelineManager.create(
         "zip-ancestry",
-        str(tmp_path / "store"),
-        str(tmp_path / "staging"),
-        working_root=str(tmp_path / "work"),
+        str(root / "store"),
+        str(root / "staging"),
+        working_root=str(root / "work"),
     )
     pipeline.runner = NativePipelineRunner(pipeline_store(pipeline))
     with pipeline:
         yield _Store(pipeline)
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[_Store]:
+    with _open(tmp_path) as opened:
+        yield opened
 
 
 def _own(*numbers: int) -> set[tuple[int, ...]]:
@@ -423,7 +564,7 @@ def test_reordered_curator_output_is_refused_and_lineage_pairs_it(
         assert "pairs are misplaced" in (result.error or "")
         # Both descend from the designs and neither from the other.
         assert "GroupByStrategy.LINEAGE" not in (result.error or "")
-        assert "LINEAGE cannot pair items that only share" in (result.error or "")
+        assert "LINEAGE would not give every item exactly one" in (result.error or "")
 
         followed = store.derive(reordered, add=1)
         assert store.pairs(
@@ -508,32 +649,61 @@ def test_the_error_names_the_items_and_an_input_to_pass_as_ids(store: _Store) ->
     assert result.status == StepStatus.SUCCEEDED, result.error
 
 
-def test_scores_of_consecutive_rounds_pair_by_registered_ids(store: _Store) -> None:
-    """Later rounds share more ancestors, so references one round apart are refused."""
-    design = store.derive([structure(1)], multiply=100)
-    scores = []
-    for _ in range(4):
-        scores.append(
-            store.run(
-                Transform, {"structure": design}, params={"add": 1}, name="score"
-            ).output("structure")
+def test_all_rounds_of_a_refinement_loop_pair_in_order(store: _Store) -> None:
+    """Each next design comes from the structure, so structures precede later scores."""
+    design, structures, scores = store.designs, [], []
+    for _ in range(3):
+        predicted = store.run(
+            _Predict,
+            {"structure": design},
+            params={"add": 0},
+            batch_strategy={"artifacts_per_unit": 6},
         )
-        design = store.derive(design, add=100)
-    result = store.run(_Pair, {"left": scores[:-1], "right": scores[1:]})
-    assert result.status == StepStatus.FAILED
-    assert "If this order is intended" in (result.error or "")
+        structures.append(predicted.output("structure"))
+        scores.append(predicted.output("score"))
+        design = store.derive(structures[-1], add=999)
+    items = [turn * 10 + number for turn in range(3) for number in range(1, 7)]
+    zipped = {"pairing": GroupByStrategy.ZIP}
 
-    provenance = ArtifactStore(store.pipeline.config.delta_root).provenance
-    accepted = provenance.load_accepted_membership_df(
-        pipeline_run_id=store.pipeline.config.pipeline_run_id, step_names=["score"]
-    )
-    registered = accepted.sort("step_number")["artifact_id"].to_list()
-    rounds = {(1, 2), (2, 3), (3, 4)}
-    for streams in (
-        {"left": registered[:-1], "right": registered[1:]},
-        {"left": scores[:-1], "right": registered[1:]},
-    ):
-        assert store.pairs(store.run(_Pair, streams)) == rounds
+    result = store.run(_Pair, {"left": structures, "right": scores})
+    assert store.pairs(result) == _own(*items)
+    streams = {"parents": structures, "children": scores}
+    result = store.run(DeclareLineage, streams, params=zipped)
+    assert result.status == StepStatus.SUCCEEDED, result.error
+    result = store.run(_Pair, {"left": scores[:-1], "right": scores[1:]})
+    assert store.pairs(result) == {(item, item + 10) for item in items[:12]}
+
+    result = store.run(_Pair, {"left": structures, "right": scores[::-1]})
+    assert result.status == StepStatus.FAILED
+    assert "12 of 18 pairs are misplaced" in (result.error or "")
+
+
+def test_a_rerun_records_the_declared_parents_again(tmp_path: Path) -> None:
+    """The store already holds these declarations from the first run."""
+    zipped = {"pairing": GroupByStrategy.ZIP}
+    for count in (6, 6, 7):
+        with _open(tmp_path) as store:
+            raw = [structure(i) for i in range(1, count + 1)]
+            parents = store.derive(raw, multiply=100)
+            children = store.derive(raw, multiply=1000)
+            result = store.run(
+                DeclareLineage,
+                {"parents": parents, "children": children},
+                params=zipped,
+            )
+            declared = result.output("children")
+            order = [coordinate(item) // 1000 for item in store.members(declared)]
+            assert order != sorted(order)
+            streams = {"left": parents, "right": declared}
+            result = store.run(_Pair, streams)
+            assert result.status == StepStatus.FAILED
+            assert "group_by=GroupByStrategy.LINEAGE" in (result.error or "")
+            result = store.run(_Pair, streams, group_by=GroupByStrategy.LINEAGE)
+            assert result.status == StepStatus.SUCCEEDED, result.error
+            assert sorted(
+                metric.values["pair"]
+                for metric in store.members(result.output("metrics"))
+            ) == [[i * 100, i * 1000] for i in range(1, count + 1)]
 
 
 def test_composite_inputs_are_checked(store: _Store) -> None:

@@ -216,9 +216,10 @@ edges = store.provenance.load_direct_edges_df({artifact_id}, include_roles=True)
 
 This includes direct parents without an origin step, such as externally
 referenced artifacts. The same target content ID can occur in several
-executions. Pass `execution_ids` from authoritative run or attempt membership
-to restrict the result to those producers. An empty execution selection returns
-no edges. Use `load_edges_df` for a graph scoped by both endpoints' origin steps.
+executions, and each execution that recorded a relation has a row for it. Pass
+`execution_ids` from authoritative run or attempt membership to restrict the
+result to those producers. An empty execution selection returns no edges. Use
+`load_edges_df` for a graph scoped by both endpoints' origin steps.
 
 To load directly associated metrics as artifact objects:
 
