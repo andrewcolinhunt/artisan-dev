@@ -46,7 +46,7 @@ Pass the result of one step to the next explicitly. If a reader needs to know
 that a callback filled in a field before another function can use it, return
 the value and pass it as an argument when possible. Show decisions where
 their consequences matter. For example, input resolution can report empty
-inputs. The workflow that skips later work should show that decision.
+inputs. The workflow that skips the step should show that decision.
 
 When reviewing a refactor, start at an ordinary caller. Can you find the
 entry point, follow the normal behavior, and point to the code you would

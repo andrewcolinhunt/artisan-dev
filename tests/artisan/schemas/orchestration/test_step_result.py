@@ -285,3 +285,30 @@ def test_result_rejects_another_attempt_binding() -> None:
     changed = bound.model_copy(update={"step_run_id": "b" * 32})
     with pytest.raises(ValueError, match="does not match"):
         changed.output("data")
+
+
+def test_skipped_output_references_a_declared_role() -> None:
+    result = _result(
+        status=StepStatus.SKIPPED,
+        disposition=None,
+        total_count=0,
+        succeeded_count=0,
+        step_run_id="a" * 32,
+    )._bind_source(output_reference("a" * 32).source, declared_outputs={"data": "csv"})
+    reference = result.output("data")
+    assert (reference.role, reference.artifact_type) == ("data", "csv")
+    assert reference.source.step_run_id == "a" * 32
+    assert not result.output_roles
+    with pytest.raises(ValueError, match="Available roles: data"):
+        result.output("missing")
+
+
+def test_failed_output_stays_unavailable() -> None:
+    result = _result(
+        status=StepStatus.FAILED,
+        disposition=None,
+        error="unit failed",
+        step_run_id="a" * 32,
+    )._bind_source(output_reference("a" * 32).source, declared_outputs={"data": "csv"})
+    with pytest.raises(ValueError, match="not available"):
+        result.output("data")

@@ -228,7 +228,7 @@ def _seed_steps(root: Path, run_ids: list[str]) -> None:
             output_types_json="{}",
         )
         tracker.create_attempt(record)
-        tracker.skip_pending(record.step_run_id, reason="empty_inputs")
+        tracker.skip_pending(record.step_run_id)
 
 
 class TestOpList:

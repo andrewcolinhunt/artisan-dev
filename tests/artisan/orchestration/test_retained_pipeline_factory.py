@@ -86,7 +86,7 @@ def _append_skipped(
 ) -> StepStartRecord:
     copied = record.model_copy(update={"step_run_id": uuid4().hex})
     tracker.create_attempt(copied)
-    tracker.skip_pending(copied.step_run_id, reason="pipeline_stopped")
+    tracker.skip_pending(copied.step_run_id)
     return copied
 
 

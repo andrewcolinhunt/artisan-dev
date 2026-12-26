@@ -116,6 +116,7 @@ class _StepSummary(TypedDict):
     step_number: int
     name: str
     status: str
+    skip_reason: str | None
     total: int
     succeeded: int
     failed: int
@@ -127,6 +128,20 @@ class _PipelineSummary(TypedDict):
     total_steps: int
     steps: list[_StepSummary]
     overall_success: bool
+
+
+def _wirable_state(rows: pl.DataFrame, state: StepState) -> StepState:
+    """Return the attempt's state that lists the output roles steps can wire to.
+
+    Declared roles come from the pending state, because a step without usable
+    output clears them. Dynamic curator roles exist only on completion.
+    """
+    if dynamic_output_roles(state.compute_options_json):
+        return state
+    pending = rows.filter(
+        (pl.col("step_run_id") == state.step_run_id) & (pl.col("state_sequence") == 0)
+    ).row(0, named=True)
+    return decode_step_state(pending)
 
 
 def _close_run_log(session: RunLogSession) -> None:
@@ -712,18 +727,19 @@ class PipelineManager:
             return rows, states
 
     def _results(self) -> list[StepResult]:
-        _, states = self._snapshot()
+        rows, states = self._snapshot()
         return [
-            self._bound_result(state)
+            self._bound_result(rows, state)
             for state in states
             if state.status in TERMINAL_STEP_STATUSES
         ]
 
-    def _bound_result(self, state: StepState) -> StepResult:
+    def _bound_result(self, rows: pl.DataFrame, state: StepState) -> StepResult:
         return state.to_step_result()._bind_source(
             StepSource(
                 store=self._committer.store_identity, step_run_id=state.step_run_id
-            )
+            ),
+            declared_outputs=_wirable_state(rows, state).output_types,
         )
 
     def get_step(
@@ -758,7 +774,7 @@ class PipelineManager:
             msg = "pipeline_run_id must be a nonempty string"
             raise ValueError(msg)
         with self._committer._read_snapshot() as read:
-            _, attempts = read_step_history(read)
+            rows, attempts = read_step_history(read)
             states = select_current_steps(attempts, run_id)
         selected = next(
             (state for state in states if state.step_number == step_number), None
@@ -769,7 +785,7 @@ class PipelineManager:
         if selected.status not in TERMINAL_STEP_STATUSES:
             msg = f"Step {step_number} in run {run_id!r} is not ready; wait for its result"
             raise ValueError(msg)
-        return self._bound_result(selected)
+        return self._bound_result(rows, selected)
 
     def __repr__(self) -> str:
         return (
@@ -849,12 +865,7 @@ class PipelineManager:
         if selected is None:
             msg = f"No current step named {name!r} with step_number={step_number!r}"
             raise ValueError(msg)
-        if not dynamic_output_roles(selected.compute_options_json):
-            initial = rows.filter(
-                (pl.col("step_run_id") == selected.step_run_id)
-                & (pl.col("state_sequence") == 0)
-            ).row(0, named=True)
-            selected = decode_step_state(initial)
+        selected = _wirable_state(rows, selected)
         if role not in selected.output_roles:
             msg = f"Output role {role!r} not available for step {name!r}"
             raise ValueError(msg)
@@ -975,6 +986,7 @@ class PipelineManager:
                             "step_number": result.step_number,
                             "name": result.step_name,
                             "status": result.status.value,
+                            "skip_reason": result.metadata.get("skip_reason"),
                             "total": result.total_count,
                             "succeeded": result.succeeded_count,
                             "failed": result.failed_count,

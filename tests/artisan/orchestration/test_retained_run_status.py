@@ -124,7 +124,7 @@ def test_live_unknown_and_rollup_follow_authoritative_timestamps(
         tracker.current_state(running.step_run_id).cancellation_status
         == CancellationStatus.UNKNOWN
     )
-    tracker.skip_pending(pending.step_run_id, reason="empty_inputs")
+    tracker.skip_pending(pending.step_run_id)
     tracker.transition(
         running.step_run_id,
         StepStatus.RUNNING,

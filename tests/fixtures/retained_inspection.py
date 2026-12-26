@@ -150,7 +150,7 @@ def commit_inspection_attempt(
     if status == "pending":
         return step_run_id, None
     if status == "skipped":
-        tracker.skip_pending(step_run_id, reason="empty_inputs")
+        tracker.skip_pending(step_run_id)
         return step_run_id, None
     references = []
     for index in range(2 if status == "partial" else 1):

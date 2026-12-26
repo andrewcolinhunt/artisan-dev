@@ -374,7 +374,7 @@ The `group_by` field controls how inputs from different roles are matched
 | Strategy | Behavior | When to use |
 |----------|----------|-------------|
 | `LINEAGE` | Pairs a candidate with its nearest target ancestor along directed provenance edges | An artifact paired with a result derived from it |
-| `ZIP` or `None` | Aligns equal-length roles by position | Inputs in a known, consistent order |
+| `ZIP` or `None` | Aligns equal-length roles by position, and fails if recorded ancestry shows a wrong pair | Inputs in a known, consistent order |
 | `CROSS_PRODUCT` | Every combination of inputs across roles | When every input should be combined with every other |
 | `NAME` | Pairs inputs whose `original_name` stems match exactly | Independently-ingested streams that share a filename convention but no ancestry |
 
@@ -383,6 +383,17 @@ Pairing happens between the resolve and batch phases in the orchestrator. The
 When your operation also declares [shared input roles](../how-to-guides/writing-creator-operations.md#share-one-selected-input-across-batches)
 (`shared_input_roles`), iterate the paired roles explicitly and read the shared
 artifact separately.
+
+`ZIP` keeps the order it is given unless recorded ancestry contradicts it. The
+step fails when an item is separated from a closer relative: another item in its
+partner's stream shares every ancestor that the partner shares, and at least one
+more. This finds streams that a curator such as `Filter` or `Merge` reordered, and
+streams that lost different items. Ties and unrelated streams keep the given
+order, and so do inputs passed as registered artifact IDs. The check cannot find
+a wrong pair when the right partners of both items are missing, for example after
+two filters drop neighboring items. It covers the inputs of a pipeline step, not
+pairing between calls inside a composite or in a direct call. See
+[Fix misplaced pairs](../how-to-guides/building-a-pipeline.md#fix-misplaced-pairs).
 
 When two non-shared roles are supplied, `LINEAGE` requires both roles to be
 backed by accepted upstream outputs. Artisan derives ancestor-descendant
@@ -393,14 +404,14 @@ supplied (for example, when an optional second role is omitted), `LINEAGE`
 passes that role through without ancestry pairing. Supplying more than two
 non-shared roles raises `ValueError`. For `root → transformed → metric`, if
 `root` and `transformed` are both targets, `transformed` is the nearer match.
-An unmatched candidate is dropped with a warning. Equally near targets raise an
-ambiguity error.
+An unmatched candidate is dropped with a warning, and the step fails if no
+candidate matches. Equally near targets raise an ambiguity error.
 
 When multiple non-shared roles are supplied, `NAME` strips all extensions before
 matching (`sample_001.csv` and `sample_001.json` both reduce to `sample_001`),
 pairs stems shared by all roles in sorted order, and raises `ValueError` on
-duplicate stems within a role. When only one non-shared role is supplied, `NAME`
-passes that role through unchanged.
+duplicate stems within a role or when the roles share no stem. When only one
+non-shared role is supplied, `NAME` passes that role through unchanged.
 
 ### Behavioral flags
 

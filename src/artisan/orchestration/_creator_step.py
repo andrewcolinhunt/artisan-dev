@@ -116,9 +116,7 @@ class CreatorStep:
             self.check_cancelled()
             source = self.source
             if isinstance(source, CapturedStepRequest):
-                skipped = run.wait_to_start(self, source.inputs)
-                if skipped is not None:
-                    return skipped
+                run.wait_to_start(self, source.inputs)
                 roles = resolve_creator_inputs(
                     source.inputs,
                     record=self.record,
@@ -128,7 +126,7 @@ class CreatorStep:
                     input_specs=source.definition.inputs,
                 )
                 if roles and not any(roles.values()):
-                    return run.stop_for_empty_inputs(self)
+                    return run.skip_empty_inputs(self)
                 run.check_cancellation(self)
                 assert plan is not None
                 prepared = prepare_step_inputs(

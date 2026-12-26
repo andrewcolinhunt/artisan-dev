@@ -303,7 +303,7 @@ The strategy for pairing input [roles](#glossary-role) before dispatch, set via
 `group_by` on an [OperationDefinition](#glossary-operation-definition) or
 [CompositeDefinition](#glossary-composite): `ZIP`, `LINEAGE`, `CROSS_PRODUCT`,
 or `NAME`. See [Pairing strategies](../concepts/operations-model.md#pairing-strategies)
-for matching rules, unmatched inputs, and ambiguity handling.
+for matching rules, unmatched or misplaced inputs, and ambiguity handling.
 
 ---
 

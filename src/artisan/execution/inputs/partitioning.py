@@ -17,8 +17,9 @@ def partition_local_inputs[T](
     """Yield child lifecycle partitions in declared pairing and input order.
 
     No supplied streams means one generative invocation. Supplied all-empty
-    streams mean no invocation. Independent whole-stream inputs remain complete,
-    including any explicitly empty role. Command splitting is a separate policy.
+    streams, or one empty stream among paired ones, mean no invocation.
+    Independent whole-stream inputs remain complete, including any explicitly
+    empty role. Command splitting is a separate policy.
     """
     paired, shared = split_shared_inputs(inputs, policy.shared_input_roles)
     if shared:
@@ -38,6 +39,8 @@ def partition_local_inputs[T](
         return
     if policy.independent_input_streams:
         yield {role: tuple(values) for role, values in inputs.items()}
+        return
+    if not all(inputs.values()):
         return
     roles = tuple(inputs)
     streams = tuple(inputs.values())

@@ -490,13 +490,9 @@ def test_root_pairing_retains_input_positions(
         assert [item.source_input_index for item in result.lineage["left"]] == (
             [0, 0, 1, 1] if cross else [0, 1]
         )
-        if cross:
-            assert executor.run(
-                SelectedPair, inputs={"left": [structure(1)], "right": []}
-            ).artifacts == {"left": [], "right": []}
-        else:
-            with pytest.raises(ValueError, match="equal lengths"):
-                executor.run(SelectedPair, inputs={"left": [structure(1)], "right": []})
+        assert executor.run(
+            SelectedPair, inputs={"left": [structure(1)], "right": []}
+        ).artifacts == {"left": [], "right": []}
 
 
 def test_aliases_share_context_but_hidden_metrics_are_discarded(

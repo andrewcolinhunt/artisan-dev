@@ -189,7 +189,7 @@ def test_lineage_bidirectional_ancestry_raises(reverse_order: bool) -> None:
         )
 
 
-def test_lineage_self_match_and_disjoint_preserve_behavior() -> None:
+def test_lineage_pairs_an_item_with_itself_and_refuses_disjoint_streams() -> None:
     a0 = _accepted("a", "items", 0, value=1)
     b0 = _accepted("b", "items", 0, value=2)
     p_a0, p_b0 = a0.accepted_producer(), b0.accepted_producer()
@@ -203,12 +203,15 @@ def test_lineage_self_match_and_disjoint_preserve_behavior() -> None:
     )
     assert self_units == [{"left": (a0,), "right": (a0,)}]
 
-    disjoint_units = list(
-        partition_occurrence_inputs(
-            {"left": (a0,), "right": (b0,)}, policy, lineage=snapshot
+    with pytest.raises(
+        ValueError,
+        match="LINEAGE found no pairs between the 1 'left' and 1 'right' inputs",
+    ):
+        list(
+            partition_occurrence_inputs(
+                {"left": (a0,), "right": (b0,)}, policy, lineage=snapshot
+            )
         )
-    )
-    assert disjoint_units == []
 
 
 def test_lineage_empty_roles_yield_zero_partitions() -> None:
