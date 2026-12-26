@@ -189,6 +189,34 @@ class TestDeclareLineageNAME:
                 artifact_store=store,
             )
 
+    def test_should_raise_when_no_name_matches(self):
+        """Names that never match raise instead of declaring nothing."""
+        names = {_id("a"): "a.json", _id("x"): "x.json"}
+        op = _make_op(GroupByStrategy.NAME)
+        with pytest.raises(ValueError, match="NAME found no pairs"):
+            op.execute_curator(
+                inputs={"parents": _df([_id("a")]), "children": _df([_id("x")])},
+                step_number=0,
+                artifact_store=_make_store(
+                    types=dict.fromkeys(names, "csv"), original_names=names
+                ),
+            )
+
+
+@pytest.mark.parametrize(
+    "pairing",
+    [GroupByStrategy.ZIP, GroupByStrategy.NAME, GroupByStrategy.CROSS_PRODUCT],
+)
+def test_empty_parents_declare_nothing_and_keep_the_children(pairing):
+    children = [_id("x"), _id("y")]
+    result = _make_op(pairing).execute_curator(
+        inputs={"parents": _df([]), "children": _df(children)},
+        step_number=0,
+        artifact_store=_make_store(types=dict.fromkeys(children, "csv")),
+    )
+    assert result.lineage_edges is None
+    assert result.passthrough["children"] == children
+
 
 class TestDeclareLineageCrossProduct:
     """Cartesian-product pairing tests."""

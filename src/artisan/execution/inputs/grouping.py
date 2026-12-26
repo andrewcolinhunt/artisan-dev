@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable, Mapping
 from itertools import product
 from typing import TYPE_CHECKING
 
@@ -47,13 +48,42 @@ def validate_stem_match_uniqueness(
         raise ValueError(msg)
 
 
+def names_in_every_role(names: Mapping[str, Iterable[str]]) -> list[str]:
+    """Return the names that NAME grouping can pair, in sorted order.
+
+    Args:
+        names: Extension-stripped names of nonempty input streams by role.
+
+    Raises:
+        ValueError: If no name appears in every role.
+    """
+    common = sorted(set.intersection(*(set(values) for values in names.values())))
+    if not common:
+        roles = "; ".join(
+            f"{role} has {_name_sample(values)}" for role, values in names.items()
+        )
+        msg = (
+            f"NAME found no pairs, because no file name stem appears in every input "
+            f"role: {roles}. Rename the items or use another pairing strategy."
+        )
+        raise ValueError(msg)
+    return common
+
+
+def _name_sample(names: Iterable[str]) -> str:
+    found = sorted(names)
+    more = f" and {len(found) - 3} more" if len(found) > 3 else ""
+    return ", ".join(found[:3]) + more if found else "no named items"
+
+
 def _match_zip(inputs: dict[str, list[str]]) -> list[dict[str, str]]:
     """Positional matching: 1st with 1st, 2nd with 2nd, etc.
 
-    All input lists must have the same length.
+    All input lists must have the same length, unless one is empty and leaves
+    nothing to match.
     """
     roles = list(inputs.keys())
-    if not roles:
+    if not roles or not all(inputs.values()):
         return []
 
     first_role = roles[0]
@@ -98,7 +128,7 @@ def _match_by_name(
     Stems are computed via :func:`strip_extensions` (greedy ``strip_all=True``).
     Each role must have unique stems among artifacts with a non-null
     ``original_name``; duplicates raise ``ValueError``. For every stem present
-    in all roles, emits a matched set.
+    in all roles, emits a matched set. Raises ``ValueError`` if there is none.
 
     Artifacts without an ``original_name`` are silently skipped.
     """
@@ -110,10 +140,9 @@ def _match_by_name(
         return []
 
     stems_by_role = _build_stems_by_role(inputs, artifact_store)
-    role_stem_sets = [set(stems) for stems in stems_by_role.values()]
-    common_stems = set.intersection(*role_stem_sets)
+    common_stems = names_in_every_role(stems_by_role)
 
-    missing = set.union(*role_stem_sets) - common_stems
+    missing = set().union(*stems_by_role.values()) - set(common_stems)
     if missing:
         logger.warning(
             "NAME matching: %d stem(s) present in some roles but not all; "
@@ -123,8 +152,7 @@ def _match_by_name(
         )
 
     return [
-        {role: stems_by_role[role][stem] for role in inputs}
-        for stem in sorted(common_stems)
+        {role: stems_by_role[role][stem] for role in inputs} for stem in common_stems
     ]
 
 

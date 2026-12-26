@@ -237,6 +237,30 @@ def test_name_pairing_uses_actual_names_and_rejects_ambiguous_stems(
         )
 
 
+def test_name_pairing_fails_when_no_name_is_in_every_role(
+    reader: RetainedReader,
+) -> None:
+    recipe = _recipe(
+        "left", "right", policy=InvocationPolicy(group_by=GroupByStrategy.NAME)
+    )
+    left = [_csv(value, f"left_{value}.csv") for value in range(5)]
+    with pytest.raises(ValueError, match="NAME found no pairs") as raised:
+        prepare_step_inputs(
+            recipe,
+            {"left": left, "right": [_csv(9, "other.csv")]},
+            step_run_id="a" * 32,
+            reader=reader,
+        )
+    assert "left has left_0, left_1, left_2 and 2 more" in str(raised.value)
+    assert "right has other" in str(raised.value)
+    assert (
+        prepare_step_inputs(
+            recipe, {"left": left, "right": []}, step_run_id="b" * 32, reader=reader
+        )
+        == ()
+    )
+
+
 def test_unscoped_associations_and_ambiguous_references_fail(
     reader: RetainedReader,
 ) -> None:
