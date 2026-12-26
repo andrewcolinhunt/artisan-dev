@@ -432,3 +432,36 @@ def test_trace_ancestors_and_descendants_df_semantics_and_single_scan(
         ]
     )
     assert edge_scans == 1
+
+
+def test_execution_edges_separate_the_producers_of_equal_content(
+    backend_committer: RetainedCommitter,
+) -> None:
+    first, second = (
+        CSVArtifact.draft(f"x\n{i}\n".encode(), f"data-{i}.csv", 0).finalize()
+        for i in range(2)
+    )
+    shared = MetricArtifact.draft({"score": 1}, "score.json", 1).finalize()
+    for number, item, parents in (
+        (0, first, []),
+        (1, second, []),
+        (2, shared, [first]),
+        (3, shared, [second]),
+    ):
+        commit_inspection_attempt(
+            backend_committer.delta_root,
+            committer=backend_committer,
+            number=number,
+            inputs={"data": parents} if parents else {},
+            outputs={"output": [item]},
+        )
+    store = _store(backend_committer)
+    scored = store.load_execution_edges_df().join(
+        store.load_accepted_executions_df(), on="execution_run_id"
+    )
+    assert scored.select(
+        "step_number", "source_artifact_id", "target_artifact_id"
+    ).sort("step_number").rows() == [
+        (2, first.artifact_id, shared.artifact_id),
+        (3, second.artifact_id, shared.artifact_id),
+    ]

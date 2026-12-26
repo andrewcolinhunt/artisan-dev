@@ -31,6 +31,7 @@ from artisan.storage.core.curator_membership import ACCEPTED_STEP_VIEW
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 from artisan.storage.core.retained_reader import RetainedReader
+from artisan.storage.io.curator_plan import read_curator_plan
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import create_retained_store
 
@@ -265,13 +266,60 @@ def test_frozen_membership_reads_scientific_reuse_exports(
     ) == {
         7: {artifact.artifact_id},
     }
+    assert _store(view).provenance.load_accepted_executions_df().rows() == [
+        (7, None, receipts[0].delivery.delivery_id)
+    ]
+
+
+def test_accepted_executions_follow_merged_content_to_its_producer(
+    committer: RetainedCommitter,
+    tmp_path: Path,
+) -> None:
+    results, admitted, receipts = prepare_scientific(
+        committer, retained_case(tmp_path, kind="alias")
+    )
+    committer.accept(receipts[0])
+    results.publish_step_result(admitted.step_run_id)
+    original = RetainedReader(committer).read(receipts[0]).output("data")
+    curators, admission, reference = admit_curator(
+        committer, Merge(), {"source": original}, step_run_id="b" * 32
+    )
+    staged, terminal = stage_curator(curators, admission, Merge())
+    assert staged.success, staged.error
+    assert staged.execution_run_id is not None
+    curators.finish(reference, staged.execution_run_id, terminal)
+    plan = read_curator_plan(committer.delta_root, "b" * 32, committer.fs)
+    assert plan is not None
+    merged = CuratorReader(committer).read_result("b" * 32, plan.plan_digest)
+
+    _, reading, _ = admit_curator(
+        committer,
+        Merge(),
+        {"direct": original, "merged": merged.output("merged")},
+        step_run_id="c" * 32,
+        step_number=9,
+    )
+    view = CuratorView(committer, reading.view)
+    view.bind_admission(reading)
+    produced = receipts[0].delivery.delivery_id
+    both = sorted([produced, staged.execution_run_id])
+    expected = [
+        (7, None, produced),
+        *((8, None, item) for item in both),
+        (None, "direct", produced),
+        *((None, "merged", item) for item in both),
+    ]
+    provenance = _store(view).provenance
+    assert provenance.load_accepted_executions_df().rows() == expected
+    _produce(committer, "d", "synthetic-pipeline", 10)
+    assert provenance.load_accepted_executions_df().rows() == expected
 
 
 def test_frozen_membership_reads_curator_reuse_without_hydration(
     committer: RetainedCommitter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    artifact_id, _, _ = _produce(committer, "a", "synthetic-pipeline", 1)
+    artifact_id, execution_id, _ = _produce(committer, "a", "synthetic-pipeline", 1)
     results, _, reference = admit_curator(
         committer,
         DynamicCurator(),
@@ -304,4 +352,8 @@ def test_frozen_membership_reads_curator_reuse_without_hydration(
     ).rows() == [
         (1, "observed_dynamic", "found", "csv", artifact_id, 1),
         (2, "observed_dynamic", "found", "csv", artifact_id, 1),
+    ]
+    assert _store(view).provenance.load_accepted_executions_df().rows() == [
+        (1, None, execution_id),
+        (2, None, execution_id),
     ]

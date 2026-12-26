@@ -494,6 +494,16 @@ def _measured(
     *,
     replay_of: str | None = None,
 ) -> AcceptedArtifact:
+    return _measurement(committer, step, field, replay_of=replay_of)[0]
+
+
+def _measurement(
+    committer: RetainedCommitter,
+    step: str,
+    field: str,
+    *,
+    replay_of: str | None = None,
+) -> tuple[AcceptedArtifact, AcceptedArtifact]:
     graph = OccurrenceGraph(boundary_invocation=f"input-{step}")
     data = boundary_artifact()
     slot = graph.add_input("data", data)
@@ -511,7 +521,8 @@ def _measured(
         committer, case, step_run_id=step * 32, replay_of=replay_of
     )
     committer.accept(receipt)
-    return RetainedReader(committer).read(receipt).output("data")[0]
+    result = RetainedReader(committer).read(receipt)
+    return result.output("data")[0], result.output("metric")[0]
 
 
 class _ConfigurationCurator(OperationDefinition):
@@ -685,15 +696,7 @@ def test_curator_source_sets_do_not_invent_global_query_derivation(
         _measured(committer, "a", "score_a"),
         _measured(committer, "b", "score_b"),
     )
-    operation = (
-        Merge()
-        if operation_name == "merge"
-        else Filter(
-            params=Filter.Params(
-                criteria=[Criterion(metric="score_b", operator="gt", value=0)]
-            )
-        )
-    )
+    operation = Merge() if operation_name == "merge" else Filter()
     inputs = (
         {"first": (first,), "second": (second,)}
         if operation_name == "merge"
@@ -887,14 +890,17 @@ def test_curator_empty_optional_output_has_complete_result_authority(
 ) -> None:
     fs, storage, root = raw_backend_fs
     committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
-    first = _measured(committer, "a", "score")
+    first, metric = _measurement(committer, "a", "score")
     operation = Filter(
         params=Filter.Params(
             criteria=[Criterion(metric="score", operator="gt", value=100)]
         )
     )
     coordinator, admission, reference = admit_curator(
-        committer, operation, {"passthrough": (first,)}, step_run_id="b" * 32
+        committer,
+        operation,
+        {"passthrough": (first,), "metrics": (metric,)},
+        step_run_id="b" * 32,
     )
     staged, terminal = stage_curator(coordinator, admission, operation)
     assert staged.execution_run_id is not None

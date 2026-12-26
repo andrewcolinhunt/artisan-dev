@@ -13,6 +13,7 @@ import polars as pl
 from fsspec import AbstractFileSystem
 
 from artisan.schemas.enums import TablePath
+from artisan.storage.core.curator_view import CuratorView
 from artisan.storage.core.store_read_scope import (
     active_query_view,
     bind_store_reads,
@@ -447,6 +448,29 @@ class ProvenanceStore:
         return df
 
     @with_read_scope
+    def load_accepted_executions_df(self) -> pl.DataFrame:
+        """Name the executions behind this run's accepted steps and curator inputs.
+
+        Equal content from several executions is one artifact that carries the
+        parents every one of them recorded. These IDs tell the executions that
+        a run chose from the others. A step or input that passes existing
+        content along also names the executions that first produced it.
+
+        Returns:
+            DataFrame with columns ``[step_number, input_role,
+            execution_run_id]``. Rows for an accepted step of the admitted
+            curator's owning run have a null ``input_role``. Rows for one of
+            that curator's own inputs have a null ``step_number``; inputs given
+            as bare artifact IDs have none. Ordinary stores select the latest
+            run and have no input rows.
+        """
+        view = self._view
+        if not isinstance(view, CuratorView):
+            msg = "Accepted executions require an active query of a live store"
+            raise RuntimeError(msg)
+        return view.accepted_executions_df()
+
+    @with_read_scope
     def load_step_name_map(self, pipeline_run_id: str | None = None) -> dict[int, str]:
         """Load a mapping of step number to human-readable step name.
 
@@ -464,6 +488,21 @@ class ProvenanceStore:
             msg = "Step-name reads require an active query scope"
             raise RuntimeError(msg)
         return view.step_names(pipeline_run_id)
+
+    @with_read_scope
+    def load_execution_edges_df(self) -> pl.DataFrame:
+        """Load every visible parent link with the execution that recorded it.
+
+        Returns:
+            DataFrame with columns ``[execution_run_id, source_artifact_id,
+            target_artifact_id]``, in no particular order.
+        """
+        return (
+            self._scan(TablePath.ARTIFACT_EDGES)
+            .select("execution_run_id", "source_artifact_id", "target_artifact_id")
+            .unique()
+            .collect()
+        )
 
     @with_read_scope
     def load_edges_df(

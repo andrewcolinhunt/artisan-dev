@@ -21,6 +21,7 @@ from artisan.storage.core.committed_scan import _visibility_expression
 from artisan.storage.core.curator_membership import (
     ACCEPTED_MEMBERSHIP_SCHEMA,
     ACCEPTED_STEP_VIEW,
+    accepted_executions,
     accepted_step_frame,
     current_states,
     owning_pipeline_run,
@@ -191,6 +192,16 @@ class CuratorView:
             .sort("step_number", "role", "artifact_id")
         )
 
+    def accepted_executions_df(self) -> pl.DataFrame:
+        """Name the executions behind the owning run's steps and this curator's inputs."""
+        self._observe(ACCEPTED_STEP_VIEW)
+        self._bind_owning_run()
+        return accepted_executions(self)
+
+    def _bind_owning_run(self) -> None:
+        if self._admission is not None and self._pipeline_run_id is None:
+            self._pipeline_run_id = owning_pipeline_run(self, self._admission)
+
     def exclude_cache(self, reason: CuratorCacheExclusion) -> None:
         """Record an unsupported authored dependency without preventing execution."""
         if self._read_recorder is not None:
@@ -235,8 +246,7 @@ class CuratorView:
         table_path = table.value if isinstance(table, TablePath) else table
         self._observe(table_path)
         if table_path == ACCEPTED_STEP_VIEW:
-            if self._admission is not None and self._pipeline_run_id is None:
-                self._pipeline_run_id = owning_pipeline_run(self, self._admission)
+            self._bind_owning_run()
             return accepted_step_frame(self).lazy()
         if table_path == TablePath.LOGICAL_COMMITS.value:
             return self.controls.lazy()

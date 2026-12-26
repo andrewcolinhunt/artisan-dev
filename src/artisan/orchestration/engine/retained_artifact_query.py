@@ -184,9 +184,10 @@ def _step_exports(
         yield item
 
 
-def _step_role_exports(
-    snapshot: RetainedReadSnapshot, state: StepState, *, role: str | None = None
-) -> Iterator[tuple[str, ProjectedOccurrence]]:
+def _accepted_source(
+    snapshot: RetainedReadSnapshot, state: StepState
+) -> StepResultPlan | CuratorCommitPlan:
+    """Resolve the original plan behind a step's result, following reuse."""
     plan = snapshot.completed_control_plan(f"step_result:{state.step_run_id}")
     if not isinstance(plan, (StepResultPlan, CuratorCommitPlan, CuratorReusePlan)):
         msg = "Current step has no matching terminal selection plan"
@@ -195,17 +196,26 @@ def _step_role_exports(
     if terminal != state.to_step_result():
         msg = "Current step differs from its exact terminal selection"
         raise StoreIntegrityError(msg)
-    if isinstance(plan, StepResultPlan):
-        source = plan
-        if isinstance(plan.selection, WholeStepReuse):
-            selected_source = snapshot.completed_control_plan(
-                f"step_result:{plan.selection.source_step_run_id}"
-            )
-            if not isinstance(selected_source, StepResultPlan):
-                msg = "Whole-step selection has no scientific source"
-                raise StoreIntegrityError(msg)
-            source = selected_source
-            read_terminal_metadata(snapshot, source)
+    if not isinstance(plan, StepResultPlan):
+        curator, _ = read_curator_source_metadata(snapshot, plan, terminal)
+        return curator
+    if not isinstance(plan.selection, WholeStepReuse):
+        return plan
+    source = snapshot.completed_control_plan(
+        f"step_result:{plan.selection.source_step_run_id}"
+    )
+    if not isinstance(source, StepResultPlan):
+        msg = "Whole-step selection has no scientific source"
+        raise StoreIntegrityError(msg)
+    read_terminal_metadata(snapshot, source)
+    return source
+
+
+def _step_role_exports(
+    snapshot: RetainedReadSnapshot, state: StepState, *, role: str | None = None
+) -> Iterator[tuple[str, ProjectedOccurrence]]:
+    source = _accepted_source(snapshot, state)
+    if isinstance(source, StepResultPlan):
         for receipt in source.selected_receipts:
             projection = snapshot.projection_metadata(receipt)
             occurrences = {item.address: item for item in projection.occurrences}
@@ -216,12 +226,11 @@ def _step_role_exports(
                         for address in group.occurrences
                     )
         return
-    curator, _ = read_curator_source_metadata(snapshot, plan, terminal)
     occurrences = {
         item.occurrence.address: item.occurrence
-        for item in curator.projection.occurrences
+        for item in source.projection.occurrences
     }
-    for group in curator.projection.outputs:
+    for group in source.projection.outputs:
         if role is None or group.role == role:
             yield from (
                 (group.role, occurrences[address]) for address in group.occurrences
