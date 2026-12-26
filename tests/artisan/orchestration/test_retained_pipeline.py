@@ -329,7 +329,9 @@ def test_complete_recipe_rejects_credentials_before_publication() -> None:
             "subcommand": "https://example.invalid/api?token=synthetic-private-token"
         },
     )
-    with pytest.raises(ValueError, match="Scientific recipe overlaps"):
+    with pytest.raises(
+        ValueError, match="Tool field `subcommand` of `wait_tool` contains a URL"
+    ):
         submission.compile()
 
 
@@ -361,7 +363,9 @@ def test_nested_quoted_parameter_credentials_are_rejected() -> None:
             ctx.output("structure", prediction.output("structure"))
             ctx.output("metrics", metric.output("metrics"))
 
-    with pytest.raises(ValueError, match="recipe parameters contain private"):
+    with pytest.raises(
+        ValueError, match="Parameter `api_key` of `pipeline_private_child` has a name"
+    ):
         freeze_submission(SecretComposite).compile()
 
 

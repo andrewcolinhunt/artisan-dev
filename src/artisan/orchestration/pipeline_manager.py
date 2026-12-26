@@ -52,6 +52,10 @@ from artisan.orchestration.engine.pipeline_submission import (
 )
 from artisan.orchestration.engine.retained_run_status import list_retained_runs
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
+from artisan.orchestration.engine.stored_settings import (
+    parameter_settings,
+    refuse_credentials,
+)
 from artisan.orchestration.runners.assignment import AssignmentRunner
 from artisan.orchestration.runners.curator import CuratorRunner
 from artisan.orchestration.runners.local import LocalRunner
@@ -100,7 +104,7 @@ from artisan.utils.application_modules import (
     resolve_application_modules,
 )
 from artisan.utils.command_supervisor import CommandOwnershipError
-from artisan.utils.configuration_secrets import safe_text
+from artisan.utils.configuration_secrets import safe_text, sensitive_environment
 from artisan.utils.logging import RunLogSession, bind_run_log, configure_default_logging
 from artisan.utils.path import uri_join, uri_parent
 
@@ -282,7 +286,11 @@ class PipelineManager:
                 failure_policy=failure_policy or self.failure_policy,
             )
             request.recorder._learn_json(self._dispatch.storage)
-            request.recorder.add_sensitive_data(dict(self._dispatch.runtime_env))
+            request.recorder.add_sensitive_data(
+                sensitive_environment(
+                    self._dispatch.runtime_env, self._dispatch.public_runtime_env
+                )
+            )
             validate_pipeline_input_contract(
                 request.inputs,
                 request.definition.inputs,
@@ -1156,11 +1164,10 @@ def _start_record(
     recorder._learn_json(diagnostics)
     recorder._learn_json(request.resources)
     recorder._learn_json(request.batch_strategy)
-    if not request.is_curator and recorder.sanitize_json(
-        json.loads(request.params_json)
-    ) != json.loads(request.params_json):
-        msg = "Scientific parameters overlap private submission configuration"
-        raise ValueError(msg)
+    if not request.is_curator:
+        refuse_credentials(
+            [parameter_settings(definition.name, request.params_json)], recorder
+        )
     return StepStartRecord(
         step_run_id=uuid4().hex,
         step_number=step_number,

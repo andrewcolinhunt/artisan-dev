@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -40,6 +39,11 @@ from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.orchestration.engine.pipeline_inputs import (
     FrozenPipelineInputs,
     complete_pipeline_inputs,
+)
+from artisan.orchestration.engine.stored_settings import (
+    parameter_settings,
+    recipe_settings,
+    refuse_credentials,
 )
 from artisan.schemas.enums import CachePolicy, FailurePolicy, GroupByStrategy
 from artisan.schemas.execution.batch_strategy import BatchStrategy
@@ -97,21 +101,11 @@ class CapturedStepRequest:
         )
         plan = bind_called_operations(plan, self.called_operations)
         pending = [plan]
-        compiled = []
         while pending:
             current = pending.pop()
-            compiled.append(current)
             configuration_recorder(current.instantiate(), recorder=self.recorder)
             pending.extend(call.plan for call in current.calls)
-        for current in compiled:
-            params = json.loads(current.recipe.params_json)
-            if self.recorder.sanitize_json(params) != params:
-                msg = "Scientific recipe parameters contain private configuration"
-                raise ValueError(msg)
-        recipe = plan.recipe.model_dump(mode="json")
-        if self.recorder.sanitize_json(recipe) != recipe:
-            msg = "Scientific recipe overlaps private submission configuration"
-            raise ValueError(msg)
+        refuse_credentials(recipe_settings(plan.recipe), self.recorder)
         return plan
 
 
@@ -172,11 +166,8 @@ def freeze_submission(
     ):
         msg = "Curator inputs are whole streams; scientific batching is not supported"
         raise ValueError(msg)
-    if not is_curator and recorder.sanitize_json(json.loads(params_json)) != json.loads(
-        params_json
-    ):
-        msg = "Scientific parameters cannot contain credentials; use runtime injections"
-        raise ValueError(msg)
+    if not is_curator:
+        refuse_credentials([parameter_settings(definition.name, params_json)], recorder)
     return CapturedStepRequest(
         definition=definition,
         inputs=complete_pipeline_inputs(

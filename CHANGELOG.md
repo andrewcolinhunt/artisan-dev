@@ -70,6 +70,11 @@ User-facing changes are recorded here using
   no longer reinstalls dependencies. Call `prepare` again after upgrading, also for
   Apptainer images. Existing results stay reusable, because software identities are
   unchanged. A provider that builds paths from `target.prefix` must call `native_executable` instead.
+- Runner providers can list variables that say where a unit runs, such as a job ID, in
+  `public_runtime_env` on a dispatch or in `launch_inert_calls`. Their values stay
+  readable in errors, logs, and command records. Every other `runtime_env` value is still
+  redacted, and a name that looks like a credential raises. An implementation of
+  `PreparedAssignmentSoftware.create_adapter` must accept `public_runtime_env`.
 - When several current steps share a name, pipeline wiring, named artifact
   inspection, failure logs and metric requests select the highest step number
   in the run. A pending or failed attempt at that position still takes
@@ -164,6 +169,14 @@ User-facing changes are recorded here using
 
 ### Fixed
 
+- An environment variable such as `TOKENIZERS_PARALLELISM=false` or `MAX_TOKENS=8` no
+  longer makes creator steps fail or removes text from logs. A variable is treated as a
+  credential when its name looks like one and its value has at least eight characters and
+  is not a number or a flag word. Parameters named `tokenizer` or `secretion_signal`
+  are accepted.
+- When a step is refused because a setting contains a credential, the error names the
+  setting and any matching environment variable without showing the value. See
+  [supplying credentials](docs/how-to-guides/debugging-executions.md#supply-credentials-safely).
 - Runner providers that use `launch_inert_calls` can read the log, tool output, and
   command records of a failed creator unit from its handle's
   `delivery_diagnostics()`. Use `matching_failure_diagnostics` to pass them on in a
