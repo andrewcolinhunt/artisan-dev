@@ -389,9 +389,10 @@ Rows with `execution` scope also include the execution ID and any error code,
 recovery hint, and log location. Use the execution ID to [inspect command
 evidence or replay the execution](debugging-executions.md).
 
-With `pipeline_run_id`, the report covers the current attempt of each step, so a
-failure disappears after a later attempt succeeds. Without it, the report is a
-history of every attempt in every run in the store.
+With `pipeline_run_id`, the report covers the current attempt of each step number.
+A step that you submit again after `resume()` gets a new number, so the original
+failure stays in the report. Without a run ID, the report is a history of every
+attempt in every run in the store.
 
 For phase-level timing:
 

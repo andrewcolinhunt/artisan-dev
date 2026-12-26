@@ -306,7 +306,8 @@ def inspect_failures(
     Args:
         delta_root: Path to Delta Lake root.
         pipeline_run_id: Exact run to inspect. Only the current attempt of each
-            step counts, so a step that later succeeded has no rows. Reused
+            step number counts. A step submitted again after ``resume()`` gets
+            a new number, so the failed step keeps its rows. Reused
             executions appear at their current logical positions while
             retaining source execution/log identity. None reports the failures
             of every attempt in every run at their origin steps, including
