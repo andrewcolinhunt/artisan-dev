@@ -337,7 +337,10 @@ class FailureIdentity(Projection):
 
 
 class FailureRow(FailureIdentity):
-    """Failure identity plus its complete selected diagnostics."""
+    """Failure identity plus its diagnostics.
+
+    A long ``error`` of a unit or step row is cut short and says so at its end.
+    """
 
     suggestions: list[str] | None
     error: str | None

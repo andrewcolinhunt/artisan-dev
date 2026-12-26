@@ -213,6 +213,8 @@ Use selectors to avoid transporting unrelated or oversized values:
 - Use `detail="identity"` for operation lists or a diagnosis's `failures` view
   when descriptions or error text are too large. This selection explicitly
   omits detailed fields; it does not shorten their values.
+- In a diagnosis's `failures` view, a long `error` of a `unit` or `step` row is cut
+  short and says so at its end. Use `artisan failures --json` for the full text.
 - Use capabilities `view="sources"`, `"errors"`, or `"name_collisions"` to
   inspect one discovery collection at a time.
 

@@ -135,7 +135,8 @@ successful result; reading a failed run successfully remains a successful read.
 
 Failure rows have a `scope`. `unit` rows (units without an execution record,
 listed in `units`) and `step` rows have no `execution_run_id` or log, so read
-their `error` instead of requesting execution diagnostics.
+their `error` instead of requesting execution diagnostics. The MCP `failures` view
+cuts a long one short and says so; `artisan failures --json` returns it in full.
 
 Persisted failure does not prove workload closure. A failed step can have only
 `unit` or `step` rows and unknown cancellation. A `FAILED` step under

@@ -320,6 +320,8 @@ def inspect_failures(
         DataFrame with columns: step, operation, scope, execution_run_id,
         timestamp_start, code, recovery_hint, field, suggestions, units, error,
         log. ``error`` is the full stored text and is never empty.
+        ``operation`` is the step name when the step failed before an operation
+        was recorded.
         ``timestamp_start`` is when the execution started, or the step attempt
         for unit and step rows; it is null when it was not recorded. ``log`` is
         the relative fragment ``YYYYMMDD/YYYYMMDDTHHMMSSffffffZ_executionID.log``;
