@@ -49,7 +49,7 @@ _AUTHENTICATION = re.compile(
 
 _ORDINARY_WORD = re.compile(
     r"[Tt]okeniz|TOKENIZ"
-    r"|[Ss]ecret(?:ed|ions?|ory|omes?|ary)(?![a-z0-9])"
+    r"|(?:secret|Secret)(?:ed|ions?|ory|omes?|ary)(?![a-z0-9])"
     r"|SECRET(?:ED|IONS?|ORY|OMES?|ARY)(?![A-Z0-9])"
 )
 _FLAG_OR_NUMBER = re.compile(

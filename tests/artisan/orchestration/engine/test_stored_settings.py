@@ -132,9 +132,11 @@ def test_environment_credential_in_a_configured_call_is_refused() -> None:
         )
         return _refusal(request.compile)
 
-    place = "arameter `prompt` of configured call `generator` contains the value"
-    assert f"P{place}" in compile_with(CalledOperation(_Settings, {"prompt": _TOKEN}))
-    default = f"Default p{place}"
+    place = "parameter `prompt` of configured call `generator` contains the value"
+    assert place.capitalize() in compile_with(
+        CalledOperation(_Settings, {"prompt": _TOKEN})
+    )
+    default = f"Default {place}"
     assert default in compile_with(CalledOperation(Defaults))
     # The recipe stores the parameter schema, which repeats overridden defaults.
     assert default in compile_with(CalledOperation(Defaults, {"prompt": "public"}))
