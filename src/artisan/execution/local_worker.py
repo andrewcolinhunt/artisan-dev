@@ -31,6 +31,7 @@ class LocalAssignmentRequest:
     bindings: PreparedLocalBindings
     worker_call: partial[SealedDelivery] = field(repr=False)
     runtime_env: Mapping[str, str] = field(repr=False)
+    public_runtime_env: tuple[str, ...] = ()
     preserve_working: bool = False
 
     @classmethod
@@ -80,6 +81,7 @@ class LocalAssignmentHandle(LocalCallHandle[SealedDelivery]):
             request.bindings.worker_profile,
             working_root=working_root,
             runtime_env=request.runtime_env,
+            public_runtime_env=request.public_runtime_env,
             preserve_working=request.preserve_working,
             dispatch=dispatch,
             worker_owner=worker_owner,
@@ -125,7 +127,7 @@ class LocalAssignmentHandle(LocalCallHandle[SealedDelivery]):
             payload_sha256=call.header.payload_sha256,
             sensitive_values=(
                 *request.bindings.diagnostic_sensitive_values,
-                *self._runtime_env.values(),
+                *self._sensitive_runtime_values,
                 *self.owner_sensitive_values,
             ),
         )

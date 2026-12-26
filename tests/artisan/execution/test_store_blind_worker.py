@@ -9,7 +9,7 @@ import sys
 import threading
 from collections.abc import Sequence
 from concurrent.futures import CancelledError, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -19,6 +19,7 @@ from uuid import uuid4
 import pytest
 from fixtures.composition_operations import PredictMeasure, Transform, structure
 from fixtures.pipeline_store import pipeline_store
+from fixtures.public_environment import PUBLIC_RUNTIME_ENV, RUNTIME_ENV
 from fixtures.retained_acceptance import open_committer
 from fixtures.retained_execution import NativeRunner, NativeSoftware
 from fixtures.retained_pipeline import NativePipelineRunner
@@ -71,6 +72,7 @@ from artisan.schemas.artifact.external_descriptor import (
     expected_receipt_digest,
 )
 from artisan.schemas.enums import TablePath
+from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     AssignmentIdentity,
@@ -1131,11 +1133,37 @@ def test_execute_call_directory_drops_stale_success_diagnostics_on_post_science_
     assert decoded.diagnostics is None
 
 
+def test_dispatch_and_context_carry_public_names_and_refuse_credentials(
+    tmp_path: Path,
+) -> None:
+    root = str(tmp_path)
+    curator = CuratorDispatch(
+        root,
+        root,
+        root,
+        StorageConfig(),
+        tmp_path,
+        runtime_env=RUNTIME_ENV,
+        public_runtime_env=PUBLIC_RUNTIME_ENV,
+    )
+    dispatch = curator.for_assignments()
+    unit = AdmittedAssignment(
+        compile_definition(Transform),
+        AdmissionReference(
+            attempt=_attempt(compile_definition(Transform)), record_digest="d" * 32
+        ),
+    )
+    context = WorkerExecutionContext.from_dispatch(unit, dispatch)
+    for carrier in (curator, dispatch, context):
+        assert carrier.public_runtime_env == PUBLIC_RUNTIME_ENV
+        with pytest.raises(ValueError, match="recognized credential") as error:
+            replace(carrier, public_runtime_env=("API_KEY",))
+        assert RUNTIME_ENV["API_KEY"] not in str(error.value)
+
+
 def test_dispatch_context_and_staged_admission_reject_parent_traversal(
     tmp_path: Path,
 ) -> None:
-    from artisan.schemas.execution.admission import AdmissionReference
-
     traversal = tmp_path / "a" / ".." / "b"
     valid = tmp_path / "clean"
     with pytest.raises(ValueError, match="normalized absolute path"):

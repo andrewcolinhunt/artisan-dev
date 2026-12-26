@@ -812,6 +812,7 @@ class ModalGroupOwner:
                 output_staging_root=unit_root / "staged",
                 working_root=unit_root / "work",
                 runtime_env=self._dispatch.runtime_env,
+                public_runtime_env=self._dispatch.public_runtime_env,
                 application_modules=self._dispatch.application_modules,
                 preserve_working=self._dispatch.preserve_working,
             )

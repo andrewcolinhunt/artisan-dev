@@ -32,7 +32,10 @@ from artisan.utils.command_supervisor import (
     OwnershipOutcome,
     reject_nested_native_scope,
 )
-from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
+from artisan.utils.configuration_secrets import (
+    COMMAND_ATTACHMENT_ENV,
+    sensitive_environment,
+)
 from artisan.utils.external_tools import redact_values
 
 
@@ -56,12 +59,16 @@ class LocalCallHandle[ResultT](ABC):
         *,
         working_root: Path,
         runtime_env: Mapping[str, str],
+        public_runtime_env: tuple[str, ...] = (),
         preserve_working: bool = False,
         dispatch: Callable[[LocalCallHandle[ResultT], Path], ResultT] | None = None,
         worker_owner: WorkerOwner | None = None,
         gate: PackedUnitGate | None = None,
     ) -> None:
         reject_nested_native_scope()
+        self._sensitive_runtime_values = tuple(
+            sensitive_environment(runtime_env, public_runtime_env).values()
+        )
         self._profile = profile
         self._working_root = working_root
         self._runtime_env = dict(runtime_env)
@@ -277,12 +284,7 @@ class LocalCallHandle[ResultT](ABC):
         try:
             stdout, stderr = process.communicate()
             if process.returncode != 0:
-                sensitive = (
-                    *self._profile.sensitive_values,
-                    *self._runtime_env.values(),
-                    self._owner.attachment["secret"],
-                )
-                message = redact_values(stderr or stdout, sensitive)
+                message = redact_values(stderr or stdout, self.sensitive_values)
                 msg = f"Prepared local worker failed ({process.returncode}): {message}"
                 raise RuntimeError(msg)
         except BaseException as error:
@@ -298,16 +300,17 @@ class LocalCallHandle[ResultT](ABC):
         """Redact the same captured runtime and ownership values in every reply."""
         return (
             *self._profile.sensitive_values,
-            *self._runtime_env.values(),
+            *self._sensitive_runtime_values,
             *self.owner_sensitive_values,
         )
 
     @property
     def owner_sensitive_values(self) -> tuple[str, ...]:
+        """Return the ownership secrets; scope names and socket paths are not secret."""
         if isinstance(self._owner, CommandSupervisor):
-            return tuple(self._owner.attachment.values())
+            return (self._owner.attachment["secret"],)
         assert self.gate is not None
-        return (*self.gate.attachment.values(), self._owner.secret)
+        return (self.gate.attachment["secret"], self._owner.secret)
 
     @abstractmethod
     def _preflight(self) -> None:
@@ -369,6 +372,7 @@ class InertLocalCallHandle(LocalCallHandle[bytes]):
         *,
         working_root: Path,
         runtime_env: Mapping[str, str],
+        public_runtime_env: tuple[str, ...] = (),
         preserve_working: bool = False,
         dispatch: Callable[[LocalCallHandle[bytes], Path], bytes] | None = None,
         worker_owner: WorkerOwner | None = None,
@@ -382,6 +386,7 @@ class InertLocalCallHandle(LocalCallHandle[bytes]):
             profile,
             working_root=working_root,
             runtime_env=freeze_runtime_injections(runtime_env),
+            public_runtime_env=public_runtime_env,
             preserve_working=preserve_working,
             dispatch=dispatch,
             worker_owner=worker_owner,

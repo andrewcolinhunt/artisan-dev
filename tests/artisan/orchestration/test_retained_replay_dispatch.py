@@ -153,6 +153,7 @@ class _Software(NativeSoftware):
         *,
         working_root: Path,
         runtime_env: Mapping[str, str],
+        public_runtime_env: tuple[str, ...] = (),
     ) -> ExecuteAdapter:
         return lambda _operation, _path: LocalExecuteRouter()
 

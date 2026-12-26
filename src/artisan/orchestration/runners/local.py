@@ -481,6 +481,7 @@ class LocalRunner:
                     WorkerExecutionContext.from_dispatch(assignment, dispatch),
                 ),
                 runtime_env=dispatch.runtime_env,
+                public_runtime_env=dispatch.public_runtime_env,
                 preserve_working=dispatch.preserve_working,
             )
             for assignment in stripped_assignments

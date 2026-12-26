@@ -626,6 +626,7 @@ class _DirectNativeSoftware(NativeSoftware):
         *,
         working_root: Path,
         runtime_env: Mapping[str, str],
+        public_runtime_env: tuple[str, ...] = (),
     ) -> ExecuteAdapter:
         from fixtures.commands import command_router
 

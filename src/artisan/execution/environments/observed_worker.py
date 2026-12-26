@@ -282,8 +282,8 @@ class ObservedCommandEnvironment:
     witness: WitnessInvocation | None = None
     gpu: NativeGPUAllocation | None = None
     local_software: LocalSoftware | None = None
+    public_env: tuple[str, ...] = ()
     cancellation_scope: ClassVar[Literal["process_group"]] = "process_group"
-    public_env: ClassVar[tuple[str, ...]] = ()
 
     def __post_init__(self) -> None:
         from artisan.execution.compute.prepared import freeze_runtime_injections

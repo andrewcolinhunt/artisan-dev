@@ -46,6 +46,7 @@ from artisan.storage.io.curator_control import verify_curator_inputs
 from artisan.storage.io.curator_plan import read_curator_plan
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.utils.command_supervisor import CommandOwnershipError
+from artisan.utils.configuration_secrets import sensitive_environment
 from artisan.utils.path import uri_join, uri_parent
 
 
@@ -189,7 +190,9 @@ def execute_admitted_curator(
         step_run_id=admission.record.step_run_id,
         replay_sensitive_values=(
             *curator.sensitive_values,
-            *dispatch.runtime_env.values(),
+            *sensitive_environment(
+                dispatch.runtime_env, dispatch.public_runtime_env
+            ).values(),
         ),
     )
     worker_config = WorkerConfig(
@@ -210,7 +213,7 @@ def execute_admitted_curator(
         curator.operation,
         admission,
         worker_config,
-        dispatch.runtime_env,
+        sensitive_environment(dispatch.runtime_env, dispatch.public_runtime_env),
         sensitive_values=unit.replay_sensitive_values,
     )
     if curator.diagnostic is not None:
@@ -264,6 +267,7 @@ class LocalCuratorHandle(LocalCallHandle[StagingResult]):
             software.worker_profile,
             working_root=dispatch.working_root,
             runtime_env=dispatch.runtime_env,
+            public_runtime_env=dispatch.public_runtime_env,
             preserve_working=dispatch.preserve_working,
         )
 

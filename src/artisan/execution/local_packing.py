@@ -47,7 +47,10 @@ from artisan.utils.command_supervisor import (
     reject_nested_native_scope,
     validate_worker_attachment,
 )
-from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
+from artisan.utils.configuration_secrets import (
+    COMMAND_ATTACHMENT_ENV,
+    validate_public_env,
+)
 
 
 class _UnitEntry(BaseModel):
@@ -399,6 +402,7 @@ def launch_inert_calls(
     *,
     working_root: Path,
     runtime_env: Mapping[str, str] | None = None,
+    public_runtime_env: tuple[str, ...] = (),
     preserve_working: bool = False,
 ) -> tuple[InertLocalCallHandle, ...]:
     """Run one ordered pack of inert calls under independent unit owners.
@@ -411,10 +415,12 @@ def launch_inert_calls(
 
     Providers may supply selected literal allocation variables. These are launch
     observations, not software identity; import/loader/ownership overrides reject
-    before any owner starts. Secrets use the existing call redaction path.
+    before any owner starts. Every value is redacted from replies unless
+    ``public_runtime_env`` names it.
     """
     reject_nested_native_scope()
     injections = freeze_runtime_injections(runtime_env or {})
+    validate_public_env(injections, public_runtime_env)
     if not working_root.is_absolute():
         msg = "Inert packing requires an absolute owned working root"
         raise ValueError(msg)
@@ -430,6 +436,7 @@ def launch_inert_calls(
             profile,
             working_root=working_root,
             runtime_env=injections,
+            public_runtime_env=public_runtime_env,
             preserve_working=preserve_working,
         )
         for call in calls

@@ -226,6 +226,7 @@ class ModalSoftware:
         *,
         working_root: Path,
         runtime_env: Mapping[str, str],
+        public_runtime_env: tuple[str, ...] = (),
     ) -> ExecuteAdapter:
         dispatcher = (
             RemoteModalCallbackDispatcher(self.remote_callees)
@@ -252,6 +253,7 @@ class ModalSoftware:
             assignment,
             working_root=working_root,
             runtime_env=runtime_env,
+            public_runtime_env=public_runtime_env,
             isolated_dispatcher=dispatcher,
             execution_resources=execution_resources,
         )

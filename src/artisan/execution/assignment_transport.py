@@ -14,6 +14,7 @@ from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import AssignmentAttempt
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.utils.application_modules import validate_application_modules
+from artisan.utils.configuration_secrets import validate_public_env
 
 if TYPE_CHECKING:
     from artisan.schemas.execution.dispatch_receipt import DispatchEvent
@@ -53,13 +54,19 @@ class AdmittedAssignment:
 
 @dataclass(frozen=True)
 class AssignmentDispatch:
-    """Local staged-admission roots and worker scratch for creator/composite dispatch."""
+    """Local staged-admission roots and worker scratch for creator/composite dispatch.
+
+    Values in ``runtime_env`` are redacted from every record unless their names are
+    in ``public_runtime_env``. Runners list the variables they add to say where a
+    unit runs, such as a job ID, so that logs keep matching paths and numbers.
+    """
 
     admissions_root: Path
     files_root: Path
     staging_root: Path
     working_root: Path
     runtime_env: Mapping[str, str] = field(default_factory=dict, repr=False)
+    public_runtime_env: tuple[str, ...] = ()
     application_modules: tuple[str, ...] = ()
     preserve_working: bool = False
     preserve_staging: bool = False
@@ -83,11 +90,15 @@ class AssignmentDispatch:
         object.__setattr__(
             self, "runtime_env", freeze_runtime_injections(self.runtime_env)
         )
+        validate_public_env(self.runtime_env, self.public_runtime_env)
 
 
 @dataclass(frozen=True)
 class CuratorDispatch:
-    """Store-bound transport roots and local worker scratch for curator execution."""
+    """Store-bound transport roots and local worker scratch for curator execution.
+
+    ``public_runtime_env`` has the same meaning as on ``AssignmentDispatch``.
+    """
 
     delta_root: str
     files_root: str
@@ -95,6 +106,7 @@ class CuratorDispatch:
     storage: StorageConfig
     working_root: Path
     runtime_env: Mapping[str, str] = field(default_factory=dict, repr=False)
+    public_runtime_env: tuple[str, ...] = ()
     application_modules: tuple[str, ...] = ()
     preserve_working: bool = False
     preserve_staging: bool = False
@@ -115,6 +127,7 @@ class CuratorDispatch:
         object.__setattr__(
             self, "runtime_env", freeze_runtime_injections(self.runtime_env)
         )
+        validate_public_env(self.runtime_env, self.public_runtime_env)
 
     def for_assignments(self) -> AssignmentDispatch:
         """Derive local creator/composite dispatch roots from this store dispatch."""
@@ -131,6 +144,7 @@ class CuratorDispatch:
             staging_root=staging,
             working_root=self.working_root,
             runtime_env=self.runtime_env,
+            public_runtime_env=self.public_runtime_env,
             application_modules=self.application_modules,
             preserve_working=self.preserve_working,
             preserve_staging=self.preserve_staging,
@@ -139,13 +153,17 @@ class CuratorDispatch:
 
 @dataclass(frozen=True)
 class WorkerExecutionContext:
-    """Store-blind local paths and runtime context serialized into a worker."""
+    """Store-blind local paths and runtime context serialized into a worker.
+
+    ``public_runtime_env`` has the same meaning as on ``AssignmentDispatch``.
+    """
 
     admission_dir: Path
     carriers_root: Path
     output_staging_root: Path
     working_root: Path
     runtime_env: Mapping[str, str] = field(default_factory=dict, repr=False)
+    public_runtime_env: tuple[str, ...] = ()
     application_modules: tuple[str, ...] = ()
     preserve_working: bool = False
 
@@ -162,6 +180,7 @@ class WorkerExecutionContext:
         object.__setattr__(
             self, "runtime_env", freeze_runtime_injections(self.runtime_env)
         )
+        validate_public_env(self.runtime_env, self.public_runtime_env)
 
     @classmethod
     def from_dispatch(
@@ -179,6 +198,7 @@ class WorkerExecutionContext:
             output_staging_root=dispatch.staging_root,
             working_root=dispatch.working_root,
             runtime_env=dispatch.runtime_env,
+            public_runtime_env=dispatch.public_runtime_env,
             application_modules=dispatch.application_modules,
             preserve_working=dispatch.preserve_working,
         )

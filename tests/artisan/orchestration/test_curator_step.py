@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 from fixtures.curator_cache import DynamicCurator, stage_observed
+from fixtures.public_environment import (
+    MESSAGE,
+    PUBLIC_RUNTIME_ENV,
+    REDACTED_MESSAGE,
+    RUNTIME_ENV,
+)
 from fixtures.retained_acceptance import open_committer
 
 from artisan.execution.assignment_transport import CuratorDispatch
@@ -167,6 +174,8 @@ def _execution(
     runner: _Runner | None = None,
     number: int = 0,
     preserve_staging: bool = False,
+    runtime_env: Mapping[str, str] | None = None,
+    public_runtime_env: tuple[str, ...] = (),
 ) -> CuratorStep:
     storage = StorageConfig()
     committer = (
@@ -207,6 +216,8 @@ def _execution(
             str(root / "staging"),
             storage,
             root / "workers",
+            runtime_env=runtime_env or {},
+            public_runtime_env=public_runtime_env,
             preserve_staging=preserve_staging,
         ),
     )
@@ -285,6 +296,21 @@ def test_sealed_science_failure_cannot_be_changed_by_transport(tmp_path: Path) -
     assert plan is not None
     assert plan.table(TablePath.EXECUTIONS.value) is not None
     assert not result.output_roles
+
+
+def test_controller_error_keeps_public_variables_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise ValueError(MESSAGE)
+
+    monkeypatch.setattr(_Runner, "resolve_curator", fail)
+    execution = _execution(
+        tmp_path, runtime_env=RUNTIME_ENV, public_runtime_env=PUBLIC_RUNTIME_ENV
+    )
+    with ThreadPoolExecutor() as pool:
+        result = RunSteps().submit(execution, pool).result()
+    assert result.error == REDACTED_MESSAGE
 
 
 def test_curator_setup_failure_returns_unstaged_diagnostic(

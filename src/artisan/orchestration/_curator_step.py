@@ -55,6 +55,7 @@ from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_staging import read_staged_curator_execution
 from artisan.utils._command_supervisor import CLEANUP_SECONDS
 from artisan.utils.command_supervisor import CommandOwnershipError
+from artisan.utils.configuration_secrets import sensitive_environment
 from artisan.utils.external_tools import redact_values
 
 if TYPE_CHECKING:
@@ -186,7 +187,12 @@ class CuratorStep:
             raise ValueError(msg)
         self._replay_diagnostic = None
         self.recorder._learn_json(dispatch.storage)
-        self.recorder.add_sensitive_data(dict(dispatch.runtime_env))
+        self._sensitive_runtime_values = tuple(
+            sensitive_environment(
+                dispatch.runtime_env, dispatch.public_runtime_env
+            ).values()
+        )
+        self.recorder.add_sensitive_data(self._sensitive_runtime_values)
         self.lock = threading.RLock()
         self._stop = threading.Event()
         self._launching: CuratorAdmissionReference | None = None
@@ -362,7 +368,7 @@ class CuratorStep:
     def finish_failure(self, error: Exception) -> StepResult:
         message = redact_values(
             self.recorder.sanitize(str(error) or type(error).__name__),
-            tuple(self.dispatch.runtime_env.values()),
+            self._sensitive_runtime_values,
         )
         if self.progress and not self._user_cancelled:
             self.progress.failure(message, step_error=True)

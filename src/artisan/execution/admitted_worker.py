@@ -86,6 +86,7 @@ def execute_staged_assignment(
             seal,
             working_root=working_root,
             runtime_env=context.runtime_env,
+            public_runtime_env=context.public_runtime_env,
             preserve_working=context.preserve_working,
             diagnostic_sink=record_worker_diagnostics,
             diagnostic_storage=StorageConfig(),

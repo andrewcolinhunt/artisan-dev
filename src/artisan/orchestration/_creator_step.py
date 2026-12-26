@@ -93,6 +93,7 @@ from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
 from artisan.storage.io.step_result_plan import StepUnitFailure
 from artisan.utils._command_supervisor import CLEANUP_SECONDS
 from artisan.utils.command_supervisor import CommandOwnershipError
+from artisan.utils.configuration_secrets import sensitive_environment
 from artisan.utils.external_tools import redact_values
 from artisan.utils.path import uri_join
 
@@ -273,7 +274,12 @@ class CreatorStep:
             msg = "Diagnostic execution requires its exact fresh replay owner"
             raise ValueError(msg)
         self.recorder._learn_json(self.storage)
-        self.recorder.add_sensitive_data(dict(dispatch.runtime_env))
+        self._sensitive_runtime_values = tuple(
+            sensitive_environment(
+                dispatch.runtime_env, dispatch.public_runtime_env
+            ).values()
+        )
+        self.recorder.add_sensitive_data(self._sensitive_runtime_values)
         self.lock = threading.RLock()
         self._stop = threading.Event()
         self._admissions: list[AdmissionReference] = []
@@ -561,7 +567,7 @@ class CreatorStep:
             dict.fromkeys(
                 (
                     *self.recorder.sensitive_values,
-                    *self.dispatch.runtime_env.values(),
+                    *self._sensitive_runtime_values,
                 )
             )
         )
@@ -1222,8 +1228,7 @@ class CreatorStep:
             phase = f" [{error.phase}]" if error.phase is not None else ""
             message = f"Call {call}{phase}: {message}"
         return redact_values(
-            self.recorder.sanitize(message),
-            tuple(self.dispatch.runtime_env.values()),
+            self.recorder.sanitize(message), self._sensitive_runtime_values
         )
 
 

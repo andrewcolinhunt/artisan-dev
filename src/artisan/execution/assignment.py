@@ -46,6 +46,7 @@ from artisan.schemas.provenance.projection import (
     FrozenBoundaryContext,
 )
 from artisan.utils.command_supervisor import CommandOwnershipError, close_command_scope
+from artisan.utils.configuration_secrets import sensitive_environment
 from artisan.utils.external_tools import redact_values
 
 
@@ -72,6 +73,7 @@ class PreparedAssignmentSoftware(Protocol):
         *,
         working_root: Path,
         runtime_env: Mapping[str, str],
+        public_runtime_env: tuple[str, ...],
     ) -> ExecuteAdapter:
         """Validate provider paths and create routing before scientific execution."""
         ...
@@ -125,6 +127,7 @@ def execute_assignment(
     *,
     working_root: Path,
     runtime_env: Mapping[str, str],
+    public_runtime_env: tuple[str, ...] = (),
     preserve_working: bool = False,
     diagnostic_sink: Callable[[DeliveryDiagnostics], None] | None = None,
     diagnostic_storage: StorageConfig | None = None,
@@ -137,6 +140,9 @@ def execute_assignment(
     """
     delivery = DeliveryIdentity.new(assignment.attempt)
     runtime_env = freeze_runtime_injections(runtime_env)
+    sensitive_values = tuple(
+        sensitive_environment(runtime_env, public_runtime_env).values()
+    )
     verify_assignment(assignment, bindings)
     verify_external_access(
         assignment.attempt,
@@ -148,7 +154,10 @@ def execute_assignment(
         bindings,
     )
     adapter = bindings.create_adapter(
-        assignment, working_root=working_root, runtime_env=runtime_env
+        assignment,
+        working_root=working_root,
+        runtime_env=runtime_env,
+        public_runtime_env=public_runtime_env,
     )
     raw_host = getattr(adapter, "observed_gpu_host", None)
     gpu_host = raw_host if isinstance(raw_host, ObservedGPUHost) else None
@@ -165,7 +174,7 @@ def execute_assignment(
         capture_delivery_diagnostics(
             delivery,
             diagnostic_sink,
-            sensitive_values=tuple(runtime_env.values()),
+            sensitive_values=sensitive_values,
             storage=diagnostic_storage,
             gpu_host=gpu_host,
             execution_resources=execution_resources,
@@ -182,9 +191,7 @@ def execute_assignment(
         try:
             with executor:
                 try:
-                    with assignment_science(
-                        sensitive_values=tuple(runtime_env.values())
-                    ):
+                    with assignment_science(sensitive_values=sensitive_values):
                         result = execute_compiled_plan(
                             assignment.plan,
                             assignment.inputs,
@@ -199,7 +206,7 @@ def execute_assignment(
                         )
                 except AssignmentExecutionError as error:
                     authored_failure = AssignmentExecutionError(
-                        redact_values(str(error), tuple(runtime_env.values())),
+                        redact_values(str(error), sensitive_values),
                         phase=error.phase,
                         call_path=error.call_path,
                         error_envelope=error.error_envelope,

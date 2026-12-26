@@ -17,6 +17,12 @@ from typing import Literal
 from unittest.mock import Mock
 
 import pytest
+from fixtures.public_environment import (
+    MESSAGE,
+    PUBLIC_RUNTIME_ENV,
+    REDACTED_MESSAGE,
+    RUNTIME_ENV,
+)
 
 from artisan.execution.assignment_reply import AssignmentReply, AssignmentReplyContext
 from artisan.execution.environments.observed_worker import ObservedWorker
@@ -44,7 +50,7 @@ from artisan.utils.command_supervisor import (
 )
 from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
 
-type ProbeMode = Literal["success", "science", "native", "command"]
+type ProbeMode = Literal["success", "science", "native", "command", "public"]
 
 
 @pytest.fixture
@@ -157,6 +163,11 @@ def _call(
                         "time.sleep(20)",
                     ],
                 )
+        if mode == "public":
+            msg = f"{MESSAGE} and {os.environ[COMMAND_ATTACHMENT_ENV[1]]}"
+            raise AssignmentExecutionError(
+                msg, phase="execute", delivery=failure.delivery
+            )
         if mode == "science":
             msg = f"Expected science failure: {os.environ.get('SYNTHETIC_ALLOCATION_VALUE')}"
             record_worker_diagnostics(failure)
@@ -289,6 +300,47 @@ def test_inert_pack_preserves_order_fresh_deliveries_and_one_actual_process(
         assert not list(scratch.iterdir())
     finally:
         _close(handles, evidence)
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_public_variables_stay_readable_in_worker_errors(
+    worker: LocalWorkerProfile, tmp_path: Path, count: int
+) -> None:
+    calls = tuple(
+        _call(worker, tmp_path / "evidence", index, "public") for index in range(count)
+    )
+    handles = launch_inert_calls(
+        calls,
+        worker,
+        working_root=tmp_path / "workers",
+        runtime_env=RUNTIME_ENV,
+        public_runtime_env=PUBLIC_RUNTIME_ENV,
+    )
+    try:
+        for handle in handles:
+            with pytest.raises(AssignmentExecutionError) as error:
+                handle.result(timeout=15)
+            assert str(error.value) == f"{REDACTED_MESSAGE} and <redacted>"
+    finally:
+        _close(handles, tmp_path / "evidence")
+
+
+@pytest.mark.parametrize("names", [("API_TOKEN",), ("MISSING",)])
+def test_credential_and_unknown_names_cannot_be_public(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, names: tuple[str, ...]
+) -> None:
+    monkeypatch.setattr(
+        CommandSupervisor, "start", lambda: pytest.fail("Created owner")
+    )
+    with pytest.raises(ValueError, match="public_env") as error:
+        launch_inert_calls(
+            (),
+            Mock(spec=LocalWorkerProfile),
+            working_root=tmp_path,
+            runtime_env={"API_TOKEN": "xyz"},
+            public_runtime_env=names,
+        )
+    assert "xyz" not in str(error.value)
 
 
 def test_inert_call_drops_diagnostics_from_another_attempt(

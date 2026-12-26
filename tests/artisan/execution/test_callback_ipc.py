@@ -12,15 +12,26 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
+from fixtures.public_environment import (
+    MESSAGE,
+    PUBLIC_RUNTIME_ENV,
+    REDACTED_MESSAGE,
+    RUNTIME_ENV,
+)
 
 from artisan.composites.base.compiler import compile_definition
-from artisan.execution import CalledOperation, run_operation
+from artisan.execution import (
+    CalledOperation,
+    _isolated_callback_worker,
+    run_operation,
+)
 from artisan.execution.callback_client import (
     CallbackClient,
     CallbackExecutionError,
 )
 from artisan.execution.callback_router import CallbackRouter, CallbackServer
 from artisan.execution.environments.observed_worker import observe_current_worker
+from artisan.execution.worker_bootstrap import serialize_worker_call
 from artisan.operations.base import OperationDefinition
 from artisan.operations.examples import DataGenerator, DataTransformer
 from artisan.schemas import (
@@ -30,6 +41,10 @@ from artisan.schemas import (
     InputSpec,
     MetricArtifact,
     OutputSpec,
+)
+from artisan.schemas.execution.callback_wire import (
+    CallbackError,
+    CalleeInvocationRequest,
 )
 from artisan.schemas.execution.called_operations import InProcessCalledOperation
 from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
@@ -341,6 +356,35 @@ def test_ipc_error_redacts_secrets_and_token(tmp_path: Path) -> None:
         assert "<redacted>" in raised.value.message
 
 
+def test_isolated_callback_error_keeps_public_variables_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_args: object) -> None:
+        raise ValueError(MESSAGE)
+
+    monkeypatch.setattr(_isolated_callback_worker, "execute_worker_call", fail)
+    compatibility = observe_current_worker(TRANSPORT_PACKAGES).compatibility
+    assert compatibility is not None
+    prepared = serialize_worker_call(int, compatibility=compatibility)
+    isolated = tmp_path / "isolated"
+    isolated.mkdir()
+    (isolated / "header.json").write_text(prepared.header.model_dump_json())
+    (isolated / "payload.bin").write_bytes(prepared.payload)
+    request = CalleeInvocationRequest(
+        call_id="call",
+        selection_key="key",
+        runtime_env=RUNTIME_ENV,
+        public_runtime_env=PUBLIC_RUNTIME_ENV,
+    )
+    (isolated / "request.json").write_text(request.model_dump_json())
+    _isolated_callback_worker.execute_isolated_directory(isolated)
+    reply = CallbackError.model_validate_json((isolated / "response.json").read_bytes())
+    assert reply.message == REDACTED_MESSAGE
+    assert reply.traceback is not None
+    assert reply.traceback.endswith(f"ValueError: {REDACTED_MESSAGE}\n")
+    assert f'File "{_isolated_callback_worker.__file__}", line ' in reply.traceback
+
+
 def test_run_operation_in_process_2_hydrates_config_reference_support(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -426,7 +470,6 @@ def test_callback_server_thread_inherits_parent_contextvars_and_modal_transfer_s
     from artisan.modal.callbacks import _transfer_scope, modal_callback_transfer_scope
     from artisan.schemas.execution.callback_wire import (
         CallbackResponse,
-        CalleeInvocationRequest,
     )
     from artisan.schemas.execution.called_operations import ExternalCalledOperation
     from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES

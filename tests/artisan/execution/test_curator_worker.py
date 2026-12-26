@@ -10,6 +10,12 @@ from unittest.mock import Mock
 import polars as pl
 import pytest
 from fixtures.curator_cache import DynamicCurator
+from fixtures.public_environment import (
+    MESSAGE,
+    PUBLIC_RUNTIME_ENV,
+    REDACTED_MESSAGE,
+    RUNTIME_ENV,
+)
 from fixtures.retained_acceptance import open_committer
 from fixtures.retained_curators import admit_curator
 from fsspec.implementations.local import LocalFileSystem
@@ -173,6 +179,29 @@ def test_worker_stages_stream_and_controller_accepts_ordinary_result(
     assert accepted.result.succeeded_count == 1
     assert accepted.plan.cache_proof is not None
     assert not case.admission.software_cacheable
+
+
+def test_public_variables_stay_readable_and_are_not_needed_for_replay(
+    case: CuratorCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatch = replace(
+        case.dispatch, runtime_env=RUNTIME_ENV, public_runtime_env=PUBLIC_RUNTIME_ENV
+    )
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise ValueError(MESSAGE)
+
+    monkeypatch.setattr(DynamicCurator, "execute_curator", fail)
+    result = execute_admitted_curator(
+        case.curator, case.software, dispatch, working_root=dispatch.working_root
+    )
+    assert not result.success
+    assert result.error is not None
+    assert REDACTED_MESSAGE in result.error
+    assert "xyz" not in result.error
+    recorded = pl.read_parquet(f"{result.staging_path}/executions.parquet")
+    replay = ReplaySnapshot.model_validate_json(recorded["replay_snapshot"][0])
+    assert replay.required_runtime_keys == ("API_KEY",)
 
 
 @pytest.mark.parametrize(
