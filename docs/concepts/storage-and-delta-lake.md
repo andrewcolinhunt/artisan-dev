@@ -11,7 +11,7 @@ records when the complete result is safe to read.
 Every Artisan store contains `_artisan/store.json` with the exact manifest:
 
 ```json
-{"format":"artisan.store","version":1}
+{"format":"artisan.store","version":2}
 ```
 
 The Artisan store records output occurrences, their lineage and associations,
@@ -41,6 +41,12 @@ Delta Lake stores columnar Parquet files with a transaction log, allowing local
 pipelines to persist queryable results without running a database service.
 Embedded artifact content lives in table rows; large external bytes stay at
 verified locations recorded separately.
+
+Results refer to exact versions of these tables. Delta Lake normally deletes
+transaction log entries once they are 30 days old, which would make those versions
+unreadable, so Artisan creates every table with the property
+`delta.enableExpiredLogCleanup=false`. A store therefore opens and accepts work at
+any later date without maintenance. Tables without this property are rejected.
 
 Each table write is atomic. A pipeline result spans several tables, so Artisan
 adds a logical commit and completion checks to coordinate their visibility.
@@ -432,6 +438,9 @@ that filter on those columns.
 transaction log. The default retention period is 7 days. Choose retention long enough for your
 readers and recovery needs; older table versions can lose their data files after
 vacuum.
+
+Do not run Delta Lake's log cleanup (`DeltaTable.cleanup_metadata()`) on a store:
+it deletes the log entries that recorded results need.
 
 Maintenance must preserve the evidence and physical schemas used by accepted
 results and recovery. Stop writers and retain the versions needed by active

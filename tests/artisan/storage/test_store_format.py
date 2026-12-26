@@ -13,7 +13,7 @@ from fsspec.implementations.local import LocalFileSystem
 
 from artisan.errors import IncompatibleStoreError, StoreIntegrityError
 from artisan.operations.curator.ingest_pipeline_step import IngestPipelineStep
-from artisan.orchestration import PipelineManager
+from artisan.orchestration import PipelineManager, list_runs, run_status
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.artifact.types import ArtifactTypes
@@ -105,9 +105,9 @@ def test_manifest_round_trip_for_initialized_store(tmp_path: Path) -> None:
     create_retained_store(root, files, fs=fs)
     assert_retained_store(root, fs)
     assert STORE_FORMAT == "artisan.store"
-    assert STORE_VERSION == 1
+    assert STORE_VERSION == 2
     assert (tmp_path / "delta" / STORE_MANIFEST_PATH).read_bytes() == (
-        b'{"format":"artisan.store","version":1}'
+        b'{"format":"artisan.store","version":2}'
     )
     assert fs.exists(f"{root}/artifacts/file_refs")
     assert fs.exists(f"{root}/artifacts/csvs")
@@ -196,44 +196,44 @@ def test_manifest_alone_does_not_authorize_reading_missing_tables(
             r"Invalid Artisan store manifest \(_artisan/store\.json\); version must be an integer",
         ),
         (
-            b'{"format":"artisan.store","version":0}',
-            r"Unsupported Artisan store version 0 \(supported version: 1\)",
+            b'{"format":"artisan.store","version":1}',
+            r"Unsupported Artisan store version 1 \(supported version: 2\)",
         ),
         (
-            b'{"format":"artisan.store","version":2}',
-            r"Unsupported Artisan store version 2 \(supported version: 1\)",
+            b'{"format":"artisan.store","version":3}',
+            r"Unsupported Artisan store version 3 \(supported version: 2\)",
         ),
         (
-            b'{"format": "artisan.store", "version": 1}',
+            b'{"format": "artisan.store", "version": 2}',
             r"Artisan store manifest \(_artisan/store\.json\) is not canonically encoded",
         ),
         (
-            b'{"version":1,"format":"artisan.store"}',
+            b'{"version":2,"format":"artisan.store"}',
             r"Artisan store manifest \(_artisan/store\.json\) is not canonically encoded",
         ),
         (
-            b'{"format":"artisan.store","version":1}\n',
+            b'{"format":"artisan.store","version":2}\n',
             r"Artisan store manifest \(_artisan/store\.json\) is not canonically encoded",
         ),
         (
             b"{}",
-            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 1\)",
+            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 2\)",
         ),
         (
             b'{"format":"artisan.store"}',
-            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 1\)",
+            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 2\)",
         ),
         (
-            b'{"format":"artisan.store","version":1,"extra":true}',
-            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 1\)",
+            b'{"format":"artisan.store","version":2,"extra":true}',
+            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 2\)",
         ),
         (
-            b'{"format":"other.store","version":1}',
-            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 1\)",
+            b'{"format":"other.store","version":2}',
+            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 2\)",
         ),
         (
-            b'{"format":123,"version":1}',
-            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 1\)",
+            b'{"format":123,"version":2}',
+            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 2\)",
         ),
     ],
 )
@@ -290,10 +290,16 @@ def test_previous_manifest_rejected_even_with_current_tables(
             b'{"domain":"artisan.retained-store","schema_version":1}',
             "Unsupported pre-release store manifest",
         ),
+        (
+            b'{"format":"artisan.store","version":1}',
+            r"Unsupported Artisan store version 1 \(supported version: 2\); "
+            "open it with the Artisan version that wrote it",
+        ),
     ],
 )
 @pytest.mark.parametrize(
-    "action", ["open", "initialize", "resume", "repair", "report", "import"]
+    "action",
+    ["open", "initialize", "runs", "status", "resume", "repair", "report", "import"],
 )
 def test_historical_root_rejected_without_changing_store_or_staging(
     tmp_path: Path, action: str, manifest_bytes: bytes, expected_match: str
@@ -314,6 +320,8 @@ def test_historical_root_rejected_without_changing_store_or_staging(
         "initialize": lambda: create_retained_store(
             str(root), str(tmp_path / "files"), fs=fs
         ),
+        "runs": lambda: list_runs(str(root)),
+        "status": lambda: run_status(str(root), "old-run"),
         "resume": lambda: PipelineManager.resume(str(root), str(staging)),
         "repair": lambda: repair_store(
             delta_root=str(root), staging_root=str(staging), fs=fs, apply=True

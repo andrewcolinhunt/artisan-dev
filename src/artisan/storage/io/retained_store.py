@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-import polars as pl
 from fsspec import AbstractFileSystem
 from fsspec.implementations.local import LocalFileSystem
 from fsspec.utils import get_protocol
@@ -20,7 +19,6 @@ from artisan.storage.core.store_format import (
 )
 from artisan.storage.core.table_schemas import (
     FRAMEWORK_SCHEMAS,
-    get_physical_schema_for_path,
     is_content_table_path,
 )
 from artisan.storage.io.assignment_journal import AssignmentJournal
@@ -231,11 +229,7 @@ def _validate_required_tables(committer: RetainedCommitter) -> None:
 def initialize_framework_tables(committer: RetainedCommitter) -> None:
     """Explicitly initialize the shared curator and lifecycle physical tables."""
     for table in FRAMEWORK_SCHEMAS:
-        path = uri_join(committer.delta_root, table.value)
-        if not committer.fs.exists(uri_join(path, "_delta_log")):
-            pl.DataFrame(schema=get_physical_schema_for_path(table)).write_delta(
-                path, storage_options=committer.storage_options
-            )
+        committer.create_table(table.value)
         committer._snapshot(table.value)
 
 

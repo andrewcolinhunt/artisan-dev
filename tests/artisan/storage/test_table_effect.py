@@ -23,7 +23,11 @@ from artisan.storage.core.table_schemas import (
 )
 from artisan.storage.io.bounded_evidence import DiskTable
 from artisan.storage.io.commit_contract import TableEffect
-from artisan.storage.io.delta_files import DeltaSnapshot, _arrow_schema
+from artisan.storage.io.delta_files import (
+    TABLE_CONFIGURATION,
+    DeltaSnapshot,
+    _arrow_schema,
+)
 from artisan.storage.io.logical_control import complete_control, planned_control
 from artisan.storage.io.table_effect import apply_table_effect
 
@@ -106,7 +110,11 @@ def test_table_effect_preserves_and_protects_exact_mixed_origins(
                 ),
             ]
         )
-    existing.write_delta(path, storage_options=options)
+    existing.write_delta(
+        path,
+        storage_options=options,
+        delta_write_options={"configuration": TABLE_CONFIGURATION},
+    )
 
     def snapshot(requested: str) -> DeltaSnapshot:
         assert requested == table_path
@@ -163,6 +171,7 @@ def test_logical_completion_requires_every_immutable_owner_field(
         path,
         planned_control(plan).to_arrow().cast(_arrow_schema(LOGICAL_COMMITS_SCHEMA)),
         storage_options=options,
+        configuration=TABLE_CONFIGURATION,
     )
     with pytest.raises(StoreIntegrityError, match="not conditional"):
         complete_control(replace(plan, **changes), path, storage_options=options)

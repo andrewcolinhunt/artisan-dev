@@ -545,13 +545,10 @@ class RetainedStepTracker:
             pl.lit(None).cast(pl.String).alias("logical_commit_id")
         )
         df = df.cast(pl.Schema(get_physical_schema(TablePath.STEPS)))
-        mode: Literal["append", "overwrite"] = (
-            "append" if self._fs.exists(self._steps_path) else "overwrite"
-        )
         delta_write_options: dict[str, Any] = {"writer_properties": WRITER_PROPS}
         df.write_delta(
             self._steps_path,
-            mode=mode,
+            mode="append",
             storage_options=self._storage_options,
             delta_write_options=delta_write_options,
         )

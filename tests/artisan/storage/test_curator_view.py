@@ -177,8 +177,10 @@ def test_curator_step_names_keep_captured_absence_without_hiding_terminal_contro
 ) -> None:
     fs, storage, root = raw_backend_fs
     committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
+    fs.rm(f"{committer.delta_root}/{TablePath.STEPS.value}", recursive=True)
     before = capture_curator_view(committer)
     assert before.table(TablePath.STEPS.value) is None
+    committer.create_table(TablePath.STEPS.value)
 
     results, admitted, receipts = prepare_scientific(
         committer, retained_case(tmp_path, kind="alias")

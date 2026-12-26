@@ -102,9 +102,11 @@ User-facing changes are recorded here using
   persistence. Output occurrences preserve order, repetition, and exact producer
   attribution even when content deduplicates. See
   [composition](docs/concepts/composites-and-composition.md).
-- **Breaking: Artisan store format v1.** Stores use
-  `{"format":"artisan.store","version":1}`. Acceptance and recovery require the
-  recorded owner and complete verified result. Incompatible or unlabeled store
+- **Breaking: Artisan store format v2.** Stores use
+  `{"format":"artisan.store","version":2}`. Acceptance and recovery require the
+  recorded owner and complete verified result. Version 2 tables keep their complete
+  transaction log. Stores from earlier development versions, which could stop
+  opening 30 days after a curator step, are rejected. Incompatible or unlabeled store
   roots reject with `IncompatibleStoreError` without mutation; use fresh Delta
   and staging roots instead of editing `_artisan/store.json`. Publication exports
   are portable read-only inspection bundles without writer or replay authority.

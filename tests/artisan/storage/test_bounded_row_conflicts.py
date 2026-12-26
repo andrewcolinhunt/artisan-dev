@@ -22,7 +22,7 @@ from artisan.storage.core.table_schemas import (
 )
 from artisan.storage.io.bounded_evidence import DiskTable
 from artisan.storage.io.commit_contract import TableEffect
-from artisan.storage.io.delta_files import DeltaSnapshot
+from artisan.storage.io.delta_files import TABLE_CONFIGURATION, DeltaSnapshot
 from artisan.storage.io.logical_control import planned_control
 from artisan.storage.io.table_effect import apply_table_effect
 
@@ -135,7 +135,11 @@ def test_effect_checks_all_global_copies(
             pl.lit('{"changed":true}').alias("metadata")
         )
     path = f"{root}/structural/{table_path}"
-    pl.concat(copies).write_delta(path, storage_options=storage.delta_storage_options())
+    pl.concat(copies).write_delta(
+        path,
+        storage_options=storage.delta_storage_options(),
+        delta_write_options={"configuration": TABLE_CONFIGURATION},
+    )
 
     def snapshot(requested: str) -> DeltaSnapshot:
         assert requested == table_path
@@ -206,7 +210,11 @@ def test_completed_effect_never_drops_a_duplicate_row(
             rows.with_columns(pl.lit(owner).alias("logical_commit_id"))
             for owner in (plan.logical_commit_id, other)
         ]
-    ).write_delta(path, storage_options=storage.delta_storage_options())
+    ).write_delta(
+        path,
+        storage_options=storage.delta_storage_options(),
+        delta_write_options={"configuration": TABLE_CONFIGURATION},
+    )
     snapshot = DeltaSnapshot(
         path,
         get_physical_schema_for_path(table_path),
@@ -250,7 +258,10 @@ def test_effect_drops_many_superseded_rows_in_repeated_rewrites(
 
     def append(owner: str, frame: pl.DataFrame) -> None:
         frame.with_columns(pl.lit(owner).alias("logical_commit_id")).write_delta(
-            path, mode="append", storage_options=storage.delta_storage_options()
+            path,
+            mode="append",
+            storage_options=storage.delta_storage_options(),
+            delta_write_options={"configuration": TABLE_CONFIGURATION},
         )
 
     def snapshot(_table_path: str) -> DeltaSnapshot:
@@ -294,7 +305,9 @@ def test_effect_rejects_foreign_non_global_owner(
     controls = pl.concat([planned_control(plan), foreign])
     path = f"{root}/structural/{table_path}"
     rows.with_columns(pl.lit(owner).alias("logical_commit_id")).write_delta(
-        path, storage_options=storage.delta_storage_options()
+        path,
+        storage_options=storage.delta_storage_options(),
+        delta_write_options={"configuration": TABLE_CONFIGURATION},
     )
 
     def snapshot(requested: str) -> DeltaSnapshot:

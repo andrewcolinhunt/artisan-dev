@@ -66,6 +66,7 @@ from artisan.storage.io.delta_files import (
     _relative_path,
     _stat_regular_file,
     append_table_files,
+    create_table,
     read_append_only_paths,
 )
 from artisan.storage.io.input_registration_plan import (
@@ -218,8 +219,7 @@ class RetainedCommitter:
     def initialize(self) -> None:
         """Create unpartitioned candidate tables, preserving mixed original origins."""
         for table_path in (*RETAINED_FRAMEWORK_PATHS, TablePath.LOGICAL_COMMITS.value):
-            if not self._table_exists(table_path):
-                self._create_table(table_path)
+            self.create_table(table_path)
             self._snapshot(table_path)
         self.create_type_tables()
 
@@ -231,18 +231,18 @@ class RetainedCommitter:
                 whose table is missing.
         """
         for definition in ArtifactTypeDef.get_all().values():
-            if not self._table_exists(definition.table_path):
+            path = uri_join(self.delta_root, definition.table_path)
+            if not self.fs.exists(uri_join(path, "_delta_log")):
                 self._absent_type_snapshot(definition.table_path)
-                self._create_table(definition.table_path)
+                self.create_table(definition.table_path)
 
-    def _table_exists(self, table_path: str) -> bool:
-        return cast(
-            bool, self.fs.exists(uri_join(self.delta_root, table_path, "_delta_log"))
-        )
-
-    def _create_table(self, table_path: str) -> None:
-        pl.DataFrame(schema=get_physical_schema_for_path(table_path)).write_delta(
-            uri_join(self.delta_root, table_path), storage_options=self.storage_options
+    def create_table(self, table_path: str) -> None:
+        """Create one empty registered table unless it already exists."""
+        create_table(
+            uri_join(self.delta_root, table_path),
+            get_physical_schema_for_path(table_path),
+            fs=self.fs,
+            storage_options=self.storage_options,
         )
 
     def accept(

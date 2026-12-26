@@ -14,7 +14,7 @@ import time
 import uuid
 from bisect import bisect_left
 from collections import OrderedDict
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from functools import cached_property
@@ -53,6 +53,11 @@ _ARROW_SCHEMA_CACHE: OrderedDict[_SchemaKey, pa.Schema] = OrderedDict()
 _DELTA_METADATA_CACHE: OrderedDict[_MetadataKey, _DeltaMetadata] = OrderedDict()
 _DELTA_LATEST_VERSION: OrderedDict[tuple[str, _SchemaKey], int] = OrderedDict()
 _DELTA_COMMIT_NAME_RE = re.compile(r"^[0-9]{20}\.json$")
+
+# Accepted evidence names exact table versions. By default, Delta Lake writes a
+# checkpoint every 100 commits, and the first commit after a checkpoint turns 30
+# days old deletes the log before it, so earlier versions no longer open.
+TABLE_CONFIGURATION = {"delta.enableExpiredLogCleanup": "false"}
 
 
 @dataclass(frozen=True)
@@ -378,6 +383,22 @@ def read_append_only_paths(
     return added
 
 
+def create_table(
+    path: str,
+    schema: Mapping[str, Any],
+    *,
+    fs: AbstractFileSystem,
+    storage_options: dict[str, str] | None = None,
+) -> None:
+    """Create one empty table that keeps its complete log, unless a table exists."""
+    if not fs.exists(uri_join(path, "_delta_log")):
+        pl.DataFrame(schema=schema).write_delta(
+            path,
+            storage_options=storage_options,
+            delta_write_options={"configuration": TABLE_CONFIGURATION},
+        )
+
+
 def _delta_type(dtype: pa.DataType) -> pa.DataType:
     if pa.types.is_large_string(dtype) or pa.types.is_string_view(dtype):
         return pa.string()
@@ -597,7 +618,10 @@ class DeltaSnapshot:
             and set(protocol.reader_features or ()) == {"timestampNtz"}
             and set(protocol.writer_features or ()) == {"timestampNtz"}
         )
-        if not (ordinary or timestamp_ntz) or metadata.configuration:
+        if (
+            not (ordinary or timestamp_ntz)
+            or metadata.configuration != TABLE_CONFIGURATION
+        ):
             msg = "Unsupported Delta protocol, features, or table configuration"
             raise StoreIntegrityError(msg)
 
