@@ -83,6 +83,13 @@ class _FrozenMetadataRead(RetainedReadSnapshot):
         return super().snapshot(table_path, version=captured.version)
 
 
+def metadata_read(view: CuratorView) -> RetainedReadSnapshot:
+    """Read the view's control plans once and share them between its queries."""
+    if view._metadata_read is None:
+        view._metadata_read = _FrozenMetadataRead(view)
+    return view._metadata_read
+
+
 def owning_pipeline_run(view: CuratorView, admission: CuratorAdmission) -> str:
     """Resolve immutable invocation ownership, never current result membership."""
 
@@ -115,9 +122,15 @@ def owning_pipeline_run(view: CuratorView, admission: CuratorAdmission) -> str:
 
 def current_states(view: CuratorView, pipeline_run_id: str | None) -> list[StepState]:
     """Validate complete terminal ownership before selecting current attempts."""
+    if view._step_states is None:
+        view._step_states = _read_step_states(view)
+    return select_current_steps(view._step_states, pipeline_run_id)
+
+
+def _read_step_states(view: CuratorView) -> list[StepState]:
     from artisan.storage.core.curator_evidence import curator_result_evidence
 
-    read = _FrozenMetadataRead(view)
+    read = metadata_read(view)
     if (
         view.snapshot.table(TablePath.STEPS.value) is None
         and "step_result" not in read.controls["commit_kind"]
@@ -130,7 +143,7 @@ def current_states(view: CuratorView, pipeline_run_id: str | None) -> list[StepS
             evidence_view, step_run_id
         ),
     )
-    return select_current_steps(states, pipeline_run_id)
+    return states
 
 
 def accepted_step_frame(
@@ -154,7 +167,7 @@ def accepted_step_frame(
             str | None,
         ]
     ] = [(run_id, None, None, None, None, None, None)]
-    read = _FrozenMetadataRead(view)
+    read = metadata_read(view)
     for state in states:
         rows.append(
             (
@@ -188,7 +201,7 @@ def accepted_executions(view: CuratorView) -> pl.DataFrame:
     """Name the executions behind each accepted step and each curator input."""
     from artisan.orchestration.engine.retained_artifact_query import _accepted_source
 
-    read = _FrozenMetadataRead(view)
+    read = metadata_read(view)
     rows: list[tuple[int | None, str | None, str]] = []
     for state in current_states(view, view._pipeline_run_id):
         if state.status not in _ACCEPTED_STATUSES:

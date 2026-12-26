@@ -46,6 +46,7 @@ from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.utils.path import uri_join
 
 if TYPE_CHECKING:
+    from artisan.schemas.orchestration.step_state import StepState
     from artisan.storage.cache.curator_dependencies import CuratorReadRecorder
 
 
@@ -123,6 +124,8 @@ class CuratorView:
             )
         )
         self._projections: RetainedProjections | None = None
+        self._metadata_read: RetainedReadSnapshot | None = None
+        self._step_states: list[StepState] | None = None
         self._read_recorder: CuratorReadRecorder | None = None
         self._admission: CuratorAdmission | None = None
         self._pipeline_run_id: str | None = None
