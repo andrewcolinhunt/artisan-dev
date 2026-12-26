@@ -65,6 +65,15 @@ User-facing changes are recorded here using
   works on a skipped result and refers to no artifacts. Each entry in the `steps`
   list from `finalize()` has a `skip_reason`. The `pipeline_stopped` reason is
   gone. See [empty inputs](docs/concepts/error-handling.md#empty-inputs-skip-a-step).
+- **`ZIP` fails instead of pairing the wrong items.** A step or `DeclareLineage`
+  that pairs by position now fails when recorded ancestry shows that an item
+  belongs with another partner, for example after `Filter` or `Merge` reordered one
+  input. The error names the items and says how to pair them. An intended order
+  that it refuses, such as the scores of successive rounds paired one round apart,
+  can be passed as registered artifact IDs. See
+  [misplaced pairs](docs/how-to-guides/building-a-pipeline.md#fix-misplaced-pairs).
+- `LINEAGE` and `NAME` pairing fail when nonempty inputs have no matches. Before,
+  the step was skipped and the run could still report success.
 - Rename `execute_as_tool` to `run_function_as_command` in operation classes.
   Upgrade Artisan in both the worker and the command environment.
 - The Modal runner now ships with Artisan. Install `dexterity-artisan[modal]`

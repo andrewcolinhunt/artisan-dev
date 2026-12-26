@@ -39,6 +39,14 @@ class GroupByStrategy(Enum):
 
     Set via ``OperationDefinition.group_by`` to control how artifacts
     from different input roles are matched before dispatch.
+
+    - LINEAGE: Pairs an artifact with its nearest ancestor in the other role.
+      Fails when nothing matches.
+    - CROSS_PRODUCT: Pairs every combination.
+    - ZIP: Pairs by position. A pipeline step fails when recorded ancestry shows
+      that an artifact belongs with another partner.
+    - NAME: Pairs artifacts with the same ``original_name`` stem. Fails when
+      nothing matches.
     """
 
     LINEAGE = "lineage"

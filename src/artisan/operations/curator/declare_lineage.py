@@ -52,9 +52,13 @@ class DeclareLineage(OperationDefinition):
 
     Pairings via ``Params.pairing``:
 
-    - ``GroupByStrategy.ZIP``: 1:1 positional; lengths must match.
-    - ``GroupByStrategy.NAME``: 1:1 by ``original_name`` stem.
+    - ``GroupByStrategy.ZIP``: 1:1 positional; lengths must match. The step
+      fails if recorded ancestry shows that a child belongs with another parent.
+    - ``GroupByStrategy.NAME``: 1:1 by ``original_name`` stem. Fails when no
+      stems match.
     - ``GroupByStrategy.CROSS_PRODUCT``: every parent x every child.
+
+    If either stream is empty, no edges are declared.
 
     ``GroupByStrategy.LINEAGE`` is not supported as a pairing strategy
     — DeclareLineage *creates* lineage edges, so matching against
@@ -146,9 +150,9 @@ class DeclareLineage(OperationDefinition):
 
         Raises:
             ValueError: When a required input role is missing, the
-                pairing strategy is unsupported, a parent or child ID
-                is absent from ``artifact_index``, or a pairing would
-                emit a self-loop.
+                pairing strategy is unsupported or matches nothing, a
+                parent or child ID is absent from ``artifact_index``,
+                or a pairing would emit a self-loop.
         """
         parent_ids = _extract_ids(inputs, role=self.InputRole.parents)
         child_ids = _extract_ids(inputs, role=self.InputRole.children)

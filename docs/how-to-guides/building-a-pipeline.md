@@ -312,6 +312,39 @@ to match metrics to inputs. Each artifact must meet every criterion. See the
 [Filter guide](writing-curator-operations.md#filter) for metric discovery and
 threshold previews.
 
+### Fix misplaced pairs
+
+A step that pairs its inputs by position (`ZIP`, the default) fails with "pairs
+are misplaced" when recorded ancestry shows that an item belongs with another
+partner. Usually a `Filter` or `Merge` reordered one input, or the inputs lost
+different items. The error names one item, its partner, and the closer match.
+
+- If one input descends from the other, pass `group_by=GroupByStrategy.LINEAGE`.
+- If related items have the same file name, pass `group_by=GroupByStrategy.NAME`.
+- Otherwise, pair the inputs before the step that filters or merges them, rerun
+  failed units, or run one operation on the other's output.
+
+If the order is what you want, pass one of the inputs as a list of registered
+artifact IDs, which `ZIP` does not check. Successive rounds of a search are one
+example. Later rounds share more ancestors than early ones, so `ZIP` refuses to
+pair each round's score with the next round's unless you pass IDs:
+
+```python
+from artisan.storage import ArtifactStore
+
+store = ArtifactStore(pipeline.config.delta_root)
+accepted = store.provenance.load_accepted_membership_df(
+    pipeline_run_id=pipeline.config.pipeline_run_id,
+    step_names=["score"],
+    role="metrics",
+)
+scores = accepted.sort("step_number")["artifact_id"].to_list()
+pipeline.run(CompareScores, inputs={"before": scores[:-1], "after": scores[1:]})
+```
+
+This works as written with one score per step. The outputs of a single step are
+sorted by artifact ID, so put them in the order you want before passing them.
+
 ### Composing operations with composites
 
 Use the same call for a reusable composite. This example uses the installed

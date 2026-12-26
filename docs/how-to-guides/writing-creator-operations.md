@@ -989,9 +989,13 @@ class AlignOp(OperationDefinition):
 | Strategy | Behavior | Use when |
 |----------|----------|----------|
 | `LINEAGE` | Follows accepted provenance from each candidate to its nearest target ancestor | Pair two upstream output streams by ancestry |
-| `ZIP` | Pairs by position (index-aligned) | Inputs in a known, consistent order |
+| `ZIP` | Pairs by position (index-aligned), and fails if recorded ancestry shows a wrong pair | Inputs in a known, consistent order |
 | `CROSS_PRODUCT` | Every combination across roles | Every input combined with every other |
 | `NAME` | Pairs artifacts whose `original_name` stems match | Independently-ingested streams that share filename conventions but no ancestry |
+
+`LINEAGE` and `NAME` fail when nonempty inputs have no matches. See
+[Pairing strategies](../concepts/operations-model.md#pairing-strategies) for the
+matching rules.
 
 #### Share one selected input across batches
 

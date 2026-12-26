@@ -95,7 +95,7 @@ The orchestrator pairs multiple input roles before batching, so batch
 boundaries respect paired groups. The operation's `group_by` selects `ZIP`,
 `LINEAGE`, `CROSS_PRODUCT`, or `NAME`; see
 [Pairing strategies](operations-model.md#pairing-strategies) for their matching
-rules, unmatched inputs, and ambiguity handling.
+rules, unmatched or misplaced inputs, and ambiguity handling.
 
 Creators can declare a shared singleton input, such as a reference artifact.
 Artisan adds it to each group after pairing the other roles. Curators such as
