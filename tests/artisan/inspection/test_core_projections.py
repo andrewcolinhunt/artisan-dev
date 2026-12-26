@@ -239,6 +239,7 @@ def test_failure_identity_narrows_without_reconstructing_redacted_diagnostics(
     row = {
         "step": 1,
         "operation": "test",
+        "scope": "execution",
         "execution_run_id": "execution",
         "timestamp_start": datetime(2026, 10, 20, tzinfo=UTC),
         "code": "commit_failed",
@@ -246,6 +247,7 @@ def test_failure_identity_narrows_without_reconstructing_redacted_diagnostics(
         "field": "token",
         "log": "failure.log",
         "suggestions": ["Keep [REDACTED]"],
+        "units": None,
         "error": "[REDACTED]",
     }
     diagnosis = module.RunDiagnosis(
@@ -270,6 +272,41 @@ def test_failure_identity_narrows_without_reconstructing_redacted_diagnostics(
     identity = diagnosis_payload("/store", "run", "failures", "identity")
     assert "error" not in identity["items"][0]
     assert identity["items"][0]["code"] == "commit_failed"
+
+
+@pytest.mark.parametrize("scope", ["unit", "step"])
+def test_long_error_without_a_log_does_not_hide_later_failures(monkeypatch, scope):
+    module = importlib.import_module("artisan.visualization.inspect")
+    row = {
+        "step": 0,
+        "operation": "ingest",
+        "scope": scope,
+        "execution_run_id": None,
+        "timestamp_start": None,
+        "code": None,
+        "recovery_hint": None,
+        "field": None,
+        "log": None,
+        "suggestions": None,
+        "units": "0" if scope == "unit" else None,
+        "error": "Invalid raw inputs: " + "x" * 60_000,
+    }
+    later = {**row, "scope": "execution", "execution_run_id": "a", "error": "later"}
+    diagnosis = module.RunDiagnosis(
+        pipeline_run_id="run",
+        last_status="failed",
+        failed_steps=[row, later],
+        similar_runs=[],
+        upstream_edges=[],
+        suggested_actions=[],
+        matching_failed_run_count=0,
+        upstream_scope=module.DiagnosisUpstreamScope(),
+    )
+    monkeypatch.setattr(module, "diagnose_run", lambda *args, **kwargs: diagnosis)
+    first, second = diagnosis_payload("/store", "run", "failures")["items"]
+    assert first["error"].startswith("Invalid raw inputs: xxx")
+    assert "characters omitted; `artisan failures --json`" in first["error"]
+    assert second["error"] == "later"
 
 
 def test_operation_retention_section_and_composite_summary() -> None:

@@ -126,7 +126,7 @@ Start the server through your client and inspect it in this order:
 | Inspect arrays | `artisan_inspect_arrays`, `pipeline_run_id` | Lists `ArrayArtifact` descriptors with zero binary payload reads. |
 | Inspect timings & units | `artisan_get_run_timings`, `pipeline_run_id` | `view="steps"`, `view="execution_stats"`, or `view="executions"` (exposes succeeded and failed `execution_run_id`s). |
 | Inspect execution details | `artisan_get_execution_diagnostics`, `execution_run_id` | `summary` (`gpu_host`, `execution_resources`), `commands`, `tool_output`, or `worker_log`. |
-| Diagnose failures | `artisan_diagnose_run`, run ID | A summary of execution failures and coverage; use `view="failures"` for their details. |
+| Diagnose failures | `artisan_diagnose_run`, run ID | A summary of failures and coverage; use `view="failures"` for each failure's `scope`, reason, and details. |
 
 For agent instructions that guide this inspection, install the
 [`pipeline-operate` skill](../getting-started/using-coding-agents.md#artisan-skills)
@@ -213,6 +213,8 @@ Use selectors to avoid transporting unrelated or oversized values:
 - Use `detail="identity"` for operation lists or a diagnosis's `failures` view
   when descriptions or error text are too large. This selection explicitly
   omits detailed fields; it does not shorten their values.
+- In a diagnosis's `failures` view, a long `error` of a `unit` or `step` row is cut
+  short and says so at its end. Use `artisan failures --json` for the full text.
 - Use capabilities `view="sources"`, `"errors"`, or `"name_collisions"` to
   inspect one discovery collection at a time.
 

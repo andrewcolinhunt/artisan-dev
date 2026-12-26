@@ -62,8 +62,21 @@ When a recorded failure carries an Artisan error, `inspect_failures()` exposes
 structured code, recovery hint, offending field, and suggestions alongside the error and
 log location. An ordinary exception such as `ValueError` may have no envelope;
 its structured columns are then null, while its error text remains available.
-Not every result object carries an envelope, and a step-level infrastructure
-failure need not have a failed execution row.
+Not every result object carries an envelope.
+
+A step can also fail without a failed execution, for example when its inputs are
+invalid or its worker crashes. `inspect_failures()` reports each failure once, and
+its `scope` column says what failed:
+
+| Scope | One row for |
+|-------|-------------|
+| `execution` | Each failed execution |
+| `unit` | Failed units without an execution record. Units with the same error share a row, and `units` lists their indexes |
+| `step` | A step that failed for a reason no other row states |
+
+Only `execution` rows can have an execution ID, structured columns, and a log. A
+step cancelled before its units were recorded can have no stored reason. It has
+no row, and `inspect_pipeline()` shows it as `cancelled`.
 
 ### Failure evidence and logs
 
@@ -238,7 +251,7 @@ for inspecting evidence or applying recovery separately.
 
 ## Deciding how to respond
 
-Inspect the terminal step state first, then execution failures where present.
+Inspect the terminal step state first, then its failures where present.
 Use the preserved evidence to correct inputs or configuration, retry applicable
 work, or inspect the store before attempting repair.
 

@@ -133,8 +133,13 @@ Recognize adapter-native errors and Artisan error envelopes. A schema or
 transport failure may lack an Artisan code. A query error is not an empty
 successful result; reading a failed run successfully remains a successful read.
 
-Persisted failure does not prove workload closure. A failed step can have no
-failed-execution rows and unknown cancellation. A `FAILED` step under
+Failure rows have a `scope`. `unit` rows (units without an execution record,
+listed in `units`) and `step` rows have no `execution_run_id` or log, so read
+their `error` instead of requesting execution diagnostics. The MCP `failures` view
+cuts a long one short and says so; `artisan failures --json` returns it in full.
+
+Persisted failure does not prove workload closure. A failed step can have only
+`unit` or `step` rows and unknown cancellation. A `FAILED` step under
 `FailurePolicy.CONTINUE` after an isolated unit infrastructure error exposes no
 downstream outputs, yet may still have committed accepted sibling unit results
 that remain reusable on retry. A rejected cancellation can

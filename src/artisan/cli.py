@@ -120,7 +120,8 @@ def _build_parser() -> argparse.ArgumentParser:
     status.set_defaults(func=_status)
 
     failures = sub.add_parser(
-        "failures", help="Failure report — one row per failed execution"
+        "failures",
+        help="Failure report — every failure and its reason (--json for full text)",
     )
     _add_store_args(failures)
     failures.add_argument("--run", help="Filter to one pipeline run id")

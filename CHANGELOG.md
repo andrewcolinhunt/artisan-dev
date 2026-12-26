@@ -91,6 +91,13 @@ User-facing changes are recorded here using
   other `runtime_env` value is still redacted. A name that looks like a credential raises
   unless its value is a flag or a number. An implementation of
   `PreparedAssignmentSoftware.create_adapter` must accept `public_runtime_env`.
+- Failure reports now include every failed step and its reason, also when a step
+  failed before its units ran or a worker crashed. `inspect_failures`,
+  `artisan failures` and `diagnose_run` have a `scope` column (`execution`, `unit`
+  or `step`) and a `units` column. `unit` and `step` rows have no
+  `execution_run_id`, so filter on `scope` before using it. `inspect_pipeline` has
+  a short `error` column. See
+  [failures](docs/how-to-guides/inspecting-provenance.md#diagnose-failures-and-timing).
 - When several current steps share a name, pipeline wiring, named artifact
   inspection, failure logs and metric requests select the highest step number
   in the run. A pending or failed attempt at that position still takes

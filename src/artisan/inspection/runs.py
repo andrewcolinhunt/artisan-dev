@@ -12,6 +12,8 @@ from artisan.inspection._pagination import paginate, reject_cursor
 from artisan.inspection.requests import DiagnosisView
 from artisan.schemas.execution.storage_config import StorageConfig
 
+_MAX_UNLOGGED_ERROR_CHARS = 4_000
+
 
 def runs_payload(
     root: str,
@@ -100,7 +102,7 @@ def diagnosis_payload(
     header = {
         "pipeline_run_id": pipeline_run_id,
         "last_status": diagnosis["last_status"],
-        "failed_execution_count": len(failures),
+        "failed_execution_count": sum(row["scope"] == "execution" for row in failures),
         "affected_step_count": len({row["step"] for row in failures}),
         "similar_run_count": len(diagnosis["similar_runs"]),
         "matching_failed_run_count": diagnosis["matching_failed_run_count"],
@@ -118,7 +120,7 @@ def diagnosis_payload(
                 **header,
                 "suggested_actions": diagnosis["suggested_actions"],
                 "detail_views": ["failures", "similar_runs", "upstream_edges"],
-                "evidence_note": "Failed-execution rows do not cover every failed step. Status and empty evidence do not prove workload termination or safe retry.",
+                "evidence_note": "failed_execution_count covers executions only; view='failures' also returns unit and step failures, which have no execution ID. Status and empty evidence do not prove workload termination or safe retry.",
             },
             budget=budget,
         )
@@ -136,6 +138,13 @@ def diagnosis_payload(
                 for row in rows
             ]
             omitted = ["items.error", "items.suggestions"]
+        else:
+            rows = [
+                row
+                if row["scope"] == "execution"
+                else {**row, "error": _shorten_error(row["error"])}
+                for row in rows
+            ]
     return paginate(
         rows,
         limit,
@@ -147,4 +156,15 @@ def diagnosis_payload(
         omitted_fields=omitted,
         budget=budget,
         hint="Use view='failures', detail='identity' for large diagnostics; otherwise inspect the source/Python reader.",
+    )
+
+
+def _shorten_error(error: str) -> str:
+    """Keep a unit or step error, which has no log, small enough for one page."""
+    omitted = len(error) - _MAX_UNLOGGED_ERROR_CHARS
+    if omitted <= 0:
+        return error
+    return (
+        f"{error[:_MAX_UNLOGGED_ERROR_CHARS]}... [{omitted} characters omitted; "
+        "`artisan failures --json` returns the full text]"
     )

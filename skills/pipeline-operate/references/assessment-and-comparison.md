@@ -101,7 +101,7 @@ data.
 | --- | --- | --- |
 | `inspect_evidence` from `artisan.inspection` | Validated bounded projections with explicit omissions and continuation | Display limits do not reduce the population assessed by the underlying reader. |
 | `list_runs` from `artisan.orchestration` | Run IDs and rollups | A rollup's `last_status` is not pipeline success. |
-| `inspect_pipeline`, `inspect_failures` from `artisan.visualization` | Step lifecycle and scoped failures | Failed-execution rows can be absent for a failed step. |
+| `inspect_pipeline`, `inspect_failures` from `artisan.visualization` | Step lifecycle and scoped failures | `inspect_pipeline` shortens errors; `inspect_failures` has the full text. Only rows with `execution` scope have an execution ID. |
 | `inspect_step` from `artisan.visualization` | Accepted-artifact display | Shortened IDs/names are not exact artifact references or role mapping. |
 | `inspect_metrics`, `inspect_csv` from `artisan.visualization` | Scoped metric display or CSV data | Metric floats round to three decimals by default; display rows do not establish exact thresholds, correspondence or complete criterion coverage. |
 | `inspect_arrays` from `artisan.visualization` | Scoped `ArrayArtifact` and subclass descriptors without loading payloads | Reads metadata descriptors only; requires `bootstrap_applications` for custom subclasses and `pipeline_run_id` to scope to one run. |

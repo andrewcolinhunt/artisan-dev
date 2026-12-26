@@ -75,11 +75,13 @@ def register(mcp: FastMCP) -> None:
         limit: PageLimit = 50,
         cursor: str | None = None,
     ) -> ToolResult:
-        """Diagnose selected execution failures with explicit counts and graph coverage.
+        """Diagnose a run's failures with explicit counts and graph coverage.
 
         Summary returns advisory actions and coverage, not hidden samples. Page
         failures, similar_runs or upstream_edges for evidence; identity failure
-        detail omits large diagnostics. Recent-run windows and seed/depth limits
+        detail omits large diagnostics. Each failure row has a scope: execution,
+        unit (units without an execution record, listed in units) or step. Only
+        execution rows have an execution_run_id. Recent-run windows and seed/depth limits
         remain separate from page exhaustion. Empty failures do not prove cleanup.
         """
         return inspection_tool(
