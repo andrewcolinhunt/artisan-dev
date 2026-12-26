@@ -95,8 +95,10 @@ batch = BatchStrategy(artifacts_per_unit=10, units_per_worker=2, max_workers=2)
 `ZIP`, the default, pairs by position. The step fails if recorded ancestry shows
 a wrong pair, usually because `Filter` or `Merge` reordered one input or the inputs
 lost different items. It cannot find a wrong pair when the right partners of both
-items are missing, so do not rely on it to align filtered streams. `LINEAGE` pairs
-inputs when one descends from the other, not two outputs of a common parent.
+items are missing, so do not rely on it to align filtered streams. Rounds of a
+refinement loop pair by `ZIP` in order. `LINEAGE` pairs inputs when one descends
+from the other, not two outputs of a common parent. In a loop whose rounds start
+from the last structure, `LINEAGE` pairs structures with the next round's scores.
 `NAME` pairs inputs with the same file name stem. Both fail when nothing matches.
 Otherwise pair inputs before filtering or merging. To keep a deliberate order that
 `ZIP` refuses, pass one input as a list of registered artifact IDs.

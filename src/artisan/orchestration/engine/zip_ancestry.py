@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from graphlib import TopologicalSorter
 from itertools import permutations
@@ -23,13 +23,18 @@ def check_zip_ancestry(
     setting: str,
     lineage: bool,
 ) -> None:
-    """Raise if ZIP separated an item from one that is more closely related.
+    """Raise if ZIP separated two items that belong together.
 
-    A pair is wrong when another item of the partner's stream shares every
-    recorded ancestor that the partner shares, and at least one more. Everything
-    else is left to the author's order: ties, unrelated streams, and items passed
-    as plain artifacts or registered IDs, which have no recorded producer. A wrong
-    pair also passes when the right partners of both its items are missing.
+    Two pairs are wrong when an item of one and an item of the other are more
+    closely related to each other than each is to its own partner. More closely
+    related means sharing every recorded ancestor that the partner shares, and at
+    least one more. One item that prefers another is not enough: in a refinement
+    loop, a round's outputs often share more with later rounds than with each other.
+
+    Everything else is left to the author's order: ties, unrelated streams, and
+    items passed as plain artifacts or registered IDs, which have no recorded
+    producer. A wrong pair also passes when the right partners of both its items
+    are missing.
 
     Args:
         streams: Paired items by input role. Unequal lengths are not judged.
@@ -63,67 +68,92 @@ def check_zip_ancestry(
     }
     misplaced = misplaced_pairs(occurrences, ancestry.parents)
     if misplaced:
-        raise ValueError(
-            _message(streams, misplaced, setting, lineage and len(streams) == 2)
-        )
+        by_lineage = None
+        if lineage and len(streams) == 2:
+            left, right = occurrences.values()
+            by_lineage = _lineage_pairs_once(left, right, ancestry.parents)
+        raise ValueError(_message(streams, misplaced, setting, by_lineage))
 
 
 @dataclass(frozen=True)
 class MisplacedPair:
-    """An item whose partner at the same position is not its closest relative.
+    """An item and a closer relative that are both paired with someone else.
 
     Attributes:
         position: Position of the pair.
         role: Role of the item.
         partner_role: Role of its partner and of the closer relative.
         closer_position: Position of the closer relative in ``partner_role``.
-        descends: Whether the item or the closer relative is the other's ancestor.
     """
 
     position: int
     role: str
     partner_role: str
     closer_position: int
-    descends: bool
 
 
 def misplaced_pairs[T](
     streams: Mapping[str, Sequence[T | None]], parents: Mapping[T, Sequence[T]]
 ) -> list[MisplacedPair]:
-    """Compare each item's partner with the other items of the partner's stream.
+    """Find items of different pairs that are closer to each other than to their partners.
 
     Args:
-        streams: Items of equal-length streams by role. None is never judged.
+        streams: Items of equal-length streams by role. A pair with None is not judged.
         parents: Direct parents of every item and of every ancestor.
 
     Returns:
         Items separated from a closer relative, in position order. If an item
-        repeats, a relative it is paired with anywhere does not count.
+        repeats, a relative it is paired with anywhere does not count. Items whose
+        relative belongs with a third item are left out, because their own pair may
+        be right.
     """
     kinship = _Kinship(streams, parents)
-    found = []
-    for role, other in permutations(streams, 2):
-        pairs = list(zip(streams[role], streams[other], strict=True))
-        partners: dict[T, int] = defaultdict(int)
-        for item, partner in pairs:
-            if item is not None and partner is not None:
-                partners[item] |= kinship.bits[other, partner]
-        for position, (item, partner) in enumerate(pairs):
-            if item is None or partner is None:
-                continue
-            closer = kinship.closer(role, item, other, partner) & ~partners[item]
-            if closer:
-                relative = kinship.first(closer)
-                found.append(
-                    MisplacedPair(
-                        position,
-                        role,
-                        other,
-                        closer_position=streams[other].index(relative),
-                        descends=kinship.descends(role, item, other, relative),
-                    )
-                )
-    return sorted(found, key=lambda pair: pair.position)
+    pairs = [
+        (position, role, item, other, partner)
+        for role, other in permutations(streams, 2)
+        for position, (item, partner) in enumerate(
+            zip(streams[role], streams[other], strict=True)
+        )
+        if item is not None and partner is not None
+    ]
+    partners: dict[tuple[str, T, str], int] = defaultdict(int)
+    for _, role, item, other, partner in pairs:
+        partners[role, item, other] |= kinship.bits[other, partner]
+    closer = [
+        kinship.closer(role, item, other, partner) & ~partners[role, item, other]
+        for _, role, item, other, partner in pairs
+    ]
+    preferred: dict[tuple[str, T, str], int] = defaultdict(int)
+    for (_, role, item, other, _), relatives in zip(pairs, closer, strict=True):
+        if relatives:
+            preferred[role, item, other] |= relatives
+    mutual = _returned(preferred, kinship)
+    misplaced: list[MisplacedPair] = []
+    contested: list[MisplacedPair] = []
+    for (position, role, item, other, _), relatives in zip(pairs, closer, strict=True):
+        separated = relatives & mutual[role, item, other]
+        if separated:
+            relative = kinship.closest(role, item, separated)
+            pair = MisplacedPair(position, role, other, streams[other].index(relative))
+            nearer = kinship.closer(other, relative, role, item)
+            third = nearer & mutual[other, relative, role]
+            (contested if third else misplaced).append(pair)
+    return sorted(misplaced or contested, key=lambda pair: pair.position)
+
+
+def _returned[T](
+    preferred: Mapping[tuple[str, T, str], int], kinship: _Kinship[T]
+) -> dict[tuple[str, T, str], int]:
+    """Keep the items of each other stream that prefer this item in return."""
+    choosers: dict[tuple[str, str], int] = defaultdict(int)
+    for role, item, other in preferred:
+        choosers[role, other] |= kinship.bits[role, item]
+    mutual: dict[tuple[str, T, str], int] = defaultdict(int)
+    for (role, item, other), relatives in preferred.items():
+        for relative in kinship.members(relatives & choosers[other, role]):
+            if preferred[other, relative, role] & kinship.bits[role, item]:
+                mutual[role, item, other] |= kinship.bits[other, relative]
+    return mutual
 
 
 class _Kinship[T]:
@@ -154,12 +184,9 @@ class _Kinship[T]:
             for parent in parents[ancestor]:
                 self._descendants[parent] |= self._descendants[ancestor]
         self._ancestors: dict[int, list[int]] = defaultdict(list)
-        for members in set(self._descendants.values()):
-            remaining = members
-            while remaining:
-                bit = remaining & -remaining
-                self._ancestors[bit].append(members)
-                remaining ^= bit
+        for descendants in set(self._descendants.values()):
+            for bit in _single_bits(descendants):
+                self._ancestors[bit].append(descendants)
 
     def closer(self, role: str, item: T, other: str, partner: T) -> int:
         """Return the items of ``other`` that share strictly more than ``partner``."""
@@ -169,35 +196,79 @@ class _Kinship[T]:
                 shared &= descendants
             else:
                 extra |= descendants
-        closer = shared & extra & ~self.bits.get((other, item), 0)
-        if self._descendants[partner] & self.bits[role, item]:
-            # In a chain of generations, the next one is not a closer relative.
-            closer &= ~self._descendants[item]
-        return closer
+        return shared & extra & ~self.bits.get((other, item), 0)
 
-    def first(self, members: int) -> T:
-        """Return the member that comes first in its stream."""
-        return self._items[(members & -members).bit_length() - 1][1]
+    def closest(self, role: str, item: T, others: int) -> T:
+        """Return one of ``others`` such that none shares strictly more with ``item``."""
+        for descendants in self._ancestors[self.bits[role, item]]:
+            others = others & descendants or others
+        return next(self.members(others))
 
-    def descends(self, role: str, item: T, other: str, relative: T) -> bool:
-        """Return whether either item is an ancestor of the other."""
-        return bool(
-            self._descendants[item] & self.bits[other, relative]
-            or self._descendants[relative] & self.bits[role, item]
-        )
+    def members(self, bits: int) -> Iterator[T]:
+        """Yield the items behind these bits, in stream order."""
+        for bit in _single_bits(bits):
+            yield self._items[bit.bit_length() - 1][1]
+
+
+def _single_bits(bits: int) -> Iterator[int]:
+    while bits:
+        lowest = bits & -bits
+        yield lowest
+        bits ^= lowest
+
+
+def _lineage_pairs_once[T](
+    left: Sequence[T | None],
+    right: Sequence[T | None],
+    parents: Mapping[T, Sequence[T]],
+) -> bool:
+    """Return whether LINEAGE would give every item exactly one partner.
+
+    It pairs each item of the descending stream with its nearest ancestor in the
+    other stream, and needs a recorded producer for every item.
+    """
+    above = {item for item in left if item is not None}
+    below = {item for item in right if item is not None}
+    if not len(above) == len(below) == len(left):
+        return False
+    if _descends(above, below, parents):
+        if _descends(below, above, parents):
+            return False
+        above, below = below, above
+    matches = [_nearest({item}, above, parents) for item in below]
+    return all(len(found) == 1 for found in matches) and set().union(*matches) == above
+
+
+def _descends[T](
+    items: set[T], others: set[T], parents: Mapping[T, Sequence[T]]
+) -> bool:
+    direct = {parent for item in items for parent in parents[item]}
+    return bool(_nearest(direct, others, parents))
+
+
+def _nearest[T](
+    start: set[T], targets: set[T], parents: Mapping[T, Sequence[T]]
+) -> set[T]:
+    """Return the targets that are the fewest steps back from ``start``."""
+    seen, frontier = set(start), start
+    while frontier and not frontier & targets:
+        frontier = {parent for item in frontier for parent in parents[item]} - seen
+        seen |= frontier
+    return frontier & targets
 
 
 def _message(
     streams: Mapping[str, Sequence[object]],
     misplaced: Sequence[MisplacedPair],
     setting: str,
-    lineage: bool,
+    by_lineage: bool | None,
 ) -> str:
+    """Name one misplaced pair and a fix. ``by_lineage`` is None without LINEAGE."""
     first = misplaced[0]
     item = streams[first.role][first.position]
     partner = streams[first.partner_role][first.position]
     relative = streams[first.partner_role][first.closer_position]
-    if lineage and first.descends:
+    if by_lineage:
         advice = (
             f"One of these streams descends from the other, so "
             f"{setting}=GroupByStrategy.LINEAGE pairs them."
@@ -212,12 +283,12 @@ def _message(
             "Pair the streams before items are dropped or reordered, rerun failed "
             "units, or run one operation on the other's output."
         )
-        if lineage:
-            advice += " LINEAGE cannot pair items that only share an ancestor."
+        if by_lineage is not None:
+            advice += " LINEAGE would not give every item exactly one partner here."
     affected = len({pair.position for pair in misplaced})
     return (
-        f"ZIP pairs items by position, and recorded ancestry shows that {affected} "
-        f"of {len(streams[first.role])} pairs are misplaced. At index "
+        f"ZIP pairs items by position, and recorded ancestry shows that at least "
+        f"{affected} of {len(streams[first.role])} pairs are misplaced. At index "
         f"{first.position}, {_label(first.role, item)} is paired with "
         f"{_label(first.partner_role, partner)}, but shares more ancestry with "
         f"{_label(first.partner_role, relative)} at index {first.closer_position}. "
