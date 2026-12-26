@@ -6,7 +6,7 @@ import json
 import threading
 from concurrent.futures import CancelledError
 from datetime import UTC, datetime
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 import polars as pl
 from deltalake import WriterProperties
