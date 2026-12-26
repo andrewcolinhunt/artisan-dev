@@ -390,11 +390,11 @@ other than each is to its own partner: they share every ancestor that the partne
 shares, and at least one more. This finds streams that a curator such as `Filter`
 or `Merge` reordered, and streams that lost different items. Ties and unrelated
 streams keep the given order, and so do inputs passed as registered artifact IDs.
-The rounds of a refinement loop can be paired in order, although each round
-descends from the one before. The check cannot find
-a wrong pair when the right partners of both items are missing, for example after
-two filters drop neighboring items. It covers the inputs of a pipeline step, not
-pairing between calls inside a composite or in a direct call. See
+In a refinement loop, items made from the same round's design can be paired in
+order across all rounds, although each round descends from the one before. The
+check cannot find a wrong pair when the right partners of both items are missing,
+for example after two filters drop neighboring items. It covers the inputs of a
+pipeline step, not pairing between calls inside a composite or in a direct call. See
 [Fix misplaced pairs](../how-to-guides/building-a-pipeline.md#fix-misplaced-pairs).
 
 When two non-shared roles are supplied, `LINEAGE` requires both roles to be
