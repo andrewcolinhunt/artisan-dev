@@ -163,7 +163,7 @@ class _SchemaValues(DataGenerator):
 
     class Params(DataGenerator.Params):
         label: _Label = Field(default=_Label("public"), description="Label.")
-        items: list[_Item] = Field(default=[], description=f"Not {_TOKEN}.")
+        items: list[_Item] = Field(default=[], description="Items.")
 
     params: Params = Params()
 
@@ -184,10 +184,9 @@ def test_environment_credential_in_a_configured_call_schema_is_refused() -> None
         "Allowed value of parameter `mode[1]`",
         "Allowed value of parameter `only`",
         "Example of parameter `shown[1].nested`",
-        "Description of parameter `items`",
     ):
         assert message.count(f"{place} {cause}") == 1
-    assert message.count(cause) == 5
+    assert message.count(cause) == 4
 
 
 class _Secrets(DataGenerator):
@@ -262,14 +261,17 @@ def test_configured_call_without_secrets_is_accepted() -> None:
 @pytest.mark.parametrize(
     "keyword", ["description", "examples", "properties", "required"]
 )
-def test_schema_keywords_are_not_mistaken_for_a_credential(
+def test_schema_keywords_and_prose_are_not_mistaken_for_a_credential(
     monkeypatch: pytest.MonkeyPatch, keyword: str
 ) -> None:
     class Required(DataGenerator):
         name = "stored_settings_required"
 
         class Params(DataGenerator.Params):
-            label: str = Field(description="Label.", examples=["a"])
+            label: str = Field(
+                description="A required description with examples and properties.",
+                examples=["a"],
+            )
 
         params: Params
 

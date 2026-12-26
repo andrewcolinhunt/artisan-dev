@@ -28,7 +28,6 @@ _ADVICE = (
 _SCHEMA_VALUES = {
     "const": "Allowed value of parameter",
     "default": "Default parameter",
-    "description": "Description of parameter",
     "enum": "Allowed value of parameter",
     "examples": "Example of parameter",
 }
