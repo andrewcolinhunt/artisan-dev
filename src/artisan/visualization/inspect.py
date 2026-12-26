@@ -861,6 +861,11 @@ def inspect_arrays(
 ) -> pl.DataFrame:
     """Inspect ArrayArtifact and subclass descriptors without reading payloads.
 
+    An artifact whose type is not registered in this process may be an array.
+    Unless ``artifact_type`` is given, it has a row with only ``name``,
+    ``artifact_type``, ``step`` and ``artifact_id``, whatever ``array_name`` is
+    selected. Load the module that registers the type to read the rest.
+
     Args:
         delta_root: Path to Delta Lake root.
         step_number: Origin step by default, or current logical step when a
@@ -916,12 +921,21 @@ def inspect_arrays(
             step_number=step_number,
             artifact_type=str(artifact_type) if artifact_type is not None else None,
         )
-        if artifact_type is None:
-            membership = membership.filter(
-                pl.col("artifact_type").is_in(list(target_types))
-            )
         for kind in sorted(set(membership["artifact_type"])):
             sub = membership.filter(pl.col("artifact_type") == kind)
+            if kind not in ArtifactTypes:
+                entries.extend(
+                    {
+                        "name": row["artifact_id"][:16],
+                        "artifact_type": kind,
+                        "step": row["current_step_number"],
+                        "artifact_id": row["artifact_id"],
+                    }
+                    for row in sub.iter_rows(named=True)
+                )
+                continue
+            if kind not in target_types:
+                continue
             ids = set(sub["artifact_id"])
             rows = registered_rows(
                 snapshot,
