@@ -215,21 +215,18 @@ def _unit_and_step_errors(
     The step has its own error only when no failed unit already states it.
     """
     assert isinstance(plan.selection, CurrentStepUnits)
-    failed = [
-        (index, unit)
-        for index, unit in enumerate(plan.selection.units)
-        if unit.error is not None
-    ]
+    unit_errors = set()
     units_by_error: dict[str, list[int]] = {}
-    for index, unit in failed:
+    for index, unit in enumerate(plan.selection.units):
+        if unit.error is None:
+            continue
+        unit_errors.add(unit.error)
         if unit.failed_delivery is None:
             units_by_error.setdefault(unit.error, []).append(index)
-    if not failed:
+    if not unit_errors:
         return {}, plan.result.error
     step_error = plan.selection.infrastructure_error
-    if any(unit.error == step_error for _, unit in failed):
-        step_error = None
-    return units_by_error, step_error
+    return units_by_error, None if step_error in unit_errors else step_error
 
 
 def _completed_step_plan(
@@ -268,7 +265,7 @@ def _execution_failures(
 ) -> list[FailureRow]:
     """Project already selected failures without reopening their source authority."""
     rows: list[FailureRow] = []
-    origins: dict[str, int] = {}
+    origins: dict[str | None, int] = {}
     for member in members:
         previous_count = len(rows)
         source = member.source
@@ -455,6 +452,7 @@ def _curator_failure(
     except ValidationError as error:
         msg = "Curator failure diagnostics are malformed"
         raise StoreIntegrityError(msg) from error
+    assert result.execution_run_id is not None
     if result.timestamp_start is not None:
         relative = failure_log_relative_path(
             result.execution_run_id, result.timestamp_start
