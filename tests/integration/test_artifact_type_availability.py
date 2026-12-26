@@ -211,3 +211,47 @@ def test_type_registered_later_extends_an_existing_store(
         """,
         tmp_path,
     )
+
+
+@pytest.mark.parametrize("first", ["read", "repair", "run"])
+def test_kill_while_creating_the_table_of_a_new_type_leaves_a_usable_store(
+    tmp_path: Path, first: str
+) -> None:
+    """Delta Lake makes the log folder and a temporary file before the first commit."""
+    _process(
+        """
+        with pipeline("first") as manager:
+            succeed(manager.run(DataGenerator, params={"count": 2, "seed": 1}))
+        """,
+        tmp_path,
+        installed=False,
+    )
+    log = tmp_path / "delta/artifacts/application_notes/_delta_log"
+    log.mkdir(parents=True)
+    (log / "00000000000000000000.json#1").write_text("{")
+    _process(
+        f"""
+        import integration_registration_application as application
+        from fsspec.implementations.local import LocalFileSystem
+        from artisan.storage.io.repair import repair_store
+
+        def read():
+            store = ArtifactStore(delta)
+            assert all(store.get_artifact(file).content for file in ids("csv"))
+            assert inspect_step(delta, 0).height == 2
+
+        def repair():
+            report = repair_store(fs=LocalFileSystem(), apply=True, **roots)
+            assert {{item.classification for item in report.items}} <= {{"complete"}}
+
+        def run():
+            with pipeline("second") as manager:
+                files = succeed(manager.run(DataGenerator, params={{"count": 2, "seed": 1}}))
+                succeed(manager.run(application.ApplicationNoteWriter, inputs={{"dataset": files.output("datasets")}}))
+            assert len(ids("application_note")) == 2
+
+        for action in ({first}, read, repair, run, read, repair):
+            action()
+        """,
+        tmp_path,
+    )

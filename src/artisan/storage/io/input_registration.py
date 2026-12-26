@@ -24,7 +24,11 @@ from artisan.storage.core.table_schemas import (
 )
 from artisan.storage.io.bounded_evidence import DiskTable
 from artisan.storage.io.bounded_io import write_parquet_rows
-from artisan.storage.io.delta_files import DeltaSnapshot, append_table_files
+from artisan.storage.io.delta_files import (
+    DeltaSnapshot,
+    append_table_files,
+    table_exists,
+)
 from artisan.storage.io.input_registration_plan import (
     REGISTRATION_TABLES,
     InputRegistrationPlan,
@@ -453,7 +457,7 @@ def _verify_effects(
     paths = set(retained_table_paths()) | {table.value for table in FRAMEWORK_SCHEMAS}
     paths.discard(TablePath.LOGICAL_COMMITS.value)
     for path in sorted(paths):
-        exists = committer.fs.exists(uri_join(committer.delta_root, path, "_delta_log"))
+        exists = table_exists(uri_join(committer.delta_root, path), fs=committer.fs)
         if not exists and plan.table(path) is not None:
             msg = "Registration is missing a declared table effect"
             raise StoreIntegrityError(msg)

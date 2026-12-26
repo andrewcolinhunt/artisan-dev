@@ -27,6 +27,7 @@ from artisan.storage.io.delta_files import (
     DeltaSnapshot,
     append_table_files,
     create_table,
+    table_exists,
 )
 from artisan.utils.hashing import STREAM_CHUNK_BYTES
 
@@ -55,6 +56,28 @@ def _frames(count=5):
             },
             schema=SCHEMA,
         )
+
+
+@pytest.mark.parametrize("leftover", [(), ("00000000000000000000.json#1",)])
+def test_table_is_created_over_the_log_folder_of_a_killed_creation(
+    tmp_path: Path, leftover: tuple[str, ...]
+) -> None:
+    """Delta Lake makes the log folder, then a temporary file, then the commit."""
+    root, fs = str(tmp_path / "table"), LocalFileSystem()
+    log = Path(root, "_delta_log")
+    log.mkdir(parents=True)
+    for name in leftover:
+        (log / name).write_text("{")
+    assert not table_exists(root, fs=fs)
+
+    create_table(root, SCHEMA, fs=fs)
+    assert table_exists(root, fs=fs)
+    snapshot = DeltaSnapshot(root, SCHEMA, fs=fs)
+    append_table_files(snapshot, _frames(2), step_number=7, statistics_columns=["id"])
+
+    create_table(root, SCHEMA, fs=fs)
+    rows = pl.concat(DeltaSnapshot(root, SCHEMA, fs=fs).iter_frames())
+    assert rows.equals(pl.concat(_frames(2)))
 
 
 def test_snapshot_reads_arrow_table_actions(tmp_path, monkeypatch):

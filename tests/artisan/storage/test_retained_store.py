@@ -24,6 +24,7 @@ from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_PATH
 from artisan.storage.core.curator_reader import CuratorReader
+from artisan.storage.core.curator_view import capture_curator_view
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.core.store_format import initialize_retained_store
@@ -288,6 +289,38 @@ def test_explicit_create_finishes_same_domain_interrupted_initialization(
         root, files, fs=fs, storage_options=storage.delta_storage_options()
     )
     assert _objects(fs, root) == completed
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        ArtifactTypeDef.get("csv").table_path,
+        TablePath.STEPS.value,
+        ASSIGNMENT_DECISIONS_PATH,
+    ],
+)
+def test_log_folder_without_a_commit_counts_as_a_missing_table(
+    raw_backend_fs: Backend, table: str
+) -> None:
+    """A process killed while it creates a table leaves only the folder."""
+    fs, _, base = raw_backend_fs
+    root, files = f"{base}/candidate", f"{base}/managed"
+    create_retained_store(root, files, fs=fs)
+    fs.rm(uri_join(root, table), recursive=True)
+    fs.makedirs(uri_join(root, table, "_delta_log"))
+
+    if table == ArtifactTypeDef.get("csv").table_path:
+        committer = open_retained_store(root, files, fs=fs)
+        assert table not in {
+            item.table_path for item in capture_curator_view(committer).tables
+        }
+    else:
+        with pytest.raises(StoreIntegrityError, match="missing required table"):
+            open_retained_store(root, files, fs=fs)
+
+    create_retained_store(root, files, fs=fs)
+    committer = open_retained_store(root, files, fs=fs)
+    RetainedStepTracker(committer, "store-test").create_attempt(_pending_step())
 
 
 def test_create_does_not_repair_a_missing_table_after_lifecycle_data(
