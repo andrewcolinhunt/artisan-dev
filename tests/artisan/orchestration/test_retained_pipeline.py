@@ -394,7 +394,7 @@ def test_pre_worker_errors_use_the_submission_credential_recorder(
 
 @pytest.mark.parametrize("curator", [False, True])
 @pytest.mark.parametrize("literal", [False, True])
-def test_supplied_empty_inputs_skip_before_software_and_stop_later_work(
+def test_supplied_empty_inputs_skip_before_software_and_later_work_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, curator: bool, literal: bool
 ) -> None:
     pipeline, runner = _pipeline(tmp_path)
@@ -413,19 +413,17 @@ def test_supplied_empty_inputs_skip_before_software_and_stop_later_work(
         assert not read_current_step_outputs(
             pipeline_store(pipeline), result.step_run_id
         )
-        later = pipeline.run(DynamicCurator)
-        assert later.status == StepStatus.SKIPPED
-        assert later.metadata == {"skip_reason": "pipeline_stopped"}
         assert runner.resolutions == runner.curator_resolutions == 0
         assert not runner.packs
         assert runner.curator_launches == 0
+        assert pipeline.run(DynamicCurator).status == StepStatus.SUCCEEDED
 
 
 @pytest.mark.parametrize(
     "inputs",
     [None, {}, {"unknown": []}, {"structure": [], "unknown": []}],
 )
-def test_invalid_empty_input_contract_fails_instead_of_stopping_pipeline(
+def test_invalid_empty_input_contract_fails_instead_of_skipping(
     tmp_path: Path, inputs: PipelineInputs
 ) -> None:
     pipeline, runner = _pipeline(tmp_path)
@@ -641,15 +639,18 @@ class _OptionalHistory(SummarizeMetrics):
     }
 
 
-def test_zero_groups_skip_without_stopping_and_mixed_whole_stream_runs(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "group_by", [None, GroupByStrategy.ZIP, GroupByStrategy.CROSS_PRODUCT]
+)
+def test_zero_groups_skip_and_mixed_whole_stream_runs(
+    tmp_path: Path, group_by: GroupByStrategy | None
 ) -> None:
     pipeline, runner = _pipeline(tmp_path)
     with pipeline:
         skipped = pipeline.run(
             _PairedInputs,
             inputs={"structure": [structure(0)], "other": []},
-            group_by=GroupByStrategy.CROSS_PRODUCT,
+            group_by=group_by,
         )
         assert skipped.status == StepStatus.SKIPPED
         assert skipped.metadata["skip_reason"] == "no_outer_work"
@@ -676,9 +677,7 @@ def test_all_empty_whole_stream_skips_before_scientific_invocation(
         assert result.metadata["skip_reason"] == "empty_inputs"
         assert len(SummarizeMetrics.observed) == observed
         assert runner.resolutions == 0
-        assert (
-            pipeline.run(DynamicCurator).metadata["skip_reason"] == "pipeline_stopped"
-        )
+        assert pipeline.run(DynamicCurator).status == StepStatus.SUCCEEDED
 
 
 def test_empty_curator_source_reference_type_is_verified_before_skip(
@@ -715,7 +714,7 @@ def test_curator_without_supplied_boundary_still_executes_empty_contract(
         assert pipeline.run(DynamicCurator).status == StepStatus.SUCCEEDED
 
 
-def test_empty_consumer_stops_already_queued_independent_work(tmp_path: Path) -> None:
+def test_empty_consumer_leaves_queued_independent_work_running(tmp_path: Path) -> None:
     pipeline, runner = _pipeline(tmp_path)
     runner.release.clear()
     with pipeline:
@@ -729,9 +728,64 @@ def test_empty_consumer_stops_already_queued_independent_work(tmp_path: Path) ->
         runner.release.set()
         assert source.result().status == StepStatus.SUCCEEDED
         assert consumer.result().metadata["skip_reason"] == "empty_inputs"
-        assert later.result().metadata["skip_reason"] == "pipeline_stopped"
+        assert later.result().status == StepStatus.SUCCEEDED
         assert runner.resolutions == 1
-        assert runner.curator_resolutions == 0
+
+
+@pytest.mark.parametrize("wiring", ["result", "future", "pipeline", "saved"])
+def test_empty_branch_skips_its_dependents_while_other_branch_runs(
+    tmp_path: Path, wiring: str
+) -> None:
+    pipeline, _ = _pipeline(tmp_path)
+
+    def run(operation: type[OperationDefinition], name: str, **inputs: Any) -> Any:
+        future = pipeline.submit(operation, inputs=inputs, name=name)
+        result = future.result()
+
+        def output(role: str) -> OutputReference:
+            if wiring == "pipeline":
+                return pipeline.output(name, role)
+            if wiring == "future":
+                return future.output(role)
+            saved = pipeline.get_step(result.step_number)
+            assert saved == result
+            return (saved if wiring == "saved" else result).output(role)
+
+        return result, output
+
+    with pipeline:
+        _, empty = run(_EmptyStructure, "empty", structure=[structure(0)])
+        first, first_output = run(
+            Transform, "first_dependent", structure=empty("structure")
+        )
+        second, second_output = run(
+            Merge, "second_dependent", a=first_output("structure")
+        )
+        _, kept = run(Transform, "kept", structure=[structure(1)])
+        paired, _ = run(
+            _PairedInputs,
+            "paired",
+            structure=kept("structure"),
+            other=second_output("merged"),
+        )
+        merged, _ = run(
+            Merge,
+            "merged",
+            a=kept("structure"),
+            b=second_output("merged"),
+        )
+        assert first.status == second.status == paired.status == StepStatus.SKIPPED
+        assert merged.status == StepStatus.SUCCEEDED
+        summary = pipeline.finalize()
+    assert {step["name"]: step["skip_reason"] for step in summary["steps"]} == {
+        "empty": None,
+        "first_dependent": "empty_inputs",
+        "second_dependent": "empty_inputs",
+        "kept": None,
+        "paired": "no_outer_work",
+        "merged": None,
+    }
+    assert summary["overall_success"]
 
 
 def test_cancel_after_input_resolution_skips_partitioning(

@@ -262,7 +262,7 @@ def test_history_keeps_latest_positions_start_times_and_unknown_ownership(
     first = RetainedStepTracker(committer, "first")
     initial = _pending(first, "a")
     started = first.current_state(initial.step_run_id).timestamp
-    first.skip_pending(initial.step_run_id, reason="empty_inputs")
+    first.skip_pending(initial.step_run_id)
     replacement = _pending(first, "b")
     first.transition(replacement.step_run_id, StepStatus.PENDING, StepStatus.RUNNING)
     for status in (CancellationStatus.REQUESTED, CancellationStatus.UNKNOWN):
@@ -273,7 +273,7 @@ def test_history_keeps_latest_positions_start_times_and_unknown_ownership(
         )
     second = RetainedStepTracker(committer, "second")
     later = _pending(second, "c")
-    second.skip_pending(later.step_run_id, reason="empty_inputs")
+    second.skip_pending(later.step_run_id)
     history = list_retained_runs(committer)
     assert history["pipeline_run_id"].to_list() == ["second", "first"]
     assert history["step_count"].to_list() == [1, 1]
@@ -469,7 +469,7 @@ def test_captured_lifecycle_does_not_splice_a_new_attempt(
 ) -> None:
     tracker = RetainedStepTracker(committer, "run")
     first = _pending(tracker, "a")
-    tracker.skip_pending(first.step_run_id, reason="empty_inputs")
+    tracker.skip_pending(first.step_run_id)
     snapshot = RetainedReadSnapshot.snapshot
     inserted = False
 
@@ -503,7 +503,7 @@ def test_lifecycle_tamper_is_rejected_by_the_next_history_read(
 ) -> None:
     tracker = RetainedStepTracker(committer, "run")
     record = _pending(tracker, "a")
-    tracker.skip_pending(record.step_run_id, reason="empty_inputs")
+    tracker.skip_pending(record.step_run_id)
     assert list_retained_runs(committer)["last_status"].to_list() == ["skipped"]
     path = uri_join(committer.delta_root, TablePath.STEPS.value)
     pl.read_delta(path).with_columns(

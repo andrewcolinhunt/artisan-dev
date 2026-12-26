@@ -84,9 +84,10 @@ worker and tool software before cache lookup; normal execution cannot install
 dependencies or deploy missing targets.
 
 **Empty input handling.** If the caller supplies input roles and all resolve
-empty, Artisan records `empty_inputs` and stops later queued steps. A generator
-with no supplied inputs can still run. If partitioning yields zero units,
-Artisan records `no_outer_work` and later steps can continue.
+empty, Artisan skips the step and records `empty_inputs`. If one of several
+paired roles is empty, no units remain and Artisan records `no_outer_work`.
+Later steps still run; those that receive only empty inputs are skipped too. A
+generator with no supplied inputs always runs.
 
 ### Multi-input pairing
 

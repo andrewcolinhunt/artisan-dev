@@ -499,7 +499,7 @@ def test_run_publication_rejects_hidden_pending_attempt_and_cleans_mutated_copy(
         _export(committer, target)
     assert not target.exists()
     tracker = RetainedStepTracker(committer, "synthetic-pipeline")
-    tracker.skip_pending("e" * 32, reason="empty_inputs")
+    tracker.skip_pending("e" * 32)
     write = inspection._write_inspection
 
     def mutate(

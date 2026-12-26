@@ -98,8 +98,6 @@ def test_initial_pending_row_and_every_terminal_copy_are_safe(
     with _manager(tmp_path) as manager:
         raw = "durable-nested-plaintext"
         params = {"nested": {"supplied": raw}, "fail": outcome == "failure"}
-        if outcome == "skip":
-            assert manager.run(IngestCSV, inputs=[]).status == StepStatus.SKIPPED
         if outcome == "cancel":
             manager.cancel()
         create = RetainedStepTracker.create_attempt
@@ -125,6 +123,7 @@ def test_initial_pending_row_and_every_terminal_copy_are_safe(
         monkeypatch.setattr(RetainedStepTracker, "create_attempt", create_attempt)
         result = manager.run(
             DurableCurator,
+            inputs=[] if outcome == "skip" else None,
             params=params,
             runner_resources={"extra": {"api_token": resource_secret}},
             step_runner=NativePipelineRunner(pipeline_store(manager)),

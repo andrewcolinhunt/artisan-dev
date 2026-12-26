@@ -67,7 +67,7 @@ def test_list_runs_reuses_manager_binding_with_fresh_history(
         assert pipeline.list_runs().is_empty()
         tracker.create_attempt(record)
         assert pipeline.list_runs()["last_status"].to_list() == ["pending"]
-        tracker.skip_pending(record.step_run_id, reason="empty_inputs")
+        tracker.skip_pending(record.step_run_id)
         history = pipeline.list_runs()
         assert history["last_status"].to_list() == ["skipped"]
     assert history.equals(list_runs(pipeline.config.delta_root))

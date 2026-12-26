@@ -43,6 +43,16 @@ def test_unequal_paired_streams_fail_before_yielding(
         next(partitions)
 
 
+@pytest.mark.parametrize(
+    "strategy", [None, GroupByStrategy.ZIP, GroupByStrategy.CROSS_PRODUCT]
+)
+def test_one_empty_paired_stream_leaves_nothing_to_run(
+    strategy: GroupByStrategy | None,
+) -> None:
+    policy = InvocationPolicy(group_by=strategy)
+    assert list(partition_local_inputs({"a": [1, 2], "b": []}, policy)) == []
+
+
 def test_whole_stream_reducer_keeps_unequal_and_empty_roles() -> None:
     policy = InvocationPolicy(
         independent_input_streams=True, per_artifact_dispatch=False

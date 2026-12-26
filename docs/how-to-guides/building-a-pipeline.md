@@ -183,7 +183,8 @@ print(summary["overall_success"])
 Call `finalize()` when you have finished submitting steps, including when every
 step used `run()`. It releases the pipeline's executor and runner resources.
 `overall_success` is true when the run has at least one step and every current
-step succeeded or was skipped. Check individual statuses when skipped work matters.
+step succeeded or was skipped. When skipped work matters, check `status` and
+`skip_reason` in each entry of `summary["steps"]`.
 
 ---
 

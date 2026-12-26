@@ -135,19 +135,26 @@ step reuses eligible successful units and executes the remaining units. With
 
 ---
 
-## Empty inputs and pipeline stopping
+## Empty inputs skip a step
 
-When a supplied input boundary is empty, Artisan records
-`status="skipped"` and `metadata["skip_reason"] == "empty_inputs"` on the
-returned `StepResult`. This can happen after a filter removes every item or an
-upstream step produces nothing.
+When every input supplied to a step is empty, Artisan skips that step. This can
+happen after a filter removes every item or an upstream step produces nothing.
+The returned `StepResult` has `status="skipped"` and a reason in
+`metadata["skip_reason"]`:
 
-After validating that empty boundary, the manager stops subsequent work
-for that pipeline. Later submissions, including independent steps, are skipped
-with `metadata["skip_reason"] == "pipeline_stopped"`. A source operation with
-no input contract can still start a pipeline normally. A valid nonempty
-boundary that produces zero pairing groups skips that step with
-`metadata["skip_reason"] == "no_outer_work"` without stopping the pipeline.
+| Reason | Meaning |
+| --- | --- |
+| `empty_inputs` | Every supplied input was empty |
+| `no_outer_work` | Pairing left no work because one of the paired inputs was empty |
+
+A skip affects only the steps that need its outputs. `output(role)` still works
+on a skipped result and refers to no artifacts, so a step that receives nothing
+else is skipped in turn. Steps on other branches run as usual. An operation that
+takes whole streams, such as `Merge`, runs on the inputs that do have artifacts.
+
+`finalize()` counts a skipped step as success, because selecting nothing can be
+a valid result. Each entry in its `steps` list has a `skip_reason`, which is
+`None` for steps that were not skipped.
 
 ---
 

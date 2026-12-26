@@ -67,9 +67,7 @@ def test_resume_checks_all_attempt_requirements_before_recovery(
                 }
             )
             pipeline_tracker(manager).create_attempt(copied)
-            pipeline_tracker(manager).skip_pending(
-                copied.step_run_id, reason="pipeline_stopped"
-            )
+            pipeline_tracker(manager).skip_pending(copied.step_run_id)
     recover = Mock(side_effect=AssertionError("recovery before requirement check"))
     bootstrap = Mock(wraps=module.bootstrap_applications)
     monkeypatch.setattr(module, "recover_pipeline_results", recover)

@@ -59,6 +59,12 @@ User-facing changes are recorded here using
 
 ### Changed
 
+- **A step with empty inputs no longer stops the rest of the run.** Only steps
+  that need its outputs are skipped; other branches run. `ZIP` pairing with one
+  empty input now skips the step instead of failing it. `StepResult.output(role)`
+  works on a skipped result and refers to no artifacts. Each entry in the `steps`
+  list from `finalize()` has a `skip_reason`. The `pipeline_stopped` reason is
+  gone. See [empty inputs](docs/concepts/error-handling.md#empty-inputs-skip-a-step).
 - Rename `execute_as_tool` to `run_function_as_command` in operation classes.
   Upgrade Artisan in both the worker and the command environment.
 - The Modal runner now ships with Artisan. Install `dexterity-artisan[modal]`

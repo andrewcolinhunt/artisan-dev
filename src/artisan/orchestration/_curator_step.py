@@ -74,9 +74,7 @@ class CuratorStep:
             self.check_cancelled()
             source = self.source
             if isinstance(source, CapturedStepRequest):
-                skipped = run.wait_to_start(self, source.inputs)
-                if skipped is not None:
-                    return skipped
+                run.wait_to_start(self, source.inputs)
                 operation = cast(OperationDefinition, source.instantiate())
                 inputs = resolve_curator_inputs(
                     source.inputs,
@@ -87,7 +85,7 @@ class CuratorStep:
                     input_specs=operation.inputs,
                 )
                 if inputs and not any(inputs.values()):
-                    return run.stop_for_empty_inputs(self)
+                    return run.skip_empty_inputs(self)
                 run.check_cancellation(self)
             else:
                 operation = source.operation

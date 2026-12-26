@@ -122,9 +122,11 @@ supply explicit local source roots and do not alter identifiers behind semantic
 references.
 
 Omit an input role to use its declared fixed artifacts, if any. Supply an empty
-list to select no artifacts for that role. An empty input boundary can skip the
-step and stop later pipeline work. Preserve ordered duplicates unless the
-selected curator deliberately deduplicates.
+list to select no artifacts for that role. A step whose inputs are all empty, or
+that pairs an empty input with another, is skipped. Its `output(role)` still wires
+later steps and selects nothing; independent steps run. `finalize()` counts skips
+as success, so check each step's `skip_reason` when an empty result matters.
+Preserve ordered duplicates unless the selected curator deliberately deduplicates.
 
 ## Apply execution controls at the boundary
 
