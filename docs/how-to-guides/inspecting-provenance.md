@@ -370,7 +370,7 @@ For that task, use the run-scoped inspection helpers above.
 
 ## Diagnose failures and timing
 
-Start with the selected run's status, then retrieve failed execution details:
+Start with the selected run's status, then retrieve the details of its failures:
 
 ```python
 from artisan.visualization import inspect_failures
@@ -380,9 +380,18 @@ failures = inspect_failures(delta_root, pipeline_run_id=run_id)
 print(failures)
 ```
 
-The failure report includes execution IDs, error codes, recovery hints, and log
-locations. Use an execution ID to [inspect command evidence or replay the
-execution](debugging-executions.md).
+The `error` column of `inspect_pipeline` is a shortened summary. The failure
+report has the full error text. Its `scope` column says whether a row describes a
+failed `execution`, failed `unit`s that have no execution record (listed in
+`units`), or the `step` itself.
+
+Rows with `execution` scope also include the execution ID and any error code,
+recovery hint, and log location. Use the execution ID to [inspect command
+evidence or replay the execution](debugging-executions.md).
+
+With `pipeline_run_id`, the report covers the current attempt of each step, so a
+failure disappears after a later attempt succeeds. Without it, the report is a
+history of every attempt in every run in the store.
 
 For phase-level timing:
 

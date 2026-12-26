@@ -54,6 +54,9 @@ Use `execution_run_id` from an execution record or failure report:
 artisan failures --delta-root runs/delta --json
 ```
 
+Only failures with `execution` scope have an ID to replay. Failures with `unit` or
+`step` scope have no recorded execution; read their `error` instead.
+
 A pipeline or step ID does not identify one unit. For a composite, select its
 outer execution ID; internal calls are part of that same recorded boundary.
 

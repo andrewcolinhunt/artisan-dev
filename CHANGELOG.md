@@ -70,6 +70,13 @@ User-facing changes are recorded here using
   no longer reinstalls dependencies. Call `prepare` again after upgrading, also for
   Apptainer images. Existing results stay reusable, because software identities are
   unchanged. A provider that builds paths from `target.prefix` must call `native_executable` instead.
+- Failure reports now include every failed step and its reason, also when a step
+  failed before its units ran or a worker crashed. `inspect_failures`,
+  `artisan failures` and `diagnose_run` have a `scope` column (`execution`, `unit`
+  or `step`) and a `units` column. `unit` and `step` rows have no
+  `execution_run_id`, so filter on `scope` before using it. `inspect_pipeline` has
+  a short `error` column. See
+  [failures](docs/how-to-guides/inspecting-provenance.md#diagnose-failures-and-timing).
 - When several current steps share a name, pipeline wiring, named artifact
   inspection, failure logs and metric requests select the highest step number
   in the run. A pending or failed attempt at that position still takes
