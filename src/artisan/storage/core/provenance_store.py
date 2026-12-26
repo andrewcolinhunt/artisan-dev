@@ -13,6 +13,7 @@ import polars as pl
 from fsspec import AbstractFileSystem
 
 from artisan.schemas.enums import TablePath
+from artisan.storage.core.curator_view import CuratorView
 from artisan.storage.core.store_read_scope import (
     active_query_view,
     bind_store_reads,
@@ -21,6 +22,7 @@ from artisan.storage.core.store_read_scope import (
 )
 
 if TYPE_CHECKING:
+    from artisan.storage.core.curator_lineage import AcceptedLineage
     from artisan.storage.core.query_view import QueryScope, QueryView
 
 
@@ -451,6 +453,26 @@ class ProvenanceStore:
         if role is not None:
             df = df.filter(pl.col("role") == role)
         return df
+
+    @with_read_scope
+    def load_accepted_lineage(self, *, before_step: int) -> AcceptedLineage:
+        """Load exact ancestry for this run's accepted outputs and curator inputs.
+
+        Use it instead of artifact edges when equal content from several
+        executions must not be mixed.
+
+        Args:
+            before_step: Leave out this step of the run and later ones.
+
+        Returns:
+            Outputs and parents of the admitted curator's owning run. Ordinary
+            stores select the latest run and have no curator inputs.
+        """
+        view = self._view
+        if not isinstance(view, CuratorView):
+            msg = "Accepted lineage requires an active query of a live store"
+            raise RuntimeError(msg)
+        return view.accepted_lineage(before_step=before_step)
 
     @with_read_scope
     def load_step_name_map(self, pipeline_run_id: str | None = None) -> dict[int, str]:

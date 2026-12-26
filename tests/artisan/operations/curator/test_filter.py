@@ -1,12 +1,13 @@
-"""Unit tests for the Filter operation (forward-walk metric discovery).
+"""Unit tests for the Filter operation (metric matching by lineage).
 
 Tests cover:
 - Class attributes (hydrate_inputs, etc.)
 - Single and multi-criterion evaluation (all operators)
-- Forward metric discovery (descendant metrics via provenance walk)
+- Metric matching (nearest items, measured ancestors, the ``metrics`` input)
 - Step disambiguation (step/step_number fields on Criterion)
 - Collision detection (same field from multiple steps)
-- Edge cases (empty criteria, missing field, type mismatch, empty passthrough)
+- Conflicting, missing, null and non-finite values
+- Edge cases (empty criteria, unknown field or step, empty passthrough)
 - Chunked evaluation (chunk_size parameter, boundary tests, diagnostics)
 - Passthrough failures mode
 - Nested metric values
@@ -25,9 +26,13 @@ from artisan.operations.curator.filter import (
     Criterion,
     Filter,
     _criterion_to_expr,
-    _flatten_struct_columns,
 )
 from artisan.schemas.artifact.types import ArtifactTypes
+from artisan.storage.core.curator_lineage import (
+    OUTPUTS_SCHEMA,
+    PARENTS_SCHEMA,
+    AcceptedLineage,
+)
 
 
 def pad_id(short_id: str) -> str:
@@ -37,35 +42,12 @@ def pad_id(short_id: str) -> str:
 
 def _df(ids: list[str]) -> pl.DataFrame:
     """Create a DataFrame with artifact_id column."""
-    return pl.DataFrame({"artifact_id": ids})
+    return pl.DataFrame({"artifact_id": ids}, schema={"artifact_id": pl.String})
 
 
 def _make_inputs(roles: dict[str, list[str]]) -> dict[str, pl.DataFrame]:
     """Build dict[str, pl.DataFrame] from {role: [short_ids]}."""
     return {role: _df([pad_id(sid) for sid in ids]) for role, ids in roles.items()}
-
-
-def _build_edges_df(
-    edges: list[tuple[str, str]],
-    *,
-    include_target_type: bool = False,
-    type_map: dict[str, str] | None = None,
-) -> pl.DataFrame:
-    """Build provenance edges DataFrame from (source, target) pairs."""
-    if not edges:
-        schema = {"source_artifact_id": pl.String, "target_artifact_id": pl.String}
-        if include_target_type:
-            schema["target_artifact_type"] = pl.String
-        return pl.DataFrame(schema=schema)
-
-    data: dict[str, list[str]] = {
-        "source_artifact_id": [e[0] for e in edges],
-        "target_artifact_id": [e[1] for e in edges],
-    }
-    if include_target_type:
-        type_map = type_map or {}
-        data["target_artifact_type"] = [type_map.get(e[1], "csv") for e in edges]
-    return pl.DataFrame(data)
 
 
 def _make_metrics_df(
@@ -89,54 +71,93 @@ def _build_forward_walk_store(
     edges: list[tuple[str, str]],
     metric_values: dict[str, dict],
     *,
-    type_map: dict[str, str] | None = None,
     step_name_map: dict[int, str] | None = None,
+    other_run_edges: list[tuple[str, str]] = (),
+    input_edges: list[tuple[str, str]] = (),
+    passed_along: list[tuple[int, str]] = (),
 ) -> Mock:
-    """Build a mock artifact store for forward-walk metric discovery.
+    """Build a mock artifact store for one run whose steps each ran once.
 
     Args:
-        step_map: {artifact_id: step_number}.
-        edges: List of (source, target) provenance edges.
+        step_map: {artifact_id: step_number} for this run's accepted outputs.
+        edges: (source, target) links recorded by the step of the target.
         metric_values: {metric_artifact_id: values_dict} for load_metrics_df.
-        type_map: {artifact_id: artifact_type} for edge type annotations.
         step_name_map: {step_number: step_name} for load_step_name_map.
+        other_run_edges: Links that only an execution of another run recorded.
+        input_edges: Links recorded by the execution behind the metrics input.
+            A given metric without any is a bare artifact ID.
+        passed_along: (step_number, artifact_id) for steps that accepted an
+            output of an earlier step again.
     """
     store = Mock()
+    store.given = {}
+    store.links = [
+        *((f"step-{step_map[target]}", source, target) for source, target in edges),
+        *(("other-run", *edge) for edge in other_run_edges),
+        *(("input", *edge) for edge in input_edges),
+    ]
 
-    if type_map is None:
-        type_map = {}
-        for mid in metric_values:
-            type_map[mid] = "metric"
+    def output_id(artifact_id: str) -> str:
+        number = step_map.get(artifact_id)
+        owner = "other-run" if number is None else f"step-{number}"
+        return f"{owner}:{artifact_id}"
 
-    edges_df = _build_edges_df(edges, include_target_type=True, type_map=type_map)
-    plain_edges_df = _build_edges_df(edges)
+    def load_accepted_lineage(*, before_step: int) -> AcceptedLineage:
+        given = {aid for owner, _, aid in store.links if owner == "input"}
+        metric_ids = {
+            aid: f"input:{aid}" if aid in given else aid
+            for aid in store.given.get("metrics", ())
+        }
+        accepted = [
+            *((number, output_id(aid)) for aid, number in step_map.items()),
+            *((number, output_id(aid)) for number, aid in passed_along),
+            *(
+                (int(owner.removeprefix("step-")), f"{owner}:{aid}")
+                for owner, _, aid in store.links
+                if owner.startswith("step-")
+            ),
+        ]
+        rows = [
+            *(
+                (number, None, item)
+                for number, item in accepted
+                if number < before_step
+            ),
+            *(
+                (None, "passthrough", output_id(aid))
+                for aid in store.given.get("passthrough", ())
+            ),
+            *((None, "metrics", item) for item in metric_ids.values()),
+        ]
+        outputs = [
+            (
+                number,
+                role,
+                "metric" if item.split(":")[-1] in metric_values else "data",
+                item.split(":")[-1],
+                item,
+            )
+            for number, role, item in rows
+        ]
+        parents = [
+            (used_as, f"{owner}:{target}", output_id(source), source)
+            for owner, source, target in store.links
+            for used_as in {f"{owner}:{target}", metric_ids.get(target, target)}
+            if used_as in {f"{owner}:{target}", target}
+        ]
+        return AcceptedLineage(
+            outputs=pl.DataFrame(outputs, schema=OUTPUTS_SCHEMA, orient="row").unique(),
+            parents=pl.DataFrame(parents, schema=PARENTS_SCHEMA, orient="row"),
+        )
 
-    steps = list(step_map.values())
-    if steps:
-        store.provenance.get_step_range.return_value = (min(steps), max(steps))
-    else:
-        store.provenance.get_step_range.return_value = None
-
-    def _load_edges(step_min, step_max, *, include_target_type=False):
-        if include_target_type:
-            return edges_df
-        return plain_edges_df
-
-    store.provenance.load_edges_df.side_effect = _load_edges
-
+    store.provenance.load_accepted_lineage.side_effect = load_accepted_lineage
     metrics_df = _make_metrics_df(metric_values)
-    store.load_metrics_df.side_effect = lambda ids: (
-        metrics_df.filter(pl.col("artifact_id").is_in(ids))
-        if ids
-        else pl.DataFrame(schema={"artifact_id": pl.String, "content": pl.Binary})
+    store.load_metrics_df.side_effect = lambda ids: metrics_df.filter(
+        pl.col("artifact_id").is_in(ids)
     )
-
-    store.provenance.load_step_map.side_effect = lambda ids=None: (
-        {aid: sn for aid, sn in step_map.items() if ids is None or aid in ids}
-    )
-
-    store.provenance.load_step_name_map.return_value = step_name_map or {}
-
+    store.provenance.load_step_name_map.return_value = {
+        number: f"step_{number}" for number in step_map.values()
+    } | (step_name_map or {})
     return store
 
 
@@ -229,8 +250,10 @@ class TestFilterClassAttributes:
     def test_no_runtime_defined_inputs(self):
         assert not getattr(Filter, "runtime_defined_inputs", False)
 
-    def test_no_independent_input_streams(self):
-        assert not getattr(Filter, "independent_input_streams", False)
+    def test_metrics_input_is_optional_and_may_differ_in_length(self):
+        assert Filter.inputs["metrics"].artifact_type == ArtifactTypes.METRIC
+        assert Filter.inputs["metrics"].required is False
+        assert Filter.independent_input_streams is True
 
 
 class TestFilterSingleCriterion:
@@ -247,7 +270,7 @@ class TestFilterSingleCriterion:
 
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
 
@@ -264,7 +287,7 @@ class TestFilterSingleCriterion:
 
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
 
@@ -286,7 +309,7 @@ class TestFilterMultipleArtifacts:
 
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a", "pt_b"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
 
@@ -339,7 +362,7 @@ class TestFilterAllOperators:
         )
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=simple_store,
         )
         passed = result.passthrough["passthrough"]
@@ -359,29 +382,30 @@ class TestFilterEdgeCases:
 
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
 
         assert result.success
         assert ids["pt_a"] in result.passthrough["passthrough"]
 
-    def test_missing_field_fails(self, lineage_store):
-        """Criterion references nonexistent field -> artifact fails."""
+    def test_missing_field_raises(self, lineage_store):
+        """An unknown field raises and lists the fields that exist."""
         op = Filter(
             params=Filter.Params(
                 criteria=[Criterion(metric="nonexistent", operator="gt", value=0.5)]
             )
         )
 
-        result = op.execute_curator(
-            inputs=_make_inputs({"passthrough": ["pt_a"]}),
-            step_number=0,
-            artifact_store=lineage_store,
-        )
-
-        assert result.success
-        assert len(result.passthrough["passthrough"]) == 0
+        with pytest.raises(
+            ValueError,
+            match="has the field 'nonexistent'. Fields: component_score, n_chainbreaks, score",
+        ):
+            op.execute_curator(
+                inputs=_make_inputs({"passthrough": ["pt_a"]}),
+                step_number=9,
+                artifact_store=lineage_store,
+            )
 
     def test_empty_passthrough_returns_empty(self, lineage_store):
         """Zero passthrough inputs -> empty result."""
@@ -393,7 +417,7 @@ class TestFilterEdgeCases:
 
         result = op.execute_curator(
             inputs={"passthrough": _df([])},
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
 
@@ -411,12 +435,12 @@ class TestFilterEdgeCases:
         with pytest.raises(ValueError, match="passthrough"):
             op.execute_curator(
                 inputs=_make_inputs({"other": ["m_qa"]}),
-                step_number=0,
+                step_number=9,
                 artifact_store=lineage_store,
             )
 
-    def test_no_descendant_metrics_fails(self):
-        """Passthrough with no descendant metrics -> artifact fails criteria."""
+    def test_no_metrics_raises(self):
+        """Items without any metrics to judge them raise."""
         pt_id = pad_id("pt")
         store = _build_forward_walk_store(
             step_map={pt_id: 0},
@@ -430,14 +454,12 @@ class TestFilterEdgeCases:
             )
         )
 
-        result = op.execute_curator(
-            inputs=_make_inputs({"passthrough": ["pt"]}),
-            step_number=0,
-            artifact_store=store,
-        )
-
-        assert result.success
-        assert len(result.passthrough["passthrough"]) == 0
+        with pytest.raises(ValueError, match="there are no metrics"):
+            op.execute_curator(
+                inputs=_make_inputs({"passthrough": ["pt"]}),
+                step_number=9,
+                artifact_store=store,
+            )
 
 
 class TestCriterionToExpr:
@@ -469,41 +491,6 @@ class TestCriterionToExpr:
         assert result["result"].to_list() == [False, True, False]
 
 
-class TestFlattenStructColumns:
-    """Tests for _flatten_struct_columns helper."""
-
-    def test_flat_columns_unchanged(self):
-        """Non-struct columns pass through unchanged."""
-        df = pl.DataFrame({"a": [1], "b": ["x"]})
-        result = _flatten_struct_columns(df)
-        assert result.columns == ["a", "b"]
-
-    def test_nested_struct_flattened(self):
-        """Struct columns get flattened to dot-separated names."""
-        df = pl.DataFrame({"a": [{"x": 1, "y": 2}]})
-        result = _flatten_struct_columns(df)
-        assert set(result.columns) == {"a.x", "a.y"}
-        assert result["a.x"][0] == 1
-
-    def test_flatten_struct_field_name_collision(self):
-        """Struct field with same name as top-level column doesn't crash."""
-        df = pl.DataFrame(
-            {
-                "artifact_id": ["a", "b"],
-                "row_count": [10, None],
-                "summary": [None, {"cv": 0.5, "row_count": 10}],
-            }
-        )
-        result = _flatten_struct_columns(df)
-
-        assert "row_count" in result.columns
-        assert "summary.row_count" in result.columns
-        assert "summary.cv" in result.columns
-
-        assert result["row_count"][0] == 10
-        assert result["summary.row_count"][1] == 10
-
-
 class TestFilterDiagnosticsMetadata:
     """Tests for diagnostics populated in PassthroughResult.metadata."""
 
@@ -516,7 +503,7 @@ class TestFilterDiagnosticsMetadata:
         )
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a", "pt_b"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
         assert "diagnostics" in result.metadata
@@ -531,7 +518,7 @@ class TestFilterDiagnosticsMetadata:
         )
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a", "pt_b"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
         diag = result.metadata["diagnostics"]
@@ -548,7 +535,7 @@ class TestFilterDiagnosticsMetadata:
         )
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a", "pt_b"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
         crit = result.metadata["diagnostics"]["criteria"][0]
@@ -569,7 +556,7 @@ class TestFilterDiagnosticsMetadata:
         )
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a", "pt_b"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
         funnel = result.metadata["diagnostics"]["funnel"]
@@ -586,7 +573,7 @@ class TestFilterDiagnosticsMetadata:
         op = Filter(params=Filter.Params(criteria=[]))
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
         diag = result.metadata["diagnostics"]
@@ -602,27 +589,33 @@ class TestFilterDiagnosticsMetadata:
         )
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a", "pt_b"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
         diag = result.metadata["diagnostics"]
         assert diag["total_passed"] == 0
         assert diag["criteria"][0]["pass_count"] == 0
 
-    def test_diagnostics_missing_field_pass_count_zero(self, lineage_store):
-        """Nonexistent field -> pass_count=0."""
+    def test_diagnostics_missing_value_pass_count_zero(self, lineage_store):
+        """A field that is present but null -> pass_count=0 and no statistics."""
+        ids = lineage_store._ids
+        lineage_store.load_metrics_df.side_effect = lambda _ids: _make_metrics_df(
+            {ids["m_qa"]: {"score": None}, ids["m_la"]: {}}
+        )
         op = Filter(
             params=Filter.Params(
-                criteria=[Criterion(metric="nonexistent", operator="gt", value=0)]
+                criteria=[Criterion(metric="score", operator="gt", value=0)]
             )
         )
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
+        assert result.passthrough["passthrough"] == []
         diag = result.metadata["diagnostics"]
         assert diag["criteria"][0]["pass_count"] == 0
+        assert diag["criteria"][0]["stats"] == {}
 
     def test_diagnostics_total_evaluated(self, lineage_store):
         """total_evaluated reflects number of evaluable rows in wide_df."""
@@ -633,7 +626,7 @@ class TestFilterDiagnosticsMetadata:
         )
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a", "pt_b"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
         diag = result.metadata["diagnostics"]
@@ -651,7 +644,7 @@ class TestFilterDiagnosticsMetadata:
         )
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a", "pt_b"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
         assert result.metadata["diagnostics"] == {
@@ -669,6 +662,7 @@ class TestFilterDiagnosticsMetadata:
                     "value": 0.3,
                     "pass_count": 2,
                     "resolved_from_step": 2,
+                    "uses_ancestor_metrics": False,
                     "stats": {"min": 0.3, "max": 0.9, "mean": 0.6},
                 },
                 {
@@ -677,6 +671,7 @@ class TestFilterDiagnosticsMetadata:
                     "value": 0,
                     "pass_count": 1,
                     "resolved_from_step": 2,
+                    "uses_ancestor_metrics": False,
                     "stats": {"min": 0.0, "max": 2.0, "mean": 1.0},
                 },
             ],
@@ -692,7 +687,7 @@ class TestFilterDiagnosticsMetadata:
         op = Filter(params=Filter.Params(criteria=[]))
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a", "pt_b"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
         assert result.metadata["diagnostics"] == {
@@ -715,7 +710,7 @@ class TestFilterDiagnosticsMetadata:
         )
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a", "pt_b"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
         assert result.metadata["diagnostics"] == {
@@ -733,6 +728,7 @@ class TestFilterDiagnosticsMetadata:
                     "value": 0.5,
                     "pass_count": 1,
                     "resolved_from_step": 2,
+                    "uses_ancestor_metrics": False,
                     "stats": {"min": 0.3, "max": 0.9, "mean": 0.6},
                 }
             ],
@@ -765,7 +761,7 @@ class TestForwardMetricDiscovery:
         )
         result = op.execute_curator(
             inputs={"passthrough": _df([pt_id])},
-            step_number=0,
+            step_number=9,
             artifact_store=store,
         )
 
@@ -782,7 +778,6 @@ class TestForwardMetricDiscovery:
             step_map={pt_id: 0, mid_id: 1, m_id: 2},
             edges=[(pt_id, mid_id), (mid_id, m_id)],
             metric_values={m_id: {"score": 0.9}},
-            type_map={mid_id: "csv", m_id: "metric"},
         )
 
         op = Filter(
@@ -792,7 +787,7 @@ class TestForwardMetricDiscovery:
         )
         result = op.execute_curator(
             inputs={"passthrough": _df([pt_id])},
-            step_number=0,
+            step_number=9,
             artifact_store=store,
         )
 
@@ -813,20 +808,20 @@ class TestForwardMetricDiscovery:
 
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
 
         assert result.success
         assert ids["pt_a"] in result.passthrough["passthrough"]
 
-    def test_no_metrics_reachable(self):
-        """Passthrough with no reachable metrics -> fails criteria."""
-        pt_id = pad_id("pt")
+    def test_metrics_of_unrelated_artifacts_do_not_count(self):
+        """Without a match the error says how to use an ancestor's metrics."""
+        item, other, metric = pad_id("pt"), pad_id("other"), pad_id("met")
         store = _build_forward_walk_store(
-            step_map={pt_id: 0},
-            edges=[],
-            metric_values={},
+            step_map={item: 0, other: 0, metric: 1},
+            edges=[(other, metric)],
+            metric_values={metric: {"score": 0.9}},
         )
 
         op = Filter(
@@ -834,14 +829,12 @@ class TestForwardMetricDiscovery:
                 criteria=[Criterion(metric="score", operator="gt", value=0)]
             )
         )
-        result = op.execute_curator(
-            inputs={"passthrough": _df([pt_id])},
-            step_number=0,
-            artifact_store=store,
-        )
-
-        assert result.success
-        assert len(result.passthrough["passthrough"]) == 0
+        with pytest.raises(ValueError, match="name the scoring step"):
+            op.execute_curator(
+                inputs={"passthrough": _df([item])},
+                step_number=9,
+                artifact_store=store,
+            )
 
 
 class TestCollisionDetection:
@@ -876,7 +869,7 @@ class TestCollisionDetection:
         with pytest.raises(ValueError, match="multiple steps") as error:
             op.execute_curator(
                 inputs={"passthrough": _df([first_id, second_id])},
-                step_number=0,
+                step_number=9,
                 artifact_store=store,
             )
         assert f"Field '{field}'" in str(error.value)
@@ -940,7 +933,7 @@ class TestCollisionDetection:
 
         result = op.execute_curator(
             inputs={"passthrough": _df([pt_id])},
-            step_number=0,
+            step_number=9,
             artifact_store=store,
         )
 
@@ -966,15 +959,6 @@ class TestStepDisambiguation:
             },
             step_name_map={0: "generator", 1: "calc_a", 2: "calc_b"},
         )
-        store.provenance.load_artifact_ids_by_type.side_effect = (
-            lambda atype, step_numbers=None: (
-                {m1_id}
-                if step_numbers == [1]
-                else {m2_id}
-                if step_numbers == [2]
-                else set()
-            )
-        )
 
         op = Filter(
             params=Filter.Params(
@@ -986,7 +970,7 @@ class TestStepDisambiguation:
 
         result = op.execute_curator(
             inputs={"passthrough": _df([pt_id])},
-            step_number=0,
+            step_number=9,
             artifact_store=store,
         )
 
@@ -1008,15 +992,6 @@ class TestStepDisambiguation:
             },
             step_name_map={0: "generator", 1: "calc_quality", 2: "calc_ligand"},
         )
-        store.provenance.load_artifact_ids_by_type.side_effect = (
-            lambda atype, step_numbers=None: (
-                {m1_id}
-                if step_numbers == [1]
-                else {m2_id}
-                if step_numbers == [2]
-                else set()
-            )
-        )
 
         op = Filter(
             params=Filter.Params(
@@ -1030,7 +1005,7 @@ class TestStepDisambiguation:
 
         result = op.execute_curator(
             inputs={"passthrough": _df([pt_id])},
-            step_number=0,
+            step_number=9,
             artifact_store=store,
         )
 
@@ -1049,10 +1024,6 @@ class TestStepDisambiguation:
                 second_metric: {field: 0.3},
             },
             step_name_map={1: "calc_a", 2: "calc_b"},
-        )
-        step_metrics = {(1,): {first_metric}, (2,): {second_metric}}
-        store.provenance.load_artifact_ids_by_type.side_effect = (
-            lambda artifact_type, step_numbers: step_metrics[tuple(step_numbers)]
         )
         operation = Filter(
             params=Filter.Params(
@@ -1074,8 +1045,8 @@ class TestStepDisambiguation:
         assert [row["resolved_from_step"] for row in criteria] == [1, 2]
         assert [row["stats"]["mean"] for row in criteria] == [0.9, 0.3]
 
-    def test_step_name_not_found_returns_empty(self):
-        """Non-existent step name -> no metrics found, fails criteria."""
+    def test_step_name_not_found_raises(self):
+        """An unknown step raises and lists the steps that exist."""
         pt_id = pad_id("pt")
         m_id = pad_id("met")
 
@@ -1085,7 +1056,6 @@ class TestStepDisambiguation:
             metric_values={m_id: {"score": 0.9}},
             step_name_map={0: "generator", 1: "calc"},
         )
-        store.provenance.load_artifact_ids_by_type.return_value = set()
 
         op = Filter(
             params=Filter.Params(
@@ -1097,14 +1067,15 @@ class TestStepDisambiguation:
             )
         )
 
-        result = op.execute_curator(
-            inputs={"passthrough": _df([pt_id])},
-            step_number=0,
-            artifact_store=store,
-        )
-
-        assert result.success
-        assert len(result.passthrough["passthrough"]) == 0
+        with pytest.raises(
+            ValueError,
+            match=r"matches step='nonexistent'. Steps: step 0 \(\"generator\"\), step 1",
+        ):
+            op.execute_curator(
+                inputs={"passthrough": _df([pt_id])},
+                step_number=9,
+                artifact_store=store,
+            )
 
 
 class TestFilterPassthroughFailures:
@@ -1122,7 +1093,7 @@ class TestFilterPassthroughFailures:
 
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a", "pt_b"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
 
@@ -1134,8 +1105,8 @@ class TestFilterPassthroughFailures:
         assert diag["total_passed"] == 1
         assert diag["passthrough_failures"] is True
 
-    def test_non_evaluable_included(self):
-        """Artifact with no descendant metrics IS in output when passthrough_failures."""
+    def test_no_metrics_raises_with_passthrough_failures(self):
+        """Passing failures through does not hide a filter that has no metrics."""
         pt_id = pad_id("pt")
         store = _build_forward_walk_store(
             step_map={pt_id: 0},
@@ -1150,14 +1121,12 @@ class TestFilterPassthroughFailures:
             )
         )
 
-        result = op.execute_curator(
-            inputs=_make_inputs({"passthrough": ["pt"]}),
-            step_number=0,
-            artifact_store=store,
-        )
-
-        assert result.success
-        assert pt_id in result.passthrough["passthrough"]
+        with pytest.raises(ValueError, match="there are no metrics"):
+            op.execute_curator(
+                inputs=_make_inputs({"passthrough": ["pt"]}),
+                step_number=9,
+                artifact_store=store,
+            )
 
     def test_default_false_unchanged(self, lineage_store):
         """Default passthrough_failures=False preserves normal filtering."""
@@ -1170,7 +1139,7 @@ class TestFilterPassthroughFailures:
 
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a", "pt_b"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
 
@@ -1185,7 +1154,7 @@ class TestFilterPassthroughFailures:
 
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
 
@@ -1205,7 +1174,7 @@ class TestFilterPassthroughFailures:
 
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a", "pt_b"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
 
@@ -1229,7 +1198,7 @@ class TestFilterPassthroughFailures:
         ):
             op.execute_curator(
                 inputs=_make_inputs({"passthrough": ["pt_a", "pt_b"]}),
-                step_number=0,
+                step_number=9,
                 artifact_store=lineage_store,
             )
 
@@ -1267,7 +1236,7 @@ class TestFilterNestedMetricValues:
         )
         result = op.execute_curator(
             inputs=_make_inputs({"passthrough": ["pt_a"]}),
-            step_number=0,
+            step_number=9,
             artifact_store=lineage_store,
         )
         assert result.success
@@ -1315,7 +1284,7 @@ def test_filter_evaluates_each_comparison_once_per_chunk() -> None:
     with patch(
         "artisan.operations.curator.filter._criterion_to_expr", wraps=_criterion_to_expr
     ) as comparison:
-        result = operation.execute_curator({"passthrough": _df(primary_ids)}, 1, store)
+        result = operation.execute_curator({"passthrough": _df(primary_ids)}, 2, store)
     assert [call.args[0].metric for call in comparison.call_args_list] == [
         "__criterion_0",
         "__criterion_1",
@@ -1360,14 +1329,14 @@ class TestFilterChunkedEvaluation:
         op_chunked = Filter(params=Filter.Params(criteria=criteria, chunk_size=2))
         result_chunked = op_chunked.execute_curator(
             inputs={"passthrough": _df(pt_ids)},
-            step_number=0,
+            step_number=9,
             artifact_store=store,
         )
 
         op_full = Filter(params=Filter.Params(criteria=criteria, chunk_size=100))
         result_full = op_full.execute_curator(
             inputs={"passthrough": _df(pt_ids)},
-            step_number=0,
+            step_number=9,
             artifact_store=store,
         )
 
@@ -1389,7 +1358,7 @@ class TestFilterChunkedEvaluation:
         op = Filter(params=Filter.Params(criteria=criteria, chunk_size=1))
         result = op.execute_curator(
             inputs={"passthrough": _df(pt_ids)},
-            step_number=0,
+            step_number=9,
             artifact_store=store,
         )
 
@@ -1405,14 +1374,14 @@ class TestFilterChunkedEvaluation:
         op_chunked = Filter(params=Filter.Params(criteria=criteria, chunk_size=2))
         result_chunked = op_chunked.execute_curator(
             inputs={"passthrough": _df(pt_ids)},
-            step_number=0,
+            step_number=9,
             artifact_store=store,
         )
 
         op_full = Filter(params=Filter.Params(criteria=criteria, chunk_size=1000))
         result_full = op_full.execute_curator(
             inputs={"passthrough": _df(pt_ids)},
-            step_number=0,
+            step_number=9,
             artifact_store=store,
         )
 
@@ -1445,7 +1414,7 @@ class TestFilterChunkedEvaluation:
 
         result = op.execute_curator(
             inputs={"passthrough": _df(pt_ids)},
-            step_number=0,
+            step_number=9,
             artifact_store=store,
         )
 
@@ -1466,7 +1435,7 @@ class TestFilterChunkedEvaluation:
 
         result = op.execute_curator(
             inputs={"passthrough": _df(pt_ids)},
-            step_number=0,
+            step_number=9,
             artifact_store=store,
         )
 
@@ -1490,7 +1459,7 @@ class TestFilterChunkedEvaluation:
 
         result = op.execute_curator(
             inputs={"passthrough": _df(pt_ids)},
-            step_number=0,
+            step_number=9,
             artifact_store=store,
         )
 
@@ -1525,9 +1494,6 @@ def test_qualified_criteria_keep_distinct_values_and_duplicate_order(
         + list(zip(primary, second, strict=True)),
         values,
         step_name_map={1: "first", 2: "second"},
-    )
-    store.provenance.load_artifact_ids_by_type.side_effect = (
-        lambda _type, step_numbers: set(first if step_numbers == [1] else second)
     )
     criteria = [
         {"metric": "score", "operator": "gt", "value": 0.5},
@@ -1607,24 +1573,24 @@ def test_unqualified_collision_is_detected_across_chunks(chunk_size: int) -> Non
 
 
 @pytest.mark.parametrize(
-    ("selector", "expected"),
+    ("selector", "message"),
     [
-        ({"step": "calc", "step_number": 1}, True),
-        ({"step": "wrong", "step_number": 1}, False),
-        ({"step": "missing"}, False),
-        ({"step_number": 99}, False),
+        ({"step": "calc", "step_number": 1}, None),
+        ({"step": "wrong", "step_number": 1}, "step='wrong', step_number=1"),
+        ({"step": "missing"}, "step='missing'"),
+        ({"step_number": 99}, "step_number=99"),
+        ({"step": "later"}, "step='later'"),
     ],
 )
-def test_selected_step_must_match(selector: dict, expected: bool) -> None:
+def test_selected_step_must_exist_before_the_filter(
+    selector: dict, message: str | None
+) -> None:
     primary, metric = pad_id("selected_primary"), pad_id("selected_metric")
     store = _build_forward_walk_store(
         {primary: 0, metric: 1},
         [(primary, metric)],
         {metric: {"score": 0.9}},
-        step_name_map={1: "calc"},
-    )
-    store.provenance.load_artifact_ids_by_type.side_effect = (
-        lambda _type, step_numbers: {metric} if step_numbers == [1] else set()
+        step_name_map={0: "gen", 1: "calc", 2: "filter", 3: "later"},
     )
     op = Filter(
         params={
@@ -1633,8 +1599,14 @@ def test_selected_step_must_match(selector: dict, expected: bool) -> None:
             ]
         }
     )
-    result = op.execute_curator({"passthrough": _df([primary])}, 2, store)
-    assert result.passthrough["passthrough"] == ([primary] if expected else [])
+    if message is None:
+        result = op.execute_curator({"passthrough": _df([primary])}, 2, store)
+        assert result.passthrough["passthrough"] == [primary]
+        return
+    with pytest.raises(ValueError, match="No step before this filter") as error:
+        op.execute_curator({"passthrough": _df([primary])}, 2, store)
+    assert message in str(error.value)
+    assert 'Steps: step 0 ("gen"), step 1 ("calc").' in str(error.value)
 
 
 def test_ambiguous_step_name_requires_number() -> None:
@@ -1662,7 +1634,7 @@ def test_qualified_discovery_does_not_pollute_default_values() -> None:
     store = _build_forward_walk_store(
         dict.fromkeys(primary, 0) | {first: 1, second: 2},
         [(primary[0], first), (primary[0], second), (primary[1], first)],
-        {first: {"score": 0.9, "quality": 0.8}, second: {"score": 0.2, "quality": 0.1}},
+        {first: {"score": 0.9, "quality": 0.8}, second: {"score": 0.2}},
     )
     op = Filter(
         params={
@@ -1672,29 +1644,7 @@ def test_qualified_discovery_does_not_pollute_default_values() -> None:
             ]
         }
     )
-    with (
-        patch.object(
-            op,
-            "_discover_descendant_metrics",
-            return_value=pl.DataFrame(
-                {
-                    "passthrough_id": primary,
-                    "metric_id": [first, first],
-                }
-            ),
-        ),
-        patch.object(
-            op,
-            "_discover_step_metrics",
-            return_value=pl.DataFrame(
-                {
-                    "passthrough_id": [primary[0]],
-                    "metric_id": [second],
-                }
-            ),
-        ),
-    ):
-        result = op.execute_curator({"passthrough": _df(primary)}, 1, store)
+    result = op.execute_curator({"passthrough": _df(primary)}, 3, store)
     assert result.passthrough["passthrough"] == [primary[0]]
     assert [
         row["pass_count"] for row in result.metadata["diagnostics"]["criteria"]
@@ -1732,3 +1682,355 @@ def test_numeric_statistics_keep_scalar_conversion(values, threshold, mean) -> N
     assert diagnostic["pass_count"] == 1
     assert diagnostic["metric"] == "__criterion_0"
     assert diagnostic["stats"]["mean"] == mean
+
+
+def _filter(store: Mock, inputs: dict[str, list[str]], *criteria: dict, **params):
+    defaults = {"metric": "score", "operator": "gt", "value": 0.5}
+    operation = Filter(
+        params={
+            "criteria": [defaults | criterion for criterion in criteria or ({},)],
+            **params,
+        }
+    )
+    store.given = inputs
+    return operation.execute_curator(
+        {role: _df(ids) for role, ids in inputs.items()}, 9, store
+    )
+
+
+def _add_links(store: Mock, execution: str, links: list[tuple[str, str]]) -> None:
+    """Record more parent links under one execution."""
+    store.links.extend((execution, *link) for link in links)
+
+
+def _selected(store: Mock, inputs: dict[str, list[str]], *criteria: dict) -> list[str]:
+    return _filter(store, inputs, *criteria).passthrough["passthrough"]
+
+
+class TestMetricMatching:
+    """Tests for which metrics belong to which artifacts."""
+
+    def test_artifacts_sharing_a_metric_all_match(self) -> None:
+        """Equal scores share one metric artifact, also under a step selector."""
+        first, second, metric = map(pad_id, ("a", "b", "m"))
+        store = _build_forward_walk_store(
+            {first: 0, second: 0, metric: 1},
+            [(first, metric), (second, metric)],
+            {metric: {"score": 0.9}},
+        )
+        for selector in ({}, {"step_number": 1}, {"step": "step_1"}):
+            assert _selected(store, {"passthrough": [first, second]}, selector) == [
+                first,
+                second,
+            ]
+
+    def test_metric_belongs_to_its_nearest_artifact(self) -> None:
+        """A child's metric does not also score a parent in the same input."""
+        parent, child, own, inherited = map(pad_id, ("p", "c", "mp", "mc"))
+        store = _build_forward_walk_store(
+            {parent: 0, child: 1, own: 2, inherited: 2},
+            [(parent, child), (parent, own), (child, inherited)],
+            {own: {"score": 0.9}, inherited: {"score": 0.1}},
+        )
+        assert _selected(store, {"passthrough": [parent, child]}) == [parent]
+
+    @pytest.mark.parametrize("given", [False, True])
+    def test_measured_parent_scores_its_children(self, given: bool) -> None:
+        """A named step or metrics input may score an ancestor of the artifacts."""
+        good, bad = pad_id("good"), pad_id("bad")
+        children = [pad_id(f"child_{i}") for i in range(4)]
+        scores = [pad_id("m_good"), pad_id("m_bad")]
+        measured = [(good, scores[0]), (bad, scores[1])]
+        store = _build_forward_walk_store(
+            {good: 0, bad: 0} | dict.fromkeys(children, 1) | dict.fromkeys(scores, 2),
+            [
+                *((good, child) for child in children[:2]),
+                *((bad, child) for child in children[2:]),
+                *measured,
+            ],
+            {scores[0]: {"score": 0.9}, scores[1]: {"score": 0.1}},
+            input_edges=measured,
+        )
+        inputs = {"passthrough": children} | ({"metrics": scores} if given else {})
+        criterion = {} if given else {"step_number": 2}
+        result = _filter(store, inputs, criterion)
+        assert result.passthrough["passthrough"] == children[:2]
+        (row,) = result.metadata["diagnostics"]["criteria"]
+        assert row["uses_ancestor_metrics"]
+        if not given:
+            with pytest.raises(ValueError, match="pass its output as the 'metrics'"):
+                _selected(store, inputs)
+
+    def test_nearest_measured_ancestor_wins(self) -> None:
+        """A score on the parent hides a score on the grandparent."""
+        top, middle, item, far, near = map(pad_id, ("t", "mid", "i", "far", "near"))
+        store = _build_forward_walk_store(
+            {top: 0, middle: 1, item: 2, far: 3, near: 3},
+            [(top, middle), (middle, item), (top, far), (middle, near)],
+            {far: {"score": 0.1}, near: {"score": 0.9}},
+        )
+        assert _selected(store, {"passthrough": [item]}, {"step_number": 3}) == [item]
+
+    def test_sibling_metric_is_not_taken_from_a_shared_parent(self) -> None:
+        """A sibling's score says nothing about an artifact that has none."""
+        parent, item, sibling, metric = map(pad_id, ("p", "i", "s", "m"))
+        store = _build_forward_walk_store(
+            {parent: 0, item: 1, sibling: 1, metric: 2},
+            [(parent, item), (parent, sibling), (sibling, metric)],
+            {metric: {"score": 0.9}},
+        )
+        with pytest.raises(ValueError, match="or to an ancestor of one"):
+            _selected(store, {"passthrough": [item]}, {"step_number": 2})
+
+    def test_metric_passed_along_counts_from_its_first_step(self) -> None:
+        """Merged metrics are not a second scorer."""
+        item, metric = pad_id("i"), pad_id("m")
+        store = _build_forward_walk_store(
+            {item: 0, metric: 1},
+            [(item, metric)],
+            {metric: {"score": 0.9}},
+            passed_along=[(2, metric)],
+        )
+        result = _filter(store, {"passthrough": [item]})
+        assert result.passthrough["passthrough"] == [item]
+        diagnostics = result.metadata["diagnostics"]
+        assert diagnostics["criteria"][0]["resolved_from_step"] == 1
+        assert diagnostics["metric_sources"] == [
+            {"step_number": 1, "step_name": "step_1", "metric_count": 1}
+        ]
+
+    @pytest.mark.parametrize("selector", [{}, {"step_number": 1}])
+    @pytest.mark.parametrize("scored", [False, True])
+    def test_equal_metric_from_another_run_is_ignored(
+        self, selector: dict, scored: bool
+    ) -> None:
+        """Another run linked the same metric content to a different artifact."""
+        first, second, shared, own = map(pad_id, ("a", "b", "shared", "own"))
+        store = _build_forward_walk_store(
+            {first: 0, second: 0, shared: 1} | ({own: 1} if scored else {}),
+            [(second, shared)] + ([(first, own)] if scored else []),
+            {shared: {"score": 0.9}, own: {"score": 0.1}},
+            other_run_edges=[(first, shared)],
+        )
+        assert _selected(store, {"passthrough": [first, second]}, selector) == [second]
+
+    def test_equal_metric_from_another_step_is_ignored(self) -> None:
+        """A named step scores only the artifacts that it scored itself."""
+        first, second, shared, other = map(pad_id, ("a", "b", "shared", "other"))
+        store = _build_forward_walk_store(
+            {first: 0, second: 0, shared: 1, other: 2},
+            [(first, shared), (second, other)],
+            {shared: {"score": 0.9}, other: {"score": 0.1}},
+        )
+        _add_links(store, "step-2", [(second, shared)])
+        items = {"passthrough": [first, second]}
+        assert _selected(store, items, {"step_number": 1}) == [first]
+
+
+class TestMetricsInput:
+    """Tests for the optional ``metrics`` input role."""
+
+    @pytest.fixture
+    def rescored(self) -> tuple[Mock, str, str, str]:
+        """One artifact scored high by its own run and low by an earlier one."""
+        item, own, earlier = map(pad_id, ("i", "own", "earlier"))
+        store = _build_forward_walk_store(
+            {item: 0, own: 1},
+            [(item, own)],
+            {own: {"score": 0.9}, earlier: {"score": 0.1}},
+            input_edges=[(item, earlier)],
+        )
+        return store, item, own, earlier
+
+    def test_only_given_metrics_are_used(self, rescored) -> None:
+        store, item, _own, earlier = rescored
+        assert _selected(store, {"passthrough": [item]}) == [item]
+        result = _filter(store, {"passthrough": [item], "metrics": [earlier]})
+        assert result.passthrough["passthrough"] == []
+        diagnostics = result.metadata["diagnostics"]
+        assert diagnostics["criteria"][0]["resolved_from_step"] is None
+        assert diagnostics["metric_sources"] == [
+            {"step_number": None, "step_name": None, "metric_count": 1}
+        ]
+
+    @pytest.mark.parametrize("selector", [{"step": "step_1"}, {"step_number": 1}])
+    def test_step_selector_is_rejected(self, rescored, selector: dict) -> None:
+        store, item, _own, earlier = rescored
+        inputs = {"passthrough": [item], "metrics": [earlier]}
+        with pytest.raises(ValueError, match="'quality' names a step"):
+            _filter(store, inputs, {}, {"metric": "quality", **selector})
+
+    def test_empty_input_does_not_fall_back_to_the_run(self, rescored) -> None:
+        store, item, _own, _earlier = rescored
+        with pytest.raises(ValueError, match="no metrics in the 'metrics' input"):
+            _filter(store, {"passthrough": [item], "metrics": []})
+
+    @pytest.mark.parametrize("items", [("a",), ("a", "b")])
+    @pytest.mark.parametrize("in_this_run", [False, True])
+    def test_bare_metric_ids_shared_by_runs_raise(
+        self, items: tuple[str, ...], in_this_run: bool
+    ) -> None:
+        """Without a producer, equal content may stand for either run's scores."""
+        first, second, shared = map(pad_id, ("a", "b", "shared"))
+        links = [(first, shared), (second, shared)]
+        store = _build_forward_walk_store(
+            {first: 0, second: 0} | ({shared: 1} if in_this_run else {}),
+            links[:1] if in_this_run else [],
+            {shared: {"score": 0.9}},
+            other_run_edges=links[1:],
+        )
+        if not in_this_run:
+            _add_links(store, "another-run", links[:1])
+        inputs = {"passthrough": [pad_id(item) for item in items], "metrics": [shared]}
+        with pytest.raises(ValueError, match="from different artifacts") as error:
+            _filter(store, inputs)
+        assert shared in str(error.value)
+
+    def test_bare_metric_ids_with_one_reading_are_used(self) -> None:
+        first, second, shared, other = map(pad_id, ("a", "b", "shared", "other"))
+        store = _build_forward_walk_store(
+            {first: 0, second: 0, shared: 1},
+            [(first, shared), (second, shared)],
+            {shared: {"score": 0.9}, other: {"score": 0.9}},
+            other_run_edges=[(first, other)],
+        )
+        _add_links(store, "same-reading", [(first, other)])
+        items = [first, second]
+        for metric, expected in ((shared, items), (other, [first])):
+            inputs = {"passthrough": items, "metrics": [metric]}
+            assert _selected(store, inputs) == expected
+
+    def test_given_metric_keeps_the_links_of_its_producer(self) -> None:
+        """This run wrote the same metric content for another artifact."""
+        first, second, shared, other = map(pad_id, ("a", "b", "shared", "other"))
+        store = _build_forward_walk_store(
+            {first: 0, second: 0, shared: 1},
+            [(second, shared)],
+            {shared: {"score": 0.9}, other: {"score": 0.1}},
+            input_edges=[(first, shared), (second, other)],
+        )
+        inputs = {"passthrough": [first, second], "metrics": [shared, other]}
+        assert _selected(store, inputs) == [first]
+
+    def test_given_metrics_may_come_from_several_steps_of_this_run(self) -> None:
+        first, second, one, two = map(pad_id, ("a", "b", "one", "two"))
+        store = _build_forward_walk_store(
+            {first: 0, second: 0, one: 1, two: 2},
+            [(first, one), (second, two)],
+            {one: {"score": 0.9}, two: {"score": 0.8}},
+            input_edges=[(first, one), (second, two)],
+        )
+        items = [first, second]
+        assert _selected(store, {"passthrough": items, "metrics": [one, two]}) == items
+        with pytest.raises(ValueError, match="metrics from multiple steps"):
+            _selected(store, {"passthrough": items})
+
+
+class TestFieldValues:
+    """Tests for reading fields from each metric separately."""
+
+    @staticmethod
+    def _store(values: list[dict]) -> tuple[Mock, list[str]]:
+        items = [pad_id(f"item_{i}_") for i in range(len(values))]
+        metrics = [pad_id(f"metric_{i}_") for i in range(len(values))]
+        store = _build_forward_walk_store(
+            dict.fromkeys(items, 0) | dict.fromkeys(metrics, 1),
+            list(zip(items, metrics, strict=True)),
+            dict(zip(metrics, values, strict=True)),
+        )
+        return store, items
+
+    def test_decimal_after_many_whole_numbers_is_not_cut(self) -> None:
+        store, items = self._store([{"score": 2}] * 100 + [{"score": 2.5}])
+        assert _selected(store, {"passthrough": items}, {"value": 2}) == items[-1:]
+
+    def test_field_first_seen_after_many_metrics_is_read(self) -> None:
+        store, items = self._store([{"other": 1}] * 100 + [{"score": 0.9}])
+        assert _selected(store, {"passthrough": items}) == items[-1:]
+
+    @pytest.mark.parametrize("operator", ["gt", "ge", "lt", "le", "eq", "ne"])
+    def test_nan_is_missing(self, operator: str) -> None:
+        """NaN fails every comparison without affecting other artifacts."""
+        store, items = self._store([{"score": float("nan")}, {"score": 0.9}])
+        expected = [] if operator in {"lt", "le", "eq"} else items[1:]
+        result = _filter(store, {"passthrough": items}, {"operator": operator})
+        assert result.passthrough["passthrough"] == expected
+        assert result.metadata["diagnostics"]["criteria"][0]["stats"] == {
+            "min": 0.9,
+            "max": 0.9,
+            "mean": 0.9,
+        }
+
+    def test_infinity_compares_but_leaves_statistics_finite(self) -> None:
+        store, items = self._store([{"score": float("inf")}, {"score": 0.9}])
+        result = _filter(store, {"passthrough": items}, {"value": 1})
+        assert result.passthrough["passthrough"] == items[:1]
+        stats = result.metadata["diagnostics"]["criteria"][0]["stats"]
+        assert stats == {"min": 0.9, "max": 0.9, "mean": 0.9}
+
+    def test_unnamed_fields_may_disagree_on_type(self) -> None:
+        store, items = self._store(
+            [{"score": 0.9, "note": 1}, {"score": 0.1, "note": {"a": ["x"]}}]
+        )
+        assert _selected(store, {"passthrough": items}) == items[:1]
+
+    def test_named_field_must_hold_one_kind_of_value(self) -> None:
+        store, items = self._store([{"score": 0.9}, {"score": "high"}])
+        with pytest.raises(ValueError, match="'score' has values that cannot be"):
+            _selected(store, {"passthrough": items})
+
+    def test_dotted_key_and_nested_field_are_both_read(self) -> None:
+        store, items = self._store([{"site.sasa": 0.9}, {"site": {"sasa": 0.8}}])
+        assert _selected(store, {"passthrough": items}, {"metric": "site.sasa"}) == (
+            items
+        )
+
+    @pytest.mark.parametrize("chunk_size", [1, 100])
+    def test_value_missing_for_some_fails_only_those(self, chunk_size: int) -> None:
+        store, items = self._store([{"other": 1}, {"score": 0.9}, {"score": None}])
+        result = _filter(store, {"passthrough": items}, chunk_size=chunk_size)
+        assert result.passthrough["passthrough"] == items[1:2]
+
+    def test_field_missing_for_all_items_raises_only_if_no_metric_has_it(self) -> None:
+        """An earlier filter may have removed every artifact with the field."""
+        store, items = self._store([{"score": 0.9}, {"rmsd": 0.9}])
+        assert _selected(store, {"passthrough": items[:1]}, {"metric": "rmsd"}) == []
+        with pytest.raises(ValueError, match=r"'rsmd'\. Fields: rmsd, score\."):
+            _selected(store, {"passthrough": items[:1]}, {"metric": "rsmd"})
+
+    def test_field_null_everywhere_selects_nothing(self) -> None:
+        store, items = self._store([{"score": None}, {"score": None}])
+        assert _selected(store, {"passthrough": items}) == []
+
+
+class TestConflictingValues:
+    """Tests for one artifact with several metrics that share a field."""
+
+    @staticmethod
+    def _store(values: list[float | None]) -> tuple[Mock, str, list[str]]:
+        item = pad_id("item")
+        metrics = [pad_id(f"metric_{i}") for i in range(len(values))]
+        store = _build_forward_walk_store(
+            {item: 0} | dict.fromkeys(metrics, 1),
+            [(item, metric) for metric in metrics],
+            {
+                metric: {"score": value}
+                for metric, value in zip(metrics, values, strict=True)
+            },
+        )
+        return store, item, metrics
+
+    @pytest.mark.parametrize("selector", [{}, {"step_number": 1}])
+    def test_different_values_raise(self, selector: dict) -> None:
+        store, item, metrics = self._store([0.9, 0.2])
+        with pytest.raises(ValueError, match="different values of 'score'") as error:
+            _selected(store, {"passthrough": [item]}, selector)
+        message = str(error.value)
+        assert item in message
+        for metric, value in zip(metrics, (0.9, 0.2), strict=True):
+            assert f'{value} in metric {metric} from step 1 ("step_1")' in message
+
+    @pytest.mark.parametrize("values", [[0.9, 0.9], [None, 0.9], [0.9, None]])
+    def test_agreeing_or_missing_values_do_not_conflict(self, values: list) -> None:
+        store, item, _metrics = self._store(values)
+        assert _selected(store, {"passthrough": [item]}) == [item]

@@ -123,12 +123,14 @@ def stage_curator(
         role.role: [item.artifact_id for item in role.members]
         for role in admission.inputs
     }
+    view = CuratorView(committer, admission.view)
+    view.bind_admission(admission)
     store = ArtifactStore(
         committer.delta_root,
         fs=committer.fs,
         storage_options=committer.storage_options,
         files_root=committer.files_root,
-        _view=CuratorView(committer, admission.view),
+        _view=view,
     )
     replay = ReplaySnapshot.unavailable("curator-storage-fixture")
     if admission.record.replay_of_execution_run_id is not None:

@@ -11,6 +11,7 @@ from fixtures.candidate_outputs import prepare_scientific
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
 from fixtures.retained_curators import admit_curator, stage_curator
 from fixtures.retained_results import retained_case
+from polars.testing import assert_frame_equal
 
 from artisan.errors import StoreIntegrityError
 from artisan.operations.curator.merge import Merge
@@ -31,6 +32,7 @@ from artisan.storage.core.curator_membership import ACCEPTED_STEP_VIEW
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 from artisan.storage.core.retained_reader import RetainedReader
+from artisan.storage.io.curator_plan import read_curator_plan
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import create_retained_store
 
@@ -265,6 +267,55 @@ def test_frozen_membership_reads_scientific_reuse_exports(
     ) == {
         7: {artifact.artifact_id},
     }
+    outputs = _store(view).provenance.load_accepted_lineage(before_step=8).outputs
+    assert outputs.select("step_number", "artifact_id", "output_id").rows() == [
+        (7, artifact.artifact_id, artifact.artifact_id)
+    ]
+
+
+def test_accepted_lineage_follows_merged_content_to_its_producer(
+    committer: RetainedCommitter,
+    tmp_path: Path,
+) -> None:
+    results, admitted, receipts = prepare_scientific(committer, retained_case(tmp_path))
+    committer.accept(receipts[0])
+    results.publish_step_result(admitted.step_run_id)
+    original = RetainedReader(committer).read(receipts[0]).output("config")
+    curators, admission, reference = admit_curator(
+        committer, Merge(), {"source": original}, step_run_id="b" * 32
+    )
+    staged, terminal = stage_curator(curators, admission, Merge())
+    assert staged.success, staged.error
+    assert staged.execution_run_id is not None
+    curators.finish(reference, staged.execution_run_id, terminal)
+    plan = read_curator_plan(committer.delta_root, "b" * 32, committer.fs)
+    assert plan is not None
+    merged = CuratorReader(committer).read_result("b" * 32, plan.plan_digest)
+
+    _, reading, _ = admit_curator(
+        committer,
+        Merge(),
+        {"direct": original, "merged": merged.output("merged")},
+        step_run_id="c" * 32,
+        step_number=9,
+    )
+    view = CuratorView(committer, reading.view)
+    view.bind_admission(reading)
+    provenance = _store(view).provenance
+    lineage = provenance.load_accepted_lineage(before_step=9)
+    (output_id,) = lineage.outputs["output_id"].unique()
+    assert output_id.startswith(receipts[0].delivery.delivery_id)
+    assert set(lineage.outputs.select("step_number", "input_role").rows()) == {
+        (7, None),
+        (8, None),
+        (None, "direct"),
+        (None, "merged"),
+    }
+    earlier = provenance.load_accepted_lineage(before_step=8).outputs
+    assert 8 not in earlier["step_number"]
+    _produce(committer, "d", "synthetic-pipeline", 5)
+    later = provenance.load_accepted_lineage(before_step=9)
+    assert_frame_equal(later.outputs, lineage.outputs, check_row_order=False)
 
 
 def test_frozen_membership_reads_curator_reuse_without_hydration(
@@ -305,3 +356,9 @@ def test_frozen_membership_reads_curator_reuse_without_hydration(
         (1, "observed_dynamic", "found", "csv", artifact_id, 1),
         (2, "observed_dynamic", "found", "csv", artifact_id, 1),
     ]
+    outputs = _store(view).provenance.load_accepted_lineage(before_step=3).outputs
+    assert outputs.select("step_number", "artifact_id").sort("step_number").rows() == [
+        (1, artifact_id),
+        (2, artifact_id),
+    ]
+    assert outputs["output_id"].n_unique() == 1

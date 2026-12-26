@@ -432,3 +432,35 @@ def test_trace_ancestors_and_descendants_df_semantics_and_single_scan(
         ]
     )
     assert edge_scans == 1
+
+
+def test_accepted_lineage_separates_the_producers_of_equal_content(
+    backend_committer: RetainedCommitter,
+) -> None:
+    first, second = (
+        CSVArtifact.draft(f"x\n{i}\n".encode(), f"data-{i}.csv", 0).finalize()
+        for i in range(2)
+    )
+    shared = MetricArtifact.draft({"score": 1}, "score.json", 1).finalize()
+    for number, item, parents in (
+        (0, first, []),
+        (1, second, []),
+        (2, shared, [first]),
+        (3, shared, [second]),
+    ):
+        commit_inspection_attempt(
+            backend_committer.delta_root,
+            committer=backend_committer,
+            number=number,
+            inputs={"data": parents} if parents else {},
+            outputs={"output": [item]},
+        )
+    store = _store(backend_committer)
+    lineage = store.load_accepted_lineage(before_step=4)
+    scored = lineage.outputs.join(lineage.parents, on="output_id")
+    assert scored.select("step_number", "parent_artifact_id", "artifact_id").sort(
+        "step_number"
+    ).rows() == [
+        (2, first.artifact_id, shared.artifact_id),
+        (3, second.artifact_id, shared.artifact_id),
+    ]

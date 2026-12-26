@@ -18,6 +18,7 @@ from artisan.schemas.execution.curator_admission import (
 )
 from artisan.schemas.execution.curator_cache import CuratorCacheExclusion
 from artisan.storage.core.committed_scan import _visibility_expression
+from artisan.storage.core.curator_lineage import AcceptedLineage, accepted_lineage
 from artisan.storage.core.curator_membership import (
     ACCEPTED_MEMBERSHIP_SCHEMA,
     ACCEPTED_STEP_VIEW,
@@ -46,6 +47,7 @@ from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.utils.path import uri_join
 
 if TYPE_CHECKING:
+    from artisan.schemas.orchestration.step_state import StepState
     from artisan.storage.cache.curator_dependencies import CuratorReadRecorder
 
 
@@ -123,6 +125,8 @@ class CuratorView:
             )
         )
         self._projections: RetainedProjections | None = None
+        self._metadata_read: RetainedReadSnapshot | None = None
+        self._step_states: list[StepState] | None = None
         self._read_recorder: CuratorReadRecorder | None = None
         self._admission: CuratorAdmission | None = None
         self._pipeline_run_id: str | None = None
@@ -192,6 +196,16 @@ class CuratorView:
             .sort("step_number", "role", "artifact_id")
         )
 
+    def accepted_lineage(self, *, before_step: int) -> AcceptedLineage:
+        """Read the exact ancestry of the owning run's outputs and this curator's inputs."""
+        self._observe(ACCEPTED_STEP_VIEW)
+        self._bind_owning_run()
+        return accepted_lineage(self, before_step=before_step)
+
+    def _bind_owning_run(self) -> None:
+        if self._admission is not None and self._pipeline_run_id is None:
+            self._pipeline_run_id = owning_pipeline_run(self, self._admission)
+
     def exclude_cache(self, reason: CuratorCacheExclusion) -> None:
         """Record an unsupported authored dependency without preventing execution."""
         if self._read_recorder is not None:
@@ -236,8 +250,7 @@ class CuratorView:
         table_path = table.value if isinstance(table, TablePath) else table
         self._observe(table_path)
         if table_path == ACCEPTED_STEP_VIEW:
-            if self._admission is not None and self._pipeline_run_id is None:
-                self._pipeline_run_id = owning_pipeline_run(self, self._admission)
+            self._bind_owning_run()
             return accepted_step_frame(self).lazy()
         if table_path == TablePath.LOGICAL_COMMITS.value:
             return self.controls.lazy()

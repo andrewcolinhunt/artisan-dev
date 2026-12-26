@@ -20,6 +20,9 @@ User-facing changes are recorded here using
   supervised isolated local child workers (`_isolated_callback_worker`) and
   remote Modal `CallbackWorker` deployments, with depth-1 callback nesting
   enforced.
+- Filter on scores from another run by passing their output as the optional
+  `metrics` input of `Filter`. See
+  [which metrics are used](docs/how-to-guides/writing-curator-operations.md#choose-which-metrics-are-used).
 - Choose where runners store prepared software with `ARTISAN_CACHE_ROOT`. See
   [where prepared software is stored](docs/how-to-guides/execute-environments.md#know-where-prepared-software-is-stored).
 - `prepare` removes prepared environments that nothing has used for 14 days. Run
@@ -103,6 +106,12 @@ User-facing changes are recorded here using
   `execution_run_id`, so filter on `scope` before using it. `inspect_pipeline` has
   a short `error` column. See
   [failures](docs/how-to-guides/inspecting-provenance.md#diagnose-failures-and-timing).
+- **Breaking: `Filter` fails instead of guessing.** The step fails when no metric
+  has a criterion's field or belongs to an artifact being filtered, when a named
+  step does not exist, when one artifact has different values for a field, and when
+  an artifact ID does not tell which metrics belong together. These cases used to
+  select nothing or one of the values. See
+  [missing and conflicting values](docs/how-to-guides/writing-curator-operations.md#missing-and-conflicting-values).
 - When several current steps share a name, pipeline wiring, named artifact
   inspection, failure logs and metric requests select the highest step number
   in the run. A pending or failed attempt at that position still takes
@@ -217,6 +226,16 @@ User-facing changes are recorded here using
 - A run stopped while committing results can be repaired, abandoned, and resumed
   after another run has produced the same artifacts. Before a repair, curators and
   inspection helpers in the other run no longer fail on those artifacts.
+- `Filter` selects only on metrics from its own run. A store that held the same
+  artifacts from several runs could select on another run's scores without an error.
+  Step names and numbers now refer to steps of the current run, also when a
+  score was reused from cache.
+- `Filter` matches metrics through the steps that led to them. When two steps made
+  equal artifacts from different parents, a metric could count for the wrong parent.
+- `Filter` diagnostics tell in `uses_ancestor_metrics` whether a criterion used the
+  metrics of the artifacts' ancestors.
+- `Filter` reads each metric separately. A decimal after many whole numbers is no
+  longer cut, and NaN counts as a missing value.
 - Runner providers that use `launch_inert_calls` can read the log, tool output, and
   command records of a failed creator unit from its handle's
   `delivery_diagnostics()`. Use `matching_failure_diagnostics` to pass them on in a

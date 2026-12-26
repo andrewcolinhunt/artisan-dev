@@ -515,16 +515,82 @@ assert filtered.metadata["diagnostics"]["total_passed"] == 1
 ```
 
 Use field names such as `score`, or dotted names such as `quality.score` for
-nested values. Without a step selector, `Filter` finds descendant metrics by
-walking forward from the input artifacts. A field with non-null values from
-more than one producing step is ambiguous. Set `step` or `step_number` to
-choose a producer.
+nested values. Operators are `gt`, `ge`, `lt`, `le`, `eq`, and `ne`.
 
-When you select a step, Artisan walks backward from metrics that originated at
-that step number to match each metric to a nearest artifact in the input
-selection. Reusing a metric from cache preserves its original production step.
-Use `step_number` when a step name matches more than one step. A missing or
-null value fails the criterion. Operators are `gt`, `ge`, `lt`, `le`, `eq`, and `ne`.
+#### Choose which metrics are used
+
+`Filter` uses metrics that its own run accepted before the filter step. Other
+runs in the same store do not affect the result, even when they scored the same
+artifacts. A metric that a later step passes along, for example through `Merge`,
+counts as coming from the first step that has it.
+
+| To use | Do this |
+| --- | --- |
+| Every metric of this run | Leave out the step selector |
+| One step of this run | Set `step`, `step_number`, or both on the criterion |
+| Chosen metrics, also from another run | Pass their output as the `metrics` input |
+
+Set a step selector when several steps produced the same field. Use
+`step_number` when several steps share a name. A step reused from cache keeps
+its position in the current run.
+
+To filter on scores from an earlier run, pass that step's output. The filter then
+uses only those metrics, so a criterion cannot name a step as well:
+
+```python
+filtered = pipeline.run(
+    Filter,
+    inputs={
+        "passthrough": designs.output("datasets"),
+        "metrics": earlier_scores.output("metrics"),
+    },
+    params={"criteria": [{"metric": "score", "operator": "gt", "value": 0.5}]},
+)
+```
+
+To combine scores from several steps, pass a list of their outputs.
+
+Pass output references rather than artifact IDs, here and in the steps before the
+filter. Artifacts with equal content are stored once, so an ID alone may not tell
+which step made the artifact, or from what. The filter fails when that would
+change which metrics belong to an artifact.
+
+#### How metrics match artifacts
+
+A metric belongs to its nearest ancestors among the artifacts being filtered.
+Several artifacts can share one metric when their scores are equal. The filter
+follows the steps that led to each metric. If two steps made equal artifacts from
+different parents, a metric counts only for the parents of the one that was scored.
+
+When you name a step or pass `metrics`, you can also filter artifacts made from
+the ones that were scored. If none of the selected metrics descends from an
+artifact being filtered, each artifact uses the metrics of its nearest scored
+ancestor.
+
+This depends on all artifacts being filtered. As soon as one of them has its own
+score among the selected metrics, the others no longer use the scores of their
+ancestors and fail the criterion. To see which rule applied, read
+`uses_ancestor_metrics` for each entry of `metadata["diagnostics"]["criteria"]`.
+
+#### Missing and conflicting values
+
+A missing, null, or NaN value fails the criterion for that artifact. The step
+fails with an error instead of selecting when:
+
+- none of the metrics to use has the field, or the named step does not exist. The
+  error lists the fields or steps that do.
+- none of the metrics to use belongs to an artifact being filtered.
+- one artifact has different values for the field. The error names the artifact
+  and the metrics.
+- several steps of the run supply the field, the criterion names none of them, and
+  you did not pass `metrics`.
+- an artifact was passed by its ID, and the steps that made it lead to different
+  metrics. The error names the artifact.
+
+If the metrics of the artifacts being filtered lack a field that other metrics
+have, the filter selects nothing. This can happen after an earlier filter.
+
+#### Preview thresholds
 
 Set `passthrough_failures=True` in `params` to retain every input while
 previewing the filter. Read `metadata["diagnostics"]["funnel"]` on the result to

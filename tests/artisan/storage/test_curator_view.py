@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import polars as pl
 import pytest
 from fixtures.candidate_outputs import prepare_scientific
 from fixtures.retained_acceptance import open_committer
@@ -18,7 +17,6 @@ from fixtures.retained_results import (
 
 from artisan.errors import StoreIntegrityError
 from artisan.execution.lineage.graph import OccurrenceGraph
-from artisan.operations.curator.filter import Criterion, Filter
 from artisan.schemas.artifact.metric import MetricArtifact
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.curator_admission import CuratorReadSnapshot
@@ -52,7 +50,7 @@ def _measurement_case(field: str, *, hidden: bool = False) -> RetainedCase:
     return RetainedCase(projection, {source: artifact}, {measured: metric})
 
 
-def test_curator_queries_preserve_global_metrics_for_equal_content_producers(
+def test_curator_associations_include_metrics_of_equal_content_producers(
     raw_backend_fs: Backend,
 ) -> None:
     fs, storage, root = raw_backend_fs
@@ -60,25 +58,12 @@ def test_curator_queries_preserve_global_metrics_for_equal_content_producers(
     first = _measurement_case("score_a")
     _, receipt = admit_read_case(committer, first, step_run_id="a" * 32)
     committer.accept(receipt)
-    before = _store(committer)
     second = _measurement_case("score_b")
     _, receipt = admit_read_case(committer, second, step_run_id="b" * 32)
     committer.accept(receipt)
     current = _store(committer)
     primary = next(iter(first.boundary.values())).artifact_id
     assert primary == next(iter(second.boundary.values())).artifact_id
-    criterion = Filter(
-        params=Filter.Params(
-            criteria=[Criterion(metric="score_b", operator="gt", value=0)]
-        )
-    )
-    inputs = {"passthrough": pl.DataFrame({"artifact_id": [primary, primary]})}
-    assert criterion.execute_curator(inputs, 8, before).passthrough == {
-        "passthrough": []
-    }
-    assert criterion.execute_curator(inputs, 8, current).passthrough == {
-        "passthrough": [primary, primary]
-    }
     expected = tuple(
         sorted(
             item.artifact_id
