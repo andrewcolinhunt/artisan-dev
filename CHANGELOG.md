@@ -73,10 +73,11 @@ User-facing changes are recorded here using
   no longer reinstalls dependencies. Call `prepare` again after upgrading, also for
   Apptainer images. Existing results stay reusable, because software identities are
   unchanged. A provider that builds paths from `target.prefix` must call `native_executable` instead.
-- **Breaking: `Filter` fails instead of guessing.** The step fails when no matched
-  metric has a criterion's field, when a named step does not exist, and when one
-  artifact has different values for a field. These cases used to select nothing or
-  one of the values. See
+- **Breaking: `Filter` fails instead of guessing.** The step fails when no metric
+  has a criterion's field or belongs to an artifact being filtered, when a named
+  step does not exist, when one artifact has different values for a field, and when
+  an artifact ID does not tell which metrics belong together. These cases used to
+  select nothing or one of the values. See
   [missing and conflicting values](docs/how-to-guides/writing-curator-operations.md#missing-and-conflicting-values).
 - When several current steps share a name, pipeline wiring, named artifact
   inspection, failure logs and metric requests select the highest step number
@@ -176,6 +177,10 @@ User-facing changes are recorded here using
   artifacts from several runs could select on another run's scores without an error.
   Step names and numbers now refer to steps of the current run, also when a
   score was reused from cache.
+- `Filter` matches metrics through the steps that led to them. When two steps made
+  equal artifacts from different parents, a metric could count for the wrong parent.
+- `Filter` diagnostics tell in `uses_ancestor_metrics` whether a criterion used the
+  metrics of the artifacts' ancestors.
 - `Filter` reads each metric separately. A decimal after many whole numbers is no
   longer cut, and NaN counts as a missing value.
 - Runner providers that use `launch_inert_calls` can read the log, tool output, and

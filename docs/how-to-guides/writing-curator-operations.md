@@ -548,30 +548,47 @@ filtered = pipeline.run(
 )
 ```
 
-Pass an output reference rather than a list of artifact IDs. Equal metric values
-are stored once, so an ID alone may not tell which run scored which artifact. The
-step fails when that is unclear.
+To combine scores from several steps, pass a list of their outputs.
+
+Pass output references rather than artifact IDs, here and in the steps before the
+filter. Artifacts with equal content are stored once, so an ID alone may not tell
+which step made the artifact, or from what. The filter fails when that would
+change which metrics belong to an artifact.
 
 #### How metrics match artifacts
 
 A metric belongs to its nearest ancestors among the artifacts being filtered.
-Several artifacts can share one metric when their scores are equal.
+Several artifacts can share one metric when their scores are equal. The filter
+follows the steps that led to each metric. If two steps made equal artifacts from
+different parents, a metric counts only for the parents of the one that was scored.
 
 When you name a step or pass `metrics`, you can also filter artifacts made from
 the ones that were scored. If none of the selected metrics descends from an
 artifact being filtered, each artifact uses the metrics of its nearest scored
 ancestor.
 
+This depends on all artifacts being filtered. As soon as one of them has its own
+score among the selected metrics, the others no longer use the scores of their
+ancestors and fail the criterion. To see which rule applied, read
+`uses_ancestor_metrics` for each entry of `metadata["diagnostics"]["criteria"]`.
+
 #### Missing and conflicting values
 
 A missing, null, or NaN value fails the criterion for that artifact. The step
 fails with an error instead of selecting when:
 
-- no matched metric has the field, or the named step does not exist. The error
-  lists the fields or steps that do.
+- none of the metrics to use has the field, or the named step does not exist. The
+  error lists the fields or steps that do.
+- none of the metrics to use belongs to an artifact being filtered.
 - one artifact has different values for the field. The error names the artifact
   and the metrics.
-- several steps of the run supply the field and the criterion names none of them.
+- several steps of the run supply the field, the criterion names none of them, and
+  you did not pass `metrics`.
+- an artifact was passed by its ID, and the steps that made it lead to different
+  metrics. The error names the artifact.
+
+If the metrics of the artifacts being filtered lack a field that other metrics
+have, the filter selects nothing. This can happen after an earlier filter.
 
 #### Preview thresholds
 
