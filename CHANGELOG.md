@@ -130,9 +130,11 @@ User-facing changes are recorded here using
   persistence. Output occurrences preserve order, repetition, and exact producer
   attribution even when content deduplicates. See
   [composition](docs/concepts/composites-and-composition.md).
-- **Breaking: Artisan store format v1.** Stores use
-  `{"format":"artisan.store","version":1}`. Acceptance and recovery require the
-  recorded owner and complete verified result. Incompatible or unlabeled store
+- **Breaking: Artisan store format v2.** Stores use
+  `{"format":"artisan.store","version":2}`. Acceptance and recovery require the
+  recorded owner and complete verified result. Version 2 tables keep their complete
+  transaction log. Stores from earlier development versions, which could stop
+  opening 30 days after a curator step, are rejected. Incompatible or unlabeled store
   roots reject with `IncompatibleStoreError` without mutation; use fresh Delta
   and staging roots instead of editing `_artisan/store.json`. Publication exports
   are portable read-only inspection bundles without writer or replay authority.
@@ -189,6 +191,11 @@ User-facing changes are recorded here using
   keys; all files for one table effect still enter Delta in one transaction.
   The orchestrator needs local scratch space.
   PyArrow 26 and delta-rs 1.4 are the minimum supported versions for this path.
+- An existing store accepts new artifact types: the next pipeline or step creates
+  their tables. A process that has not loaded a type can still list runs, trace
+  lineage, read other types and add results; only that type's artifacts, `resume`
+  of a run that wrote them, and `repair` ask for its module. See
+  [creating artifact types](docs/how-to-guides/creating-artifact-types.md#load-the-type-in-every-process).
 
 ### Fixed
 
@@ -202,6 +209,9 @@ User-facing changes are recorded here using
   in a configured call is refused in the same way, whether it is a fixed setting or a
   default, example or allowed value of a parameter. See
   [supplying credentials](docs/how-to-guides/debugging-executions.md#supply-credentials-safely).
+- A run stopped while committing results can be repaired, abandoned, and resumed
+  after another run has produced the same artifacts. Before a repair, curators and
+  inspection helpers in the other run no longer fail on those artifacts.
 - Runner providers that use `launch_inert_calls` can read the log, tool output, and
   command records of a failed creator unit from its handle's
   `delivery_diagnostics()`. Use `matching_failure_diagnostics` to pass them on in a

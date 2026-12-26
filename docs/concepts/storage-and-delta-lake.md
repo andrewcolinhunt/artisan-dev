@@ -11,7 +11,7 @@ records when the complete result is safe to read.
 Every Artisan store contains `_artisan/store.json` with the exact manifest:
 
 ```json
-{"format":"artisan.store","version":1}
+{"format":"artisan.store","version":2}
 ```
 
 The Artisan store records output occurrences, their lineage and associations,
@@ -24,7 +24,8 @@ Initialization claims an empty root and creates every required table. An explici
 full store open validates the manifest and all registered physical schemas.
 Run history and status queries validate the manifest and the tables they need
 to verify the current lifecycle and control evidence. These reads raise an
-integrity error if a required table is missing.
+integrity error if a required table is missing. The table of an artifact type
+counts as missing only when the artifact index lists artifacts of that type.
 
 Missing or incompatible `_artisan/store.json` manifests, unsupported store
 versions, unlabeled nonempty roots, and read-only inspection bundles raise
@@ -40,6 +41,12 @@ Delta Lake stores columnar Parquet files with a transaction log, allowing local
 pipelines to persist queryable results without running a database service.
 Embedded artifact content lives in table rows; large external bytes stay at
 verified locations recorded separately.
+
+Results refer to exact versions of these tables. Delta Lake normally deletes
+transaction log entries once they are 30 days old, which would make those versions
+unreadable, so Artisan creates every table with the property
+`delta.enableExpiredLogCleanup=false`. A store therefore opens and accepts work at
+any later date without maintenance. Tables without this property are rejected.
 
 Each table write is atomic. A pipeline result spans several tables, so Artisan
 adds a logical commit and completion checks to coordinate their visibility.
@@ -154,9 +161,17 @@ definition. The type participates in staging, content-addressed commitment,
 provenance, and cache reuse without modifying framework storage code.
 
 Registration happens when the defining module is imported. Install the
-application and select its trusted modules in every process that opens its
-store. Startup and repair check required registrations before changing selected
-evidence. See [Load application definitions](../how-to-guides/configuring-execution.md#load-application-definitions-in-every-process)
+application and select its trusted modules in every process that uses its types.
+
+Types can be added to a store that already holds data. Reading treats a type
+without artifacts as empty; creating or resuming a pipeline, or submitting a step,
+creates its table. If the artifact index lists artifacts of a type whose table is
+missing, the store is damaged and does not open.
+
+A process that lacks a type can list runs, trace lineage, read every other type,
+and add new results. Loading an artifact of the missing type, resuming a run that
+wrote one, and repairing the store fail before changing anything, with an error
+that names the type or table and asks for the module that registers it. See [Load application definitions](../how-to-guides/configuring-execution.md#load-application-definitions-in-every-process)
 and [Create Artifact Types](../how-to-guides/creating-artifact-types.md).
 
 ## The staging-commit pattern
@@ -364,6 +379,11 @@ the same result. A second delivery cannot replace it or supply different table
 rows. Repeated recovery converges on the same accepted membership. If cancellation
 wins before a claim, a later worker result remains unaccepted, even if sealed.
 
+Another run can produce the same artifacts before the interrupted commit is
+recovered. Its later steps read the completed rows and ignore the unfinished ones.
+Recovery then deletes the interrupted commit's own rows for artifacts that a
+completed commit already supplies, after checking that their content is the same.
+
 `PipelineManager.resume()` can recover the selected run's recorded winners and
 restore its accepted state. Creating a new pipeline does not scan orphan staging
 and claim arbitrary prior output. Already accepted results may still be reused
@@ -418,6 +438,9 @@ that filter on those columns.
 transaction log. The default retention period is 7 days. Choose retention long enough for your
 readers and recovery needs; older table versions can lose their data files after
 vacuum.
+
+Do not run Delta Lake's log cleanup (`DeltaTable.cleanup_metadata()`) on a store:
+it deletes the log entries that recorded results need.
 
 Maintenance must preserve the evidence and physical schemas used by accepted
 results and recovery. Stop writers and retain the versions needed by active

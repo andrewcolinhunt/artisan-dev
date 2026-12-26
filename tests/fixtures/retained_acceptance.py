@@ -22,6 +22,7 @@ from artisan.storage.io.admission import publish_admission
 from artisan.storage.io.assignment_journal import AssignmentJournal
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_seal import stage_retained_result
+from artisan.storage.io.retained_store import initialize_framework_tables
 from fixtures.retained_results import RetainedCase, retained_case
 
 
@@ -48,6 +49,7 @@ def open_committer(
     )
     if initialize:
         committer.initialize()
+        initialize_framework_tables(committer)
     return committer
 
 

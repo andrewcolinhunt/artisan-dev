@@ -297,7 +297,7 @@ class CuratorView:
             ):
                 msg = "Raw registration owns an undeclared curator table effect"
                 raise StoreIntegrityError(msg)
-        visible = physical.filter(_visibility_expression(table_path, self.controls))
+        visible = self.committed(table_path)
         if table_path in {
             TablePath.ARTIFACT_EDGES.value,
             TablePath.EXECUTION_EDGES.value,
@@ -331,6 +331,12 @@ class CuratorView:
                 if admission.record.replay_of_execution_run_id is not None:
                     owners.append(plan.logical_commit_id)
         return tuple(owners)
+
+    def committed(self, table_path: str) -> pl.LazyFrame:
+        """Read rows with their owners, ignoring copies from unfinished commits."""
+        return self.physical(table_path).filter(
+            _visibility_expression(table_path, self.controls)
+        )
 
     def physical(self, table_path: str) -> pl.LazyFrame:
         """Read registered physical metadata or content at its captured version."""

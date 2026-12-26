@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import posixpath
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 import polars as pl
@@ -13,12 +14,22 @@ from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
 from artisan.storage.core.table_schemas import (
     get_natural_key,
-    get_physical_schema_for_path,
+    is_content_table_path,
     is_global_artifact_table,
 )
 from artisan.storage.io.table_effect_encoding import (
     encode_table_row,
     table_effect_digest,
+)
+
+_FRAMEWORK_EFFECT_PATHS = (
+    TablePath.ARTIFACT_INDEX.value,
+    TablePath.ARTIFACT_LOCATIONS.value,
+    TablePath.EXECUTIONS.value,
+    TablePath.EXECUTION_EDGES.value,
+    TablePath.ARTIFACT_EDGES.value,
+    TablePath.CACHE_REUSE.value,
+    TablePath.STEPS.value,
 )
 
 
@@ -94,8 +105,9 @@ class PlannedTable(BaseModel):
         if not _is_content_digest(self.table_plan_key):
             msg = f"Invalid table plan key for {self.table_path!r}"
             raise ValueError(msg)
-        if self.table_path not in set(staging_table_paths().values()):
-            get_physical_schema_for_path(self.table_path)
+        if self.table_path not in _FRAMEWORK_EFFECT_PATHS and not is_content_table_path(
+            self.table_path
+        ):
             msg = f"Unknown planned table {self.table_path!r}"
             raise ValueError(msg)
         return self
@@ -132,16 +144,8 @@ def staging_table_paths() -> dict[str, str]:
         definition.parquet_filename(): definition.table_path
         for definition in ArtifactTypeDef.get_all().values()
     }
-    for table in (
-        TablePath.ARTIFACT_INDEX,
-        TablePath.ARTIFACT_LOCATIONS,
-        TablePath.EXECUTIONS,
-        TablePath.EXECUTION_EDGES,
-        TablePath.ARTIFACT_EDGES,
-        TablePath.CACHE_REUSE,
-        TablePath.STEPS,
-    ):
-        paths[f"{table.table_name}.parquet"] = table.value
+    for table_path in _FRAMEWORK_EFFECT_PATHS:
+        paths[f"{TablePath(table_path).table_name}.parquet"] = table_path
     return paths
 
 
@@ -185,15 +189,15 @@ def _is_content_digest(value: object) -> bool:
     return True
 
 
-def ordered_table_paths() -> list[str]:
+def ordered_table_paths(table_paths: Iterable[str]) -> list[str]:
     """Keep content before relationships and the terminal lifecycle effect."""
+    return content_first(table_paths, _FRAMEWORK_EFFECT_PATHS)
+
+
+def content_first(table_paths: Iterable[str], framework: Sequence[str]) -> list[str]:
+    """Order content tables by path, then framework tables as ``framework`` lists them."""
+    selected = set(table_paths)
     return [
-        *sorted(item.table_path for item in ArtifactTypeDef.get_all().values()),
-        TablePath.ARTIFACT_INDEX.value,
-        TablePath.ARTIFACT_LOCATIONS.value,
-        TablePath.EXECUTIONS.value,
-        TablePath.EXECUTION_EDGES.value,
-        TablePath.ARTIFACT_EDGES.value,
-        TablePath.CACHE_REUSE.value,
-        TablePath.STEPS.value,
+        *sorted(selected.difference(framework)),
+        *(path for path in framework if path in selected),
     ]

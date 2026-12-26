@@ -14,7 +14,10 @@ from artisan.utils.path import uri_join
 
 STORE_MANIFEST_PATH = "_artisan/store.json"
 STORE_FORMAT = "artisan.store"
-STORE_VERSION = 1
+STORE_VERSION = 2
+# Digest of the stored models and table columns that this version describes. The
+# tests compute it again, so a change to the stored shape needs a new version.
+STORE_FORMAT_DIGEST = "4a72ed00db74b89b35f915cadd611f30"
 _MANIFEST = {"format": STORE_FORMAT, "version": STORE_VERSION}
 _MANIFEST_BYTES = canonical_json_bytes(_MANIFEST)
 _PUBLICATION_MARKER_PATH = "_artisan/publication.json"
@@ -69,7 +72,9 @@ def _describe_manifest_mismatch(found: bytes) -> str:
         if version != STORE_VERSION:
             return (
                 f"Unsupported Artisan store version {version} "
-                f"(supported version: {STORE_VERSION})"
+                f"(supported version: {STORE_VERSION}); "
+                "open it with the Artisan version that wrote it, "
+                "or use a fresh Artisan store root"
             )
         return "Artisan store manifest (_artisan/store.json) is not canonically encoded"
     return (

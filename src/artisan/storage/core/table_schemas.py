@@ -14,7 +14,7 @@ Key exports:
 
 from __future__ import annotations
 
-import posixpath
+from collections.abc import Iterable
 from typing import Any
 
 import polars as pl
@@ -238,16 +238,30 @@ def get_physical_schema_for_path(table: str | TablePath) -> dict[str, Any]:
         for definition in ArtifactTypeDef.get_all().values():
             if definition.table_path == table:
                 return {**definition.polars_schema(), "logical_commit_id": pl.String}
-        if (
-            not table.startswith("artifacts/")
-            or any(part in {"", ".", ".."} for part in table.split("/"))
-            or posixpath.normpath(table) != table
-            or "\\" in table
-        ):
+        if not is_content_table_path(table):
             msg = "Invalid artifact table path"
             raise StoreIntegrityError(msg) from None
-        msg = f"No installed artifact definition is registered for table {table!r}"
+        msg = (
+            f"No installed artifact definition is registered for table {table!r}. "
+            "Load the module that registers it."
+        )
         raise ApplicationRegistrationError(msg) from None
+
+
+def is_content_table_path(table_path: str) -> bool:
+    """Return whether a path can hold one artifact type, registered here or not."""
+    return (
+        is_global_artifact_table(table_path)
+        and table_path not in {member.value for member in TablePath}
+        and not any(part in {"", ".", ".."} for part in table_path.split("/"))
+        and "\\" not in table_path
+    )
+
+
+def require_registered_tables(table_paths: Iterable[str]) -> None:
+    """Fail for the first table whose artifact type this process has not registered."""
+    for table_path in sorted(set(table_paths)):
+        get_physical_schema_for_path(table_path)
 
 
 def get_natural_key(table: str | TablePath) -> tuple[str, ...]:

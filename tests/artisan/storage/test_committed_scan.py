@@ -24,7 +24,7 @@ from artisan.storage.core.table_schemas import (
     get_physical_schema_for_path,
 )
 from artisan.storage.io.commit_contract import TableEffect
-from artisan.storage.io.delta_files import DeltaSnapshot
+from artisan.storage.io.delta_files import TABLE_CONFIGURATION, DeltaSnapshot
 from artisan.storage.io.logical_control import planned_control
 from artisan.storage.io.plan_evidence import canonical_table_plan_key
 
@@ -105,7 +105,9 @@ def _write_artifact_index_snapshot(
 ) -> DeltaSnapshot:
     table_path = TablePath.ARTIFACT_INDEX.value
     delta_dir = str(tmp_path / name)
-    frame.write_delta(delta_dir)
+    frame.write_delta(
+        delta_dir, delta_write_options={"configuration": TABLE_CONFIGURATION}
+    )
     return DeltaSnapshot(
         delta_dir,
         get_physical_schema_for_path(table_path),

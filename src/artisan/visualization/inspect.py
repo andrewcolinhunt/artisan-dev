@@ -623,10 +623,20 @@ def inspect_step(
         )
         for kind in sorted(set(membership["artifact_type"])):
             ids = set(membership.filter(pl.col("artifact_type") == kind)["artifact_id"])
-            model = ArtifactTypeDef.get_model(kind) if kind in ArtifactTypes else None
+            if kind not in ArtifactTypes:
+                all_rows.extend(
+                    {
+                        "name": artifact_id[:16],
+                        "artifact_type": kind,
+                        "step": step_number,
+                        "details": "type not registered",
+                    }
+                    for artifact_id in ids
+                )
+                continue
             columns = (
                 _INSPECT_STEP_ARRAY_COLUMNS
-                if model is not None and issubclass(model, ArrayArtifact)
+                if issubclass(ArtifactTypeDef.get_model(kind), ArrayArtifact)
                 else None
             )
             rows = registered_rows(

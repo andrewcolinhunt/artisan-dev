@@ -11,6 +11,7 @@ from artisan.errors import OutcomeSelectionError, StoreIntegrityError
 from artisan.orchestration.engine.retained_artifact_query import _references_for_states
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_state import StepState
+from artisan.storage.core.committed_scan import filter_committed_rows
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 from artisan.storage.core.step_history import (
     read_step_history,
@@ -157,6 +158,7 @@ def registered_rows(
         for frame in physical.iter_frames(columns=selected_columns)
     ]
     rows = pl.concat(frames) if frames else pl.DataFrame(schema=physical.schema)
+    rows = filter_committed_rows(rows, table, snapshot.controls)
     if rows.height != len(artifact_ids) or set(rows["artifact_id"]) != artifact_ids:
         msg = "Selected artifacts have missing or duplicate registered rows"
         raise StoreIntegrityError(msg)

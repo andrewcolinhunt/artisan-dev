@@ -77,8 +77,13 @@ class RetainedStepTracker:
         return select_current_steps(attempts, pipeline_run_id)
 
     def create_attempt(self, record: StepStartRecord) -> StepState:
-        """Persist sequence zero as pending, idempotently."""
+        """Persist sequence zero as pending, idempotently.
+
+        An artifact type can be registered after the store was opened, for example
+        by importing the submitted operation, so admission also creates its table.
+        """
         with self.committer._lock, self._lock:
+            self.committer.create_type_tables()
             with self.committer._read_snapshot() as read:
                 existing = find_step_attempt(read, record.step_run_id)
             if existing is not None:
@@ -535,13 +540,10 @@ class RetainedStepTracker:
             pl.lit(None).cast(pl.String).alias("logical_commit_id")
         )
         df = df.cast(pl.Schema(get_physical_schema(TablePath.STEPS)))
-        mode: Literal["append", "overwrite"] = (
-            "append" if self._fs.exists(self._steps_path) else "overwrite"
-        )
         delta_write_options: dict[str, Any] = {"writer_properties": WRITER_PROPS}
         df.write_delta(
             self._steps_path,
-            mode=mode,
+            mode="append",
             storage_options=self._storage_options,
             delta_write_options=delta_write_options,
         )

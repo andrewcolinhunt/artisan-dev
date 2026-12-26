@@ -46,7 +46,7 @@ def curator_carrier_read(
     """Bind a selected location to its exact completed physical owner's inventory."""
     path = TablePath.ARTIFACT_LOCATIONS.value
     rows = (
-        view.physical(path)
+        view.committed(path)
         .filter((pl.col("artifact_id") == artifact_id) & (pl.col("uri") == uri))
         .collect()
     )
@@ -56,9 +56,6 @@ def curator_carrier_read(
     control = view.controls.filter(
         pl.col("logical_commit_id") == rows["logical_commit_id"][0]
     )
-    if control.height != 1 or control["state"][0] != "complete":
-        msg = "Curator carrier read lacks completed location ownership"
-        raise StoreIntegrityError(msg)
     plan = view.committer._control_plan(control.row(0, named=True))
     if not isinstance(
         plan, (RetainedCommitPlan, CuratorCommitPlan, InputRegistrationPlan)
@@ -166,7 +163,7 @@ def _verify_bytes(read: CuratorCarrierRead, uri: str, fs: AbstractFileSystem) ->
 def _verify_descriptor(view: CuratorView, artifact: FileRefArtifact) -> None:
     path = ArtifactTypeDef.get_table_path(artifact.artifact_type)
     rows = (
-        view.physical(path)
+        view.committed(path)
         .filter(pl.col("artifact_id") == artifact.artifact_id)
         .collect()
     )
@@ -176,9 +173,6 @@ def _verify_descriptor(view: CuratorView, artifact: FileRefArtifact) -> None:
     control = view.controls.filter(
         pl.col("logical_commit_id") == rows["logical_commit_id"][0]
     )
-    if control.height != 1 or control["state"][0] != "complete":
-        msg = "Curator file descriptor lacks completed content ownership"
-        raise StoreIntegrityError(msg)
     plan = view.committer._control_plan(control.row(0, named=True))
     if artifact.origin_step_number != plan.expected_origin(
         path, (artifact.artifact_id,)

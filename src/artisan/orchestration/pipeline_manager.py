@@ -666,6 +666,7 @@ class PipelineManager:
             fs=config.storage.filesystem(),
             storage_options=config.storage.delta_storage_options(),
         )
+        committer.create_type_tables()
         with committer._read_snapshot() as read:
             _, attempts = read_step_history(read)
         current = select_current_steps(attempts, pipeline_run_id)

@@ -33,6 +33,7 @@ from artisan.storage.io.delta_files import (
     StatStamp,
     _stat_regular_file,
     append_table_files,
+    create_table,
     read_append_only_paths,
 )
 from artisan.storage.io.retained_seal import CapturedRetainedDelivery
@@ -146,10 +147,12 @@ class AssignmentJournal:
     def initialize(self) -> None:
         """Create the private journal schema without activating legacy stores."""
         with self._lock:
-            if not self._fs.exists(uri_join(self._path, "_delta_log")):
-                pl.DataFrame(schema=ASSIGNMENT_DECISIONS_SCHEMA).write_delta(
-                    self._path, storage_options=self._storage_options
-                )
+            create_table(
+                self._path,
+                ASSIGNMENT_DECISIONS_SCHEMA,
+                fs=self._fs,
+                storage_options=self._storage_options,
+            )
             self._snapshot()
 
     def state(

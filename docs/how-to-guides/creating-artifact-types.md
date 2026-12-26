@@ -154,9 +154,13 @@ Every column written by `to_row()` must appear here. Include `artifact_id`,
 the content table.
 
 Use scalar columns supported by Delta Lake. Encode structured fields as JSON
-strings, as the built-in types do. Stores enforce their registered table schemas:
-use a fresh Delta root when adding a type or changing its schema. Registration
-does not migrate an existing store.
+strings, as the built-in types do.
+
+You can add a type to an existing store. Opening the store for reading treats
+the new type as having no artifacts, and the next pipeline or step creates its
+table. Stores enforce their registered table schemas, and registration does not
+migrate stored rows. To change the columns of a type that a store already holds,
+define the changed type with a new `key` and `table_path`.
 
 The model must also allow an ID-only reference without content or descriptors.
 Keep those fields optional and validate their consistency only when content is
@@ -325,8 +329,10 @@ bootstrap_applications(("my_project.artifacts",))
 store = ArtifactStore("custom_types/delta")
 ```
 
-Only load modules you trust: loading runs their Python code. Inspection, repair,
-and replay also need the relevant application definitions. See
+Only load modules you trust: loading runs their Python code. A process that has
+not loaded a type can still list runs, trace lineage, read other types and add
+new results. Reading an artifact of the missing type, resuming a run that wrote
+one, and repairing the store fail with an error that asks for its module. See
 [application loading](configuring-execution.md#load-application-definitions-in-every-process)
 for configuration and CLI commands.
 
