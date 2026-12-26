@@ -72,6 +72,8 @@ User-facing changes are recorded here using
   that it refuses, such as the scores of successive rounds paired one round apart,
   can be passed as registered artifact IDs. See
   [misplaced pairs](docs/how-to-guides/building-a-pipeline.md#fix-misplaced-pairs).
+- `get_associated`, `load_edges_df`, the direct ancestor and descendant queries, and
+  the artifact graph show a relation once when several executions recorded it.
 - `LINEAGE` and `NAME` pairing fail when nonempty inputs have no matches. Before,
   the step was skipped and the run could still report success.
 - Rename `execute_as_tool` to `run_function_as_command` in operation classes.

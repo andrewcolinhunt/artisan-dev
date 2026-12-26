@@ -280,6 +280,20 @@ class TestEdgeStyling:
         source = graph.source
         assert "color=orange" in source
 
+    def test_an_edge_recorded_by_two_executions_is_drawn_once(
+        self, tmp_path: Path
+    ) -> None:
+        source = MetricArtifact.draft({"value": 1}, "source.json", 0).finalize()
+        result = MetricArtifact.draft({"value": 2}, "result.json", 1).finalize()
+        for number in (1, 2):
+            commit_inspection_attempt(
+                tmp_path / "delta",
+                number=number,
+                inputs={"data": [source]},
+                outputs={"result": [result]},
+            )
+        assert build_micro_graph(tmp_path / "delta").source.count("color=orange") == 1
+
     def test_execution_edges_have_no_special_color(
         self, delta_root_with_data: Path
     ) -> None:

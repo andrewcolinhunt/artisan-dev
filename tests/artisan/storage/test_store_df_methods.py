@@ -57,6 +57,37 @@ def test_load_edges_df_filters_both_endpoints_and_exact_execution(
     assert provenance.load_edges_df(1, 5, execution_ids=set()).is_empty()
 
 
+def test_an_edge_recorded_by_several_executions_is_read_once(
+    backend_committer: RetainedCommitter,
+) -> None:
+    source = CSVArtifact.draft(b"x\n1\n", "source.csv", 0).finalize()
+    metric = MetricArtifact.draft({"score": 0.95}, "score.json", 1).finalize()
+    root = backend_committer.delta_root
+    commit_inspection_attempt(
+        root, committer=backend_committer, number=0, outputs={"data": [source]}
+    )
+    for number in (1, 2):
+        commit_inspection_attempt(
+            root,
+            committer=backend_committer,
+            number=number,
+            inputs={"data": [source], "again": [source]},
+            outputs={"metric": [metric]},
+        )
+    store = _store(backend_committer)
+    parent, child = source.artifact_id, metric.artifact_id
+    provenance = store.provenance
+    assert provenance.load_backward_map() == {child: [parent]}
+    assert provenance.load_forward_map() == {parent: [child]}
+    assert provenance.get_direct_ancestors(child) == [parent]
+    assert provenance.get_direct_descendants({parent}) == {parent: [child]}
+    assert provenance.load_edges_df(0, 2).rows() == [(parent, child)]
+    roles = provenance.load_edges_df(0, 2, include_roles=True)["source_role"]
+    assert sorted(roles) == ["again", "data"]
+    associated = store.get_associated({parent}, "metric")
+    assert [item.artifact_id for item in associated[parent]] == [child]
+
+
 def test_load_metrics_df_returns_only_requested_binary_payloads(
     backend_committer: RetainedCommitter,
 ) -> None:

@@ -90,6 +90,7 @@ class ProvenanceStore:
         result = (
             self._scan(TablePath.ARTIFACT_EDGES)
             .select(["source_artifact_id", "target_artifact_id"])
+            .unique()
             .collect()
         )
 
@@ -236,6 +237,7 @@ class ProvenanceStore:
             self._scan(TablePath.ARTIFACT_EDGES, direct=True)
             .filter(pl.col("target_artifact_id") == artifact_id)
             .select("source_artifact_id")
+            .unique()
             .collect()
         )
 
@@ -275,7 +277,11 @@ class ProvenanceStore:
         if target_artifact_type is not None:
             query = query.filter(pl.col("target_artifact_type") == target_artifact_type)
 
-        result = query.select(["source_artifact_id", "target_artifact_id"]).collect()
+        result = (
+            query.select(["source_artifact_id", "target_artifact_id"])
+            .unique()
+            .collect()
+        )
 
         if result.is_empty():
             return {}
@@ -486,9 +492,7 @@ class ProvenanceStore:
             include_target_type: When True, include ``target_artifact_type``
                 column in the output.
             include_roles: When True, include ``source_role``,
-                ``target_role``, and ``group_id`` columns. Used by
-                callers that need to dedup edges by their full identity
-                tuple (e.g. ``DeclareLineage``).
+                ``target_role``, and ``group_id`` columns.
             execution_ids: When provided, restrict edges to executions in an
                 authoritative current-run membership projection.
 
@@ -497,7 +501,8 @@ class ProvenanceStore:
             target_artifact_id]`` (plus ``target_artifact_type`` when
             ``include_target_type`` is True; plus ``source_role``,
             ``target_role``, ``group_id`` when ``include_roles`` is True).
-            Empty with correct schema when no edges match.
+            An edge that several executions recorded appears once. Empty with
+            correct schema when no edges match.
         """
         base_cols = ["source_artifact_id", "target_artifact_id"]
         extra_cols: list[str] = []
@@ -511,7 +516,7 @@ class ProvenanceStore:
         edges = self._scan(TablePath.ARTIFACT_EDGES)
         if execution_ids is not None:
             edges = edges.filter(pl.col("execution_run_id").is_in(execution_ids))
-        edges = edges.select(output_cols)
+        edges = edges.select(output_cols).unique()
         index = self._scan(TablePath.ARTIFACT_INDEX).select(
             ["artifact_id", "origin_step_number"]
         )
