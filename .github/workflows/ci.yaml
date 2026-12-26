@@ -124,13 +124,14 @@ jobs:
           pixi-version: v0.83.0
           environments: dev
           locked: true
-      - name: Qualify bounded Parquet, Delta transactions, and native RSS
+      - name: Qualify bounded Parquet, Delta transactions, saved stores, and native RSS
         run: >-
           ~/.pixi/bin/pixi run --locked -e dev pytest -v
           tests/artisan/storage/test_bounded_io.py
           tests/artisan/storage/test_bounded_evidence.py
           tests/artisan/storage/test_delta_files.py
           tests/artisan/storage/test_file_publication.py
+          tests/integration/test_saved_store.py
           tests/integration/test_storage_memory.py
           tests/integration/test_deposit_memory.py
           tests/integration/test_decoder_memory.py

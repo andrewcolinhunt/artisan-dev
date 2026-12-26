@@ -29,8 +29,8 @@ from artisan.storage.core.store_format import initialize_retained_store
 from artisan.storage.io.admission import publish_admission
 from artisan.storage.io.assignment_journal import AssignmentJournal
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_store import initialize_framework_tables
 from artisan.storage.io.retained_read import RetainedReadSnapshot
+from artisan.storage.io.retained_store import initialize_framework_tables
 from artisan.utils.hashing import canonical_json_bytes
 
 type Backend = tuple[AbstractFileSystem, StorageConfig, str]
