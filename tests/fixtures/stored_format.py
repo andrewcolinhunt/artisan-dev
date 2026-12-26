@@ -19,6 +19,7 @@ from artisan.schemas.execution.curator_carriers import CuratorCarrierInventory
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.dispatch_receipt import DispatchReceipt
 from artisan.schemas.execution.external_access import ExternalAccessRecord
+from artisan.schemas.execution.progress import UnitProgress
 from artisan.schemas.execution.replay import ReplaySnapshot
 from artisan.schemas.execution.retained_replay import (
     RetainedReplayConfiguration,
@@ -44,8 +45,9 @@ from artisan.storage.io.step_result_plan import StepResultPlan
 from artisan.storage.io.worker_seal import _StagingInventory
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
 
-# Every model saved as JSON, in its own file or in a table column. Add a model
-# here when it is first saved.
+# Every model read back from saved JSON, in its own file or in a table column. Add
+# a model here when it is first saved. Not listed: the RunnerResources and
+# BatchStrategy values in a step's saved options, which no reader parses.
 STORED_MODELS: tuple[type[BaseModel], ...] = (
     AdmissionRecord,
     ArrayAxis,
@@ -69,6 +71,7 @@ STORED_MODELS: tuple[type[BaseModel], ...] = (
     StagedResultManifest,
     StepAdmission,
     StepResultPlan,
+    UnitProgress,
     _StagingInventory,
 )
 BUILT_IN_TYPES = ("appendable", "array", "config", "csv", "file_ref", "metric")
