@@ -319,6 +319,70 @@ def test_incomplete_foreign_registration_cannot_be_adopted(
     _register(committer, backend_fs, [str(source)], step_run_id="b" * 32)
 
 
+def _interrupt_two_registrations(
+    committer: RetainedCommitter, backend: Backend, source: Path
+) -> tuple[str, str]:
+    """Stop one registration before its rows, then another of the same file after."""
+    owners = (OWNER, "b" * 32)
+    for owner, step, event in (
+        (owners[0], 3, "plan"),
+        (owners[1], 9, f"table:{REGISTRATION_TABLES[-1]}"),
+    ):
+        with pytest.raises(Interrupted):
+            _register(
+                committer,
+                backend,
+                [str(source)],
+                step_run_id=owner,
+                step_number=step,
+                checkpoint=_stop_at(event),
+            )
+    return owners
+
+
+@pytest.mark.parametrize("rows_first", [False, True])
+def test_two_interrupted_registrations_of_one_file_recover_in_either_order(
+    backend_fs: Backend, tmp_path: Path, rows_first: bool
+) -> None:
+    committer = _open(backend_fs)
+    source = _source(tmp_path)
+    owners = _interrupt_two_registrations(committer, backend_fs, source)
+    source.unlink()
+    order = tuple(reversed(owners)) if rows_first else owners
+    plans = [recover_input_registration(committer, owner) for owner in order]
+
+    for path in REGISTRATION_TABLES:
+        rows = committer._snapshot(path).delta.to_pyarrow_table().to_pylist()
+        assert [row["logical_commit_id"] for row in rows] == [
+            plans[0].logical_commit_id
+        ]
+    for plan in plans:
+        artifact_id = plan.inputs[0].artifact_id
+        with committer._read_snapshot() as snapshot:
+            read = read_registered_inputs(snapshot, plan)[artifact_id]
+        assert read.read_content(fs=committer.fs) == b"x\n1\n"
+        assert (
+            _load(_view(committer), artifact_id).origin_step_number
+            == plans[0].step_number
+        )
+        assert recover_input_registration(committer, plan.step_run_id) == plan
+
+
+def test_registration_rejects_different_rows_of_an_interrupted_registration(
+    backend_fs: Backend, tmp_path: Path
+) -> None:
+    committer = _open(backend_fs)
+    first, _ = _interrupt_two_registrations(committer, backend_fs, _source(tmp_path))
+    path = uri_join(committer.delta_root, REGISTRATION_TABLES[0])
+    pl.read_delta(path, storage_options=committer.storage_options).with_columns(
+        pl.lit("other").alias("original_name")
+    ).write_delta(path, mode="overwrite", storage_options=committer.storage_options)
+
+    with pytest.raises(StoreIntegrityError, match="conflicting values"):
+        recover_input_registration(committer, first)
+    assert set(committer._controls()["state"]) == {"planned"}
+
+
 @pytest.mark.parametrize("corruption", ["carrier", "table", "protected_origin"])
 def test_registration_rejects_changed_persisted_evidence(
     backend_fs: Backend, tmp_path: Path, corruption: str
