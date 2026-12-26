@@ -72,8 +72,9 @@ User-facing changes are recorded here using
   unchanged. A provider that builds paths from `target.prefix` must call `native_executable` instead.
 - Runner providers can list variables that say where a unit runs, such as a job ID, in
   `public_runtime_env` on a dispatch or in `launch_inert_calls`. Their values stay
-  readable in errors, logs, and command records. Every other `runtime_env` value is still
-  redacted, and a name that looks like a credential raises. An implementation of
+  readable in errors, logs, and command records, and replay does not ask for them. Every
+  other `runtime_env` value is still redacted. A name that looks like a credential raises
+  unless its value is a flag or a number. An implementation of
   `PreparedAssignmentSoftware.create_adapter` must accept `public_runtime_env`.
 - When several current steps share a name, pipeline wiring, named artifact
   inspection, failure logs and metric requests select the highest step number

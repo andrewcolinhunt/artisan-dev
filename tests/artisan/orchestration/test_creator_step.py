@@ -1384,6 +1384,26 @@ def _registered(plan: CompiledPlan) -> dict[tuple[str, str], Definition]:
     return definitions
 
 
+def test_replay_does_not_ask_for_public_variables(tmp_path: Path) -> None:
+    first = _execution(
+        tmp_path,
+        PredictMeasure,
+        {"structure": [structure(0)]},
+        runtime_env=RUNTIME_ENV,
+        public_runtime_env=PUBLIC_RUNTIME_ENV,
+    )
+    with ThreadPoolExecutor() as pool:
+        RunSteps().submit(first, pool).result()
+    replacements = {"API_KEY": RUNTIME_ENV["API_KEY"]}
+    replay = prepare_retained_replay(
+        first.tracker.committer,
+        first.handles[0].result().delivery.delivery_id,
+        registered_definitions=_registered(first.source.compile()),
+        runtime_replacements=replacements,
+    )
+    assert replay.runtime_env == replacements
+
+
 def test_diagnostic_replay_dispatches_frozen_inputs_without_cache_reuse(
     tmp_path: Path,
 ) -> None:

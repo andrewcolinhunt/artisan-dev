@@ -274,11 +274,10 @@ class CreatorStep:
             msg = "Diagnostic execution requires its exact fresh replay owner"
             raise ValueError(msg)
         self.recorder._learn_json(self.storage)
-        self._sensitive_runtime_values = tuple(
-            sensitive_environment(
-                dispatch.runtime_env, dispatch.public_runtime_env
-            ).values()
+        self._sensitive_runtime_env = sensitive_environment(
+            dispatch.runtime_env, dispatch.public_runtime_env
         )
+        self._sensitive_runtime_values = tuple(self._sensitive_runtime_env.values())
         self.recorder.add_sensitive_data(self._sensitive_runtime_values)
         self.lock = threading.RLock()
         self._stop = threading.Event()
@@ -842,7 +841,7 @@ class CreatorStep:
             if delivery is not None and admission_ref is not None:
                 record_replay_configuration(
                     delivery,
-                    self.dispatch.runtime_env,
+                    self._sensitive_runtime_env,
                     admission=admission_ref,
                     delta_root=committer.delta_root,
                     fs=committer.fs,
@@ -899,7 +898,7 @@ class CreatorStep:
             if admission_ref is not None:
                 record_replay_configuration(
                     receipt,
-                    self.dispatch.runtime_env,
+                    self._sensitive_runtime_env,
                     admission=admission_ref,
                     delta_root=committer.delta_root,
                     fs=committer.fs,

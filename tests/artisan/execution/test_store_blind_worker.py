@@ -810,7 +810,8 @@ def test_creator_step_publishes_inline_diagnostics_before_progress_failure_for_a
             Path(committer.files_root),
             tmp_path / "staging",
             tmp_path / "workers",
-            runtime_env={"SYNTHETIC_KEY": "synthetic-secret"},
+            runtime_env={"SYNTHETIC_KEY": "synthetic-secret", "SLURM_PROCID": "0"},
+            public_runtime_env=("SLURM_PROCID",),
         ),
         storage=storage,
     )
