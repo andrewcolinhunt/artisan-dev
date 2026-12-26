@@ -54,7 +54,7 @@ from artisan.storage.io.published_effects import (
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_plan import retained_table_paths
 from artisan.storage.io.retained_read import RetainedReadSnapshot
-from artisan.storage.io.table_effect import apply_table_effect, missing_effect_keys
+from artisan.storage.io.table_effect import apply_table_effect, compare_effect_rows
 from artisan.utils.hashing import canonical_json_bytes, compute_stream_digest
 from artisan.utils.path import uri_join
 
@@ -439,7 +439,7 @@ def _preflight(
                 ):
                     msg = "Raw registration overlaps an incomplete foreign owner"
                     raise StoreIntegrityError(msg)
-        missing_effect_keys(plan, table, tables[table.table_path], controls, snapshot)
+        compare_effect_rows(plan, table, tables[table.table_path], controls, snapshot)
 
 
 def _verify_effects(

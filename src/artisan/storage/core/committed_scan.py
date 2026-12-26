@@ -7,7 +7,7 @@ import tempfile
 import threading
 from collections import defaultdict
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import polars as pl
@@ -247,11 +247,46 @@ class StepTerminalRows:
 
 @dataclass
 class EffectKeys:
-    """Compact row locations for all matching values and eligible representatives."""
+    """Compact row locations for all matching values and eligible representatives.
 
-    matched: dict[str, set[int]]
-    eligible: dict[str, set[int]]
-    satisfied: set[tuple[Any, ...]]
+    ``owned`` keys have a row from the scanned plan. ``supplied`` keys have a
+    global artifact row from another completed commit.
+    """
+
+    matched: dict[str, set[int]] = field(default_factory=dict)
+    eligible: dict[str, set[int]] = field(default_factory=dict)
+    owned: set[tuple[Any, ...]] = field(default_factory=set)
+    supplied: set[tuple[Any, ...]] = field(default_factory=set)
+
+    @property
+    def satisfied(self) -> set[tuple[Any, ...]]:
+        """Return the keys that already have an eligible row."""
+        return self.owned | self.supplied
+
+    @property
+    def superseded(self) -> set[tuple[Any, ...]]:
+        """Return the plan's own keys that another completed commit also supplies."""
+        return self.owned & self.supplied
+
+    def add_eligible(
+        self,
+        key: tuple[Any, ...],
+        path: str,
+        position: int,
+        *,
+        owned: bool,
+        table_path: str,
+    ) -> None:
+        """Record one eligible row, allowing one from the plan and one from others."""
+        holders = self.owned if owned else self.supplied
+        if key in holders:
+            raise _duplicate_key(table_path)
+        holders.add(key)
+        self.eligible.setdefault(path, set()).add(position)
+
+
+def _duplicate_key(table_path: str) -> StoreIntegrityError:
+    return StoreIntegrityError(f"Duplicate natural key in table {table_path!r}")
 
 
 @dataclass(frozen=True)
@@ -451,7 +486,7 @@ class TableKeyIndex:
                 ):
                     msg = f"Artifact origin disagrees with owning commit {plan.logical_commit_id}"
                     raise StoreIntegrityError(msg)
-            result = EffectKeys({}, {}, set())
+            result = EffectKeys()
             for key in wanted:
                 for path, position, owner in self._by_key.get(key, ()):
                     owned = owner == plan_owner
@@ -463,11 +498,13 @@ class TableKeyIndex:
                     )
                     result.matched.setdefault(path, set()).add(position)
                     if owned or (global_artifacts and owner in complete):
-                        if key in result.satisfied:
-                            msg = f"Duplicate natural key in table {table.table_path!r}"
-                            raise StoreIntegrityError(msg)
-                        result.satisfied.add(key)
-                        result.eligible.setdefault(path, set()).add(position)
+                        result.add_eligible(
+                            key,
+                            path,
+                            position,
+                            owned=owned,
+                            table_path=table.table_path,
+                        )
             return result
 
 
@@ -477,12 +514,34 @@ def scan_plan_keys(
     snapshot: DeltaSnapshot,
     controls: pl.DataFrame,
 ) -> EffectKeys:
-    """Check owners and complete membership before reading matching payloads."""
+    """Check owners and complete membership before reading matching payloads.
+
+    ``superseded`` keys are returned only for an unfinished plan, whose next
+    application deletes those rows.
+
+    Raises:
+        StoreIntegrityError: If rows have an invalid owner, an unplanned key, or
+            more eligible copies than the plan's state allows.
+    """
     index = getattr(snapshot, "_key_index", None)
-    if isinstance(index, TableKeyIndex):
-        indexed = index.scan(snapshot, plan, table, controls)
-        if indexed is not None:
-            return indexed
+    result = (
+        index.scan(snapshot, plan, table, controls)
+        if isinstance(index, TableKeyIndex)
+        else None
+    )
+    if result is None:
+        result = _scan_all_keys(plan, table, snapshot, controls)
+    if result.superseded and plan.logical_commit_id in _complete_ids(controls):
+        raise _duplicate_key(table.table_path)
+    return result
+
+
+def _scan_all_keys(
+    plan: LogicalEffect,
+    table: TableEffect,
+    snapshot: DeltaSnapshot,
+    controls: pl.DataFrame,
+) -> EffectKeys:
     wanted = set(table.row_keys)
     complete = set(_complete_ids(controls))
     cache = table.table_path == TablePath.CACHE_REUSE.value
@@ -490,7 +549,7 @@ def scan_plan_keys(
     columns = list(dict.fromkeys([*table.natural_key, owner_column]))
     if "origin_step_number" in snapshot.schema:
         columns.append("origin_step_number")
-    result = EffectKeys({}, {}, set())
+    result = EffectKeys()
     global_artifacts = is_global_artifact_table(table.table_path)
     for path, positions, frame in snapshot.iter_located(columns):
         for position, row in zip(positions, frame.iter_rows(named=True), strict=True):
@@ -513,11 +572,9 @@ def scan_plan_keys(
             )
             result.matched.setdefault(path, set()).add(position)
             if owned or (global_artifacts and owner in complete):
-                if key in result.satisfied:
-                    msg = f"Duplicate natural key in table {table.table_path!r}"
-                    raise StoreIntegrityError(msg)
-                result.satisfied.add(key)
-                result.eligible.setdefault(path, set()).add(position)
+                result.add_eligible(
+                    key, path, position, owned=owned, table_path=table.table_path
+                )
     return result
 
 
@@ -590,6 +647,8 @@ def verify_snapshot_effect(
                 raise StoreIntegrityError(msg)
         return
     selection = scan_plan_keys(plan, table, snapshot, controls)
+    if selection.superseded:
+        raise _duplicate_key(table_path)
     if len(selection.satisfied) != table.row_count:
         msg = f"Complete commit {plan.logical_commit_id} is missing {table_path} rows"
         raise StoreIntegrityError(msg)

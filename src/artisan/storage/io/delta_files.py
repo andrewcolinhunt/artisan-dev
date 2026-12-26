@@ -934,6 +934,34 @@ def append_table_files(
     return sum(json.loads(action.stats)["numRecords"] for action in actions)
 
 
+def delete_owned_rows(
+    snapshot: DeltaSnapshot,
+    owner: str,
+    *,
+    natural_key: tuple[str, ...],
+    keys: Collection[tuple[Any, ...]],
+) -> None:
+    """Delete exactly one owner's rows for the given keys in one transaction.
+
+    This uses a merge because deltalake 1.4 row predicates fail on long key lists
+    and on files that an earlier rewrite produced.
+    """
+    selected = pl.DataFrame(
+        list(keys),
+        schema={name: snapshot.schema[name] for name in natural_key},
+        orient="row",
+    )
+    escaped = owner.replace("'", "''")
+    matches = [f"target.logical_commit_id = '{escaped}'"]
+    matches.extend(f"target.{name} = source.{name}" for name in natural_key)
+    DeltaTable(snapshot.path, storage_options=snapshot._storage_options).merge(
+        selected.to_arrow().cast(_arrow_schema(dict(selected.schema))),
+        predicate=" AND ".join(matches),
+        source_alias="source",
+        target_alias="target",
+    ).when_matched_delete().execute()
+
+
 def _publish_file(
     snapshot: DeltaSnapshot,
     local: str,

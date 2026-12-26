@@ -81,10 +81,13 @@ def _effect(
         (("complete", "pending"), False, None),
         (("current", "current"), False, "Duplicate natural key"),
         (("complete", "complete"), False, "Duplicate natural key"),
-        (("current", "complete"), False, "Duplicate natural key"),
+        (("current", "complete"), False, None),
+        (("complete", "current"), False, None),
+        (("current", "pending", "complete"), False, None),
         (("pending",), True, "conflicting values"),
         (("current", "pending"), True, "conflicting values"),
         (("complete", "pending"), True, "conflicting values"),
+        (("current", "complete"), True, "conflicting values"),
         (("unowned",), False, "unowned rows"),
     ],
 )
@@ -148,14 +151,122 @@ def test_effect_checks_all_global_copies(
             apply_table_effect(
                 plan, plan.effect, expected, controls, read_snapshot=snapshot
             )
+        assert snapshot(table_path).version == 0
         return
     apply_table_effect(plan, plan.effect, expected, controls, read_snapshot=snapshot)
+    applied = snapshot(table_path)
     assert (
         apply_table_effect(
             plan, plan.effect, expected, controls, read_snapshot=snapshot
         )
         == 0
     )
+    assert snapshot(table_path).version == applied.version
+    holders = [
+        row["logical_commit_id"]
+        for frame in applied.iter_frames()
+        for row in frame.iter_rows(named=True)
+        if row["artifact_id"] == rows["artifact_id"][0]
+    ]
+    remaining = [owner_ids[state] for state in owners if state != "current"]
+    if "complete" not in owners:
+        remaining.append(plan.logical_commit_id)
+    assert sorted(holders) == sorted(remaining)
+
+
+def test_completed_effect_never_drops_a_duplicate_row(
+    backend_fs, tmp_path: Path
+) -> None:
+    fs, storage, root = backend_fs
+    table_path = TablePath.ARTIFACT_INDEX.value
+    rows = pl.DataFrame(
+        {
+            "artifact_id": ["a" * 32],
+            "artifact_type": ["metric"],
+            "origin_step_number": [0],
+            "metadata": ["{}"],
+        },
+        schema=ARTIFACT_INDEX_SCHEMA,
+    )
+    plan, expected = _effect(tmp_path, table_path, rows)
+    other = "retained_result:" + "1" * 32
+    controls = pl.concat(
+        [
+            planned_control(plan).with_columns(
+                pl.lit(owner).alias("logical_commit_id"),
+                pl.lit("complete").alias("state"),
+                pl.col("created_at").alias("completed_at"),
+            )
+            for owner in (plan.logical_commit_id, other)
+        ]
+    )
+    path = f"{root}/structural/{table_path}"
+    pl.concat(
+        [
+            rows.with_columns(pl.lit(owner).alias("logical_commit_id"))
+            for owner in (plan.logical_commit_id, other)
+        ]
+    ).write_delta(path, storage_options=storage.delta_storage_options())
+    snapshot = DeltaSnapshot(
+        path,
+        get_physical_schema_for_path(table_path),
+        fs=fs,
+        storage_options=storage.delta_storage_options(),
+    )
+
+    with pytest.raises(StoreIntegrityError, match="Duplicate natural key"):
+        apply_table_effect(
+            plan, plan.effect, expected, controls, read_snapshot=lambda _: snapshot
+        )
+    assert pl.read_delta(path).height == 2
+
+
+def test_effect_drops_many_superseded_rows_in_repeated_rewrites(
+    backend_fs, tmp_path: Path
+) -> None:
+    fs, storage, root = backend_fs
+    table_path = TablePath.ARTIFACT_LOCATIONS.value
+    schema = get_physical_schema_for_path(table_path)
+    ids = [f"{index:032x}" for index in range(3_000)]
+    rows = pl.DataFrame(
+        {"artifact_id": ids, "uri": [f"/managed/it's/{item}" for item in ids]}
+    )
+    plan, expected = _effect(tmp_path, table_path, rows)
+    others = ["retained_result:" + digit * 32 for digit in "12"]
+    controls = pl.concat(
+        [
+            planned_control(plan),
+            *(
+                planned_control(plan).with_columns(
+                    pl.lit(owner).alias("logical_commit_id"),
+                    pl.lit("complete").alias("state"),
+                    pl.col("created_at").alias("completed_at"),
+                )
+                for owner in others
+            ),
+        ]
+    )
+    path = f"{root}/structural/{table_path}"
+
+    def append(owner: str, frame: pl.DataFrame) -> None:
+        frame.with_columns(pl.lit(owner).alias("logical_commit_id")).write_delta(
+            path, mode="append", storage_options=storage.delta_storage_options()
+        )
+
+    def snapshot(_table_path: str) -> DeltaSnapshot:
+        return DeltaSnapshot(
+            path, schema, fs=fs, storage_options=storage.delta_storage_options()
+        )
+
+    append(plan.logical_commit_id, rows)
+    for owner, half in zip(others, (rows.head(1_500), rows.tail(1_500)), strict=True):
+        append(owner, half)
+        apply_table_effect(
+            plan, plan.effect, expected, controls, read_snapshot=snapshot
+        )
+        kept = pl.read_delta(path)
+        assert kept.height == kept["artifact_id"].n_unique() == 3_000
+    assert plan.logical_commit_id not in set(kept["logical_commit_id"])
 
 
 @pytest.mark.parametrize("state", ["planned", "complete"])
