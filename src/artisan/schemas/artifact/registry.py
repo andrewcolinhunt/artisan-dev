@@ -29,6 +29,16 @@ from artisan.schemas.provenance.occurrence import (
 )
 
 
+def unregistered_type_error(key: str) -> ApplicationRegistrationError:
+    """Ask for the module that defines an artifact type this process lacks."""
+    registered = [str(name) for name in registration_view(ArtifactTypeDef._registry)]
+    msg = (
+        f"Unknown artifact type: {key!r}. Load the module that registers it. "
+        f"Registered: {registered}"
+    )
+    return ApplicationRegistrationError(msg)
+
+
 class ArtifactTypeDef:
     """Base class for artifact type definitions.
 
@@ -224,8 +234,7 @@ class ArtifactTypeDef:
         """
         definitions = registration_view(ArtifactTypeDef._registry)
         if key not in definitions:
-            msg = f"Unknown artifact type: {key!r}. Registered: {list(definitions)}"
-            raise ApplicationRegistrationError(msg)
+            raise unregistered_type_error(key)
         return definitions[key]
 
     @staticmethod

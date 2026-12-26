@@ -280,6 +280,10 @@ class StepResultPlan(BaseModel):
     def recovery_batch_id(self) -> None:
         return None
 
+    @property
+    def tables(self) -> tuple[PlannedTable, ...]:
+        return (self.terminal,)
+
     def table(self, table_path: str) -> PlannedTable | None:
         return self.terminal if table_path == TablePath.STEPS.value else None
 

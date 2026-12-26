@@ -21,6 +21,7 @@ from artisan.storage.core.store_format import (
 from artisan.storage.core.table_schemas import (
     FRAMEWORK_SCHEMAS,
     get_physical_schema_for_path,
+    is_content_table_path,
 )
 from artisan.storage.io.assignment_journal import AssignmentJournal
 from artisan.storage.io.delta_files import DeltaSnapshot
@@ -168,20 +169,24 @@ def create_retained_store(
     """Create all registered tables or finish the same domain's initialization.
 
     The caller must register trusted application schemas first and exclusively own
-    initialization. Missing tables can be created only while every existing table
-    is empty. Foreign stores, inspection publications and unlabeled nonempty roots
-    reject. This does not recover selected results or accept staged deliveries.
+    initialization. Missing framework tables can be created only while every
+    existing table is empty. The table of an artifact type can be created later,
+    while the store holds no artifact of that type. Foreign stores, inspection
+    publications and unlabeled nonempty roots reject. This does not recover
+    selected results or accept staged deliveries.
     """
     _validate_roots(delta_root, files_root, fs)
     initialize_retained_store(delta_root, fs)
     committer = _committer(delta_root, files_root, fs, storage_options)
     required = _required_tables()
-    existing = tuple(
-        _validate_table(committer, path)
+    existing = {
+        path: _validate_table(committer, path)
         for path in required
         if fs.exists(uri_join(delta_root, path, "_delta_log"))
-    )
-    if len(existing) != len(required) and any(_has_rows(table) for table in existing):
+    }
+    if any(
+        path not in existing and not is_content_table_path(path) for path in required
+    ) and any(_has_rows(table) for table in existing.values()):
         msg = "Cannot initialize missing tables after retained store data was written"
         raise StoreIntegrityError(msg)
     committer.journal.initialize()
@@ -202,7 +207,8 @@ def open_retained_store(
     Roots and backend options are supplied explicitly; no locator or recorded
     module authorizes their discovery. Opening checks schemas, not all historical
     payloads. Selected reads and mutations retain their own exact evidence checks.
-    Missing tables reject rather than triggering initialization or recovery.
+    A missing table rejects, except the table of an artifact type that has no
+    artifacts in the store. Opening never creates a table or recovers a result.
     """
     committer = _bind_retained_store(
         delta_root, files_root, fs=fs, storage_options=storage_options
@@ -212,11 +218,13 @@ def open_retained_store(
 
 
 def _validate_required_tables(committer: RetainedCommitter) -> None:
-    for path in _required_tables():
+    required = _required_tables()
+    for path in required:
         log_path = uri_join(committer.delta_root, path, "_delta_log")
-        if not committer.fs.exists(log_path):
+        if not is_content_table_path(path) and not committer.fs.exists(log_path):
             msg = f"Retained store is missing required table {path!r}"
             raise StoreIntegrityError(msg)
+    for path in required:
         _validate_table(committer, path)
 
 

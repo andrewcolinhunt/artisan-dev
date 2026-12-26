@@ -26,6 +26,7 @@ from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import BoundaryProjection
 from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
+from artisan.storage.core.table_schemas import require_registered_tables
 from artisan.storage.io.bounded_io import (
     CapturedParquet,
     iter_parquet_frames,
@@ -254,6 +255,7 @@ def _capture_tables(
             for definition in ArtifactTypeDef.get_all().values()
         }
     )
+    require_registered_tables(item.table_path for item in manifest.tables)
     tables = {}
     projection_paths = {table.table_path for table in PROJECTION_TABLES}
     for item in manifest.tables:

@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from types import MappingProxyType
 from typing import cast
 
 import polars as pl
@@ -24,7 +23,11 @@ from artisan.storage.cache.curator_identity import reusable_curator_cache_key
 from artisan.storage.cache.curator_reuse_proof import curator_source_matches
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
-from artisan.storage.core.retained_reader import AcceptedArtifact, AcceptedRole
+from artisan.storage.core.retained_reader import (
+    AcceptedArtifact,
+    AcceptedContent,
+    AcceptedRole,
+)
 from artisan.storage.io.curator_admission import read_curator_admission
 from artisan.storage.io.curator_carrier_effects import sealed_curator_carriers
 from artisan.storage.io.curator_plan import (
@@ -47,7 +50,7 @@ from artisan.utils.path import uri_join
 class AcceptedCuratorResult:
     plan: CuratorPlan
     projection: CuratorProjection
-    artifacts: Mapping[OccurrenceAddress, Artifact]
+    artifacts: AcceptedContent
     outputs: tuple[AcceptedRole, ...]
     result: StepResult
 
@@ -163,9 +166,14 @@ class CuratorReader:
             files_root=self.committer.files_root,
             _view=view,
         )
+        registered = ArtifactTypeDef.get_all()
         content = {}
         for kind in sorted(
-            {item.occurrence.artifact_type for item in plan.projection.occurrences}
+            {
+                item.occurrence.artifact_type
+                for item in plan.projection.occurrences
+                if item.occurrence.artifact_type in registered
+            }
         ):
             ids = [
                 item.occurrence.artifact_id
@@ -174,8 +182,12 @@ class CuratorReader:
             ]
             content.update(store.get_artifacts_by_type(ids, kind))
         self._verify_hydrated_carriers(content, view, read)
-        artifacts = {}
+        loaded = {}
+        unregistered = {}
         for item in plan.projection.occurrences:
+            if item.occurrence.artifact_type not in registered:
+                unregistered[item.occurrence.address] = item.occurrence.artifact_type
+                continue
             artifact = content.get(item.occurrence.artifact_id)
             if (
                 artifact is None
@@ -183,23 +195,24 @@ class CuratorReader:
             ):
                 msg = "Curator occurrence has missing or conflicting content"
                 raise StoreIntegrityError(msg)
-            artifacts[item.occurrence.address] = artifact
-        _validate_references(plan.projection, artifacts)
+            loaded[item.occurrence.address] = artifact
+        _validate_references(plan.projection, loaded, unregistered=unregistered)
+        artifacts = AcceptedContent(loaded, unregistered)
         return AcceptedCuratorResult(
             plan,
             plan.projection,
-            MappingProxyType(artifacts),
+            artifacts,
             tuple(
                 AcceptedRole(
                     group.role,
                     tuple(
-                        AcceptedArtifact(
+                        artifacts.accepted(
                             AcceptedCuratorOccurrence(
                                 step_run_id=plan.step_run_id,
                                 plan_digest=plan.plan_digest,
                                 address=address,
                             ),
-                            artifacts[address],
+                            address,
                         )
                         for address in group.occurrences
                     ),
@@ -255,9 +268,12 @@ class CuratorReader:
             TablePath.ARTIFACT_INDEX.value: set(),
             TablePath.ARTIFACT_LOCATIONS.value: set(),
         }
+        registered = ArtifactTypeDef.get_all()
         for member in plan.projection.occurrences:
             item = member.occurrence
             paths[TablePath.ARTIFACT_INDEX.value].add(item.artifact_id)
+            if item.artifact_type not in registered:
+                continue
             paths.setdefault(
                 ArtifactTypeDef.get_table_path(item.artifact_type), set()
             ).add(item.artifact_id)
@@ -384,8 +400,12 @@ class CuratorReader:
 
 
 def _validate_references(
-    projection: CuratorProjection, artifacts: Mapping[OccurrenceAddress, Artifact]
+    projection: CuratorProjection,
+    artifacts: Mapping[OccurrenceAddress, Artifact],
+    *,
+    unregistered: Collection[OccurrenceAddress] = (),
 ) -> None:
+    """Resolve references again, except through types this process cannot read."""
     captures = {item.source: item for item in projection.references}
     for address, artifact in artifacts.items():
         definition = ArtifactTypeDef.get(artifact.artifact_type)
@@ -398,11 +418,11 @@ def _validate_references(
         if capture is None:
             msg = "Curator semantic references lack a captured policy result"
             raise StoreIntegrityError(msg)
+        needed = set(capture.members) | set(capture.direct_parents)
+        if not needed.isdisjoint(unregistered):
+            continue
         context = ReferenceContext(
-            {
-                key: artifacts[key]
-                for key in set(capture.members) | set(capture.direct_parents)
-            },
+            {key: artifacts[key] for key in needed},
             direct_parents=capture.direct_parents,
         )
         references = definition.resolve_required_references(artifact, context)

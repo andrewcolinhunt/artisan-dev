@@ -24,7 +24,8 @@ Initialization claims an empty root and creates every required table. An explici
 full store open validates the manifest and all registered physical schemas.
 Run history and status queries validate the manifest and the tables they need
 to verify the current lifecycle and control evidence. These reads raise an
-integrity error if a required table is missing.
+integrity error if a required table is missing. The table of an artifact type
+counts as missing only when the artifact index lists artifacts of that type.
 
 Missing or incompatible `_artisan/store.json` manifests, unsupported store
 versions, unlabeled nonempty roots, and read-only inspection bundles raise
@@ -154,9 +155,17 @@ definition. The type participates in staging, content-addressed commitment,
 provenance, and cache reuse without modifying framework storage code.
 
 Registration happens when the defining module is imported. Install the
-application and select its trusted modules in every process that opens its
-store. Startup and repair check required registrations before changing selected
-evidence. See [Load application definitions](../how-to-guides/configuring-execution.md#load-application-definitions-in-every-process)
+application and select its trusted modules in every process that uses its types.
+
+Types can be added to a store that already holds data. Reading treats a type
+without artifacts as empty; creating or resuming a pipeline, or submitting a step,
+creates its table. If the artifact index lists artifacts of a type whose table is
+missing, the store is damaged and does not open.
+
+A process that lacks a type can list runs, trace lineage, read every other type,
+and add new results. Loading an artifact of the missing type, resuming a run that
+wrote one, and repairing the store fail before changing anything, with an error
+that names the type or table and asks for the module that registers it. See [Load application definitions](../how-to-guides/configuring-execution.md#load-application-definitions-in-every-process)
 and [Create Artifact Types](../how-to-guides/creating-artifact-types.md).
 
 ## The staging-commit pattern

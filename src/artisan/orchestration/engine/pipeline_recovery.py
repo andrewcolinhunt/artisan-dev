@@ -12,6 +12,7 @@ from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.step_admission import ADMISSION_DIGEST, StepAdmission
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.core.step_history import read_step_history
+from artisan.storage.core.table_schemas import require_registered_tables
 from artisan.storage.io.admission import read_admission_record
 from artisan.storage.io.input_registration import recover_input_registration
 from artisan.storage.io.input_registration_plan import read_input_registration
@@ -44,6 +45,8 @@ def recover_pipeline_results(
 
     Raises:
         ValueError: If the run identity is empty or has no recorded attempts.
+        ApplicationRegistrationError: If the run wrote artifacts of a type that is
+            not registered. Nothing is recovered in that case.
         StoreIntegrityError: If selected evidence conflicts or fails verification.
     """
     if not pipeline_run_id.strip():
@@ -55,6 +58,7 @@ def recover_pipeline_results(
         if not states:
             message = "No step attempts found for the selected pipeline run"
             raise ValueError(message)
+        _require_run_types(committer, states)
         for state in states:
             _recover_attempt(committer, tracker, state, staging_root, preserve_staging)
         return _run_attempts(committer, pipeline_run_id)
@@ -68,6 +72,19 @@ def _run_attempts(
     return tuple(
         state for state in attempts if state.pipeline_run_id == pipeline_run_id
     )
+
+
+def _require_run_types(
+    committer: RetainedCommitter, states: tuple[StepState, ...]
+) -> None:
+    attempts = {state.step_run_id for state in states}
+    with committer._read_snapshot() as read:
+        require_registered_tables(
+            table.table_path
+            for plan in read.control_plans()
+            if plan.step_run_id in attempts
+            for table in plan.tables
+        )
 
 
 def _recover_attempt(

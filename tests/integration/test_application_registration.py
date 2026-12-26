@@ -3,55 +3,18 @@
 from __future__ import annotations
 
 import json
-import os
-import subprocess
 import sys
 from pathlib import Path
-from textwrap import dedent
 
 import pytest
+from fixtures.application_process import APPLICATION, run_application_process
 
 pytestmark = pytest.mark.integration
-APPLICATION = "integration_registration_application"
-
-
-def _run(source: str, root: Path, *, ambient: str = "") -> str:
-    repo = Path(__file__).resolve().parents[2]
-    site = root / "application-site"
-    package = site / APPLICATION
-    package.mkdir(parents=True, exist_ok=True)
-    (package / "__init__.py").write_bytes(
-        (repo / "tests/fixtures/registration_application.py").read_bytes()
-    )
-    metadata = site / f"{APPLICATION}-1.0.dist-info"
-    metadata.mkdir(exist_ok=True)
-    (metadata / "METADATA").write_text(f"Name: {APPLICATION}\nVersion: 1.0\n")
-    (metadata / "RECORD").write_text(f"{APPLICATION}/__init__.py,,\n")
-    environment = {
-        **os.environ,
-        "PYTHONPATH": os.pathsep.join(
-            [str(site), str(repo / "src"), str(repo / "tests")]
-        ),
-        "ARTISAN_LOAD_MODULES": ambient,
-        "POLARS_MAX_THREADS": "2",
-        "RAYON_NUM_THREADS": "2",
-    }
-    result = subprocess.run(
-        [sys.executable, "-c", dedent(source), str(root)],
-        check=False,
-        capture_output=True,
-        text=True,
-        env=environment,
-        cwd=repo,
-        timeout=90,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    return result.stdout
 
 
 def test_generic_curator_ingest_resume_and_standalone_repair(tmp_path: Path) -> None:
     assert APPLICATION not in sys.modules
-    source = _run(
+    source = run_application_process(
         f"""
         import json, sys
         from pathlib import Path
@@ -73,7 +36,7 @@ def test_generic_curator_ingest_resume_and_standalone_repair(tmp_path: Path) -> 
     source_run = json.loads(
         next(line for line in source.splitlines() if line.startswith("{"))
     )["run"]
-    _run(
+    run_application_process(
         f"""
         import sys
         from pathlib import Path
@@ -93,7 +56,7 @@ def test_generic_curator_ingest_resume_and_standalone_repair(tmp_path: Path) -> 
     """,
         tmp_path,
     )
-    _run(
+    run_application_process(
         f"""
         import sys
         from pathlib import Path
@@ -107,7 +70,7 @@ def test_generic_curator_ingest_resume_and_standalone_repair(tmp_path: Path) -> 
 
 
 def test_cached_attempt_records_current_application_selection(tmp_path: Path) -> None:
-    _run(
+    run_application_process(
         """
         import json, sys
         from pathlib import Path

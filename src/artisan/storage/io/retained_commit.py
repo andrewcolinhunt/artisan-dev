@@ -14,11 +14,13 @@ from types import MappingProxyType
 from typing import Any, cast
 
 import polars as pl
+from deltalake.exceptions import TableNotFoundError
 from fsspec import AbstractFileSystem
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.artifact.external import validate_persistable_uri
+from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.admission import AdmissionReference, ManagedCarrier
 from artisan.schemas.execution.assignment import AssignmentIdentity, SealedDelivery
@@ -39,7 +41,10 @@ from artisan.storage.core.committed_scan import (
     verify_snapshot_effect,
 )
 from artisan.storage.core.store_format import assert_retained_store
-from artisan.storage.core.table_schemas import get_physical_schema_for_path
+from artisan.storage.core.table_schemas import (
+    get_physical_schema_for_path,
+    is_content_table_path,
+)
 from artisan.storage.io.admission import admission_directory, capture_admission
 from artisan.storage.io.assignment_journal import AssignmentJournal, WinningDelivery
 from artisan.storage.io.bounded_evidence import DiskTable
@@ -55,6 +60,7 @@ from artisan.storage.io.curator_plan import (
 )
 from artisan.storage.io.curator_reuse_plan import CuratorReusePlan
 from artisan.storage.io.delta_files import (
+    AbsentTableSnapshot,
     DeltaSnapshot,
     StatStamp,
     _relative_path,
@@ -80,7 +86,11 @@ from artisan.storage.io.retained_effects import (
     read_retained_plan,
     retained_plan_directory,
 )
-from artisan.storage.io.retained_plan import RetainedCommitPlan, retained_table_paths
+from artisan.storage.io.retained_plan import (
+    RETAINED_FRAMEWORK_PATHS,
+    RetainedCommitPlan,
+    retained_table_paths,
+)
 from artisan.storage.io.retained_read import RetainedControlProof, RetainedReadSnapshot
 from artisan.storage.io.retained_seal import capture_retained_delivery
 from artisan.storage.io.step_result_plan import (
@@ -207,13 +217,33 @@ class RetainedCommitter:
 
     def initialize(self) -> None:
         """Create unpartitioned candidate tables, preserving mixed original origins."""
-        for table_path in (*retained_table_paths(), TablePath.LOGICAL_COMMITS.value):
-            path = uri_join(self.delta_root, table_path)
-            if not self.fs.exists(uri_join(path, "_delta_log")):
-                pl.DataFrame(
-                    schema=get_physical_schema_for_path(table_path)
-                ).write_delta(path, storage_options=self.storage_options)
+        for table_path in (*RETAINED_FRAMEWORK_PATHS, TablePath.LOGICAL_COMMITS.value):
+            if not self._table_exists(table_path):
+                self._create_table(table_path)
             self._snapshot(table_path)
+        self.create_type_tables()
+
+    def create_type_tables(self) -> None:
+        """Create an empty table for every registered artifact type new to the store.
+
+        Raises:
+            StoreIntegrityError: If the store already holds artifacts of a type
+                whose table is missing.
+        """
+        for definition in ArtifactTypeDef.get_all().values():
+            if not self._table_exists(definition.table_path):
+                self._absent_type_snapshot(definition.table_path)
+                self._create_table(definition.table_path)
+
+    def _table_exists(self, table_path: str) -> bool:
+        return cast(
+            bool, self.fs.exists(uri_join(self.delta_root, table_path, "_delta_log"))
+        )
+
+    def _create_table(self, table_path: str) -> None:
+        pl.DataFrame(schema=get_physical_schema_for_path(table_path)).write_delta(
+            uri_join(self.delta_root, table_path), storage_options=self.storage_options
+        )
 
     def accept(
         self, receipt: SealedDelivery, *, preserve_staging: bool = False
@@ -1289,18 +1319,46 @@ class RetainedCommitter:
         version: int | None,
         allow_log_advance: bool = False,
     ) -> DeltaSnapshot:
-        snapshot = DeltaSnapshot(
-            uri_join(self.delta_root, table_path),
-            get_physical_schema_for_path(table_path),
-            fs=self.fs,
-            storage_options=self.storage_options,
-            version=version,
-            allow_log_advance=allow_log_advance,
-        )
+        try:
+            snapshot = DeltaSnapshot(
+                uri_join(self.delta_root, table_path),
+                get_physical_schema_for_path(table_path),
+                fs=self.fs,
+                storage_options=self.storage_options,
+                version=version,
+                allow_log_advance=allow_log_advance,
+            )
+        except TableNotFoundError:
+            if version is not None or not is_content_table_path(table_path):
+                raise
+            snapshot = self._absent_type_snapshot(table_path)
         if snapshot.partitions:
             msg = "Retained tables require unpartitioned protected origins"
             raise StoreIntegrityError(msg)
         return snapshot
+
+    def _absent_type_snapshot(self, table_path: str) -> AbsentTableSnapshot:
+        """Read a missing content table as empty only while its type has no artifacts."""
+        kind = next(
+            definition.key
+            for definition in ArtifactTypeDef.get_all().values()
+            if definition.table_path == table_path
+        )
+        index = self._table_snapshot(TablePath.ARTIFACT_INDEX.value, version=None)
+        if any(
+            (frame["artifact_type"] == kind).any()
+            for frame in index.iter_frames(columns=["artifact_type"])
+        ):
+            msg = (
+                f"Retained store is missing required table {table_path!r}, "
+                f"but holds artifacts of type {kind!r}"
+            )
+            raise StoreIntegrityError(msg)
+        return AbsentTableSnapshot(
+            uri_join(self.delta_root, table_path),
+            get_physical_schema_for_path(table_path),
+            fs=self.fs,
+        )
 
     def _cleanup(self, plan: RetainedCommitPlan) -> None:
         directory = retained_plan_directory(

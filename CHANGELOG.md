@@ -161,6 +161,11 @@ User-facing changes are recorded here using
   keys; all files for one table effect still enter Delta in one transaction.
   The orchestrator needs local scratch space.
   PyArrow 26 and delta-rs 1.4 are the minimum supported versions for this path.
+- An existing store accepts new artifact types: the next pipeline or step creates
+  their tables. A process that has not loaded a type can still list runs, trace
+  lineage, read other types and add results; only that type's artifacts, `resume`
+  of a run that wrote them, and `repair` ask for its module. See
+  [creating artifact types](docs/how-to-guides/creating-artifact-types.md#load-the-type-in-every-process).
 
 ### Fixed
 

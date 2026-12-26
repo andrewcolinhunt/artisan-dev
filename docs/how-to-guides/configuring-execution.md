@@ -71,8 +71,9 @@ store = ArtifactStore("runs/delta")
 
 CLI store readers accept repeatable `--load-module` arguments. Resume and replay
 require trusted configuration again: stored module names cannot authorize
-imports. Missing registrations are configuration errors; install and load the
-required definitions before trying to repair a store.
+imports. A missing registration blocks the artifacts of that type, resuming a run
+that wrote them, and store repair. Install and load the required definitions
+before you try those again. Other reads and new runs still work.
 
 If registration reports `RETRY_LATER`, retry after the other application
 import finishes. If an import failed or Artisan reports that registrations

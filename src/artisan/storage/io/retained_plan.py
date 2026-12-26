@@ -16,12 +16,18 @@ from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.core.table_schemas import (
     get_natural_key,
     get_physical_schema_for_path,
+    is_content_table_path,
 )
-from artisan.storage.io.plan_evidence import PlannedFile
+from artisan.storage.io.plan_evidence import PlannedFile, content_first
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
 
 _KeyValue = Annotated[str, Field(strict=True)] | Annotated[int, Field(strict=True)]
 _Origin = Annotated[int, Field(ge=0, strict=True)] | None
+RETAINED_FRAMEWORK_PATHS = (
+    TablePath.ARTIFACT_INDEX.value,
+    TablePath.ARTIFACT_LOCATIONS.value,
+    *(item.table_path for item in PROJECTION_TABLES),
+)
 
 
 class _PlanModel(BaseModel):
@@ -53,8 +59,11 @@ class RetainedPlannedTable(_PlanModel):
 
     @model_validator(mode="after")
     def _validate_effect(self) -> RetainedPlannedTable:
-        if self.table_path not in retained_table_paths():
-            msg = "Retained plan names an unregistered table"
+        if (
+            self.table_path not in RETAINED_FRAMEWORK_PATHS
+            and not is_content_table_path(self.table_path)
+        ):
+            msg = "Retained plan names an unknown table"
             raise ValueError(msg)
         if self.natural_key != get_natural_key(self.table_path):
             msg = "Retained plan has the wrong natural key"
@@ -69,12 +78,12 @@ class RetainedPlannedTable(_PlanModel):
         ):
             msg = "Retained plan has incomplete or duplicate table evidence"
             raise ValueError(msg)
-        origin_count = (
-            self.row_count
-            if "origin_step_number" in get_physical_schema_for_path(self.table_path)
-            else 0
-        )
-        if len(self.row_origins) != origin_count:
+        if self.table_path in retained_table_paths():
+            schema = get_physical_schema_for_path(self.table_path)
+            origin_counts = {self.row_count if "origin_step_number" in schema else 0}
+        else:
+            origin_counts = {0, self.row_count}
+        if len(self.row_origins) not in origin_counts:
             msg = "Retained plan must bind each protected origin in natural-key order"
             raise ValueError(msg)
         return self
@@ -108,8 +117,7 @@ class RetainedCommitPlan(_PlanModel):
             msg = "Retained plan admission and delivery must belong to the same attempt"
             raise ValueError(msg)
         paths = [item.table_path for item in self.tables]
-        order = retained_table_paths()
-        if paths != sorted(set(paths), key=order.index):
+        if paths != content_first(paths, RETAINED_FRAMEWORK_PATHS):
             msg = "Retained plan table effects must be unique and dependency ordered"
             raise ValueError(msg)
         if not {item.table_path for item in PROJECTION_TABLES} <= set(paths):
@@ -166,9 +174,7 @@ def retained_table_paths() -> tuple[str, ...]:
     """Return private dependency order without activating the public table domain."""
     return (
         *sorted(item.table_path for item in ArtifactTypeDef.get_all().values()),
-        TablePath.ARTIFACT_INDEX.value,
-        TablePath.ARTIFACT_LOCATIONS.value,
-        *(item.table_path for item in PROJECTION_TABLES),
+        *RETAINED_FRAMEWORK_PATHS,
     )
 
 

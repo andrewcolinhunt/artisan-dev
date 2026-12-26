@@ -829,6 +829,25 @@ def _statistics_value(value: date | datetime) -> str:
     return value.isoformat()
 
 
+class AbsentTableSnapshot(DeltaSnapshot):
+    """The rows of a table that has not been created: none, at no version."""
+
+    def __init__(
+        self, path: str, schema: dict[str, Any], *, fs: AbstractFileSystem
+    ) -> None:
+        self.path = path
+        self.schema = dict(schema)
+        self.fs = fs
+        self._storage_options = {}
+        self._key_index = None
+        self._local_anchors = None
+        self.version = -1
+        self.table_id = ""
+        self.arrow_schema = _arrow_schema(self.schema)
+        self.partitions = []
+        self.files = ()
+
+
 def append_table_files(
     snapshot: DeltaSnapshot,
     frames: Iterable[pl.DataFrame],

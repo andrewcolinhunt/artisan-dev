@@ -93,8 +93,9 @@ def _load_artifact_labels(
 ) -> dict[str, str]:
     """Read only selected registered name fields, never external carrier bytes."""
     labels: dict[str, str] = {}
-    for kind in sorted(set(index["artifact_type"])):
-        definition = ArtifactTypeDef.get(kind)
+    registered = ArtifactTypeDef.get_all()
+    for kind in sorted(registered.keys() & set(index["artifact_type"])):
+        definition = registered[kind]
         schema = snapshot.snapshot(definition.table_path).schema
         column = (
             "original_name"
