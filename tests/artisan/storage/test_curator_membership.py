@@ -11,6 +11,7 @@ from fixtures.candidate_outputs import prepare_scientific
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
 from fixtures.retained_curators import admit_curator, stage_curator
 from fixtures.retained_results import retained_case
+from polars.testing import assert_frame_equal
 
 from artisan.errors import StoreIntegrityError
 from artisan.operations.curator.merge import Merge
@@ -266,21 +267,20 @@ def test_frozen_membership_reads_scientific_reuse_exports(
     ) == {
         7: {artifact.artifact_id},
     }
-    assert _store(view).provenance.load_accepted_executions_df().rows() == [
-        (7, None, receipts[0].delivery.delivery_id)
+    outputs = _store(view).provenance.load_accepted_lineage(before_step=8).outputs
+    assert outputs.select("step_number", "artifact_id", "output_id").rows() == [
+        (7, artifact.artifact_id, artifact.artifact_id)
     ]
 
 
-def test_accepted_executions_follow_merged_content_to_its_producer(
+def test_accepted_lineage_follows_merged_content_to_its_producer(
     committer: RetainedCommitter,
     tmp_path: Path,
 ) -> None:
-    results, admitted, receipts = prepare_scientific(
-        committer, retained_case(tmp_path, kind="alias")
-    )
+    results, admitted, receipts = prepare_scientific(committer, retained_case(tmp_path))
     committer.accept(receipts[0])
     results.publish_step_result(admitted.step_run_id)
-    original = RetainedReader(committer).read(receipts[0]).output("data")
+    original = RetainedReader(committer).read(receipts[0]).output("config")
     curators, admission, reference = admit_curator(
         committer, Merge(), {"source": original}, step_run_id="b" * 32
     )
@@ -301,25 +301,28 @@ def test_accepted_executions_follow_merged_content_to_its_producer(
     )
     view = CuratorView(committer, reading.view)
     view.bind_admission(reading)
-    produced = receipts[0].delivery.delivery_id
-    both = sorted([produced, staged.execution_run_id])
-    expected = [
-        (7, None, produced),
-        *((8, None, item) for item in both),
-        (None, "direct", produced),
-        *((None, "merged", item) for item in both),
-    ]
     provenance = _store(view).provenance
-    assert provenance.load_accepted_executions_df().rows() == expected
-    _produce(committer, "d", "synthetic-pipeline", 10)
-    assert provenance.load_accepted_executions_df().rows() == expected
+    lineage = provenance.load_accepted_lineage(before_step=9)
+    (output_id,) = lineage.outputs["output_id"].unique()
+    assert output_id.startswith(receipts[0].delivery.delivery_id)
+    assert set(lineage.outputs.select("step_number", "input_role").rows()) == {
+        (7, None),
+        (8, None),
+        (None, "direct"),
+        (None, "merged"),
+    }
+    earlier = provenance.load_accepted_lineage(before_step=8).outputs
+    assert 8 not in earlier["step_number"]
+    _produce(committer, "d", "synthetic-pipeline", 5)
+    later = provenance.load_accepted_lineage(before_step=9)
+    assert_frame_equal(later.outputs, lineage.outputs, check_row_order=False)
 
 
 def test_frozen_membership_reads_curator_reuse_without_hydration(
     committer: RetainedCommitter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    artifact_id, execution_id, _ = _produce(committer, "a", "synthetic-pipeline", 1)
+    artifact_id, _, _ = _produce(committer, "a", "synthetic-pipeline", 1)
     results, _, reference = admit_curator(
         committer,
         DynamicCurator(),
@@ -353,7 +356,9 @@ def test_frozen_membership_reads_curator_reuse_without_hydration(
         (1, "observed_dynamic", "found", "csv", artifact_id, 1),
         (2, "observed_dynamic", "found", "csv", artifact_id, 1),
     ]
-    assert _store(view).provenance.load_accepted_executions_df().rows() == [
-        (1, None, execution_id),
-        (2, None, execution_id),
+    outputs = _store(view).provenance.load_accepted_lineage(before_step=3).outputs
+    assert outputs.select("step_number", "artifact_id").sort("step_number").rows() == [
+        (1, artifact_id),
+        (2, artifact_id),
     ]
+    assert outputs["output_id"].n_unique() == 1

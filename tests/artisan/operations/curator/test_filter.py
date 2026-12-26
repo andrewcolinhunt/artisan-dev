@@ -28,6 +28,11 @@ from artisan.operations.curator.filter import (
     _criterion_to_expr,
 )
 from artisan.schemas.artifact.types import ArtifactTypes
+from artisan.storage.core.curator_lineage import (
+    OUTPUTS_SCHEMA,
+    PARENTS_SCHEMA,
+    AcceptedLineage,
+)
 
 
 def pad_id(short_id: str) -> str:
@@ -69,6 +74,7 @@ def _build_forward_walk_store(
     step_name_map: dict[int, str] | None = None,
     other_run_edges: list[tuple[str, str]] = (),
     input_edges: list[tuple[str, str]] = (),
+    passed_along: list[tuple[int, str]] = (),
 ) -> Mock:
     """Build a mock artifact store for one run whose steps each ran once.
 
@@ -79,40 +85,72 @@ def _build_forward_walk_store(
         step_name_map: {step_number: step_name} for load_step_name_map.
         other_run_edges: Links that only an execution of another run recorded.
         input_edges: Links recorded by the execution behind the metrics input.
+            A given metric without any is a bare artifact ID.
+        passed_along: (step_number, artifact_id) for steps that accepted an
+            output of an earlier step again.
     """
     store = Mock()
-    store.provenance.load_accepted_membership_df.side_effect = lambda artifact_type: (
-        pl.DataFrame(
-            [
-                (aid, number)
-                for aid, number in step_map.items()
-                if (aid in metric_values) == (artifact_type == "metric")
-            ],
-            schema={"artifact_id": pl.String, "step_number": pl.Int32},
-            orient="row",
+    store.given = {}
+    store.links = [
+        *((f"step-{step_map[target]}", source, target) for source, target in edges),
+        *(("other-run", *edge) for edge in other_run_edges),
+        *(("input", *edge) for edge in input_edges),
+    ]
+
+    def output_id(artifact_id: str) -> str:
+        number = step_map.get(artifact_id)
+        owner = "other-run" if number is None else f"step-{number}"
+        return f"{owner}:{artifact_id}"
+
+    def load_accepted_lineage(*, before_step: int) -> AcceptedLineage:
+        given = {aid for owner, _, aid in store.links if owner == "input"}
+        metric_ids = {
+            aid: f"input:{aid}" if aid in given else aid
+            for aid in store.given.get("metrics", ())
+        }
+        accepted = [
+            *((number, output_id(aid)) for aid, number in step_map.items()),
+            *((number, output_id(aid)) for number, aid in passed_along),
+            *(
+                (int(owner.removeprefix("step-")), f"{owner}:{aid}")
+                for owner, _, aid in store.links
+                if owner.startswith("step-")
+            ),
+        ]
+        rows = [
+            *(
+                (number, None, item)
+                for number, item in accepted
+                if number < before_step
+            ),
+            *(
+                (None, "passthrough", output_id(aid))
+                for aid in store.given.get("passthrough", ())
+            ),
+            *((None, "metrics", item) for item in metric_ids.values()),
+        ]
+        outputs = [
+            (
+                number,
+                role,
+                "metric" if item.split(":")[-1] in metric_values else "data",
+                item.split(":")[-1],
+                item,
+            )
+            for number, role, item in rows
+        ]
+        parents = [
+            (used_as, f"{owner}:{target}", output_id(source), source)
+            for owner, source, target in store.links
+            for used_as in {f"{owner}:{target}", metric_ids.get(target, target)}
+            if used_as in {f"{owner}:{target}", target}
+        ]
+        return AcceptedLineage(
+            outputs=pl.DataFrame(outputs, schema=OUTPUTS_SCHEMA, orient="row").unique(),
+            parents=pl.DataFrame(parents, schema=PARENTS_SCHEMA, orient="row"),
         )
-    )
-    store.provenance.load_accepted_executions_df.return_value = pl.DataFrame(
-        [(number, None, f"step-{number}") for number in sorted(set(step_map.values()))]
-        + [(None, "metrics", "input")],
-        schema={
-            "step_number": pl.Int32,
-            "input_role": pl.String,
-            "execution_run_id": pl.String,
-        },
-        orient="row",
-    )
-    store.provenance.load_execution_edges_df.return_value = pl.DataFrame(
-        [(f"step-{step_map[target]}", source, target) for source, target in edges]
-        + [("other-run", *edge) for edge in other_run_edges]
-        + [("input", *edge) for edge in input_edges],
-        schema={
-            "execution_run_id": pl.String,
-            "source_artifact_id": pl.String,
-            "target_artifact_id": pl.String,
-        },
-        orient="row",
-    )
+
+    store.provenance.load_accepted_lineage.side_effect = load_accepted_lineage
     metrics_df = _make_metrics_df(metric_values)
     store.load_metrics_df.side_effect = lambda ids: metrics_df.filter(
         pl.col("artifact_id").is_in(ids)
@@ -562,7 +600,7 @@ class TestFilterDiagnosticsMetadata:
         """A field that is present but null -> pass_count=0 and no statistics."""
         ids = lineage_store._ids
         lineage_store.load_metrics_df.side_effect = lambda _ids: _make_metrics_df(
-            {ids["m_qa"]: {"score": None}}
+            {ids["m_qa"]: {"score": None}, ids["m_la"]: {}}
         )
         op = Filter(
             params=Filter.Params(
@@ -624,6 +662,7 @@ class TestFilterDiagnosticsMetadata:
                     "value": 0.3,
                     "pass_count": 2,
                     "resolved_from_step": 2,
+                    "uses_ancestor_metrics": False,
                     "stats": {"min": 0.3, "max": 0.9, "mean": 0.6},
                 },
                 {
@@ -632,6 +671,7 @@ class TestFilterDiagnosticsMetadata:
                     "value": 0,
                     "pass_count": 1,
                     "resolved_from_step": 2,
+                    "uses_ancestor_metrics": False,
                     "stats": {"min": 0.0, "max": 2.0, "mean": 1.0},
                 },
             ],
@@ -688,6 +728,7 @@ class TestFilterDiagnosticsMetadata:
                     "value": 0.5,
                     "pass_count": 1,
                     "resolved_from_step": 2,
+                    "uses_ancestor_metrics": False,
                     "stats": {"min": 0.3, "max": 0.9, "mean": 0.6},
                 }
             ],
@@ -1651,6 +1692,7 @@ def _filter(store: Mock, inputs: dict[str, list[str]], *criteria: dict, **params
             **params,
         }
     )
+    store.given = inputs
     return operation.execute_curator(
         {role: _df(ids) for role, ids in inputs.items()}, 9, store
     )
@@ -1658,17 +1700,7 @@ def _filter(store: Mock, inputs: dict[str, list[str]], *criteria: dict, **params
 
 def _add_links(store: Mock, execution: str, links: list[tuple[str, str]]) -> None:
     """Record more parent links under one execution."""
-    provenance = store.provenance
-    provenance.load_execution_edges_df.return_value = pl.concat(
-        [
-            provenance.load_execution_edges_df.return_value,
-            pl.DataFrame(
-                [(execution, *link) for link in links],
-                schema=provenance.load_execution_edges_df.return_value.schema,
-                orient="row",
-            ),
-        ]
-    )
+    store.links.extend((execution, *link) for link in links)
 
 
 def _selected(store: Mock, inputs: dict[str, list[str]], *criteria: dict) -> list[str]:
@@ -1721,7 +1753,10 @@ class TestMetricMatching:
         )
         inputs = {"passthrough": children} | ({"metrics": scores} if given else {})
         criterion = {} if given else {"step_number": 2}
-        assert _selected(store, inputs, criterion) == children[:2]
+        result = _filter(store, inputs, criterion)
+        assert result.passthrough["passthrough"] == children[:2]
+        (row,) = result.metadata["diagnostics"]["criteria"]
+        assert row["uses_ancestor_metrics"]
         if not given:
             with pytest.raises(ValueError, match="pass its output as the 'metrics'"):
                 _selected(store, inputs)
@@ -1751,11 +1786,10 @@ class TestMetricMatching:
         """Merged metrics are not a second scorer."""
         item, metric = pad_id("i"), pad_id("m")
         store = _build_forward_walk_store(
-            {item: 0, metric: 1}, [(item, metric)], {metric: {"score": 0.9}}
-        )
-        store.provenance.load_accepted_membership_df.side_effect = None
-        store.provenance.load_accepted_membership_df.return_value = pl.DataFrame(
-            {"artifact_id": [metric, metric], "step_number": [2, 1]}
+            {item: 0, metric: 1},
+            [(item, metric)],
+            {metric: {"score": 0.9}},
+            passed_along=[(2, metric)],
         )
         result = _filter(store, {"passthrough": [item]})
         assert result.passthrough["passthrough"] == [item]
@@ -1848,7 +1882,7 @@ class TestMetricsInput:
         if not in_this_run:
             _add_links(store, "another-run", links[:1])
         inputs = {"passthrough": [pad_id(item) for item in items], "metrics": [shared]}
-        with pytest.raises(ValueError, match="for different artifacts") as error:
+        with pytest.raises(ValueError, match="from different artifacts") as error:
             _filter(store, inputs)
         assert shared in str(error.value)
 
@@ -1877,6 +1911,19 @@ class TestMetricsInput:
         )
         inputs = {"passthrough": [first, second], "metrics": [shared, other]}
         assert _selected(store, inputs) == [first]
+
+    def test_given_metrics_may_come_from_several_steps_of_this_run(self) -> None:
+        first, second, one, two = map(pad_id, ("a", "b", "one", "two"))
+        store = _build_forward_walk_store(
+            {first: 0, second: 0, one: 1, two: 2},
+            [(first, one), (second, two)],
+            {one: {"score": 0.9}, two: {"score": 0.8}},
+            input_edges=[(first, one), (second, two)],
+        )
+        items = [first, second]
+        assert _selected(store, {"passthrough": items, "metrics": [one, two]}) == items
+        with pytest.raises(ValueError, match="metrics from multiple steps"):
+            _selected(store, {"passthrough": items})
 
 
 class TestFieldValues:
@@ -1943,6 +1990,13 @@ class TestFieldValues:
         store, items = self._store([{"other": 1}, {"score": 0.9}, {"score": None}])
         result = _filter(store, {"passthrough": items}, chunk_size=chunk_size)
         assert result.passthrough["passthrough"] == items[1:2]
+
+    def test_field_missing_for_all_items_raises_only_if_no_metric_has_it(self) -> None:
+        """An earlier filter may have removed every artifact with the field."""
+        store, items = self._store([{"score": 0.9}, {"rmsd": 0.9}])
+        assert _selected(store, {"passthrough": items[:1]}, {"metric": "rmsd"}) == []
+        with pytest.raises(ValueError, match=r"'rsmd'\. Fields: rmsd, score\."):
+            _selected(store, {"passthrough": items[:1]}, {"metric": "rsmd"})
 
     def test_field_null_everywhere_selects_nothing(self) -> None:
         store, items = self._store([{"score": None}, {"score": None}])

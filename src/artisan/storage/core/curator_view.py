@@ -18,10 +18,10 @@ from artisan.schemas.execution.curator_admission import (
 )
 from artisan.schemas.execution.curator_cache import CuratorCacheExclusion
 from artisan.storage.core.committed_scan import _visibility_expression
+from artisan.storage.core.curator_lineage import AcceptedLineage, accepted_lineage
 from artisan.storage.core.curator_membership import (
     ACCEPTED_MEMBERSHIP_SCHEMA,
     ACCEPTED_STEP_VIEW,
-    accepted_executions,
     accepted_step_frame,
     current_states,
     owning_pipeline_run,
@@ -195,11 +195,11 @@ class CuratorView:
             .sort("step_number", "role", "artifact_id")
         )
 
-    def accepted_executions_df(self) -> pl.DataFrame:
-        """Name the executions behind the owning run's steps and this curator's inputs."""
+    def accepted_lineage(self, *, before_step: int) -> AcceptedLineage:
+        """Read the exact ancestry of the owning run's outputs and this curator's inputs."""
         self._observe(ACCEPTED_STEP_VIEW)
         self._bind_owning_run()
-        return accepted_executions(self)
+        return accepted_lineage(self, before_step=before_step)
 
     def _bind_owning_run(self) -> None:
         if self._admission is not None and self._pipeline_run_id is None:

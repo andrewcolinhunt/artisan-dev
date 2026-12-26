@@ -22,6 +22,7 @@ from artisan.storage.core.store_read_scope import (
 )
 
 if TYPE_CHECKING:
+    from artisan.storage.core.curator_lineage import AcceptedLineage
     from artisan.storage.core.query_view import QueryScope, QueryView
 
 
@@ -448,27 +449,24 @@ class ProvenanceStore:
         return df
 
     @with_read_scope
-    def load_accepted_executions_df(self) -> pl.DataFrame:
-        """Name the executions behind this run's accepted steps and curator inputs.
+    def load_accepted_lineage(self, *, before_step: int) -> AcceptedLineage:
+        """Load exact ancestry for this run's accepted outputs and curator inputs.
 
-        Equal content from several executions is one artifact that carries the
-        parents every one of them recorded. These IDs tell the executions that
-        a run chose from the others. A step or input that passes existing
-        content along also names the executions that first produced it.
+        Use it instead of artifact edges when equal content from several
+        executions must not be mixed.
+
+        Args:
+            before_step: Leave out this step of the run and later ones.
 
         Returns:
-            DataFrame with columns ``[step_number, input_role,
-            execution_run_id]``. Rows for an accepted step of the admitted
-            curator's owning run have a null ``input_role``. Rows for one of
-            that curator's own inputs have a null ``step_number``; inputs given
-            as bare artifact IDs have none. Ordinary stores select the latest
-            run and have no input rows.
+            Outputs and parents of the admitted curator's owning run. Ordinary
+            stores select the latest run and have no curator inputs.
         """
         view = self._view
         if not isinstance(view, CuratorView):
-            msg = "Accepted executions require an active query of a live store"
+            msg = "Accepted lineage requires an active query of a live store"
             raise RuntimeError(msg)
-        return view.accepted_executions_df()
+        return view.accepted_lineage(before_step=before_step)
 
     @with_read_scope
     def load_step_name_map(self, pipeline_run_id: str | None = None) -> dict[int, str]:
@@ -488,21 +486,6 @@ class ProvenanceStore:
             msg = "Step-name reads require an active query scope"
             raise RuntimeError(msg)
         return view.step_names(pipeline_run_id)
-
-    @with_read_scope
-    def load_execution_edges_df(self) -> pl.DataFrame:
-        """Load every visible parent link with the execution that recorded it.
-
-        Returns:
-            DataFrame with columns ``[execution_run_id, source_artifact_id,
-            target_artifact_id]``, in no particular order.
-        """
-        return (
-            self._scan(TablePath.ARTIFACT_EDGES)
-            .select("execution_run_id", "source_artifact_id", "target_artifact_id")
-            .unique()
-            .collect()
-        )
 
     @with_read_scope
     def load_edges_df(

@@ -253,7 +253,7 @@ def test_equal_scores_from_two_runs_stay_with_their_own_designs(
         bare_ids = sorted(accepted(first, _step(first, "score")))
         step = _select(second, designs.output("datasets"), metrics=bare_ids)
         assert step.status is StepStatus.FAILED
-        assert "for different artifacts" in step.error
+        assert "from different artifacts" in step.error
 
 
 def _step(pipeline: PipelineManager, name: str) -> StepResult:

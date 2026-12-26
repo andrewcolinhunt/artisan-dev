@@ -215,26 +215,29 @@ def _step_role_exports(
     snapshot: RetainedReadSnapshot, state: StepState, *, role: str | None = None
 ) -> Iterator[tuple[str, ProjectedOccurrence]]:
     source = _accepted_source(snapshot, state)
-    if isinstance(source, StepResultPlan):
-        for receipt in source.selected_receipts:
-            projection = snapshot.projection_metadata(receipt)
-            occurrences = {item.address: item for item in projection.occurrences}
-            for group in projection.exports:
-                if role is None or group.role == role:
-                    yield from (
-                        (group.role, occurrences[address])
-                        for address in group.occurrences
-                    )
-        return
-    occurrences = {
-        item.occurrence.address: item.occurrence
-        for item in source.projection.occurrences
-    }
-    for group in source.projection.outputs:
-        if role is None or group.role == role:
-            yield from (
-                (group.role, occurrences[address]) for address in group.occurrences
-            )
+    for _, output_role, occurrence in _source_exports(snapshot, source):
+        if role is None or output_role == role:
+            yield output_role, occurrence
+
+
+def _source_exports(
+    snapshot: RetainedReadSnapshot, source: StepResultPlan | CuratorCommitPlan
+) -> Iterator[tuple[str, str, ProjectedOccurrence]]:
+    """List outputs with their role and the delivery or curator that owns them."""
+    if isinstance(source, CuratorCommitPlan):
+        members = tuple(item.occurrence for item in source.projection.occurrences)
+        projections = [(source.step_run_id, members, source.projection.outputs)]
+    else:
+        projections = [
+            (receipt.delivery.delivery_id, found.occurrences, found.exports)
+            for receipt in source.selected_receipts
+            for found in (snapshot.projection_metadata(receipt),)
+        ]
+    for owner, occurrences, groups in projections:
+        by_address = {item.address: item for item in occurrences}
+        for group in groups:
+            for address in group.occurrences:
+                yield owner, group.role, by_address[address]
 
 
 def _references(

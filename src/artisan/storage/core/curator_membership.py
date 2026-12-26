@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 import polars as pl
@@ -10,24 +9,17 @@ import polars as pl
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
-from artisan.schemas.provenance.projection import (
-    AcceptedCuratorOccurrence,
-    AcceptedOccurrence,
-    AcceptedProducer,
-)
 from artisan.storage.core.step_history import (
     current_step_state,
     read_step_attempt,
     read_step_history,
     select_current_steps,
 )
-from artisan.storage.io.curator_plan import CuratorCommitPlan
 from artisan.storage.io.retained_read import RetainedControlProof, RetainedReadSnapshot
 
 if TYPE_CHECKING:
     from artisan.schemas.execution.curator_admission import CuratorAdmission
     from artisan.schemas.orchestration.step_state import StepState
-    from artisan.schemas.provenance.occurrence import OccurrenceAddress
     from artisan.storage.core.curator_view import CuratorView
     from artisan.storage.io.delta_files import DeltaSnapshot
 
@@ -43,12 +35,7 @@ ACCEPTED_MEMBERSHIP_SCHEMA: dict[str, pl.DataType | type[pl.DataType]] = {
     "artifact_id": pl.String,
     "origin_step_number": pl.Int32,
 }
-ACCEPTED_EXECUTIONS_SCHEMA: dict[str, pl.DataType | type[pl.DataType]] = {
-    "step_number": pl.Int32,
-    "input_role": pl.String,
-    "execution_run_id": pl.String,
-}
-_ACCEPTED_STATUSES = {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
+ACCEPTED_STATUSES = {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
 _SCHEMA: dict[str, pl.DataType | type[pl.DataType]] = {
     "pipeline_run_id": pl.String,
     "step_number": pl.Int32,
@@ -180,7 +167,7 @@ def accepted_step_frame(
                 None,
             )
         )
-        if state.status not in _ACCEPTED_STATUSES:
+        if state.status not in ACCEPTED_STATUSES:
             continue
         rows.extend(
             (
@@ -195,68 +182,3 @@ def accepted_step_frame(
             for role, item in _step_role_exports(read, state)
         )
     return pl.DataFrame(rows, schema=_SCHEMA, orient="row").unique()
-
-
-def accepted_executions(view: CuratorView) -> pl.DataFrame:
-    """Name the executions behind each accepted step and each curator input."""
-    from artisan.orchestration.engine.retained_artifact_query import _accepted_source
-
-    read = metadata_read(view)
-    rows: list[tuple[int | None, str | None, str]] = []
-    for state in current_states(view, view._pipeline_run_id):
-        if state.status not in _ACCEPTED_STATUSES:
-            continue
-        source = _accepted_source(read, state)
-        executions = (
-            _producing_executions(read, _output_occurrences(source))
-            if isinstance(source, CuratorCommitPlan)
-            else {item.delivery.delivery_id for item in source.selected_receipts}
-        )
-        rows.extend((state.step_number, None, item) for item in sorted(executions))
-    if view._admission is not None:
-        for role in view._admission.inputs:
-            producers = [item for member in role.members for item in member.producers]
-            executions = _producing_executions(read, producers)
-            rows.extend((None, role.role, item) for item in sorted(executions))
-    return pl.DataFrame(rows, schema=ACCEPTED_EXECUTIONS_SCHEMA, orient="row")
-
-
-def _output_occurrences(plan: CuratorCommitPlan) -> list[AcceptedCuratorOccurrence]:
-    return [
-        AcceptedCuratorOccurrence(
-            step_run_id=plan.step_run_id, plan_digest=plan.plan_digest, address=address
-        )
-        for group in plan.projection.outputs
-        for address in group.occurrences
-    ]
-
-
-def _producing_executions(
-    read: RetainedReadSnapshot, producers: Iterable[AcceptedProducer]
-) -> set[str]:
-    """Follow content that curators passed along back to its original executions."""
-    executions: set[str] = set()
-    sources: dict[str, dict[OccurrenceAddress, tuple[AcceptedProducer, ...]]] = {}
-    pending = list(producers)
-    seen: set[AcceptedCuratorOccurrence] = set()
-    while pending:
-        producer = pending.pop()
-        if isinstance(producer, AcceptedOccurrence):
-            executions.add(producer.delivery_id)
-            continue
-        if producer in seen:
-            continue
-        seen.add(producer)
-        if producer.step_run_id not in sources:
-            plan = read.completed_control_plan(f"step_result:{producer.step_run_id}")
-            table = plan.table(TablePath.EXECUTIONS.value)
-            if not isinstance(plan, CuratorCommitPlan) or table is None:
-                msg = "Accepted curator content has no original execution"
-                raise StoreIntegrityError(msg)
-            executions.update(str(key[0]) for key in table.row_keys)
-            sources[producer.step_run_id] = {
-                item.occurrence.address: item.sources
-                for item in plan.projection.occurrences
-            }
-        pending.extend(sources[producer.step_run_id][producer.address])
-    return executions
