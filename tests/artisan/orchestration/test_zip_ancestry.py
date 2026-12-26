@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, ClassVar
@@ -377,17 +378,23 @@ class _Store:
         }
 
 
-@pytest.fixture
-def store(tmp_path: Path) -> Iterator[_Store]:
+@contextmanager
+def _open(root: Path) -> Iterator[_Store]:
     pipeline = PipelineManager.create(
         "zip-ancestry",
-        str(tmp_path / "store"),
-        str(tmp_path / "staging"),
-        working_root=str(tmp_path / "work"),
+        str(root / "store"),
+        str(root / "staging"),
+        working_root=str(root / "work"),
     )
     pipeline.runner = NativePipelineRunner(pipeline_store(pipeline))
     with pipeline:
         yield _Store(pipeline)
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[_Store]:
+    with _open(tmp_path) as opened:
+        yield opened
 
 
 def _own(*numbers: int) -> set[tuple[int, ...]]:
@@ -534,6 +541,34 @@ def test_scores_of_consecutive_rounds_pair_by_registered_ids(store: _Store) -> N
         {"left": scores[:-1], "right": registered[1:]},
     ):
         assert store.pairs(store.run(_Pair, streams)) == rounds
+
+
+def test_a_rerun_records_the_declared_parents_again(tmp_path: Path) -> None:
+    """The store already holds these declarations from the first run."""
+    zipped = {"pairing": GroupByStrategy.ZIP}
+    for count in (6, 6, 7):
+        with _open(tmp_path) as store:
+            raw = [structure(i) for i in range(1, count + 1)]
+            parents = store.derive(raw, multiply=100)
+            children = store.derive(raw, multiply=1000)
+            result = store.run(
+                DeclareLineage,
+                {"parents": parents, "children": children},
+                params=zipped,
+            )
+            declared = result.output("children")
+            order = [coordinate(item) // 1000 for item in store.members(declared)]
+            assert order != sorted(order)
+            streams = {"left": parents, "right": declared}
+            result = store.run(_Pair, streams)
+            assert result.status == StepStatus.FAILED
+            assert "group_by=GroupByStrategy.LINEAGE" in (result.error or "")
+            result = store.run(_Pair, streams, group_by=GroupByStrategy.LINEAGE)
+            assert result.status == StepStatus.SUCCEEDED, result.error
+            assert sorted(
+                metric.values["pair"]
+                for metric in store.members(result.output("metrics"))
+            ) == [[i * 100, i * 1000] for i in range(1, count + 1)]
 
 
 def test_composite_inputs_are_checked(store: _Store) -> None:

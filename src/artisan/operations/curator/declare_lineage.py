@@ -2,10 +2,7 @@
 
 DeclareLineage emits parent → child provenance edges without producing
 new artifacts. Pairings are computed per a chosen strategy (ZIP, NAME,
-CROSS_PRODUCT), the children stream is passed through unchanged, and
-candidate edges already present in the table are deduped against the
-full ``(source_id, target_id, source_role, target_role, group_id)``
-tuple — so re-running with the same inputs is a no-op.
+CROSS_PRODUCT), and the children stream is passed through unchanged.
 """
 
 from __future__ import annotations
@@ -64,10 +61,9 @@ class DeclareLineage(OperationDefinition):
     — DeclareLineage *creates* lineage edges, so matching against
     existing edges to declare new ones is circular.
 
-    Idempotent: candidate edges whose full
-    ``(source_id, target_id, source_role, target_role, group_id)``
-    tuple already exists in the table are skipped. Re-runs against the
-    same inputs produce zero new edges.
+    Each execution records all of its edges, even those that an earlier one
+    already declared, because later steps read a child's parents from the
+    execution that passed it on.
 
     Example:
         >>> pipeline.run(
@@ -133,20 +129,19 @@ class DeclareLineage(OperationDefinition):
         step_number: int,
         artifact_store: ArtifactStore,
     ) -> PassthroughResult:
-        """Validate inputs, compute pairings, dedup, and emit edges.
+        """Validate inputs, compute pairings, and emit edges.
 
         Args:
             inputs: Role names to DataFrames with an ``artifact_id``
                 column. Must contain both ``parents`` and ``children``.
             step_number: This step's number (unused; kept for the
                 curator-op signature).
-            artifact_store: Store for type lookups and edge dedup.
+            artifact_store: Store for type and name lookups.
 
         Returns:
             ``PassthroughResult`` routing ``children`` IDs unchanged, with
-            new edges in ``lineage_edges`` (deduped against existing
-            rows in ``provenance/artifact_edges``). ``lineage_edges``
-            is ``None`` when no new edges remain after dedup.
+            one edge per pair in ``lineage_edges``, or ``None`` when an
+            empty input leaves no pairs.
 
         Raises:
             ValueError: When a required input role is missing, the
@@ -163,10 +158,6 @@ class DeclareLineage(OperationDefinition):
         pairs = self._build_pairs(parent_ids, child_ids, artifact_store)
         _validate_no_self_loops(pairs)
 
-        new_pairs = _dedup_against_existing(
-            pairs, parent_ids, child_ids, artifact_store
-        )
-
         source_target_pairs = [
             SourceTargetPair(
                 source=parent_id,
@@ -175,7 +166,7 @@ class DeclareLineage(OperationDefinition):
                 target_role=_TARGET_ROLE,
                 group_id=None,
             )
-            for parent_id, child_id in new_pairs
+            for parent_id, child_id in pairs
         ]
         edges = build_artifact_edges_from_store(
             source_target_pairs=source_target_pairs,
@@ -264,40 +255,3 @@ def _validate_no_self_loops(pairs: list[tuple[str, str]]) -> None:
             f"pipeline-construction bug. First offender: {loops[0]!r}"
         )
         raise ValueError(msg)
-
-
-def _dedup_against_existing(
-    pairs: list[tuple[str, str]],
-    parent_ids: list[str],
-    child_ids: list[str],
-    artifact_store: ArtifactStore,
-) -> list[tuple[str, str]]:
-    """Drop pairs whose edge tuple already exists in artifact_edges.
-
-    Dedup key: ``(source_id, target_id, source_role, target_role,
-    group_id)`` — matching the storage-level edge identity. This operation
-    fixes ``source_role=parents``, ``target_role=children``, and
-    ``group_id=NULL``, so the filter narrows to those rows.
-    """
-    if not pairs:
-        return []
-    all_ids = list({*parent_ids, *child_ids})
-    step_range = artifact_store.provenance.get_step_range(all_ids)
-    if step_range is None:
-        return pairs
-    step_min, step_max = step_range
-    existing = artifact_store.provenance.load_edges_df(
-        step_min, step_max, include_roles=True
-    )
-    if existing.is_empty():
-        return pairs
-    matching = existing.filter(
-        (pl.col("source_role") == _SOURCE_ROLE)
-        & (pl.col("target_role") == _TARGET_ROLE)
-        & pl.col("group_id").is_null()
-    )
-    already = {
-        (row["source_artifact_id"], row["target_artifact_id"])
-        for row in matching.iter_rows(named=True)
-    }
-    return [(p, c) for p, c in pairs if (p, c) not in already]
