@@ -15,6 +15,7 @@ from artisan.execution.inputs.occurrence_grouping import (
     partition_occurrence_inputs,
 )
 from artisan.execution.lineage.graph import OccurrenceGraph
+from artisan.orchestration.engine.zip_ancestry import check_zip_ancestry
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.artifact.types import ArtifactTypes
@@ -73,11 +74,21 @@ def prepare_step_inputs(
     Qualified producers preserve exact accepted-owner occurrence attribution. Unscoped
     artifacts never acquire producer identity through content equality; their
     reference policies can use only the explicitly supplied artifact inventory.
+
+    Raises:
+        ValueError: If the inputs break the recipe's contract or cannot be paired
+            as its policy asks.
     """
     recipe = ExecutionRecipe.model_validate(recipe)
     sources = _InputSources(reader)
     selected = sources.select(inputs)
     _validate_inputs(recipe, selected)
+    if (
+        recipe.policy.group_by in (None, GroupByStrategy.ZIP)
+        and not recipe.policy.independent_input_streams
+    ):
+        streams, _ = split_shared_inputs(inputs, recipe.policy.shared_input_roles)
+        check_zip_ancestry(streams, reader.committer, setting="group_by", lineage=True)
     fixed = _select_constants(recipe, constants, sources)
     paired, _ = split_shared_inputs(selected, recipe.policy.shared_input_roles)
     associations = sources.associated(recipe, selected)
