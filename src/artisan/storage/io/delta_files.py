@@ -383,6 +383,16 @@ def read_append_only_paths(
     return added
 
 
+def table_exists(path: str, *, fs: AbstractFileSystem) -> bool:
+    """Return whether the first commit of a table exists.
+
+    Delta Lake makes the log folder before that commit, so a process killed while
+    it creates a table leaves a folder that holds no table. The commit's file stays
+    for as long as the table does, because expired log cleanup is off.
+    """
+    return bool(fs.exists(uri_join(path, "_delta_log", f"{0:020d}.json")))
+
+
 def create_table(
     path: str,
     schema: Mapping[str, Any],
@@ -391,7 +401,7 @@ def create_table(
     storage_options: dict[str, str] | None = None,
 ) -> None:
     """Create one empty table that keeps its complete log, unless a table exists."""
-    if not fs.exists(uri_join(path, "_delta_log")):
+    if not table_exists(path, fs=fs):
         pl.DataFrame(schema=schema).write_delta(
             path,
             storage_options=storage_options,

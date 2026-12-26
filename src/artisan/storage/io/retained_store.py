@@ -22,7 +22,7 @@ from artisan.storage.core.table_schemas import (
     is_content_table_path,
 )
 from artisan.storage.io.assignment_journal import AssignmentJournal
-from artisan.storage.io.delta_files import DeltaSnapshot
+from artisan.storage.io.delta_files import DeltaSnapshot, table_exists
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_plan import retained_table_paths
 from artisan.utils.path import uri_join, uri_parent
@@ -180,7 +180,7 @@ def create_retained_store(
     existing = {
         path: _validate_table(committer, path)
         for path in required
-        if fs.exists(uri_join(delta_root, path, "_delta_log"))
+        if table_exists(uri_join(delta_root, path), fs=fs)
     }
     if any(
         path not in existing and not is_content_table_path(path) for path in required
@@ -218,8 +218,9 @@ def open_retained_store(
 def _validate_required_tables(committer: RetainedCommitter) -> None:
     required = _required_tables()
     for path in required:
-        log_path = uri_join(committer.delta_root, path, "_delta_log")
-        if not is_content_table_path(path) and not committer.fs.exists(log_path):
+        if not is_content_table_path(path) and not table_exists(
+            uri_join(committer.delta_root, path), fs=committer.fs
+        ):
             msg = f"Retained store is missing required table {path!r}"
             raise StoreIntegrityError(msg)
     for path in required:

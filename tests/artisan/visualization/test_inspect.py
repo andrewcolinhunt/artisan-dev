@@ -33,6 +33,7 @@ from artisan.schemas import (
     FileRefArtifact,
     MetricArtifact,
 )
+from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import CachePolicy, TablePath
 from artisan.schemas.execution.assignment import DeliveryIdentity
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
@@ -761,6 +762,34 @@ def test_build_details_array_and_inspect_arrays(root: Path) -> None:
         ).height
         == 2
     )
+
+
+def test_inspect_arrays_names_artifacts_of_an_unregistered_type(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    array = ArrayArtifact.draft_dense(
+        "scores",
+        [1.0, 2.0],
+        [ArrayAxis(entity_type="residue", length=2)],
+        dtype="float32",
+        original_name="scores.arrow",
+        step_number=0,
+    ).finalize()
+    commit_inspection_attempt(
+        root, number=0, outputs={"scores": [array], "metrics": [_metric({"value": 1})]}
+    )
+    for registry in (ArtifactTypeDef, ArtifactTypes):
+        monkeypatch.delitem(registry._registry, "array")
+
+    for selection in ({}, {"pipeline_run_id": "source-run"}, {"array_name": "scores"}):
+        (row,) = inspect_arrays(root, **selection).to_dicts()
+        assert {name: value for name, value in row.items() if value is not None} == {
+            "name": array.artifact_id[:16],
+            "artifact_type": "array",
+            "step": 0,
+            "artifact_id": array.artifact_id,
+        }
+    assert inspect_arrays(root, step_number=1).is_empty()
 
 
 def test_inspect_metrics_round_digits_none_preserves_unrounded_floats(

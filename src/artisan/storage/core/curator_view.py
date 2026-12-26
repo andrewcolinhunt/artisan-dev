@@ -38,6 +38,7 @@ from artisan.storage.core.table_schemas import (
 )
 from artisan.storage.io.curator_admission import read_curator_admission
 from artisan.storage.io.curator_plan import CuratorCommitPlan
+from artisan.storage.io.delta_files import table_exists
 from artisan.storage.io.input_registration_plan import REGISTRATION_TABLES
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_plan import retained_table_paths
@@ -62,7 +63,7 @@ def capture_curator_view(
         (
             path
             for path in paths
-            if committer.fs.exists(uri_join(committer.delta_root, path, "_delta_log"))
+            if table_exists(uri_join(committer.delta_root, path), fs=committer.fs)
         ),
     )
 

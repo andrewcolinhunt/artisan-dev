@@ -68,6 +68,7 @@ from artisan.storage.io.delta_files import (
     append_table_files,
     create_table,
     read_append_only_paths,
+    table_exists,
 )
 from artisan.storage.io.input_registration_plan import (
     InputRegistrationPlan,
@@ -232,7 +233,7 @@ class RetainedCommitter:
         """
         for definition in ArtifactTypeDef.get_all().values():
             path = uri_join(self.delta_root, definition.table_path)
-            if not self.fs.exists(uri_join(path, "_delta_log")):
+            if not table_exists(path, fs=self.fs):
                 self._absent_type_snapshot(definition.table_path)
                 self.create_table(definition.table_path)
 

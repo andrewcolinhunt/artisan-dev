@@ -134,8 +134,10 @@ def register(mcp: FastMCP) -> None:
 
         Returns array_name, n_body, layout, dtype, shape, value_shape, axis_types,
         units, symmetry, missing_semantics, and categories for ArrayArtifact and
-        registered subclasses without touching binary array buffers. Filter by
-        step selector, array_name, or artifact_type and page with follow_up.
+        registered subclasses without touching binary array buffers. An artifact
+        of an unregistered type may be an array, so it is listed without these
+        fields. Filter by step selector, array_name, or artifact_type and page
+        with follow_up.
         """
         return inspection_tool(
             "inspect_arrays",

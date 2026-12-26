@@ -218,9 +218,9 @@ A store records its format version, and Artisan opens only its own version. Rais
 `STORE_VERSION` in `artisan/storage/core/store_format.py` whenever earlier stores
 stop matching the code. Two checks catch a change that forgot this:
 
-- `STORE_FORMAT_DIGEST` covers the fields of every stored model and the columns of
-  every built-in table. Its test fails when a shape changes. List a new stored
-  model in `tests/fixtures/stored_format.py`.
+- `STORE_FORMAT_DIGEST` covers the fields of every stored model that Artisan reads
+  back and the columns of every built-in table. Its test fails when a shape
+  changes. List a new stored model in `tests/fixtures/stored_format.py`.
 - `tests/fixtures/saved_store.tar.gz` is a small store that the integration tests
   copy, open, repair, and extend. It fails when digests, encodings, or validators
   no longer accept what the same version wrote.
