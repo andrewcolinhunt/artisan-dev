@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -101,6 +102,14 @@ class CapturedStepRequest:
         )
         plan = bind_called_operations(plan, self.called_operations)
         pending = [plan]
+        for called in plan.called_operations:
+            configuration_recorder(
+                called.definition,
+                params=json.loads(called.contract.fixed_params_json),
+                recorder=self.recorder,
+            )
+            if called.compiled_plan is not None:
+                pending.append(called.compiled_plan)
         while pending:
             current = pending.pop()
             configuration_recorder(current.instantiate(), recorder=self.recorder)

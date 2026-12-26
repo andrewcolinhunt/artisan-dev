@@ -175,7 +175,9 @@ User-facing changes are recorded here using
   is not a number or a flag word. Parameters named `tokenizer` or `secretion_signal`
   are accepted.
 - When a step is refused because a setting contains a credential, the error names the
-  setting and any matching environment variable without showing the value. See
+  setting and any matching environment variable without showing the value. A credential
+  in a configured call is refused in the same way, whether it is a fixed setting or a
+  default, example, allowed value or description of a parameter. See
   [supplying credentials](docs/how-to-guides/debugging-executions.md#supply-credentials-safely).
 - Runner providers that use `launch_inert_calls` can read the log, tool output, and
   command records of a failed creator unit from its handle's

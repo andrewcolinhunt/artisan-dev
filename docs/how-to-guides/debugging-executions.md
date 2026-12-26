@@ -322,11 +322,13 @@ execution's evidence; it never reconstructs missing commands from logs.
 ### Supply credentials safely
 
 Step settings are stored permanently, so Artisan refuses a creator or composite
-step whose parameters or tool fields contain a credential. The error names each
-setting and any environment variable whose value it contains, but never shows
-the value. With a plain `LocalRunner()`, set the credential as an environment
-variable and read it in the operation's Python code. Prepared and remote workers
-do not receive your environment variables.
+step whose parameters or tool fields contain a credential. The check covers
+configured calls too, including the defaults, examples, allowed values and
+descriptions of their parameters. The error names each setting and any
+environment variable whose value it contains, but never shows the value. With a
+plain `LocalRunner()`, set the credential as an environment variable and read it
+in the operation's Python code. Prepared and remote workers do not receive your
+environment variables.
 
 Artisan recognizes a credential in your environment by a name such as
 `SERVICE_TOKEN` or `DB_PASSWORD` together with a value of at least eight

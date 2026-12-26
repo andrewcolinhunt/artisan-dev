@@ -25,13 +25,27 @@ _ADVICE = (
 )
 
 
+_SCHEMA_VALUES = {
+    "const": "Allowed value of parameter",
+    "default": "Default parameter",
+    "description": "Description of parameter",
+    "enum": "Allowed value of parameter",
+    "examples": "Example of parameter",
+}
+_SCHEMA_NAMES = ("$defs", "patternProperties", "properties")
+
+
 @dataclass(frozen=True)
 class StepSettings:
-    """One JSON object of settings, with the words that locate it in an error."""
+    """JSON settings, with the words that locate them in an error.
+
+    ``path`` names a single value. It is empty for an object of named settings.
+    """
 
     kind: str
     owner: str
-    values: dict[str, Any]
+    values: Any
+    path: str = ""
 
 
 def parameter_settings(operation: str, params_json: str) -> StepSettings:
@@ -77,20 +91,31 @@ def _called_operation_settings(
     owner = f"configured call `{called.key}`"
     yield StepSettings("Parameter", owner, json.loads(called.fixed_params_json))
     yield StepSettings("Default parameter", owner, json.loads(called.defaults_json))
-    schema = json.loads(called.parameter_schema_json)
-    for model in (schema, *schema.get("$defs", {}).values()):
-        yield StepSettings(
-            "Default parameter",
-            owner,
-            {
-                name: field["default"]
-                for name, field in model.get("properties", {}).items()
-                if "default" in field
-            },
-        )
+    yield from _schema_settings(
+        owner, "Params", json.loads(called.parameter_schema_json)
+    )
     yield from _tool_settings(owner, called.execution)
     if called.composite_recipe is not None:
         yield from recipe_settings(called.composite_recipe)
+
+
+def _schema_settings(owner: str, name: str, schema: Any) -> Iterator[StepSettings]:
+    """Yield the values an author wrote in a schema, but not its keywords or names.
+
+    ``name`` is the parameter that holds a value, or the class of a shared type.
+    """
+    if isinstance(schema, list):
+        for item in schema:
+            yield from _schema_settings(owner, name, item)
+    elif isinstance(schema, dict):
+        for keyword, content in schema.items():
+            if keyword in _SCHEMA_VALUES:
+                yield StepSettings(_SCHEMA_VALUES[keyword], owner, content, name)
+            elif keyword in _SCHEMA_NAMES and isinstance(content, dict):
+                for child_name, child in content.items():
+                    yield from _schema_settings(owner, child_name, child)
+            else:
+                yield from _schema_settings(owner, name, content)
 
 
 def _problems(group: StepSettings, recorder: CommandRecorder) -> Iterator[str]:
@@ -117,7 +142,7 @@ def _problems(group: StepSettings, recorder: CommandRecorder) -> Iterator[str]:
         elif recorder.sanitize_data(value) != value:
             yield f"{subject} {_cause(value, names, recorder)}"
 
-    return visit(group.values, "", ())
+    return visit(group.values, recorder.sanitize(group.path), (group.path,))
 
 
 def _cause(value: Any, names: tuple[str, ...], recorder: CommandRecorder) -> str:
@@ -131,4 +156,4 @@ def _cause(value: Any, names: tuple[str, ...], recorder: CommandRecorder) -> str
         return "has a name that looks like a credential"
     if isinstance(value, str) and "://" in value:
         return "contains a URL with a username, password, query or fragment"
-    return "contains a value that another setting marks as secret"
+    return "contains a value that this or another setting marks as secret"

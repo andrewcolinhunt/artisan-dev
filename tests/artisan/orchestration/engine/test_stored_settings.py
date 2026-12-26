@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Callable
 from enum import StrEnum
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import pytest
-from pydantic import Field
+from pydantic import BaseModel, Field, RootModel, SecretStr
 
 from artisan.composites import CompositeContext, CompositeDefinition
 from artisan.execution import CalledOperation
@@ -145,6 +146,141 @@ def test_environment_credential_in_a_configured_call_is_refused() -> None:
     )
 
 
+class _Label(RootModel[str]):
+    """Label type."""
+
+    root: str = _TOKEN
+
+
+class _Item(BaseModel):
+    mode: Literal["a", "synthetic-private-token-0001"] = "a"
+    only: Literal["synthetic-private-token-0001"]
+    shown: str = Field(examples=["a", {"nested": _TOKEN}])
+
+
+class _SchemaValues(DataGenerator):
+    name = "stored_settings_schema"
+
+    class Params(DataGenerator.Params):
+        label: _Label = Field(default=_Label("public"), description="Label.")
+        items: list[_Item] = Field(default=[], description=f"Not {_TOKEN}.")
+
+    params: Params = Params()
+
+
+@pytest.mark.usefixtures("_environment_token")
+def test_environment_credential_in_a_configured_call_schema_is_refused() -> None:
+    request = freeze_submission(
+        ConfiguredGenerator,
+        called_operations={"generator": CalledOperation(_SchemaValues)},
+    )
+    message = _refusal(request.compile)
+    cause = (
+        "of configured call `generator` contains the value of environment variable "
+        "`MODAL_TOKEN_SECRET`."
+    )
+    for place in (
+        "Default parameter `_Label`",
+        "Allowed value of parameter `mode[1]`",
+        "Allowed value of parameter `only`",
+        "Example of parameter `shown[1].nested`",
+        "Description of parameter `items`",
+    ):
+        assert message.count(f"{place} {cause}") == 1
+    assert message.count(cause) == 5
+
+
+class _Secrets(DataGenerator):
+    name = "stored_settings_secrets"
+
+    class Params(DataGenerator.Params):
+        key: SecretStr = Field(default=SecretStr(""), description="Declared secret.")
+        api_token: str = Field(default="", description="Named secret.")
+
+    params: Params = Params()
+
+
+class _SecretParent(CompositeDefinition):
+    name = "stored_settings_secret_parent"
+    inputs: ClassVar = {}
+    outputs: ClassVar = {"datasets": OutputSpec(artifact_type="csv")}
+
+    class OutputRole(StrEnum):
+        datasets = "datasets"
+
+    def compose(self, ctx: CompositeContext) -> None:
+        call = ctx.call(_Secrets, name="child", params={"api_token": _TOKEN}, inputs={})
+        ctx.output("datasets", call.output("datasets"))
+
+
+@pytest.mark.parametrize(
+    ("selected", "problem"),
+    [
+        (
+            CalledOperation(_Secrets, {"key": "kS1!"}),
+            "Parameter `key` of configured call `generator` contains a value that this "
+            "or another setting marks as secret.",
+        ),
+        (
+            CalledOperation(_Secrets, {"key": SecretStr("kS1!")}),
+            "Parameter `key` of configured call `generator` contains a value that this "
+            "or another setting marks as secret.",
+        ),
+        (
+            CalledOperation(_Secrets, {"api_token": _TOKEN}),
+            "Parameter `api_token` of configured call `generator` has a name that looks "
+            "like a credential.",
+        ),
+        (
+            CalledOperation(_SecretParent),
+            "Parameter `api_token` of `stored_settings_secrets` has a name that looks "
+            "like a credential.",
+        ),
+    ],
+)
+def test_declared_and_named_secrets_in_a_configured_call_are_refused(
+    selected: CalledOperation, problem: str
+) -> None:
+    request = freeze_submission(
+        ConfiguredGenerator, called_operations={"generator": selected}
+    )
+    message = _refusal(request.compile)
+    assert message.startswith(problem)
+    assert "kS1!" not in message
+
+
+def test_configured_call_without_secrets_is_accepted() -> None:
+    params = {"key": "", "api_token": "short"}
+    request = freeze_submission(
+        ConfiguredGenerator,
+        called_operations={"generator": CalledOperation(_Secrets, params)},
+    )
+    (called,) = request.compile().recipe.called_operations
+    assert json.loads(called.fixed_params_json) == params
+
+
+@pytest.mark.parametrize(
+    "keyword", ["description", "examples", "properties", "required"]
+)
+def test_schema_keywords_are_not_mistaken_for_a_credential(
+    monkeypatch: pytest.MonkeyPatch, keyword: str
+) -> None:
+    class Required(DataGenerator):
+        name = "stored_settings_required"
+
+        class Params(DataGenerator.Params):
+            label: str = Field(description="Label.", examples=["a"])
+
+        params: Params
+
+    monkeypatch.setenv("SMTP_AUTH", keyword)
+    request = freeze_submission(
+        ConfiguredGenerator, called_operations={"generator": CalledOperation(Required)}
+    )
+    (called,) = request.compile().recipe.called_operations
+    assert f'"{keyword}":' in called.parameter_schema_json
+
+
 @pytest.mark.parametrize(
     ("params", "expected"),
     [
@@ -160,8 +296,8 @@ def test_environment_credential_in_a_configured_call_is_refused() -> None:
         ),
         (
             {"pad_token": "<|endoftext|>", "prompt": "end with <|endoftext|>"},
-            "Parameter `prompt` of `stored_settings` contains a value that another "
-            "setting marks as secret.",
+            "Parameter `prompt` of `stored_settings` contains a value that this or "
+            "another setting marks as secret.",
         ),
     ],
 )

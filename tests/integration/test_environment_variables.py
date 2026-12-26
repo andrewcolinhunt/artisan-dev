@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from textwrap import dedent
 
 import pytest
+from fixtures.variable_application import SECRET
 
 from artisan.operations.curator import Filter
 from artisan.operations.examples import (
@@ -99,72 +102,101 @@ def test_first_pipeline_ignores_ordinary_variables(
     assert _first_pipeline(tmp_path) == _expected_outputs
 
 
-def test_operation_reads_a_credential_that_records_never_show(tmp_path: Path) -> None:
-    """A plain LocalRunner passes the variable on; only its value is redacted."""
-    environment = tmp_path / "environment"
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "venv",
-            "--without-pip",
-            "--system-site-packages",
-            str(environment),
-        ],
-        check=True,
-    )
+@pytest.fixture(scope="module")
+def _run_application(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Callable[..., str]:
+    """Run programs in an environment that has the test operations installed."""
+    environment = tmp_path_factory.mktemp("application") / "environment"
+    venv = [sys.executable, "-m", "venv", "--without-pip", "--system-site-packages"]
+    subprocess.run([*venv, str(environment)], check=True)
     (site,) = (environment / "lib").glob("python*/site-packages")
-    (site / "variable_application.py").write_text(
-        dedent("""
-            import os
-            from artisan.operations.examples import DataGenerator
-
-            class ReadsVariable(DataGenerator):
-                name = "reads_variable"
-
-                def execute_function(self, inputs):
-                    token = os.environ["EXAMPLE_API_TOKEN"]
-                    raise RuntimeError(
-                        f"parallel=false part 1 of 10 in /tmp/run1/part-01.csv: {token}"
-                    )
-        """)
-    )
+    module = Path(__file__).parents[1] / "fixtures/variable_application.py"
+    shutil.copy(module, site)
     metadata = site / "variable_application-1.0.dist-info"
     metadata.mkdir()
     (metadata / "METADATA").write_text("Name: variable_application\nVersion: 1.0\n")
     (metadata / "RECORD").write_text("variable_application.py,,\n")
-    token = "synthetic-private-token-0001"
-    subprocess.run(
-        [
-            str(environment / "bin/python"),
-            "-c",
-            dedent("""
-                import sys
-                from pathlib import Path
-                from artisan.orchestration import PipelineManager, StepStatus
-                from artisan.orchestration.runners import LocalRunner
-                from variable_application import ReadsVariable
 
-                root = Path(sys.argv[1])
-                with PipelineManager.create(
-                    "variables",
-                    str(root / "delta"),
-                    str(root / "staging"),
-                    working_root=str(root / "working"),
-                    default_step_runner=LocalRunner(),
-                ) as pipeline:
-                    assert pipeline.run(ReadsVariable).status is StepStatus.FAILED
-            """),
-            str(tmp_path),
-        ],
-        check=True,
-        env={**os.environ, **_FLAGS, "EXAMPLE_API_TOKEN": token},
-        timeout=120,
+    def run(program: str, root: Path, **variables: str) -> str:
+        completed = subprocess.run(
+            [str(environment / "bin/python"), "-c", dedent(program), str(root)],
+            check=False,
+            env={**os.environ, **variables},
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode == 0, completed.stderr
+        return completed.stdout
+
+    return run
+
+
+_CREATE_PIPELINE = """
+import sys
+from dataclasses import replace
+from pathlib import Path
+from artisan.execution import CalledOperation
+from artisan.operations.examples import ConfiguredGenerator
+from artisan.orchestration import PipelineManager
+from artisan.orchestration.runners import LocalRunner
+from variable_application import *
+
+root = Path(sys.argv[1])
+
+def create(runner):
+    return PipelineManager.create(
+        "variables",
+        str(root / "delta"),
+        str(root / "staging"),
+        working_root=str(root / "working"),
+        default_step_runner=runner,
+    )
+"""
+_TEXT = "parallel=false part 1 of 10 in /root/run1/part-01.csv: <redacted>"
+
+
+def test_operation_reads_a_credential_that_records_never_show(
+    tmp_path: Path, _run_application: Callable[..., str]
+) -> None:
+    """A plain LocalRunner passes the variable on; only its value is redacted."""
+    program = """
+with create(LocalRunner()) as pipeline:
+    pipeline.run(RaisesInCreator)
+"""
+    _run_application(
+        _CREATE_PIPELINE + program, tmp_path, **_FLAGS, EXAMPLE_API_TOKEN=SECRET
     )
     (failure,) = inspect_failures(str(tmp_path / "delta")).to_dicts()
     log = (tmp_path / "logs" / "failures" / failure["log"]).read_text()
     for text in (failure["error"], log):
-        assert (
-            "parallel=false part 1 of 10 in /tmp/run1/part-01.csv: <redacted>" in text
-        )
-        assert token not in text
+        assert _TEXT in text
+        assert SECRET not in text
+
+
+@pytest.mark.parametrize(
+    ("call", "variables"),
+    [
+        ("CalledOperation(SecretInSchema)", {"EXAMPLE_API_TOKEN": SECRET}),
+        ("CalledOperation(SecretParameters, {'key': SECRET})", {}),
+        ("CalledOperation(SecretParameters, {'api_token': SECRET})", {}),
+    ],
+)
+def test_secret_in_a_configured_call_never_reaches_a_file(
+    tmp_path: Path,
+    _run_application: Callable[..., str],
+    call: str,
+    variables: dict[str, str],
+) -> None:
+    program = f"""
+with create(LocalRunner()) as pipeline:
+    called = {{"generator": {call}}}
+    print(pipeline.run(ConfiguredGenerator, called_operations=called).error)
+"""
+    error = _run_application(_CREATE_PIPELINE + program, tmp_path, **variables)
+    files = [path for path in tmp_path.rglob("*") if path.is_file()]
+    assert files
+    assert not [path for path in files if SECRET.encode() in path.read_bytes()]
+    assert "of configured call `generator`" in error
+    assert SECRET not in error
