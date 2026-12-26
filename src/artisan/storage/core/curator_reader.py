@@ -269,7 +269,7 @@ class CuratorReader:
             if path == TablePath.ARTIFACT_LOCATIONS.value:
                 columns.append("uri")
             rows = (
-                view.physical(path)
+                view.committed(path)
                 .filter(pl.col("artifact_id").is_in(ids))
                 .select(columns)
                 .collect()
@@ -303,7 +303,7 @@ class CuratorReader:
         if selected.is_empty():
             return
         rows = (
-            view.physical(TablePath.ARTIFACT_LOCATIONS.value)
+            view.committed(TablePath.ARTIFACT_LOCATIONS.value)
             .join(selected.lazy(), on=["artifact_id", "uri"], how="inner")
             .select("artifact_id", "uri", "logical_commit_id")
             .collect()

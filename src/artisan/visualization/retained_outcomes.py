@@ -14,6 +14,7 @@ from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_state import StepState
+from artisan.storage.core.committed_scan import filter_committed_rows
 from artisan.storage.core.step_history import read_step_history
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_read import RetainedReadSnapshot
@@ -179,6 +180,7 @@ def _read_observations(
         for frame in physical.iter_frames()
     ]
     rows = pl.concat(frames) if frames else pl.DataFrame(schema=physical.schema)
+    rows = filter_committed_rows(rows, path, snapshot.controls)
     for owner in rows["logical_commit_id"].unique():
         snapshot.verify_effect(snapshot.completed_control_plan(owner), path)
     return _observations_from_rows(rows, origins, selection, projection)
@@ -278,6 +280,7 @@ def _load_metric_rows_for_role(
         for frame in physical.iter_frames()
     ]
     rows = pl.concat(frames) if frames else pl.DataFrame(schema=physical.schema)
+    rows = filter_committed_rows(rows, path, snapshot.controls)
     for owner in rows["logical_commit_id"].unique():
         snapshot.verify_effect(snapshot.completed_control_plan(owner), path)
     return rows, origins

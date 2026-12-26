@@ -164,6 +164,9 @@ User-facing changes are recorded here using
 
 ### Fixed
 
+- A run stopped while committing results can be repaired, abandoned, and resumed
+  after another run has produced the same artifacts. Before a repair, curators and
+  inspection helpers in the other run no longer fail on those artifacts.
 - Runner providers that use `launch_inert_calls` can read the log, tool output, and
   command records of a failed creator unit from its handle's
   `delivery_diagnostics()`. Use `matching_failure_diagnostics` to pass them on in a

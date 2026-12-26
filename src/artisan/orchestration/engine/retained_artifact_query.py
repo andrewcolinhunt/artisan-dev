@@ -13,7 +13,10 @@ from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.schemas.provenance.projection import ProjectedOccurrence
 from artisan.storage.core.artifact_query import ArtifactRef, _parse_metadata
-from artisan.storage.core.committed_scan import verify_snapshot_effect
+from artisan.storage.core.committed_scan import (
+    filter_committed_rows,
+    verify_snapshot_effect,
+)
 from artisan.storage.core.step_history import (
     read_named_current_step,
     read_step_history,
@@ -243,6 +246,7 @@ def _references(
         for frame in physical.iter_frames()
     ]
     rows = pl.concat(frames) if frames else pl.DataFrame(schema=physical.schema)
+    rows = filter_committed_rows(rows, path, snapshot.controls)
     if set(rows["artifact_id"]) != ids or rows.height != len(ids):
         msg = "Exported content has missing or duplicate artifact index metadata"
         raise StoreIntegrityError(msg)

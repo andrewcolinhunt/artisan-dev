@@ -364,6 +364,11 @@ the same result. A second delivery cannot replace it or supply different table
 rows. Repeated recovery converges on the same accepted membership. If cancellation
 wins before a claim, a later worker result remains unaccepted, even if sealed.
 
+Another run can produce the same artifacts before the interrupted commit is
+recovered. Its later steps read the completed rows and ignore the unfinished ones.
+Recovery then deletes the interrupted commit's own rows for artifacts that a
+completed commit already supplies, after checking that their content is the same.
+
 `PipelineManager.resume()` can recover the selected run's recorded winners and
 restore its accepted state. Creating a new pipeline does not scan orphan staging
 and claim arbitrary prior output. Already accepted results may still be reused
