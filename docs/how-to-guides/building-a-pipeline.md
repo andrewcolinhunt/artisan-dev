@@ -307,9 +307,9 @@ filtered = pipeline.run(
 ```
 
 `"passthrough"` names both the input and output role. `Filter` follows provenance
-to match metrics to inputs. Each artifact must meet every criterion. See the
-[Filter guide](writing-curator-operations.md#filter) for metric discovery and
-threshold previews.
+to match this run's metrics to inputs. Each artifact must meet every criterion.
+See the [Filter guide](writing-curator-operations.md#filter) for metrics from
+another run, matching rules, and threshold previews.
 
 ### Composing operations with composites
 

@@ -1,15 +1,17 @@
 """Curator operation that filters artifacts by structured metric criteria.
 
-Discovers descendant metrics via forward provenance walk, evaluates AND'd
-criteria, and returns the IDs of passthrough artifacts that pass all criteria.
+Matches metrics to artifacts by lineage, evaluates AND'd criteria, and returns
+the IDs of passthrough artifacts that pass all criteria.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 from collections import Counter
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
@@ -21,9 +23,11 @@ from artisan.schemas.artifact.types import ArtifactTypes
 from artisan.schemas.execution.curator_result import PassthroughResult
 from artisan.schemas.specs.input_spec import InputSpec
 from artisan.schemas.specs.output_spec import OutputSpec
+from artisan.utils.dicts import flatten_dict
 
 if TYPE_CHECKING:
     from artisan.storage.core.artifact_store import ArtifactStore
+    from artisan.storage.core.provenance_store import ProvenanceStore
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +39,9 @@ class Criterion(BaseModel):
         metric: Metric field name, using dots for nested fields.
         operator: Comparison applied to each selected value.
         value: Numeric, string, or Boolean comparison value.
-        step: Step name; ambiguous names also require ``step_number``.
-        step_number: Step number to select. Missing values fail the criterion.
+        step: Name of a step in the run that owns the filter; ambiguous names
+            also require ``step_number``.
+        step_number: Number of a step in the run that owns the filter.
     """
 
     metric: str
@@ -49,25 +54,37 @@ class Criterion(BaseModel):
 class Filter(OperationDefinition):
     """Filter artifacts by evaluating structured criteria against matched metrics.
 
-    Discovers descendant metrics via forward provenance walk from passthrough
-    artifacts. Criteria are always metric field names — step name/number on
-    Criterion disambiguates when field names collide across metric sources.
+    Metrics come from the steps that the filter's own run accepted before it,
+    or only from the optional ``metrics`` input, which takes outputs of any run
+    in the store. A metric belongs to its nearest ancestors among the
+    passthrough artifacts. When a criterion names a step, or ``metrics`` is
+    given, and none of those metrics descends from a passthrough artifact, each
+    artifact takes the metrics of its nearest measured ancestor instead.
+
+    The step fails rather than choosing between different values for one
+    artifact, or when a criterion names an unknown field or step.
     """
 
     name = "filter"
-    version: ClassVar[str] = "2"
+    version: ClassVar[str] = "3"
     description = (
         "Filter artifacts by evaluating structured criteria against matched metrics"
     )
 
     class InputRole(StrEnum):
         passthrough = auto()
+        metrics = auto()
 
     inputs: ClassVar[dict[str, InputSpec]] = {
         InputRole.passthrough: InputSpec(
             artifact_type=ArtifactTypes.ANY,
             required=True,
             description="Artifacts to filter (any type)",
+        ),
+        InputRole.metrics: InputSpec(
+            artifact_type=ArtifactTypes.METRIC,
+            required=False,
+            description="Metrics to use, from any run, instead of this run's own",
         ),
     }
 
@@ -83,6 +100,7 @@ class Filter(OperationDefinition):
     }
 
     hydrate_inputs: ClassVar[bool] = False
+    independent_input_streams: ClassVar[bool] = True
 
     class Params(BaseModel):
         """Filter operation parameters.
@@ -111,17 +129,18 @@ class Filter(OperationDefinition):
 
         Args:
             inputs: Role names to DataFrames with ``artifact_id``.
-            step_number: Current filter step number; upper bound for the
-                forward provenance walk that discovers descendant metrics.
+            step_number: Current filter step number; only steps before it
+                supply metrics.
             artifact_store: Store for lineage matching and metric hydration.
 
         Returns:
             PassthroughResult with artifact IDs that passed all criteria.
 
         Raises:
-            ValueError: If ``passthrough`` role is missing, or a criterion's
-                metric field collides across multiple steps without
-                disambiguation.
+            ValueError: If ``passthrough`` role is missing, a criterion names a
+                step together with the ``metrics`` input or a step that does
+                not exist, no matched metric has a criterion's field, or the
+                matched metrics leave more than one value to choose from.
         """
         if "passthrough" not in inputs:
             msg = f"Filter requires a 'passthrough' input role. Got: {list(inputs.keys())}"
@@ -151,45 +170,46 @@ class Filter(OperationDefinition):
                 metadata={"diagnostics": diag},
             )
 
-        step_names = artifact_store.provenance.load_step_name_map()
-        selections = self._select_metrics(
-            passthrough_df, artifact_store, step_number, step_names
+        matcher = _MetricMatcher(
+            passthrough_df,
+            inputs.get("metrics"),
+            step_number,
+            artifact_store.provenance,
         )
+        selections = matcher.select(self.params.criteria)
         metric_ids = {
             metric_id
             for selection in selections.values()
             for metric_id in selection.pairs["metric_id"].to_list()
         }
-        metric_sources = _build_metric_sources(metric_ids, artifact_store, step_names)
         accumulator = _DiagnosticsAccumulator(self.params.criteria)
         passed_ids: list[str] = []
-        resolved_steps: list[int | None] = [None] * len(self.params.criteria)
-        observed_steps: dict[str, set[int]] = {}
 
         for chunk_start in range(0, passthrough_df.height, self.params.chunk_size):
             chunk = passthrough_df.slice(chunk_start, self.params.chunk_size)
-            wide, bound, chunk_steps = _build_criterion_frame(
-                chunk,
-                self.params.criteria,
-                selections,
-                artifact_store,
-                step_names=step_names,
-                observed_steps=observed_steps,
+            wide, bound = _build_criterion_frame(
+                chunk, self.params.criteria, selections, artifact_store, matcher.steps
             )
-            resolved_steps = [
-                current if current is not None else previous
-                for previous, current in zip(resolved_steps, chunk_steps, strict=True)
-            ]
             evaluation = _evaluate_chunk(wide, bound)
             accumulator.update(wide, bound, evaluation)
             if not self.params.passthrough_failures:
                 passed_ids.extend(evaluation.passed_ids)
 
+        for criterion in self.params.criteria:
+            selection = selections[criterion.step, criterion.step_number]
+            if criterion.metric not in selection.fields:
+                raise ValueError(
+                    _missing_field_message(criterion.metric, selection, artifact_store)
+                )
+
         total_passed = accumulator.total_passed
         diagnostics = accumulator.finalize(
             criteria=self.params.criteria,
-            resolved_steps=resolved_steps,
-            metric_sources=metric_sources,
+            resolved_steps=[
+                selections[item.step, item.step_number].source_step(item.metric)
+                for item in self.params.criteria
+            ],
+            metric_sources=_build_metric_sources(metric_ids, matcher.steps),
             total_input=passthrough_df.height,
             total_passed=total_passed,
             total_metrics_discovered=len(metric_ids),
@@ -221,130 +241,6 @@ class Filter(OperationDefinition):
             metadata={"diagnostics": diagnostics},
         )
 
-    def _select_metrics(
-        self,
-        passthrough: pl.DataFrame,
-        artifact_store: ArtifactStore,
-        step_number: int,
-        step_names: dict[int, str],
-    ) -> dict[tuple[str | None, int | None], _MetricSelection]:
-        """Discover each distinct selector without merging its metric sources."""
-        selections = {}
-        for criterion in self.params.criteria:
-            selector = (criterion.step, criterion.step_number)
-            if selector in selections:
-                continue
-            if selector == (None, None):
-                pairs = self._discover_descendant_metrics(
-                    passthrough, artifact_store, step_number
-                )
-                resolved_step = None
-            else:
-                resolved_step = _resolve_metric_step(*selector, step_names)
-                pairs = (
-                    self._discover_step_metrics(
-                        passthrough, artifact_store, resolved_step
-                    )
-                    if resolved_step is not None
-                    else _empty_metric_pairs()
-                )
-            selections[selector] = _MetricSelection(pairs, resolved_step)
-        return selections
-
-    def _discover_descendant_metrics(
-        self,
-        passthrough_df: pl.DataFrame,
-        artifact_store: ArtifactStore,
-        step_number: int,
-    ) -> pl.DataFrame:
-        """Forward walk from passthrough to find descendant metrics.
-
-        Args:
-            passthrough_df: DataFrame with passthrough artifact_id column.
-            artifact_store: Store for edge/step loading.
-            step_number: Current filter step number (upper bound for edge
-                loading — descendant metrics are at higher steps than the
-                passthrough artifacts).
-
-        Returns:
-            DataFrame with columns [passthrough_id, metric_id].
-        """
-        empty = _empty_metric_pairs()
-
-        from artisan.provenance.traversal import walk_forward
-
-        step_range = artifact_store.provenance.get_step_range(
-            passthrough_df["artifact_id"].to_list()
-        )
-        if step_range is None:
-            return empty
-
-        step_min, _ = step_range
-        edges = artifact_store.provenance.load_edges_df(
-            step_min, step_number, include_target_type=True
-        )
-
-        if edges.is_empty():
-            return empty
-
-        walk_result = walk_forward(
-            sources=passthrough_df,
-            edges=edges,
-            target_type="metric",
-        )
-
-        if walk_result.is_empty():
-            return empty
-
-        return walk_result.select(
-            pl.col("source_id").alias("passthrough_id"),
-            pl.col("target_id").alias("metric_id"),
-        )
-
-    def _discover_step_metrics(
-        self,
-        passthrough_df: pl.DataFrame,
-        artifact_store: ArtifactStore,
-        step_number: int,
-    ) -> pl.DataFrame:
-        """Walk backward from the selected step's metrics to passthrough artifacts."""
-        from artisan.provenance.traversal import walk_backward
-
-        empty = _empty_metric_pairs()
-        metric_ids = artifact_store.provenance.load_artifact_ids_by_type(
-            "metric", step_numbers=[step_number]
-        )
-
-        if not metric_ids:
-            return empty
-
-        metrics_df = pl.DataFrame({"artifact_id": sorted(metric_ids)})
-
-        all_ids = (
-            passthrough_df["artifact_id"].to_list()
-            + metrics_df["artifact_id"].to_list()
-        )
-        step_range = artifact_store.provenance.get_step_range(all_ids)
-        if step_range is None:
-            return empty
-
-        step_min, step_max = step_range
-        edges = artifact_store.provenance.load_edges_df(step_min, step_max)
-
-        walk_result = walk_backward(
-            candidates=metrics_df,
-            targets=passthrough_df,
-            edges=edges,
-        )
-
-        if walk_result.is_empty():
-            return empty
-
-        return walk_result.select(
-            pl.col("target_id").alias("passthrough_id"),
-            pl.col("candidate_id").alias("metric_id"),
-        )
-
 
 def _criterion_to_expr(c: Criterion) -> pl.Expr:
     """Convert a Criterion to a Polars boolean expression.
@@ -371,218 +267,458 @@ def _criterion_to_expr(c: Criterion) -> pl.Expr:
             return col != c.value
 
 
-def _flatten_struct_columns(frame: pl.DataFrame) -> pl.DataFrame:
-    """Recursively unnest all Struct columns into dot-separated flat columns.
-
-    Args:
-        frame: DataFrame potentially containing Struct-typed columns.
-
-    Returns:
-        DataFrame with all Struct columns flattened to dot-separated names.
-    """
-    result = frame
-    changed = True
-    while changed:
-        changed = False
-        for col_name in result.columns:
-            col_dtype = result[col_name].dtype
-            if isinstance(col_dtype, pl.Struct):
-                fields = col_dtype.fields
-                prefixed_names = [f"{col_name}.{f.name}" for f in fields]
-                result = result.with_columns(
-                    pl.col(col_name).struct.rename_fields(prefixed_names)
-                ).unnest(col_name)
-                changed = True
-                break
-    return result
+type _Selector = tuple[str | None, int | None]
 
 
 @dataclass(frozen=True)
-class _MetricSelection:
-    """Keep a selector's discovered pairs and resolved step together."""
+class _RunSteps:
+    """Name the run's steps before the filter and the step each metric came from.
 
-    pairs: pl.DataFrame
-    step_number: int | None = None
+    A metric that later steps passed along counts as coming from the first.
+    """
 
+    names: dict[int, str]
+    first_steps: dict[str, int]
 
-def _empty_metric_pairs() -> pl.DataFrame:
-    """Return an empty metric-discovery result with stable column types."""
-    return pl.DataFrame(schema={"passthrough_id": pl.String, "metric_id": pl.String})
+    def label(self, step_number: int) -> str:
+        return f'step {step_number} ("{self.names.get(step_number, "unknown")}")'
 
-
-def _resolve_metric_step(
-    step: str | None, step_number: int | None, step_names: dict[int, str]
-) -> int | None:
-    """Resolve a step selector; return None when no step matches."""
-    if step is None:
-        return step_number
-    if step_number is not None:
-        return step_number if step_names.get(step_number) == step else None
-    matching = [number for number, name in step_names.items() if name == step]
-    if len(matching) > 1:
+    def resolve(self, step: str | None, step_number: int | None) -> int:
+        """Return the one step that a selector names."""
+        matching = [
+            number
+            for number, name in sorted(self.names.items())
+            if (step is None or name == step)
+            and (step_number is None or number == step_number)
+        ]
+        if len(matching) == 1:
+            return matching[0]
+        if matching:
+            msg = (
+                f"Step name '{step}' matches multiple step numbers: "
+                f"{matching}. Use step_number to disambiguate."
+            )
+            raise ValueError(msg)
+        selector = ", ".join(
+            f"{name}={value!r}"
+            for name, value in (("step", step), ("step_number", step_number))
+            if value is not None
+        )
+        known = ", ".join(self.label(number) for number in sorted(self.names))
         msg = (
-            f"Step name '{step}' matches multiple step numbers: "
-            f"{sorted(matching)}. Use step_number to disambiguate."
+            f"No step before this filter in its run matches {selector}. "
+            f"Steps: {known or 'none'}."
         )
         raise ValueError(msg)
-    return matching[0] if matching else None
 
 
-def _build_metric_namespace(
-    passthrough_df: pl.DataFrame,
-    metric_pairs: pl.DataFrame,
-    artifact_store: ArtifactStore,
-    *,
-    track_membership: bool,
-) -> tuple[pl.DataFrame, dict[str, set[int]]]:
-    """Hydrate the selected values and optionally track their origin steps."""
-    base_df = passthrough_df.select(pl.col("artifact_id").alias("passthrough_id"))
+@dataclass
+class _MetricSelection:
+    """One selector's metrics, their matches, and what reading them has shown."""
 
-    if metric_pairs.is_empty():
-        return base_df, {}
+    description: str
+    metric_ids: list[str]
+    pairs: pl.DataFrame
+    step_number: int | None
+    uses_ancestors: bool
+    fields: set[str] = field(default_factory=set)
+    observed_steps: dict[str, set[int]] = field(default_factory=dict)
 
-    unique_metric_ids = metric_pairs["metric_id"].unique().to_list()
-    metrics_df = artifact_store.load_metrics_df(unique_metric_ids)
+    def source_step(self, metric_field: str) -> int | None:
+        """Return the step that supplied a field, when it is known to be one."""
+        if self.step_number is not None:
+            return self.step_number
+        steps = self.observed_steps.get(metric_field, set())
+        return next(iter(steps)) if len(steps) == 1 else None
 
-    if metrics_df.is_empty():
-        return base_df, {}
 
-    parsed_series = metrics_df["content"].cast(pl.Utf8).str.json_decode()
-    decoded = (
-        metrics_df.select("artifact_id")
-        .with_columns(parsed_series.alias("_parsed"))
-        .unnest("_parsed")
-    )
-    decoded = _flatten_struct_columns(decoded)
+class _MetricMatcher:
+    """Match metrics to items through the lineage that the filter's run accepted."""
 
-    value_columns = [c for c in decoded.columns if c != "artifact_id"]
-
-    field_steps: dict[str, set[int]] = {}
-    if track_membership and value_columns:
-        origins = artifact_store.provenance.load_step_map(set(unique_metric_ids))
-        step_numbers = decoded["artifact_id"].replace_strict(
-            origins, default=None, return_dtype=pl.Int64
+    def __init__(
+        self,
+        items: pl.DataFrame,
+        given_metrics: pl.DataFrame | None,
+        step_number: int,
+        provenance: ProvenanceStore,
+    ) -> None:
+        before = pl.col("step_number") < step_number
+        self._items = items.select("artifact_id").unique()
+        self._given = given_metrics
+        self._metrics = provenance.load_accepted_membership_df(
+            artifact_type="metric"
+        ).filter(before)
+        self._executions = provenance.load_accepted_executions_df()
+        self._links = provenance.load_execution_edges_df().filter(
+            pl.col("source_artifact_id") != pl.col("target_artifact_id")
         )
-        memberships = decoded.select(
-            pl.lit(step_numbers)
-            .filter(pl.col(field).is_not_null())
-            .drop_nulls()
-            .unique()
-            .implode()
-            .alias(field)
-            for field in value_columns
+        self._run_links = _prefer_executions(
+            self._links,
+            self._executions.filter(before | (pl.col("input_role") == "passthrough")),
         )
-        field_steps = {
-            field: set(numbers)
-            for field, numbers in memberships.row(0, named=True).items()
+        self.steps = _RunSteps(
+            names={
+                number: name
+                for number, name in provenance.load_step_name_map().items()
+                if number < step_number
+            },
+            first_steps=dict(
+                self._metrics.group_by("artifact_id")
+                .agg(pl.col("step_number").min())
+                .iter_rows()
+            ),
+        )
+
+    def select(self, criteria: list[Criterion]) -> dict[_Selector, _MetricSelection]:
+        """Match each distinct selector separately, keeping their metrics apart."""
+        if self._given is not None:
+            named = next((c for c in criteria if (c.step, c.step_number) != _ANY), None)
+            if named is not None:
+                msg = (
+                    f"The criterion on '{named.metric}' names a step, but the "
+                    "'metrics' input already decides which metrics are used. "
+                    "Remove the step from the criterion, or the 'metrics' input."
+                )
+                raise ValueError(msg)
+            return {_ANY: self._select_given(self._given)}
+        return {
+            selector: self._select_from_run(selector)
+            for selector in dict.fromkeys((c.step, c.step_number) for c in criteria)
         }
 
-    mapping = metric_pairs.select(
-        pl.col("passthrough_id"),
-        pl.col("metric_id").alias("artifact_id"),
-    )
-    if value_columns:
-        values = mapping.join(
-            decoded, on="artifact_id", how="left", maintain_order="left"
-        )
-        agg = values.group_by("passthrough_id").agg(
-            pl.col(field).drop_nulls().first() for field in value_columns
-        )
-        base_df = base_df.join(
-            agg, on="passthrough_id", how="left", maintain_order="left"
+    def _select_given(self, metrics: pl.DataFrame) -> _MetricSelection:
+        producing = self._executions.filter(pl.col("input_role") == "metrics")
+        return self._match(
+            "the 'metrics' input", metrics, self._links, producing, uses_ancestors=True
         )
 
-    return base_df, field_steps
+    def _select_from_run(self, selector: _Selector) -> _MetricSelection:
+        if selector == _ANY:
+            return self._match(
+                "the steps before this filter in its run",
+                self._metrics,
+                self._run_links,
+                self._executions,
+                uses_ancestors=False,
+            )
+        number = self.steps.resolve(*selector)
+        in_step = pl.col("step_number") == number
+        return self._match(
+            self.steps.label(number),
+            self._metrics.filter(in_step),
+            self._run_links,
+            self._executions.filter(in_step),
+            uses_ancestors=True,
+            step_number=number,
+        )
+
+    def _match(
+        self,
+        description: str,
+        metrics: pl.DataFrame,
+        links: pl.DataFrame,
+        executions: pl.DataFrame,
+        *,
+        uses_ancestors: bool,
+        step_number: int | None = None,
+    ) -> _MetricSelection:
+        metrics = metrics.select("artifact_id").unique()
+        subjects = _prefer_executions(
+            links.join(
+                metrics,
+                left_on="target_artifact_id",
+                right_on="artifact_id",
+                how="semi",
+            ),
+            executions,
+        )
+        pairs = _match_descendants(self._items, metrics, subjects, self._run_links)
+        if pairs.is_empty() and uses_ancestors:
+            pairs = _match_measured_ancestors(self._items, subjects, self._run_links)
+        _check_attribution(
+            subjects.join(
+                pairs, left_on="target_artifact_id", right_on="metric_id", how="semi"
+            ),
+            self._executions,
+            description,
+        )
+        return _MetricSelection(
+            description=description,
+            metric_ids=metrics["artifact_id"].sort().to_list(),
+            pairs=pairs.sort("passthrough_id", "metric_id"),
+            step_number=step_number,
+            uses_ancestors=uses_ancestors,
+        )
+
+
+_ANY: _Selector = (None, None)
+
+
+def _prefer_executions(links: pl.DataFrame, executions: pl.DataFrame) -> pl.DataFrame:
+    """Drop other executions' links to each artifact that these executions linked.
+
+    Executions that write equal content share one artifact, which then carries
+    the parents that every one of them recorded.
+    """
+    own = links.join(executions, on="execution_run_id", how="semi")
+    return pl.concat([own, links.join(own, on="target_artifact_id", how="anti")])
+
+
+def _check_attribution(
+    links: pl.DataFrame, known: pl.DataFrame, description: str
+) -> None:
+    """Raise when other runs recorded a metric for different artifacts.
+
+    This happens when metrics are given as bare artifact IDs, because nothing
+    then says which of the executions with equal content is meant.
+    """
+    parents = links.group_by("target_artifact_id", "execution_run_id").agg(
+        pl.col("source_artifact_id").sort().str.join(",")
+    )
+    elsewhere = parents.join(known, on="execution_run_id", how="anti")
+    unclear = (
+        parents.join(elsewhere, on="target_artifact_id", how="semi")
+        .group_by("target_artifact_id")
+        .agg(pl.col("source_artifact_id").n_unique())
+        .filter(pl.col("source_artifact_id") > 1)["target_artifact_id"]
+    )
+    if not unclear.is_empty():
+        msg = (
+            f"Several executions recorded metric {unclear.sort()[0]} for different "
+            f"artifacts, and {description} does not tell which one to use. Pass the "
+            "output of the scoring step as the 'metrics' input."
+        )
+        raise ValueError(msg)
+
+
+def _match_descendants(
+    items: pl.DataFrame,
+    metrics: pl.DataFrame,
+    subjects: pl.DataFrame,
+    links: pl.DataFrame,
+) -> pl.DataFrame:
+    """Give each metric to its nearest ancestors among the items, ties included."""
+    from artisan.provenance.traversal import walk_backward
+
+    others = links.join(
+        metrics, left_on="target_artifact_id", right_on="artifact_id", how="anti"
+    )
+    return walk_backward(
+        metrics, items, pl.concat([others, subjects]), on_multiple="all"
+    ).select(
+        pl.col("target_id").alias("passthrough_id"),
+        pl.col("candidate_id").alias("metric_id"),
+    )
+
+
+def _match_measured_ancestors(
+    items: pl.DataFrame, subjects: pl.DataFrame, links: pl.DataFrame
+) -> pl.DataFrame:
+    """Give each item the metrics of its nearest measured ancestors.
+
+    Only a metric's direct parents count as measured. A metric further down
+    may describe a sibling of the item instead of their common ancestor.
+    """
+    from artisan.provenance.traversal import walk_backward
+
+    measured = subjects.select(pl.col("source_artifact_id").alias("artifact_id"))
+    return (
+        walk_backward(items, measured.unique(), links, on_multiple="all")
+        .join(subjects, left_on="target_id", right_on="source_artifact_id")
+        .select(
+            pl.col("candidate_id").alias("passthrough_id"),
+            pl.col("target_artifact_id").alias("metric_id"),
+        )
+        .unique()
+    )
 
 
 def _build_metric_sources(
-    metric_ids: set[str],
-    artifact_store: ArtifactStore,
-    step_names: dict[int, str],
+    metric_ids: set[str], steps: _RunSteps
 ) -> list[dict[str, Any]]:
-    """Summarize distinct metric artifacts by producing step."""
-    if not metric_ids:
-        return []
-
-    step_number_map = artifact_store.provenance.load_step_map(metric_ids)
-    counts = Counter(step_number_map.values())
+    """Count distinct metric artifacts by the run's step, or None from elsewhere."""
+    counts = Counter(steps.first_steps.get(metric_id) for metric_id in metric_ids)
     return [
         {
-            "step_number": step_number,
-            "step_name": step_names.get(step_number, ""),
-            "metric_count": counts[step_number],
+            "step_number": number,
+            "step_name": None if number is None else steps.names.get(number, ""),
+            "metric_count": counts[number],
         }
-        for step_number in sorted(counts)
+        for number in sorted(counts, key=lambda number: (number is None, number))
     ]
 
 
-def _check_collision(
-    field: str, step_nums: set[int], step_names: dict[int, str]
-) -> None:
+def _check_collision(field: str, step_nums: set[int], steps: _RunSteps) -> None:
     """Raise ValueError if a field comes from multiple steps."""
     if len(step_nums) <= 1:
         return
 
     lines = [f"Field '{field}' found in metrics from multiple steps:"]
-    for sn in sorted(step_nums):
-        name = step_names.get(sn, "unknown")
-        lines.append(f'  - step {sn} ("{name}")')
+    lines.extend(f"  - {steps.label(number)}" for number in sorted(step_nums))
     lines.append("Add 'step' or 'step_number' to disambiguate:")
     lines.append(f'  {{"metric": "{field}", "step_number": {min(step_nums)}, ...}}')
     raise ValueError("\n".join(lines))
 
 
+type _ItemMetrics = dict[str, list[tuple[str, dict[str, Any]]]]
+
+
 def _build_criterion_frame(
     primary: pl.DataFrame,
     criteria: list[Criterion],
-    selections: dict[tuple[str | None, int | None], _MetricSelection],
+    selections: dict[_Selector, _MetricSelection],
     artifact_store: ArtifactStore,
-    *,
-    step_names: dict[int, str],
-    observed_steps: dict[str, set[int]],
-) -> tuple[pl.DataFrame, list[Criterion], list[int | None]]:
-    """Bind each criterion to its selected values without exposing private columns.
+    steps: _RunSteps,
+) -> tuple[pl.DataFrame, list[Criterion]]:
+    """Give each criterion its own column of values for one chunk of items.
 
-    Selector namespaces stay separate until each comparison has its own column.
-    ``observed_steps`` carries unqualified ambiguity evidence across chunks.
+    Selections also record the fields and steps seen, across chunks.
     """
-    unique_primary = primary.select("artifact_id").unique(maintain_order=True)
-    primary_ids = unique_primary["artifact_id"].to_list()
-    frame = primary.select(pl.col("artifact_id").alias("passthrough_id"))
-    namespaces: dict[
-        tuple[str | None, int | None], tuple[pl.DataFrame, dict[str, set[int]]]
-    ] = {}
+    item_ids = primary["artifact_id"].to_list()
+    metrics = {
+        selector: _read_item_metrics(
+            item_ids,
+            selection,
+            {c.metric for c in criteria if (c.step, c.step_number) == selector},
+            artifact_store,
+            steps,
+        )
+        for selector, selection in selections.items()
+    }
+    columns = [pl.Series("passthrough_id", item_ids, dtype=pl.String)]
     bound: list[Criterion] = []
-    resolved: list[int | None] = []
     for index, criterion in enumerate(criteria):
         selector = (criterion.step, criterion.step_number)
-        selection = selections[selector]
-        unqualified = selector == (None, None)
-        if selector not in namespaces:
-            pairs = selection.pairs.filter(pl.col("passthrough_id").is_in(primary_ids))
-            namespaces[selector] = _build_metric_namespace(
-                unique_primary, pairs, artifact_store, track_membership=unqualified
-            )
-        wide, field_steps = namespaces[selector]
-        step_number = selection.step_number
-        if unqualified:
-            steps = observed_steps.setdefault(criterion.metric, set())
-            steps.update(field_steps.get(criterion.metric, ()))
-            _check_collision(criterion.metric, steps, step_names)
-            step_number = next(iter(steps)) if len(steps) == 1 else None
+        if selector == _ANY:
+            observed = selections[selector].observed_steps.get(criterion.metric, set())
+            _check_collision(criterion.metric, observed, steps)
+        values = [
+            _single_value(criterion.metric, item_id, metrics[selector], steps)
+            for item_id in item_ids
+        ]
         column = f"__criterion_{index}"
-        value = (
-            pl.col(criterion.metric)
-            if criterion.metric in wide.columns
-            else pl.lit(None)
-        )
-        values = wide.select("passthrough_id", value.alias(column))
-        frame = frame.join(
-            values, on="passthrough_id", how="left", maintain_order="left"
-        )
+        columns.append(_value_column(column, criterion.metric, values))
         bound.append(criterion.model_copy(update={"metric": column}))
-        resolved.append(step_number)
-    return frame, bound, resolved
+    return pl.DataFrame(columns), bound
+
+
+def _read_item_metrics(
+    item_ids: list[str],
+    selection: _MetricSelection,
+    fields: set[str],
+    artifact_store: ArtifactStore,
+    steps: _RunSteps,
+) -> _ItemMetrics:
+    """Read the named fields of each item's metrics and record where they were seen."""
+    pairs = selection.pairs.filter(pl.col("passthrough_id").is_in(item_ids))
+    if pairs.is_empty():
+        return {}
+    values = _read_fields(pairs["metric_id"].unique().to_list(), fields, artifact_store)
+    for metric_id, found in values.items():
+        selection.fields.update(found)
+        step = steps.first_steps.get(metric_id)
+        if step is not None:
+            for name, value in found.items():
+                if value is not None:
+                    selection.observed_steps.setdefault(name, set()).add(step)
+    metrics: _ItemMetrics = {}
+    for item_id, metric_id in pairs.iter_rows():
+        metrics.setdefault(item_id, []).append((metric_id, values.get(metric_id, {})))
+    return metrics
+
+
+def _read_fields(
+    metric_ids: list[str], fields: set[str], artifact_store: ArtifactStore
+) -> dict[str, dict[str, Any]]:
+    """Read named fields from each metric's own JSON; NaN counts as missing."""
+    metrics = artifact_store.load_metrics_df(metric_ids).select(
+        "artifact_id", "content"
+    )
+    values = {}
+    for metric_id, content in metrics.iter_rows():
+        decoded = flatten_dict(json.loads(content))
+        values[metric_id] = {
+            name: None if _is_nan(decoded[name]) else decoded[name]
+            for name in fields & decoded.keys()
+        }
+    return values
+
+
+def _is_nan(value: Any) -> bool:
+    return isinstance(value, float) and math.isnan(value)
+
+
+def _single_value(
+    metric_field: str, item_id: str, metrics: _ItemMetrics, steps: _RunSteps
+) -> Any:
+    """Return an item's value for a field, raising when its metrics disagree."""
+    found = [
+        (metric_id, values[metric_field])
+        for metric_id, values in metrics.get(item_id, ())
+        if values.get(metric_field) is not None
+    ]
+    if not found:
+        return None
+    value = found[0][1]
+    if any(other != value for _, other in found):
+        lines = [f"Artifact {item_id} has different values of '{metric_field}':"]
+        for metric_id, other in found:
+            step = steps.first_steps.get(metric_id)
+            source = "" if step is None else f" from {steps.label(step)}"
+            lines.append(f"  - {other!r} in metric {metric_id}{source}")
+        lines.append(
+            "Select one scoring step, or reduce the values to one per artifact."
+        )
+        raise ValueError("\n".join(lines))
+    return value
+
+
+def _value_column(name: str, metric_field: str, values: Sequence[Any]) -> pl.Series:
+    """Build a column typed by all of its values, without coercing between kinds."""
+    kinds = {type(value) for value in values if value is not None}
+    dtype: type[pl.DataType]
+    if not kinds:
+        dtype = pl.Null
+    elif kinds <= {int, float}:
+        dtype = pl.Float64 if float in kinds else pl.Int64
+    elif kinds == {bool}:
+        dtype = pl.Boolean
+    elif kinds == {str}:
+        dtype = pl.String
+    else:
+        found = ", ".join(sorted(kind.__name__ for kind in kinds))
+        msg = f"Field '{metric_field}' has values that cannot be compared: {found}"
+        raise ValueError(msg)
+    return pl.Series(name, values, dtype=dtype)
+
+
+def _missing_field_message(
+    metric_field: str, selection: _MetricSelection, artifact_store: ArtifactStore
+) -> str:
+    """Explain a field that none of the matched metrics has."""
+    source = selection.description
+    if not selection.metric_ids:
+        return f"Cannot read '{metric_field}': there are no metrics in {source}."
+    contents = artifact_store.load_metrics_df(selection.metric_ids)["content"]
+    fields = {name for item in contents for name in flatten_dict(json.loads(item))}
+    if metric_field not in fields:
+        return (
+            f"No metric in {source} has the field '{metric_field}'. "
+            f"Fields: {_shorten(sorted(fields))}."
+        )
+    message = f"No metric in {source} with the field '{metric_field}' belongs to "
+    if selection.uses_ancestors:
+        return message + "an artifact being filtered or to an ancestor of one."
+    return message + (
+        "an artifact being filtered. To use metrics of their ancestors, name the "
+        "scoring step in the criterion or pass its output as the 'metrics' input."
+    )
+
+
+def _shorten(names: Iterable[str], limit: int = 50) -> str:
+    names = list(names)
+    shown = ", ".join(names[:limit]) or "none"
+    return shown if len(names) <= limit else f"{shown} and {len(names) - limit} more"
 
 
 @dataclass(frozen=True)
@@ -640,7 +776,8 @@ def _build_funnel(criteria: list[Criterion], counts: list[int]) -> list[dict[str
 
 def _numeric_values(values: pl.Series) -> pl.Series:
     """Select values usable in numeric summaries without changing comparisons."""
-    return values.drop_nulls().cast(pl.Float64, strict=False).drop_nulls()
+    numeric = values.drop_nulls().cast(pl.Float64, strict=False).drop_nulls()
+    return numeric.filter(numeric.is_finite())
 
 
 def _assemble_diagnostics(

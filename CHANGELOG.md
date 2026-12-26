@@ -20,6 +20,9 @@ User-facing changes are recorded here using
   supervised isolated local child workers (`_isolated_callback_worker`) and
   remote Modal `CallbackWorker` deployments, with depth-1 callback nesting
   enforced.
+- Filter on scores from another run by passing their output as the optional
+  `metrics` input of `Filter`. See
+  [which metrics are used](docs/how-to-guides/writing-curator-operations.md#choose-which-metrics-are-used).
 - Choose where runners store prepared software with `ARTISAN_CACHE_ROOT`. See
   [where prepared software is stored](docs/how-to-guides/execute-environments.md#know-where-prepared-software-is-stored).
 - `prepare` removes prepared environments that nothing has used for 14 days. Run
@@ -70,6 +73,11 @@ User-facing changes are recorded here using
   no longer reinstalls dependencies. Call `prepare` again after upgrading, also for
   Apptainer images. Existing results stay reusable, because software identities are
   unchanged. A provider that builds paths from `target.prefix` must call `native_executable` instead.
+- **Breaking: `Filter` fails instead of guessing.** The step fails when no matched
+  metric has a criterion's field, when a named step does not exist, and when one
+  artifact has different values for a field. These cases used to select nothing or
+  one of the values. See
+  [missing and conflicting values](docs/how-to-guides/writing-curator-operations.md#missing-and-conflicting-values).
 - When several current steps share a name, pipeline wiring, named artifact
   inspection, failure logs and metric requests select the highest step number
   in the run. A pending or failed attempt at that position still takes
@@ -164,6 +172,12 @@ User-facing changes are recorded here using
 
 ### Fixed
 
+- `Filter` selects only on metrics from its own run. A store that held the same
+  artifacts from several runs could select on another run's scores without an error.
+  Step names and numbers now refer to steps of the current run, also when a
+  score was reused from cache.
+- `Filter` reads each metric separately. A decimal after many whole numbers is no
+  longer cut, and NaN counts as a missing value.
 - Runner providers that use `launch_inert_calls` can read the log, tool output, and
   command records of a failed creator unit from its handle's
   `delivery_diagnostics()`. Use `matching_failure_diagnostics` to pass them on in a
