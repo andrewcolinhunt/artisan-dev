@@ -239,6 +239,7 @@ def test_failure_identity_narrows_without_reconstructing_redacted_diagnostics(
     row = {
         "step": 1,
         "operation": "test",
+        "scope": "execution",
         "execution_run_id": "execution",
         "timestamp_start": datetime(2026, 10, 20, tzinfo=UTC),
         "code": "commit_failed",
@@ -246,6 +247,7 @@ def test_failure_identity_narrows_without_reconstructing_redacted_diagnostics(
         "field": "token",
         "log": "failure.log",
         "suggestions": ["Keep [REDACTED]"],
+        "units": None,
         "error": "[REDACTED]",
     }
     diagnosis = module.RunDiagnosis(

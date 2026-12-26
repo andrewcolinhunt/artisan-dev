@@ -24,6 +24,7 @@ from artisan.errors import (
     StoreIntegrityError,
 )
 from artisan.inspection import inspect_evidence
+from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas import (
     ArrayArtifact,
     ArrayAxis,
@@ -34,6 +35,9 @@ from artisan.schemas import (
 )
 from artisan.schemas.enums import CachePolicy, TablePath
 from artisan.schemas.execution.assignment import DeliveryIdentity
+from artisan.schemas.orchestration.step_lifecycle import StepStatus
+from artisan.schemas.orchestration.step_result import StepResult
+from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.storage.io.publication import publish_immutable_bytes
 from artisan.storage.io.retained_store import open_configured_store
 from artisan.storage.io.step_result_plan import StepUnitFailure
@@ -41,6 +45,7 @@ from artisan.utils.hashing import compute_content_digest
 from artisan.utils.log_paths import worker_log_path
 from artisan.visualization.inspect import (
     _build_details,
+    _short_error,
     inspect_arrays,
     inspect_commands,
     inspect_csv,
@@ -101,6 +106,7 @@ def test_public_failures_preserve_whole_partial_reuse_and_global_original_identi
         },
     )
     original = inspect_failures(root, pipeline_run_id="synthetic-pipeline")
+    source_overview = inspect_pipeline(root, pipeline_run_id="synthetic-pipeline")
     current, selected, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=3
     )
@@ -109,9 +115,19 @@ def test_public_failures_preserve_whole_partial_reuse_and_global_original_identi
     current.reuse(hit)
     assert inspect_failures(root, pipeline_run_id="synthetic-pipeline").equals(original)
     assert inspect_failures(root).equals(original)
-    assert original["execution_run_id"].to_list() == [failed.delivery_id]
-    assert original["timestamp_start"].to_list() == [None]
-    assert original["log"].to_list() == [None]
+    execution, unit = original.sort("scope").to_dicts()
+    assert execution["scope"] == "execution"
+    assert execution["execution_run_id"] == failed.delivery_id
+    assert execution["timestamp_start"] is execution["log"] is None
+    assert execution["units"] is None
+    assert unit["scope"] == "unit"
+    assert unit["units"] == "2"
+    assert unit["error"] == "infrastructure without a delivery"
+    assert unit["execution_run_id"] is unit["log"] is None
+    assert unit["timestamp_start"] is not None
+    assert inspect_pipeline(root, pipeline_run_id="synthetic-pipeline")["error"].equals(
+        source_overview["error"]
+    )
 
 
 @pytest.mark.parametrize(
@@ -194,6 +210,7 @@ def test_inspect_pipeline_basic_and_distinct_role_counts(root: Path) -> None:
         "progress",
         "produced",
         "duration",
+        "error",
     ]
     assert result["produced"].to_list() == ["3 csv", "3 metric"]
     assert result["operation"].to_list() == ["data_generator", "metric_calculator"]
@@ -305,10 +322,147 @@ def test_failure_history_excludes_diagnostics_and_current_retry_masks_prior(
     assert rows["log"].to_list() == [None]
 
 
-def test_infrastructure_failure_does_not_invent_execution(root: Path) -> None:
-    commit_inspection_attempt(root, status="failed", failed_delivery=False)
-    assert inspect_pipeline(root)["status"].to_list() == ["failed"]
+def test_failure_without_an_execution_reports_its_units(root: Path) -> None:
+    commit_inspection_attempt(
+        root, status="failed", failed_delivery=False, error="worker exited"
+    )
+    row = inspect_failures(root).row(0, named=True)
+    assert inspect_failures(root).height == 1
+    assert row["scope"] == "unit"
+    assert row["units"] == "0"
+    assert row["error"] == "worker exited"
+    assert row["execution_run_id"] is row["log"] is row["code"] is None
+
+
+def test_step_failure_before_its_units_reports_the_step(root: Path) -> None:
+    tracker = RetainedStepTracker(inspection_store(root), "run")
+    record = StepStartRecord(
+        step_run_id="a" * 32,
+        step_number=3,
+        step_name="prepare",
+        operation_class="synthetic.Prepare",
+        params_json="{}",
+        input_refs_json="{}",
+        compute_backend="local",
+        compute_options_json="{}",
+        output_roles_json="[]",
+        output_types_json="{}",
+    )
+    tracker.create_attempt(record)
+    tracker.transition(record.step_run_id, StepStatus.PENDING, StepStatus.RUNNING)
+    tracker.transition(
+        record.step_run_id,
+        StepStatus.RUNNING,
+        StepStatus.FAILED,
+        result=StepResult(
+            step_run_id=record.step_run_id,
+            step_number=3,
+            step_name="prepare",
+            status=StepStatus.FAILED,
+            error="Invalid raw inputs: missing.csv",
+        ),
+    )
+    row = inspect_failures(root, pipeline_run_id="run").row(0, named=True)
+    assert (row["step"], row["operation"], row["scope"]) == (3, "prepare", "step")
+    assert row["error"] == "Invalid raw inputs: missing.csv"
+    assert row["units"] is row["execution_run_id"] is row["log"] is None
+    assert row["timestamp_start"] is not None
+
+
+@pytest.mark.parametrize(
+    ("infrastructure_error", "step_errors"),
+    [("worker exited", []), ("cleanup failed", ["cleanup failed"])],
+)
+def test_units_sharing_an_error_share_a_row_and_no_failure_repeats(
+    root: Path, tmp_path: Path, infrastructure_error: str, step_errors: list[str]
+) -> None:
+    committer = inspection_store(root)
+    results, admission, _ = prepare_scientific(
+        committer, retained_case(tmp_path, kind="alias"), count=6
+    )
+    failed = DeliveryIdentity.new(admission.assignments[3].attempt)
+    results.publish_step_result(
+        admission.step_run_id,
+        failures={
+            **{index: StepUnitFailure(error="worker exited") for index in (0, 1, 2, 5)},
+            3: StepUnitFailure(error="bad value", failed_delivery=failed),
+            4: StepUnitFailure(error="not dispatched"),
+        },
+        infrastructure_error=infrastructure_error,
+    )
+    rows = inspect_failures(root, pipeline_run_id="synthetic-pipeline").to_dicts()
+    assert [(r["units"], r["error"]) for r in rows if r["scope"] == "unit"] == [
+        ("0-2, 5", "worker exited"),
+        ("4", "not dispatched"),
+    ]
+    assert [r["execution_run_id"] for r in rows if r["scope"] == "execution"] == [
+        failed.delivery_id
+    ]
+    assert [r["error"] for r in rows if r["scope"] == "step"] == step_errors
+
+
+def test_reason_stored_only_in_the_result_reports_the_step(
+    root: Path, tmp_path: Path
+) -> None:
+    results, admission, receipts = prepare_scientific(
+        inspection_store(root), retained_case(tmp_path, kind="alias")
+    )
+    results.committer.accept(receipts[0])
+    results.publish_step_result(
+        admission.step_run_id, infrastructure_error="cleanup unconfirmed"
+    )
+    rows = inspect_failures(root).to_dicts()
+    assert [(row["scope"], row["error"]) for row in rows] == [
+        ("step", "cleanup unconfirmed")
+    ]
+
+
+def test_successful_retry_masks_unit_and_step_failures_except_in_history(
+    root: Path,
+) -> None:
+    commit_inspection_attempt(
+        root, status="failed", failed_delivery=False, error="worker exited"
+    )
+    assert inspect_failures(root, pipeline_run_id="source-run").height == 1
+    commit_inspection_attempt(root)
+    assert inspect_failures(root, pipeline_run_id="source-run").is_empty()
+    assert inspect_pipeline(root)["error"].to_list() == [None]
+    assert inspect_failures(root)["error"].to_list() == ["worker exited"]
+
+
+@pytest.mark.parametrize("status", ["succeeded", "pending", "running", "skipped"])
+def test_steps_that_did_not_fail_have_no_failure(root: Path, status: str) -> None:
+    commit_inspection_attempt(root, status=status)
     assert inspect_failures(root).is_empty()
+    assert inspect_pipeline(root)["error"].to_list() == [None]
+
+
+def test_inspect_pipeline_error_is_one_short_line(root: Path) -> None:
+    traceback = (
+        "Call <root> [execute]: Traceback (most recent call last):\n"
+        '  File "/site-packages/tool.py", line 12, in execute\n'
+        "    raise ValueError(msg)\n"
+        "    ^^^^^^^^^^^^^^^^^^^^^\n"
+        "ValueError: bad value\nsecond line"
+    )
+    commit_inspection_attempt(
+        root, status="failed", error=traceback, failed_delivery=False
+    )
+    commit_inspection_attempt(
+        root, number=1, status="failed", error="x" * 5_000, failed_delivery=False
+    )
+    traced, long = inspect_pipeline(root)["error"].to_list()
+    assert traced == "Call <root> [execute]: ValueError: bad value second line"
+    assert long == "x" * 197 + "..."
+    assert inspect_failures(root).sort("step")["error"].to_list() == [
+        traceback,
+        "x" * 5_000,
+    ]
+
+
+def test_inspect_pipeline_error_states_a_shared_unit_error_once() -> None:
+    assert _short_error("; ".join(["worker exited"] * 10_000)) == "worker exited"
+    assert _short_error(None) is None
 
 
 def test_inspect_failures_pipeline_run_id_filter(root: Path) -> None:

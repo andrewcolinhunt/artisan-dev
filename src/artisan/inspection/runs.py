@@ -100,7 +100,7 @@ def diagnosis_payload(
     header = {
         "pipeline_run_id": pipeline_run_id,
         "last_status": diagnosis["last_status"],
-        "failed_execution_count": len(failures),
+        "failed_execution_count": sum(row["scope"] == "execution" for row in failures),
         "affected_step_count": len({row["step"] for row in failures}),
         "similar_run_count": len(diagnosis["similar_runs"]),
         "matching_failed_run_count": diagnosis["matching_failed_run_count"],
@@ -118,7 +118,7 @@ def diagnosis_payload(
                 **header,
                 "suggested_actions": diagnosis["suggested_actions"],
                 "detail_views": ["failures", "similar_runs", "upstream_edges"],
-                "evidence_note": "Failed-execution rows do not cover every failed step. Status and empty evidence do not prove workload termination or safe retry.",
+                "evidence_note": "failed_execution_count covers executions only; view='failures' also returns unit and step failures, which have no execution ID. Status and empty evidence do not prove workload termination or safe retry.",
             },
             budget=budget,
         )

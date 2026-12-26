@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from datetime import datetime
+from typing import Any, Literal
 
 import polars as pl
 from pydantic import ValidationError
@@ -20,8 +21,12 @@ from artisan.orchestration.engine.retained_execution_query import (
     ExecutionMembership,
     _execution_membership,
 )
+from artisan.orchestration.engine.retained_run_status import _started_at_by_attempt
+from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.command_record import CommandRecording
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
+from artisan.schemas.orchestration.step_lifecycle import StepStatus
+from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.core.execution_source import (
     CuratorExecutionSource,
     ExecutionSource,
@@ -33,27 +38,37 @@ from artisan.storage.core.step_history import (
     read_step_history,
     select_current_steps,
 )
+from artisan.storage.io.curator_control import CandidatePlan
+from artisan.storage.io.curator_plan import CuratorCommitPlan
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_read import RetainedReadSnapshot
+from artisan.storage.io.step_result_plan import (
+    CurrentStepUnits,
+    StepResultPlan,
+    WholeStepReuse,
+)
 from artisan.utils.log_paths import failure_log_relative_path
 from artisan.utils.path import uri_join, uri_parent
 from artisan.visualization._read import select_step_attempt
 from artisan.visualization.inspect import _FAILURES_SCHEMA
 
+MAX_UNIT_RANGES = 20
+
 
 def retained_failures(
     committer: RetainedCommitter, *, pipeline_run_id: str | None = None
 ) -> pl.DataFrame:
-    """Preserve selected outer failures even when optional observations are absent.
+    """Preserve every selected failure even when optional observations are absent.
 
     Current step and ordered unit membership come from the completed selection.
     Source delivery identities survive reuse. Missing execution timestamps/logs
-    remain null, and infrastructure-only step failures acquire no execution row.
+    remain null, and failures without an execution acquire no execution ID.
     """
     if pipeline_run_id is not None and not pipeline_run_id.strip():
         msg = "Failure inspection needs an explicit nonempty run identity or None"
         raise ValueError(msg)
     with committer._read_snapshot() as snapshot:
-        _, attempts = read_step_history(snapshot)
+        lifecycle, attempts = read_step_history(snapshot)
         states = (
             select_current_steps(attempts, pipeline_run_id)
             if pipeline_run_id is not None
@@ -61,8 +76,9 @@ def retained_failures(
                 state for state in attempts if state.replay_of_execution_run_id is None
             ]
         )
-        members = _execution_membership(snapshot, states)
-    return _failure_rows(committer, members, original_origins=pipeline_run_id is None)
+        return _failure_rows(
+            snapshot, lifecycle, states, original_origins=pipeline_run_id is None
+        )
 
 
 def retained_step_failures(
@@ -76,7 +92,7 @@ def retained_step_failures(
 ) -> pl.DataFrame:
     """Read failure-log membership for one selected step attempt."""
     with committer._read_snapshot() as snapshot:
-        _, attempts = read_step_history(snapshot)
+        lifecycle, attempts = read_step_history(snapshot)
         state = select_step_attempt(
             attempts,
             pipeline_run_id=pipeline_run_id,
@@ -89,8 +105,7 @@ def retained_step_failures(
             out_attempt["step_name"] = state.step_name
             out_attempt["step_number"] = state.step_number
             out_attempt["step_run_id"] = state.step_run_id
-        members = _execution_membership(snapshot, [state]) if state is not None else ()
-        return _failure_rows(committer, members)
+        return _failure_rows(snapshot, lifecycle, [state] if state is not None else [])
 
 
 def retained_delivery_diagnostics(
@@ -112,11 +127,145 @@ def retained_delivery_diagnostics(
 
 
 def _failure_rows(
-    committer: RetainedCommitter,
-    members: tuple[ExecutionMembership, ...],
+    snapshot: RetainedReadSnapshot,
+    lifecycle: pl.DataFrame,
+    states: list[StepState],
     *,
     original_origins: bool = False,
 ) -> pl.DataFrame:
+    """Report each failure of the selected attempts once, at its narrowest scope."""
+    rows = _execution_failures(
+        snapshot.committer,
+        _execution_membership(snapshot, states),
+        original_origins=original_origins,
+    )
+    started_at = _started_at_by_attempt(lifecycle)
+    for state in states:
+        rows.extend(
+            _failures_without_execution(
+                snapshot, state, started_at, original_origins=original_origins
+            )
+        )
+    return pl.DataFrame(
+        [row.model_dump() for row in rows], schema=_FAILURES_SCHEMA
+    ).sort("timestamp_start", "execution_run_id", "step", maintain_order=True)
+
+
+def _failures_without_execution(
+    snapshot: RetainedReadSnapshot,
+    state: StepState,
+    started_at: Mapping[str, datetime],
+    *,
+    original_origins: bool,
+) -> list[FailureRow]:
+    """Report one attempt's failed units without an execution, then the step itself."""
+    if state.status not in {
+        StepStatus.PARTIAL,
+        StepStatus.FAILED,
+        StepStatus.CANCELLED,
+    }:
+        return []
+    step_run_id, operation = state.step_run_id, state.step_name
+    units_by_error: dict[str, list[int]] = {}
+    step_error = state.error
+    plan = _completed_step_plan(snapshot, step_run_id)
+    if isinstance(plan, StepResultPlan) and isinstance(plan.selection, WholeStepReuse):
+        if original_origins:
+            return []
+        step_run_id = plan.selection.source_step_run_id
+        plan = _completed_step_plan(snapshot, step_run_id)
+    if isinstance(plan, StepResultPlan):
+        operation = plan.admission.recipe.definition.name
+        units_by_error, step_error = _unit_and_step_errors(plan)
+    elif isinstance(plan, CuratorCommitPlan):
+        operation = plan.effects.operation_name
+        if plan.table(TablePath.EXECUTIONS.value) is not None:
+            step_error = None
+
+    failures: list[tuple[Literal["unit", "step"], str | None, str]] = [
+        ("unit", _unit_ranges(indexes), error)
+        for error, indexes in units_by_error.items()
+    ]
+    if step_error:
+        failures.append(("step", None, step_error))
+    return [
+        FailureRow(
+            step=state.step_number,
+            operation=operation,
+            scope=scope,
+            execution_run_id=None,
+            timestamp_start=started_at[step_run_id],
+            code=None,
+            recovery_hint=None,
+            field=None,
+            suggestions=None,
+            units=units,
+            error=error,
+            log=None,
+        )
+        for scope, units, error in failures
+    ]
+
+
+def _unit_and_step_errors(
+    plan: StepResultPlan,
+) -> tuple[dict[str, list[int]], str | None]:
+    """Group failed units without an execution by error, and find the step's own.
+
+    The step has its own error only when no failed unit already states it.
+    """
+    assert isinstance(plan.selection, CurrentStepUnits)
+    failed = [
+        (index, unit)
+        for index, unit in enumerate(plan.selection.units)
+        if unit.error is not None
+    ]
+    units_by_error: dict[str, list[int]] = {}
+    for index, unit in failed:
+        if unit.failed_delivery is None:
+            units_by_error.setdefault(unit.error, []).append(index)
+    if not failed:
+        return {}, plan.result.error
+    step_error = plan.selection.infrastructure_error
+    if any(unit.error == step_error for _, unit in failed):
+        step_error = None
+    return units_by_error, step_error
+
+
+def _completed_step_plan(
+    snapshot: RetainedReadSnapshot, step_run_id: str
+) -> CandidatePlan | None:
+    """Return the attempt's published result, or None when it failed without one."""
+    owner = f"step_result:{step_run_id}"
+    completed = snapshot.controls.filter(
+        (pl.col("logical_commit_id") == owner) & (pl.col("state") == "complete")
+    )
+    return None if completed.is_empty() else snapshot.completed_control_plan(owner)
+
+
+def _unit_ranges(indexes: list[int]) -> str:
+    """List ascending unit indexes in bounded form, such as ``0-3, 7``."""
+    ranges: list[tuple[int, int]] = []
+    for index in indexes:
+        if ranges and index == ranges[-1][1] + 1:
+            ranges[-1] = (ranges[-1][0], index)
+        else:
+            ranges.append((index, index))
+    shown = ", ".join(
+        str(first) if first == last else f"{first}-{last}"
+        for first, last in ranges[:MAX_UNIT_RANGES]
+    )
+    if len(ranges) > MAX_UNIT_RANGES:
+        shown += f", ... ({len(indexes)} units)"
+    return shown
+
+
+def _execution_failures(
+    committer: RetainedCommitter,
+    members: tuple[ExecutionMembership, ...],
+    *,
+    original_origins: bool,
+) -> list[FailureRow]:
     """Project already selected failures without reopening their source authority."""
     rows: list[FailureRow] = []
     origins: dict[str, int] = {}
@@ -145,6 +294,7 @@ def _failure_rows(
                 FailureRow(
                     step=member.state.step_number,
                     operation=source.admission.recipe.definition.name,
+                    scope="execution",
                     execution_run_id=source.unit.failed_delivery.delivery_id,
                     timestamp_start=diagnostic.timestamp_start
                     if diagnostic is not None
@@ -153,6 +303,7 @@ def _failure_rows(
                     recovery_hint=envelope.recovery_hint if envelope else None,
                     field=envelope.field if envelope else None,
                     suggestions=envelope.suggestions if envelope else None,
+                    units=None,
                     error=source.unit.error,
                     log=log,
                 )
@@ -178,9 +329,7 @@ def _failure_rows(
                 for row in rows
             }.values()
         )
-    return pl.DataFrame(
-        [row.model_dump() for row in rows], schema=_FAILURES_SCHEMA
-    ).sort("timestamp_start", "execution_run_id", "step")
+    return rows
 
 
 def retained_commands(
@@ -291,12 +440,14 @@ def _curator_failure(
             {
                 "step": member.state.step_number,
                 "operation": row["operation_name"],
+                "scope": "execution",
                 "execution_run_id": row["execution_run_id"],
                 "timestamp_start": row["timestamp_start"],
                 "code": envelope.code if envelope else None,
                 "recovery_hint": envelope.recovery_hint if envelope else None,
                 "field": envelope.field if envelope else None,
                 "suggestions": envelope.suggestions if envelope else None,
+                "units": None,
                 "error": row["error"],
                 "log": None,
             }

@@ -95,11 +95,13 @@ def test_failure_timestamp_and_log_are_required_but_nullable() -> None:
     row = {
         "step": 1,
         "operation": "synthetic",
+        "scope": "execution",
         "execution_run_id": "source",
         "timestamp_start": None,
         "code": None,
         "recovery_hint": None,
         "field": None,
+        "units": None,
         "log": None,
     }
     assert FailureIdentity.model_validate(row).log is None

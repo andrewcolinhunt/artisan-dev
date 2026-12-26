@@ -272,6 +272,7 @@ def test_layer_a_running_multi_unit_progress_and_surfaces(
         "progress",
         "produced",
         "duration",
+        "error",
     ]
     row = df.row(0, named=True)
     assert row["status"] == "running"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from fixtures.retained_inspection import commit_inspection_attempt
 from fixtures.store_format import publish_test_store
 from fsspec.implementations.local import LocalFileSystem
 
@@ -59,7 +60,41 @@ class TestDiagnoseRun:
         )
         assert [s["operation"] for s in failures["items"]] == ["observed_dynamic"]
         assert failures["items"][0]["code"] == "op_execute_failed"
+        assert failures["items"][0]["scope"] == "execution"
         assert diag["suggested_actions"]
+
+    def test_reports_units_that_have_no_execution(
+        self, make_app, invoke, tmp_path
+    ) -> None:
+        root = tmp_path / "delta"
+        commit_inspection_attempt(
+            root,
+            run_id="crashed",
+            status="failed",
+            failed_delivery=False,
+            error="worker exited",
+        )
+        app = make_app(delta_root=root)
+
+        def diagnose(**arguments: str) -> dict:
+            return invoke(
+                app, "artisan_diagnose_run", {"pipeline_run_id": "crashed", **arguments}
+            )
+
+        summary = diagnose()
+        assert summary["failed_execution_count"] == 0
+        assert summary["affected_step_count"] == 1
+        assert summary["suggested_actions"]
+        (full,) = diagnose(view="failures")["items"]
+        assert (full["scope"], full["units"], full["error"]) == (
+            "unit",
+            "0",
+            "worker exited",
+        )
+        assert full["execution_run_id"] is None
+        (identity,) = diagnose(view="failures", detail="identity")["items"]
+        assert (identity["scope"], identity["units"]) == ("unit", "0")
+        assert diagnose(view="upstream_edges")["items"] == []
 
 
 class TestRunResources:

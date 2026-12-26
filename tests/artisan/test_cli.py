@@ -11,6 +11,7 @@ from typing import Any, ClassVar
 from unittest.mock import MagicMock
 
 import pytest
+from fixtures.retained_inspection import commit_inspection_attempt
 from fsspec.implementations.local import LocalFileSystem
 from pydantic import BaseModel, Field
 
@@ -434,6 +435,22 @@ class TestFailures:
 
         assert rc == 0
         assert json.loads(capsys.readouterr().out) == {"items": []}
+
+    def test_failure_without_an_execution_keeps_its_reason(self, tmp_path, capsys):
+        error = "Packed local worker exited before completing its units"
+        commit_inspection_attempt(
+            tmp_path, status="failed", failed_delivery=False, error=error
+        )
+        arguments = ["failures", "--delta-root", str(tmp_path)]
+
+        assert main([*arguments, "--json"]) == 0
+        (item,) = json.loads(capsys.readouterr().out)["items"]
+        assert (item["scope"], item["units"], item["error"]) == ("unit", "0", error)
+        assert item["execution_run_id"] is None
+
+        assert main(arguments) == 0
+        table = capsys.readouterr().out
+        assert all(name in table for name in ("scope", "units", "error", "Packed"))
 
 
 class TestProvenance:
