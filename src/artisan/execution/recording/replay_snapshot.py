@@ -18,8 +18,8 @@ from artisan.schemas.execution.replay import (
     ReplaySnapshot,
 )
 from artisan.utils.configuration_secrets import (
-    credential_name,
     credential_url,
+    guessed_credential,
 )
 from artisan.utils.json import child_pointer, set_pointer
 
@@ -98,7 +98,7 @@ def _configuration(
         if (
             path
             and raw is not None
-            and (secret or credential_name(key) or credential_url(raw))
+            and (secret or guessed_credential(key, raw) or credential_url(raw))
         ):
             slots.append(ReplayReplacement(pointer=path))
             values[path] = raw.decode() if isinstance(raw, bytes) else raw

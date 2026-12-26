@@ -40,8 +40,9 @@ from artisan.utils.command_supervisor import (
     strip_internal_attachment,
 )
 from artisan.utils.configuration_secrets import (
-    credential_name,
     credential_url,
+    guessed_credential,
+    possible_credential,
     safe_uri_display,
     sensitive_environment,
 )
@@ -83,7 +84,7 @@ class CommandRecorder:
         self._environment: dict[str, str] = {}
         self.add_sensitive_data(attachment_sensitive_values())
         self.add_environment(
-            {k: v for k, v in os.environ.items() if credential_name(k)}
+            {k: v for k, v in os.environ.items() if guessed_credential(k, v)}
         )
         self.add_operation(operation)
 
@@ -98,6 +99,17 @@ class CommandRecorder:
                     name: value
                     for name, value in strip_internal_attachment(values).items()
                     if value
+                }
+            )
+
+    def environment_names(self, value: Any) -> list[str]:
+        """Name the registered variables whose values occur in a diagnostic."""
+        with self._lock:
+            return sorted(
+                {
+                    self.sanitize(name)
+                    for name, known in self._environment.items()
+                    if _contains_value(value, known)
                 }
             )
 
@@ -271,7 +283,7 @@ class CommandRecorder:
                 if isinstance(item, dict):
                     return {
                         self.sanitize(key): "<redacted>"
-                        if credential_name(key)
+                        if guessed_credential(key, val)
                         else redact_json(val)
                         for key, val in item.items()
                     }
@@ -341,6 +353,11 @@ class CommandRecorder:
         )
 
     def _learn_json(self, item: Any, *, credential: bool = False) -> None:
+        """Register typed secrets, credential URLs and guessed credentials.
+
+        ``credential`` marks a subtree under a credential name. Its ordinary short
+        text, flags and numbers are still left out.
+        """
         if isinstance(item, (SecretStr, SecretBytes)):
             raw = item.get_secret_value()
             self.add_sensitive_data(
@@ -354,7 +371,7 @@ class CommandRecorder:
         elif isinstance(item, dict):
             for name, value in item.items():
                 self._learn_json(
-                    value, credential=credential or credential_name(str(name))
+                    value, credential=credential or guessed_credential(str(name), value)
                 )
         elif isinstance(item, (list, tuple)):
             for value in item:
@@ -364,7 +381,10 @@ class CommandRecorder:
                 serialized = json.loads(to_json(item))
             except PydanticSerializationError:
                 return
-            self.add_sensitive_data(serialized)
+            if isinstance(serialized, (dict, list)):
+                self._learn_json(serialized, credential=True)
+            elif possible_credential(serialized) or credential_url(serialized):
+                self.add_sensitive_data(serialized)
 
     def prepare(
         self,
@@ -450,13 +470,7 @@ class CommandRecorder:
                 returncode=None,
                 launch_seconds=None,
                 redacted_fields=paths,
-                required_environment=sorted(
-                    {
-                        self.sanitize(k)
-                        for k, v in self._environment.items()
-                        if _contains_value(raw, v)
-                    }
-                ),
+                required_environment=self.environment_names(raw),
             )
             record = CommandRecord.model_validate(clean)
 

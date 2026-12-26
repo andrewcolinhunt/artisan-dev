@@ -97,12 +97,15 @@ class ObservedWorker:
     @property
     def sensitive_values(self) -> tuple[str, ...]:
         """Keep observed credential values out of command and worker diagnostics."""
-        from artisan.utils.configuration_secrets import credential_name, credential_url
+        from artisan.utils.configuration_secrets import (
+            credential_url,
+            guessed_credential,
+        )
 
         return tuple(
             value
             for name, value in self.environment.items()
-            if value and (credential_name(name) or credential_url(value))
+            if guessed_credential(name, value) or credential_url(value)
         )
 
 

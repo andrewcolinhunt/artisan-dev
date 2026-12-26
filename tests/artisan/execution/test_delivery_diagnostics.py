@@ -41,6 +41,7 @@ from artisan.schemas.execution.assignment import (
     SuccessfulDelivery,
 )
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
+from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.operation_config.tool_spec import ToolSpec
 from artisan.schemas.specs.input_models import PostprocessInput, PreprocessInput
 from artisan.storage.io.retained_seal import (
@@ -299,6 +300,18 @@ def test_delivery_failure_preserves_phase_redacts_secrets_and_never_seals(
     assert diagnostic.delivery.delivery_id in text
     assert f"Phase: {phase}" in text
     assert not (tmp_path / "staging").exists()
+
+
+def test_storage_options_hide_long_text_whatever_the_provider_calls_it() -> None:
+    recorder = recording.DeliveryRecorder(
+        sensitive_values=(),
+        storage=StorageConfig(
+            options={"account_key": "synthetic-key", "anon": True, "retries": 1},
+            delta_options={"region": "us-1", "session": "synthetic-session"},
+        ),
+    )
+    message = "synthetic-key synthetic-session True 1 us-1"
+    assert recorder.redactor.sanitize(message) == "<redacted> <redacted> True 1 us-1"
 
 
 @pytest.mark.parametrize("nested", [False, True])
