@@ -200,3 +200,78 @@ with create(LocalRunner()) as pipeline:
     assert not [path for path in files if SECRET.encode() in path.read_bytes()]
     assert "of configured call `generator`" in error
     assert SECRET not in error
+
+
+def test_scheduler_variables_leave_worker_errors_readable(
+    tmp_path: Path, _run_application: Callable[..., str]
+) -> None:
+    program = """
+with create(SchedulerRunner()) as pipeline:
+    print(pipeline.run(RaisesInCreator).error)
+    print(pipeline.run(ExitsInCurator).error)
+"""
+    errors = _run_application(_CREATE_PIPELINE + program, tmp_path)
+    assert f"RuntimeError: {_TEXT}\n" in errors
+    assert f"Prepared local worker failed (1): {_TEXT}\n" in errors
+
+
+def test_scheduler_variables_leave_isolated_callback_errors_readable(
+    tmp_path: Path, _run_application: Callable[..., str]
+) -> None:
+    program = """
+from artisan.composites.base.compiler import compile_definition
+from artisan.execution.callback_client import CallbackExecutionError
+from artisan.execution.callback_router import (
+    CallbackRouter,
+    IsolatedLocalCallbackDispatcher,
+)
+from artisan.execution.environments.called_operations import seal_callee_payload
+from artisan.execution.environments.observed_worker import observe_current_worker
+from artisan.execution.local_assignment import PreparedLocalBindings
+from artisan.schemas.execution.called_operations import IsolatedLocalCalledOperation
+from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
+from artisan.utils.command_supervisor import managed_invocation
+
+worker = observe_current_worker(TRANSPORT_PACKAGES)
+(captured,) = compile_definition(
+    ConfiguredGenerator,
+    called_operations={"generator": CalledOperation(RaisesInCallback)},
+).called_operations
+bindings = PreparedLocalBindings(
+    worker=worker,
+    tools=(),
+    pixi=Path("/bin/true"),
+    system_env=Path("/usr/bin/env"),
+    launcher=None,
+    cache_root=root / "cache",
+)
+callee = IsolatedLocalCalledOperation(
+    contract=captured.contract,
+    callee_software_digest=bindings.software_digest,
+    callee_payload=seal_callee_payload(
+        captured, bindings, compatibility=worker.compatibility
+    ),
+)
+router = CallbackRouter(
+    prepared={"generator": callee},
+    in_process_targets={},
+    worker_target=worker,
+    pixi=bindings.pixi,
+    system_env=bindings.system_env,
+    runtime_env=SCHEDULER_ENV,
+    public_runtime_env=PUBLIC_ENV,
+    working_root=root / "work",
+    isolated_dispatcher=IsolatedLocalCallbackDispatcher(
+        callees={"generator": callee},
+        worker_profile=bindings.worker_profile,
+        runtime_env=SCHEDULER_ENV,
+    ),
+)
+with managed_invocation():
+    try:
+        router.invoke_live("generator")
+    except CallbackExecutionError as error:
+        print(error.message)
+"""
+    error = _run_application(_CREATE_PIPELINE + program, tmp_path)
+    assert f"{_TEXT} ('SLURM_PROCID', 'SLURM_NTASKS')\n" in error
