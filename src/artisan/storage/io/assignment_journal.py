@@ -341,7 +341,7 @@ class AssignmentJournal:
                     if journal_state is not None:
                         _require_delivery_unclaimed(journal_state, receipt)
                     else:
-                        _require_unique_deliveries(snapshot, (receipt,))
+                        _require_unique_delivery(snapshot, receipt)
                     if state.winner is None:
                         event = _claim_decision(state, receipt)
                         state = _apply_decision(state, event)
