@@ -15,8 +15,8 @@ import pytest
 from fixtures.failure_ops import FailExecute
 from fixtures.history_ops import GenerateBeside, TaggedPassthrough, WaitForFile
 
-from artisan.composites.examples import GenerateAndScore
 from artisan.cli import main
+from artisan.composites.examples import GenerateAndScore
 from artisan.errors import ArtisanError
 from artisan.execution import CalledOperation
 from artisan.inspection import inspect_evidence
@@ -58,9 +58,7 @@ def campaign(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     runs: dict[str, str] = {}
     with create_native_pipeline(name="alpha", **env) as alpha:
         runs["alpha"] = alpha.config.pipeline_run_id
-        gen = alpha.run(
-            DataGenerator, params={"count": 2, "seed": 1}, name="generate"
-        )
+        gen = alpha.run(DataGenerator, params={"count": 2, "seed": 1}, name="generate")
         alpha.run(
             MetricCalculator,
             inputs={"dataset": gen.output("datasets")},
@@ -161,8 +159,9 @@ def test_read_history_reports_every_output_of_the_campaign(
     alpha, beta = campaign["runs"]["alpha"], campaign["runs"]["beta"]
 
     counts = Counter(
-        history.select("run_name", "step_name", "role", "produced", "reused_from")
-        .iter_rows()
+        history.select(
+            "run_name", "step_name", "role", "produced", "reused_from"
+        ).iter_rows()
     )
 
     assert counts == {

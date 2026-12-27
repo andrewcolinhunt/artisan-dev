@@ -31,7 +31,9 @@ from artisan_mcp._common import READ_ONLY
 def register(mcp: FastMCP) -> None:
     """Register individual read-only tools using the core request definitions."""
 
-    @mcp.tool(annotations=READ_ONLY, output_schema=output_schema(PageResponse[ListedRun]))
+    @mcp.tool(
+        annotations=READ_ONLY, output_schema=output_schema(PageResponse[ListedRun])
+    )
     def artisan_list_runs(
         ctx: Context, limit: PageLimit = 20, cursor: str | None = None
     ) -> ToolResult:

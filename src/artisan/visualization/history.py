@@ -123,7 +123,9 @@ def read_history(
         if params:
             steps = _steps_with_params(steps, params)
         run_of = {state.step_run_id: state.pipeline_run_id for state in attempts}
-        rows = [row for state in steps for row in _step_rows(read, state, names, run_of)]
+        rows = [
+            row for state in steps for row in _step_rows(read, state, names, run_of)
+        ]
     frame = pl.DataFrame(rows, schema=_SCHEMA)
     if artifact_type is not None:
         frame = frame.filter(pl.col("artifact_type") == artifact_type)

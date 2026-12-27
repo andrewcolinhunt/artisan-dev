@@ -7,6 +7,16 @@ User-facing changes are recorded here using
 
 ### Added
 
+- Ask which run and settings produced a result. `read_history` in
+  `artisan.visualization` lists the accepted outputs of every run in a store,
+  with the `query_history` inspection and the `artisan_query_history` MCP tool
+  returning the same rows. See
+  [finding the settings behind a result](docs/how-to-guides/inspecting-provenance.md#find-the-settings-behind-a-result).
+- Run `project_lineage` from the command line with
+  `artisan inspect run project_lineage`.
+- `list_runs` returns each run's `run_name`.
+- MCP output schemas no longer carry generated titles, which makes the tool
+  definitions smaller.
 - Call a creator or composite in the current process with `run_operation`.
   Use `Executor` for a scoped scratch directory across calls. See
   [direct operation calls](docs/how-to-guides/writing-creator-operations.md#call-operation-directly).
