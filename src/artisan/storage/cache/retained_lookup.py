@@ -75,7 +75,7 @@ def lookup_units(
             candidate = snapshot.selected_control_plan(owner)
             assert isinstance(candidate, RetainedCommitPlan)
             key = candidate.receipt.delivery.attempt.match_key
-            if key not in wanted or key in sources:
+            if key not in wanted or key in sources or candidate.read_beyond_inputs:
                 continue
             snapshot.check_cancelled()
             with reader._capture_inputs(candidate.receipt, snapshot):

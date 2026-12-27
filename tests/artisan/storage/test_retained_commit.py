@@ -203,6 +203,7 @@ def test_retained_commit_rejects_redelivery_and_preserves_independent_units(
             delivery=DeliveryIdentity.new(receipt.delivery.attempt),
             computation_complete=True,
             cleanup_complete=True,
+            read_beyond_inputs=False,
         ),
         case.projection,
         case.artifacts,

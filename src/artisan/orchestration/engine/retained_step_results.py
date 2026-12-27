@@ -34,6 +34,7 @@ from artisan.storage.cache.retained_step_lookup import (
     canonical_step_source,
     eligible_step_status,
     lookup_completed_step,
+    read_beyond_inputs,
     reused_step_result,
     verify_step_inputs,
     verify_step_reuse_source,
@@ -297,6 +298,11 @@ class RetainedStepResults:
                 raise StoreIntegrityError(msg)
             self._verify_completed_source(source)
             with self.committer._read_snapshot() as read:
+                if read_beyond_inputs(source, read):
+                    msg = (
+                        "A step that depends on the rest of the store cannot be reused"
+                    )
+                    raise StoreIntegrityError(msg)
                 verify_step_inputs(
                     admission.assignments,
                     source.decision_admissions,

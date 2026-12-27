@@ -799,6 +799,7 @@ def test_step_records_retry_attempt_without_changing_initial_finite_work(
             delivery=DeliveryIdentity.new(retry),
             computation_complete=True,
             cleanup_complete=True,
+            read_beyond_inputs=False,
         ),
         case.projection,
         case.artifacts,

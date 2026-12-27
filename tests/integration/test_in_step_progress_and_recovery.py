@@ -543,6 +543,7 @@ def test_abandon_all_four_blocking_cases_unblock_resume_and_publication(
             delivery=DeliveryIdentity.new(new_refs[2].attempt),
             computation_complete=True,
             cleanup_complete=True,
+            read_beyond_inputs=False,
         ),
         orig_proj_2,
         non_boundary_2,

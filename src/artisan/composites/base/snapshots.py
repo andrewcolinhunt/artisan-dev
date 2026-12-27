@@ -10,7 +10,6 @@ from pydantic import BaseModel, JsonValue, SecretStr
 
 from artisan.composites.base.composite_definition import CompositeDefinition
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.base.store_access import store_access
 from artisan.schemas.composites.plan import (
     DefinitionContract,
     DefinitionIdentity,
@@ -48,7 +47,7 @@ def definition_snapshot(instance: Instance) -> DefinitionContract:
         outputs=output_contracts(definition),
         policy=invocation_policy(instance),
         execution=execution_contract(instance),
-        cacheable=(definition.cacheable and store_access(definition) != "view"),
+        cacheable=definition.cacheable,
         runtime_defined_inputs=(
             isinstance(instance, OperationDefinition)
             and instance.runtime_defined_inputs

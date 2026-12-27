@@ -46,6 +46,7 @@ def admit_read_case(
     recipe: ExecutionRecipe | None = None,
     software_digest: str = "c" * 64,
     replay_of: str | None = None,
+    read_beyond_inputs: bool = False,
 ) -> tuple[AdmissionReference, SealedDelivery]:
     recipe = recipe or case.recipe
     attempt = AssignmentAttempt(
@@ -76,6 +77,7 @@ def admit_read_case(
             delivery=DeliveryIdentity.new(attempt),
             computation_complete=True,
             cleanup_complete=True,
+            read_beyond_inputs=read_beyond_inputs,
         ),
         case.projection,
         case.artifacts,

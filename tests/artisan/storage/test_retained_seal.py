@@ -277,6 +277,7 @@ def test_capture_checks_required_references_against_original_relations(
         delivery=DeliveryIdentity.new(attempt),
         computation_complete=True,
         cleanup_complete=True,
+        read_beyond_inputs=False,
     )
     receipt = stage_retained_result(
         f"{root}/staging", completion, projection, case.artifacts, fs=fs

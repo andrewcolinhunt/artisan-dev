@@ -224,8 +224,12 @@ def execute_assignment(
                     raise authored_failure from None
                 if not close_command_scope():
                     raise CommandOwnershipError()
+                store = assignment.artifact_store
                 successful = SuccessfulDelivery(
-                    delivery=delivery, computation_complete=True, cleanup_complete=True
+                    delivery=delivery,
+                    computation_complete=True,
+                    cleanup_complete=True,
+                    read_beyond_inputs=store is not None and store.read_beyond_inputs,
                 )
                 receipt = SealedDelivery.model_validate(sealer(successful, result))
                 if receipt.delivery != delivery:

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -147,6 +149,10 @@ def capture_curator_tables(
     )
 
 
+# A thread that a curator starts does not inherit this, so its queries count as wider.
+_own_inputs_only: ContextVar[bool] = ContextVar("own_inputs_only", default=False)
+
+
 @dataclass(frozen=True)
 class SuppliedInput:
     """An input entry of a curator, with the outputs that it can stand for."""
@@ -209,6 +215,8 @@ class CuratorView:
         self._read_recorder: CuratorReadRecorder | None = None
         self._owner: ViewOwner | None = None
         self._pipeline_run_id: str | None = None
+        self.unit_inputs: frozenset[str] | None = None
+        self.read_beyond_inputs = False
 
     @property
     def files_root(self) -> str:
@@ -263,6 +271,7 @@ class CuratorView:
                 for address in addresses
             ),
         )
+        self.unit_inputs = frozenset(item.artifact_id for item in self._owner.inputs)
 
     def accepted_artifact_ids_by_step(
         self, artifact_type: str, *, pipeline_run_id: str | None = None
@@ -321,12 +330,34 @@ class CuratorView:
         if self._owner is not None and self._pipeline_run_id is None:
             self._pipeline_run_id = owning_pipeline_run(self, self._owner)
 
+    @contextmanager
+    def about(self, artifact_ids: Iterable[str]) -> Iterator[None]:
+        """Read only the content, type, name and location of these artifacts.
+
+        That depends on nothing but the unit's inputs if it names no others. Every
+        read outside this scope sets ``read_beyond_inputs``, so a new kind of query
+        prevents reuse until its author puts it here.
+        """
+        own = (self.unit_inputs or frozenset()).issuperset(artifact_ids)
+        token = _own_inputs_only.set(own)
+        try:
+            yield
+        finally:
+            _own_inputs_only.reset(token)
+
+    def note_wider_read(self) -> None:
+        """Record that the unit can depend on more of the store than its inputs."""
+        if not _own_inputs_only.get():
+            self.read_beyond_inputs = True
+
     def exclude_cache(self, reason: CuratorCacheExclusion) -> None:
         """Record an unsupported authored dependency without preventing execution."""
+        self.note_wider_read()
         if self._read_recorder is not None:
             self._read_recorder.exclusions.add(reason)
 
     def _observe(self, table_path: str, *, direct: bool = False) -> None:
+        self.note_wider_read()
         if self._read_recorder is not None:
             self._read_recorder.views.add((table_path, direct))
 

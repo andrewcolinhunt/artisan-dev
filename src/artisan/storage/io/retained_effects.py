@@ -131,6 +131,7 @@ def prepare_retained_plan(
         "tables": [table.model_dump(mode="json") for table in tables],
         "carriers": [carriers[key].model_dump(mode="json") for key in sorted(carriers)],
         "metadata": captured.manifest.metadata,
+        "read_beyond_inputs": captured.manifest.completion.read_beyond_inputs,
     }
     plan = RetainedCommitPlan.model_validate(
         {**payload, "plan_digest": retained_plan_digest(payload)}

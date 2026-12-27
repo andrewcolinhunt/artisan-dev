@@ -94,13 +94,8 @@ class AdmissionRecord(_AdmissionModel):
         ):
             msg = "Only a curator can admit inputs by reference, and without copies"
             raise ValueError(msg)
-        if self.view is not None and (
-            not self.inputs_by_reference or self.recipe.cacheable
-        ):
-            msg = (
-                "Only a curator that admits inputs by reference and is never reused "
-                "can view the store"
-            )
+        if self.view is not None and not self.inputs_by_reference:
+            msg = "Only a curator that admits inputs by reference can view the store"
             raise ValueError(msg)
         filenames = [item.filename for item in self.tables]
         paths = [item.table_path for item in self.tables]

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from functools import partial
-from typing import TYPE_CHECKING, cast
+from collections.abc import Callable, Mapping
+from functools import partial, wraps
+from inspect import signature
+from typing import TYPE_CHECKING, Any, Concatenate, cast
 
 import polars as pl
 from fsspec import AbstractFileSystem
@@ -28,11 +29,30 @@ if TYPE_CHECKING:
     from artisan.storage.core.query_view import QueryScope, QueryView
 
 
+def _about_artifacts[**P, R](
+    method: Callable[Concatenate[ArtifactStore, P], R],
+) -> Callable[Concatenate[ArtifactStore, P], R]:
+    """Mark a query that depends only on the artifacts its first argument names."""
+    name = list(signature(method).parameters)[1]
+
+    @wraps(method)
+    def read(self: ArtifactStore, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        view = self._view
+        if not isinstance(view, CuratorView):
+            return method(self, *args, **kwargs)
+        named = cast("str | list[str]", args[0] if args else kwargs.get(name, ()))
+        with view.about([named] if isinstance(named, str) else named):
+            return method(self, *args, **kwargs)
+
+    return read
+
+
 class ArtifactStore:
     """Query artifacts stored in Delta Lake tables.
 
-    Attributes:
-        base_path: Root URI/path for Delta Lake tables.
+    A curator's unit can be reused only if its queries name nothing but its own
+    inputs. The methods that take artifact IDs decide that by their IDs. Everything
+    else that this class offers counts as a wider read.
     """
 
     def __init__(
@@ -62,11 +82,11 @@ class ArtifactStore:
             from fsspec.implementations.local import LocalFileSystem
 
             fs = LocalFileSystem()
-        self.base_path = base_path
+        self._base_path = base_path
         self._fs = fs
         self._storage_options = storage_options or {}
         self._provenance: ProvenanceStore | None = None
-        self._read_scope, self.files_root = bind_store_reads(
+        self._read_scope, self._files_root = bind_store_reads(
             base_path,
             fs,
             self._storage_options,
@@ -89,15 +109,38 @@ class ArtifactStore:
     ) -> pl.LazyFrame:
         return scan_query_view(self._view, table, direct=direct)
 
+    def _note_wider_read(self) -> None:
+        if isinstance(self._fixed_view, CuratorView):
+            self._fixed_view.note_wider_read()
+
+    @property
+    def read_beyond_inputs(self) -> bool:
+        """Whether a curator's unit asked about anything but its own inputs."""
+        view = self._fixed_view
+        return isinstance(view, CuratorView) and view.read_beyond_inputs
+
+    @property
+    def base_path(self) -> str:
+        """Root URI/path for Delta Lake tables."""
+        self._note_wider_read()
+        return self._base_path
+
+    @property
+    def files_root(self) -> str | None:
+        """Root URI/path for Artisan-managed external files."""
+        self._note_wider_read()
+        return self._files_root
+
     @property
     def provenance(self) -> ProvenanceStore:
         """Lazy-initialized provenance store for graph queries."""
+        self._note_wider_read()
         if self._provenance is None:
             self._provenance = ProvenanceStore(
-                self.base_path,
+                self._base_path,
                 fs=self._fs,
                 storage_options=self._storage_options,
-                files_root=self.files_root,
+                files_root=self._files_root,
                 _view=self._fixed_view,
                 _read_scope=self._read_scope,
             )
@@ -111,6 +154,7 @@ class ArtifactStore:
         return self._fs
 
     @with_read_scope
+    @_about_artifacts
     def get_artifact(
         self,
         artifact_id: str,
@@ -170,13 +214,21 @@ class ArtifactStore:
         model_cls = ArtifactTypeDef.get_model(artifact_type)
         return hydrate_artifact_row(
             model_cls,
-            row,
+            self._as_supplied(row),
             location_uris=self._location_uris,
             fs=self._fs,
-            files_root=self.files_root,
+            files_root=self._files_root,
         )
 
+    def _as_supplied(self, row: dict[str, Any]) -> dict[str, Any]:
+        """Leave out the origin step for a curator's unit, as for any other unit."""
+        view = self._view
+        if isinstance(view, CuratorView) and view.unit_inputs is not None:
+            return {**row, "origin_step_number": None}
+        return row
+
     @with_read_scope
+    @_about_artifacts
     def get_artifacts_by_type(
         self,
         artifact_ids: list[str],
@@ -226,10 +278,10 @@ class ArtifactStore:
         for row in rows.iter_rows(named=True):
             artifact = hydrate_artifact_row(
                 model_cls,
-                row,
+                self._as_supplied(row),
                 location_uris=location_uris,
                 fs=self._fs,
-                files_root=self.files_root,
+                files_root=self._files_root,
             )
             assert artifact.artifact_id is not None
             artifacts[artifact.artifact_id] = artifact
@@ -256,6 +308,7 @@ class ArtifactStore:
         }
 
     @with_read_scope
+    @_about_artifacts
     def artifact_exists(self, artifact_id: str) -> bool:
         """Check whether an artifact exists via the artifact_index.
 
@@ -265,6 +318,7 @@ class ArtifactStore:
         return self.get_artifact_type(artifact_id) is not None
 
     @with_read_scope
+    @_about_artifacts
     def get_artifact_type(self, artifact_id: str) -> str | None:
         """Look up the type string for an artifact from the index.
 
@@ -293,6 +347,7 @@ class ArtifactStore:
         return cast("str", next(iter(stored_types)))
 
     @with_read_scope
+    @_about_artifacts
     def load_type_map(self, artifact_ids: list[str]) -> dict[str, str]:
         """Bulk-load and validate unique type assignments for artifact IDs."""
         if not artifact_ids:
@@ -408,6 +463,7 @@ class ArtifactStore:
         return result
 
     @with_read_scope
+    @_about_artifacts
     def load_metrics_df(self, artifact_ids: list[str]) -> pl.DataFrame:
         """Load metric artifacts as a two-column DataFrame.
 
@@ -438,6 +494,7 @@ class ArtifactStore:
         return result if not result.is_empty() else empty
 
     @with_read_scope
+    @_about_artifacts
     def load_original_names(self, artifact_ids: list[str]) -> dict[str, str]:
         """Bulk-load ``original_name`` values for the given artifact IDs.
 

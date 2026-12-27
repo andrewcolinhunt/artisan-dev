@@ -43,6 +43,9 @@ def verify_cache_source(
         msg = "Proposed cache source does not match admitted scientific identity"
         raise StoreIntegrityError(msg)
     with committer._read_snapshot() as read:
+        if read.verified_plan(receipt).read_beyond_inputs:
+            msg = "A result that depends on the rest of the store cannot be reused"
+            raise StoreIntegrityError(msg)
         with (
             capture_admission(
                 admission,

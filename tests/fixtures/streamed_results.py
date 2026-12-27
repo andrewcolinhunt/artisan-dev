@@ -98,6 +98,7 @@ class StreamedCase:
                 delivery=DeliveryIdentity.new(self.attempt()),
                 computation_complete=True,
                 cleanup_complete=True,
+                read_beyond_inputs=False,
             )
             return stage_streamed_result(
                 staging_root, completion, writer.finish(), fs=fs

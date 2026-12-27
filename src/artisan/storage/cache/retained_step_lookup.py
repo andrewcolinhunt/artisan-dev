@@ -72,11 +72,21 @@ def lookup_completed_step(
         verify_source(candidate)
         source = canonical_step_source(candidate, reader.committer)
         with reader.committer._read_snapshot(check_cancelled=check_cancelled) as read:
+            if read_beyond_inputs(source, read):
+                continue
             verify_step_inputs(
                 admission.assignments, source.decision_admissions, reader, _read=read
             )
         return WholeStepCacheHit(admission, cache_policy, source)
     return None
+
+
+def read_beyond_inputs(source: StepResultPlan, read: RetainedReadSnapshot) -> bool:
+    """Say whether a unit of the step asked the store about more than its inputs."""
+    return any(
+        read.accepted_plan(receipt).read_beyond_inputs
+        for receipt in source.selected_receipts
+    )
 
 
 def eligible_step_status(status: StepStatus, policy: CachePolicy) -> bool:

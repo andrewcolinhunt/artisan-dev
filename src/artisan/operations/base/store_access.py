@@ -24,8 +24,9 @@ def store_view[MethodT: Callable[..., object]](execute_curator: MethodT) -> Meth
     """Declare that ``execute_curator`` reads the store only through ``artifact_store``.
 
     As :func:`store_free`, but the method receives a read-only ``artifact_store``
-    that shows the store as it was when the step was admitted. The step is never
-    reused, because later results can change its answer.
+    that shows the store as it was when the step was admitted. The step is reused
+    only if all its queries were about its own inputs, because later results can
+    change every other answer.
     """
     vars(execute_curator)["store_access"] = "view"
     return execute_curator

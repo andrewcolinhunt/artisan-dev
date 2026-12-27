@@ -83,11 +83,14 @@ class SuccessfulDelivery(_AssignmentModel):
 
     The worker constructs this only after observing both outcomes. These fields
     carry that evidence; they do not grant controller acceptance authority.
+    ``read_beyond_inputs`` says that a curator asked the store about more than its
+    own inputs, so no other unit may reuse the result.
     """
 
     delivery: DeliveryIdentity
     computation_complete: Literal[True]
     cleanup_complete: Literal[True]
+    read_beyond_inputs: bool = Field(strict=True)
 
     @field_validator("computation_complete", "cleanup_complete", mode="before")
     @classmethod

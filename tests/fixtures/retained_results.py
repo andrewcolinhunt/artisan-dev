@@ -103,6 +103,7 @@ class RetainedCase:
             delivery=DeliveryIdentity.new(attempt),
             computation_complete=True,
             cleanup_complete=True,
+            read_beyond_inputs=False,
         )
 
 

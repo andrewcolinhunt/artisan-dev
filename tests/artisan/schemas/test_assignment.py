@@ -69,6 +69,7 @@ def test_successful_delivery_requires_observed_completion(
         "delivery": DeliveryIdentity.new(attempt()),
         "computation_complete": True,
         "cleanup_complete": True,
+        "read_beyond_inputs": False,
     }
     with pytest.raises(ValidationError, match="completed computation and cleanup"):
         SuccessfulDelivery.model_validate(values | {field: incomplete})

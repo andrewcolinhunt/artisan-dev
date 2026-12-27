@@ -208,6 +208,7 @@ def commit_inspection_attempt(
                     delivery=DeliveryIdentity.new(references[0].attempt),
                     computation_complete=True,
                     cleanup_complete=True,
+                    read_beyond_inputs=False,
                 ),
                 case.projection,
                 case.artifacts,

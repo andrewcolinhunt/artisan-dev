@@ -99,7 +99,8 @@ class RetainedCommitPlan(_PlanModel):
 
     This domain binds mixed original origins and managed-file publications
     without changing which evidence qualifies a delivery for acceptance or
-    recovery.
+    recovery. A result with ``read_beyond_inputs`` is accepted as any other, but
+    never reused.
     """
 
     domain: Literal["artisan.retained-commit"] = "artisan.retained-commit"
@@ -110,6 +111,7 @@ class RetainedCommitPlan(_PlanModel):
     tables: tuple[RetainedPlannedTable, ...]
     carriers: tuple[ManagedCarrier, ...]
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
+    read_beyond_inputs: bool = Field(strict=True)
     plan_digest: ContentDigest
 
     @model_validator(mode="after")

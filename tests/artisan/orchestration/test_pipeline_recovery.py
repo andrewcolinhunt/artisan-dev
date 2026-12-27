@@ -204,6 +204,7 @@ def test_recovery_checks_retry_origin_before_publishing_a_claimed_winner(
             delivery=DeliveryIdentity.new(attempt),
             computation_complete=True,
             cleanup_complete=True,
+            read_beyond_inputs=False,
         ),
         case.projection,
         case.artifacts,

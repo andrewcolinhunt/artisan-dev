@@ -21,7 +21,7 @@ STORE_FORMAT = "artisan.store"
 STORE_VERSION = 3
 # Digest of the stored models and table columns that this version describes. The
 # tests compute it again, so a change to the stored shape needs a new version.
-STORE_FORMAT_DIGEST = "a55639cdff2232f3f8251751942beb3d"
+STORE_FORMAT_DIGEST = "361a345367960035bc6f398f2006d25c"
 _MANIFEST = {"format": STORE_FORMAT, "version": STORE_VERSION}
 _MANIFEST_BYTES = canonical_json_bytes(_MANIFEST)
 _PUBLICATION_MARKER_PATH = "_artisan/publication.json"

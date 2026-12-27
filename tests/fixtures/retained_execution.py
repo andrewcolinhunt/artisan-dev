@@ -38,6 +38,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
     CancellationAcknowledgement,
     CancellationStatus,
 )
+from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.io.admission import CapturedAdmission, load_staged_admission
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_seal import stage_retained_result
@@ -161,13 +162,17 @@ class NativeRunner:
             Executor(working_root=context.working_root) as executor,
             assignment_science(),
         ):
+            store = open_view(captured.record, context)
             result = self._run_plan(
-                assignment.plan, captured, delivery, executor, context
+                assignment.plan, captured, delivery, executor, store
             )
             assert close_command_scope()
             staging_root = str(context.output_staging_root)
             successful = SuccessfulDelivery(
-                delivery=delivery, computation_complete=True, cleanup_complete=True
+                delivery=delivery,
+                computation_complete=True,
+                cleanup_complete=True,
+                read_beyond_inputs=store is not None and store.read_beyond_inputs,
             )
             if isinstance(result, StreamedResult):
                 return stage_streamed_result(staging_root, successful, result, fs=fs)
@@ -186,7 +191,7 @@ class NativeRunner:
         captured: CapturedAdmission,
         delivery: DeliveryIdentity,
         executor: Executor,
-        context: WorkerExecutionContext,
+        artifact_store: ArtifactStore | None,
     ) -> PlanExecution | StreamedResult:
         boundary = captured.record.boundary
         artifacts = captured.artifacts
@@ -197,7 +202,7 @@ class NativeRunner:
                 executor,
                 invocation_id=delivery.attempt.assignment.assignment_id,
                 step_number=captured.record.step_number,
-                artifact_store=open_view(captured.record, context),
+                artifact_store=artifact_store,
             )
         roots = {
             address for values in boundary.input_roles().values() for address in values

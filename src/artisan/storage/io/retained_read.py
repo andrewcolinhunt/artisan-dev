@@ -175,16 +175,21 @@ class RetainedReadSnapshot:
             self._effect_rows[key] = rows[0]
         return dict(self._effect_rows[key])
 
-    def verified_plan(self, receipt: SealedDelivery) -> RetainedCommitPlan:
-        """Require the exact proven receipt and verify every effect and carrier."""
-        receipt = SealedDelivery.model_validate(receipt)
+    def accepted_plan(self, receipt: SealedDelivery) -> RetainedCommitPlan:
+        """Return the completed plan of exactly this receipt."""
         owner = f"retained_result:{receipt.delivery.attempt.assignment.assignment_id}"
         plan = self.completed_control_plan(owner)
         if not isinstance(plan, RetainedCommitPlan) or plan.receipt != receipt:
             msg = "Accepted delivery has no matching immutable control plan"
             raise StoreIntegrityError(msg)
+        return plan
+
+    def verified_plan(self, receipt: SealedDelivery) -> RetainedCommitPlan:
+        """Require the exact proven receipt and verify every effect and carrier."""
+        receipt = SealedDelivery.model_validate(receipt)
+        plan = self.accepted_plan(receipt)
         if receipt not in self._verified:
-            if owner not in self._fresh_plans:
+            if plan.logical_commit_id not in self._fresh_plans:
                 fresh = read_retained_plan(
                     self.committer.delta_root,
                     receipt.delivery.attempt.assignment,

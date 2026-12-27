@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
@@ -26,7 +27,8 @@ from artisan.operations.base.store_access import store_view
 from artisan.operations.curator import Filter, Merge
 from artisan.orchestration.pipeline_manager import PipelineManager
 from artisan.schemas import InputSpec, OutputSpec
-from artisan.schemas.enums import TablePath
+from artisan.schemas.artifact.base import Artifact
+from artisan.schemas.enums import CachePolicy, TablePath
 from artisan.schemas.execution.admission import AdmissionRecord
 from artisan.schemas.execution.curator_result import PassthroughResult
 from artisan.schemas.orchestration.output_reference import OutputReference
@@ -34,6 +36,7 @@ from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepSt
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage.core import committed_scan
 from artisan.storage.core.artifact_store import ArtifactStore
+from artisan.storage.core.curator_view import CuratorView
 from artisan.storage.io.admission import read_admission_record
 from artisan.storage.io.step_admission import read_step_admission
 
@@ -98,9 +101,10 @@ def _look(
     pipeline: PipelineManager,
     source: OutputReference,
     question: Callable[[ArtifactStore, int], object],
+    **options: Any,
 ) -> StepResult:
     monkeypatch.setitem(_LOOK, "now", question)
-    return pipeline.run(_Look, inputs={"items": source})
+    return pipeline.run(_Look, inputs={"items": source}, **options)
 
 
 def _unit(
@@ -156,17 +160,101 @@ def test_the_store_answers_for_the_run_of_the_step(
         assert step.metadata["seen"] == {"0": Transform.name, "1": _Look.name}
 
 
-def test_a_step_that_reads_the_store_is_never_reused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def _own(store: ArtifactStore) -> list[str]:
+    assert isinstance(store._fixed_view, CuratorView)
+    return sorted(store._fixed_view.unit_inputs or ())
+
+
+def _by_type(store: ArtifactStore, ids: list[str]) -> list[Artifact]:
+    kind = store.get_artifact_type(ids[0])
+    assert kind is not None
+    found = store.get_artifacts_by_type(artifact_type=kind, artifact_ids=ids)
+    return list(found.values())
+
+
+def _in_a_thread(store: ArtifactStore) -> object:
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(store.provenance.load_backward_map).result()
+
+
+_ABOUT_INPUTS: dict[str, Callable[[ArtifactStore], object]] = {
+    "nothing": lambda store: None,
+    "get_artifact": lambda store: store.get_artifact(_own(store)[0]),
+    "get_artifacts_by_type": lambda store: _by_type(store, _own(store)),
+    "artifact_exists": lambda store: store.artifact_exists(_own(store)[0]),
+    "get_artifact_type": lambda store: store.get_artifact_type(_own(store)[0]),
+    "load_type_map": lambda store: store.load_type_map(_own(store)),
+    "load_metrics_df": lambda store: store.load_metrics_df(_own(store)),
+    "load_original_names": lambda store: store.load_original_names(_own(store)),
+}
+_WIDER: dict[str, Callable[[ArtifactStore], object]] = {
+    "base_path": lambda store: store.base_path,
+    "files_root": lambda store: store.files_root,
+    "filesystem": lambda store: store.filesystem,
+    "provenance": lambda store: store.provenance,
+    "capture_associated": lambda store: store.capture_associated(
+        {_own(store)[0]: ("metric",)}
+    ),
+    "get_associated": lambda store: store.get_associated(set(_own(store)), "metric"),
+}
+
+
+def test_every_store_query_is_sorted_by_what_its_answer_depends_on() -> None:
+    offered = {name for name in vars(ArtifactStore) if not name.startswith("_")}
+    assert offered - {"read_beyond_inputs"} == (
+        _ABOUT_INPUTS.keys() - {"nothing"} | _WIDER.keys()
+    )
+
+
+@pytest.mark.parametrize(
+    ("question", "reused"),
+    [
+        *(pytest.param(ask, True, id=name) for name, ask in _ABOUT_INPUTS.items()),
+        *(pytest.param(ask, False, id=name) for name, ask in _WIDER.items()),
+        pytest.param(
+            lambda store: store.artifact_exists("0" * 32), False, id="other_artifact"
+        ),
+        pytest.param(
+            lambda store: store.load_type_map([*_own(store), "0" * 32]),
+            False,
+            id="one_other_artifact",
+        ),
+        pytest.param(_in_a_thread, False, id="other_thread"),
+    ],
+)
+def test_a_step_is_reused_only_if_it_asked_about_its_own_inputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    question: Callable[[ArtifactStore], object],
+    reused: bool,
 ) -> None:
-    for expected in (StepDisposition.EXECUTED, StepDisposition.CACHE_HIT):
-        with _open(tmp_path) as pipeline:
-            source = _source(pipeline, 1)
-            step = _look(monkeypatch, pipeline, source, _index_height)
-            assert step.disposition is StepDisposition.EXECUTED
-            assert step.metadata["cache_reuse"]["operation_not_cacheable"] == 1
-            merged = pipeline.run(Merge, inputs=[source])
-            assert merged.disposition is expected
+    def ask(store: ArtifactStore, _step_number: int) -> None:
+        question(store)
+
+    for policy in (CachePolicy.ALL_SUCCEEDED, CachePolicy.STEP_COMPLETED):
+        dispositions = []
+        for _ in range(2):
+            with _open(tmp_path / policy.value) as pipeline:
+                source = _source(pipeline, 1, 2)
+                step = _look(monkeypatch, pipeline, source, ask, cache_policy=policy)
+                assert step.status is StepStatus.SUCCEEDED, step.error
+                dispositions.append(step.disposition)
+        assert dispositions == [
+            StepDisposition.EXECUTED,
+            StepDisposition.CACHE_HIT if reused else StepDisposition.EXECUTED,
+        ]
+
+
+def test_an_input_does_not_say_which_step_made_it(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def origins(store: ArtifactStore, _step_number: int) -> object:
+        ids = _own(store)
+        loaded = [store.get_artifact(ids[0]), *_by_type(store, ids)]
+        return [getattr(item, "origin_step_number", "missing") for item in loaded]
+
+    step = _look(monkeypatch, pipeline, _source(pipeline, 1), origins)
+    assert step.metadata["seen"] == [None, None]
 
 
 def test_filter_rules_find_the_metrics_of_the_run(pipeline: PipelineManager) -> None:
