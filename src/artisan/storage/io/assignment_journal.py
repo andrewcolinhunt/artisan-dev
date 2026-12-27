@@ -216,25 +216,58 @@ class AssignmentJournal:
         self, attempt: AssignmentAttempt, *, admission_digest: str
     ) -> AssignmentState:
         """Admit frozen work or supersede an unselected generation idempotently."""
-        attempt = AssignmentAttempt.model_validate(attempt)
+        return self.admit_many(
+            (AdmissionReference(attempt=attempt, record_digest=admission_digest),)
+        )[0]
+
+    def admit_many(
+        self, admissions: Sequence[AdmissionReference]
+    ) -> tuple[AssignmentState, ...]:
+        """Admit ordered units in one durable write, so either all or none are admitted."""
+        admissions = tuple(
+            AdmissionReference.model_validate(admission) for admission in admissions
+        )
         with self._lock:
-            _, snapshot, state = self._sync_or_snapshot_state(attempt.assignment)
-            if state is not None and state.attempt == attempt:
-                if state.admission_digest != admission_digest:
-                    msg = (
-                        "Admitted input record changed for the same assignment attempt"
-                    )
-                    raise StoreIntegrityError(msg)
-                return state
-            if snapshot is None:
-                snapshot = self._snapshot()
-            event = AssignmentDecision(
-                sequence=0 if state is None else state.sequence + 1,
-                action="admit",
-                attempt=attempt,
-                admission_digest=admission_digest,
+            journal_state = (
+                self._sync_incremental_journal()[0]
+                if self._is_local_watermark()
+                else None
             )
-            return self._append(snapshot, state, event)
+            snapshot = self._snapshot()
+            assignments = [admission.attempt.assignment for admission in admissions]
+            states = (
+                _read_states(snapshot, assignments)
+                if journal_state is None
+                else {
+                    assignment: _fold_assignment_state(journal_state, assignment)
+                    for assignment in assignments
+                }
+            )
+            events = []
+            for admission in admissions:
+                attempt = admission.attempt
+                state = states[attempt.assignment]
+                if state is not None and state.attempt == attempt:
+                    if state.admission_digest != admission.record_digest:
+                        msg = "Admitted input record changed for the same assignment attempt"
+                        raise StoreIntegrityError(msg)
+                    continue
+                event = AssignmentDecision(
+                    sequence=0 if state is None else state.sequence + 1,
+                    action="admit",
+                    attempt=attempt,
+                    admission_digest=admission.record_digest,
+                )
+                states[attempt.assignment] = _apply_decision(state, event)
+                events.append(event)
+            if events:
+                self._write(snapshot, events)
+            return tuple(
+                _require_attempt(
+                    states[admission.attempt.assignment], admission.attempt
+                )
+                for admission in admissions
+            )
 
     def cancel(self, attempt: AssignmentAttempt) -> AssignmentState:
         """Fence late results without revoking an existing winner or reused source."""
@@ -622,13 +655,22 @@ class AssignmentJournal:
         event: AssignmentDecision,
     ) -> AssignmentState:
         result = _apply_decision(state, event)
+        self._write(snapshot, (event,))
+        return result
+
+    @staticmethod
+    def _write(snapshot: DeltaSnapshot, events: Sequence[AssignmentDecision]) -> None:
         append_table_files(
             snapshot,
-            [pl.DataFrame([_decision_row(event)], schema=ASSIGNMENT_DECISIONS_SCHEMA)],
+            [
+                pl.DataFrame(
+                    [_decision_row(event) for event in events],
+                    schema=ASSIGNMENT_DECISIONS_SCHEMA,
+                )
+            ],
             step_number=0,
             statistics_columns=["assignment_id", "sequence"],
         )
-        return result
 
 
 def _read_state(

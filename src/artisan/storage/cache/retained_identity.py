@@ -9,6 +9,15 @@ from artisan.schemas.provenance.projection import BoundaryProjection
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
 
 
+def cache_eligible(recipe: ExecutionRecipe, attempt: AssignmentAttempt) -> bool:
+    """Return whether this science and software can ever share cached results."""
+    return (
+        recipe.cacheable
+        and attempt.software_cacheable
+        and attempt.replay_of_execution_run_id is None
+    )
+
+
 def retained_cache_key(
     recipe: ExecutionRecipe,
     attempt: AssignmentAttempt,
@@ -29,11 +38,7 @@ def retained_cache_key(
     ):
         msg = "Cache identity requires the exact admitted recipe and input context"
         raise ValueError(msg)
-    if (
-        not recipe.cacheable
-        or not attempt.software_cacheable
-        or attempt.replay_of_execution_run_id is not None
-    ):
+    if not cache_eligible(recipe, attempt):
         return None
     descriptor = {
         "recipe": recipe.digest,

@@ -16,7 +16,6 @@ from artisan.schemas.execution.step_admission import StepAdmission
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage.cache.retained_identity import retained_cache_key
-from artisan.storage.cache.retained_lookup import _admitted_key
 from artisan.storage.io.admission import capture_admission, read_admission_record
 from artisan.storage.io.logical_control import control_for
 from artisan.storage.io.step_result_plan import (
@@ -43,6 +42,7 @@ class WholeStepCacheHit:
 
 def lookup_completed_step(
     admission: StepAdmission,
+    keys: Sequence[str | None],
     cache_policy: CachePolicy,
     candidates: Sequence[StepResultPlan],
     *,
@@ -51,10 +51,10 @@ def lookup_completed_step(
 ) -> WholeStepCacheHit | None:
     """Check newest-first complete candidates before independent unit reuse.
 
-    The controller supplies authoritative terminal order and the existing exact
-    completion verifier. No candidate acquires authority from metadata matching.
+    The controller supplies the admission's cache keys, authoritative terminal
+    order and the existing exact completion verifier. No candidate acquires
+    authority from metadata matching.
     """
-    keys = tuple(_admitted_key(item, reader) for item in admission.assignments)
     if not keys or None in keys:
         return None
     for candidate in candidates:
@@ -64,7 +64,9 @@ def lookup_completed_step(
             or not eligible_step_status(candidate.result.status, cache_policy)
         ):
             continue
-        if metadata_step_keys(candidate.decision_admissions, reader.committer) != keys:
+        if metadata_step_keys(candidate.decision_admissions, reader.committer) != tuple(
+            keys
+        ):
             continue
         verify_source(candidate)
         source = canonical_step_source(candidate, reader.committer)
@@ -199,8 +201,11 @@ def verify_step_inputs(
         msg = "Whole-step reuse changed finite assignment membership"
         raise StoreIntegrityError(msg)
     committer = reader.committer
-    if _read is not None:
-        _read.require_committer(committer)
+    if _read is None:
+        with committer._read_snapshot() as read:
+            verify_step_inputs(current, source, reader, _read=read)
+        return
+    _read.require_committer(committer)
     for expected, previous in zip(current, source, strict=True):
         keys = []
         for reference in (expected, previous):
