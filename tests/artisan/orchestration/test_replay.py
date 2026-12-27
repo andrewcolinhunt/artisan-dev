@@ -16,9 +16,10 @@ from fixtures.pipeline_store import pipeline_store
 from fixtures.retained_pipeline import NativePipelineRunner
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 
-from artisan.errors import ArtisanError, StoreIntegrityError
+from artisan.errors import ArtisanError, ErrorCode, StoreIntegrityError
 from artisan.execution.recording.commands import CommandRecorder
 from artisan.operations.base import OperationDefinition
+from artisan.operations.curator import Merge
 from artisan.operations.examples import DataGenerator
 from artisan.orchestration import PipelineManager
 from artisan.orchestration.curator_replay import prepare_curator_replay
@@ -33,6 +34,7 @@ from artisan.storage.core.execution_source import (
 )
 from artisan.storage.io.curator_plan import CuratorCommitPlan, read_curator_plan
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.step_result_plan import read_step_result_plan
 
 replay = importlib.import_module("artisan.orchestration.replay")
 curator_replay = importlib.import_module("artisan.orchestration.curator_replay")
@@ -286,6 +288,37 @@ def test_recorded_module_cannot_change_required_code_authority(
             runtime_replacements={},
             allow_code_change=allow_code_change,
         )
+
+
+@pytest.mark.parametrize("operation", [DataGenerator, Merge])
+def test_a_captured_recipe_accepts_no_configuration_replacements(
+    tmp_path: Path, operation: type[OperationDefinition]
+) -> None:
+    with PipelineManager.create(
+        "replay-recipe",
+        str(tmp_path / "store"),
+        str(tmp_path / "staging"),
+        working_root=str(tmp_path / "work"),
+    ) as manager:
+        runner = NativePipelineRunner(pipeline_store(manager))
+        step = manager.run(DataGenerator, params={"count": 1}, step_runner=runner)
+        if operation is Merge:
+            step = manager.run(
+                Merge, inputs=[step.output("datasets")], step_runner=runner
+            )
+        assert step.status == StepStatus.SUCCEEDED, step.error
+        delivery = read_step_result_plan(
+            manager.config.delta_root, step.step_run_id, pipeline_store(manager).fs
+        ).selected_receipts[0]
+    with pytest.raises(ArtisanError, match="from its captured recipe") as caught:
+        replay.replay_execution(
+            delivery.delivery.delivery_id,
+            delta_root=manager.config.delta_root,
+            operation=operation,
+            step_runner=runner,
+            configuration_replacements={"/params/count": 2},
+        )
+    assert caught.value.code == ErrorCode.REPLAY_CONFIGURATION_INVALID
 
 
 @pytest.mark.parametrize("identifier", ["unknown", "step", "pipeline"])
