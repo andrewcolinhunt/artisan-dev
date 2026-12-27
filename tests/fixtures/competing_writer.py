@@ -9,7 +9,7 @@ import select
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -17,9 +17,16 @@ from typing import Any
 from deltalake import DeltaTable
 
 from artisan.operations.examples import Wait
+from artisan.schemas.execution.assignment_decision import AssignmentDecision
+from artisan.storage.io.assignment_journal import AssignmentJournal
+from artisan.storage.io.delta_files import DeltaSnapshot
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.writer_lock import WRITER_LOCK_PATH
-from fixtures.interrupted_pipeline import open_pipeline, submit_source
+from fixtures.interrupted_pipeline import (
+    open_pipeline,
+    submit_group,
+    submit_source,
+)
 
 _DEADLINE_SECONDS = 60
 
@@ -74,6 +81,31 @@ def _pause_before_writing_artifacts(run_id: str) -> None:
     RetainedCommitter._checkpoint = staticmethod(checkpoint)
 
 
+def _pause_before_group_claim(run_id: str) -> None:
+    write = AssignmentJournal._write
+
+    def pausing_write(
+        snapshot: DeltaSnapshot, events: Sequence[AssignmentDecision]
+    ) -> None:
+        if [event.action for event in events] == ["claim", "claim"]:
+            _pause(run_id)
+        write(snapshot, events)
+
+    AssignmentJournal._write = staticmethod(pausing_write)
+
+
+def _pause_after_group_claim(run_id: str) -> None:
+    claimed = 0
+
+    def checkpoint(reached: str, _receipt: Any, _table_path: str | None) -> None:
+        nonlocal claimed
+        claimed += reached == "claimed"
+        if claimed == 3:
+            _pause(run_id)
+
+    RetainedCommitter._checkpoint = staticmethod(checkpoint)
+
+
 def _pause_before_second_step_row(run_id: str) -> None:
     append = DeltaTable.create_write_transaction
     reached = 0
@@ -100,6 +132,14 @@ def main() -> None:
             _pause_before_second_step_row(run_id)
             source = moment.removeprefix("step row of ")
             result = submit_source(pipeline, source, root).result()
+            print(json.dumps({"status": result.status, "error": result.error}))
+        elif moment.endswith("group claim"):
+            if moment.startswith("before"):
+                _pause_before_group_claim(run_id)
+            else:
+                _pause_after_group_claim(run_id)
+            source = submit_source(pipeline, "generate", root)
+            result = submit_group(pipeline, source).result()
             print(json.dumps({"status": result.status, "error": result.error}))
         elif moment == "worker":
             step = pipeline.submit(Wait, params={"duration": 600})
