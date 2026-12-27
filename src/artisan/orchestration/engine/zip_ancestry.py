@@ -8,7 +8,9 @@ from dataclasses import dataclass
 from graphlib import TopologicalSorter
 from itertools import permutations
 
+from artisan.orchestration.engine.pipeline_inputs import StoredInput
 from artisan.schemas.provenance.projection import AcceptedProducer
+from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.occurrence_ancestry import (
     Occurrence,
     read_occurrence_ancestry,
@@ -49,23 +51,14 @@ def check_zip_ancestry(
             pair the streams instead.
     """
     lengths = {len(items) for items in streams.values()}
-    producers = [
-        item.reference
-        for items in streams.values()
-        for item in items
-        if isinstance(item, AcceptedArtifact)
-    ]
+    references = {
+        role: [_reference(item) for item in items] for role, items in streams.items()
+    }
+    producers = [item for items in references.values() for item in items if item]
     if len(streams) < 2 or len(lengths) != 1 or lengths == {1} or not producers:
         return
     with committer._read_snapshot() as read:
         ancestry = read_occurrence_ancestry(producers, read)
-    references = {
-        role: [
-            item.reference if isinstance(item, AcceptedArtifact) else None
-            for item in items
-        ]
-        for role, items in streams.items()
-    }
     # An item that a curator passed on is a child of the original here, so that its
     # copies in two streams are close relatives and not one item used twice.
     parents: dict[Occurrence | AcceptedProducer, tuple[Occurrence, ...]] = {
@@ -81,7 +74,42 @@ def check_zip_ancestry(
                 for items in references.values()
             )
             by_lineage = _lineage_pairs_once(left, right, ancestry.parents)
-        raise ValueError(_message(streams, misplaced, setting, by_lineage))
+        ids = {role: list(map(_known_id, items)) for role, items in streams.items()}
+        names = _names(ids, committer)
+        raise ValueError(_message(ids, names, misplaced, setting, by_lineage))
+
+
+def _reference(item: object) -> AcceptedProducer | None:
+    if isinstance(item, StoredInput):
+        return item.producer
+    return item.reference if isinstance(item, AcceptedArtifact) else None
+
+
+def _known_id(item: object) -> str | None:
+    """Return the artifact ID of an item that names its producer."""
+    if _reference(item) is None:
+        return None
+    if isinstance(item, StoredInput):
+        return item.artifact_id
+    assert isinstance(item, AcceptedArtifact)
+    return item.artifact.artifact_id
+
+
+def _names(
+    ids: Mapping[str, Sequence[str | None]], committer: RetainedCommitter
+) -> dict[str, str]:
+    store = ArtifactStore(
+        committer.delta_root,
+        fs=committer.fs,
+        storage_options=committer.storage_options,
+        files_root=committer.files_root,
+    )
+    found = store.load_original_names(
+        sorted({item for items in ids.values() for item in items if item})
+    )
+    return {
+        item: strip_extensions(name, strip_all=True) for item, name in found.items()
+    }
 
 
 @dataclass(frozen=True)
@@ -267,22 +295,28 @@ def _nearest[T](
 
 
 def _message(
-    streams: Mapping[str, Sequence[object]],
+    streams: Mapping[str, Sequence[str | None]],
+    names: Mapping[str, str],
     misplaced: Sequence[MisplacedPair],
     setting: str,
     by_lineage: bool | None,
 ) -> str:
     """Name one misplaced pair and a fix. ``by_lineage`` is None without LINEAGE."""
     first = misplaced[0]
-    item = streams[first.role][first.position]
-    partner = streams[first.partner_role][first.position]
-    relative = streams[first.partner_role][first.closer_position]
+    item, partner, relative = (
+        (role, streams[role][position] or "")
+        for role, position in (
+            (first.role, first.position),
+            (first.partner_role, first.position),
+            (first.partner_role, first.closer_position),
+        )
+    )
     if by_lineage:
         advice = (
             f"One of these streams descends from the other, so "
             f"{setting}=GroupByStrategy.LINEAGE pairs them."
         )
-    elif _paired_by_name(streams, item, relative):
+    elif _paired_by_name(streams, names, item[1], relative[1]):
         advice = (
             f"Related items have the same name, so {setting}=GroupByStrategy.NAME "
             f"pairs them."
@@ -298,9 +332,9 @@ def _message(
     return (
         f"ZIP pairs items by position, and recorded ancestry shows that at least "
         f"{affected} of {len(streams[first.role])} pairs are misplaced. At index "
-        f"{first.position}, {_label(first.role, item)} is paired with "
-        f"{_label(first.partner_role, partner)}, but shares more ancestry with "
-        f"{_label(first.partner_role, relative)} at index {first.closer_position}. "
+        f"{first.position}, {_label(*item, names)} is paired with "
+        f"{_label(*partner, names)}, but shares more ancestry with "
+        f"{_label(*relative, names)} at index {first.closer_position}. "
         f"Curators such as Filter can drop or reorder items, and failed "
         f"units leave gaps. {advice} If this order is intended, pass "
         f"{first.partner_role!r} as a list of artifact IDs in that order instead of "
@@ -308,23 +342,17 @@ def _message(
     )
 
 
-def _label(role: str, item: object) -> str:
-    assert isinstance(item, AcceptedArtifact)
-    name = _name(item)
-    return f"{role} {name or ''}".strip() + f" (artifact {item.artifact.artifact_id})"
-
-
-def _name(item: object) -> str | None:
-    if not isinstance(item, AcceptedArtifact):
-        return None
-    name = getattr(item.artifact, "original_name", None)
-    return strip_extensions(name, strip_all=True) if isinstance(name, str) else None
+def _label(role: str, artifact_id: str, names: Mapping[str, str]) -> str:
+    return f"{role} {names.get(artifact_id, '')}".strip() + f" (artifact {artifact_id})"
 
 
 def _paired_by_name(
-    streams: Mapping[str, Sequence[object]], item: object, relative: object
+    streams: Mapping[str, Sequence[str | None]],
+    names: Mapping[str, str],
+    item: str,
+    relative: str,
 ) -> bool:
     """Return whether NAME would pair these two, given that it needs unique names."""
-    names = [[_name(value) for value in values] for values in streams.values()]
-    unique = all(max(Counter(values).values()) == 1 for values in names)
-    return unique and _name(item) is not None and _name(item) == _name(relative)
+    used = [[names.get(value or "") for value in ids] for ids in streams.values()]
+    unique = all(max(Counter(values).values()) == 1 for values in used)
+    return unique and item in names and names[item] == names.get(relative)

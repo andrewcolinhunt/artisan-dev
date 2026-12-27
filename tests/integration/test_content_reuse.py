@@ -17,7 +17,7 @@ from fixtures.content_reuse import (
 )
 from fixtures.pipeline_store import pipeline_store
 
-from artisan.operations.curator import Filter, Merge
+from artisan.operations.curator import DeclareLineage, Filter, Merge
 from artisan.operations.examples import DataGenerator, DataTransformer
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.pipeline_manager import PipelineManager
@@ -113,7 +113,9 @@ def _run(run: PipelineManager, operation: type, **options: Any) -> StepResult:
 EACH = {"artifacts_per_unit": 1, "units_per_worker": 8}
 
 
-@pytest.mark.parametrize("kind", ["creator", "composite", "merge", "filter"])
+@pytest.mark.parametrize(
+    "kind", ["creator", "composite", "merge", "filter", "declared"]
+)
 def test_relations_through_reused_units_are_those_of_a_run_without_reuse(
     new_run: NewRun, kind: str
 ) -> None:
@@ -145,6 +147,19 @@ def test_relations_through_reused_units_are_those_of_a_run_without_reuse(
                 )
             )
         measured = [step.output("metrics") for step in steps[-2:]]
+        if kind == "declared":
+            # Each score also gets the other step's equal data as its parent.
+            for index, source in enumerate(sources[::-1]):
+                steps.append(
+                    _run(
+                        run,
+                        DeclareLineage,
+                        inputs={"parents": source, "children": measured[index]},
+                        params={"pairing": "zip"},
+                        skip_cache=skip,
+                    )
+                )
+            measured = [step.output("children") for step in steps[-2:]]
         related = [
             _run(run, operation, inputs=inputs, batch_strategy=EACH, skip_cache=True)
             for operation, inputs in (
@@ -232,6 +247,26 @@ def test_only_a_change_that_can_alter_the_result_prevents_reuse(
 
     script()
     assert _reuse(script(**change)) == expected
+
+
+def test_declared_children_are_associated_with_their_parents(new_run: NewRun) -> None:
+    with new_run() as run:
+        parents, others = (
+            _run(run, Tables, params={"values": values}).output("data")
+            for values in ((1, 2), (3, 4))
+        )
+        measured = _run(run, Measure, inputs={"data": others})
+        _run(
+            run,
+            DeclareLineage,
+            inputs={"parents": parents, "children": measured.output("metrics")},
+            params={"pairing": "zip"},
+        )
+        found = [
+            _run(run, CollectMeasures, inputs={"data": source}, skip_cache=True)
+            for source in (parents, others)
+        ]
+        assert _artifact_ids(run, found[0]) == _artifact_ids(run, found[1])
 
 
 @pytest.mark.parametrize("values", [(2, 1, 1), (1, 2), (1, 2, 2)])

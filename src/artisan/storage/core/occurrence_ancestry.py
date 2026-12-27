@@ -112,18 +112,29 @@ class _RecordedRelations:
         self._curators: dict[str, dict[Occurrence, list[Occurrence]]] = {}
 
     def original(self, occurrence: Occurrence) -> Occurrence:
-        """Follow an input back to the output that supplied it."""
-        while (supplier := self._supplier(occurrence)) is not None:
+        """Follow an input back to the output that supplied it.
+
+        Stops where a curator declared parents for what it passed on, because
+        those belong to its copy.
+        """
+        while (supplier := self._supplier(occurrence)) and not self._recorded(
+            occurrence
+        ):
             occurrence = supplier
         return occurrence
 
     def parents(self, occurrence: Occurrence) -> list[Occurrence]:
-        """Return the direct parents that were recorded with an output."""
-        kind, owner, key = occurrence
+        """Return an output's direct parents, and the original of a copy."""
+        kind, owner, _ = occurrence
         if kind == "curator":
             if owner not in self._curators:
                 self._curators[owner] = _curator_relations(owner, self._read)
             return self._curators[owner].get(occurrence, [])
+        supplier = self._supplier(occurrence)
+        return [*([supplier] if supplier else []), *self._recorded(occurrence)]
+
+    def _recorded(self, occurrence: Occurrence) -> list[Occurrence]:
+        kind, owner, key = occurrence
         delivery = self._units[owner].receipt.delivery.delivery_id
         return [(kind, owner, parent) for parent in self._parents[delivery, key]]
 

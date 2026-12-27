@@ -106,6 +106,9 @@ User-facing changes are recorded here using
   the same artifacts pass. Filtering after a step with many units is much faster.
   `LINEAGE` now also pairs filtered items with results that other steps derived from
   the same items.
+- **`with_associated` finds the children that `DeclareLineage` declared** wherever the
+  same parents are used. Before, it found them only for parents that a curator had
+  passed on. `DeclareLineage` also keeps the order and the repeats of its children.
 - **Units that finish together are committed together.** A step with many small units
   finishes sooner and writes far fewer files: 100 one-artifact units make 69 Delta
   commits instead of 906. Each unit is still checked, selected, and recovered on its

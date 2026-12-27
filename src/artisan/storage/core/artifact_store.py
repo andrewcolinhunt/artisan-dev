@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from functools import partial, wraps
-from inspect import signature
-from typing import TYPE_CHECKING, Any, Concatenate, cast
+from collections.abc import Mapping
+from functools import partial
+from typing import TYPE_CHECKING, Any, cast
 
 import polars as pl
 from fsspec import AbstractFileSystem
@@ -16,7 +15,7 @@ from artisan.schemas.artifact.file_ref import FileRefArtifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
 from artisan.storage.core.artifact_hydration import hydrate_artifact_row
-from artisan.storage.core.curator_view import CuratorView
+from artisan.storage.core.curator_view import CuratorView, about_artifacts
 from artisan.storage.core.provenance_store import ProvenanceStore
 from artisan.storage.core.store_read_scope import (
     active_query_view,
@@ -27,24 +26,6 @@ from artisan.storage.core.store_read_scope import (
 
 if TYPE_CHECKING:
     from artisan.storage.core.query_view import QueryScope, QueryView
-
-
-def _about_artifacts[**P, R](
-    method: Callable[Concatenate[ArtifactStore, P], R],
-) -> Callable[Concatenate[ArtifactStore, P], R]:
-    """Mark a query that depends only on the artifacts its first argument names."""
-    name = list(signature(method).parameters)[1]
-
-    @wraps(method)
-    def read(self: ArtifactStore, /, *args: P.args, **kwargs: P.kwargs) -> R:
-        view = self._view
-        if not isinstance(view, CuratorView):
-            return method(self, *args, **kwargs)
-        named = cast("str | list[str]", args[0] if args else kwargs.get(name, ()))
-        with view.about([named] if isinstance(named, str) else named):
-            return method(self, *args, **kwargs)
-
-    return read
 
 
 class ArtifactStore:
@@ -134,7 +115,6 @@ class ArtifactStore:
     @property
     def provenance(self) -> ProvenanceStore:
         """Lazy-initialized provenance store for graph queries."""
-        self._note_wider_read()
         if self._provenance is None:
             self._provenance = ProvenanceStore(
                 self._base_path,
@@ -154,7 +134,7 @@ class ArtifactStore:
         return self._fs
 
     @with_read_scope
-    @_about_artifacts
+    @about_artifacts
     def get_artifact(
         self,
         artifact_id: str,
@@ -228,7 +208,7 @@ class ArtifactStore:
         return row
 
     @with_read_scope
-    @_about_artifacts
+    @about_artifacts
     def get_artifacts_by_type(
         self,
         artifact_ids: list[str],
@@ -308,7 +288,7 @@ class ArtifactStore:
         }
 
     @with_read_scope
-    @_about_artifacts
+    @about_artifacts
     def artifact_exists(self, artifact_id: str) -> bool:
         """Check whether an artifact exists via the artifact_index.
 
@@ -318,7 +298,7 @@ class ArtifactStore:
         return self.get_artifact_type(artifact_id) is not None
 
     @with_read_scope
-    @_about_artifacts
+    @about_artifacts
     def get_artifact_type(self, artifact_id: str) -> str | None:
         """Look up the type string for an artifact from the index.
 
@@ -347,7 +327,7 @@ class ArtifactStore:
         return cast("str", next(iter(stored_types)))
 
     @with_read_scope
-    @_about_artifacts
+    @about_artifacts
     def load_type_map(self, artifact_ids: list[str]) -> dict[str, str]:
         """Bulk-load and validate unique type assignments for artifact IDs."""
         if not artifact_ids:
@@ -463,7 +443,7 @@ class ArtifactStore:
         return result
 
     @with_read_scope
-    @_about_artifacts
+    @about_artifacts
     def load_metrics_df(self, artifact_ids: list[str]) -> pl.DataFrame:
         """Load metric artifacts as a two-column DataFrame.
 
@@ -494,7 +474,7 @@ class ArtifactStore:
         return result if not result.is_empty() else empty
 
     @with_read_scope
-    @_about_artifacts
+    @about_artifacts
     def load_original_names(self, artifact_ids: list[str]) -> dict[str, str]:
         """Bulk-load ``original_name`` values for the given artifact IDs.
 

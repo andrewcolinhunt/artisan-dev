@@ -37,6 +37,7 @@ from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage.core import committed_scan
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_view import CuratorView
+from artisan.storage.core.provenance_store import ProvenanceStore
 from artisan.storage.io.admission import read_admission_record
 from artisan.storage.io.step_admission import read_step_admission
 
@@ -179,6 +180,7 @@ def _in_a_thread(store: ArtifactStore) -> object:
 
 _ABOUT_INPUTS: dict[str, Callable[[ArtifactStore], object]] = {
     "nothing": lambda store: None,
+    "provenance": lambda store: store.provenance.load_type_map(_own(store)),
     "get_artifact": lambda store: store.get_artifact(_own(store)[0]),
     "get_artifacts_by_type": lambda store: _by_type(store, _own(store)),
     "artifact_exists": lambda store: store.artifact_exists(_own(store)[0]),
@@ -191,11 +193,41 @@ _WIDER: dict[str, Callable[[ArtifactStore], object]] = {
     "base_path": lambda store: store.base_path,
     "files_root": lambda store: store.files_root,
     "filesystem": lambda store: store.filesystem,
-    "provenance": lambda store: store.provenance,
     "capture_associated": lambda store: store.capture_associated(
         {_own(store)[0]: ("metric",)}
     ),
     "get_associated": lambda store: store.get_associated(set(_own(store)), "metric"),
+}
+
+
+_PROVENANCE: dict[str, Callable[[ProvenanceStore, list[str]], object]] = {
+    "load_backward_map": lambda store, _: store.load_backward_map(),
+    "load_forward_map": lambda store, _: store.load_forward_map(),
+    "load_type_map": lambda store, _: store.load_type_map(),
+    "load_step_map": lambda store, own: store.load_step_map(set(own)),
+    "load_direct_edges_df": lambda store, own: store.load_direct_edges_df(own),
+    "get_direct_ancestors": lambda store, own: store.get_direct_ancestors(own[0]),
+    "get_direct_descendants": lambda store, own: store.get_direct_descendants(own[0]),
+    "get_artifact_step_number": lambda store, own: store.get_artifact_step_number(
+        own[0]
+    ),
+    "get_step_range": lambda store, own: store.get_step_range(own),
+    "load_artifact_ids_by_type": lambda store, _: store.load_artifact_ids_by_type(
+        "csv"
+    ),
+    "load_accepted_artifact_ids_by_step": lambda store, _: (
+        store.load_accepted_artifact_ids_by_step("csv")
+    ),
+    "load_accepted_membership_df": lambda store, _: store.load_accepted_membership_df(),
+    "load_accepted_lineage": lambda store, _: store.load_accepted_lineage(
+        before_step=1
+    ),
+    "load_step_name_map": lambda store, _: store.load_step_name_map(),
+    "load_edges_df": lambda store, _: store.load_edges_df(0, 1),
+    "get_ancestor_ids": lambda store, own: store.get_ancestor_ids(own[0]),
+    "trace_ancestors_df": lambda store, own: store.trace_ancestors_df(own),
+    "trace_descendants_df": lambda store, own: store.trace_descendants_df(own),
+    "get_descendant_ids": lambda store, own: store.get_descendant_ids(own[0]),
 }
 
 
@@ -204,6 +236,24 @@ def test_every_store_query_is_sorted_by_what_its_answer_depends_on() -> None:
     assert offered - {"read_beyond_inputs"} == (
         _ABOUT_INPUTS.keys() - {"nothing"} | _WIDER.keys()
     )
+    assert _PROVENANCE.keys() == {
+        name for name in vars(ProvenanceStore) if not name.startswith("_")
+    }
+
+
+@pytest.mark.parametrize("query", _PROVENANCE.values(), ids=_PROVENANCE.keys())
+def test_provenance_queries_can_depend_on_more_than_the_inputs(
+    pipeline: PipelineManager,
+    monkeypatch: pytest.MonkeyPatch,
+    query: Callable[[ProvenanceStore, list[str]], object],
+) -> None:
+    def ask(store: ArtifactStore, _step_number: int) -> bool:
+        query(store.provenance, _own(store))
+        return store.read_beyond_inputs
+
+    step = _look(monkeypatch, pipeline, _source(pipeline, 1), ask)
+    assert step.status is StepStatus.SUCCEEDED, step.error
+    assert step.metadata["seen"] is True
 
 
 @pytest.mark.parametrize(

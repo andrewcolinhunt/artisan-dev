@@ -13,7 +13,7 @@ import polars as pl
 from fsspec import AbstractFileSystem
 
 from artisan.schemas.enums import TablePath
-from artisan.storage.core.curator_view import CuratorView
+from artisan.storage.core.curator_view import CuratorView, about_artifacts
 from artisan.storage.core.store_read_scope import (
     active_query_view,
     bind_store_reads,
@@ -32,6 +32,8 @@ class ProvenanceStore:
     Provides all provenance graph queries and artifact-metadata lookups
     (step numbers, types, IDs-by-type) without access to artifact content
     tables. Use ``ArtifactStore.provenance`` for the standard access path.
+    For a curator's unit, every query counts as a wider read than its inputs,
+    except the types of the artifacts that it names.
 
     Attributes:
         base_path: Root URI/path for Delta Lake tables.
@@ -156,6 +158,7 @@ class ProvenanceStore:
             )
         )
 
+    @about_artifacts
     @with_read_scope
     def load_type_map(self, artifact_ids: list[str] | None = None) -> dict[str, str]:
         """Bulk-load artifact type strings from the index.

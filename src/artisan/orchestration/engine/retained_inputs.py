@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -360,6 +360,7 @@ class _InputSources:
         self._artifacts: dict[SelectionKey, Artifact] = {}
         self._inventory: dict[OccurrenceAddress, SelectionKey] = {}
         self._canonical: dict[AcceptedProducer, AcceptedProducer] = {}
+        self._parents: dict[str, dict[OccurrenceAddress, list[OccurrenceAddress]]] = {}
         self._curator_reader = CuratorReader(reader.committer)
         self._curators: dict[tuple[str, str], AcceptedCuratorResult] = {}
         self._relations: StoredRelations | None = None
@@ -454,10 +455,24 @@ class _InputSources:
                     if edge.target == reference.address
                 ),
             )
+        supplier = self._input_producers(reference).get(reference.address)
+        return (
+            *(() if supplier is None else (supplier,)),
+            *self._recorded_parents(reference),
+        )
+
+    def _recorded_parents(
+        self, reference: AcceptedOccurrence
+    ) -> tuple[AcceptedOccurrence, ...]:
+        """Return the parents that a result names for one of its entries."""
+        delivery = reference.delivery_id
+        if delivery not in self._parents:
+            found = self._parents[delivery] = defaultdict(list)
+            for edge in self.result(reference).projection.parents:
+                found[edge.target].append(edge.source)
         return tuple(
-            _reference(reference, edge.source)
-            for edge in self.result(reference).projection.parents
-            if edge.target == reference.address
+            reference.model_copy(update={"address": address})
+            for address in self._parents[delivery].get(reference.address, ())
         )
 
     def artifact(self, key: SelectionKey) -> Artifact:
@@ -641,32 +656,40 @@ class _InputSources:
         self._canonical.update(dict.fromkeys(chain, target))
         return target
 
+    def _with_own_parents(self, reference: AcceptedProducer) -> AcceptedProducer:
+        """Return the last step on the way from the original that gave it parents."""
+        self.canonical(reference)
+        while not (
+            isinstance(reference, AcceptedCuratorOccurrence)
+            or self._recorded_parents(reference)
+        ):
+            producer = self._input_producers(reference).get(reference.address)
+            if producer is None:
+                break
+            reference = producer
+        return reference
+
     def lineage(
         self, inputs: Mapping[str, Sequence[InputSelection]]
     ) -> LineageSnapshot:
-        roots = []
+        nodes: dict[AcceptedProducer, AcceptedProducer] = {}
         for selections in inputs.values():
             for item in selections:
                 if item.producer is None:
                     msg = "LINEAGE grouping requires accepted producer scope for every input"
                     raise ValueError(msg)
-                roots.append(self.canonical(item.producer))
+                nodes[item.producer] = self._with_own_parents(item.producer)
         parents = {}
-        pending = list(roots)
+        pending = list(nodes.values())
         while pending:
             reference = pending.pop()
             if reference in parents:
                 continue
             parents[reference] = tuple(
-                dict.fromkeys(
-                    self.canonical(parent) for parent in self.parents(reference)
-                )
+                dict.fromkeys(map(self._with_own_parents, self.parents(reference)))
             )
             pending.extend(parents[reference])
-        return LineageSnapshot(
-            MappingProxyType(dict(self._canonical)),
-            MappingProxyType(parents),
-        )
+        return LineageSnapshot(MappingProxyType(nodes), MappingProxyType(parents))
 
 
 def _reference(

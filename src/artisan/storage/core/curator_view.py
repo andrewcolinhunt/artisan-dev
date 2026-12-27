@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from functools import wraps
+from inspect import signature
+from typing import TYPE_CHECKING, Concatenate, cast
 
 import polars as pl
 from fsspec import AbstractFileSystem
@@ -56,6 +58,8 @@ from artisan.utils.path import uri_join
 if TYPE_CHECKING:
     from artisan.schemas.orchestration.step_state import StepState
     from artisan.storage.cache.curator_dependencies import CuratorReadRecorder
+    from artisan.storage.core.artifact_store import ArtifactStore
+    from artisan.storage.core.provenance_store import ProvenanceStore
 
 
 def capture_store_view(read: RetainedReadSnapshot) -> StoreView:
@@ -147,6 +151,28 @@ def capture_curator_tables(
             for row in controls.sort("logical_commit_id").iter_rows(named=True)
         ),
     )
+
+
+def about_artifacts[S: ArtifactStore | ProvenanceStore, **P, R](
+    method: Callable[Concatenate[S, P], R],
+) -> Callable[Concatenate[S, P], R]:
+    """Mark a query that depends only on the artifacts its first argument names.
+
+    Without IDs in that argument, the query is about the whole store.
+    """
+    name = list(signature(method).parameters)[1]
+
+    @wraps(method)
+    def read(self: S, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        view = self._view
+        named = args[0] if args else kwargs.get(name)
+        if not isinstance(view, CuratorView) or named is None:
+            return method(self, *args, **kwargs)
+        ids = [named] if isinstance(named, str) else cast("Iterable[str]", named)
+        with view.about(ids):
+            return method(self, *args, **kwargs)
+
+    return read
 
 
 # A thread that a curator starts does not inherit this, so its queries count as wider.

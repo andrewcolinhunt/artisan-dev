@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -95,8 +96,11 @@ def accepted_lineage(view: CuratorView, *, before_step: int) -> AcceptedLineage:
         if state.status not in ACCEPTED_STATUSES or state.step_number >= before_step:
             continue
         source = _accepted_source(metadata_read(view), state)
-        if isinstance(source, CuratorCommitPlan):
-            recorded.declare_lineage(source)
+        recorded.declare_lineage(
+            [source.step_run_id]
+            if isinstance(source, CuratorCommitPlan)
+            else recorded.units[state.step_run_id]
+        )
         for reference, _, item in _source_exports(metadata_read(view), state, source):
             (output,) = _supplied(item.artifact_id, (reference,))
             add(state.step_number, None, item.artifact_type, output)
@@ -143,7 +147,10 @@ class _RecordedOutputs:
             unit_owner(unit.assignment): unit
             for unit in (*read.computing_units.values(), *read.reused_units.values())
         }
-        self._read_owners: set[str] = set()
+        self.units: dict[str, list[str]] = defaultdict(list)
+        for owner, unit in self._units.items():
+            self.units[unit.assignment.step_run_id].append(owner)
+        self._declared: dict[str, list[_Output]] = {}
         self._members: dict[str, list[tuple[str, str, _Output | None]]] = {}
         occurrences = view.scan("provenance/retained_occurrences").select(
             "delivery_id",
@@ -184,30 +191,27 @@ class _RecordedOutputs:
         while pending:
             current = pending.pop()
             owner, _ = current
-            if owner in self._units:
-                self._read_unit(owner)
-            elif owner:
-                self._read_curator(owner)
+            self._read(owner)
             if current in self._sources and current not in self._parents:
                 pending.extend(self._sources[current])
             else:
                 found[current] = None
         return list(found)
 
-    def declare_lineage(self, plan: CuratorCommitPlan) -> None:
-        """Give the parents that a curator declared to every earlier copy too."""
-        step_run_id = plan.step_run_id
-        self._read_curator(step_run_id)
-        for edge in plan.projection.lineage:
-            parent = step_run_id, edge.source.key
-            pending = list(self._sources.get((step_run_id, edge.target.key), ()))
-            done = set()
-            while pending:
-                for copy in self.originals(pending.pop()):
-                    if copy not in done:
-                        done.add(copy)
-                        self._parents.setdefault(copy, []).append(parent)
-                        pending.extend(self._sources.get(copy, ()))
+    def declare_lineage(self, owners: Iterable[str]) -> None:
+        """Give the parents that a step declared for a copy to every earlier copy too."""
+        for owner in owners:
+            self._read(owner)
+            for output in self._declared.get(owner, ()):
+                parents = tuple(self._parents[output])
+                pending = list(self._sources[output])
+                done = set()
+                while pending:
+                    for copy in self.originals(pending.pop()):
+                        if copy not in done:
+                            done.add(copy)
+                            self._parents.setdefault(copy, []).extend(parents)
+                            pending.extend(self._sources.get(copy, ()))
 
     def ancestry(self, roots: list[_Output]) -> pl.DataFrame:
         """List the parents of these outputs and of all their ancestors."""
@@ -282,10 +286,10 @@ class _RecordedOutputs:
                     if plan.logical_commit_id in diagnostic:
                         excluded.add(plan.step_run_id)
                     else:
-                        self._read_curator(plan.step_run_id)
+                        self._read(plan.step_run_id)
             for owner, unit in self._units.items():
                 if unit.receipt.delivery.attempt.replay_of_execution_run_id is None:
-                    self._read_unit(owner)
+                    self._read(owner)
                 else:
                     excluded.add(owner)
             self._made = {}
@@ -294,11 +298,25 @@ class _RecordedOutputs:
                     self._made.setdefault(made, []).append(output)
         return self._made.get(artifact_id, [])
 
-    def _read_unit(self, owner: str) -> None:
-        """Add the occurrences of a unit's result with what supplied its inputs."""
-        if owner in self._read_owners:
+    def _read(self, owner: str) -> None:
+        """Add the outputs of a unit or curator, unless that was done before."""
+        if not owner or owner in self._declared:
             return
-        self._read_owners.add(owner)
+        children = (
+            self._read_unit(owner)
+            if owner in self._units
+            else self._read_curator(owner)
+        )
+        self._declared[owner] = [
+            output for output in dict.fromkeys(children) if output in self._sources
+        ]
+
+    def _read_unit(self, owner: str) -> list[_Output]:
+        """Add the occurrences of a unit's result with what supplied its inputs.
+
+        Returns:
+            The ones that have parents.
+        """
         unit = self._units[owner]
         delivery = unit.receipt.delivery.delivery_id
         for key, artifact_id, supplier in self._members.get(delivery, ()):
@@ -312,14 +330,17 @@ class _RecordedOutputs:
                     self._artifacts[owner, address.key],
                     () if producer is None else (producer,),
                 )
-        for child, parent in self._edges.get(delivery, ()):
+        edges = self._edges.get(delivery, ())
+        for child, parent in edges:
             self._parents.setdefault((owner, child), []).append((owner, parent))
+        return [(owner, child) for child, _ in edges]
 
-    def _read_curator(self, step_run_id: str) -> None:
-        """Add a curator's outputs, telling the ones it made from its inputs."""
-        if step_run_id in self._read_owners:
-            return
-        self._read_owners.add(step_run_id)
+    def _read_curator(self, step_run_id: str) -> list[_Output]:
+        """Add a curator's outputs, telling the ones it made from its inputs.
+
+        Returns:
+            The ones that have parents.
+        """
         plan = metadata_read(self._view).completed_control_plan(
             f"step_result:{step_run_id}"
         )
@@ -348,3 +369,4 @@ class _RecordedOutputs:
             self._parents.setdefault((step_run_id, edge.target.key), []).append(
                 (step_run_id, edge.source.key)
             )
+        return [(step_run_id, edge.target.key) for edge in plan.projection.lineage]

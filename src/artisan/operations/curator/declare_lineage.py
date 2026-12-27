@@ -21,6 +21,7 @@ from artisan.execution.inputs.grouping import (
 )
 from artisan.execution.lineage.enrich import build_artifact_edges_from_store
 from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.operations.base.store_access import store_view
 from artisan.schemas.artifact.types import ArtifactTypes
 from artisan.schemas.enums import GroupByStrategy
 from artisan.schemas.execution.curator_result import PassthroughResult
@@ -45,7 +46,7 @@ class DeclareLineage(OperationDefinition):
     strategy, computes ``(parent_id, child_id)`` pairs, and emits one
     provenance edge per pair. Both sides are already finalized; the
     children flow through unchanged (passthrough semantics) and the
-    op's only effect is new rows in ``provenance/artifact_edges``.
+    op's only effect is that later steps see the declared parents.
 
     Pairings via ``Params.pairing``:
 
@@ -123,6 +124,7 @@ class DeclareLineage(OperationDefinition):
 
     params: Params
 
+    @store_view
     def execute_curator(
         self,
         inputs: Mapping[str, pl.DataFrame],

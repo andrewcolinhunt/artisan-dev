@@ -54,6 +54,7 @@ from artisan.orchestration.engine.retained_inputs import (
 )
 from artisan.orchestration.engine.retained_step_results import RetainedStepResults
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
+from artisan.orchestration.engine.zip_ancestry import check_zip_ancestry
 from artisan.orchestration.retained_replay import RetainedReplayPreparation
 from artisan.orchestration.runners.assignment import (
     AssignmentHandle,
@@ -406,6 +407,10 @@ class CreatorStep:
             )
             if stored and not any(stored.values()):
                 return None
+            if source.pairs_by_position():
+                check_zip_ancestry(
+                    stored, self.tracker.committer, setting="pairing", lineage=False
+                )
             check_cancelled()
             return (prepare_stored_inputs(stored, step_run_id=self.record.step_run_id),)
         roles = resolve_creator_inputs(

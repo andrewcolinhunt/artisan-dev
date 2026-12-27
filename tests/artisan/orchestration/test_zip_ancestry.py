@@ -733,19 +733,23 @@ def test_a_rerun_records_the_declared_parents_again(tmp_path: Path) -> None:
                 {"parents": parents, "children": children},
                 params=zipped,
             )
-            declared = result.output("children")
-            order = [coordinate(item) // 1000 for item in store.members(declared)]
-            assert order != sorted(order)
+            declared = store.reorder(result.output("children"))
             streams = {"left": parents, "right": declared}
             result = store.run(_Pair, streams)
             assert result.status == StepStatus.FAILED
             assert "group_by=GroupByStrategy.LINEAGE" in (result.error or "")
-            result = store.run(_Pair, streams, group_by=GroupByStrategy.LINEAGE)
-            assert result.status == StepStatus.SUCCEEDED, result.error
-            assert sorted(
-                metric.values["pair"]
-                for metric in store.members(result.output("metrics"))
-            ) == [[i * 100, i * 1000] for i in range(1, count + 1)]
+            merged = store.run(Merge, [declared]).output("merged")
+            for right in (declared, merged):
+                result = store.run(
+                    _Pair,
+                    {"left": parents, "right": right},
+                    group_by=GroupByStrategy.LINEAGE,
+                )
+                assert result.status == StepStatus.SUCCEEDED, result.error
+                assert sorted(
+                    metric.values["pair"]
+                    for metric in store.members(result.output("metrics"))
+                ) == [[i * 100, i * 1000] for i in range(1, count + 1)]
 
 
 def test_composite_inputs_are_checked(store: _Store) -> None:

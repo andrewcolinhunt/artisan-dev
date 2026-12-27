@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -19,13 +19,18 @@ from artisan.execution.recording.durable import record_curator_metadata
 from artisan.execution.scientific_failure import scientific_phase
 from artisan.execution.utils import validate_passthrough_result
 from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.schemas.artifact.provenance import ArtifactProvenanceEdge
 from artisan.schemas.execution.curator_result import (
     ArtifactResult,
     ArtifactStreamResult,
     PassthroughResult,
 )
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
-from artisan.schemas.provenance.projection import BoundaryProjection, RoleOccurrences
+from artisan.schemas.provenance.projection import (
+    BoundaryProjection,
+    OccurrenceRelation,
+    RoleOccurrences,
+)
 from artisan.schemas.specs.input_models import CuratorInput
 from artisan.storage.io.streamed_seal import StreamedResult, StreamedResultWriter
 
@@ -80,17 +85,23 @@ def execute_curator_unit(
             )
             writer = StreamedResultWriter(occurrences, Path(paths.execute))
             return _write_stream(result, writer, record)
-        selection = _validated_selection(operation, result)
+        result = _validated_selection(operation, result)
         metadata = record(result.metadata)
+        declared = _declared_parents(result.lineage_edges or (), entries, boundary)
         exports = tuple(
             RoleOccurrences(
                 role=role,
-                occurrences=_select_entries(selection.get(role, ()), entries),
+                occurrences=_select_entries(result.passthrough.get(role, ()), entries),
             )
             for role in operation.outputs
         )
     projection = BoundaryProjection.model_validate(
-        {**dict(boundary), "exports": exports}
+        {
+            **dict(boundary),
+            "exports": exports,
+            "parents": declared,
+            "associations": declared,
+        }
     )
     return PlanExecution(ArtifactResult(), projection, {}, metadata)
 
@@ -113,7 +124,7 @@ def _write_stream(
 
 def _validated_selection(
     operation: OperationDefinition, result: object
-) -> Mapping[str, Sequence[str]]:
+) -> PassthroughResult:
     if not isinstance(result, PassthroughResult):
         msg = (
             f"{operation.name} must return a PassthroughResult or an "
@@ -122,14 +133,41 @@ def _validated_selection(
         raise PassthroughValidationError(msg)
     if not result.success:
         raise RuntimeError(result.error or "Unknown error")
-    if result.lineage_edges:
-        msg = f"{operation.name} selects inputs, so it cannot return lineage"
-        raise PassthroughValidationError(msg)
     if undeclared := result.passthrough.keys() - operation.outputs.keys():
         msg = f"{operation.name} returned undeclared output roles: {sorted(undeclared)}"
         raise PassthroughValidationError(msg)
     validate_passthrough_result(result, operation.outputs)
-    return result.passthrough
+    return result
+
+
+def _declared_parents(
+    edges: Iterable[ArtifactProvenanceEdge],
+    entries: Mapping[str, Sequence[OccurrenceAddress]],
+    boundary: BoundaryProjection,
+) -> tuple[OccurrenceRelation, ...]:
+    """Give every entry of a child each different output that supplied its parent."""
+    producers = {item.boundary: item.producer for item in boundary.input_attribution}
+    suppliers: dict[str, tuple[OccurrenceAddress, ...]] = {}
+    declared: dict[OccurrenceRelation, None] = {}
+    for edge in edges:
+        parent, child = edge.source_artifact_id, edge.target_artifact_id
+        for artifact_id in (parent, child):
+            if artifact_id not in entries:
+                raise _not_an_input(artifact_id)
+        if parent not in suppliers:
+            distinct = {producers[address]: address for address in entries[parent]}
+            suppliers[parent] = tuple(distinct.values())
+        if parent == child:
+            continue
+        for source in suppliers[parent]:
+            for target in entries[child]:
+                declared[OccurrenceRelation(source=source, target=target)] = None
+    return tuple(declared)
+
+
+def _not_an_input(artifact_id: str) -> PassthroughValidationError:
+    msg = f"Returned artifact {artifact_id!r} is not an input of this step"
+    return PassthroughValidationError(msg)
 
 
 def _select_entries(
@@ -143,8 +181,7 @@ def _select_entries(
     selected = []
     for artifact_id in artifact_ids:
         if artifact_id not in entries:
-            msg = f"Returned artifact {artifact_id!r} is not an input of this step"
-            raise PassthroughValidationError(msg)
+            raise _not_an_input(artifact_id)
         members = entries[artifact_id]
         position = used.get(artifact_id, 0)
         used[artifact_id] = position + 1

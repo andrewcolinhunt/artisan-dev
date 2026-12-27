@@ -38,6 +38,7 @@ from artisan.execution.recording.commands import CommandRecorder
 from artisan.execution.recording.durable import configuration_recorder
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.operations.base.store_access import store_access
+from artisan.operations.curator.declare_lineage import DeclareLineage
 from artisan.orchestration.engine.pipeline_inputs import (
     FrozenPipelineInputs,
     complete_pipeline_inputs,
@@ -83,6 +84,14 @@ class CapturedStepRequest:
     def reads_store(self) -> bool:
         """Whether this is a curator that declares no store access and has no recipe."""
         return _reads_store(self.definition)
+
+    def pairs_by_position(self) -> bool:
+        """Whether this step declares lineage between the items at equal positions."""
+        operation = self.instantiate()
+        return (
+            isinstance(operation, DeclareLineage)
+            and operation.params.pairing == GroupByStrategy.ZIP
+        )
 
     def instantiate(self) -> Instance:
         """Restore only the caller-authorized class and detached parameters."""
