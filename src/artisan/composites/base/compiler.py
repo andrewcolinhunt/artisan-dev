@@ -26,6 +26,7 @@ from artisan.composites.base.snapshots import (
     parameter_class,
 )
 from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.operations.base.passthrough import is_input_selection
 from artisan.schemas.composites.plan import ExecutionRecipe, InvocationPolicy
 from artisan.schemas.enums import GroupByStrategy
 from artisan.schemas.execution.batch_strategy import BatchStrategy
@@ -43,13 +44,19 @@ def compile_definition(
     group_by: GroupByStrategy | None = None,
     batch_strategy: BatchStrategy | Mapping[str, object] | None = None,
     tool: ToolSpec | Mapping[str, object] | None = None,
+    allow_curator: bool = False,
 ) -> CompiledPlan:
-    """Compile trusted code and fixed inputs without execution or provisioning."""
+    """Compile trusted code and fixed inputs without execution or provisioning.
+
+    Only a pipeline step can run a curator, so only its caller allows one.
+    """
     instance = instantiate_parameters(_definition_class(definition), params)
     selection = normalize_root_selection(
         instance, group_by=group_by, batch_strategy=batch_strategy, tool=tool
     )
-    plan = _compile_instance(definition, instance, (), selection)
+    plan = _compile_instance(
+        definition, instance, (), selection, allow_curator=allow_curator
+    )
     return bind_called_operations(plan, capture_called_operations(called_operations))
 
 
@@ -108,7 +115,12 @@ def compile_captured_definition(
         else None
     )
     plan = _compile_instance(
-        definition, instance, (), RootSelection(policy, tool), captured=recipe
+        definition,
+        instance,
+        (),
+        RootSelection(policy, tool),
+        captured=recipe,
+        allow_curator=True,
     )
     if recipe.called_operations and not called_operations:
         msg = "Replay requires trusted configured operation definitions"
@@ -146,10 +158,14 @@ def _compile_instance(
     selection: RootSelection,
     *,
     captured: ExecutionRecipe | None = None,
+    allow_curator: bool = False,
 ) -> CompiledPlan:
     recipe = selection.apply_and_snapshot(instance)
     if isinstance(instance, OperationDefinition):
-        _validate_creator_policy(instance, nested=bool(stack))
+        if instance._kind() == "curator":
+            _validate_curator(instance, allowed=allow_curator)
+        else:
+            _validate_creator_policy(instance, nested=bool(stack))
         return CompiledPlan(
             definition,
             ExecutionRecipe(**recipe.model_dump()),
@@ -170,10 +186,16 @@ def _definition_class(value: object) -> Definition:
     return value
 
 
-def _validate_creator_policy(instance: OperationDefinition, *, nested: bool) -> None:
-    if instance._kind() != "creator":
+def _validate_curator(instance: OperationDefinition, *, allowed: bool) -> None:
+    if not allowed:
         msg = "Curators cannot run inside compositions or standalone executors"
         raise ValueError(msg)
+    if not is_input_selection(type(instance).execute_curator):
+        msg = f"Curator {instance.name!r} reads the store, so it has no recipe"
+        raise ValueError(msg)
+
+
+def _validate_creator_policy(instance: OperationDefinition, *, nested: bool) -> None:
     if instance.runtime_defined_inputs:
         msg = "Composition calls require statically declared input roles"
         raise ValueError(msg)

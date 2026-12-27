@@ -45,7 +45,12 @@ class AdmissionReference(_AdmissionModel):
 
 
 class AdmissionRecord(_AdmissionModel):
-    """Required recipe and exact input evidence persisted before dispatch."""
+    """Required recipe and exact input evidence persisted before dispatch.
+
+    An admission holds a copy of all input content, unless ``inputs_by_reference``
+    says that the content stays in the store. Creators cannot reach the store, so
+    they always get copies.
+    """
 
     domain: Literal["artisan.assignment-admission"] = "artisan.assignment-admission"
     attempt: AssignmentAttempt
@@ -57,6 +62,7 @@ class AdmissionRecord(_AdmissionModel):
     external_bindings: tuple[ManagedArtifactBinding, ...] = ()
     access_digest: ContentDigest | None = None
     access_artifact_ids: tuple[ContentDigest, ...] = ()
+    inputs_by_reference: bool = False
 
     @model_validator(mode="after")
     def _validate_evidence(self) -> Self:
@@ -76,6 +82,14 @@ class AdmissionRecord(_AdmissionModel):
             )
         ):
             msg = "Admission contains only boundary inputs and frozen context"
+            raise ValueError(msg)
+        if self.inputs_by_reference and (
+            self.recipe.definition.kind != "curator"
+            or self.tables
+            or self.carriers
+            or self.access_digest is not None
+        ):
+            msg = "Only a curator can admit inputs by reference, and without copies"
             raise ValueError(msg)
         filenames = [item.filename for item in self.tables]
         paths = [item.table_path for item in self.tables]

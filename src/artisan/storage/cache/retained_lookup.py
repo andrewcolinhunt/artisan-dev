@@ -141,6 +141,7 @@ def _admitted_key(
         files_root=committer.files_root,
         fs=committer.fs,
         verify_producer=partial(committer._verify_producer, _read=read),
+        verify_stored=read.require_stored,
     ) as captured:
         return retained_unit_key(
             captured.record.recipe, admission.attempt, captured.record.boundary

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -59,6 +59,24 @@ class UnregisteredArtifact(AcceptedArtifact):
     def artifact(self) -> Artifact:
         """Fail on access, so other artifacts in the same result stay readable."""
         raise unregistered_type_error(self.__dict__["artifact_type"])
+
+
+class RecordedArtifact(AcceptedArtifact):
+    """An accepted occurrence read from its records, without its content."""
+
+    artifact_id: str
+    artifact_type: str
+
+    def __init__(self, reference: AcceptedProducer, item: ProjectedOccurrence) -> None:
+        object.__setattr__(self, "reference", reference)
+        object.__setattr__(self, "artifact_id", item.artifact_id)
+        object.__setattr__(self, "artifact_type", item.artifact_type)
+
+    @property
+    def artifact(self) -> Artifact:
+        """Fail on access, because the content was left in the store."""
+        msg = f"The content of artifact {self.artifact_id} was not read"
+        raise StoreIntegrityError(msg)
 
 
 class AcceptedContent(Mapping[OccurrenceAddress, Artifact]):
@@ -174,6 +192,7 @@ class RetainedReader:
         plan = snapshot.verified_plan(receipt)
         projection = snapshot.projection_metadata(receipt)
         content = self._content(plan, snapshot)
+        content |= self._referenced_content(plan, projection, content.keys(), snapshot)
         registered = ArtifactTypeDef.get_all()
         loaded = {}
         unregistered = {}
@@ -206,6 +225,49 @@ class RetainedReader:
             tuple(accepted[address] for address in projection.support),
         )
 
+    def _recorded_outputs(
+        self, receipt: SealedDelivery, snapshot: RetainedReadSnapshot
+    ) -> tuple[AcceptedRole, ...]:
+        """Read output membership without the content that it names."""
+        projection = snapshot.projection_metadata(receipt)
+        items = {item.address: item for item in projection.occurrences}
+        return tuple(
+            AcceptedRole(
+                group.role,
+                tuple(
+                    RecordedArtifact(_reference(receipt, address), items[address])
+                    for address in group.occurrences
+                ),
+            )
+            for group in projection.exports
+        )
+
+    def _referenced_content(
+        self,
+        plan: RetainedCommitPlan,
+        projection: BoundaryProjection,
+        stored_here: Collection[str],
+        snapshot: RetainedReadSnapshot,
+    ) -> dict[str, Artifact]:
+        """Read inputs by reference from the commits that stored them."""
+        from artisan.storage.core.stored_content import read_stored_content
+
+        registered = ArtifactTypeDef.get_all()
+        absent = [
+            item
+            for item in projection.occurrences
+            if item.artifact_type in registered and item.artifact_id not in stored_here
+        ]
+        if not absent:
+            return {}
+        committer = self.committer
+        if not read_admission_record(
+            plan.admission, delta_root=committer.delta_root, fs=committer.fs
+        ).inputs_by_reference:
+            msg = "Accepted result lacks content that its commit should have stored"
+            raise StoreIntegrityError(msg)
+        return read_stored_content(absent, snapshot)
+
     @contextmanager
     def capture_inputs(self, receipt: SealedDelivery) -> Iterator[CapturedAdmission]:
         """Capture the exact required recipe/context, including diagnostic results."""
@@ -228,6 +290,7 @@ class RetainedReader:
             files_root=self.committer.files_root,
             fs=self.committer.fs,
             verify_producer=partial(self.committer._verify_producer, _read=snapshot),
+            verify_stored=snapshot.require_stored,
         ) as captured:
             yield captured
 

@@ -189,6 +189,7 @@ class _CheckedDelivery:
     admission: CapturedAdmission
     captured: CapturedRetainedDelivery
     producers: Sequence[tuple[AcceptedProducer, ProjectedOccurrence]]
+    stored: Sequence[BoundaryProjection]
 
 
 def _never_cancelled() -> None:
@@ -438,6 +439,7 @@ class RetainedCommitter:
                 self._verify_complete(plan, controls)
                 return plan
         producers: list[tuple[AcceptedProducer, ProjectedOccurrence]] = []
+        stored: list[BoundaryProjection] = []
         admission = captures.enter_context(
             capture_admission(
                 reference,
@@ -445,6 +447,7 @@ class RetainedCommitter:
                 files_root=self.files_root,
                 fs=self.fs,
                 verify_producer=lambda *selected: producers.append(selected),
+                verify_stored=stored.append,
             )
         )
         captured = captures.enter_context(
@@ -455,7 +458,7 @@ class RetainedCommitter:
                 fs=self.fs,
             )
         )
-        return _CheckedDelivery(admission, captured, producers)
+        return _CheckedDelivery(admission, captured, producers, stored)
 
     def _changed_producers(
         self,
@@ -468,6 +471,8 @@ class RetainedCommitter:
             for receipt, unit in checked.items():
                 check_cancelled()
                 try:
+                    for inputs in unit.stored:
+                        read.require_stored(inputs)
                     for producer, boundary in unit.producers:
                         self._verify_producer(producer, boundary, _read=read)
                 except Exception as error:

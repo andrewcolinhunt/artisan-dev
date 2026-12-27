@@ -42,6 +42,7 @@ def verify_cache_source(
             files_root=committer.files_root,
             fs=committer.fs,
             verify_producer=partial(committer._verify_producer, _read=read),
+            verify_stored=read.require_stored,
         ) as current:
             key = retained_cache_key(
                 current.record.recipe, admission.attempt, current.record.boundary

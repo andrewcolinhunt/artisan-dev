@@ -64,7 +64,7 @@ class RetainedReplayPreparation:
     source: ScientificExecutionSource | FailedScientificExecutionSource
     plan: CompiledPlan
     boundary: BoundaryProjection
-    artifacts: Mapping[OccurrenceAddress, Artifact]
+    artifacts: Mapping[OccurrenceAddress, Artifact] | None
     runtime_env: Mapping[str, str] = field(repr=False)
     allow_code_change: bool
 
@@ -201,6 +201,7 @@ def _capture_source(
             files_root=committer.files_root,
             fs=committer.fs,
             verify_producer=partial(committer._verify_producer, _read=read),
+            verify_stored=read.require_stored,
         ) as captured,
     ):
         yield captured
@@ -271,9 +272,9 @@ def _registered_plan(
 
 def _rebind_inputs(
     boundary: BoundaryProjection,
-    artifacts: Mapping[OccurrenceAddress, Artifact],
+    artifacts: Mapping[OccurrenceAddress, Artifact] | None,
     invocation_id: str,
-) -> tuple[BoundaryProjection, Mapping[OccurrenceAddress, Artifact]]:
+) -> tuple[BoundaryProjection, Mapping[OccurrenceAddress, Artifact] | None]:
     addresses: dict[OccurrenceAddress, OccurrenceAddress] = {}
     roles = []
     for group in boundary.boundary_inputs:
@@ -348,6 +349,8 @@ def _rebind_inputs(
         associations=(),
         references=(),
     )
+    if artifacts is None:
+        return rebound, None
     return rebound, MappingProxyType(
         {addresses[address]: artifact for address, artifact in artifacts.items()}
     )

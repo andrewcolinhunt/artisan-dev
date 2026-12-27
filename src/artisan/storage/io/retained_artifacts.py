@@ -71,12 +71,23 @@ def retained_content(
 def validate_retained_membership(
     projection: BoundaryProjection,
     staged: Mapping[str, Artifact],
-    boundary_artifacts: Mapping[OccurrenceAddress, Artifact],
+    boundary_artifacts: Mapping[OccurrenceAddress, Artifact] | None,
     *,
     artifact_fs: AbstractFileSystem | None = None,
 ) -> dict[OccurrenceAddress, Artifact]:
-    """Validate trusted input bytes, staged content and exact required references."""
+    """Validate trusted input bytes, staged content and exact required references.
+
+    Without boundary artifacts the inputs are by reference. Their content is not
+    here to check, so the result may only pass inputs on.
+    """
     boundary = projection.boundary_addresses()
+    if boundary_artifacts is None:
+        if staged or any(
+            item.address not in boundary for item in projection.occurrences
+        ):
+            msg = "A result with inputs by reference cannot hold new artifacts"
+            raise StoreIntegrityError(msg)
+        return {}
     if set(boundary_artifacts) != boundary:
         msg = "Trusted artifact inventory must match the frozen boundary exactly"
         raise StoreIntegrityError(msg)

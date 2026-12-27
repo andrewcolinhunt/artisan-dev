@@ -57,15 +57,20 @@ from artisan.utils.hashing import (
 from artisan.utils.path import uri_join
 
 type ProducerVerifier = Callable[[AcceptedProducer, ProjectedOccurrence], None]
+type StoredInputVerifier = Callable[[BoundaryProjection], None]
+"""Prove from metadata that inputs by reference are in the store as described."""
 
 
 @dataclass(frozen=True)
 class CapturedAdmission:
-    """Validated input records with managed carriers and external access evidence."""
+    """Validated input records with managed carriers and external access evidence.
+
+    ``artifacts`` is None if the inputs are by reference.
+    """
 
     record: AdmissionRecord
     reference: AdmissionReference
-    artifacts: Mapping[OccurrenceAddress, Artifact]
+    artifacts: Mapping[OccurrenceAddress, Artifact] | None
     carriers: Mapping[str, ManagedCarrier]
     external_access: ExternalAccessRecord | None = None
 
@@ -149,10 +154,41 @@ def publish_admission(
                 uri_join(directory, "external-access.json"),
                 canonical_json_bytes(external_access.model_dump(mode="json")),
             )
-        encoded = canonical_json_bytes(record.model_dump(mode="json"))
-        publish_immutable_bytes(fs, uri_join(directory, "admission.json"), encoded)
+        return _publish_record(record, directory, fs)
+
+
+def publish_reference_admission(
+    attempt: AssignmentAttempt,
+    recipe: ExecutionRecipe,
+    boundary: BoundaryProjection,
+    *,
+    step_number: int,
+    delta_root: str,
+    fs: AbstractFileSystem,
+    verify_stored: StoredInputVerifier,
+) -> AdmissionReference:
+    """Publish inputs whose content stays in the store, without reading it."""
+    assert_retained_store(delta_root, fs)
+    record = AdmissionRecord(
+        attempt=attempt,
+        step_number=step_number,
+        recipe=recipe,
+        boundary=boundary,
+        tables=(),
+        inputs_by_reference=True,
+    )
+    _validate_input_contract(record.recipe, record.boundary)
+    verify_stored(record.boundary)
+    return _publish_record(record, admission_directory(delta_root, record.attempt), fs)
+
+
+def _publish_record(
+    record: AdmissionRecord, directory: str, fs: AbstractFileSystem
+) -> AdmissionReference:
+    encoded = canonical_json_bytes(record.model_dump(mode="json"))
+    publish_immutable_bytes(fs, uri_join(directory, "admission.json"), encoded)
     return AdmissionReference(
-        attempt=attempt, record_digest=compute_content_digest(encoded)
+        attempt=record.attempt, record_digest=compute_content_digest(encoded)
     )
 
 
@@ -164,6 +200,7 @@ def capture_admission(
     files_root: str,
     fs: AbstractFileSystem,
     verify_producer: ProducerVerifier | None = None,
+    verify_stored: StoredInputVerifier | None = None,
 ) -> Iterator[CapturedAdmission]:
     """Reload the exact journal-bound admission without importing recorded code."""
     assert_retained_store(delta_root, fs)
@@ -180,6 +217,7 @@ def capture_admission(
         files_root=files_root,
         fs=fs,
         verify_producer=verify_producer,
+        verify_stored=verify_stored,
         check_producers=True,
     ) as captured:
         yield captured
@@ -227,6 +265,7 @@ def load_staged_admission(
         files_root=str(carriers_root),
         fs=fs,
         verify_producer=None,
+        verify_stored=None,
         check_producers=False,
     ) as captured:
         yield captured
@@ -285,8 +324,17 @@ def _hydrate_admission(
     files_root: str,
     fs: AbstractFileSystem,
     verify_producer: ProducerVerifier | None,
+    verify_stored: StoredInputVerifier | None,
     check_producers: bool,
 ) -> Iterator[CapturedAdmission]:
+    if record.inputs_by_reference:
+        if check_producers:
+            if verify_stored is None:
+                msg = "Inputs by reference require verification against their store"
+                raise StoreIntegrityError(msg)
+            verify_stored(record.boundary)
+        yield CapturedAdmission(record, reference, None, MappingProxyType({}))
+        return
     locations = {}
     for carrier in record.carriers:
         location = uri_join(files_root, carrier.relative_path)
@@ -329,6 +377,8 @@ def _hydrate_admission(
 def _read_external_access(
     record: AdmissionRecord, directory: str, fs: AbstractFileSystem
 ) -> ExternalAccessRecord | None:
+    if record.inputs_by_reference:
+        return None
     expected = {
         item.artifact_id
         for item in record.boundary.occurrences
@@ -439,14 +489,15 @@ def _validate_input_contract(
             validate_partition_shape(roles, recipe.policy)
         except ValueError as error:
             raise StoreIntegrityError(str(error)) from error
-    if (
-        roles.keys() - specs.keys()
-        or {role for role, spec in specs.items() if spec.required} - roles.keys()
-    ):
+    if (not recipe.runtime_defined_inputs and roles.keys() - specs.keys()) or {
+        role for role, spec in specs.items() if spec.required
+    } - roles.keys():
         msg = "Admitted input roles disagree with the frozen recipe"
         raise StoreIntegrityError(msg)
     occurrences = {item.address: item for item in boundary.occurrences}
     for role, addresses in roles.items():
+        if role not in specs:
+            continue
         for address in addresses:
             if not ArtifactTypes.matches(
                 specs[role].artifact_type, occurrences[address].artifact_type

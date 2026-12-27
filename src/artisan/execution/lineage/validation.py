@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+
 from artisan.execution.exceptions import (
     ArtifactValidationError,
     LineageCompletenessError,
@@ -11,12 +13,13 @@ from artisan.execution.inputs._validation import is_hex_id
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.types import ArtifactTypes
 from artisan.schemas.provenance.lineage_mapping import LineageMapping
+from artisan.schemas.provenance.projection import ProjectedOccurrence
 from artisan.schemas.specs.output_spec import OutputSpec
 
 
 def validate_artifacts_match_specs(
-    artifacts: dict[str, list[Artifact]],
-    output_specs: dict[str, OutputSpec],
+    artifacts: Mapping[str, Sequence[Artifact | ProjectedOccurrence]],
+    output_specs: Mapping[str, OutputSpec],
     *,
     allow_dynamic_outputs: bool = False,
     check_required_roles: bool = True,

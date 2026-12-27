@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -10,22 +10,26 @@ from typing import TYPE_CHECKING, Any
 import polars as pl
 
 from artisan.errors import StoreIntegrityError
+from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import (
     AcceptedCuratorOccurrence,
+    AcceptedOccurrence,
     AcceptedProducer,
     BoundaryProjection,
     ProjectedOccurrence,
 )
 from artisan.storage.core.committed_scan import (
     TableKeyIndex,
+    _visibility_expression,
     scan_plan_keys,
     verify_snapshot_effect,
 )
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.io.curator_control import CandidatePlan
+from artisan.storage.io.curator_plan import CuratorCommitPlan
 from artisan.storage.io.delta_files import DeltaSnapshot
 from artisan.storage.io.logical_control import control_for
 from artisan.storage.io.projection_encoding import decode_projection
@@ -83,6 +87,9 @@ class RetainedReadSnapshot:
         self._verified: set[SealedDelivery] = set()
         self._projections: dict[SealedDelivery, BoundaryProjection] = {}
         self._producers: dict[
+            tuple[str, str], dict[OccurrenceAddress, ProjectedOccurrence]
+        ] = {}
+        self._recorded: dict[
             tuple[str, str], dict[OccurrenceAddress, ProjectedOccurrence]
         ] = {}
 
@@ -183,16 +190,104 @@ class RetainedReadSnapshot:
         self, producer: AcceptedProducer
     ) -> ProjectedOccurrence | None:
         """Find one exact occurrence, verifying its complete producer once per read."""
-        if isinstance(producer, AcceptedCuratorOccurrence):
-            owner = producer.step_run_id, producer.plan_digest
-        else:
-            owner = producer.delivery_id, producer.seal_digest
+        owner = _producer_owner(producer)
         if owner not in self._producers:
             self.check_cancelled()
             self._producers[owner] = {
                 item.address: item for item in self._verified_occurrences(producer)
             }
         return self._producers[owner].get(producer.address)
+
+    def require_stored(self, boundary: BoundaryProjection) -> None:
+        """Prove inputs by reference from recorded metadata, without reading content.
+
+        Every artifact must have a committed row of its type, and every entry that
+        names a producer must match that producer's accepted output.
+        """
+        types = {item.artifact_id: item.artifact_type for item in boundary.occurrences}
+        if self.stored_types(types.keys()) != types:
+            msg = "Admitted input type differs from the stored artifact"
+            raise StoreIntegrityError(msg)
+        occurrences = {item.address: item for item in boundary.occurrences}
+        for entry in boundary.input_attribution:
+            if entry.producer is None:
+                continue
+            recorded = self.recorded_occurrence(entry.producer)
+            item = occurrences[entry.boundary]
+            if (recorded.artifact_id, recorded.artifact_type) != (
+                item.artifact_id,
+                item.artifact_type,
+            ):
+                msg = "Admitted input differs from its accepted producer output"
+                raise StoreIntegrityError(msg)
+
+    def stored_types(self, artifact_ids: Collection[str]) -> dict[str, str]:
+        """Return the type of each committed artifact, or raise if one is missing."""
+        if not artifact_ids:
+            return {}
+        rows = self._committed_keys(TablePath.ARTIFACT_INDEX.value, artifact_ids)
+        types = dict(rows.select("artifact_id", "artifact_type").iter_rows())
+        stored: set[str] = set()
+        for kind in set(types.values()):
+            table_path = ArtifactTypeDef.get_table_path(kind)
+            members = [key for key, value in types.items() if value == kind]
+            stored.update(self._committed_keys(table_path, members)["artifact_id"])
+        missing = sorted(set(artifact_ids) - stored)
+        if missing:
+            msg = f"Artifacts are not in this store: {missing[:3]}"
+            raise StoreIntegrityError(msg)
+        return types
+
+    def _committed_keys(
+        self, table_path: str, artifact_ids: Collection[str]
+    ) -> pl.DataFrame:
+        columns = ["artifact_id"]
+        if table_path == TablePath.ARTIFACT_INDEX.value:
+            columns.append("artifact_type")
+        return (
+            pl.scan_delta(self.snapshot(table_path).delta)
+            .filter(
+                pl.col("artifact_id").is_in(list(artifact_ids)),
+                _visibility_expression(table_path, self.controls),
+            )
+            .select(columns)
+            .collect()
+        )
+
+    def recorded_occurrence(self, producer: AcceptedProducer) -> ProjectedOccurrence:
+        """Find one accepted output from its records, without reading its content."""
+        owner = _producer_owner(producer)
+        if owner not in self._recorded:
+            self.check_cancelled()
+            self._recorded[owner] = {
+                item.address: item for item in self._recorded_occurrences(producer)
+            }
+        if producer.address not in self._recorded[owner]:
+            msg = "Selected producer has no such accepted output"
+            raise StoreIntegrityError(msg)
+        return self._recorded[owner][producer.address]
+
+    def _recorded_occurrences(
+        self, producer: AcceptedProducer
+    ) -> tuple[ProjectedOccurrence, ...]:
+        if isinstance(producer, AcceptedCuratorOccurrence):
+            from artisan.storage.core.curator_reader import CuratorReader
+
+            plan = CuratorReader(self.committer)._metadata(
+                producer.step_run_id, producer.plan_digest, self
+            )
+            if not isinstance(plan, CuratorCommitPlan):
+                msg = "Selected curator producer did not execute its result"
+                raise StoreIntegrityError(msg)
+            return tuple(item.occurrence for item in plan.projection.occurrences)
+        return self.projection_metadata(self._producer_receipt(producer)).occurrences
+
+    def _producer_receipt(self, producer: AcceptedOccurrence) -> SealedDelivery:
+        receipt = self.plan_for_delivery(producer.delivery_id).receipt
+        if receipt.seal_digest != producer.seal_digest:
+            msg = "Selected producer has another complete seal"
+            raise StoreIntegrityError(msg)
+        return receipt
 
     def _verified_occurrences(
         self, producer: AcceptedProducer
@@ -206,11 +301,7 @@ class RetainedReadSnapshot:
                 for item in result.projection.occurrences
                 if item.occurrence.address not in result.artifacts.unregistered
             )
-        plan = self.plan_for_delivery(producer.delivery_id)
-        if plan.receipt.seal_digest != producer.seal_digest:
-            msg = "Selected producer has another complete seal"
-            raise StoreIntegrityError(msg)
-        return self.projection(plan.receipt).occurrences
+        return self.projection(self._producer_receipt(producer)).occurrences
 
     def plan_for_delivery(self, delivery_id: str) -> RetainedCommitPlan:
         """Resolve exact completed ownership without treating metadata as payload proof."""
@@ -300,3 +391,9 @@ class RetainedReadSnapshot:
                 tables, delivery=receipt.delivery
             )
         return self._projections[receipt]
+
+
+def _producer_owner(producer: AcceptedProducer) -> tuple[str, str]:
+    if isinstance(producer, AcceptedCuratorOccurrence):
+        return producer.step_run_id, producer.plan_digest
+    return producer.delivery_id, producer.seal_digest

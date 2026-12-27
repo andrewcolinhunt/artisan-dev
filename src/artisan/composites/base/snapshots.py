@@ -30,10 +30,13 @@ type Instance = OperationDefinition | CompositeDefinition
 def definition_snapshot(instance: Instance) -> DefinitionContract:
     """Freeze scientific defaults without code, transport or environment objects."""
     definition = type(instance)
-    composite = isinstance(instance, CompositeDefinition)
     return DefinitionContract(
         definition=DefinitionIdentity(
-            kind="composite" if composite else "creator",
+            kind=(
+                "composite"
+                if isinstance(instance, CompositeDefinition)
+                else instance._kind()
+            ),
             name=definition.name,
             version=definition.version,
             module=definition.__module__,
@@ -45,6 +48,10 @@ def definition_snapshot(instance: Instance) -> DefinitionContract:
         policy=invocation_policy(instance),
         execution=execution_contract(instance),
         cacheable=definition.cacheable,
+        runtime_defined_inputs=(
+            isinstance(instance, OperationDefinition)
+            and instance.runtime_defined_inputs
+        ),
     )
 
 

@@ -149,13 +149,16 @@ def stage_retained_result(
 @contextmanager
 def capture_retained_delivery(
     receipt: SealedDelivery,
-    boundary_artifacts: Mapping[OccurrenceAddress, Artifact],
+    boundary_artifacts: Mapping[OccurrenceAddress, Artifact] | None,
     *,
     expected_recipe: ExecutionRecipe,
     fs: AbstractFileSystem,
     artifact_fs: AbstractFileSystem | None = None,
 ) -> Iterator[CapturedRetainedDelivery]:
-    """Capture and verify a sealed delivery without publication or acceptance."""
+    """Capture and verify a sealed delivery without publication or acceptance.
+
+    ``boundary_artifacts`` is None if the admitted inputs are by reference.
+    """
     receipt = SealedDelivery.model_validate(receipt)
     if expected_recipe.digest != receipt.delivery.attempt.recipe_digest:
         msg = "Retained delivery does not match the admitted recipe"
@@ -201,7 +204,7 @@ def capture_retained_delivery(
         artifacts = validate_retained_membership(
             projection, content, boundary_artifacts, artifact_fs=artifact_fs or fs
         )
-        _validate_outputs(expected_recipe, projection, artifacts)
+        _validate_outputs(expected_recipe, projection)
         yield CapturedRetainedDelivery(
             manifest,
             receipt,
@@ -288,17 +291,14 @@ def _projection_digest(projection: BoundaryProjection) -> str:
     )
 
 
-def _validate_outputs(
-    recipe: ExecutionRecipe,
-    projection: BoundaryProjection,
-    artifacts: Mapping[OccurrenceAddress, Artifact],
-) -> None:
+def _validate_outputs(recipe: ExecutionRecipe, projection: BoundaryProjection) -> None:
     specs = {
         item.role: OutputSpec(artifact_type=item.artifact_type, required=item.required)
         for item in recipe.outputs
     }
+    occurrences = {item.address: item for item in projection.occurrences}
     outputs = {
-        group.role: [artifacts[address] for address in group.occurrences]
+        group.role: [occurrences[address] for address in group.occurrences]
         for group in projection.exports
     }
     validate_artifacts_match_specs(outputs, specs)

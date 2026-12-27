@@ -218,6 +218,7 @@ def verify_step_inputs(
                 files_root=committer.files_root,
                 fs=committer.fs,
                 verify_producer=partial(committer._verify_producer, _read=_read),
+                verify_stored=_read.require_stored,
             ) as captured:
                 keys.append(
                     retained_cache_key(
