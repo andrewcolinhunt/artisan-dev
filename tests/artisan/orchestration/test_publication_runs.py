@@ -467,10 +467,12 @@ def test_export_rejects_structurally_valid_changed_selected_terminal(
     assert not (tmp_path / "bundle").exists()
 
 
+@pytest.mark.parametrize("cancelled", [False, True])
 def test_unresolved_claim_is_not_inferred_complete_from_worker_seal(
     committer: RetainedCommitter,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    cancelled: bool,
 ) -> None:
     _, receipt = admit_case(committer, tmp_path, kind="alias")
 
@@ -483,6 +485,8 @@ def test_unresolved_claim_is_not_inferred_complete_from_worker_seal(
         scope.setattr(committer, "_checkpoint", stop)
         with pytest.raises(RuntimeError, match="durable claim"):
             committer.accept(receipt)
+    if cancelled:
+        committer.journal.cancel(receipt.delivery.attempt)
     with pytest.raises(StoreIntegrityError, match="unresolved"):
         _export(committer, tmp_path / "bundle")
     assert not (tmp_path / "bundle").exists()
