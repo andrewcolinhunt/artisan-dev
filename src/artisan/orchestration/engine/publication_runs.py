@@ -173,17 +173,18 @@ def _capture_runs(
         ):
             msg = "Run publication has incomplete selected evidence"
             raise StoreIntegrityError(msg)
-        # Every step is terminal here, so a fenced unit is settled without a result.
-        assignments = tuple(
-            state for state in committer.journal.all_states() if not state.cancelled
-        )
+        assignments = committer.journal.all_states()
         resolved = {
             reference.attempt.assignment.assignment_id
             for plan in plans.values()
             if isinstance(plan, StepResultPlan)
             for reference in plan.decision_admissions
         }
-        if tuple(_assignment_items(assignments, plans, resolved)):
+        # A unit cancelled without a result is settled, because its step has ended.
+        if any(
+            item.classification != "ineligible"
+            for item in _assignment_items(assignments, plans, resolved)
+        ):
             msg = "Run publication has unresolved assignment ownership"
             raise StoreIntegrityError(msg)
         sources: dict[str, ExecutionSource] = {}
