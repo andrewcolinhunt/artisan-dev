@@ -163,7 +163,9 @@ staging fails. Streams support static roles and explicit input parents; see
 [streamed curator results](../how-to-guides/writing-curator-operations.md#artifactstreamresult-emit-one-draft-at-a-time).
 
 **`PassthroughResult`** forwards existing artifact IDs without creating artifacts.
-Filter and Merge use this pattern to select which artifacts continue.
+Filter and Merge use this pattern to select which artifacts continue. Merge keeps
+the order and repeats of its inputs. Filter returns each artifact once, in no
+particular order.
 
 ### Explicit lineage in ArtifactResult
 
@@ -388,7 +390,7 @@ artifact separately.
 step fails when two items of different pairs are more closely related to each
 other than each is to its own partner: they share every ancestor that the partner
 shares, and at least one more. This finds streams that a curator such as `Filter`
-or `Merge` reordered, and streams that lost different items. Ties and unrelated
+reordered, and streams that lost different items. Ties and unrelated
 streams keep the given order, and so do inputs passed as registered artifact IDs.
 In a refinement loop, items made from the same round's design can be paired in
 order across all rounds, although each round descends from the one before. The

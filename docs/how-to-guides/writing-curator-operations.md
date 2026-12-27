@@ -119,6 +119,9 @@ return PassthroughResult(
 
 The `passthrough` dict maps output role names to lists of artifact ID strings.
 
+An output role holds each returned artifact once, sorted by ID. `Merge` is an exception:
+its output keeps the order and the repeats of its inputs.
+
 ### `ArtifactResult` — create new artifacts
 
 Artifact-producing operations return new drafts. In this fragment, `file_ref` is the
@@ -598,8 +601,10 @@ see how many artifacts would survive after each criterion.
 
 ### Merge
 
-Union multiple artifact streams into one. The curator routes IDs without
-consuming artifact content. Pipeline preparation still verifies input integrity.
+Union multiple artifact streams into one. The output keeps the order of the streams
+and of the artifacts in each stream, and an artifact that is supplied twice is in the
+output twice. The step routes IDs and reads no artifact content; it checks that each
+input is a recorded output of its producer.
 
 ```python
 from artisan.operations.curator import Merge

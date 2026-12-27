@@ -78,6 +78,13 @@ User-facing changes are recorded here using
 
 ### Changed
 
+- **`Merge` keeps the order and the repeats of its inputs.** Before, its output held each
+  artifact once, sorted by ID. An artifact that is in two merged streams is now in the
+  output twice, so a later step processes it twice. `ZIP` pairs a merged stream by
+  position when the order is right. A `Merge` step is recorded like a creator step with
+  one unit: `cancel_unit`, `metadata["cache_reuse"]`, and replay work as for creators,
+  and it no longer reads the content of its inputs. See
+  [merging branches](docs/how-to-guides/building-a-pipeline.md#merging-branches).
 - **Units that finish together are committed together.** A step with many small units
   finishes sooner and writes far fewer files: 100 one-artifact units make 69 Delta
   commits instead of 906. Each unit is still checked, selected, and recovered on its
@@ -101,8 +108,7 @@ User-facing changes are recorded here using
   gone. See [empty inputs](docs/concepts/error-handling.md#empty-inputs-skip-a-step).
 - **`ZIP` fails instead of pairing the wrong items.** A step or `DeclareLineage`
   that pairs by position now fails when recorded ancestry shows that two items of
-  different pairs belong together, for example after `Filter` or `Merge` reordered
-  one input. The error names the items and says how to pair them. An intended order
+  different pairs belong together, for example after `Filter` reordered one input. The error names the items and says how to pair them. An intended order
   that it refuses, such as a negative control, can be passed as registered artifact
   IDs. See
   [misplaced pairs](docs/how-to-guides/building-a-pipeline.md#fix-misplaced-pairs).
@@ -187,9 +193,9 @@ User-facing changes are recorded here using
   persistence. Output occurrences preserve order, repetition, and exact producer
   attribution even when content deduplicates. See
   [composition](docs/concepts/composites-and-composition.md).
-- **Breaking: Artisan store format v2.** Stores use
-  `{"format":"artisan.store","version":2}`. Acceptance and recovery require the
-  recorded owner and complete verified result. Version 2 tables keep their complete
+- **Breaking: Artisan store format v3.** Stores use
+  `{"format":"artisan.store","version":3}`. Acceptance and recovery require the
+  recorded owner and complete verified result. Version 3 tables keep their complete
   transaction log. Stores from earlier development versions, which could stop
   opening 30 days after a curator step, are rejected. Incompatible or unlabeled store
   roots reject with `IncompatibleStoreError` without mutation; use fresh Delta
