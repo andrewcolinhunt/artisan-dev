@@ -222,8 +222,9 @@ different mode for each role. Non-hydrated artifacts are not materialized to dis
 Before cache lookup or dispatch, the orchestrator still loads input content
 to validate identities and verifies external bytes. Filter can therefore route
 dataset IDs while pipeline preparation still reads their content. Merge is an
-exception: its inputs are checked against the records of the store, and their
-content is not read.
+exception: its inputs are first checked only against the records of the store. The
+controller verifies their content without loading them when it accepts or reuses the
+result.
 For supported result queries, see
 [Reading pipeline results](storage-and-delta-lake.md#reading-pipeline-results).
 
