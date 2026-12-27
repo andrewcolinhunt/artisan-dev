@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from enum import StrEnum
 from typing import Any, ClassVar
 
 import pytest
 from fixtures.retained_execution import NativeRunner, NativeSoftware
+from fixtures.unmarked_curator import ReadLinks
 
 from artisan.inspection import inspect_evidence
-from artisan.operations.base import OperationDefinition
 from artisan.operations.curator import Merge
 from artisan.operations.examples import (
     DataGenerator,
@@ -19,11 +18,8 @@ from artisan.operations.examples import (
 from artisan.orchestration import PipelineManager
 from artisan.orchestration._run_display import software_notices
 from artisan.schemas.enums import CachePolicy
-from artisan.schemas.execution.curator_result import PassthroughResult
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
-from artisan.schemas.specs.input_spec import InputSpec
-from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.io.assignment_journal import AssignmentJournal
 
 from .test_cache_policies import _generate, _pipeline, _PolicyNested, _transform
@@ -215,31 +211,6 @@ def test_curator_steps_show_their_reason_in_the_run_output(pipeline_env):
         assert _shown(pipeline, merge(pipeline, source)) == ""
 
 
-class _ReadLinks(OperationDefinition):
-    """Pass the inputs on after reading every link in the store."""
-
-    name = "test_read_links"
-
-    class InputRole(StrEnum):
-        items = "items"
-
-    class OutputRole(StrEnum):
-        items = "items"
-
-    inputs: ClassVar = {"items": InputSpec(artifact_type="any")}
-    outputs: ClassVar = {"items": OutputSpec(artifact_type="any", required=False)}
-    hydrate_inputs: ClassVar[bool] = False
-    independent_input_streams: ClassVar[bool] = True
-
-    def execute_curator(
-        self, inputs: Any, step_number: int, artifact_store: Any
-    ) -> PassthroughResult:
-        del step_number
-        artifact_store.provenance.load_backward_map()
-        items = inputs["items"]["artifact_id"].to_list()
-        return PassthroughResult(passthrough={"items": items})
-
-
 def test_changed_store_reads_are_the_curator_reason(pipeline_env):
     with _pipeline(pipeline_env) as (pipeline, _):
         source = _generate(pipeline)
@@ -248,7 +219,7 @@ def test_changed_store_reads_are_the_curator_reason(pipeline_env):
             "not reused: store reads changed",
         ):
             result = pipeline.run(
-                _ReadLinks, inputs={"items": source.output("datasets")}
+                ReadLinks, inputs={"items": source.output("datasets")}
             )
             assert result.status == StepStatus.SUCCEEDED, result.error
             assert _shown(pipeline, result) == expected

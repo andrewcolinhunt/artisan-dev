@@ -10,10 +10,11 @@ from typing import ClassVar
 import polars as pl
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
+from fixtures.unmarked_curator import ReadLinks
 from pydantic import BaseModel, Field
 
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.curator import Filter, Merge
+from artisan.operations.curator import Merge
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.pipeline_manager import PipelineManager
 from artisan.schemas.artifact.csv import CSVArtifact
@@ -145,7 +146,7 @@ def test_merge_of_equal_content_from_a_changed_producer_is_reused(
 def test_same_content_from_changed_producer_does_not_reuse_curator_membership(
     tmp_path: Path,
 ) -> None:
-    curator, role = Filter, "passthrough"
+    curator, role = ReadLinks, "items"
     with _create(tmp_path) as first:
         runner = NativePipelineRunner(pipeline_store(first))
         source = first.run(RepeatableSource, step_runner=runner)

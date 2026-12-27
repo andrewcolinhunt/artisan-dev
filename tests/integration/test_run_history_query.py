@@ -20,6 +20,7 @@ from fixtures.history_ops import (
     TypedPassthrough,
     WaitForFile,
 )
+from fixtures.unmarked_curator import ReadLinks
 
 from artisan.cli import main
 from artisan.composites.examples import GenerateAndScore
@@ -472,6 +473,7 @@ def test_read_history_shows_settings_that_parameters_leave_out(
         pipeline.run(
             Filter, inputs={"passthrough": gen.output("datasets")}, name="filter"
         )
+        pipeline.run(ReadLinks, inputs={"items": gen.output("datasets")}, name="links")
         assert all(step.status == StepStatus.SUCCEEDED for step in pipeline), [
             step.error for step in pipeline
         ]
@@ -484,7 +486,8 @@ def test_read_history_shows_settings_that_parameters_leave_out(
         assert step["other_settings"].n_unique() == 2
     for name, contract, separate in (
         ("merge", ExecutionRecipe, "params_json"),
-        ("filter", CuratorDefinitionContract, "params_digest"),
+        ("filter", ExecutionRecipe, "params_json"),
+        ("links", CuratorDefinitionContract, "params_digest"),
     ):
         step = history.filter(pl.col("step_name") == name)
         settings = json.loads(step["other_settings"][0])

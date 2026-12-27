@@ -71,7 +71,6 @@ from artisan.schemas.artifact.external_descriptor import (
     PreparedExternalFiles,
     expected_receipt_digest,
 )
-from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
@@ -109,7 +108,6 @@ from artisan.storage.io.admission import (
     load_staged_admission,
     publish_admission,
 )
-from artisan.storage.io.curator_plan import CuratorCommitPlan, read_curator_plan
 from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
 from artisan.storage.io.retained_store import create_retained_store
 from artisan.utils.command_supervisor import (
@@ -955,20 +953,12 @@ def test_curator_and_creator_runner_confinement(tmp_path: Path) -> None:
         assert curator_only.calls == 0
         assert len(pipeline) == before_steps
 
-        committer = pipeline_store(pipeline)
-        plan = read_curator_plan(
-            committer.delta_root, filtered.step_run_id, committer.fs
-        )
-        assert isinstance(plan, CuratorCommitPlan)
-        execution_table = plan.effects.table(TablePath.EXECUTIONS.value)
-        assert execution_table is not None
-        ((filter_exec_id,),) = execution_table.row_keys
-        creator_exec_id, merge_exec_id = (
+        creator_exec_id, merge_exec_id, filter_exec_id = (
             pipeline._steps.attempts[step.step_run_id]
             .handles[0]
             .result()
             .delivery.delivery_id
-            for step in (generated, merged)
+            for step in (generated, merged, filtered)
         )
 
     for curator_op, exec_id in ((Filter, filter_exec_id), (Merge, merge_exec_id)):

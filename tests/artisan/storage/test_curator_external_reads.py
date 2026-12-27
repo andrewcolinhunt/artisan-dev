@@ -20,7 +20,6 @@ from artisan.execution.models.execution_unit import ExecutionUnit
 from artisan.execution.recording.curator_read_filesystem import CuratorReadFileSystem
 from artisan.execution.recording.parquet_writer import StagingResult
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.curator.filter import Filter
 from artisan.operations.curator.ingest_csv import IngestCSV
 from artisan.operations.curator.merge import Merge
 from artisan.orchestration.engine.retained_curator import CuratorResults
@@ -539,13 +538,12 @@ def test_stream_name_preserves_source_identity_and_raw_access_is_unqualified(
         assert proof.carrier_reads
 
 
-@pytest.mark.parametrize("kind", ["merge", "filter"])
-def test_id_only_curators_reuse_external_outputs_without_byte_read_witnesses(
-    raw_backend_fs: Backend, tmp_path: Path, kind: str
+def test_id_only_curator_reuses_external_outputs_without_byte_read_witnesses(
+    raw_backend_fs: Backend, tmp_path: Path
 ) -> None:
     committer, supplied = _setup(raw_backend_fs, tmp_path)
-    operation = Merge() if kind == "merge" else Filter()
-    inputs = {"files" if kind == "merge" else "passthrough": supplied}
+    operation = Merge()
+    inputs = {"files": supplied}
     coordinator, admission, reference = admit_curator(
         committer,
         operation,

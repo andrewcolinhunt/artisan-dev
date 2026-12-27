@@ -100,6 +100,12 @@ User-facing changes are recorded here using
   an artifact that the store cannot identify, the creator that takes the config fails.
   Before, `Merge` failed. See
   [merging branches](docs/how-to-guides/building-a-pipeline.md#merging-branches).
+- **`Filter` keeps the order and the repeats of its inputs.** Before, its output held
+  each artifact once, sorted by ID. A `Filter` step is recorded like a creator step
+  with one unit, as `Merge` is. It always runs, but a step after it is now reused when
+  the same artifacts pass. Filtering after a step with many units is much faster.
+  `LINEAGE` now also pairs filtered items with results that other steps derived from
+  the same items.
 - **Units that finish together are committed together.** A step with many small units
   finishes sooner and writes far fewer files: 100 one-artifact units make 69 Delta
   commits instead of 906. Each unit is still checked, selected, and recovered on its
@@ -129,7 +135,8 @@ User-facing changes are recorded here using
   gone. See [empty inputs](docs/concepts/error-handling.md#empty-inputs-skip-a-step).
 - **`ZIP` fails instead of pairing the wrong items.** A step or `DeclareLineage`
   that pairs by position now fails when recorded ancestry shows that two items of
-  different pairs belong together, for example after `Filter` reordered one input. The error names the items and says how to pair them. An intended order
+  different pairs belong together, for example after two merges listed their streams in
+  a different order. The error names the items and says how to pair them. An intended order
   that it refuses, such as a negative control, can be passed as registered artifact
   IDs. See
   [misplaced pairs](docs/how-to-guides/building-a-pipeline.md#fix-misplaced-pairs).

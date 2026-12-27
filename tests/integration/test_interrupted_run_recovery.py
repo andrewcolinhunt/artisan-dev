@@ -9,6 +9,7 @@ import pytest
 from fixtures.interrupted_pipeline import (
     interrupt_pipeline,
     open_pipeline,
+    submit_filter,
     submit_merge,
     submit_source,
 )
@@ -50,17 +51,20 @@ def _repair(root: Path) -> RepairReport:
     )
 
 
-def _run_with_merge(pipeline: PipelineManager, operation: str, root: Path) -> None:
+def _run_with_curator(pipeline: PipelineManager, operation: str, root: Path) -> None:
     source = submit_source(pipeline, operation, root)
     role = "csv" if operation == "ingest" else "datasets"
-    merged = submit_merge(pipeline, source, role).result()
-    assert merged.status is StepStatus.SUCCEEDED, merged.error
+    if operation == "filter":
+        selected, output = submit_filter(pipeline, source).result(), "passthrough"
+    else:
+        selected, output = submit_merge(pipeline, source, role).result(), "merged"
+    assert selected.status is StepStatus.SUCCEEDED, selected.error
     supplied, returned = (
         [item.artifact.artifact_id for item in _outputs(pipeline, step, name)]
-        for step, name in ((source.result(), role), (merged, "merged"))
+        for step, name in ((source.result(), role), (selected, output))
     )
     assert supplied
-    assert returned == supplied * 2
+    assert returned == (supplied if operation == "filter" else supplied * 2)
 
 
 def _outputs(
@@ -99,7 +103,8 @@ def _read_generated_outputs(delta_root: str, run_id: str) -> None:
         ("ingest", _CURATOR, "artifacts/csvs"),
         ("ingest", _CURATOR, "artifacts/index"),
         *(
-            ("merge", None, location)
+            (operation, None, location)
+            for operation in ("merge", "filter")
             for location in (
                 "claimed",
                 "plan",
@@ -123,7 +128,7 @@ def test_run_killed_during_commit_recovers_after_a_rerun(
     interrupted = read_store_sequence(delta_root)
 
     with open_pipeline(tmp_path, "rerun") as pipeline:
-        _run_with_merge(pipeline, operation, tmp_path)
+        _run_with_curator(pipeline, operation, tmp_path)
         rerun_id = pipeline.config.pipeline_run_id
     if operation != "ingest":
         _read_generated_outputs(delta_root, rerun_id)
@@ -146,7 +151,7 @@ def test_run_killed_during_commit_recovers_after_a_rerun(
     with PipelineManager.resume(
         delta_root, staging_root, pipeline_run_id=run_id, display=False
     ) as pipeline:
-        _run_with_merge(pipeline, operation, tmp_path)
+        _run_with_curator(pipeline, operation, tmp_path)
     assert not _corrupt_items(_repair(tmp_path))
 
 
@@ -162,7 +167,7 @@ def test_run_killed_during_registration_needs_repair_before_a_rerun(
 
     assert not _corrupt_items(_repair(tmp_path))
     with open_pipeline(tmp_path, "rerun") as pipeline:
-        _run_with_merge(pipeline, "ingest", tmp_path)
+        _run_with_curator(pipeline, "ingest", tmp_path)
 
 
 def _finished(delta_root: str, step_run_id: str) -> bool:

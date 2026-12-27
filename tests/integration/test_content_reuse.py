@@ -17,7 +17,7 @@ from fixtures.content_reuse import (
 )
 from fixtures.pipeline_store import pipeline_store
 
-from artisan.operations.curator import Merge
+from artisan.operations.curator import Filter, Merge
 from artisan.operations.examples import DataGenerator, DataTransformer
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.pipeline_manager import PipelineManager
@@ -113,7 +113,7 @@ def _run(run: PipelineManager, operation: type, **options: Any) -> StepResult:
 EACH = {"artifacts_per_unit": 1, "units_per_worker": 8}
 
 
-@pytest.mark.parametrize("kind", ["creator", "composite", "merge"])
+@pytest.mark.parametrize("kind", ["creator", "composite", "merge", "filter"])
 def test_relations_through_reused_units_are_those_of_a_run_without_reuse(
     new_run: NewRun, kind: str
 ) -> None:
@@ -128,6 +128,11 @@ def test_relations_through_reused_units_are_those_of_a_run_without_reuse(
             for index, source in enumerate(sources):
                 steps.append(_run(run, Merge, inputs=[source], skip_cache=skip))
                 sources[index] = steps[-1].output("merged")
+        if kind == "filter":
+            inputs = [{"passthrough": source} for source in sources]
+            sources = [
+                _run(run, Filter, inputs=item).output("passthrough") for item in inputs
+            ]
         measure = MeasureComposite if kind == "composite" else Measure
         for source in sources:
             steps.append(
@@ -265,3 +270,34 @@ def test_equal_inputs_with_other_associated_artifacts_are_not_reused(
     assert _reuse(script(1, 2)) == {"no_match": 1}
     assert _reuse(script(2)) == {"no_match": 1}
     assert _reuse(script(1)) == WHOLE
+
+
+def test_a_step_after_a_filter_is_reused_if_the_same_artifacts_pass(
+    new_run: NewRun,
+) -> None:
+    def script(limit: int, passing: slice) -> tuple[StepResult, StepResult]:
+        with new_run() as run:
+            # The tables are neither sorted by ID nor distinct.
+            made = _run(run, Tables, params={"values": (3, 1, 2, 1, 4)})
+            source = made.output("data")
+            _run(run, Measure, inputs={"data": source}, skip_cache=True)
+            kept = _run(
+                run,
+                Filter,
+                inputs={"passthrough": source},
+                params={
+                    "criteria": [{"metric": "value", "operator": "lt", "value": limit}]
+                },
+            )
+            assert _artifact_ids(run, kept) == _artifact_ids(run, made)[passing]
+            inputs = {"data": kept.output("passthrough")}
+            after = _run(run, Measure, inputs=inputs, batch_strategy=ONE_UNIT)
+            return kept, after
+
+    _, first = script(4, slice(0, 4))
+    assert _reuse(first) == {"no_match": 1}
+    kept, again = script(4, slice(0, 4))
+    assert _reuse(kept) == {"operation_not_cacheable": 1}
+    assert _reuse(again) == WHOLE
+    _, other = script(3, slice(1, 4))
+    assert _reuse(other) == {"no_match": 1}

@@ -18,6 +18,7 @@ from pydantic import Field
 
 from artisan.composites import CompositeContext, CompositeDefinition
 from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.operations.base.store_access import store_free
 from artisan.operations.curator import DeclareLineage, Filter, Merge
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.engine.zip_ancestry import (
@@ -34,6 +35,7 @@ from artisan.schemas import (
     MetricArtifact,
     OutputSpec,
 )
+from artisan.schemas.execution.curator_result import PassthroughResult
 from artisan.schemas.orchestration.output_reference import OutputReference
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
@@ -458,6 +460,30 @@ class _Predict(Transform):
         return result
 
 
+class _Reverse(OperationDefinition):
+    """Pass the inputs on in reverse order."""
+
+    name = "zip_ancestry_reverse"
+
+    class InputRole(StrEnum):
+        items = "items"
+
+    class OutputRole(StrEnum):
+        items = "items"
+
+    inputs: ClassVar = {"items": InputSpec(artifact_type="any")}
+    outputs: ClassVar = {"items": OutputSpec(artifact_type="any")}
+    hydrate_inputs: ClassVar[bool] = False
+    independent_input_streams: ClassVar[bool] = True
+
+    @store_free
+    def execute_curator(
+        self, inputs: Any, step_number: int, artifact_store: Any
+    ) -> PassthroughResult:
+        items = inputs["items"]["artifact_id"].to_list()
+        return PassthroughResult(passthrough={"items": items[::-1]})
+
+
 class _Store:
     """One pipeline with designs 1 to 6, at coordinates 100 to 600."""
 
@@ -487,11 +513,7 @@ class _Store:
         ).output("passthrough")
 
     def reorder(self, source: OutputReference) -> OutputReference:
-        """Pass every design through a Filter, which does not keep their order."""
-        reordered = self.drop(source)
-        numbers = [coordinate(item) // 100 for item in self.members(reordered)]
-        assert numbers != sorted(numbers)
-        return reordered
+        return self.run(_Reverse, {"items": source}).output("items")
 
     def lose(self, source: OutputReference, *lost: int, add: int) -> OutputReference:
         result = self.run(
@@ -560,12 +582,14 @@ def test_reordered_curator_output_is_refused_and_lineage_pairs_it(
 ) -> None:
     child = store.derive(store.designs, add=1)
     reordered = store.reorder(store.designs)
-    result = store.run(_Pair, {"left": child, "right": reordered})
-    assert result.status == StepStatus.FAILED
-    assert "pairs are misplaced" in (result.error or "")
-    # Both descend from the designs and neither from the other.
-    assert "GroupByStrategy.LINEAGE" not in (result.error or "")
-    assert "LINEAGE would not give every item exactly one" in (result.error or "")
+    for right in (reordered, store.drop(reordered)):
+        streams = {"left": child, "right": right}
+        result = store.run(_Pair, streams)
+        assert result.status == StepStatus.FAILED
+        assert "pairs are misplaced" in (result.error or "")
+        assert "group_by=GroupByStrategy.LINEAGE" in (result.error or "")
+        paired = store.run(_Pair, streams, group_by=GroupByStrategy.LINEAGE)
+        assert store.pairs(paired) == _own(*range(1, 7))
 
     followed = store.derive(reordered, add=1)
     assert store.pairs(
@@ -600,11 +624,14 @@ def test_filters_that_drop_different_items_are_refused(store: _Store) -> None:
     store.run(
         Measure, {"structure": store.designs}, batch_strategy={"artifacts_per_unit": 6}
     )
-    left = store.derive(store.drop(store.designs, 1), add=1)
-    right = store.derive(store.drop(store.designs, 6), add=2)
-    result = store.run(_Pair, {"left": left, "right": right})
-    assert result.status == StepStatus.FAILED
-    assert "of 5 pairs are misplaced" in (result.error or "")
+    first, last = store.drop(store.designs, 1), store.drop(store.designs, 6)
+    for left, right in (
+        (first, last),
+        (store.derive(first, add=1), store.derive(last, add=2)),
+    ):
+        result = store.run(_Pair, {"left": left, "right": right})
+        assert result.status == StepStatus.FAILED
+        assert "of 5 pairs are misplaced" in (result.error or "")
 
 
 def test_creators_that_lose_different_units_are_refused_and_names_pair_them(

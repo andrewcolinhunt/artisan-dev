@@ -18,6 +18,7 @@ import polars as pl
 from pydantic import BaseModel, Field
 
 from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.operations.base.store_access import store_view
 from artisan.schemas.artifact.types import ArtifactTypes
 from artisan.schemas.execution.curator_result import PassthroughResult
 from artisan.schemas.specs.input_spec import InputSpec
@@ -64,6 +65,9 @@ class Filter(OperationDefinition):
 
     The step fails rather than choosing between different values for one
     artifact, or when a criterion names an unknown field or step.
+
+    The step always runs, because steps outside its inputs can add metrics. A step
+    after it is reused if it receives the same artifacts in the same order.
     """
 
     name = "filter"
@@ -102,6 +106,7 @@ class Filter(OperationDefinition):
 
     hydrate_inputs: ClassVar[bool] = False
     independent_input_streams: ClassVar[bool] = True
+    cacheable: ClassVar[bool] = False
 
     class Params(BaseModel):
         """Filter operation parameters.
@@ -120,6 +125,7 @@ class Filter(OperationDefinition):
 
     params: Params = Params()
 
+    @store_view
     def execute_curator(
         self,
         inputs: Mapping[str, pl.DataFrame],

@@ -320,8 +320,8 @@ another run, matching rules, and threshold previews.
 
 A step that pairs its inputs by position (`ZIP`, the default) fails with "pairs
 are misplaced" when recorded ancestry shows that items of different pairs belong
-together. Usually a `Filter` reordered one input, two merges list their streams in a
-different order, or the inputs lost different items. The error names one item, its partner, and the closer match.
+together. Usually two merges list their streams in a different order, or a `Filter`
+removed different items from each input. The error names one item, its partner, and the closer match.
 
 - If one input descends from the other, pass `group_by=GroupByStrategy.LINEAGE`.
   The error suggests this only if it gives every item exactly one partner.

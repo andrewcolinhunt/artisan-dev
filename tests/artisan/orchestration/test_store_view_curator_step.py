@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -13,7 +14,6 @@ import pytest
 from fixtures.composition_operations import Measure, Transform, structure
 from fixtures.pipeline_store import pipeline_store
 from fixtures.retained_pipeline import NativePipelineRunner
-from fixtures.viewing_application import ViewingFilter
 
 from artisan.composites.base.compiler import compile_definition
 from artisan.errors import StoreIntegrityError
@@ -26,7 +26,7 @@ from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.operations.base.store_access import store_view
 from artisan.operations.curator import Filter, Merge
 from artisan.orchestration.pipeline_manager import PipelineManager
-from artisan.schemas import InputSpec, OutputSpec
+from artisan.schemas import ExecuteInput, InputSpec, OutputSpec
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.enums import CachePolicy, TablePath
 from artisan.schemas.execution.admission import AdmissionRecord
@@ -264,18 +264,41 @@ def test_filter_rules_find_the_metrics_of_the_run(pipeline: PipelineManager) -> 
         inputs={"structure": source},
         batch_strategy={"artifacts_per_unit": 6},
     )
-    params = {"criteria": [{"metric": "score", "operator": "gt", "value": 1}]}
-    merged = pipeline.run(Merge, inputs=[source]).output("merged")
-    results = [
-        pipeline.run(operation, inputs={"passthrough": merged}, params=params)
-        for operation in (Filter, ViewingFilter)
-    ]
-    for result in results:
-        assert result.status is StepStatus.SUCCEEDED, result.error
-    old, new = (dict(result.metadata["diagnostics"]) for result in results)
-    assert old == new
-    assert old["total_input"] == 3
-    assert old["total_passed"] == 2
+    result = pipeline.run(
+        Filter,
+        inputs={"passthrough": pipeline.run(Merge, inputs=[source]).output("merged")},
+        params={"criteria": [{"metric": "score", "operator": "gt", "value": 1}]},
+    )
+    assert result.status is StepStatus.SUCCEEDED, result.error
+    assert result.metadata["diagnostics"]["total_input"] == 3
+    assert result.metadata["diagnostics"]["total_passed"] == 2
+
+
+class _MeasureHuge(Measure):
+    name = "store_view_measure_huge"
+
+    def execute_function(self, inputs: ExecuteInput) -> dict[str, Any]:
+        return {"values": [1.7e308 for _ in inputs.inputs["values"]]}
+
+
+def test_filter_diagnostics_may_hold_an_infinite_mean(
+    pipeline: PipelineManager,
+) -> None:
+    source = _source(pipeline, 1, 2)
+    pipeline.run(
+        _MeasureHuge,
+        inputs={"structure": source},
+        batch_strategy={"artifacts_per_unit": 6},
+    )
+    result = pipeline.run(
+        Filter,
+        inputs={"passthrough": source},
+        params={"criteria": [{"metric": "score", "operator": "gt", "value": 1}]},
+    )
+    assert result.status is StepStatus.SUCCEEDED, result.error
+    (criterion,) = result.metadata["diagnostics"]["criteria"]
+    assert criterion["pass_count"] == 2
+    assert criterion["stats"]["mean"] == math.inf
 
 
 def test_a_missing_commit_fails_the_step(

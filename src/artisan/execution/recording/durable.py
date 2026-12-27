@@ -65,13 +65,13 @@ def record_curator_metadata(
 ) -> dict[str, JsonValue]:
     """Copy a curator's result metadata as JSON values without its credentials.
 
+    Infinite and missing numbers are kept.
+
     Raises:
-        ValueError: If a key belongs to the framework or a number is not finite.
+        ValueError: If a key belongs to the framework.
     """
     validate_curator_metadata(metadata)
-    copied = json.loads(
-        json.dumps(metadata, default=artisan_json_default, allow_nan=False)
-    )
+    copied = json.loads(json.dumps(metadata, default=artisan_json_default))
     recorder = configuration_recorder(operation)
     recorder.add_sensitive_data(sensitive_values)
     return sanitize_metadata(recorder, copied)

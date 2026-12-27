@@ -13,7 +13,7 @@ from typing import Any
 
 import polars as pl
 
-from artisan.operations.curator import IngestCSV, Merge
+from artisan.operations.curator import Filter, IngestCSV, Merge
 from artisan.operations.examples import DataGeneratorWithMetrics, DataTransformer
 from artisan.orchestration import PipelineManager
 from artisan.orchestration.engine.retained_step_results import RetainedStepResults
@@ -52,7 +52,18 @@ def submit_merge(
 ) -> StepFuture:
     """Submit a merge that supplies every artifact of the source twice."""
     inputs = {name: source.output(role) for name in ("left", "right")}
-    return pipeline.submit(Merge, inputs=inputs, name="merged")
+    return pipeline.submit(Merge, inputs=inputs, name="selected")
+
+
+def submit_filter(pipeline: PipelineManager, source: StepFuture) -> StepFuture:
+    """Submit a filter that finds a metric for every dataset and keeps all of them."""
+    criterion = {"metric": "mean_score", "operator": "gt", "value": 0.0}
+    return pipeline.submit(
+        Filter,
+        inputs={"passthrough": source.output("datasets")},
+        params={"criteria": [criterion]},
+        name="selected",
+    )
 
 
 def submit_group(pipeline: PipelineManager, source: StepFuture) -> StepFuture:
@@ -103,7 +114,8 @@ def interrupt_pipeline(
     )
     assert process.returncode == INTERRUPTED, process.stderr
     steps = pl.read_delta(str(root / "delta/orchestration/steps")).filter(
-        pl.col("step_name") == ("merged" if operation == "merge" else "source")
+        pl.col("step_name")
+        == ("selected" if operation in {"merge", "filter"} else "source")
     )
     return steps["pipeline_run_id"][0], steps["step_run_id"][0]
 
@@ -138,7 +150,7 @@ def main() -> None:
     request = json.load(sys.stdin)
     root = Path(request["root"])
     with open_pipeline(root, "interrupted") as pipeline:
-        if request["operation"] == "merge":
+        if request["operation"] in {"merge", "filter"}:
             source = submit_source(pipeline, "generate", root)
             source.result()
         if request["module"] is None:
@@ -147,6 +159,8 @@ def main() -> None:
             _exit_after_table(request["module"], request["location"])
         if request["operation"] == "merge":
             submit_merge(pipeline, source, "datasets").result()
+        elif request["operation"] == "filter":
+            submit_filter(pipeline, source).result()
         else:
             submit_source(pipeline, request["operation"], root).result()
     msg = "Requested interruption was not reached"

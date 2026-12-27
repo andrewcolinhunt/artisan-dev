@@ -8,7 +8,9 @@ from dataclasses import dataclass
 from graphlib import TopologicalSorter
 from itertools import permutations
 
+from artisan.schemas.provenance.projection import AcceptedProducer
 from artisan.storage.core.occurrence_ancestry import (
+    Occurrence,
     read_occurrence_ancestry,
 )
 from artisan.storage.core.retained_reader import AcceptedArtifact
@@ -57,20 +59,27 @@ def check_zip_ancestry(
         return
     with committer._read_snapshot() as read:
         ancestry = read_occurrence_ancestry(producers, read)
-    occurrences = {
+    references = {
         role: [
-            ancestry.selected[item.reference]
-            if isinstance(item, AcceptedArtifact)
-            else None
+            item.reference if isinstance(item, AcceptedArtifact) else None
             for item in items
         ]
         for role, items in streams.items()
     }
-    misplaced = misplaced_pairs(occurrences, ancestry.parents)
+    # An item that a curator passed on is a child of the original here, so that its
+    # copies in two streams are close relatives and not one item used twice.
+    parents: dict[Occurrence | AcceptedProducer, tuple[Occurrence, ...]] = {
+        copy: (original,) for copy, original in ancestry.selected.items()
+    }
+    parents.update(ancestry.parents.items())
+    misplaced = misplaced_pairs(references, parents)
     if misplaced:
         by_lineage = None
         if lineage and len(streams) == 2:
-            left, right = occurrences.values()
+            left, right = (
+                [None if item is None else ancestry.selected[item] for item in items]
+                for items in references.values()
+            )
             by_lineage = _lineage_pairs_once(left, right, ancestry.parents)
         raise ValueError(_message(streams, misplaced, setting, by_lineage))
 

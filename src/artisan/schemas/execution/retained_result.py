@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    model_validator,
+)
 
 from artisan.schemas.execution.assignment import ContentDigest, SuccessfulDelivery
+from artisan.utils.dicts import share_nan
 
 
 class _SealModel(BaseModel):
@@ -56,7 +64,9 @@ class StagedResultManifest(_SealModel):
     tables: tuple[RetainedTableFile, ...]
     carriers: tuple[ExternalCarrier, ...] = ()
     external_bindings: tuple[ExternalBinding, ...] = ()
-    metadata: dict[str, JsonValue] = Field(default_factory=dict)
+    metadata: Annotated[dict[str, JsonValue], AfterValidator(share_nan)] = Field(
+        default_factory=dict
+    )
 
     @model_validator(mode="after")
     def _validate_inventory(self) -> StagedResultManifest:

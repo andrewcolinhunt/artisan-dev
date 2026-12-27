@@ -24,6 +24,7 @@ from fixtures.curator_cache import DynamicCurator, MeasureCSV
 from fixtures.output_references import reused_by
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker, recorded_step
 from fixtures.retained_pipeline import NativeCuratorSoftware, NativePipelineRunner
+from fixtures.unmarked_curator import ReadLinks
 from pydantic import Field
 
 from artisan.composites import CompositeContext
@@ -33,7 +34,6 @@ from artisan.execution.assignment_transport import (
     AssignmentDispatch,
 )
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.curator.filter import Filter
 from artisan.operations.curator.ingest_csv import IngestCSV
 from artisan.operations.curator.merge import Merge
 from artisan.operations.examples.wait_tool import WaitTool
@@ -873,7 +873,7 @@ def test_pipeline_cancel_before_empty_skip_wins_before_step_cancel_arrives(
         monkeypatch.setattr(curator_module.CuratorStep, "cancel", pause_cancel)
         monkeypatch.setattr(curator_module, "resolve_curator_inputs", pause_resolved)
         consumer = pipeline.submit(
-            Filter, inputs={"passthrough": source.output("structure")}
+            ReadLinks, inputs={"items": source.output("structure")}
         )
         assert resolved.wait(5)
         with ThreadPoolExecutor() as pool:

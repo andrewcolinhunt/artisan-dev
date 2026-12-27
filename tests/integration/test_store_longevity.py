@@ -9,8 +9,9 @@ from pathlib import Path
 import pytest
 from deltalake import DeltaTable
 from deltalake.exceptions import TableNotFoundError
+from fixtures.unmarked_curator import ReadLinks
 
-from artisan.operations.curator import Filter, Merge
+from artisan.operations.curator import Merge
 from artisan.operations.examples import DataGenerator, MetricCalculator
 from artisan.orchestration import PipelineManager, list_runs
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
@@ -32,11 +33,11 @@ def _pipeline(root: Path, name: str) -> PipelineManager:
 
 
 def _write_old_run(root: Path) -> str:
-    """Commit creator and curator steps. A Filter records table versions."""
+    """Commit creator and curator steps, one of which records table versions."""
     with _pipeline(root, "old") as manager:
         files = manager.run(DataGenerator, params={"count": 2, "seed": 1})
         manager.run(Merge, inputs={"files": files.output("datasets")})
-        manager.run(Filter, inputs={"passthrough": files.output("datasets")})
+        manager.run(ReadLinks, inputs={"items": files.output("datasets")})
         return manager.config.pipeline_run_id
 
 
@@ -100,7 +101,7 @@ def test_store_stays_usable_after_the_log_retention_period(
     assert not _start_of_log_deleted(tmp_path)
 
 
-def test_default_log_cleanup_ends_access_to_a_store_with_a_filter_step(
+def test_default_log_cleanup_ends_access_to_a_store_with_table_versions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The aged log above reaches the cleanup that the table property turns off."""

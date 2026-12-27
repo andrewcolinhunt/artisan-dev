@@ -163,9 +163,9 @@ staging fails. Streams support static roles and explicit input parents; see
 [streamed curator results](../how-to-guides/writing-curator-operations.md#artifactstreamresult-emit-one-draft-at-a-time).
 
 **`PassthroughResult`** forwards existing artifact IDs without creating artifacts.
-Filter and Merge use this pattern to select which artifacts continue. Merge keeps
-the order and repeats of its inputs. Filter returns each artifact once, in no
-particular order.
+Filter and Merge use this pattern to select which artifacts continue. Both keep
+the order and repeats of their inputs. Filter always runs, because it searches the
+store for metrics.
 
 ### Explicit lineage in ArtifactResult
 

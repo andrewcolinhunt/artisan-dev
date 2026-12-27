@@ -281,8 +281,9 @@ units.
 
 A step reused as a whole has no counts, because its `cache_hit` disposition
 says that everything was reused. A step that stopped before looking for earlier
-results has no counts either. `Merge` reports its reasons like a creator step with
-one unit. Other curator steps show their reason only in the run output, where
+results has no counts either. `Merge` and `Filter` report their reasons like a creator
+step with one unit. `Filter` always runs, because it searches the store for metrics.
+Other curator steps show their reason only in the run output, where
 `store reads changed` means that what the curator read from the store differs from
 last time. At the end of a run, one line says
 how many steps cannot be reused later because their runner does not record its

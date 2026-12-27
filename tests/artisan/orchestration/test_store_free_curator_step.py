@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Callable, Iterator, Mapping
 from enum import StrEnum
@@ -21,6 +22,7 @@ from fixtures.composition_operations import (
 from fixtures.pipeline_store import pipeline_store
 from fixtures.reference_ops import AssociationConsumer, ReferenceConsumer
 from fixtures.retained_pipeline import NativePipelineRunner
+from fixtures.unmarked_curator import ReadLinks
 from pydantic import BaseModel, Field
 
 from artisan.composites.base.compiler import compile_definition
@@ -298,17 +300,11 @@ def test_each_output_role_counts_uses_on_its_own(
             ),
             "reserved framework keys",
         ),
-        (
-            lambda ids: PassthroughResult(
-                passthrough={"first": ids["a"]}, metadata={"mean": float("nan")}
-            ),
-            "Out of range float values",
-        ),
         (lambda ids: list(ids["a"]), "or an ArtifactStreamResult, not list"),
         (lambda _: PassthroughResult(success=False, error="no match"), "no match"),
         (lambda _: 1 / 0, "division by zero"),
     ],
-    ids=["unknown_id", "role", "reserved", "nan", "type", "reported", "raised"],
+    ids=["unknown_id", "role", "reserved", "type", "reported", "raised"],
 )
 def test_a_failure_in_the_curator_is_a_failed_unit(
     pipeline: PipelineManager,
@@ -320,6 +316,31 @@ def test_a_failure_in_the_curator_is_a_failed_unit(
     assert result.status == StepStatus.FAILED
     assert (result.total_count, result.failed_count) == (1, 1)
     assert re.search(message, result.error or "")
+
+
+def test_metadata_keeps_numbers_that_are_infinite_or_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    metadata = {"mean": math.nan, "steps": [{"max": math.inf, "min": -math.inf}]}
+    monkeypatch.setitem(
+        _ANSWER,
+        "now",
+        lambda ids: PassthroughResult(
+            passthrough={"first": ids["a"]}, metadata=metadata
+        ),
+    )
+    for expected in (StepDisposition.EXECUTED, StepDisposition.CACHE_HIT):
+        with _open(tmp_path) as pipeline:
+            result = pipeline.run(_Select, inputs={"a": _source(pipeline, 1)})
+            assert result.status == StepStatus.SUCCEEDED, result.error
+            assert result.disposition == expected
+            run_id = pipeline.config.pipeline_run_id
+        with PipelineManager.resume(
+            str(tmp_path / "store"), str(tmp_path / "staging"), pipeline_run_id=run_id
+        ) as resumed:
+            for kept in (result, resumed[1]):
+                assert math.isnan(kept.metadata["mean"])
+                assert kept.metadata["steps"] == metadata["steps"]
 
 
 def test_an_empty_stream_adds_nothing(pipeline: PipelineManager) -> None:
@@ -377,7 +398,7 @@ def test_merge_passes_on_the_outputs_of_every_kind_of_step(
     assert _values(pipeline, merged) == [*predicted, 2, 1, 2, 3]
     again = pipeline.run(Merge, inputs=[merged, merged]).output("merged")
     assert _values(pipeline, again) == [*predicted, 2, 1, 2, 3] * 2
-    assert _values(pipeline, keep(again, "eq", 3)) == [3]
+    assert _values(pipeline, keep(again, "eq", 3)) == [3, 3]
 
 
 def test_lineage_leads_through_a_merge_to_the_producer(
@@ -469,8 +490,8 @@ def test_a_credential_parameter_is_refused_as_for_creators(
 def test_only_a_pipeline_step_compiles_a_curator() -> None:
     with pytest.raises(ValueError, match="Curators cannot run inside compositions"):
         compile_definition(Merge)
-    with pytest.raises(ValueError, match="'filter' reads the store"):
-        compile_definition(Filter, allow_curator=True)
+    with pytest.raises(ValueError, match="'test_read_links' reads the store"):
+        compile_definition(ReadLinks, allow_curator=True)
     recipe = compile_definition(Merge, allow_curator=True).recipe
     assert recipe.definition.kind == "curator"
     assert recipe.runtime_defined_inputs

@@ -6,7 +6,14 @@ from functools import cached_property
 from types import MappingProxyType
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    model_validator,
+)
 
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
@@ -19,6 +26,7 @@ from artisan.storage.core.table_schemas import (
     is_content_table_path,
 )
 from artisan.storage.io.plan_evidence import PlannedFile, content_first
+from artisan.utils.dicts import share_nan
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
 
 _KeyValue = Annotated[str, Field(strict=True)] | Annotated[int, Field(strict=True)]
@@ -110,7 +118,9 @@ class RetainedCommitPlan(_PlanModel):
     step_number: int = Field(ge=0, strict=True)
     tables: tuple[RetainedPlannedTable, ...]
     carriers: tuple[ManagedCarrier, ...]
-    metadata: dict[str, JsonValue] = Field(default_factory=dict)
+    metadata: Annotated[dict[str, JsonValue], AfterValidator(share_nan)] = Field(
+        default_factory=dict
+    )
     read_beyond_inputs: bool = Field(strict=True)
     plan_digest: ContentDigest
 
