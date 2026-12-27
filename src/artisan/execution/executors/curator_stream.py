@@ -10,16 +10,15 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from artisan.execution.exceptions import ArtifactValidationError
 from artisan.execution.lineage.builder import build_edges
 from artisan.execution.lineage.enrich import (
     build_artifact_edges_from_types,
     require_artifact_type,
 )
-from artisan.execution.lineage.validation import (
-    validate_artifacts_match_specs,
-    validate_lineage_completeness,
-    validate_lineage_integrity,
+from artisan.execution.lineage.stream import (
+    require_stream_roles,
+    validate_emission,
+    validate_stream_outputs,
 )
 from artisan.execution.recording.commands import command_snapshot, sanitize_diagnostic
 from artisan.execution.recording.parquet_writer import (
@@ -34,11 +33,7 @@ from artisan.execution.recording.recorder import (
 from artisan.execution.recording.replay_snapshot import ReplayRecordingFields
 from artisan.execution.recording.stream_recorder import StreamRecorder
 from artisan.execution.utils import validate_curator_metadata
-from artisan.schemas.execution.curator_result import (
-    ArtifactEmission,
-    ArtifactResult,
-    ArtifactStreamResult,
-)
+from artisan.schemas.execution.curator_result import ArtifactStreamResult
 from artisan.schemas.execution.execution_context import ExecutionContext
 from artisan.storage.cache.curator_dependencies import CuratorReadRecorder
 from artisan.utils.command_supervisor import check_command_scope, close_command_scope
@@ -58,43 +53,15 @@ def _snapshot_metadata(result: ArtifactStreamResult) -> dict[str, Any]:
     )
 
 
-def _validate_contract(context: ExecutionContext) -> None:
-    outputs = context.operation.outputs
-    if not outputs:
-        msg = "Artifact streams require static output roles"
-        raise ArtifactValidationError(msg)
-    for role, spec in outputs.items():
-        if spec.derives_from is None or set(spec.derives_from) != {"inputs"}:
-            msg = f"Stream output {role!r} requires explicit input-parent lineage"
-            raise ArtifactValidationError(msg)
-
-
 def _stage_emission(
     value: object,
     session: StreamRecorder,
-    inputs: dict[str, list[str]],
     input_sets: dict[str, set[str]],
     artifact_types: dict[str, str],
 ) -> None:
-    if not isinstance(value, ArtifactEmission):
-        msg = "Artifact streams must yield ArtifactEmission values"
-        raise TypeError(msg)
-    emission = ArtifactEmission.model_validate(value)
-    if emission.artifact.artifact_id is not None:
-        msg = "Artifact streams must emit draft artifacts"
-        raise ArtifactValidationError(msg)
-    result = ArtifactResult()
-    result.add_artifact(
-        emission.role,
-        emission.artifact,
-        sources={role: list(ids) for role, ids in emission.sources.items()},
+    emission, result = validate_emission(
+        value, input_sets, session.context.operation.outputs
     )
-    specs = session.context.operation.outputs
-    validate_artifacts_match_specs(result.artifacts, specs, check_required_roles=False)
-    validate_lineage_integrity(
-        result.lineage, inputs, result.artifacts, specs, prepared_input_ids=input_sets
-    )
-    validate_lineage_completeness(result.artifacts, specs, result.lineage)
     for ids in emission.sources.values():
         for source_id in ids:
             require_artifact_type(source_id, artifact_types)
@@ -144,7 +111,7 @@ def handle_artifact_stream(
     try:
         session = StreamRecorder(context, inputs)
         metadata = _snapshot_metadata(result)
-        _validate_contract(context)
+        validate_stream_outputs(context.operation.outputs)
         input_sets = {role: set(ids) for role, ids in inputs.items()}
         source_ids = sorted({aid for ids in input_sets.values() for aid in ids})
         types = (
@@ -163,15 +130,12 @@ def handle_artifact_stream(
                     emission = next(result.items)
             except StopIteration:
                 break
-            _stage_emission(emission, session, inputs, input_sets, types)
+            _stage_emission(emission, session, input_sets, types)
             del emission
         iterator_closed = True
         with read_recorder.authored() if read_recorder is not None else nullcontext():
             _close_iterator(result)
-        for role, spec in context.operation.outputs.items():
-            if spec.required and not session.output_ids.get(role):
-                msg = f"Missing required output role: {role}"
-                raise ArtifactValidationError(msg)
+        require_stream_roles(context.operation.outputs, session.output_ids)
         close_command_scope()
         if read_recorder is not None:
             context = replace(context, curator_cache_proof=read_recorder.finish())

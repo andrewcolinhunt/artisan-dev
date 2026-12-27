@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+
 from artisan.execution.exceptions import (
     ArtifactValidationError,
     LineageCompletenessError,
@@ -29,25 +31,48 @@ def validate_artifacts_match_specs(
         ArtifactValidationError: On missing roles, empty required lists,
             type mismatches, or undeclared output roles.
     """
+    validate_types_match_specs(
+        {
+            role: [artifact.artifact_type for artifact in values]
+            for role, values in artifacts.items()
+        },
+        output_specs,
+        allow_dynamic_outputs=allow_dynamic_outputs,
+        check_required_roles=check_required_roles,
+    )
+
+
+def validate_types_match_specs(
+    artifact_types: Mapping[str, Sequence[str]],
+    output_specs: dict[str, OutputSpec],
+    *,
+    allow_dynamic_outputs: bool = False,
+    check_required_roles: bool = True,
+) -> None:
+    """Verify output specs from the ordered artifact types in each role.
+
+    Raises:
+        ArtifactValidationError: As ``validate_artifacts_match_specs`` does.
+    """
     for role, spec in output_specs.items():
-        if check_required_roles and spec.required and role not in artifacts:
+        if check_required_roles and spec.required and role not in artifact_types:
             msg = f"Missing required output role: {role}"
             raise ArtifactValidationError(msg)
-        if role not in artifacts:
+        if role not in artifact_types:
             continue
-        if not artifacts[role] and spec.required:
+        if not artifact_types[role] and spec.required:
             msg = f"Empty artifact list for required role: {role}"
             raise ArtifactValidationError(msg)
-        for artifact in artifacts[role]:
-            if not ArtifactTypes.matches(spec.artifact_type, artifact.artifact_type):
+        for artifact_type in artifact_types[role]:
+            if not ArtifactTypes.matches(spec.artifact_type, artifact_type):
                 msg = (
                     f"Artifact type mismatch for role '{role}': "
-                    f"expected {spec.artifact_type!r}, got {artifact.artifact_type!r}"
+                    f"expected {spec.artifact_type!r}, got {artifact_type!r}"
                 )
                 raise ArtifactValidationError(msg)
 
     if output_specs or not allow_dynamic_outputs:
-        extra_roles = set(artifacts.keys()) - set(output_specs.keys())
+        extra_roles = set(artifact_types) - set(output_specs)
         if extra_roles:
             msg = f"Unexpected output roles: {extra_roles}"
             raise ArtifactValidationError(msg)

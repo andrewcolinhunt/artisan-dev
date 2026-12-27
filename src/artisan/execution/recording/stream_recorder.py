@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import posixpath
 import uuid
-from collections.abc import Iterator
 from contextlib import suppress
-from copy import deepcopy
 from typing import Any
 
 from artisan.errors import StoreIntegrityError
@@ -26,16 +24,12 @@ from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.curator_carriers import CuratorCarrierInventory
 from artisan.schemas.execution.execution_context import ExecutionContext
 from artisan.storage.core.table_schemas import get_schema
-from artisan.storage.io.bounded_io import (
-    BATCH_BYTES,
-    iter_parquet_frames,
-    value_size,
-    write_parquet_rows,
-)
+from artisan.storage.io.bounded_io import BATCH_BYTES, write_parquet_rows
 from artisan.storage.io.publication import (
     is_publication_temporary,
     publish_immutable_file,
 )
+from artisan.storage.io.row_spool import RowSpool
 from artisan.utils.path import uri_join
 
 
@@ -71,11 +65,7 @@ class StreamRecorder:
         self.promotion_started = False
         self._carriers = curator_carrier_stager(context, self.staging_path)
         self.output_ids: dict[str, list[str]] = {}
-        self._max_bytes = max_bytes
-        self._buffer_bytes = 0
-        self._rows: dict[str, list[dict[str, Any]]] = {}
-        self._schemas: dict[str, dict[str, Any]] = {}
-        self._chunks: dict[str, list[str]] = {}
+        self._spool = RowSpool(self._temporary, fs=self.fs, max_bytes=max_bytes)
         self._candidates: dict[str, str] = {}
         self._temporaries: list[str] = []
         self._edges: set[ArtifactProvenanceEdge] = set()
@@ -97,7 +87,7 @@ class StreamRecorder:
         definition = ArtifactTypeDef.get(artifact.artifact_type)
         if self._carriers is not None:
             self._carriers.capture(artifact)
-        self._add_row(
+        self._spool.add(
             definition.parquet_filename(), artifact.to_row(), definition.polars_schema()
         )
         self._add_table_row(
@@ -141,19 +131,7 @@ class StreamRecorder:
             self._add_table_row(TablePath.EXECUTION_EDGES, row)
 
     def _add_table_row(self, table: TablePath, row: dict[str, Any]) -> None:
-        self._add_row(f"{table.table_name}.parquet", row, get_schema(table))
-
-    def _add_row(
-        self, filename: str, row: dict[str, Any], schema: dict[str, Any]
-    ) -> None:
-        size = value_size(row)
-        if self._buffer_bytes and self._buffer_bytes + size > self._max_bytes:
-            self.close()
-        self._schemas[filename] = schema
-        self._rows.setdefault(filename, []).append(deepcopy(row))
-        self._buffer_bytes += size
-        if self._buffer_bytes >= self._max_bytes:
-            self.close()
+        self._spool.add(f"{table.table_name}.parquet", row, get_schema(table))
 
     def _temporary(self, filename: str) -> str:
         path = uri_join(self.staging_path, f"{filename}.tmp-{uuid.uuid4().hex}")
@@ -162,33 +140,23 @@ class StreamRecorder:
 
     def close(self) -> None:
         """Flush pending rows, retaining every completed unpublished chunk."""
-        for filename, rows in list(self._rows.items()):
-            path = self._temporary(filename)
-            write_parquet_rows(path, rows, self._schemas[filename], fs=self.fs)
-            self._chunks.setdefault(filename, []).append(path)
-            del self._rows[filename]
-        self._buffer_bytes = 0
+        self._spool.flush()
 
     def prepare(self) -> None:
         """Close payloads and compact each table into one unpublished file."""
         self.close()
-        for filename, chunks in self._chunks.items():
+        for filename, chunks in self._spool.chunks.items():
             if len(chunks) == 1:
                 self._candidates[filename] = chunks[0]
                 continue
             destination = self._temporary(filename)
             write_parquet_rows(
                 destination,
-                self._chunk_rows(chunks),
-                self._schemas[filename],
+                self._spool.rows(filename),
+                self._spool.schemas[filename],
                 fs=self.fs,
             )
             self._candidates[filename] = destination
-
-    def _chunk_rows(self, chunks: list[str]) -> Iterator[dict[str, Any]]:
-        for path in chunks:
-            for frame in iter_parquet_frames(path, fs=self.fs):
-                yield from frame.iter_rows(named=True)
 
     def promote(self) -> None:
         """Publish complete payloads, retaining source files until seal confirmation."""
