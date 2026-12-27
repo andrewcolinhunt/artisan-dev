@@ -99,12 +99,12 @@ class _VerifiedJournalState:
 
 
 class AssignmentJournal:
-    """Serialize decisions through one controller instance for one store.
+    """Serialize one process's decisions for one store.
 
-    Provider workers never write this journal. All acceptance and cancellation
-    paths of the controller must share this instance. Concurrent independent
-    controllers are outside the store's writer contract. Construction is read-only;
-    candidate store initialization calls ``initialize`` explicitly.
+    Provider workers never write this journal. Only the process that holds the
+    store's writer lock does, and its controllers pass the same ``lock``.
+    Construction is read-only; candidate store initialization calls
+    ``initialize`` explicitly.
     """
 
     def __init__(
@@ -113,12 +113,13 @@ class AssignmentJournal:
         *,
         fs: AbstractFileSystem,
         storage_options: dict[str, str] | None = None,
+        lock: threading.RLock | None = None,
     ) -> None:
         assert_retained_store(delta_root, fs)
         self._path = uri_join(delta_root, ASSIGNMENT_DECISIONS_PATH)
         self._fs = fs
         self._storage_options = storage_options or {}
-        self._lock = threading.RLock()
+        self._lock = threading.RLock() if lock is None else lock
         self._verified_journal: _VerifiedJournalState | None = None
 
     def _is_local_watermark(self) -> bool:

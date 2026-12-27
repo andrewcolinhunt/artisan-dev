@@ -14,6 +14,7 @@ from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.storage._publication_filesystem import _PublicationFileSystem
 from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_PATH
 from artisan.storage.core.store_format import (
+    assert_retained_store,
     assert_writable_store,
     initialize_retained_store,
 )
@@ -25,6 +26,7 @@ from artisan.storage.io.assignment_journal import AssignmentJournal
 from artisan.storage.io.delta_files import DeltaSnapshot, table_exists
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_plan import retained_table_paths
+from artisan.storage.io.writer_lock import open_store_writer
 from artisan.utils.path import uri_join, uri_parent
 
 
@@ -109,16 +111,22 @@ def open_configured_store(
     storage: StorageConfig | None = None,
     fs: AbstractFileSystem | None = None,
     storage_options: dict[str, str] | None = None,
+    writer: str | None = None,
 ) -> RetainedCommitter:
-    """Open and validate all registered tables without initialization or recovery."""
+    """Open and validate all registered tables without initialization or recovery.
+
+    ``writer`` names the run or command that will change the store. Omit it to read.
+    """
     committer = bind_configured_store(
         delta_root,
         files_root=files_root,
         storage=storage,
         fs=fs,
         storage_options=storage_options,
+        writer=writer,
     )
-    _validate_required_tables(committer)
+    with committer.close_on_failure():
+        _validate_required_tables(committer)
     return committer
 
 
@@ -129,8 +137,12 @@ def bind_configured_store(
     storage: StorageConfig | None = None,
     fs: AbstractFileSystem | None = None,
     storage_options: dict[str, str] | None = None,
+    writer: str | None = None,
 ) -> RetainedCommitter:
-    """Bind a retained domain for a reader that validates the tables it opens."""
+    """Bind a retained domain for a caller that validates the tables it opens.
+
+    ``writer`` names the run or command that will change the store. Omit it to read.
+    """
     if storage is not None and (fs is not None or storage_options is not None):
         msg = "Supply StorageConfig or filesystem/storage_options, not both"
         raise ValueError(msg)
@@ -154,6 +166,7 @@ def bind_configured_store(
         storage_options=storage.delta_storage_options()
         if storage_options is None
         else storage_options,
+        writer=writer,
     )
 
 
@@ -163,33 +176,43 @@ def create_retained_store(
     *,
     fs: AbstractFileSystem,
     storage_options: dict[str, str] | None = None,
+    writer: str = "store creation",
 ) -> RetainedCommitter:
     """Create all registered tables or finish the same domain's initialization.
 
-    The caller must register trusted application schemas first and exclusively own
-    initialization. Missing framework tables can be created only while every
+    The caller must register trusted application schemas first. ``writer`` names the
+    run that will change the store. The manifest comes before the writer lock, so of
+    two processes that create one store, one gets it and the other is refused.
+    Missing framework tables can be created only while every
     existing table is empty. The table of an artifact type can be created later,
     while the store holds no artifact of that type. Foreign stores, inspection
     publications and unlabeled nonempty roots reject. This does not recover
     selected results or accept staged deliveries.
+
+    Raises:
+        StoreInUseError: If another process is writing to the store.
     """
     _validate_roots(delta_root, files_root, fs)
     initialize_retained_store(delta_root, fs)
-    committer = _committer(delta_root, files_root, fs, storage_options)
-    required = _required_tables()
-    existing = {
-        path: _validate_table(committer, path)
-        for path in required
-        if table_exists(uri_join(delta_root, path), fs=fs)
-    }
-    if any(
-        path not in existing and not is_content_table_path(path) for path in required
-    ) and any(_has_rows(table) for table in existing.values()):
-        msg = "Cannot initialize missing tables after retained store data was written"
-        raise StoreIntegrityError(msg)
-    committer.journal.initialize()
-    committer.initialize()
-    initialize_framework_tables(committer)
+    committer = _committer(delta_root, files_root, fs, storage_options, writer=writer)
+    with committer.close_on_failure(), committer._lock:
+        required = _required_tables()
+        existing = {
+            path: _validate_table(committer, path)
+            for path in required
+            if table_exists(uri_join(delta_root, path), fs=fs)
+        }
+        if any(
+            path not in existing and not is_content_table_path(path)
+            for path in required
+        ) and any(_has_rows(table) for table in existing.values()):
+            msg = (
+                "Cannot initialize missing tables after retained store data was written"
+            )
+            raise StoreIntegrityError(msg)
+        committer.journal.initialize()
+        committer.initialize()
+        initialize_framework_tables(committer)
     return committer
 
 
@@ -199,19 +222,25 @@ def open_retained_store(
     *,
     fs: AbstractFileSystem,
     storage_options: dict[str, str] | None = None,
+    writer: str | None = None,
 ) -> RetainedCommitter:
-    """Validate every registered physical table without changing the store.
+    """Validate every registered physical table without changing a stored result.
 
     Roots and backend options are supplied explicitly; no locator or recorded
     module authorizes their discovery. Opening checks schemas, not all historical
     payloads. Selected reads and mutations retain their own exact evidence checks.
     A missing table rejects, except the table of an artifact type that has no
     artifacts in the store. Opening never creates a table or recovers a result.
+    ``writer`` names the run or command that will change the store. Omit it to read.
+
+    Raises:
+        StoreInUseError: If ``writer`` is given and another process is writing.
     """
     committer = _bind_retained_store(
-        delta_root, files_root, fs=fs, storage_options=storage_options
+        delta_root, files_root, fs=fs, storage_options=storage_options, writer=writer
     )
-    _validate_required_tables(committer)
+    with committer.close_on_failure():
+        _validate_required_tables(committer)
     return committer
 
 
@@ -275,9 +304,10 @@ def _bind_retained_store(
     *,
     fs: AbstractFileSystem,
     storage_options: dict[str, str] | None,
+    writer: str | None,
 ) -> RetainedCommitter:
     _validate_roots(delta_root, files_root, fs)
-    return _committer(delta_root, files_root, fs, storage_options)
+    return _committer(delta_root, files_root, fs, storage_options, writer=writer)
 
 
 def _committer(
@@ -285,9 +315,20 @@ def _committer(
     files_root: str,
     fs: AbstractFileSystem,
     storage_options: dict[str, str] | None,
+    *,
+    writer: str | None,
 ) -> RetainedCommitter:
     options = dict(storage_options or {})
-    journal = AssignmentJournal(delta_root, fs=fs, storage_options=options)
+    access = None
+    if writer is not None:
+        assert_retained_store(delta_root, fs)
+        access = open_store_writer(delta_root, writer, fs=fs)
+    journal = AssignmentJournal(
+        delta_root,
+        fs=fs,
+        storage_options=options,
+        lock=None if access is None else access.journal_lock,
+    )
     return RetainedCommitter(
-        delta_root, files_root, journal, fs=fs, storage_options=options
+        delta_root, files_root, journal, fs=fs, storage_options=options, writer=access
     )

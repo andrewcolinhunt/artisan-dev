@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import json
-import os
-import subprocess
-import sys
 from pathlib import Path
 
 import polars as pl
 import pytest
-from fixtures.interrupted_pipeline import INTERRUPTED, open_pipeline, submit_source
+from fixtures.interrupted_pipeline import (
+    interrupt_pipeline,
+    open_pipeline,
+    submit_source,
+)
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.inspection.artifact_detail import inspect_artifact_payload
@@ -34,32 +34,6 @@ pytestmark = pytest.mark.integration
 _CREATOR = "artisan.storage.io.retained_commit"
 _CURATOR = "artisan.orchestration.engine.retained_curator"
 _REGISTRATION = "artisan.storage.io.input_registration"
-
-
-def _interrupt(
-    root: Path, operation: str, module: str | None, location: str
-) -> tuple[str, str]:
-    """Kill a run in its own process and return its run and step identities."""
-    (root / "source.csv").write_text("value\n1\n2\n")
-    process = subprocess.run(
-        [sys.executable, "-m", "fixtures.interrupted_pipeline"],
-        input=json.dumps(
-            {
-                "root": str(root),
-                "operation": operation,
-                "module": module,
-                "location": location,
-            }
-        ),
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=60,
-        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
-    )
-    assert process.returncode == INTERRUPTED, process.stderr
-    steps = pl.read_delta(str(root / "delta/orchestration/steps"))
-    return steps["pipeline_run_id"][0], steps["step_run_id"][0]
 
 
 def _repair(root: Path) -> RepairReport:
@@ -112,7 +86,7 @@ def _read_generated_outputs(delta_root: str, run_id: str) -> None:
 def test_run_killed_during_commit_recovers_after_a_rerun(
     tmp_path: Path, operation: str, module: str | None, location: str
 ) -> None:
-    run_id, step_run_id = _interrupt(tmp_path, operation, module, location)
+    run_id, step_run_id = interrupt_pipeline(tmp_path, operation, module, location)
     delta_root, staging_root = str(tmp_path / "delta"), str(tmp_path / "staging")
 
     with open_pipeline(tmp_path, "rerun") as pipeline:
@@ -143,7 +117,7 @@ def test_run_killed_during_commit_recovers_after_a_rerun(
 def test_run_killed_during_registration_needs_repair_before_a_rerun(
     tmp_path: Path,
 ) -> None:
-    _interrupt(tmp_path, "ingest", _REGISTRATION, "artifacts/file_refs")
+    interrupt_pipeline(tmp_path, "ingest", _REGISTRATION, "artifacts/file_refs")
 
     with open_pipeline(tmp_path, "blocked") as pipeline:
         blocked = submit_source(pipeline, "ingest", tmp_path).result()

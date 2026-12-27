@@ -103,6 +103,7 @@ from artisan.storage.io.step_result_plan import (
 )
 from artisan.storage.io.table_effect import apply_table_effect
 from artisan.storage.io.terminal_plan import read_terminal_plan
+from artisan.storage.io.writer_lock import StoreWriter
 from artisan.utils.hashing import compute_content_digest, compute_stream_digest
 from artisan.utils.path import uri_join
 
@@ -184,6 +185,9 @@ class RetainedCommitter:
     The controller supplies its shared journal instance. Constructors are read-only;
     ``initialize`` creates only this private domain's tables. Orphan seals never
     acquire acceptance merely because recovery discovers their files.
+
+    Changing the store requires a ``writer``, which one process at a time can
+    have. ``close`` gives it up; a closed committer can still read.
     """
 
     def __init__(
@@ -194,6 +198,7 @@ class RetainedCommitter:
         *,
         fs: AbstractFileSystem,
         storage_options: dict[str, str] | None = None,
+        writer: StoreWriter | None = None,
     ) -> None:
         assert_retained_store(delta_root, fs)
         validate_persistable_uri(files_root)
@@ -202,11 +207,31 @@ class RetainedCommitter:
         self.journal = journal
         self.fs = fs
         self.storage_options = storage_options or {}
-        self._lock = threading.RLock()
+        self.writer = writer
+        self._lock = threading.RLock() if writer is None else writer.commit_lock
         self._store_identity: StoreIdentity | None = None
         self._verified_proof: _VerifiedControlState | None = None
         self._verified_steps: _VerifiedStepsState | None = None
         self._table_indices: dict[str, TableKeyIndex] = {}
+
+    def close(self) -> None:
+        """Let another process write to the store, once no write is in progress."""
+        if self.writer is not None:
+            self.writer.release()
+
+    @property
+    def closed(self) -> bool:
+        """Whether this committer had write access and gave it up."""
+        return self.writer is not None and self.writer.released
+
+    @contextmanager
+    def close_on_failure(self) -> Iterator[None]:
+        """Give up the store if the work that would own it fails to start."""
+        try:
+            yield
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def store_identity(self) -> StoreIdentity:
@@ -231,11 +256,12 @@ class RetainedCommitter:
             StoreIntegrityError: If the store already holds artifacts of a type
                 whose table is missing.
         """
-        for definition in ArtifactTypeDef.get_all().values():
-            path = uri_join(self.delta_root, definition.table_path)
-            if not table_exists(path, fs=self.fs):
-                self._absent_type_snapshot(definition.table_path)
-                self.create_table(definition.table_path)
+        with self._lock:
+            for definition in ArtifactTypeDef.get_all().values():
+                path = uri_join(self.delta_root, definition.table_path)
+                if not table_exists(path, fs=self.fs):
+                    self._absent_type_snapshot(definition.table_path)
+                    self.create_table(definition.table_path)
 
     def create_table(self, table_path: str) -> None:
         """Create one empty registered table unless it already exists."""
