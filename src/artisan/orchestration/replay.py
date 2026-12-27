@@ -199,23 +199,7 @@ def replay_execution(
                 runner_resources=resources,
             )
             manager_dispatch = replace(dispatch, runtime_env=captured.runtime_env)
-        run_id = execution.tracker._pipeline_run_id
-        config = PipelineConfig(
-            name=run_id,
-            pipeline_run_id=run_id,
-            delta_root=dispatch.delta_root,
-            files_root=dispatch.files_root,
-            staging_root=dispatch.staging_root,
-            working_root=str(dispatch.working_root),
-            storage=dispatch.storage,
-            application_modules=dispatch.application_modules,
-            default_step_runner=runner.name,
-            skip_cache=True,
-            recover_staging=False,
-            preserve_staging=dispatch.preserve_staging,
-            preserve_working=dispatch.preserve_working,
-        )
-        manager = PipelineManager._open_run(committer, manager_dispatch, config, runner)
+        manager = _open_manager(committer, execution, manager_dispatch, runner)
     try:
         with manager:
             result = manager._queue_step(execution).result()
@@ -250,6 +234,32 @@ def replay_execution(
             "The selected provider and software are resolved for this diagnostic run.",
         ],
     )
+
+
+def _open_manager(
+    committer: RetainedCommitter,
+    execution: CreatorStep | CuratorStep,
+    dispatch: CuratorDispatch,
+    runner: StepRunner,
+) -> PipelineManager:
+    """Open the run that executes only this replay."""
+    run_id = execution.tracker._pipeline_run_id
+    config = PipelineConfig(
+        name=run_id,
+        pipeline_run_id=run_id,
+        delta_root=dispatch.delta_root,
+        files_root=dispatch.files_root,
+        staging_root=dispatch.staging_root,
+        working_root=str(dispatch.working_root),
+        storage=dispatch.storage,
+        application_modules=dispatch.application_modules,
+        default_step_runner=runner.name,
+        skip_cache=True,
+        recover_staging=False,
+        preserve_staging=dispatch.preserve_staging,
+        preserve_working=dispatch.preserve_working,
+    )
+    return PipelineManager._open_run(committer, dispatch, config, runner)
 
 
 def _registered_definitions(
