@@ -16,9 +16,13 @@ from artisan.schemas.execution.assignment import (
     SuccessfulDelivery,
 )
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.schemas.provenance.projection import BoundaryProjection
+from artisan.schemas.provenance.projection import (
+    AcceptedProducer,
+    BoundaryProjection,
+    ProjectedOccurrence,
+)
 from artisan.storage.core.store_format import initialize_retained_store
-from artisan.storage.io.admission import publish_admission
+from artisan.storage.io.admission import ProducerVerifier, publish_admission
 from artisan.storage.io.assignment_journal import AssignmentJournal
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_seal import stage_retained_result
@@ -51,6 +55,15 @@ def open_committer(
         committer.initialize()
         initialize_framework_tables(committer)
     return committer
+
+
+def verify_each_producer(committer: RetainedCommitter) -> ProducerVerifier:
+    """Check every producer against a store state read for that producer alone."""
+
+    def verify(producer: AcceptedProducer, boundary: ProjectedOccurrence) -> None:
+        committer.producer_verifier([producer])(producer, boundary)
+
+    return verify
 
 
 def boundary_projection(case: RetainedCase) -> BoundaryProjection:
@@ -103,7 +116,7 @@ def admit_prepared_case(
         delta_root=committer.delta_root,
         files_root=committer.files_root,
         fs=committer.fs,
-        verify_producer=committer._verify_producer,
+        verify_producer=verify_each_producer(committer),
     )
     committer.journal.admit(attempt, admission_digest=reference.record_digest)
     return stage_retained_result(

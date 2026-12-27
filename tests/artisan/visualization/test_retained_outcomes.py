@@ -12,6 +12,7 @@ import pytest
 from fixtures.candidate_outputs import prepare_scientific
 from fixtures.curator_cache import STAMPS
 from fixtures.retained_curators import admit_curator
+from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import (
     RetainedCase,
     _derive,
@@ -305,7 +306,7 @@ def test_cached_population_preserves_exact_source_and_partial_state(
         committer, case, step_run_id="b" * 32, count=2 if whole else 1
     )
     if whole:
-        hit = current.lookup(admitted.step_run_id, CachePolicy.STEP_COMPLETED)
+        hit = lookup_step_hit(current, admitted.step_run_id, CachePolicy.STEP_COMPLETED)
         assert hit is not None
         current.reuse(hit)
     else:

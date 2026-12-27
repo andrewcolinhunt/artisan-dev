@@ -12,6 +12,7 @@ from typing import Any, ClassVar
 from uuid import uuid4
 
 import pytest
+from fixtures.retained_acceptance import verify_each_producer
 from fsspec.implementations.local import LocalFileSystem
 from pydantic import BaseModel, Field
 
@@ -436,7 +437,7 @@ def test_abandon_all_four_blocking_cases_unblock_resume_and_publication(
             delta_root=comm2.delta_root,
             files_root=comm2.files_root,
             fs=comm2.fs,
-            verify_producer=comm2._verify_producer,
+            verify_producer=verify_each_producer(comm2),
         ) as cap:
             att = AssignmentAttempt(
                 assignment=AssignmentIdentity(
@@ -458,7 +459,7 @@ def test_abandon_all_four_blocking_cases_unblock_resume_and_publication(
                 delta_root=comm2.delta_root,
                 files_root=comm2.files_root,
                 fs=comm2.fs,
-                verify_producer=comm2._verify_producer,
+                verify_producer=verify_each_producer(comm2),
             )
             comm2.journal.admit(att, admission_digest=ref.record_digest)
             new_refs.append(ref)

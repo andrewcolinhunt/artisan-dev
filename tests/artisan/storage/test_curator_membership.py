@@ -10,6 +10,7 @@ import pytest
 from fixtures.candidate_outputs import prepare_scientific
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
 from fixtures.retained_curators import admit_curator, stage_curator
+from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 from polars.testing import assert_frame_equal
 
@@ -257,7 +258,7 @@ def test_frozen_membership_reads_scientific_reuse_exports(
         )
         current.publish_step_result(admitted.step_run_id)
     else:
-        hit = current.lookup(admitted.step_run_id, CachePolicy.STEP_COMPLETED)
+        hit = lookup_step_hit(current, admitted.step_run_id, CachePolicy.STEP_COMPLETED)
         assert hit is not None
         current.reuse(hit)
     view, _ = _view(committer, "c", "synthetic-pipeline")

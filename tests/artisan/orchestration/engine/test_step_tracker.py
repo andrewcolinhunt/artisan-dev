@@ -8,6 +8,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 from fixtures.candidate_outputs import prepare_scientific
+from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 
 from artisan.errors import PersistenceIntegrityError
@@ -388,8 +389,10 @@ def test_cache_policy_selects_newest_eligible_completed_result(tmp_path: Path) -
     current, admission, _ = prepare_scientific(
         committer, case, step_run_id="d" * 32, count=2
     )
-    strict = current.lookup(admission.step_run_id, CachePolicy.ALL_SUCCEEDED)
-    partial = current.lookup(admission.step_run_id, CachePolicy.STEP_COMPLETED)
+    strict = lookup_step_hit(current, admission.step_run_id, CachePolicy.ALL_SUCCEEDED)
+    partial = lookup_step_hit(
+        current, admission.step_run_id, CachePolicy.STEP_COMPLETED
+    )
     assert strict is not None
     assert partial is not None
     assert strict.source.result.step_run_id == "a" * 32

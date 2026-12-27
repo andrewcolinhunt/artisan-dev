@@ -33,7 +33,7 @@ from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_seal import stage_retained_result
 from artisan.storage.io.retained_store import create_retained_store
 from artisan.storage.io.step_result_plan import StepUnitFailure
-from fixtures.retained_acceptance import boundary_projection
+from fixtures.retained_acceptance import boundary_projection, verify_each_producer
 from fixtures.retained_results import RetainedCase
 
 
@@ -116,7 +116,7 @@ def commit_inspection_attempt(
             delta_root=committer.delta_root,
             files_root=committer.files_root,
             fs=committer.fs,
-            verify_producer=committer._verify_producer,
+            verify_producer=verify_each_producer(committer),
         ) as captured:
             recipe, boundary = captured.record.recipe, captured.record.boundary
             boundary_artifacts = dict(captured.artifacts)
@@ -172,7 +172,7 @@ def commit_inspection_attempt(
             delta_root=committer.delta_root,
             files_root=committer.files_root,
             fs=committer.fs,
-            verify_producer=committer._verify_producer,
+            verify_producer=verify_each_producer(committer),
         )
         committer.journal.admit(attempt, admission_digest=reference.record_digest)
         references.append(reference)

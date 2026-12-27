@@ -10,6 +10,7 @@ import pytest
 from fixtures.candidate_outputs import external_case, prepare_scientific
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
 from fixtures.retained_curators import admit_curator
+from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 
 from artisan.errors import StoreIntegrityError
@@ -194,7 +195,9 @@ def test_scientific_reuse_counts_unique_current_exports_and_formats_duration(
             )
             current.publish_step_result(selected.step_run_id, duration_seconds=2.34)
         else:
-            hit = current.lookup(selected.step_run_id, CachePolicy.STEP_COMPLETED)
+            hit = lookup_step_hit(
+                current, selected.step_run_id, CachePolicy.STEP_COMPLETED
+            )
             assert hit is not None
             current.reuse(hit, duration_seconds=2.34)
     status = retained_run_status(committer, "synthetic-pipeline")

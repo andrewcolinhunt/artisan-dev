@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -60,9 +60,13 @@ class RetainedReadSnapshot:
     """
 
     def __init__(
-        self, committer: RetainedCommitter, proof: RetainedControlProof
+        self,
+        committer: RetainedCommitter,
+        proof: RetainedControlProof,
+        check_cancelled: Callable[[], None] | None = None,
     ) -> None:
         self.committer = committer
+        self.check_cancelled = check_cancelled or (lambda: None)
         self.controls = proof.controls
         self._plans = proof.plans
         self._fresh_plans = proof.fresh_plans
@@ -184,6 +188,7 @@ class RetainedReadSnapshot:
         else:
             owner = producer.delivery_id, producer.seal_digest
         if owner not in self._producers:
+            self.check_cancelled()
             self._producers[owner] = {
                 item.address: item for item in self._verified_occurrences(producer)
             }

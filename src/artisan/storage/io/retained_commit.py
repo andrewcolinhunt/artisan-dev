@@ -359,44 +359,48 @@ class RetainedCommitter:
 
     @contextmanager
     def _read_snapshot(
-        self, *, use_watermark: bool = True
+        self,
+        *,
+        use_watermark: bool = True,
+        check_cancelled: Callable[[], None] | None = None,
     ) -> Iterator[RetainedReadSnapshot]:
-        """Keep a fresh proof private to one finite read under the write lock."""
+        """Keep a fresh proof private to one finite read under the write lock.
+
+        Cancelling a step needs the lock. A read that can take long on behalf of a
+        step passes ``check_cancelled``, which raises to release it.
+        """
         with self._lock:
             proof = (
                 self._control_proof()
                 if use_watermark
                 else self._control_proof(use_watermark=False)
             )
-            yield RetainedReadSnapshot(self, proof)
+            yield RetainedReadSnapshot(self, proof, check_cancelled)
 
     def _verify_producer(
         self,
         producer: AcceptedProducer,
         boundary: ProjectedOccurrence,
         *,
-        _read: RetainedReadSnapshot | None = None,
+        _read: RetainedReadSnapshot,
     ) -> None:
-        if _read is None:
-            # Remote directory listings can outlive another process's commits.
-            with self._read_snapshot() as read:
-                self._verify_producer(producer, boundary, _read=read)
-            return
         _read.require_committer(self)
         _require_producer_content(_read.producer_occurrence(producer), boundary)
 
     def producer_verifier(
-        self, producers: Iterable[AcceptedProducer]
+        self,
+        producers: Iterable[AcceptedProducer],
+        *,
+        check_cancelled: Callable[[], None] | None = None,
     ) -> ProducerVerifier:
         """Verify the named producers against one store state for one admission.
 
         The returned check matches inputs to those exact occurrences without
         holding the write lock, so slow input publication cannot delay cancellation.
         """
-        with self._read_snapshot() as read:
+        with self._read_snapshot(check_cancelled=check_cancelled) as read:
             verified = {
-                producer: read.producer_occurrence(producer)
-                for producer in dict.fromkeys(producers)
+                producer: read.producer_occurrence(producer) for producer in producers
             }
 
         def verify(producer: AcceptedProducer, boundary: ProjectedOccurrence) -> None:

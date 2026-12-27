@@ -192,16 +192,26 @@ class CreatorStep:
                 self.progress.activity = "running"
             hits: tuple[RetainedCacheHit, ...] = ()
             if not self.skip_cache:
-                keys = admitted_cache_keys(admission, reader=self.reader)
+                keys = admitted_cache_keys(
+                    admission, reader=self.reader, check_cancelled=self.check_cancelled
+                )
                 whole = self.results.lookup(
-                    self.record.step_run_id, self.cache_policy, keys=keys
+                    self.record.step_run_id,
+                    self.cache_policy,
+                    keys,
+                    check_cancelled=self.check_cancelled,
                 )
                 self.check_cancelled()
                 if whole is not None:
                     return self.results.reuse(
                         whole, duration_seconds=time.monotonic() - started
                     )
-                hits = lookup_units(admissions, keys, reader=self.reader)
+                hits = lookup_units(
+                    admissions,
+                    keys,
+                    reader=self.reader,
+                    check_cancelled=self.check_cancelled,
+                )
             pending = self._record_reuse_and_select_misses(plan, admissions, hits)
             observed, infrastructure_error = self._dispatch_and_collect(
                 pending, software
@@ -349,10 +359,13 @@ class CreatorStep:
     ) -> tuple[AdmissionReference, ...]:
         committer = self.tracker.committer
         verify_producer = committer.producer_verifier(
-            item.producer
-            for unit in prepared
-            for item in unit.boundary.input_attribution
-            if item.producer is not None
+            (
+                item.producer
+                for unit in prepared
+                for item in unit.boundary.input_attribution
+                if item.producer is not None
+            ),
+            check_cancelled=self.check_cancelled,
         )
         references = []
         for unit in prepared:
@@ -363,14 +376,28 @@ class CreatorStep:
                 )
             )
         self.check_cancelled()
-        committer.journal.admit_many(references)
-        with self.lock:
-            self._admissions.extend(references)
-            self._admission_by_attempt.update(
-                {reference.attempt: reference for reference in references}
+        try:
+            committer.journal.admit_many(references)
+        except Exception:
+            # A write can be durable although it raised; those units need a fence.
+            states = committer.journal.states(
+                tuple(reference.attempt.assignment for reference in references)
             )
+            self._own_admissions(
+                reference
+                for reference in references
+                if states[reference.attempt.assignment] is not None
+            )
+            raise
+        self._own_admissions(references)
         self.check_cancelled()
         return tuple(references)
+
+    def _own_admissions(self, references: Iterable[AdmissionReference]) -> None:
+        with self.lock:
+            for reference in references:
+                self._admissions.append(reference)
+                self._admission_by_attempt[reference.attempt] = reference
 
     def _step_admission(
         self,

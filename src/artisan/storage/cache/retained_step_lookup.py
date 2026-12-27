@@ -48,12 +48,14 @@ def lookup_completed_step(
     *,
     reader: RetainedReader,
     verify_source: Callable[[StepResultPlan], None],
+    check_cancelled: Callable[[], None],
 ) -> WholeStepCacheHit | None:
     """Check newest-first complete candidates before independent unit reuse.
 
     The controller supplies the admission's cache keys, authoritative terminal
     order and the existing exact completion verifier. No candidate acquires
-    authority from metadata matching.
+    authority from metadata matching. ``check_cancelled`` may raise to
+    stop between inputs.
     """
     if not keys or None in keys:
         return None
@@ -70,7 +72,10 @@ def lookup_completed_step(
             continue
         verify_source(candidate)
         source = canonical_step_source(candidate, reader.committer)
-        verify_step_inputs(admission.assignments, source.decision_admissions, reader)
+        with reader.committer._read_snapshot(check_cancelled=check_cancelled) as read:
+            verify_step_inputs(
+                admission.assignments, source.decision_admissions, reader, _read=read
+            )
         return WholeStepCacheHit(admission, cache_policy, source)
     return None
 
@@ -194,19 +199,16 @@ def verify_step_inputs(
     source: Sequence[AdmissionReference],
     reader: RetainedReader,
     *,
-    _read: RetainedReadSnapshot | None = None,
+    _read: RetainedReadSnapshot,
 ) -> None:
     """Recheck every current and historical input, including source failed slots."""
     if len(current) != len(source):
         msg = "Whole-step reuse changed finite assignment membership"
         raise StoreIntegrityError(msg)
     committer = reader.committer
-    if _read is None:
-        with committer._read_snapshot() as read:
-            verify_step_inputs(current, source, reader, _read=read)
-        return
     _read.require_committer(committer)
     for expected, previous in zip(current, source, strict=True):
+        _read.check_cancelled()
         keys = []
         for reference in (expected, previous):
             with capture_admission(

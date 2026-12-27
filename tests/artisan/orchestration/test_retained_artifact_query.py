@@ -11,6 +11,7 @@ from deltalake.exceptions import TableNotFoundError
 from fixtures.candidate_outputs import external_case, prepare_scientific
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
 from fixtures.retained_curators import admit_curator
+from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import (
     RetainedCase,
     _derive,
@@ -155,7 +156,7 @@ def test_partial_whole_step_reuse_lists_only_original_successful_units(
     current, admitted, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=2
     )
-    hit = current.lookup(admitted.step_run_id, CachePolicy.STEP_COMPLETED)
+    hit = lookup_step_hit(current, admitted.step_run_id, CachePolicy.STEP_COMPLETED)
     assert hit is not None
     current.reuse(hit)
     assert _query(committer) == expected
