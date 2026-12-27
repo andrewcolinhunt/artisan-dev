@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import sys
+import threading
 import time
 from collections.abc import Callable
 from enum import StrEnum, auto
@@ -78,7 +79,8 @@ class Unstable(OperationDefinition):
             mode: How a crashing unit ends.
             wait: Units that wait before they crash or finish.
             seconds: How long a waiting unit waits.
-            wait_in: What a waiting unit runs.
+            wait_in: What a waiting unit runs. A stubborn unit ignores SIGTERM, and a
+                leftover thread outlives its unit.
         """
 
         order: tuple[str, ...]
@@ -87,7 +89,9 @@ class Unstable(OperationDefinition):
         mode: Literal["raise", "segfault", "exit", "exit_zero", "kill"] = "exit"
         wait: Units = ()
         seconds: float = 0.0
-        wait_in: Literal["python", "command", "external_command"] = "python"
+        wait_in: Literal[
+            "python", "stubborn", "leftover_thread", "command", "external_command"
+        ] = "python"
 
     params: Params
 
@@ -110,7 +114,12 @@ class Unstable(OperationDefinition):
         return dict(inputs.inputs)
 
     def _wait(self) -> None:
-        if self.params.wait_in == "python":
+        if self.params.wait_in == "leftover_thread":
+            threading.Thread(target=time.sleep, args=(self.params.seconds,)).start()
+            return
+        if self.params.wait_in == "stubborn":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if self.params.wait_in in {"python", "stubborn"}:
             time.sleep(self.params.seconds)
             return
         scope = "external" if self.params.wait_in.startswith("ext") else "process_group"

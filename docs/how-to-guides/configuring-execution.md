@@ -122,6 +122,8 @@ Set `time_limit` in `runner_resources`, as `HH:MM:SS`. `LocalRunner` times each 
 from its own start, so units that share a worker each get the full limit. A unit
 that runs longer fails with `time_limit exceeded`, and Artisan ends its worker as
 described in [When a local worker dies](../concepts/error-handling.md#when-a-local-worker-dies).
+The limit also ends a worker that stays alive after its last unit, for example because
+an operation left a thread running. The finished units keep their results.
 
 Without a `time_limit`, local units can run for any length of time, and
 `ModalRunner` gives each call one hour. Other runners apply their own default.

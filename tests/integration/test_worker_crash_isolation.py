@@ -24,7 +24,7 @@ pytestmark = [
 
 SECRET = "synthetic-private-token-0001"
 PROLOGUE = """
-import os, signal
+import os, signal, time
 from artisan.operations.examples import DataTransformer
 from artisan.schemas.enums import FailurePolicy
 from artisan.utils.command_supervisor import CommandOwnershipError
@@ -287,3 +287,41 @@ run.report(future)
 """)
     assert (report["status"], report["succeeded"]) == ("succeeded", 3)
     assert len({start["pid"] for start in report["starts"]}) == 1
+
+
+def test_a_late_reply_does_not_undo_a_time_out(tmp_path: Path, run: Run) -> None:
+    report = run("""
+run = UnstableRun(4)
+with run.pipeline as pipeline:
+    params = {"wait": (1,), "wait_in": "stubborn", "seconds": 3}
+    limit = {"time_limit": "00:00:02"}
+    future = run.submit(workers=1, pack=4, params=params, runner_resources=limit)
+run.report(future)
+""")
+    assert (report["status"], report["succeeded"]) == ("partial", 3)
+    assert _starts(report) == Counter(range(4))
+    assert report["ownership"] == "closed"
+    (failure,) = _failures(tmp_path)
+    assert failure["error"] == "Unit 1: time_limit exceeded (0:00:02)"
+
+
+@pytest.mark.parametrize("leaves_thread", [(0,), (1,)])
+def test_the_time_limit_ends_a_worker_that_outlives_its_last_unit(
+    tmp_path: Path, run: Run, leaves_thread: tuple[int, ...]
+) -> None:
+    report = run(f"""
+run = UnstableRun(2)
+with run.pipeline as pipeline:
+    params = {{"wait": {leaves_thread}, "wait_in": "leftover_thread", "seconds": 60}}
+    limit = {{"time_limit": "00:00:02"}}
+    future = run.submit(workers=1, pack=2, params=params, runner_resources=limit)
+    began = time.monotonic()
+    future.result()
+run.report(future, elapsed=time.monotonic() - began)
+""")
+    assert (report["status"], report["succeeded"]) == ("succeeded", 2)
+    assert report["elapsed"] < 30
+    assert _starts(report) == Counter(range(2))
+    assert report["ownership"] == "closed"
+    assert report["workers"] == []
+    assert _failures(tmp_path) == []

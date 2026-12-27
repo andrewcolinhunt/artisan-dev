@@ -121,6 +121,7 @@ class _LocalPack[ResultT]:
         self.handles: list[LocalCallHandle[ResultT]] = []
         self.failed: BaseException | None = None
         self.outcome: OwnershipOutcome | None = None
+        self.current_unit: LocalCallHandle[ResultT] | None = None
         self.unit_timer: threading.Timer | None = None
         self.timed_out = False
         self._thread: threading.Thread | None = None
@@ -242,13 +243,16 @@ class _LocalPack[ResultT]:
         with self.condition:
             if self.timed_out:
                 raise CancelledError()
-            self.stop_timer()
-            if self.time_limit_seconds is not None:
-                handle = next(item for item in self.handles if item.gate is gate)
-                self.unit_timer = threading.Timer(
-                    self.time_limit_seconds, self.time_out, (handle,)
-                )
-                self.unit_timer.start()
+            self.current_unit = next(item for item in self.handles if item.gate is gate)
+            self.start_timer(self.current_unit)
+
+    def start_timer(self, handle: LocalCallHandle[ResultT]) -> None:
+        self.stop_timer()
+        if self.time_limit_seconds is not None:
+            self.unit_timer = threading.Timer(
+                self.time_limit_seconds, self.time_out, (handle,)
+            )
+            self.unit_timer.start()
 
     def stop_timer(self) -> None:
         with self.condition:
@@ -256,13 +260,25 @@ class _LocalPack[ResultT]:
                 self.unit_timer.cancel()
 
     def time_out(self, handle: LocalCallHandle[ResultT]) -> None:
-        """Close the worker if this unit has not replied; later units do not start."""
+        """Close a worker whose unit is over the limit, or that outlives its last unit.
+
+        An operation can leave a thread behind that keeps the worker alive after every
+        unit has replied. Those units keep their results. A worker that is between two
+        units continues, and is checked again if it does not start the next one.
+        """
         with self.condition:
-            self.collect()
-            _directory, reply = self.ready[handle]
-            if reply.done():
+            if handle is not self.current_unit:
                 return
-            self.timed_out = True
+            self.collect()
+            waiting = [
+                item
+                for item, (_directory, reply) in self.ready.items()
+                if not reply.done()
+            ]
+            if waiting and handle not in waiting:
+                self.start_timer(handle)
+                return
+            self.timed_out = bool(waiting)
         self.owner.request_close(time.monotonic() + CLEANUP_SECONDS)
 
     def fail_lost_units(self, returncode: int, error_output: str) -> None:
