@@ -129,53 +129,139 @@ def test_relations_through_reused_units_are_those_of_a_run_without_reuse(
                 steps.append(_run(run, Merge, inputs=[source], skip_cache=skip))
                 sources[index] = steps[-1].output("merged")
         measure = MeasureComposite if kind == "composite" else Measure
-        for power in (1, 2):
-            for source in sources:
-                options = {} if kind == "composite" else {"params": {"power": power}}
-                steps.append(
-                    _run(
-                        run,
-                        measure,
-                        inputs={"data": source},
-                        batch_strategy=EACH,
-                        skip_cache=skip,
-                        **options,
-                    )
+        for source in sources:
+            steps.append(
+                _run(
+                    run,
+                    measure,
+                    inputs={"data": source},
+                    batch_strategy=EACH,
+                    skip_cache=skip,
                 )
-        measured = [step.output("metrics") for step in steps[-4:]]
-        paired = _run(
-            run,
-            PairByLineage,
-            inputs={"data": sources, "metrics": measured[1::-1]},
-            batch_strategy=EACH,
-            skip_cache=True,
-        )
-        collected = [
-            _run(
-                run,
-                CollectMeasures,
-                inputs={"data": source},
-                batch_strategy=EACH,
-                skip_cache=True,
             )
-            for source in sources
+        measured = [step.output("metrics") for step in steps[-2:]]
+        related = [
+            _run(run, operation, inputs=inputs, batch_strategy=EACH, skip_cache=True)
+            for operation, inputs in (
+                (PairByLineage, {"data": sources, "metrics": measured[::-1]}),
+                (CollectMeasures, {"data": sources}),
+            )
         ]
         return {
             "steps": [_reuse(step) for step in steps],
-            "relations": [suppliers(run, step) for step in (paired, *collected)],
-            "content": [_artifact_ids(run, step) for step in (paired, *collected)],
+            "relations": [suppliers(run, step) for step in related],
+            "content": [_artifact_ids(run, step) for step in related],
         }
 
     with new_run() as run:
-        script(run, 1, 2, 3, skip=False)
+        script(run, 1, 2, skip=False)
     with new_run() as run:
-        partial = script(run, 1, 2, 3, 4, skip=False)
+        partial = script(run, 1, 2, 3, skip=False)
     with new_run() as run:
-        whole = script(run, 1, 2, 3, 4, skip=False)
+        whole = script(run, 1, 2, 3, skip=False)
     with new_run() as run:
-        expected = script(run, 1, 2, 3, 4, skip=True)
+        expected = script(run, 1, 2, 3, skip=True)
     assert all("disabled" in counts for counts in expected.pop("steps"))
-    assert {"reused": 3, "no_match": 1} in partial.pop("steps")
+    assert {"reused": 2, "no_match": 1} in partial.pop("steps")
     assert all(counts == {"whole_step": 1} for counts in whole.pop("steps"))
     assert partial == expected
     assert whole == expected
+
+
+class ChangedMeasure(Measure):
+    """Stand for ``Measure`` after its code was changed."""
+
+
+ONE_UNIT = {"artifacts_per_unit": 4}
+WHOLE = {"whole_step": 1}
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        pytest.param({}, WHOLE, id="nothing"),
+        pytest.param({"name": "other"}, WHOLE, id="step_name"),
+        pytest.param({"params": {"power": 1}}, WHOLE, id="explicit_default"),
+        pytest.param(
+            {"batch_strategy": {**EACH, "units_per_worker": 1}}, WHOLE, id="packing"
+        ),
+        pytest.param({"before": 1}, {"reused": 5}, id="step_number"),
+        pytest.param(
+            {"tables": {"values": (1, 2, 1, 3, 4, 5)}},
+            {"reused": 5, "no_match": 1},
+            id="one_file_added",
+        ),
+        pytest.param(
+            {"tables": {"values": (4, 3, 1, 2, 1)}}, {"reused": 5}, id="order_of_units"
+        ),
+        pytest.param({"params": {"power": 2}}, {"no_match": 5}, id="parameters"),
+        pytest.param({"operation": ChangedMeasure}, {"no_match": 5}, id="code"),
+        pytest.param({"batch_strategy": ONE_UNIT}, {"no_match": 2}, id="batch_size"),
+        pytest.param(
+            {"tables": {"names": tuple("vwxyz")}}, {"no_match": 5}, id="names"
+        ),
+        pytest.param(
+            {"tables": {"values": (6, 7, 8, 9, 10)}}, {"no_match": 5}, id="content"
+        ),
+    ],
+)
+def test_only_a_change_that_can_alter_the_result_prevents_reuse(
+    new_run: NewRun, change: dict[str, Any], expected: dict[str, int]
+) -> None:
+    def script(
+        *,
+        tables: dict[str, Any] | None = None,
+        before: int = 0,
+        operation: type = Measure,
+        **options: Any,
+    ) -> StepResult:
+        with new_run() as run:
+            for _ in range(before):
+                _run(run, Tables, params={"values": (0,)})
+            params = {"values": (1, 2, 1, 3, 4), **(tables or {})}
+            source = _run(run, Tables, params=params, skip_cache=True)
+            options = {"batch_strategy": EACH, **options}
+            return _run(
+                run, operation, inputs={"data": source.output("data")}, **options
+            )
+
+    script()
+    assert _reuse(script(**change)) == expected
+
+
+@pytest.mark.parametrize("values", [(2, 1, 1), (1, 2), (1, 2, 2)])
+def test_order_and_repeats_within_a_unit_prevent_reuse(
+    new_run: NewRun, values: tuple[int, ...]
+) -> None:
+    def script(values: tuple[int, ...]) -> StepResult:
+        with new_run() as run:
+            source = _run(run, Tables, params={"values": values}, skip_cache=True)
+            inputs = {"data": source.output("data")}
+            return _run(run, Measure, inputs=inputs, batch_strategy=ONE_UNIT)
+
+    assert _reuse(script((1, 2, 1))) == {"no_match": 1}
+    assert _reuse(script((1, 2, 1))) == WHOLE
+    assert _reuse(script(values)) == {"no_match": 1}
+
+
+def test_equal_inputs_with_other_associated_artifacts_are_not_reused(
+    new_run: NewRun,
+) -> None:
+    def script(*powers: int) -> StepResult:
+        with new_run() as run:
+            inputs = {"data": _run(run, Tables).output("data")}
+            for power in powers:
+                _run(run, Measure, inputs=inputs, params={"power": power})
+            return _run(
+                run,
+                CollectMeasures,
+                inputs=inputs,
+                batch_strategy=ONE_UNIT,
+                name="collect",
+            )
+
+    assert _reuse(script(1)) == {"no_match": 1}
+    assert _reuse(script(1)) == WHOLE
+    assert _reuse(script(1, 2)) == {"no_match": 1}
+    assert _reuse(script(2)) == {"no_match": 1}
+    assert _reuse(script(1)) == WHOLE

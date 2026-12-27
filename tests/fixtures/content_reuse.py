@@ -107,14 +107,14 @@ class Measure(OperationDefinition):
 
     def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
         result = ArtifactResult()
-        for table in inputs.input_artifacts["data"]:
+        for index, table in enumerate(inputs.input_artifacts["data"]):
             assert isinstance(table, CSVArtifact)
             value = pl.read_csv(table.content)["x"].item()
             content = {"value": value**self.params.power, "of": table.original_name}
             result.add_artifact(
                 "metrics",
                 MetricArtifact.draft(content, "measure"),
-                sources={"data": [table.artifact_id]},
+                sources={"data": [inputs.ref("data", index=index)]},
             )
         return result
 
