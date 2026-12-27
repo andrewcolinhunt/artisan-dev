@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import posixpath
 from typing import Any, NoReturn
 
 from fsspec import AbstractFileSystem
 
 from artisan.errors import IncompatibleStoreError
-from artisan.storage.io.publication import publish_immutable_bytes
+from artisan.storage.io.publication import (
+    is_publication_temporary,
+    publish_immutable_bytes,
+)
 from artisan.utils.hashing import canonical_json_bytes
 from artisan.utils.path import uri_join
 
@@ -104,14 +108,28 @@ def initialize_retained_store(root: str, fs: AbstractFileSystem) -> None:
     component tables exist; their readers must validate their physical contracts.
     """
     path = uri_join(root, STORE_MANIFEST_PATH)
-    if fs.exists(path):
-        assert_retained_store(root, fs)
-        return
-    if fs.exists(root) and fs.ls(root, detail=False):
+    # Another process can create the same store between any two of these reads, so
+    # contents without a manifest count as foreign only if there is still none.
+    if not fs.exists(path) and _has_contents(root, fs) and not fs.exists(path):
         msg = "Cannot initialize an Artisan store in an unlabeled nonempty root"
         raise IncompatibleStoreError(msg)
-    publish_immutable_bytes(fs, path, _MANIFEST_BYTES)
+    if not fs.exists(path):
+        publish_immutable_bytes(fs, path, _MANIFEST_BYTES)
     assert_retained_store(root, fs)
+
+
+def _has_contents(root: str, fs: AbstractFileSystem) -> bool:
+    """Whether a root holds more than a manifest that is still being written."""
+    if not fs.exists(root):
+        return False
+    names = {posixpath.basename(path) for path in fs.ls(root, detail=False)}
+    folder = posixpath.dirname(STORE_MANIFEST_PATH)
+    if names != {folder}:
+        return bool(names)
+    return not all(
+        is_publication_temporary(posixpath.basename(path))
+        for path in fs.ls(uri_join(root, folder), detail=False)
+    )
 
 
 def assert_writable_store(delta_root: str, fs: AbstractFileSystem) -> None:
