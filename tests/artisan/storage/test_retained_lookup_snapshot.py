@@ -9,7 +9,7 @@ import pytest
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
 from fixtures.retained_acceptance import open_committer
 from fixtures.retained_curators import admit_curator
-from fixtures.retained_readers import Backend, admit_read_case
+from fixtures.retained_readers import Backend, admit_read_case, lookup_unit_hits
 from fixtures.retained_results import RetainedCase, retained_case
 
 from artisan.errors import StoreIntegrityError
@@ -22,7 +22,6 @@ from artisan.schemas.provenance.projection import (
     ProjectedOccurrence,
 )
 from artisan.schemas.specs.output_spec import OutputSpec
-from artisan.storage.cache.retained_lookup import lookup_assignment, lookup_step
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReader
 from artisan.storage.io.curator_plan import read_curator_plan
@@ -106,14 +105,14 @@ def test_cache_lookup_shares_one_proof_for_current_and_selected_input_producers(
 
     monkeypatch.setattr(committer, "_control_proof", count_proof)
     monkeypatch.setattr(committer.journal, "_verify_incremental", count_winners)
-    hits = lookup_step(current, reader=reader)
-    assert hits is not None
+    hits = lookup_unit_hits(current, reader=reader)
     assert tuple(hit.receipt for hit in hits) == (source, source)
-    assert proofs == 1
-    assert winner_batches == 1
-    assert lookup_assignment(current[0], reader=reader) == hits[0]
+    # One read makes the keys and one finds the sources, whatever the number of units.
     assert proofs == 2
     assert winner_batches == 2
+    assert lookup_unit_hits(current[:1], reader=reader) == hits[:1]
+    assert proofs == 4
+    assert winner_batches == 4
 
 
 def _plain(value: int) -> RetainedCase:
@@ -143,7 +142,7 @@ def test_candidate_discovery_never_marks_unread_payloads_verified(
     committer.accept(other)
     current, _ = admit_read_case(committer, first_case, step_run_id="c" * 32)
     other_current, _ = admit_read_case(committer, other_case, step_run_id="d" * 32)
-    assert lookup_assignment(other_current, reader=reader) is not None
+    assert lookup_unit_hits([other_current], reader=reader)
     path = uri_join(committer.delta_root, ArtifactTypeDef.get_table_path("csv"))
     rows = pl.read_delta(path, storage_options=committer.storage_options)
     artifact_id = next(iter(other_case.boundary.values())).artifact_id
@@ -168,11 +167,12 @@ def test_candidate_discovery_never_marks_unread_payloads_verified(
             key=lambda item: item.delivery.attempt.assignment.assignment_id,
         )
     )
-    assert lookup_assignment(current, reader=reader).receipt == first
+    (hit,) = lookup_unit_hits([current], reader=reader)
+    assert hit.receipt == first
     with pytest.raises(StoreIntegrityError):
-        lookup_assignment(other_current, reader=reader)
+        lookup_unit_hits([other_current], reader=reader)
     with pytest.raises(StoreIntegrityError):
-        lookup_assignment(other_current, reader=reader)
+        lookup_unit_hits([other_current], reader=reader)
 
 
 @pytest.mark.parametrize("producer_kind", ["scientific", "curator"])
@@ -219,10 +219,9 @@ def test_lookup_rechecks_current_cancellation_after_a_successful_hit(
     _, source = admit_read_case(committer, case, step_run_id="a" * 32)
     committer.accept(source)
     current, _ = admit_read_case(committer, case, step_run_id="b" * 32)
-    assert lookup_assignment(current, reader=reader) is not None
+    assert lookup_unit_hits([current], reader=reader)
     committer.journal.cancel(current.attempt)
-    assert lookup_assignment(current, reader=reader) is None
-    assert lookup_step((current,), reader=reader) is None
+    assert lookup_unit_hits([current], reader=reader) == ()
 
 
 def test_lookup_discovers_new_completion_after_an_earlier_miss(
@@ -234,8 +233,7 @@ def test_lookup_discovers_new_completion_after_an_earlier_miss(
     case = _plain(1)
     _, source = admit_read_case(committer, case, step_run_id="a" * 32)
     current, _ = admit_read_case(committer, case, step_run_id="b" * 32)
-    assert lookup_assignment(current, reader=reader) is None
+    assert lookup_unit_hits([current], reader=reader) == ()
     committer.accept(source)
-    hit = lookup_assignment(current, reader=reader)
-    assert hit is not None
+    (hit,) = lookup_unit_hits([current], reader=reader)
     assert hit.receipt == source

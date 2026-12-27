@@ -11,6 +11,7 @@ import pytest
 from fixtures.candidate_outputs import external_case, prepare_scientific
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
 from fixtures.retained_curators import admit_curator
+from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 
 from artisan.errors import ArtisanError, StoreIntegrityError
@@ -273,7 +274,7 @@ def test_whole_partial_failures_keep_required_identity_and_error(
     current, selected, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=3
     )
-    hit = current.lookup(selected.step_run_id, CachePolicy.STEP_COMPLETED)
+    hit = lookup_step_hit(current, selected.step_run_id, CachePolicy.STEP_COMPLETED)
     assert hit is not None
     current.reuse(hit)
     assert retained_failures(committer, pipeline_run_id="synthetic-pipeline").equals(

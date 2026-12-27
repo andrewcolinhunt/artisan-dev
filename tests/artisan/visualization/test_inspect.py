@@ -15,6 +15,7 @@ from fixtures.candidate_outputs import prepare_scientific
 from fixtures.inspection_curator import commit_curator_record
 from fixtures.retained_cache_isolation_store import build_cache_isolation_store
 from fixtures.retained_inspection import commit_inspection_attempt, inspection_store
+from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 from fsspec.implementations.local import LocalFileSystem
 
@@ -111,7 +112,7 @@ def test_public_failures_preserve_whole_partial_reuse_and_global_original_identi
     current, selected, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=3
     )
-    hit = current.lookup(selected.step_run_id, CachePolicy.STEP_COMPLETED)
+    hit = lookup_step_hit(current, selected.step_run_id, CachePolicy.STEP_COMPLETED)
     assert hit is not None
     current.reuse(hit)
     assert inspect_failures(root, pipeline_run_id="synthetic-pipeline").equals(original)

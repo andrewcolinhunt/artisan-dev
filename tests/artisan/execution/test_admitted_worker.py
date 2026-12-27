@@ -12,7 +12,7 @@ from typing import Any, ClassVar, Literal
 
 import polars as pl
 import pytest
-from fixtures.retained_acceptance import open_committer
+from fixtures.retained_acceptance import open_committer, verify_each_producer
 from fixtures.retained_inspection import commit_inspection_attempt
 from fixtures.retained_results import retained_case
 from fsspec import AbstractFileSystem
@@ -335,7 +335,7 @@ def test_registered_extension_carrier_preserves_identity_through_localization(
         delta_root=committer.delta_root,
         files_root=committer.files_root,
         fs=fs,
-        verify_producer=committer._verify_producer,
+        verify_producer=verify_each_producer(committer),
     ) as captured:
         (address,) = captured.record.boundary.input_roles()["items"]
         bound = captured.artifacts[address]
@@ -389,7 +389,7 @@ def test_localized_carriers_preserve_protected_rows_and_full_shared_bytes(
         delta_root=committer.delta_root,
         files_root=committer.files_root,
         fs=fs,
-        verify_producer=committer._verify_producer,
+        verify_producer=verify_each_producer(committer),
     ) as captured:
         rows = {
             address: artifact.to_row()

@@ -265,6 +265,10 @@ User-facing changes are recorded here using
 - A run stopped while committing results can be repaired, abandoned, and resumed
   after another run has produced the same artifacts. Before a repair, curators and
   inspection helpers in the other run no longer fail on those artifacts.
+- A store can be exported after a step was cancelled, failed or abandoned while its
+  units were being admitted.
+- When the store records a step's units but reports an error, the failed step cancels
+  those units.
 - `Filter` selects only on metrics from its own run. A store that held the same
   artifacts from several runs could select on another run's scores without an error.
   Step names and numbers now refer to steps of the current run, also when a

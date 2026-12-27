@@ -6,12 +6,14 @@ import json
 import threading
 import time
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from fixtures.composition_operations import (
     Iterate,
@@ -85,12 +87,13 @@ from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.schemas.specs.input_models import PreprocessInput
 from artisan.storage.cache import retained_lookup
-from artisan.storage.cache.retained_lookup import RetainedCacheHit, lookup_assignment
+from artisan.storage.cache.retained_lookup import RetainedCacheHit, lookup_units
 from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReader
 from artisan.storage.io.admission import ProducerVerifier
 from artisan.storage.io.delta_files import DeltaSnapshot
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_plan import RetainedCommitPlan
+from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.storage.io.retained_store import create_retained_store
 from artisan.storage.io.step_result_plan import StepUnitFailure
 
@@ -1351,10 +1354,11 @@ def test_partial_cache_failure_fences_unselected_units(
             keys: Sequence[str | None],
             *,
             reader: RetainedReader,
+            check_cancelled: Callable[[], None],
         ) -> Iterator[RetainedCacheHit]:
-            hit = lookup_assignment(admissions[0], reader=reader)
-            assert hit is not None
-            yield hit
+            yield lookup_units(
+                admissions, keys, reader=reader, check_cancelled=check_cancelled
+            )[0]
             message = "synthetic cache read failure"
             raise RuntimeError(message)
 
@@ -2391,3 +2395,115 @@ def test_step_file_reads_do_not_depend_on_its_number_of_artifacts(
         return reads["files"]
 
     assert reads_for(40) == reads_for(4)
+
+
+def _consumer_of_separate_producers(
+    root: Path, count: int, pool: ThreadPoolExecutor
+) -> CreatorStep:
+    """Prepare a step whose one-artifact units each name their own producer."""
+    each = BatchStrategy(artifacts_per_unit=1, units_per_worker=count)
+    first = _execution(
+        root,
+        Transform,
+        {"structure": [structure(index) for index in range(count)]},
+        batch=each,
+    )
+    assert isinstance(first.runner, NativeRunner)
+    assert RunSteps().submit(first, pool).result().status == StepStatus.SUCCEEDED
+    (outputs,) = first.results.outputs(first.record.step_run_id)
+    return _execution(
+        root,
+        Transform,
+        {"structure": outputs.occurrences},
+        step_number=1,
+        runner=first.runner,
+        batch=each,
+    )
+
+
+@pytest.mark.parametrize("read", [0, 1])
+def test_cancelling_a_wide_step_stops_its_producer_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read: int
+) -> None:
+    """Cancel in the second producer check of the admission or cache-key read."""
+    verified: list[RetainedReadSnapshot] = []
+    verify = RetainedReadSnapshot._verified_occurrences
+    with ThreadPoolExecutor() as pool:
+        execution = _consumer_of_separate_producers(tmp_path, 4, pool)
+        cancelling: list[Future[CancellationAcknowledgement]] = []
+
+        def cancel_during(self: RetainedReadSnapshot, producer: Any) -> Any:
+            verified.append(self)
+            reads = list(dict.fromkeys(verified))
+            if len(reads) == read + 1 and verified.count(self) == 2:
+                cancelling.append(pool.submit(execution.cancel))
+                assert execution._stop.wait(30)
+            return verify(self, producer)
+
+        monkeypatch.setattr(
+            RetainedReadSnapshot, "_verified_occurrences", cancel_during
+        )
+        result = RunSteps().submit(execution, pool).result()
+        (cancelled,) = cancelling
+        assert cancelled.result().status != CancellationStatus.UNKNOWN
+    assert verified.count(verified[-1]) == 2
+    assert len(set(verified)) == read + 1
+    assert result.cancellation_status == CancellationStatus.CONFIRMED
+    assert execution.ownership_state() == OwnershipState.CLOSED
+    assert not execution.handles
+
+
+def test_step_fails_when_a_producer_changes_after_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with ThreadPoolExecutor() as pool:
+        execution = _consumer_of_separate_producers(tmp_path, 1, pool)
+        committer = execution.tracker.committer
+        launch = execution.runner.launch
+
+        def change_then_launch(*args: Any, **kwargs: Any) -> Any:
+            changed = 0
+            table = Path(committer.delta_root) / "provenance/retained_occurrences"
+            for data_file in table.rglob("*.parquet"):
+                rows = pq.read_table(data_file)
+                index = rows.schema.get_field_index("artifact_type")
+                field = rows.schema.field(index)
+                other = pa.array(["metric"] * rows.num_rows, field.type)
+                pq.write_table(rows.set_column(index, field, other), data_file)
+                changed += 1
+            assert changed
+            return launch(*args, **kwargs)
+
+        monkeypatch.setattr(execution.runner, "launch", change_then_launch)
+        result = RunSteps().submit(execution, pool).result()
+    assert result.status == StepStatus.FAILED
+    assert "conflicting" in (result.error or "")
+    (admission,) = execution.tracker.read_admission(result.step_run_id).assignments
+    state = committer.journal.state(admission.attempt.assignment)
+    assert state is not None
+    assert state.winner is None
+
+
+def test_units_are_fenced_when_their_durable_admission_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execution = _execution(
+        tmp_path, Transform, {"structure": [structure(index) for index in range(3)]}
+    )
+    journal = execution.tracker.committer.journal
+    admit_many = journal.admit_many
+
+    def lose_reply(admissions: Sequence[AdmissionReference]) -> None:
+        admit_many(admissions)
+        message = "synthetic lost reply"
+        raise OSError(message)
+
+    monkeypatch.setattr(journal, "admit_many", lose_reply)
+    with ThreadPoolExecutor() as pool:
+        result = RunSteps().submit(execution, pool).result()
+    assert result.status == StepStatus.FAILED
+    assert "synthetic lost reply" in (result.error or "")
+    states = journal.all_states()
+    assert len(states) == 3
+    assert all(state.cancelled for state in states)
+    assert not execution.handles

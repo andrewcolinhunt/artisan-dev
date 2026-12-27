@@ -20,6 +20,7 @@ from fixtures.retained_acceptance import (
     admit_prepared_case,
     boundary_projection,
     open_committer,
+    verify_each_producer,
 )
 from fixtures.retained_results import RetainedCase, _derive, boundary_artifact
 
@@ -345,7 +346,7 @@ def test_retained_acceptance_preserves_order_and_exact_previous_equal_content_pr
     assert projected.input_attribution == attribution
     wrong = attribution[0].producer.model_copy(update={"seal_digest": "0" * 32})
     with pytest.raises(StoreIntegrityError, match="another complete seal"):
-        committer._verify_producer(wrong, projected.occurrences[0])
+        verify_each_producer(committer)(wrong, projected.occurrences[0])
 
 
 def test_selected_producer_uses_fresh_controls_with_stale_directory_listing(
@@ -378,7 +379,7 @@ def test_selected_producer_uses_fresh_controls_with_stale_directory_listing(
         monkeypatch.setattr(fs_type, "glob", stale_glob)
         with pytest.raises(StoreIntegrityError, match="no unique completed"):
             worker._verify_producer(producer, occurrence, _read=old_read)
-        worker._verify_producer(producer, occurrence)
+        verify_each_producer(worker)(producer, occurrence)
 
 
 @pytest.mark.parametrize("mutation", ["missing", "tampered"])
@@ -413,7 +414,7 @@ def test_selected_producer_rejects_changed_controller_plan(
         address=occurrence.address,
     )
     with pytest.raises((FileNotFoundError, StoreIntegrityError)):
-        committer._verify_producer(producer, occurrence)
+        verify_each_producer(committer)(producer, occurrence)
 
 
 _CRASHES = [
