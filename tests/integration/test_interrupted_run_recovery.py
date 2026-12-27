@@ -9,17 +9,22 @@ import pytest
 from fixtures.interrupted_pipeline import (
     interrupt_pipeline,
     open_pipeline,
+    submit_merge,
     submit_source,
 )
+from fixtures.pipeline_store import pipeline_store
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.inspection.artifact_detail import inspect_artifact_payload
-from artisan.operations.curator import Merge
 from artisan.orchestration import (
     PipelineManager,
     StepStatus,
     abandon_unfinished_step,
 )
+from artisan.orchestration.engine.current_outputs import read_current_step_outputs
+from artisan.schemas.orchestration.step_result import StepResult
+from artisan.storage.core.projection_schemas import PROJECTION_TABLES
+from artisan.storage.core.retained_reader import AcceptedArtifact
 from artisan.storage.io.repair import repair_store
 from artisan.storage.io.repair_report import RepairItem, RepairReport
 from artisan.visualization import (
@@ -46,10 +51,22 @@ def _repair(root: Path) -> RepairReport:
 
 def _run_with_merge(pipeline: PipelineManager, operation: str, root: Path) -> None:
     source = submit_source(pipeline, operation, root)
-    role = "datasets" if operation == "generate" else "csv"
-    inputs = {name: source.output(role) for name in ("left", "right")}
-    merged = pipeline.submit(Merge, inputs=inputs, name="merged").result()
+    role = "csv" if operation == "ingest" else "datasets"
+    merged = submit_merge(pipeline, source, role).result()
     assert merged.status is StepStatus.SUCCEEDED, merged.error
+    supplied, returned = (
+        [item.artifact.artifact_id for item in _outputs(pipeline, step, name)]
+        for step, name in ((source.result(), role), (merged, "merged"))
+    )
+    assert supplied
+    assert returned == supplied * 2
+
+
+def _outputs(
+    pipeline: PipelineManager, step: StepResult, role: str
+) -> tuple[AcceptedArtifact, ...]:
+    outputs = read_current_step_outputs(pipeline_store(pipeline), step.step_run_id)
+    return next(group.occurrences for group in outputs if group.role == role)
 
 
 def _read_generated_outputs(delta_root: str, run_id: str) -> None:
@@ -80,6 +97,21 @@ def _read_generated_outputs(delta_root: str, run_id: str) -> None:
         ("generate", None, "complete"),
         ("ingest", _CURATOR, "artifacts/csvs"),
         ("ingest", _CURATOR, "artifacts/index"),
+        *(
+            ("merge", None, location)
+            for location in (
+                "claimed",
+                "plan",
+                "planned",
+                *(table.table_path for table in PROJECTION_TABLES),
+                "complete",
+                "cleanup",
+                "step_plan",
+                "step_planned",
+                "step_terminal",
+                "step_complete",
+            )
+        ),
     ],
 )
 def test_run_killed_during_commit_recovers_after_a_rerun(
@@ -91,14 +123,14 @@ def test_run_killed_during_commit_recovers_after_a_rerun(
     with open_pipeline(tmp_path, "rerun") as pipeline:
         _run_with_merge(pipeline, operation, tmp_path)
         rerun_id = pipeline.config.pipeline_run_id
-    if operation == "generate":
+    if operation != "ingest":
         _read_generated_outputs(delta_root, rerun_id)
 
     assert not _corrupt_items(_repair(tmp_path))
     for table in ("artifacts/csvs", "artifacts/index"):
         ids = pl.read_delta(f"{delta_root}/{table}")["artifact_id"]
         assert ids.is_unique().all()
-    if operation == "generate":
+    if operation != "ingest" and not _finished(delta_root, step_run_id):
         abandon_unfinished_step(
             delta_root,
             step_run_id=step_run_id,
@@ -126,6 +158,13 @@ def test_run_killed_during_registration_needs_repair_before_a_rerun(
     assert not _corrupt_items(_repair(tmp_path))
     with open_pipeline(tmp_path, "rerun") as pipeline:
         _run_with_merge(pipeline, "ingest", tmp_path)
+
+
+def _finished(delta_root: str, step_run_id: str) -> bool:
+    """Return whether repair completed the step from its recorded result."""
+    steps = pl.read_delta(f"{delta_root}/orchestration/steps")
+    states = steps.filter(pl.col("step_run_id") == step_run_id)["status"]
+    return StepStatus.SUCCEEDED.value in states
 
 
 def _corrupt_items(report: RepairReport) -> list[RepairItem]:

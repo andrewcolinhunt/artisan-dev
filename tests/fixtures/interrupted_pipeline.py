@@ -13,9 +13,10 @@ from typing import Any
 
 import polars as pl
 
-from artisan.operations.curator import IngestCSV
+from artisan.operations.curator import IngestCSV, Merge
 from artisan.operations.examples import DataGeneratorWithMetrics, DataTransformer
 from artisan.orchestration import PipelineManager
+from artisan.orchestration.engine.retained_step_results import RetainedStepResults
 from artisan.orchestration.runners import LocalRunner
 from artisan.orchestration.runners.assignment import AssignmentHandle
 from artisan.orchestration.step_future import StepFuture
@@ -44,6 +45,14 @@ def submit_source(pipeline: PipelineManager, operation: str, root: Path) -> Step
     return pipeline.submit(
         DataGeneratorWithMetrics, params={"count": 2, "seed": 7}, name="source"
     )
+
+
+def submit_merge(
+    pipeline: PipelineManager, source: StepFuture, role: str
+) -> StepFuture:
+    """Submit a merge that supplies every artifact of the source twice."""
+    inputs = {name: source.output(role) for name in ("left", "right")}
+    return pipeline.submit(Merge, inputs=inputs, name="merged")
 
 
 def submit_group(pipeline: PipelineManager, source: StepFuture) -> StepFuture:
@@ -93,7 +102,9 @@ def interrupt_pipeline(
         env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
     )
     assert process.returncode == INTERRUPTED, process.stderr
-    steps = pl.read_delta(str(root / "delta/orchestration/steps"))
+    steps = pl.read_delta(str(root / "delta/orchestration/steps")).filter(
+        pl.col("step_name") == ("merged" if operation == "merge" else "source")
+    )
     return steps["pipeline_run_id"][0], steps["step_run_id"][0]
 
 
@@ -115,18 +126,29 @@ def _exit_at_boundary(location: str) -> None:
         if location in (reached, table_path):
             os._exit(INTERRUPTED)
 
+    def step_checkpoint(_results: RetainedStepResults, reached: str) -> None:
+        if location == f"step_{reached}":
+            os._exit(INTERRUPTED)
+
     RetainedCommitter._checkpoint = staticmethod(checkpoint)
+    RetainedStepResults._checkpoint = step_checkpoint
 
 
 def main() -> None:
     request = json.load(sys.stdin)
     root = Path(request["root"])
-    if request["module"] is None:
-        _exit_at_boundary(request["location"])
-    else:
-        _exit_after_table(request["module"], request["location"])
     with open_pipeline(root, "interrupted") as pipeline:
-        submit_source(pipeline, request["operation"], root).result()
+        if request["operation"] == "merge":
+            source = submit_source(pipeline, "generate", root)
+            source.result()
+        if request["module"] is None:
+            _exit_at_boundary(request["location"])
+        else:
+            _exit_after_table(request["module"], request["location"])
+        if request["operation"] == "merge":
+            submit_merge(pipeline, source, "datasets").result()
+        else:
+            submit_source(pipeline, request["operation"], root).result()
     msg = "Requested interruption was not reached"
     raise RuntimeError(msg)
 
