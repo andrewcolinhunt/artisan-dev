@@ -9,6 +9,7 @@ import polars as pl
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
+from artisan.storage.core.committed_scan import TableKeyIndex
 from artisan.storage.core.step_history import (
     current_step_state,
     read_step_attempt,
@@ -69,7 +70,10 @@ class _FrozenMetadataRead(RetainedReadSnapshot):
         if captured is None or (version is not None and version != captured.version):
             msg = "Accepted membership requires its exact captured table version"
             raise StoreIntegrityError(msg)
-        return super().snapshot(table_path, version=captured.version)
+        opened = super().snapshot(table_path, version=captured.version)
+        if self._use_watermark and opened._key_index is None:
+            opened._key_index = TableKeyIndex(table_path)
+        return opened
 
 
 def metadata_read(view: CuratorView) -> RetainedReadSnapshot:

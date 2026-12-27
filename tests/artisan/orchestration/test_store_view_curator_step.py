@@ -32,6 +32,7 @@ from artisan.schemas.execution.curator_result import PassthroughResult
 from artisan.schemas.orchestration.output_reference import OutputReference
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
+from artisan.storage.core import committed_scan
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.io.admission import read_admission_record
 from artisan.storage.io.step_admission import read_step_admission
@@ -224,3 +225,20 @@ def test_only_a_unit_with_a_view_reaches_the_store(
             open_view(record, viewing)
     with pytest.raises(StoreIntegrityError, match="admitted with a view"):
         open_view(viewed, replace(viewing, store_root=None))
+
+
+def test_a_view_finds_the_rows_of_a_unit_without_a_table_scan(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def outputs(store: ArtifactStore, step_number: int) -> int:
+        lineage = store.provenance.load_accepted_lineage(before_step=step_number)
+        return lineage.outputs.height
+
+    step = _look(monkeypatch, pipeline, _source(pipeline, 1, 2), outputs)
+    assert step.error is None
+    monkeypatch.setattr(
+        committed_scan, "_scan_all_keys", lambda *_: pytest.fail("scanned a table")
+    )
+    store = open_view(*_unit(pipeline, _Look, step))
+    assert store is not None
+    assert outputs(store, 1) == step.metadata["seen"] == 4
