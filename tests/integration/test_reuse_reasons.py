@@ -216,7 +216,10 @@ def test_curator_steps_show_their_reason_in_the_run_output(pipeline_env):
         )
         result = merge(pipeline, source)
         assert result.status == StepStatus.SUCCEEDED, result.error
-        assert _shown(pipeline, result) == "not reused: no matching earlier result"
+        assert (
+            _shown(pipeline, result)
+            == "not reused: inputs recomputed (_merged_streams)"
+        )
 
 
 def test_changed_store_reads_are_the_curator_reason(pipeline_env):
