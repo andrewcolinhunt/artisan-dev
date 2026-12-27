@@ -352,6 +352,28 @@ def test_declared_lineage_applies_to_the_declared_output(start, ids) -> None:
             assert set(ids(run, step)) == {"P1"}
 
 
+def test_every_parent_of_a_chain_of_declarations_counts(start, ids) -> None:
+    """Each parent takes the score of an item that several steps declared."""
+    with start("run") as run:
+        first, second = _make(run, "P1"), _make(run, "P2")
+        external = run.run(MakeItems, name="external", params={"names": ["X"]})
+        scores = _score(run, external.output("items"), X=0.9)
+        children = external.output("items")
+        for parents in (first, second):
+            children = run.run(
+                DeclareLineage,
+                inputs={"parents": parents, "children": children},
+                params={"pairing": GroupByStrategy.ZIP},
+            ).output("children")
+        for parents, name in ((first, "P1"), (second, "P2")):
+            for step in (
+                _select(run, parents),
+                _select(run, parents, step="score"),
+                _select(run, parents, scores),
+            ):
+                assert set(ids(run, step)) == {name}
+
+
 def test_scores_split_over_steps_of_one_run_can_be_given_together(start, ids) -> None:
     with start("run") as run:
         items = _make(run, "A", "B", "C")

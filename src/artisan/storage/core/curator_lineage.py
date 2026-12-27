@@ -183,15 +183,19 @@ class _RecordedOutputs:
         return list(found)
 
     def declare_lineage(self, plan: CuratorCommitPlan) -> None:
-        """Give the outputs that a curator passed along the parents it declared."""
+        """Give the parents that a curator declared to every earlier copy too."""
         step_run_id = plan.step_run_id
         self._read_curator(step_run_id)
         for edge in plan.projection.lineage:
-            for source in self._sources.get((step_run_id, edge.target.key), ()):
-                for original in self.originals(source):
-                    self._parents.setdefault(original, []).append(
-                        (step_run_id, edge.source.key)
-                    )
+            parent = step_run_id, edge.source.key
+            pending = list(self._sources.get((step_run_id, edge.target.key), ()))
+            done = set()
+            while pending:
+                for copy in self.originals(pending.pop()):
+                    if copy not in done:
+                        done.add(copy)
+                        self._parents.setdefault(copy, []).append(parent)
+                        pending.extend(self._sources.get(copy, ()))
 
     def ancestry(self, roots: list[_Output]) -> pl.DataFrame:
         """List the parents of these outputs and of all their ancestors."""
