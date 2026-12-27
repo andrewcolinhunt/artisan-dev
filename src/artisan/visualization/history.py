@@ -13,6 +13,7 @@ import polars as pl
 from pydantic_core import to_jsonable_python
 
 from artisan.errors import ArtisanError, ErrorCode
+from artisan.schemas.provenance.projection import AcceptedOccurrence
 
 if TYPE_CHECKING:
     from artisan.schemas.composites.plan import DefinitionIdentity, ExecutionRecipe
@@ -216,13 +217,13 @@ def _step_rows(
         )
         called = None
         settings = _curator_settings(admission)
-        outputs = _curator_outputs(read, source, admission)
+        outputs = _curator_outputs(read, state, source, admission)
     else:
         plan = read.completed_control_plan(f"step_result:{state.step_run_id}")
         assert isinstance(plan, StepResultPlan)
         called = called_params(plan.admission.recipe)
         settings = creator_settings(plan.admission.recipe)
-        outputs = _creator_outputs(read, source)
+        outputs = _creator_outputs(read, state, source)
     step = {
         "pipeline_run_id": state.pipeline_run_id,
         "run_name": names.get(state.pipeline_run_id),
@@ -259,6 +260,7 @@ def _step_rows(
 
 def _curator_outputs(
     read: RetainedReadSnapshot,
+    state: StepState,
     source: CuratorCommitPlan,
     admission: CuratorAdmission,
 ) -> Iterator[_Output]:
@@ -267,12 +269,12 @@ def _curator_outputs(
     inputs = {
         member.artifact_id for role in admission.inputs for member in role.members
     }
-    for _, role, item in _source_exports(read, source):
+    for _, role, item in _source_exports(read, state, source):
         yield _Output(role, item, source.step_run_id, item.artifact_id not in inputs)
 
 
 def _creator_outputs(
-    read: RetainedReadSnapshot, source: StepResultPlan
+    read: RetainedReadSnapshot, state: StepState, source: StepResultPlan
 ) -> Iterator[_Output]:
     from artisan.orchestration.engine.retained_artifact_query import _source_exports
 
@@ -283,8 +285,9 @@ def _creator_outputs(
         )
         for receipt in source.selected_receipts
     }
-    for delivery_id, role, item in _source_exports(read, source):
-        executed_by, passed_through = deliveries[delivery_id]
+    for reference, role, item in _source_exports(read, state, source):
+        assert isinstance(reference, AcceptedOccurrence)
+        executed_by, passed_through = deliveries[reference.delivery_id]
         yield _Output(role, item, executed_by, item.address not in passed_through)
 
 

@@ -166,6 +166,7 @@ def test_producers_of_equal_inputs_do_not_change_the_key(tmp_path: Path) -> None
     selected = AcceptedOccurrence(
         delivery_id="e" * 32,
         seal_digest="f" * 32,
+        accepted_by=AssignmentIdentity(step_run_id="9" * 32, unit_index=0),
         address=OccurrenceAddress(invocation_id="producer", role="data", index=0),
     )
     inputs = [

@@ -21,6 +21,7 @@ from fixtures.composition_operations import (
     structure,
 )
 from fixtures.curator_cache import DynamicCurator, MeasureCSV
+from fixtures.output_references import reused_by
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker, recorded_step
 from fixtures.retained_pipeline import NativeCuratorSoftware, NativePipelineRunner
 from pydantic import Field
@@ -115,7 +116,7 @@ def test_creator_composite_curator_chain_and_cache_keep_exact_sources(
             pipeline_store(pipeline), first.step_run_id
         )
         reused = read_current_step_outputs(pipeline_store(pipeline), cached.step_run_id)
-        assert original == reused
+        assert reused == reused_by(cached.step_run_id, original)
         merged = read_current_step_outputs(
             pipeline_store(pipeline), selected.step_run_id
         )
@@ -495,7 +496,10 @@ def test_pipeline_whole_step_policy_run_submit_override_and_resume_audit(
         assert len(runner.packs) == pack_count
         assert read_current_step_outputs(
             pipeline_store(reused), hit.step_run_id
-        ) == read_current_step_outputs(pipeline_store(pipeline), original.step_run_id)
+        ) == reused_by(
+            hit.step_run_id,
+            read_current_step_outputs(pipeline_store(pipeline), original.step_run_id),
+        )
     reused_display = capsys.readouterr().err
     assert "1 succeeded, 1 failed · reused from cache" in reused_display
     assert "synthetic partial failure" in reused_display

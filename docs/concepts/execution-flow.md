@@ -113,8 +113,12 @@ It never reuses the source step-run ID.
 **Execution-level cache** checks each admitted scientific unit. Its identity
 includes the compiled recipe and parameters, exact input semantics, and resolved
 software. A hit selects an accepted source delivery while other units may
-execute. Whole-step and per-unit reuse retain the source's ordered outputs and
-producer attribution.
+execute. Whole-step and per-unit reuse retain the source's ordered outputs.
+
+A reused output names two things: the delivery that computed it, and the unit of
+the current run that accepted it. Lineage pairing and associated artifacts follow
+the inputs of the accepting unit, so they give the same answers as a run without
+reuse. The records still say which step attempt computed the result.
 
 Input identity includes role, order, type, content ID, and frozen associations
 and references. It leaves out which step or run produced an input, so an input

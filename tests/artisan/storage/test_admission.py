@@ -237,6 +237,7 @@ def test_admission_requires_exact_accepted_producer_verification(
     producer = AcceptedOccurrence(
         delivery_id="d" * 32,
         seal_digest="e" * 32,
+        accepted_by=AssignmentIdentity(step_run_id="9" * 32, unit_index=0),
         address=OccurrenceAddress(invocation_id="prior", role="data", index=0),
     )
     boundary = boundary.model_copy(

@@ -36,7 +36,11 @@ from artisan.storage.io.input_registration_plan import InputRegistrationPlan
 from artisan.storage.io.logical_control import control_for
 from artisan.storage.io.projection_reads import ProjectionReads
 from artisan.storage.io.retained_plan import RetainedCommitPlan
-from artisan.storage.io.step_result_plan import StepResultPlan
+from artisan.storage.io.step_result_plan import (
+    CurrentStepUnits,
+    StepResultPlan,
+    WholeStepReuse,
+)
 
 if TYPE_CHECKING:
     from artisan.storage.io.delta_files import DeltaSnapshot
@@ -267,9 +271,12 @@ class _SourceReads:
         }
         self._creators: dict[str, RetainedCommitPlan] = {}
         self._curators: dict[tuple[str, str], CuratorCommitPlan] = {}
+        self._steps: dict[str, StepResultPlan] = {}
         for plan in plans:
             if isinstance(plan, CuratorCommitPlan):
                 self._curators[plan.step_run_id, plan.plan_digest] = plan
+            elif isinstance(plan, StepResultPlan):
+                self._steps[plan.step_run_id] = plan
             elif isinstance(plan, RetainedCommitPlan):
                 delivery_id = plan.receipt.delivery.delivery_id
                 if delivery_id in deliveries:
@@ -287,7 +294,11 @@ class _SourceReads:
         for item in named:
             plan = self._plan(item.producer)
             selected = None
-            if plan is not None and plan.logical_commit_id in visible:
+            if (
+                plan is not None
+                and plan.logical_commit_id in visible
+                and self._accepted(item.producer, visible)
+            ):
                 owner = plan.logical_commit_id
                 if owner not in occurrences:
                     occurrences[owner] = {
@@ -313,6 +324,26 @@ class _SourceReads:
         if plan is None or plan.receipt.seal_digest != producer.seal_digest:
             return None
         return plan
+
+    def _accepted(self, producer: AcceptedProducer, visible: AbstractSet[str]) -> bool:
+        """Return whether the unit that an output names accepted its result."""
+        if isinstance(producer, AcceptedCuratorOccurrence):
+            return True
+        unit = producer.accepted_by
+        receipt = self._creators[producer.delivery_id].receipt
+        if unit == receipt.delivery.attempt.assignment:
+            return True
+        step = source = self._steps.get(unit.step_run_id)
+        if step is None or step.logical_commit_id not in visible:
+            return False
+        if isinstance(step.selection, WholeStepReuse):
+            source = self._steps.get(step.selection.source_step_run_id)
+        return (
+            source is not None
+            and isinstance(source.selection, CurrentStepUnits)
+            and unit.unit_index < len(source.selection.units)
+            and source.selection.units[unit.unit_index].receipt == receipt
+        )
 
     def _occurrences(
         self, plan: RetainedCommitPlan | CuratorCommitPlan, admission: CuratorAdmission

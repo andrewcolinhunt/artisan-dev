@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from fixtures.composition_operations import Transform, coordinate, structure
+from fixtures.output_references import reused_by
 from fixtures.pipeline_store import pipeline_store
 from fixtures.retained_pipeline import NativePipelineRunner
 
@@ -149,7 +150,10 @@ def test_submitted_cache_hit_preserves_original_outputs_without_launch(
     assert len(runner.packs) == launches
     assert read_current_step_outputs(
         pipeline_store(manager), reused.step_run_id
-    ) == read_current_step_outputs(pipeline_store(manager), original.step_run_id)
+    ) == reused_by(
+        reused.step_run_id,
+        read_current_step_outputs(pipeline_store(manager), original.step_run_id),
+    )
 
 
 @pytest.mark.parametrize("empty", [False, True])

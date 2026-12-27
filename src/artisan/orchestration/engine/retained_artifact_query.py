@@ -11,7 +11,11 @@ from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.schemas.provenance.projection import ProjectedOccurrence
+from artisan.schemas.provenance.projection import (
+    AcceptedCuratorOccurrence,
+    AcceptedProducer,
+    ProjectedOccurrence,
+)
 from artisan.storage.core.artifact_query import ArtifactRef, _parse_metadata
 from artisan.storage.core.committed_scan import (
     filter_committed_rows,
@@ -218,29 +222,39 @@ def _step_role_exports(
     snapshot: RetainedReadSnapshot, state: StepState, *, role: str | None = None
 ) -> Iterator[tuple[str, ProjectedOccurrence]]:
     source = _accepted_source(snapshot, state)
-    for _, output_role, occurrence in _source_exports(snapshot, source):
+    for _, output_role, occurrence in _source_exports(snapshot, state, source):
         if role is None or output_role == role:
             yield output_role, occurrence
 
 
 def _source_exports(
-    snapshot: RetainedReadSnapshot, source: StepResultPlan | CuratorCommitPlan
-) -> Iterator[tuple[str, str, ProjectedOccurrence]]:
-    """List outputs with their role and the delivery or curator that owns them."""
+    snapshot: RetainedReadSnapshot,
+    state: StepState,
+    source: StepResultPlan | CuratorCommitPlan,
+) -> Iterator[tuple[AcceptedProducer, str, ProjectedOccurrence]]:
+    """List a step's outputs with their role. ``source`` is its accepted source."""
     if isinstance(source, CuratorCommitPlan):
-        members = tuple(item.occurrence for item in source.projection.occurrences)
-        projections = [(source.step_run_id, members, source.projection.outputs)]
-    else:
-        projections = [
-            (receipt.delivery.delivery_id, found.occurrences, found.exports)
-            for receipt in source.selected_receipts
-            for found in (snapshot.projection_metadata(receipt),)
-        ]
-    for owner, occurrences, groups in projections:
-        by_address = {item.address: item for item in occurrences}
-        for group in groups:
+        members = {
+            item.occurrence.address: item.occurrence
+            for item in source.projection.occurrences
+        }
+        for group in source.projection.outputs:
             for address in group.occurrences:
-                yield owner, group.role, by_address[address]
+                reference = AcceptedCuratorOccurrence(
+                    step_run_id=source.step_run_id,
+                    plan_digest=source.plan_digest,
+                    address=address,
+                )
+                yield reference, group.role, members[address]
+        return
+    plan = snapshot.completed_control_plan(f"step_result:{state.step_run_id}")
+    assert isinstance(plan, StepResultPlan)
+    for unit in snapshot.accepted_units(plan):
+        projection = snapshot.projection_metadata(unit.receipt)
+        by_address = {item.address: item for item in projection.occurrences}
+        for group in projection.exports:
+            for address in group.occurrences:
+                yield unit.reference(address), group.role, by_address[address]
 
 
 def _references(

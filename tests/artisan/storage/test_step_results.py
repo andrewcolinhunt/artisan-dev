@@ -14,6 +14,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 from deltalake import DeltaTable
+from fixtures.output_references import reused_by
 from fixtures.retained_acceptance import boundary_projection, open_committer
 from fixtures.retained_readers import Backend, admit_read_case, lookup_step_hit
 from fixtures.retained_results import retained_case
@@ -175,7 +176,7 @@ def test_whole_partial_step_reuse_preserves_failed_slots_and_original_outputs(
         1,
     )
     assert reused.error == original.error
-    expected = source.outputs(admission.step_run_id)
+    expected = reused_by(selected.step_run_id, source.outputs(admission.step_run_id))
     control_proof = committer._control_proof
     proofs = 0
 
@@ -573,8 +574,8 @@ results.reuse(hit)
     recovered = current.recover(admission.step_run_id)
     assert recovered.status == StepStatus.PARTIAL
     assert recovered.disposition == StepDisposition.CACHE_HIT
-    assert current.outputs(admission.step_run_id) == source.outputs(
-        original.step_run_id
+    assert current.outputs(admission.step_run_id) == reused_by(
+        admission.step_run_id, source.outputs(original.step_run_id)
     )
 
 

@@ -9,7 +9,7 @@ from typing import Any
 import polars as pl
 
 from artisan.errors import StoreIntegrityError
-from artisan.schemas.execution.assignment import DeliveryIdentity
+from artisan.schemas.execution.assignment import AssignmentIdentity, DeliveryIdentity
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import (
     AcceptedCuratorOccurrence,
@@ -112,9 +112,11 @@ def encode_projection(
     }
 
 
-def _encode_producer(producer: AcceptedProducer | None) -> dict[str, str | None]:
+def _encode_producer(producer: AcceptedProducer | None) -> dict[str, Any]:
+    unit = None
     if isinstance(producer, AcceptedOccurrence):
         kind, owner, digest = "retained", producer.delivery_id, producer.seal_digest
+        unit = producer.accepted_by
     elif isinstance(producer, AcceptedCuratorOccurrence):
         kind, owner, digest = "curator", producer.step_run_id, producer.plan_digest
     else:
@@ -123,6 +125,8 @@ def _encode_producer(producer: AcceptedProducer | None) -> dict[str, str | None]
         "producer_kind": kind,
         "producer_owner_id": owner,
         "producer_owner_digest": digest,
+        "producer_step_run_id": unit.step_run_id if unit else None,
+        "producer_unit_index": unit.unit_index if unit else None,
         "producer_occurrence_key": producer.address.key if producer else None,
     }
 
@@ -240,6 +244,8 @@ def _validate_tables(
                 "producer_kind",
                 "producer_owner_id",
                 "producer_owner_digest",
+                "producer_step_run_id",
+                "producer_unit_index",
                 "producer_occurrence_key",
             }
             if table.name == "occurrences"
@@ -302,15 +308,22 @@ def _decode_attribution(
 
 
 def _decode_producer(row: dict[str, Any]) -> AcceptedProducer | None:
-    fields = (
-        "producer_kind",
-        "producer_owner_id",
-        "producer_owner_digest",
-        "producer_occurrence_key",
-    )
-    if all(row[name] is None for name in fields):
+    owner = [
+        row[name]
+        for name in (
+            "producer_kind",
+            "producer_owner_id",
+            "producer_owner_digest",
+            "producer_occurrence_key",
+        )
+    ]
+    unit = [row["producer_step_run_id"], row["producer_unit_index"]]
+    if all(value is None for value in (*owner, *unit)):
         return None
-    if any(row[name] is None for name in fields):
+    if (
+        None in owner
+        or [value is None for value in unit] != [row["producer_kind"] == "curator"] * 2
+    ):
         msg = "Accepted producer ownership must be complete"
         raise StoreIntegrityError(msg)
     address = _address(row["producer_occurrence_key"])
@@ -318,6 +331,7 @@ def _decode_producer(row: dict[str, Any]) -> AcceptedProducer | None:
         return AcceptedOccurrence(
             delivery_id=row["producer_owner_id"],
             seal_digest=row["producer_owner_digest"],
+            accepted_by=AssignmentIdentity(step_run_id=unit[0], unit_index=unit[1]),
             address=address,
         )
     if row["producer_kind"] == "curator":

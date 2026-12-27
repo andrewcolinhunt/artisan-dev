@@ -85,6 +85,11 @@ User-facing changes are recorded here using
   inside an operation, and names and content must not depend on
   `PostprocessInput.step_number`. See
   [bypass caching and resume](docs/how-to-guides/configuring-execution.md#bypass-caching-and-resume).
+- **Lineage and associated artifacts follow the current run through reused steps.**
+  `LINEAGE` pairing, the `ZIP` check, and `with_associated` give the same answers as
+  with `skip_cache=True`. `with_associated` no longer finds an artifact that only an
+  earlier run derived from the same reused input. The current run must run the step
+  that derives it, which reuses its result.
 - **`Merge` keeps the order and the repeats of its inputs.** Before, its output held each
   artifact once, sorted by ID. An artifact that is in two merged streams is now in the
   output twice, so a later step processes it twice. `ZIP` pairs a merged stream by

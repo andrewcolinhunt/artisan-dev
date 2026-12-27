@@ -92,17 +92,12 @@ def read_scientific_outputs(
     _verify_plan_admission(plan, read, state)
     _verify_terminal(plan, read, state)
     reader = RetainedReader(read.committer)
-    source = _completed_output_source(plan, read, reader, recorded=recorded)
+    _completed_output_source(plan, read, reader, recorded=recorded)
+    units = read.accepted_units(plan)
     selected = (
-        tuple(
-            reader._recorded_outputs(receipt, read)
-            for receipt in source.selected_receipts
-        )
+        tuple(reader._recorded_outputs(unit, read) for unit in units)
         if recorded
-        else tuple(
-            result.outputs
-            for result in reader._read_many(source.selected_receipts, read)
-        )
+        else tuple(result.outputs for result in reader._read_units(units, read))
     )
     if plan.result.status not in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:
         return ()

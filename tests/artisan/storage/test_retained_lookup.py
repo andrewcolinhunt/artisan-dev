@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from fixtures.output_references import reused_by
 from fixtures.retained_acceptance import open_committer
 from fixtures.retained_readers import Backend, admit_read_case, lookup_unit_hits
 from fixtures.retained_results import RetainedCase, _derive, retained_case
@@ -58,7 +59,8 @@ def test_both_retained_caches_preserve_current_order_without_claiming_reuse(
     assert len(outputs[0].occurrences) == 6
     for index, source in enumerate((second, first)):
         expected = reader.read(source).output("data")
-        assert outputs[0].occurrences[index * 3 : (index + 1) * 3] == expected
+        (named,) = reused_by("c" * 32, reader.read(source).outputs, unit_index=index)
+        assert outputs[0].occurrences[index * 3 : (index + 1) * 3] == named.occurrences
         assert expected[0].reference == expected[2].reference
         assert expected[0].reference != expected[1].reference
     assert all(

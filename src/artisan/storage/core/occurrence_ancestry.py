@@ -12,11 +12,12 @@ from artisan.schemas.provenance.projection import (
     AcceptedCuratorOccurrence,
     AcceptedProducer,
 )
+from artisan.storage.io.accepted_unit import unit_owner
 from artisan.storage.io.curator_plan import CuratorCommitPlan
 from artisan.storage.io.retained_read import RetainedReadSnapshot
 
 type Occurrence = tuple[str, str, str]
-"""Producer kind, delivery or curator step-run ID, and occurrence key."""
+"""Producer kind, unit or curator step-run ID, and occurrence key."""
 
 
 @dataclass(frozen=True)
@@ -40,30 +41,21 @@ def read_occurrence_ancestry(
     are. Artifact content is neither read nor verified, so use the answer to
     compare outputs, not as proof that they are intact.
     """
-    parents, originals = _delivery_relations(read)
-
-    def original(occurrence: Occurrence) -> Occurrence:
-        while occurrence in originals:
-            occurrence = originals[occurrence]
-        return occurrence
-
+    recorded = _RecordedRelations(read)
     selected = {
-        producer: original(_occurrence(producer))
+        producer: recorded.original(_occurrence(producer))
         for producer in dict.fromkeys(producers)
     }
     reached: dict[Occurrence, tuple[Occurrence, ...]] = {}
-    curators: set[str] = set()
     pending = list(selected.values())
     while pending:
         occurrence = pending.pop()
         if occurrence in reached:
             continue
-        kind, owner, _ = occurrence
-        if kind == "curator" and owner not in curators:
-            curators.add(owner)
-            parents.update(_curator_relations(owner, read))
         reached[occurrence] = tuple(
-            dict.fromkeys(original(parent) for parent in parents.get(occurrence, ()))
+            dict.fromkeys(
+                recorded.original(parent) for parent in recorded.parents(occurrence)
+            )
         )
         pending.extend(reached[occurrence])
     return OccurrenceAncestry(selected, reached)
@@ -72,34 +64,80 @@ def read_occurrence_ancestry(
 def _occurrence(producer: AcceptedProducer) -> Occurrence:
     if isinstance(producer, AcceptedCuratorOccurrence):
         return "curator", producer.step_run_id, producer.address.key
-    return "retained", producer.delivery_id, producer.address.key
+    return "retained", unit_owner(producer.accepted_by), producer.address.key
 
 
-def _delivery_relations(
-    read: RetainedReadSnapshot,
-) -> tuple[dict[Occurrence, list[Occurrence]], dict[Occurrence, Occurrence]]:
-    """Return parents by child, and the supplied output behind each input slot."""
-    edges = _scan(read, "relations").filter(pl.col("kind") == "parents")
-    parents: dict[Occurrence, list[Occurrence]] = defaultdict(list)
-    for delivery, child, parent in (
-        edges.select("delivery_id", "target_key", "source_key").collect().iter_rows()
-    ):
-        parents["retained", delivery, child].append(("retained", delivery, parent))
-    inputs = _scan(read, "occurrences").filter(pl.col("producer_kind").is_not_null())
-    originals: dict[Occurrence, Occurrence] = {}
-    for delivery, key, kind, owner, source in (
-        inputs.select(
-            "delivery_id",
-            "occurrence_key",
-            "producer_kind",
-            "producer_owner_id",
-            "producer_occurrence_key",
-        )
-        .collect()
-        .iter_rows()
-    ):
-        originals["retained", delivery, key] = (kind, owner, source)
-    return parents, originals
+class _RecordedRelations:
+    """Read parents and suppliers of the units and curators that ancestry reaches.
+
+    A unit that reused a result has the parents within it, but its own suppliers.
+    """
+
+    def __init__(self, read: RetainedReadSnapshot) -> None:
+        self._read = read
+        self._units = {
+            unit_owner(unit.assignment): unit
+            for unit in (*read.computing_units.values(), *read.reused_units.values())
+        }
+        self._parents: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for delivery, child, parent in (
+            _scan(read, "relations")
+            .filter(pl.col("kind") == "parents")
+            .select("delivery_id", "target_key", "source_key")
+            .collect()
+            .iter_rows()
+        ):
+            self._parents[delivery, child].append(parent)
+        self._suppliers: dict[Occurrence, Occurrence | None] = {}
+        for delivery, key, kind, owner, step_run_id, unit_index, source in (
+            _scan(read, "occurrences")
+            .filter(pl.col("producer_kind").is_not_null())
+            .select(
+                "delivery_id",
+                "occurrence_key",
+                "producer_kind",
+                "producer_owner_id",
+                "producer_step_run_id",
+                "producer_unit_index",
+                "producer_occurrence_key",
+            )
+            .collect()
+            .iter_rows()
+        ):
+            if delivery not in read.computing_units:
+                continue
+            supplier = f"{step_run_id}:{unit_index}" if kind == "retained" else owner
+            unit = unit_owner(read.computing_units[delivery].assignment)
+            self._suppliers["retained", unit, key] = (kind, supplier, source)
+        self._curators: dict[str, dict[Occurrence, list[Occurrence]]] = {}
+
+    def original(self, occurrence: Occurrence) -> Occurrence:
+        """Follow an input back to the output that supplied it."""
+        while (supplier := self._supplier(occurrence)) is not None:
+            occurrence = supplier
+        return occurrence
+
+    def parents(self, occurrence: Occurrence) -> list[Occurrence]:
+        """Return the direct parents that were recorded with an output."""
+        kind, owner, key = occurrence
+        if kind == "curator":
+            if owner not in self._curators:
+                self._curators[owner] = _curator_relations(owner, self._read)
+            return self._curators[owner].get(occurrence, [])
+        delivery = self._units[owner].receipt.delivery.delivery_id
+        return [(kind, owner, parent) for parent in self._parents[delivery, key]]
+
+    def _supplier(self, occurrence: Occurrence) -> Occurrence | None:
+        kind, owner, _ = occurrence
+        if kind == "curator":
+            return None
+        unit = self._units[owner]
+        if occurrence not in self._suppliers and unit.admission != unit.computed_from:
+            for address, producer in self._read.input_producers(unit).items():
+                self._suppliers[kind, owner, address.key] = (
+                    None if producer is None else _occurrence(producer)
+                )
+        return self._suppliers.get(occurrence)
 
 
 def _curator_relations(

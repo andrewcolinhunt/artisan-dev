@@ -222,15 +222,16 @@ def test_merge_is_one_unit_that_refers_to_its_inputs(pipeline: PipelineManager) 
     (item, _) = _members(pipeline, merged.output("merged"))
     assert isinstance(item.reference, AcceptedOccurrence)
     with committer._read_snapshot() as read:
-        plan = read.plan_for_delivery(item.reference.delivery_id)
+        unit = read.accepted_unit(item.reference)
+        committed = read.verified_plan(unit.receipt)
     record = read_admission_record(
-        plan.admission, delta_root=committer.delta_root, fs=committer.fs
+        unit.admission, delta_root=committer.delta_root, fs=committer.fs
     )
     assert record.inputs_by_reference
     assert record.recipe.definition.kind == "curator"
     assert not record.tables
-    assert plan.table("artifacts/csvs") is None
-    assert plan.table("artifacts/index") is None
+    assert committed.table("artifacts/csvs") is None
+    assert committed.table("artifacts/index") is None
 
 
 @pytest.mark.parametrize(
@@ -536,7 +537,7 @@ def test_reading_a_result_leaves_inputs_that_it_does_not_return(
     assert isinstance(output.reference, AcceptedOccurrence)
     committer = pipeline_store(pipeline)
     with committer._read_snapshot() as read:
-        receipt = read.plan_for_delivery(output.reference.delivery_id).receipt
+        receipt = read.accepted_unit(output.reference).receipt
     hydrated: list[int] = []
     from_store = ArtifactStore.get_artifacts_by_type
 

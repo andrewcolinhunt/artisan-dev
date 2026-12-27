@@ -18,6 +18,9 @@ import pytest
 from fixtures.composition_operations import PredictMeasure, coordinate, structure
 from fixtures.pipeline_store import pipeline_store
 
+from artisan.schemas.execution.assignment import AssignmentIdentity
+from artisan.schemas.provenance.projection import AcceptedOccurrence
+
 pytestmark = pytest.mark.integration
 
 from artisan.operations.examples import DataGenerator, DataTransformer
@@ -132,6 +135,9 @@ def test_cached_step_output_preserves_downstream_producer(
         )
         if group.role == "structure"
     )
+    assert isinstance(source.reference, AcceptedOccurrence)
+    assert reused.state.step_run_id is not None
+    received = AssignmentIdentity(step_run_id=reused.state.step_run_id, unit_index=0)
     output = next(
         group.occurrences[0]
         for group in read_current_step_outputs(
@@ -144,9 +150,8 @@ def test_cached_step_output_preserves_downstream_producer(
     assert isinstance(consumed.source, ScientificExecutionSource)
     reader = RetainedReader(pipeline_store(pipeline))
     with reader.capture_inputs(consumed.source.plan.receipt) as captured:
-        assert (
-            captured.record.boundary.input_attribution[0].producer == source.reference
-        )
+        producer = captured.record.boundary.input_attribution[0].producer
+    assert producer == source.reference.model_copy(update={"accepted_by": received})
 
 
 def test_cache_only_run_can_resume_and_extend(

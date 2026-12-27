@@ -283,6 +283,7 @@ def _consumer(
         producer=AcceptedOccurrence(
             delivery_id=receipt.delivery.delivery_id,
             seal_digest=receipt.seal_digest,
+            accepted_by=receipt.delivery.attempt.assignment,
             address=address,
         ),
     )

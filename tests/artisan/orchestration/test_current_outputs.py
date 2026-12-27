@@ -9,6 +9,7 @@ import polars as pl
 import pytest
 from fixtures.candidate_outputs import prepare_scientific
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
+from fixtures.output_references import reused_by
 from fixtures.retained_acceptance import open_committer
 from fixtures.retained_curators import admit_curator
 from fixtures.retained_results import retained_case
@@ -65,7 +66,8 @@ def test_scientific_direct_and_reuse_preserve_order_and_duplicate_occurrences(
     )
     assert len(selected) == 1
     assert selected[0].state.step_run_id == current.step_run_id
-    assert selected[0].outputs[0].occurrences == direct[0].occurrences[:2]
+    (expected,) = reused_by(current.step_run_id, direct)
+    assert selected[0].outputs[0].occurrences == expected.occurrences[:2]
 
 
 @pytest.mark.parametrize("empty", [False, True])

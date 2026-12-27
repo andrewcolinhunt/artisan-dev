@@ -79,7 +79,10 @@ def _projection(*, empty: bool = False) -> BoundaryProjection:
             BoundaryInputAttribution(
                 boundary=source,
                 producer=AcceptedOccurrence(
-                    delivery_id="1" * 32, seal_digest="2" * 32, address=first
+                    delivery_id="1" * 32,
+                    seal_digest="2" * 32,
+                    accepted_by=AssignmentIdentity(step_run_id="9" * 32, unit_index=0),
+                    address=first,
                 ),
             ),
             BoundaryInputAttribution(boundary=config, producer=None),

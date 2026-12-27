@@ -192,7 +192,7 @@ def test_scientific_command_groups_keep_order_indices_and_omissions_without_payl
         diagnostic, delta_root=committer.delta_root, fs=committer.fs
     )
     with committer._read_snapshot() as read:
-        plan = read.plan_for_delivery(receipt.delivery.delivery_id)
+        plan = read.verified_plan(receipt)
     committer.fs.rm(uri_join(committer.files_root, plan.carriers[0].relative_path))
     result = retained_commands(committer, receipt.delivery.delivery_id)
     assert result.status == "partial"

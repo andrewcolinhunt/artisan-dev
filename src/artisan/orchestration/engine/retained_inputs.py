@@ -53,6 +53,7 @@ from artisan.storage.core.retained_reader import (
     AssociationQuery,
     RetainedReader,
 )
+from artisan.storage.io.accepted_unit import AcceptedUnit
 from artisan.storage.io.curator_projection import StoredRelations
 
 _STORED = "stored"
@@ -351,6 +352,10 @@ class _InputSources:
     def __init__(self, reader: RetainedReader) -> None:
         self.reader = reader
         self._receipts: dict[str, SealedDelivery] | None = None
+        self._reused: Mapping[AssignmentIdentity, AcceptedUnit] = {}
+        self._producers: dict[
+            AssignmentIdentity, Mapping[OccurrenceAddress, AcceptedProducer | None]
+        ] = {}
         self._results: dict[str, AcceptedResult] = {}
         self._artifacts: dict[SelectionKey, Artifact] = {}
         self._inventory: dict[OccurrenceAddress, SelectionKey] = {}
@@ -394,13 +399,21 @@ class _InputSources:
 
     def result(self, reference: AcceptedOccurrence) -> AcceptedResult:
         if self._receipts is None:
-            plans = self.reader.completed_plans(ordinary=False)
-            self._receipts = {
-                plan.receipt.delivery.delivery_id: plan.receipt for plan in plans
-            }
+            with self.reader.committer._read_snapshot() as read:
+                self._receipts = {
+                    delivery_id: unit.receipt
+                    for delivery_id, unit in read.computing_units.items()
+                }
+                self._reused = read.reused_units
         receipt = self._receipts.get(reference.delivery_id)
         if receipt is None or receipt.seal_digest != reference.seal_digest:
             msg = "Selected input has no matching completed producer seal"
+            raise ValueError(msg)
+        if reference.accepted_by != receipt.delivery.attempt.assignment and (
+            reference.accepted_by not in self._reused
+            or self._reused[reference.accepted_by].receipt != receipt
+        ):
+            msg = "Selected input names a unit that did not accept its result"
             raise ValueError(msg)
         if reference.delivery_id not in self._results:
             self._results[reference.delivery_id] = self.reader.read(receipt)
@@ -580,6 +593,23 @@ class _InputSources:
             tuple(_reference(key, address) for address in parents),
         )
 
+    def _input_producers(
+        self, reference: AcceptedOccurrence
+    ) -> Mapping[OccurrenceAddress, AcceptedProducer | None]:
+        """Map each input of a result to what supplied it to the accepting unit."""
+        unit = reference.accepted_by
+        if unit not in self._producers:
+            projection = self.result(reference).projection
+            self._producers[unit] = (
+                self._reused[unit].input_producers(self.reader.committer)
+                if unit in self._reused
+                else {
+                    item.boundary: item.producer
+                    for item in projection.input_attribution
+                }
+            )
+        return self._producers[unit]
+
     def canonical_key(self, key: SelectionKey) -> SelectionKey:
         return key if isinstance(key, OccurrenceAddress) else self.canonical(key)
 
@@ -595,15 +625,7 @@ class _InputSources:
                 self.curator_result(current)
                 self._canonical[current] = current
                 break
-            projection = self.result(current).projection
-            producer = next(
-                (
-                    item.producer
-                    for item in projection.input_attribution
-                    if item.boundary == current.address
-                ),
-                None,
-            )
+            producer = self._input_producers(current).get(current.address)
             if producer is None:
                 self._canonical[current] = current
                 break

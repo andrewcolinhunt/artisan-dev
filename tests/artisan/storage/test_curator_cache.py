@@ -17,6 +17,7 @@ from artisan.errors import StoreIntegrityError
 from artisan.operations.curator.merge import Merge
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
+from artisan.schemas.execution.assignment import AssignmentIdentity
 from artisan.schemas.execution.cache_reuse import MissReason
 from artisan.schemas.execution.curator_admission import (
     CuratorAdmission,
@@ -417,7 +418,10 @@ def test_cache_identity_preserves_source_scope_and_duplicate_input_positions(
     admission = _admission(committer)
     address = OccurrenceAddress(invocation_id="producer", role="data", index=0)
     retained = AcceptedOccurrence(
-        delivery_id="a" * 32, seal_digest="b" * 32, address=address
+        delivery_id="a" * 32,
+        seal_digest="b" * 32,
+        accepted_by=AssignmentIdentity(step_run_id="9" * 32, unit_index=0),
+        address=address,
     )
     curator = AcceptedCuratorOccurrence(
         step_run_id="a" * 32, plan_digest="b" * 32, address=address

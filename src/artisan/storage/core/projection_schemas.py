@@ -51,6 +51,8 @@ PROJECTION_TABLES: tuple[ProjectionTable, ...] = (
             "producer_kind": pl.String,
             "producer_owner_id": pl.String,
             "producer_owner_digest": pl.String,
+            "producer_step_run_id": pl.String,
+            "producer_unit_index": pl.Int64,
             "producer_occurrence_key": pl.String,
         },
         ("occurrence_key",),

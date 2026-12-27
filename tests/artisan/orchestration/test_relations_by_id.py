@@ -69,8 +69,8 @@ def _referents(
     with pipeline_store(pipeline)._read_snapshot() as read:
         for item in _members(pipeline, reference):
             assert isinstance(item.reference, AcceptedOccurrence)
-            plan = read.plan_for_delivery(item.reference.delivery_id)
-            projection = read.projection(plan.receipt)
+            unit = read.accepted_unit(item.reference)
+            projection = read.projection(unit.receipt)
             ids = {value.address: value.artifact_id for value in projection.occurrences}
             (config,) = projection.input_roles()["config"]
             captured = projection.frozen_context.reference_capture(config)

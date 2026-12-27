@@ -10,10 +10,8 @@ import polars as pl
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import SealedDelivery
-from artisan.storage.core.retained_reader import (
-    ResultSelection,
-    RetainedReader,
-)
+from artisan.storage.core.retained_reader import RetainedReader
+from artisan.storage.io.accepted_unit import ResultSelection
 from artisan.storage.io.assignment_journal import AssignmentJournal
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 

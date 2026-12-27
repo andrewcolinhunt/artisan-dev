@@ -29,10 +29,12 @@ from artisan.schemas.provenance.projection import (
     RoleOccurrences,
 )
 from artisan.storage.core.artifact_store import ArtifactStore
+from artisan.storage.core.curator_membership import metadata_read
 from artisan.storage.core.curator_provenance import RetainedProjections
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 from artisan.storage.core.stored_content import read_stored_content
 from artisan.storage.core.table_schemas import get_schema
+from artisan.storage.io.accepted_unit import ResultSelection
 from artisan.storage.io.bounded_evidence import DiskTable
 from artisan.storage.io.curator_plan import CuratorCommitPlan
 from artisan.storage.io.projection_reads import ProjectionReads
@@ -43,7 +45,9 @@ if TYPE_CHECKING:
 
 
 def visible_sources(
-    projections: RetainedProjections, curator_plans: Sequence[CuratorCommitPlan]
+    projections: RetainedProjections,
+    curator_plans: Sequence[CuratorCommitPlan],
+    reused: Iterable[ResultSelection],
 ) -> dict[str, tuple[AcceptedProducer, ...]]:
     """Index actual accepted public/support memberships by their content IDs.
 
@@ -51,18 +55,19 @@ def visible_sources(
     consumers must continue to use exact occurrence selection instead.
     """
     found: dict[str, set[AcceptedProducer]] = {}
-    for receipt, projection in projections.values():
+    accepted = [
+        ResultSelection(receipt.delivery.attempt.assignment, receipt)
+        for receipt, _ in projections.values()
+    ]
+    for unit in (*accepted, *reused):
+        _, projection = projections[unit.receipt.delivery.delivery_id]
         selected = set(projection.support) | {
             address for role in projection.exports for address in role.occurrences
         }
         for item in projection.occurrences:
             if item.address in selected:
                 found.setdefault(item.artifact_id, set()).add(
-                    AcceptedOccurrence(
-                        delivery_id=receipt.delivery.delivery_id,
-                        seal_digest=receipt.seal_digest,
-                        address=item.address,
-                    )
+                    unit.reference(item.address)
                 )
     for plan in curator_plans:
         for member in plan.projection.occurrences:
@@ -200,7 +205,9 @@ def build_curator_projection(
         )
         for index, artifact_id in enumerate(sorted(selected))
     }
-    sources = visible_sources(projections, curator_plans)
+    sources = visible_sources(
+        projections, curator_plans, metadata_read(view).reused_units.values()
+    )
     supplied: dict[str, set[AcceptedProducer]] = {}
     for role in admission.inputs:
         for member in role.members:

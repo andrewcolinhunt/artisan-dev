@@ -24,6 +24,7 @@ from fixtures.composition_operations import (
     coordinate,
     structure,
 )
+from fixtures.output_references import reused_by
 from fixtures.public_environment import (
     MESSAGE,
     PUBLIC_RUNTIME_ENV,
@@ -923,8 +924,8 @@ def test_step_completed_preserves_partial_before_per_unit_fallback(
             2,
             1,
         )
-        assert reused.results.outputs(cached.step_run_id) == first.results.outputs(
-            partial.step_run_id
+        assert reused.results.outputs(cached.step_run_id) == reused_by(
+            cached.step_run_id, first.results.outputs(partial.step_run_id)
         )
         assert runner.packs == [(0, 1, 2)]
         retry = _execution(

@@ -165,7 +165,7 @@ def test_nested_timings_and_commands_keep_original_groups_and_no_phase_sums(
         ),
     )
     with committer._read_snapshot() as read:
-        plan = read.plan_for_delivery(receipt.delivery.delivery_id)
+        plan = read.verified_plan(receipt)
     committer.fs.rm(uri_join(committer.files_root, plan.carriers[0].relative_path))
     result = read_retained_timings(committer)
     frame = result.execution_timings(7)

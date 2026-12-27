@@ -33,6 +33,7 @@ from artisan.storage.core.curator_membership import ACCEPTED_STEP_VIEW
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 from artisan.storage.core.retained_reader import RetainedReader
+from artisan.storage.io.accepted_unit import unit_owner
 from artisan.storage.io.curator_plan import read_curator_plan
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import create_retained_store
@@ -305,7 +306,7 @@ def test_accepted_lineage_follows_merged_content_to_its_producer(
     provenance = _store(view).provenance
     lineage = provenance.load_accepted_lineage(before_step=9)
     (output_id,) = lineage.outputs["output_id"].unique()
-    assert output_id.startswith(receipts[0].delivery.delivery_id)
+    assert output_id.startswith(unit_owner(receipts[0].delivery.attempt.assignment))
     assert set(lineage.outputs.select("step_number", "input_role").rows()) == {
         (7, None),
         (8, None),

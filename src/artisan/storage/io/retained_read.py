@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -12,7 +12,7 @@ import polars as pl
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
-from artisan.schemas.execution.assignment import SealedDelivery
+from artisan.schemas.execution.assignment import AssignmentIdentity, SealedDelivery
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import (
     AcceptedCuratorOccurrence,
@@ -28,6 +28,7 @@ from artisan.storage.core.committed_scan import (
     verify_snapshot_effect,
 )
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
+from artisan.storage.io.accepted_unit import AcceptedUnit
 from artisan.storage.io.curator_control import CandidatePlan
 from artisan.storage.io.curator_plan import CuratorCommitPlan
 from artisan.storage.io.delta_files import DeltaSnapshot
@@ -35,6 +36,11 @@ from artisan.storage.io.logical_control import control_for
 from artisan.storage.io.projection_encoding import decode_projection
 from artisan.storage.io.retained_effects import read_retained_plan
 from artisan.storage.io.retained_plan import RetainedCommitPlan
+from artisan.storage.io.step_result_plan import (
+    CurrentStepUnits,
+    StepResultPlan,
+    WholeStepReuse,
+)
 
 if TYPE_CHECKING:
     from artisan.storage.io.retained_commit import RetainedCommitter
@@ -89,10 +95,15 @@ class RetainedReadSnapshot:
         self._verified: set[SealedDelivery] = set()
         self._projections: dict[SealedDelivery, BoundaryProjection] = {}
         self._producers: dict[
-            tuple[str, str], dict[OccurrenceAddress, ProjectedOccurrence]
+            tuple[Any, ...], dict[OccurrenceAddress, ProjectedOccurrence]
         ] = {}
         self._recorded: dict[
-            tuple[str, str], dict[OccurrenceAddress, ProjectedOccurrence]
+            tuple[Any, ...], dict[OccurrenceAddress, ProjectedOccurrence]
+        ] = {}
+        self._computing_units: Mapping[str, AcceptedUnit] | None = None
+        self._reused_units: Mapping[AssignmentIdentity, AcceptedUnit] | None = None
+        self._input_producers: dict[
+            AssignmentIdentity, Mapping[OccurrenceAddress, AcceptedProducer | None]
         ] = {}
 
     def require_committer(self, committer: RetainedCommitter) -> None:
@@ -296,14 +307,118 @@ class RetainedReadSnapshot:
                 msg = "Selected curator producer did not execute its result"
                 raise StoreIntegrityError(msg)
             return tuple(item.occurrence for item in plan.projection.occurrences)
-        return self.projection_metadata(self._producer_receipt(producer)).occurrences
+        return self.projection_metadata(
+            self.accepted_unit(producer).receipt
+        ).occurrences
 
-    def _producer_receipt(self, producer: AcceptedOccurrence) -> SealedDelivery:
-        receipt = self.plan_for_delivery(producer.delivery_id).receipt
-        if receipt.seal_digest != producer.seal_digest:
-            msg = "Selected producer has another complete seal"
+    def accepted_unit(self, producer: AcceptedOccurrence) -> AcceptedUnit:
+        """Find the unit that an output names, and require it to hold that result."""
+        unit = self.computing_units.get(producer.delivery_id)
+        if unit is None or unit.assignment != producer.accepted_by:
+            unit = self.reused_units.get(producer.accepted_by)
+        if unit is None or unit.reference(producer.address) != producer:
+            msg = "Selected producer names a unit that did not accept its result"
             raise StoreIntegrityError(msg)
-        return receipt
+        return unit
+
+    @property
+    def computing_units(self) -> Mapping[str, AcceptedUnit]:
+        """The unit that computed each completed delivery, replays included."""
+        if self._computing_units is None:
+            self._computing_units = {
+                plan.receipt.delivery.delivery_id: AcceptedUnit(
+                    plan.receipt.delivery.attempt.assignment,
+                    plan.receipt,
+                    plan.step_number,
+                    plan.admission,
+                    plan.admission,
+                )
+                for plan in self._completed("retained_result")
+                if isinstance(plan, RetainedCommitPlan)
+            }
+        return self._computing_units
+
+    @property
+    def reused_units(self) -> Mapping[AssignmentIdentity, AcceptedUnit]:
+        """Units of completed steps that accepted another unit's result."""
+        if self._reused_units is None:
+            self._reused_units = {
+                unit.assignment: unit
+                for plan in self._completed("step_result")
+                if isinstance(plan, StepResultPlan)
+                for unit in self.accepted_units(plan)
+                if unit.admission != unit.computed_from
+            }
+        return self._reused_units
+
+    def accepted_units(self, plan: StepResultPlan) -> tuple[AcceptedUnit, ...]:
+        """List a step's successful units in order, reused ones included."""
+        source: CandidatePlan = plan
+        if isinstance(plan.selection, WholeStepReuse):
+            source = self.completed_control_plan(
+                f"step_result:{plan.selection.source_step_run_id}"
+            )
+        if not isinstance(source, StepResultPlan) or not isinstance(
+            source.selection, CurrentStepUnits
+        ):
+            msg = "Whole-step reuse must name a step that lists its own units"
+            raise StoreIntegrityError(msg)
+        units = []
+        for admission, selected in zip(
+            plan.decision_admissions, source.selection.units, strict=True
+        ):
+            if selected.receipt is None:
+                continue
+            computed = self.computing_units.get(selected.receipt.delivery.delivery_id)
+            if computed is None or computed.receipt != selected.receipt:
+                msg = "A step selects a result that is not completed"
+                raise StoreIntegrityError(msg)
+            units.append(
+                AcceptedUnit(
+                    admission.attempt.assignment,
+                    selected.receipt,
+                    plan.step_number,
+                    admission,
+                    computed.admission,
+                )
+            )
+        return tuple(units)
+
+    def ordinary_units(self) -> tuple[AcceptedUnit, ...]:
+        """List every accepted unit by step number, unit and age, without replays."""
+        sequences = dict(
+            self.controls.select("logical_commit_id", "store_sequence").iter_rows()
+        )
+
+        def order(unit: AcceptedUnit) -> tuple[int, int, int]:
+            assignment = unit.assignment
+            owner = f"retained_result:{assignment.assignment_id}"
+            if owner not in sequences:
+                owner = f"step_result:{assignment.step_run_id}"
+            return unit.step_number, assignment.unit_index, sequences[owner]
+
+        ordinary = [
+            unit
+            for unit in self.computing_units.values()
+            if unit.receipt.delivery.attempt.replay_of_execution_run_id is None
+        ]
+        return tuple(sorted([*ordinary, *self.reused_units.values()], key=order))
+
+    def input_producers(
+        self, unit: AcceptedUnit
+    ) -> Mapping[OccurrenceAddress, AcceptedProducer | None]:
+        """Map each input that a result names to what supplied it to this unit."""
+        if unit.assignment not in self._input_producers:
+            self._input_producers[unit.assignment] = unit.input_producers(
+                self.committer
+            )
+        return self._input_producers[unit.assignment]
+
+    def _completed(self, commit_kind: str) -> Iterator[CandidatePlan]:
+        for owner in self.controls.filter(
+            (pl.col("state") == "complete") & (pl.col("commit_kind") == commit_kind)
+        )["logical_commit_id"]:
+            yield self._plans[owner]
 
     def _verified_occurrences(
         self, producer: AcceptedProducer
@@ -318,22 +433,7 @@ class RetainedReadSnapshot:
                 for item in result.projection.occurrences
                 if item.occurrence.artifact_type in registered
             )
-        return self.projection(self._producer_receipt(producer)).occurrences
-
-    def plan_for_delivery(self, delivery_id: str) -> RetainedCommitPlan:
-        """Resolve exact completed ownership without treating metadata as payload proof."""
-        plans = [
-            plan
-            for plan in self._plans.values()
-            if isinstance(plan, RetainedCommitPlan)
-            and plan.receipt.delivery.delivery_id == delivery_id
-        ]
-        if len(plans) != 1:
-            msg = "Selected producer delivery has no unique completed controller plan"
-            raise StoreIntegrityError(msg)
-        plan = plans[0]
-        self.completed_control_plan(plan.logical_commit_id)
-        return plan
+        return self.projection(self.accepted_unit(producer).receipt).occurrences
 
     def completed_control_plan(self, owner: str) -> CandidatePlan:
         """Return validated completion metadata, without proving content availability."""
@@ -410,7 +510,7 @@ class RetainedReadSnapshot:
         return self._projections[receipt]
 
 
-def _producer_owner(producer: AcceptedProducer) -> tuple[str, str]:
+def _producer_owner(producer: AcceptedProducer) -> tuple[Any, ...]:
     if isinstance(producer, AcceptedCuratorOccurrence):
         return producer.step_run_id, producer.plan_digest
-    return producer.delivery_id, producer.seal_digest
+    return producer.delivery_id, producer.seal_digest, producer.accepted_by

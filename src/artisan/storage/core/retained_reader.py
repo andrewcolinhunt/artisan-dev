@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, cast
 
@@ -18,13 +18,13 @@ from artisan.schemas.execution.assignment import AssignmentIdentity, SealedDeliv
 from artisan.schemas.provenance.occurrence import OccurrenceAddress, OccurrenceArtifacts
 from artisan.schemas.provenance.projection import (
     AcceptedCuratorOccurrence,
-    AcceptedOccurrence,
     AcceptedProducer,
     BoundaryProjection,
     ProjectedOccurrence,
     RoleOccurrences,
 )
 from artisan.storage.core.committed_scan import scan_plan_keys
+from artisan.storage.io.accepted_unit import ResultSelection
 from artisan.storage.io.admission import (
     CapturedAdmission,
     capture_admission,
@@ -174,14 +174,6 @@ class AcceptedResult:
 
 
 @dataclass(frozen=True)
-class ResultSelection:
-    """Current unit order and selected source; visibility is checked independently."""
-
-    assignment: AssignmentIdentity
-    receipt: SealedDelivery
-
-
-@dataclass(frozen=True)
 class AssociationQuery:
     primary: AcceptedProducer
     artifact_type: str
@@ -215,12 +207,21 @@ class RetainedReader:
     def _read_many(
         self, receipts: Sequence[SealedDelivery], snapshot: RetainedReadSnapshot
     ) -> tuple[AcceptedResult, ...]:
+        return self._read_units(
+            [_own_unit(receipt) for receipt in receipts],
+            snapshot,
+        )
+
+    def _read_units(
+        self, units: Sequence[ResultSelection], snapshot: RetainedReadSnapshot
+    ) -> tuple[AcceptedResult, ...]:
+        """Read each delivery once, however many units accepted it."""
         snapshot.require_committer(self.committer)
         results = {
             receipt: self._read(receipt, snapshot)
-            for receipt in dict.fromkeys(receipts)
+            for receipt in dict.fromkeys(unit.receipt for unit in units)
         }
-        return tuple(results[receipt] for receipt in receipts)
+        return tuple(_accept(results[unit.receipt], unit) for unit in units)
 
     def _read(
         self, receipt: SealedDelivery, snapshot: RetainedReadSnapshot
@@ -260,29 +261,25 @@ class RetainedReader:
                     )
             return supplied[artifact_id]
 
-        artifacts = OccurrenceArtifacts(identities, read)
-        reference = partial(_reference, receipt)
-        return AcceptedResult(
+        result = AcceptedResult(
             receipt,
             projection,
-            artifacts,
-            accepted_roles(projection.exports, artifacts, reference),
-            tuple(
-                StoredArtifact(reference(address), artifacts)
-                for address in projection.support
-            ),
+            OccurrenceArtifacts(identities, read),
+            outputs=(),
+            support=(),
             inputs_by_reference=bool(referenced),
         )
+        return _accept(result, _own_unit(receipt))
 
     def _recorded_outputs(
-        self, receipt: SealedDelivery, snapshot: RetainedReadSnapshot
+        self, unit: ResultSelection, snapshot: RetainedReadSnapshot
     ) -> tuple[AcceptedRole, ...]:
         """Read output membership without the content that it names."""
-        projection = snapshot.projection_metadata(receipt)
+        projection = snapshot.projection_metadata(unit.receipt)
         return accepted_roles(
             projection.exports,
             recorded_artifacts(projection.occurrences),
-            partial(_reference, receipt),
+            unit.reference,
         )
 
     def _referenced_types(
@@ -346,7 +343,7 @@ class RetainedReader:
             return ()
         _validate_unit_order(tuple(item.assignment for item in selections))
         with self.committer._read_snapshot() as snapshot:
-            results = [self._read(item.receipt, snapshot) for item in selections]
+            results = self._read_units(selections, snapshot)
             contracts = [
                 read_admission_record(
                     snapshot.verified_plan(item.receipt).admission,
@@ -434,6 +431,7 @@ class RetainedReader:
         index = _Associations(
             projections, CuratorReader(self.committer), diagnostics, read
         )
+        index.connect(queries)
         selected = [index.lookup(query) for query in queries]
         results: dict[str, AcceptedResult] = {}
         curators: dict[tuple[str, str], AcceptedCuratorResult] = {}
@@ -531,10 +529,23 @@ class _Associations:
         self.diagnostic_curators: set[tuple[str, str]] = set()
         self.canonical: dict[AcceptedProducer, AcceptedProducer | None] = {}
         self.edges: dict[AcceptedProducer, list[AcceptedProducer]] = {}
-        for receipt, projection in projections.values():
+
+    def connect(self, queries: Sequence[AssociationQuery]) -> None:
+        """Find what every unit derived from the content that the queries name."""
+        primaries = {self.resolve(query.primary) for query in queries} - {None}
+        wanted = {self.occurrence(item).artifact_id for item in primaries if item}
+        for unit in self._read.ordinary_units():
+            _, projection = self.projections[unit.receipt.delivery.delivery_id]
+            if not projection.associations:
+                continue
+            content = {
+                item.address: item.artifact_id for item in projection.occurrences
+            }
             for relation in projection.associations:
-                source = self.resolve(_reference(receipt, relation.source))
-                target = self.resolve(_reference(receipt, relation.target))
+                if content[relation.source] not in wanted:
+                    continue
+                source = self.resolve(unit.reference(relation.source))
+                target = self.resolve(unit.reference(relation.target))
                 if source is None or target is None:
                     continue
                 members = self.edges.setdefault(source, [])
@@ -616,15 +627,8 @@ class _Associations:
             if isinstance(current, AcceptedCuratorOccurrence):
                 self.canonical[current] = current
                 break
-            projection = self.projections[current.delivery_id][1]
-            producer = next(
-                (
-                    item.producer
-                    for item in projection.input_attribution
-                    if item.boundary == current.address
-                ),
-                None,
-            )
+            unit = self._read.accepted_unit(current)
+            producer = self._read.input_producers(unit).get(current.address)
             if producer is None:
                 self.canonical[current] = current
                 break
@@ -709,13 +713,22 @@ class _Associations:
         )
 
 
-def _reference(
-    receipt: SealedDelivery, address: OccurrenceAddress
-) -> AcceptedOccurrence:
-    return AcceptedOccurrence(
-        delivery_id=receipt.delivery.delivery_id,
-        seal_digest=receipt.seal_digest,
-        address=address,
+def _own_unit(receipt: SealedDelivery) -> ResultSelection:
+    """Select a result for the unit that computed it."""
+    return ResultSelection(receipt.delivery.attempt.assignment, receipt)
+
+
+def _accept(result: AcceptedResult, unit: ResultSelection) -> AcceptedResult:
+    """Name the members of a result as those of the unit that accepted it."""
+    return replace(
+        result,
+        outputs=accepted_roles(
+            result.projection.exports, result.artifacts, unit.reference
+        ),
+        support=tuple(
+            StoredArtifact(unit.reference(address), result.artifacts)
+            for address in result.projection.support
+        ),
     )
 
 

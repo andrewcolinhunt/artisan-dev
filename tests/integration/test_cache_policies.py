@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import ClassVar
 
 import pytest
+from fixtures.output_references import reused_by
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 
@@ -109,10 +110,10 @@ def test_step_override_controls_whole_step_and_unit_reuse(
             result = result.result()
         assert result.status == StepStatus.PARTIAL, result.error
         assert (result.succeeded_count, result.failed_count) == (2, 1)
-        assert (
-            read_current_step_outputs(pipeline_store(current), result.step_run_id)
-            == selected
+        recorded = read_current_step_outputs(
+            pipeline_store(current), result.step_run_id
         )
+        assert recorded == reused_by(result.step_run_id, selected)
         units = [unit for pack in runner.packs for unit in pack]
         if policy is CachePolicy.STEP_COMPLETED:
             assert result.disposition == StepDisposition.CACHE_HIT
@@ -295,4 +296,4 @@ def test_cached_creator_chain_keeps_original_output_references(
                     == StepDisposition.CACHE_HIT
                 )
                 assert runner.packs == []
-    assert selections[1] == selections[0]
+    assert selections[1] == reused_by(transformed.step_run_id, selections[0])
