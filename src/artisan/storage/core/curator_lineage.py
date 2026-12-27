@@ -99,11 +99,10 @@ def accepted_lineage(view: CuratorView, *, before_step: int) -> AcceptedLineage:
             recorded.declare_lineage(source)
         for owner, _, item in _source_exports(metadata_read(view), source):
             add(state.step_number, None, item.artifact_type, (owner, item.address.key))
-    if view._admission is not None:
-        for role in view._admission.inputs:
-            for member in role.members:
-                for output in _supplied(member.artifact_id, member.producers):
-                    add(None, role.role, member.artifact_type, output)
+    if view._owner is not None:
+        for entry in view._owner.inputs:
+            for output in _supplied(entry.artifact_id, entry.producers):
+                add(None, entry.role, entry.artifact_type, output)
     return AcceptedLineage(
         outputs=pl.DataFrame(rows, schema=OUTPUTS_SCHEMA, orient="row").unique(),
         parents=recorded.ancestry(roots),

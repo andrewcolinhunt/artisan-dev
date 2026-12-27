@@ -26,7 +26,7 @@ from artisan.composites.base.snapshots import (
     parameter_class,
 )
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.base.store_free import is_store_free
+from artisan.operations.base.store_access import store_access
 from artisan.schemas.composites.plan import ExecutionRecipe, InvocationPolicy
 from artisan.schemas.enums import GroupByStrategy
 from artisan.schemas.execution.batch_strategy import BatchStrategy
@@ -190,7 +190,7 @@ def _validate_curator(instance: OperationDefinition, *, allowed: bool) -> None:
     if not allowed:
         msg = "Curators cannot run inside compositions or standalone executors"
         raise ValueError(msg)
-    if not is_store_free(type(instance).execute_curator):
+    if store_access(type(instance)) is None:
         msg = f"Curator {instance.name!r} reads the store, so it has no recipe"
         raise ValueError(msg)
 

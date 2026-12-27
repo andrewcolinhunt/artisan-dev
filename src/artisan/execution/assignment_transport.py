@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Self
 
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.execution.compute.prepared import freeze_runtime_injections
+from artisan.operations.base.store_access import store_access
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import AssignmentAttempt
 from artisan.schemas.execution.storage_config import StorageConfig
@@ -54,7 +55,10 @@ class AdmittedAssignment:
 
 @dataclass(frozen=True)
 class AssignmentDispatch:
-    """Local staged-admission roots and worker scratch for creator/composite dispatch.
+    """Local staged-admission roots and worker scratch for one step's units.
+
+    ``store_root`` is for curators that read a view of the store. It reaches no
+    other worker.
 
     Values in ``runtime_env`` are redacted from every record unless their names are
     in ``public_runtime_env``. Runners list the variables they add to say where a
@@ -76,6 +80,7 @@ class AssignmentDispatch:
     on_unit_progress: Callable[[AssignmentAttempt, UnitProgress], None] | None = field(
         default=None, repr=False, compare=False
     )
+    store_root: Path | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -83,6 +88,8 @@ class AssignmentDispatch:
             "application_modules",
             validate_application_modules(self.application_modules),
         )
+        if self.store_root is not None:
+            _require_absolute_path(self.store_root, "Store root")
         _require_absolute_path(self.admissions_root, "Admissions root")
         _require_absolute_path(self.files_root, "Files root")
         _require_absolute_path(self.staging_root, "Staging root")
@@ -148,13 +155,16 @@ class CuratorDispatch:
             application_modules=self.application_modules,
             preserve_working=self.preserve_working,
             preserve_staging=self.preserve_staging,
+            store_root=delta,
         )
 
 
 @dataclass(frozen=True)
 class WorkerExecutionContext:
-    """Store-blind local paths and runtime context serialized into a worker.
+    """Local paths and runtime context serialized into a worker.
 
+    ``store_root`` is None, so that the worker cannot reach the store, unless its
+    unit is a curator that reads a view of the store.
     ``public_runtime_env`` has the same meaning as on ``AssignmentDispatch``.
     """
 
@@ -166,6 +176,7 @@ class WorkerExecutionContext:
     public_runtime_env: tuple[str, ...] = ()
     application_modules: tuple[str, ...] = ()
     preserve_working: bool = False
+    store_root: Path | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -173,6 +184,8 @@ class WorkerExecutionContext:
             "application_modules",
             validate_application_modules(self.application_modules),
         )
+        if self.store_root is not None:
+            _require_absolute_path(self.store_root, "Store root")
         _require_absolute_path(self.admission_dir, "Admission directory")
         _require_absolute_path(self.carriers_root, "Carriers root")
         _require_absolute_path(self.output_staging_root, "Output staging root")
@@ -186,7 +199,7 @@ class WorkerExecutionContext:
     def from_dispatch(
         cls, admitted: AdmittedAssignment, dispatch: AssignmentDispatch
     ) -> Self:
-        """Build local store-blind execution paths for one admitted unit."""
+        """Build local execution paths for one admitted unit."""
         attempt = admitted.attempt
         return cls(
             admission_dir=(
@@ -201,4 +214,9 @@ class WorkerExecutionContext:
             public_runtime_env=dispatch.public_runtime_env,
             application_modules=dispatch.application_modules,
             preserve_working=dispatch.preserve_working,
+            store_root=(
+                dispatch.store_root
+                if store_access(admitted.plan.definition) == "view"
+                else None
+            ),
         )

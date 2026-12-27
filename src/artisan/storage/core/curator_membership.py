@@ -18,9 +18,8 @@ from artisan.storage.core.step_history import (
 from artisan.storage.io.retained_read import RetainedControlProof, RetainedReadSnapshot
 
 if TYPE_CHECKING:
-    from artisan.schemas.execution.curator_admission import CuratorAdmission
     from artisan.schemas.orchestration.step_state import StepState
-    from artisan.storage.core.curator_view import CuratorView
+    from artisan.storage.core.curator_view import CuratorView, ViewOwner
     from artisan.storage.io.delta_files import DeltaSnapshot
 
 
@@ -80,20 +79,26 @@ def metadata_read(view: CuratorView) -> RetainedReadSnapshot:
     return view._metadata_read
 
 
-def owning_pipeline_run(view: CuratorView, admission: CuratorAdmission) -> str:
+def owning_pipeline_run(view: CuratorView, owner: ViewOwner) -> str:
     """Resolve immutable invocation ownership, never current result membership."""
 
     def read_owner(step_run_id: str) -> StepState:
+        if view.sequence is not None:
+            return _own_state(view, step_run_id)
         return (
             current_step_state(view.committer, step_run_id)
             if view._read is None
             else read_step_attempt(view._read, step_run_id).state
         )
 
-    state = read_owner(admission.record.step_run_id)
-    if state.step_spec_id != admission.digest:
+    state = read_owner(owner.step_run_id)
+    if owner.step_spec_id not in (None, state.step_spec_id):
         msg = "Curator query owner differs from its admitted invocation"
         raise StoreIntegrityError(msg)
+    if view.sequence is not None:
+        while state.replay_of_execution_run_id is not None:
+            state = read_owner(_source_step(view, state.replay_of_execution_run_id))
+        return state.pipeline_run_id
     seen = {state.step_run_id}
     while state.replay_of_execution_run_id is not None:
         source = (
@@ -110,11 +115,35 @@ def owning_pipeline_run(view: CuratorView, admission: CuratorAdmission) -> str:
     return state.pipeline_run_id
 
 
+def _own_state(view: CuratorView, step_run_id: str) -> StepState:
+    """Find a step attempt within the view, without a newer read of the store."""
+    for state in _step_states(view):
+        if state.step_run_id == step_run_id:
+            return state
+    msg = "The step that owns this view is not in it"
+    raise StoreIntegrityError(msg)
+
+
+def _source_step(view: CuratorView, execution_run_id: str) -> str:
+    """Name the step attempt that a diagnostic replay repeats."""
+    from artisan.storage.core.execution_source import _read_execution_source
+
+    source = _read_execution_source(metadata_read(view), execution_run_id)
+    if source is None:
+        msg = "Curator replay has no captured source execution"
+        raise StoreIntegrityError(msg)
+    return source.plan.step_run_id
+
+
 def current_states(view: CuratorView, pipeline_run_id: str | None) -> list[StepState]:
     """Validate complete terminal ownership before selecting current attempts."""
+    return select_current_steps(_step_states(view), pipeline_run_id)
+
+
+def _step_states(view: CuratorView) -> list[StepState]:
     if view._step_states is None:
         view._step_states = _read_step_states(view)
-    return select_current_steps(view._step_states, pipeline_run_id)
+    return view._step_states
 
 
 def _read_step_states(view: CuratorView) -> list[StepState]:

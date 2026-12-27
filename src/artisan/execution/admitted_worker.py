@@ -1,13 +1,16 @@
-"""Execute locally staged admissions without touching the pipeline Delta store."""
+"""Execute locally staged admissions, without the pipeline store unless they view it."""
 
 from __future__ import annotations
 
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from tempfile import mkdtemp
+from typing import TYPE_CHECKING
 
 from fsspec.implementations.local import LocalFileSystem
 
+from artisan.errors import StoreIntegrityError
 from artisan.execution.admission_localization import localize_admission
 from artisan.execution.application_bootstrap import bootstrap_worker_applications
 from artisan.execution.assignment import (
@@ -22,12 +25,34 @@ from artisan.execution.assignment_transport import (
 from artisan.execution.composition import PlanExecution
 from artisan.execution.worker_directory import resolve_worker_directory
 from artisan.execution.worker_reply import record_worker_diagnostics
+from artisan.schemas.execution.admission import AdmissionRecord
 from artisan.schemas.execution.assignment import SealedDelivery, SuccessfulDelivery
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.storage.io.admission import load_staged_admission
 from artisan.storage.io.retained_seal import stage_retained_result
 from artisan.storage.io.streamed_seal import StreamedResult, stage_streamed_result
 from artisan.utils.command_supervisor import CommandOwnershipError
+
+if TYPE_CHECKING:
+    from artisan.storage.core.artifact_store import ArtifactStore
+
+
+def open_view(
+    record: AdmissionRecord, context: WorkerExecutionContext
+) -> ArtifactStore | None:
+    """Open the store for a unit that was admitted with a view of it, and no other."""
+    if record.view is None and context.store_root is None:
+        return None
+    if record.view is None or context.store_root is None:
+        msg = "A worker can reach the store only for a unit admitted with a view of it"
+        raise StoreIntegrityError(msg)
+    from artisan.storage.core.admitted_store import open_admitted_store
+
+    return open_admitted_store(
+        record,
+        delta_root=str(context.store_root),
+        files_root=str(context.carriers_root),
+    )
 
 
 def execute_staged_assignment(
@@ -39,9 +64,9 @@ def execute_staged_assignment(
 ) -> SealedDelivery:
     """Verify locally staged inputs, run science, and return a staged receipt.
 
-    Reads only the local admission directory and managed carriers, writes only
-    to local scratch and output staging, and records delivery diagnostics in
-    the active worker reply slot. Preserves input scratch when command closure
+    Reads only the local admission directory and managed carriers, and the store
+    if the unit was admitted with a view of it. Writes only to local scratch and
+    output staging, and records delivery diagnostics in the active worker reply slot. Preserves input scratch when command closure
     is unknown or working preservation is enabled.
     """
     working_root = resolve_worker_directory(
@@ -87,6 +112,9 @@ def execute_staged_assignment(
                 files_root=str(context.carriers_root),
                 directory=temporary / "carriers",
                 fs=local_fs,
+            )
+            assignment = replace(
+                assignment, artifact_store=open_view(captured.record, context)
             )
         return execute_assignment(
             assignment,

@@ -1,0 +1,226 @@
+"""A curator that reads a fixed view of the store runs as one unit."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from dataclasses import replace
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, ClassVar
+
+import pytest
+from fixtures.composition_operations import Measure, Transform, structure
+from fixtures.pipeline_store import pipeline_store
+from fixtures.retained_pipeline import NativePipelineRunner
+from fixtures.viewing_application import ViewingFilter
+
+from artisan.composites.base.compiler import compile_definition
+from artisan.errors import StoreIntegrityError
+from artisan.execution.admitted_worker import open_view
+from artisan.execution.assignment_transport import (
+    AdmittedAssignment,
+    WorkerExecutionContext,
+)
+from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.operations.base.store_access import store_view
+from artisan.operations.curator import Filter, Merge
+from artisan.orchestration.pipeline_manager import PipelineManager
+from artisan.schemas import InputSpec, OutputSpec
+from artisan.schemas.enums import TablePath
+from artisan.schemas.execution.admission import AdmissionRecord
+from artisan.schemas.execution.curator_result import PassthroughResult
+from artisan.schemas.orchestration.output_reference import OutputReference
+from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
+from artisan.schemas.orchestration.step_result import StepResult
+from artisan.storage.core.artifact_store import ArtifactStore
+from artisan.storage.io.admission import read_admission_record
+from artisan.storage.io.step_admission import read_step_admission
+
+_LOOK: dict[str, Callable[[ArtifactStore, int], object]] = {}
+
+
+class _Look(OperationDefinition):
+    """Report what the test asks the store, and pass the inputs on."""
+
+    name = "store_view_probe"
+
+    class InputRole(StrEnum):
+        items = "items"
+
+    class OutputRole(StrEnum):
+        items = "items"
+
+    inputs: ClassVar = {"items": InputSpec(artifact_type="any")}
+    outputs: ClassVar = {"items": OutputSpec(artifact_type="any", required=False)}
+    hydrate_inputs: ClassVar[bool] = False
+    independent_input_streams: ClassVar[bool] = True
+
+    @store_view
+    def execute_curator(
+        self, inputs: Any, step_number: int, artifact_store: Any
+    ) -> PassthroughResult:
+        seen = _LOOK["now"](artifact_store, step_number)
+        return PassthroughResult(
+            passthrough={"items": inputs["items"]["artifact_id"].to_list()},
+            metadata={"seen": seen},
+        )
+
+
+@pytest.fixture
+def pipeline(tmp_path: Path) -> Iterator[PipelineManager]:
+    with _open(tmp_path) as opened:
+        yield opened
+
+
+def _open(root: Path) -> PipelineManager:
+    pipeline = PipelineManager.create(
+        "store-view",
+        str(root / "store"),
+        str(root / "staging"),
+        working_root=str(root / "work"),
+    )
+    pipeline.runner = NativePipelineRunner(pipeline_store(pipeline))
+    return pipeline
+
+
+def _source(pipeline: PipelineManager, *values: int) -> OutputReference:
+    return pipeline.run(
+        Transform,
+        inputs={"structure": [structure(value) for value in values]},
+        params={"add": 0},
+        batch_strategy={"artifacts_per_unit": 6},
+    ).output("structure")
+
+
+def _look(
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: PipelineManager,
+    source: OutputReference,
+    question: Callable[[ArtifactStore, int], object],
+) -> StepResult:
+    monkeypatch.setitem(_LOOK, "now", question)
+    return pipeline.run(_Look, inputs={"items": source})
+
+
+def _unit(
+    pipeline: PipelineManager, definition: type, step: StepResult, **params: object
+) -> tuple[AdmissionRecord, WorkerExecutionContext]:
+    """Return what the worker of a step's only unit was given."""
+    store = pipeline_store(pipeline)
+    state = pipeline._tracker.current_state(step.step_run_id)
+    assert state.step_spec_id is not None
+    admitted = read_step_admission(
+        step.step_run_id, state.step_spec_id, delta_root=store.delta_root, fs=store.fs
+    )
+    (reference,) = admitted.assignments
+    plan = compile_definition(definition, params=params, allow_curator=True)
+    context = WorkerExecutionContext.from_dispatch(
+        AdmittedAssignment(plan, reference), pipeline._dispatch.for_assignments()
+    )
+    return (
+        read_admission_record(reference, delta_root=store.delta_root, fs=store.fs),
+        context,
+    )
+
+
+def _index_height(store: ArtifactStore, _step_number: int) -> int:
+    return store._fixed_view.scan(TablePath.ARTIFACT_INDEX).collect().height
+
+
+def test_the_store_does_not_show_what_was_committed_later(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _source(pipeline, 1, 2)
+    step = _look(monkeypatch, pipeline, source, _index_height)
+    assert step.status is StepStatus.SUCCEEDED, step.error
+    assert step.metadata["seen"] == 2
+    _source(pipeline, 3)
+    store = open_view(*_unit(pipeline, _Look, step))
+    assert store is not None
+    assert _index_height(store, 0) == 2
+
+
+def test_the_store_answers_for_the_run_of_the_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def names(store: ArtifactStore, _step_number: int) -> object:
+        found = store.provenance.load_step_name_map()
+        return {str(number): name for number, name in sorted(found.items())}
+
+    with _open(tmp_path) as first:
+        first.run(Merge, inputs=[_source(first, 1)])
+    with _open(tmp_path) as second:
+        step = _look(monkeypatch, second, _source(second, 1), names)
+        assert step.status is StepStatus.SUCCEEDED, step.error
+        assert step.metadata["seen"] == {"0": Transform.name, "1": _Look.name}
+
+
+def test_a_step_that_reads_the_store_is_never_reused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for expected in (StepDisposition.EXECUTED, StepDisposition.CACHE_HIT):
+        with _open(tmp_path) as pipeline:
+            source = _source(pipeline, 1)
+            step = _look(monkeypatch, pipeline, source, _index_height)
+            assert step.disposition is StepDisposition.EXECUTED
+            assert step.metadata["cache_reuse"]["operation_not_cacheable"] == 1
+            merged = pipeline.run(Merge, inputs=[source])
+            assert merged.disposition is expected
+
+
+def test_filter_rules_find_the_metrics_of_the_run(pipeline: PipelineManager) -> None:
+    source = _source(pipeline, 1, 2, 3)
+    pipeline.run(
+        Measure,
+        inputs={"structure": source},
+        batch_strategy={"artifacts_per_unit": 6},
+    )
+    params = {"criteria": [{"metric": "score", "operator": "gt", "value": 1}]}
+    merged = pipeline.run(Merge, inputs=[source]).output("merged")
+    results = [
+        pipeline.run(operation, inputs={"passthrough": merged}, params=params)
+        for operation in (Filter, ViewingFilter)
+    ]
+    for result in results:
+        assert result.status is StepStatus.SUCCEEDED, result.error
+    old, new = (dict(result.metadata["diagnostics"]) for result in results)
+    assert old == new
+    assert old["total_input"] == 3
+    assert old["total_passed"] == 2
+
+
+def test_a_missing_commit_fails_the_step(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    step = _look(monkeypatch, pipeline, _source(pipeline, 1), _index_height)
+    record, context = _unit(pipeline, _Look, step)
+    assert record.view is not None
+    changed = record.view.model_copy(update={"commits_digest": "0" * 32})
+    with pytest.raises(StoreIntegrityError, match="missing from the store"):
+        open_view(record.model_copy(update={"view": changed}), context)
+
+
+def test_only_a_unit_with_a_view_reaches_the_store(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = pipeline.run(
+        Transform, inputs={"structure": [structure(1)]}, params={"add": 0}
+    )
+    source = made.output("structure")
+    viewed, viewing = _unit(
+        pipeline, _Look, _look(monkeypatch, pipeline, source, _index_height)
+    )
+    assert viewing.store_root == Path(pipeline_store(pipeline).delta_root)
+    merged = pipeline.run(Merge, inputs=[source])
+    for unit in (
+        _unit(pipeline, Transform, made, add=0),
+        _unit(pipeline, Merge, merged),
+    ):
+        record, context = unit
+        assert record.view is None
+        assert context.store_root is None
+        assert open_view(record, context) is None
+        with pytest.raises(StoreIntegrityError, match="admitted with a view"):
+            open_view(record, viewing)
+    with pytest.raises(StoreIntegrityError, match="admitted with a view"):
+        open_view(viewed, replace(viewing, store_root=None))

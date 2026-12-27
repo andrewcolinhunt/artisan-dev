@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.composites.base.compiled import CompiledPlan
+from artisan.execution.admitted_worker import open_view
 from artisan.execution.assignment_transport import (
     AdmittedAssignment,
     AssignmentDispatch,
@@ -17,9 +18,9 @@ from artisan.execution.assignment_transport import (
 )
 from artisan.execution.composition import PlanExecution, execute_compiled_plan
 from artisan.execution.compute.local import LocalExecuteRouter
+from artisan.execution.curator_unit import execute_curator_unit
 from artisan.execution.executor import Executor
 from artisan.execution.scientific_failure import assignment_science
-from artisan.execution.store_free_curator import execute_store_free_curator
 from artisan.execution.worker_reply import capture_delivery_diagnostics_slot
 from artisan.orchestration.runners.assignment import (
     AssignmentSoftware,
@@ -160,7 +161,9 @@ class NativeRunner:
             Executor(working_root=context.working_root) as executor,
             assignment_science(),
         ):
-            result = self._run_plan(assignment.plan, captured, delivery, executor)
+            result = self._run_plan(
+                assignment.plan, captured, delivery, executor, context
+            )
             assert close_command_scope()
             staging_root = str(context.output_staging_root)
             successful = SuccessfulDelivery(
@@ -183,16 +186,18 @@ class NativeRunner:
         captured: CapturedAdmission,
         delivery: DeliveryIdentity,
         executor: Executor,
+        context: WorkerExecutionContext,
     ) -> PlanExecution | StreamedResult:
         boundary = captured.record.boundary
         artifacts = captured.artifacts
         if artifacts is None:
-            return execute_store_free_curator(
+            return execute_curator_unit(
                 plan,
                 boundary,
                 executor,
                 invocation_id=delivery.attempt.assignment.assignment_id,
                 step_number=captured.record.step_number,
+                artifact_store=open_view(captured.record, context),
             )
         roots = {
             address for values in boundary.input_roles().values() for address in values

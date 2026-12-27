@@ -12,7 +12,7 @@ import polars as pl
 from pydantic import BaseModel, Field
 
 from artisan.operations.base import OperationDefinition
-from artisan.operations.base.store_free import store_free
+from artisan.operations.base.store_access import store_free
 from artisan.schemas import (
     ArtifactEmission,
     ArtifactStreamResult,

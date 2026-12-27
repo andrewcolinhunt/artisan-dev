@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 
 from artisan.composites.base.compiler import compile_definition
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.base.store_free import store_free
+from artisan.operations.base.store_access import store_free
 from artisan.operations.curator import Filter, Merge
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.engine.retained_inputs import _InputSources

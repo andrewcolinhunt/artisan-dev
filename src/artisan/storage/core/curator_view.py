@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import polars as pl
@@ -10,6 +11,7 @@ from fsspec import AbstractFileSystem
 
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import TablePath
+from artisan.schemas.execution.admission import AdmissionRecord
 from artisan.schemas.execution.curator_admission import (
     CuratorAdmission,
     CuratorCompletedControl,
@@ -18,6 +20,7 @@ from artisan.schemas.execution.curator_admission import (
 )
 from artisan.schemas.execution.curator_cache import CuratorCacheExclusion
 from artisan.schemas.execution.store_view import StoreView
+from artisan.schemas.provenance.projection import AcceptedProducer
 from artisan.storage.core.committed_scan import _visibility_expression
 from artisan.storage.core.curator_lineage import AcceptedLineage, accepted_lineage
 from artisan.storage.core.curator_membership import (
@@ -144,6 +147,25 @@ def capture_curator_tables(
     )
 
 
+@dataclass(frozen=True)
+class SuppliedInput:
+    """An input entry of a curator, with the outputs that it can stand for."""
+
+    role: str
+    artifact_id: str
+    artifact_type: str
+    producers: tuple[AcceptedProducer, ...]
+
+
+@dataclass(frozen=True)
+class ViewOwner:
+    """The step attempt that a view answers for, and what the step was given."""
+
+    step_run_id: str
+    inputs: tuple[SuppliedInput, ...]
+    step_spec_id: str | None = None
+
+
 class CuratorView:
     """Read a fixed visible row set without hydrating unrelated artifact content."""
 
@@ -185,7 +207,7 @@ class CuratorView:
         self._metadata_read: RetainedReadSnapshot | None = None
         self._step_states: list[StepState] | None = None
         self._read_recorder: CuratorReadRecorder | None = None
-        self._admission: CuratorAdmission | None = None
+        self._owner: ViewOwner | None = None
         self._pipeline_run_id: str | None = None
 
     @property
@@ -201,12 +223,46 @@ class CuratorView:
 
     def bind_admission(self, admission: CuratorAdmission) -> None:
         """Bind query defaults to immutable invocation ownership before observation."""
-        if self.snapshot != admission.view or (
-            self._admission is not None and self._admission != admission
-        ):
+        owner = ViewOwner(
+            admission.record.step_run_id,
+            tuple(
+                SuppliedInput(
+                    role.role,
+                    member.artifact_id,
+                    member.artifact_type,
+                    member.producers,
+                )
+                for role in admission.inputs
+                for member in role.members
+            ),
+            step_spec_id=admission.digest,
+        )
+        if self.snapshot != admission.view or self._owner not in (None, owner):
             msg = "Curator query context differs from its exact admission"
             raise StoreIntegrityError(msg)
-        self._admission = admission
+        self._owner = owner
+
+    def bind_unit(self, record: AdmissionRecord) -> None:
+        """Answer queries for the run of the step that admitted this unit."""
+        boundary = record.boundary
+        items = {item.address: item for item in boundary.occurrences}
+        producers = {
+            item.boundary: () if item.producer is None else (item.producer,)
+            for item in boundary.input_attribution
+        }
+        self._owner = ViewOwner(
+            record.attempt.assignment.step_run_id,
+            tuple(
+                SuppliedInput(
+                    role,
+                    items[address].artifact_id,
+                    items[address].artifact_type,
+                    producers[address],
+                )
+                for role, addresses in boundary.input_roles().items()
+                for address in addresses
+            ),
+        )
 
     def accepted_artifact_ids_by_step(
         self, artifact_type: str, *, pipeline_run_id: str | None = None
@@ -262,8 +318,8 @@ class CuratorView:
         return accepted_lineage(self, before_step=before_step)
 
     def _bind_owning_run(self) -> None:
-        if self._admission is not None and self._pipeline_run_id is None:
-            self._pipeline_run_id = owning_pipeline_run(self, self._admission)
+        if self._owner is not None and self._pipeline_run_id is None:
+            self._pipeline_run_id = owning_pipeline_run(self, self._owner)
 
     def exclude_cache(self, reason: CuratorCacheExclusion) -> None:
         """Record an unsupported authored dependency without preventing execution."""
@@ -289,7 +345,7 @@ class CuratorView:
 
     def step_names(self, pipeline_run_id: str | None) -> dict[int, str]:
         """Read current names only from the captured lifecycle table version."""
-        if pipeline_run_id is None and self._admission is not None:
+        if pipeline_run_id is None and self._owner is not None:
             rows = (
                 self.scan(ACCEPTED_STEP_VIEW)
                 .filter(pl.col("step_number").is_not_null())

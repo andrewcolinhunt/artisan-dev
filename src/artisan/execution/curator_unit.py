@@ -1,4 +1,4 @@
-"""Run a curator that gets its input IDs and never reads the store."""
+"""Run a curator as one unit on the IDs of its inputs."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from artisan.storage.core.artifact_store import ArtifactStore
 
 
-def execute_store_free_curator(
+def execute_curator_unit(
     plan: CompiledPlan,
     boundary: BoundaryProjection,
     executor: Executor,
@@ -41,8 +41,9 @@ def execute_store_free_curator(
     invocation_id: str,
     step_number: int,
     sensitive_values: tuple[str, ...] = (),
+    artifact_store: ArtifactStore | None = None,
 ) -> PlanExecution | StreamedResult:
-    """Run the curator on artifact IDs alone.
+    """Run the curator on artifact IDs, and on its view of the store if it has one.
 
     Returns:
         The input entries that a ``PassthroughResult`` selects, or the finished
@@ -67,7 +68,7 @@ def execute_store_free_curator(
         result = operation.execute_curator(
             inputs=CuratorInput(frames),
             step_number=step_number,
-            artifact_store=cast("ArtifactStore", None),
+            artifact_store=cast("ArtifactStore", artifact_store),
         )
         if isinstance(result, ArtifactStreamResult):
             assert paths.execute is not None

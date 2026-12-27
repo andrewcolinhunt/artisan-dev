@@ -32,6 +32,7 @@ from artisan.schemas.execution.admission import (
 from artisan.schemas.execution.assignment import AssignmentAttempt
 from artisan.schemas.execution.external_access import ExternalAccessRecord
 from artisan.schemas.execution.retained_result import RetainedTableFile
+from artisan.schemas.execution.store_view import StoreView
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import (
     AcceptedProducer,
@@ -166,10 +167,12 @@ def publish_reference_admission(
     delta_root: str,
     fs: AbstractFileSystem,
     verify_stored: StoredInputVerifier,
+    view: StoreView | None = None,
 ) -> AdmissionReference:
     """Publish inputs whose content stays in the store, without reading it.
 
-    Acceptance verifies the content.
+    Acceptance verifies the content. ``view`` is the part of the store that the
+    unit may query.
     """
     assert_retained_store(delta_root, fs)
     record = AdmissionRecord(
@@ -179,6 +182,7 @@ def publish_reference_admission(
         boundary=boundary,
         tables=(),
         inputs_by_reference=True,
+        view=view,
     )
     _validate_input_contract(record.recipe, record.boundary)
     verify_stored(record.boundary)
