@@ -15,6 +15,7 @@ from fsspec import AbstractFileSystem
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.schemas.execution.storage_config import StorageConfig
+from artisan.storage.io import bounded_artifacts
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import open_retained_store
 from artisan.utils.path import uri_join, uri_parent
@@ -46,3 +47,20 @@ def backend_committer(backend_fs: Backend) -> RetainedCommitter:
         fs=fs,
         storage_options=storage.delta_storage_options(),
     )
+
+
+@pytest.fixture(params=["held", "reread"])
+def content_reads(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
+    """Check a delivery that fits in memory, and one that does not."""
+    if request.param == "reread":
+        original = bounded_artifacts.BoundedArtifacts.__init__
+
+        def hold_nothing(self, read, **_kwargs) -> None:
+            original(self, read, max_bytes=1)
+
+        monkeypatch.setattr(bounded_artifacts, "RECORD_BYTES", 0)
+        monkeypatch.setattr(bounded_artifacts, "READ_AHEAD_BYTES", 1)
+        monkeypatch.setattr(
+            bounded_artifacts.BoundedArtifacts, "__init__", hold_nothing
+        )
+    return request.param
