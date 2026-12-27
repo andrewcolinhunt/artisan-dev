@@ -37,6 +37,7 @@ from artisan.composites.base.snapshots import (
 from artisan.execution.recording.commands import CommandRecorder
 from artisan.execution.recording.durable import configuration_recorder
 from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.operations.base.passthrough import is_input_selection
 from artisan.orchestration.engine.pipeline_inputs import (
     FrozenPipelineInputs,
     complete_pipeline_inputs,
@@ -75,10 +76,13 @@ class CapturedStepRequest:
 
     @property
     def is_curator(self) -> bool:
-        """Whether this root uses the existing store-bound curator contract."""
-        return issubclass(self.definition, OperationDefinition) and (
-            self.definition._kind() == "curator"
-        )
+        """Whether one worker takes the complete input streams of this step."""
+        return _is_curator(self.definition)
+
+    @property
+    def reads_store(self) -> bool:
+        """Whether this is a curator that needs a store view and has no recipe."""
+        return _reads_store(self.definition)
 
     def instantiate(self) -> Instance:
         """Restore only the caller-authorized class and detached parameters."""
@@ -99,6 +103,7 @@ class CapturedStepRequest:
             group_by=self.group_by,
             batch_strategy=self.batch_patch,
             tool=self.tool_patch,
+            allow_curator=True,
         )
         plan = bind_called_operations(plan, self.called_operations)
         pending = [plan]
@@ -158,14 +163,12 @@ def freeze_submission(
     normalize_root_selection(
         instance, group_by=group_by, batch_strategy=batch_patch, tool=tool_patch
     )
-    is_curator = isinstance(instance, OperationDefinition) and (
-        type(instance)._kind() == "curator"
-    )
+    is_curator = _is_curator(definition)
     if is_curator and called_operations:
         msg = "Curators do not support configured calls"
         raise ValueError(msg)
     captured_calls = capture_called_operations(called_operations)
-    params_json = parameter_snapshot(instance, allow_private=is_curator)
+    params_json = parameter_snapshot(instance, allow_private=_reads_store(definition))
     recorder = configuration_recorder(instance)
     recorder._learn_json(dict(tool_patch) if tool_patch is not None else None)
     if is_curator and (
@@ -175,7 +178,7 @@ def freeze_submission(
     ):
         msg = "Curator inputs are whole streams; scientific batching is not supported"
         raise ValueError(msg)
-    if not is_curator:
+    if not _reads_store(definition):
         refuse_credentials([parameter_settings(definition.name, params_json)], recorder)
     return CapturedStepRequest(
         definition=definition,
@@ -193,6 +196,20 @@ def freeze_submission(
         batch_strategy=merge_batch_strategy(instance.batch_strategy, batch_patch),
         recorder=recorder,
         called_operations=captured_calls,
+    )
+
+
+def _is_curator(definition: Definition) -> bool:
+    return issubclass(definition, OperationDefinition) and (
+        definition._kind() == "curator"
+    )
+
+
+def _reads_store(definition: Definition) -> bool:
+    return (
+        issubclass(definition, OperationDefinition)
+        and _is_curator(definition)
+        and not is_input_selection(definition.execute_curator)
     )
 
 

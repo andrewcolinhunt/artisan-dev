@@ -31,6 +31,14 @@ def localize_admission(
     ):
         msg = "Captured inputs differ from the exact admitted call"
         raise StoreIntegrityError(msg)
+    if captured.artifacts is None:
+        return Assignment(
+            admitted.attempt,
+            admitted.plan,
+            {},
+            step_number=captured.record.step_number,
+            references=captured.record.boundary,
+        )
     directory.mkdir(parents=True, exist_ok=False)
     paths = {}
     for carrier in captured.record.carriers:

@@ -468,9 +468,10 @@ def test_read_history_shows_settings_that_parameters_leave_out(
                 group_by=strategy,
                 name="pair",
             )
-            pipeline.run(
-                Merge, inputs=[gen.output("datasets")], group_by=None, name="merge"
-            )
+        pipeline.run(Merge, inputs=[gen.output("datasets")], name="merge")
+        pipeline.run(
+            Filter, inputs={"passthrough": gen.output("datasets")}, name="filter"
+        )
         assert all(step.status == StepStatus.SUCCEEDED for step in pipeline), [
             step.error for step in pipeline
         ]
@@ -481,10 +482,13 @@ def test_read_history_shows_settings_that_parameters_leave_out(
         step = history.filter(pl.col("step_name") == name)
         assert step["params"].n_unique() == 1
         assert step["other_settings"].n_unique() == 2
-    merged = history.filter(pl.col("step_name") == "merge")
-    assert set(json.loads(merged["other_settings"][0])) == set(
-        CuratorDefinitionContract.model_fields
-    ) - {"params_digest"}
+    for name, contract, separate in (
+        ("merge", ExecutionRecipe, "params_json"),
+        ("filter", CuratorDefinitionContract, "params_digest"),
+    ):
+        step = history.filter(pl.col("step_name") == name)
+        settings = json.loads(step["other_settings"][0])
+        assert set(settings) == set(contract.model_fields) - {separate}
 
 
 def test_read_history_converts_wanted_values_to_their_recorded_form(

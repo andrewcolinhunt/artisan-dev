@@ -292,7 +292,7 @@ def _message(
         f"{first.position}, {_label(first.role, item)} is paired with "
         f"{_label(first.partner_role, partner)}, but shares more ancestry with "
         f"{_label(first.partner_role, relative)} at index {first.closer_position}. "
-        f"Curators such as Filter and Merge can drop or reorder items, and failed "
+        f"Curators such as Filter can drop or reorder items, and failed "
         f"units leave gaps. {advice} If this order is intended, pass "
         f"{first.partner_role!r} as a list of artifact IDs in that order instead of "
         f"output references. ZIP does not check registered IDs."

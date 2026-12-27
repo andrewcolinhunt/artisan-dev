@@ -927,6 +927,12 @@ def test_curator_and_creator_runner_confinement(tmp_path: Path) -> None:
             Merge, inputs=[generated.output("structure")], step_runner=native
         )
         assert merged.status == StepStatus.SUCCEEDED
+        filtered = pipeline.run(
+            Filter,
+            inputs={"passthrough": generated.output("structure")},
+            step_runner=native,
+        )
+        assert filtered.status == StepStatus.SUCCEEDED, filtered.error
 
         before_steps = len(pipeline)
         for curator_op, inputs in (
@@ -950,25 +956,31 @@ def test_curator_and_creator_runner_confinement(tmp_path: Path) -> None:
         assert len(pipeline) == before_steps
 
         committer = pipeline_store(pipeline)
-        plan = read_curator_plan(committer.delta_root, merged.step_run_id, committer.fs)
+        plan = read_curator_plan(
+            committer.delta_root, filtered.step_run_id, committer.fs
+        )
         assert isinstance(plan, CuratorCommitPlan)
         execution_table = plan.effects.table(TablePath.EXECUTIONS.value)
         assert execution_table is not None
-        ((curator_exec_id,),) = execution_table.row_keys
-        creator_receipt = (
-            pipeline._steps.attempts[generated.step_run_id].handles[0].result()
+        ((filter_exec_id,),) = execution_table.row_keys
+        creator_exec_id, merge_exec_id = (
+            pipeline._steps.attempts[step.step_run_id]
+            .handles[0]
+            .result()
+            .delivery.delivery_id
+            for step in (generated, merged)
         )
-        creator_exec_id = creator_receipt.delivery.delivery_id
 
-    with pytest.raises(TypeError, match="CuratorRunner"):
-        replay_execution(
-            curator_exec_id,
-            delta_root=str(tmp_path / "delta"),
-            operation=Merge,
-            step_runner=assignment_only,
-            working_root=tmp_path / "replay-work-curator",
-            staging_root=str(tmp_path / "replay-staging-curator"),
-        )
+    for curator_op, exec_id in ((Filter, filter_exec_id), (Merge, merge_exec_id)):
+        with pytest.raises(TypeError, match="CuratorRunner"):
+            replay_execution(
+                exec_id,
+                delta_root=str(tmp_path / "delta"),
+                operation=curator_op,
+                step_runner=assignment_only,
+                working_root=tmp_path / "replay-work-curator",
+                staging_root=str(tmp_path / "replay-staging-curator"),
+            )
     assert assignment_only.calls == 0
 
     with pytest.raises(TypeError, match="AssignmentRunner"):

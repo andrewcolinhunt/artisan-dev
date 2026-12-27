@@ -314,14 +314,13 @@ class PipelineManager:
                 ),
             )
             self._validate_external_sources(request.inputs)
-            if request.is_curator:
-                if not isinstance(runner, CuratorRunner):
-                    msg = (
-                        "Curator operations require a CuratorRunner; "
-                        f"got {type(runner).__name__}"
-                    )
-                    raise TypeError(msg)
-            elif not isinstance(runner, AssignmentRunner):
+            if request.is_curator and not isinstance(runner, CuratorRunner):
+                msg = (
+                    "Curator operations require a CuratorRunner; "
+                    f"got {type(runner).__name__}"
+                )
+                raise TypeError(msg)
+            if not request.reads_store and not isinstance(runner, AssignmentRunner):
                 msg = (
                     "Creator operations require an AssignmentRunner; "
                     f"got {type(runner).__name__}"
@@ -336,7 +335,7 @@ class PipelineManager:
                 name,
             )
             step: _StepAttempt
-            if request.is_curator:
+            if request.reads_store:
                 assert isinstance(runner, CuratorRunner)
                 step = CuratorStep(
                     record,
@@ -1218,7 +1217,7 @@ def _start_record(
     recorder._learn_json(diagnostics)
     recorder._learn_json(request.resources)
     recorder._learn_json(request.batch_strategy)
-    if not request.is_curator:
+    if not request.reads_store:
         refuse_credentials(
             [parameter_settings(definition.name, request.params_json)], recorder
         )
@@ -1229,7 +1228,7 @@ def _start_record(
         operation_class=f"{definition.__module__}.{definition.__qualname__}",
         params_json=(
             json.dumps(recorder.sanitize_json(json.loads(request.params_json)))
-            if request.is_curator
+            if request.reads_store
             else request.params_json
         ),
         input_refs_json=json.dumps(recorder.sanitize_json(diagnostics)),
@@ -1238,7 +1237,7 @@ def _start_record(
             {
                 **defaults.options(),
                 "application_modules": application_modules,
-                "dynamic_output_roles": request.is_curator and not definition.outputs,
+                "dynamic_output_roles": request.reads_store and not definition.outputs,
                 "cache_policy": request.cache_policy.value,
                 "resources": recorder.sanitize_json(request.resources),
                 "execution": recorder.sanitize_json(request.batch_strategy),

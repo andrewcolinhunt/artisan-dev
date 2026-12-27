@@ -48,22 +48,31 @@ def read_exact_step_outputs(
     return StepAttemptOutputs(state, _read_terminal_outputs(read, state))
 
 
+def read_recorded_step_outputs(
+    read: RetainedReadSnapshot, step_run_id: str
+) -> StepAttemptOutputs:
+    """Read the exact producer and its membership without any artifact content."""
+    state = read_step_attempt(read, step_run_id).state
+    return StepAttemptOutputs(state, _read_terminal_outputs(read, state, recorded=True))
+
+
 def _read_terminal_outputs(
-    read: RetainedReadSnapshot, state: StepState
+    read: RetainedReadSnapshot, state: StepState, *, recorded: bool = False
 ) -> tuple[AcceptedRole, ...]:
     plan = selected_terminal_plan(read, state.step_run_id)
     _require_terminal(state)
     if isinstance(plan, StepResultPlan):
-        return read_scientific_outputs(plan, read, state)
+        return read_scientific_outputs(plan, read, state, recorded=recorded)
     if plan is not None:
-        result = CuratorReader(read.committer)._read_result(
-            state.step_run_id, plan.plan_digest, read
+        reader = CuratorReader(read.committer)
+        owner = state.step_run_id, plan.plan_digest
+        outputs = (
+            reader._recorded_outputs(*owner, read)
+            if recorded
+            else reader._read_result(*owner, read).outputs
         )
-        return (
-            result.outputs
-            if result.result.status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
-            else ()
-        )
+        succeeded = state.status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
+        return outputs if succeeded else ()
     if state.status in {StepStatus.FAILED, StepStatus.CANCELLED, StepStatus.SKIPPED}:
         return ()
     msg = "Successful step has no completed result membership"

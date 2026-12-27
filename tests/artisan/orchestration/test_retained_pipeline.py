@@ -32,6 +32,7 @@ from artisan.execution.assignment_transport import (
     AssignmentDispatch,
 )
 from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.operations.curator.filter import Filter
 from artisan.operations.curator.ingest_csv import IngestCSV
 from artisan.operations.curator.merge import Merge
 from artisan.operations.examples.wait_tool import WaitTool
@@ -40,7 +41,7 @@ from artisan.orchestration import _curator_step as curator_module
 from artisan.orchestration.engine.current_outputs import (
     StepAttemptOutputs,
     read_current_step_outputs,
-    read_exact_step_outputs,
+    read_recorded_step_outputs,
 )
 from artisan.orchestration.engine.pipeline_inputs import (
     FrozenPipelineInputs,
@@ -105,7 +106,9 @@ def test_creator_composite_curator_chain_and_cache_keep_exact_sources(
             Merge, inputs=[first.output("structure"), cached.output("structure")]
         )
         measured = pipeline.run(
-            MeasureCSV, inputs={"source": selected.output("merged")}
+            MeasureCSV,
+            inputs={"source": selected.output("merged")},
+            batch_strategy={"units_per_worker": 2},
         )
         assert selected.status == measured.status == StepStatus.SUCCEEDED
         original = read_current_step_outputs(
@@ -116,8 +119,9 @@ def test_creator_composite_curator_chain_and_cache_keep_exact_sources(
         merged = read_current_step_outputs(
             pipeline_store(pipeline), selected.step_run_id
         )
-        assert len(merged[0].occurrences) == 1
-        assert runner.curator_launches == 1
+        assert merged[0].occurrences[0] != merged[0].occurrences[1]
+        assert len(merged[0].occurrences) == 2
+        assert runner.curator_launches == 0
     assert pipeline.ownership_state() == OwnershipState.CLOSED
 
 
@@ -580,10 +584,10 @@ def test_optional_empty_output_does_not_stop_until_exact_consumer_resolution(
 
         def resolve(read: RetainedReadSnapshot, step_run_id: str) -> StepAttemptOutputs:
             calls.append(step_run_id)
-            return read_exact_step_outputs(read, step_run_id)
+            return read_recorded_step_outputs(read, step_run_id)
 
         monkeypatch.setattr(
-            "artisan.orchestration.engine.pipeline_inputs.read_exact_step_outputs",
+            "artisan.orchestration.engine.pipeline_inputs.read_recorded_step_outputs",
             resolve,
         )
         result = pipeline.run(
@@ -713,8 +717,8 @@ def test_curator_without_supplied_boundary_still_executes_empty_contract(
     with pipeline:
         result = pipeline.run(Merge)
         assert result.status == StepStatus.FAILED
-        assert result.error is not None
-        assert runner.curator_resolutions == runner.curator_launches == 1
+        assert "Empty artifact ID list" in (result.error or "")
+        assert runner.packs == [(0,)]
         assert pipeline.run(DynamicCurator).status == StepStatus.SUCCEEDED
 
 
@@ -862,7 +866,9 @@ def test_pipeline_cancel_before_empty_skip_wins_before_step_cancel_arrives(
 
         monkeypatch.setattr(curator_module.CuratorStep, "cancel", pause_cancel)
         monkeypatch.setattr(curator_module, "resolve_curator_inputs", pause_resolved)
-        consumer = pipeline.submit(Merge, inputs=[source.output("structure")])
+        consumer = pipeline.submit(
+            Filter, inputs={"passthrough": source.output("structure")}
+        )
         assert resolved.wait(5)
         with ThreadPoolExecutor() as pool:
             cancellation = pool.submit(request_cancellation)

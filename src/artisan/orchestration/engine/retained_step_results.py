@@ -75,9 +75,17 @@ from artisan.utils.path import uri_join
 
 
 def read_scientific_outputs(
-    plan: StepResultPlan, read: RetainedReadSnapshot, state: StepState
+    plan: StepResultPlan,
+    read: RetainedReadSnapshot,
+    state: StepState,
+    *,
+    recorded: bool = False,
 ) -> tuple[AcceptedRole, ...]:
-    """Verify and hydrate completed membership inside the caller's proof."""
+    """Verify completed membership inside the caller's proof.
+
+    ``recorded`` reads the membership from its records and leaves the content of
+    the artifacts in the store. By default the content is verified and loaded.
+    """
     control = control_for(plan, read.controls)
     if control is None or control["state"] != "complete":
         msg = "Step result membership is not complete"
@@ -85,8 +93,18 @@ def read_scientific_outputs(
     _verify_plan_admission(plan, read, state)
     _verify_terminal(plan, read, state)
     reader = RetainedReader(read.committer)
-    source = _completed_output_source(plan, read, reader)
-    selected = reader._read_many(source.selected_receipts, read)
+    source = _completed_output_source(plan, read, reader, recorded=recorded)
+    selected = (
+        tuple(
+            reader._recorded_outputs(receipt, read)
+            for receipt in source.selected_receipts
+        )
+        if recorded
+        else tuple(
+            result.outputs
+            for result in reader._read_many(source.selected_receipts, read)
+        )
+    )
     if plan.result.status not in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:
         return ()
     return (
@@ -95,8 +113,8 @@ def read_scientific_outputs(
                 output.role,
                 tuple(
                     artifact
-                    for result in selected
-                    for group in result.outputs
+                    for outputs in selected
+                    for group in outputs
                     if group.role == output.role
                     for artifact in group.occurrences
                 ),
@@ -109,7 +127,11 @@ def read_scientific_outputs(
 
 
 def _completed_output_source(
-    plan: StepResultPlan, read: RetainedReadSnapshot, reader: RetainedReader
+    plan: StepResultPlan,
+    read: RetainedReadSnapshot,
+    reader: RetainedReader,
+    *,
+    recorded: bool,
 ) -> StepResultPlan:
     if not isinstance(plan.selection, WholeStepReuse):
         return plan
@@ -124,12 +146,13 @@ def _completed_output_source(
     state = read_step_attempt(read, source.step_run_id).state
     _verify_plan_admission(source, read, state)
     _verify_terminal(source, read, state)
-    verify_step_inputs(
-        plan.decision_admissions,
-        source.decision_admissions,
-        reader,
-        _read=read,
-    )
+    if not recorded:
+        verify_step_inputs(
+            plan.decision_admissions,
+            source.decision_admissions,
+            reader,
+            _read=read,
+        )
     return source
 
 
@@ -649,7 +672,7 @@ class RetainedStepResults:
         for receipt in dict.fromkeys(
             unit.receipt for unit in units if unit.receipt is not None
         ):
-            self.reader._read(receipt, read)
+            read.projection(receipt)
         terminal = self.tracker._terminal_candidate(
             step_run_id,
             StepStatus.RUNNING,
@@ -687,7 +710,7 @@ class RetainedStepResults:
             )
             return source_run_id, source
         for receipt in dict.fromkeys(plan.selected_receipts):
-            self.reader._read(receipt, read)
+            read.projection(receipt)
         return state.pipeline_run_id, plan
 
     def _validate_terminal(

@@ -102,7 +102,7 @@ def test_create_resume_science_curator_and_downstream_refs_use_existing_controll
             Merge, inputs=[source.output("structure")], step_runner=runner
         ).result()
         assert source.status == selected.status == StepStatus.SUCCEEDED
-        assert runner.curator_launches == 1
+        assert len(runner.packs) == 2
         assert pipeline.config.preserve_working
         assert pipeline.config.preserve_staging
         original = read_current_step_outputs(

@@ -41,11 +41,15 @@ from artisan.execution.recording.retained_replay import (
     record_selected_failed_replay_diagnostic,
 )
 from artisan.orchestration._run_display import StepProgress
-from artisan.orchestration.engine.pipeline_inputs import resolve_creator_inputs
+from artisan.orchestration.engine.pipeline_inputs import (
+    resolve_creator_inputs,
+    resolve_stored_inputs,
+)
 from artisan.orchestration.engine.pipeline_submission import CapturedStepRequest
 from artisan.orchestration.engine.retained_inputs import (
     UnitInputs,
     prepare_step_inputs,
+    prepare_stored_inputs,
 )
 from artisan.orchestration.engine.retained_step_results import RetainedStepResults
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
@@ -94,7 +98,11 @@ from artisan.storage.cache.retained_lookup import (
     lookup_units,
 )
 from artisan.storage.cache.retained_reuse import verify_cache_source
-from artisan.storage.io.admission import ProducerVerifier, publish_admission
+from artisan.storage.io.admission import (
+    ProducerVerifier,
+    publish_admission,
+    publish_reference_admission,
+)
 from artisan.storage.io.retained_commit import RetainedCommitter, acceptance_groups
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
@@ -141,25 +149,11 @@ class CreatorStep:
             source = self.source
             if isinstance(source, CapturedStepRequest):
                 run.wait_to_start(self, source.inputs)
-                roles = resolve_creator_inputs(
-                    source.inputs,
-                    record=self.record,
-                    committer=self.tracker.committer,
-                    storage=self.storage,
-                    check_cancelled=partial(run.check_cancellation, self),
-                    input_specs=source.definition.inputs,
-                )
-                if roles and not any(roles.values()):
+                units = self._resolve_units(source, run, plan)
+                if units is None:
                     return run.skip_empty_inputs(self)
-                run.check_cancellation(self)
                 assert plan is not None
-                prepared = prepare_step_inputs(
-                    plan.recipe,
-                    roles,
-                    step_run_id=self.record.step_run_id,
-                    reader=self.reader,
-                    constants=plan.constants,
-                )
+                prepared = units
             else:
                 assert plan is not None
                 prepared = (
@@ -392,6 +386,47 @@ class CreatorStep:
             replay_resources=runner_resources,
         )
 
+    def _resolve_units(
+        self,
+        source: CapturedStepRequest,
+        run: RunSteps,
+        plan: CompiledPlan | None,
+    ) -> tuple[UnitInputs, ...] | None:
+        """Resolve the submitted inputs into units, or None if all are empty."""
+        check_cancelled = partial(run.check_cancellation, self)
+        if source.is_curator:
+            stored = resolve_stored_inputs(
+                source.inputs,
+                record=self.record,
+                committer=self.tracker.committer,
+                storage=self.storage,
+                check_cancelled=check_cancelled,
+                input_specs=source.definition.inputs,
+            )
+            if stored and not any(stored.values()):
+                return None
+            check_cancelled()
+            return (prepare_stored_inputs(stored, step_run_id=self.record.step_run_id),)
+        roles = resolve_creator_inputs(
+            source.inputs,
+            record=self.record,
+            committer=self.tracker.committer,
+            storage=self.storage,
+            check_cancelled=check_cancelled,
+            input_specs=source.definition.inputs,
+        )
+        if roles and not any(roles.values()):
+            return None
+        check_cancelled()
+        assert plan is not None
+        return prepare_step_inputs(
+            plan.recipe,
+            roles,
+            step_run_id=self.record.step_run_id,
+            reader=self.reader,
+            constants=plan.constants,
+        )
+
     def _publish_unit_admissions(
         self,
         plan: CompiledPlan,
@@ -403,6 +438,7 @@ class CreatorStep:
             (
                 item.producer
                 for unit in prepared
+                if unit.artifacts is not None
                 for item in unit.boundary.input_attribution
                 if item.producer is not None
             ),
@@ -1562,6 +1598,17 @@ def _publish_assignment(
         input_context_digest=prepared.boundary.input_context_digest,
         replay_of_execution_run_id=record.replay_of_execution_run_id,
     )
+    if prepared.artifacts is None:
+        with committer._read_snapshot() as read:
+            return publish_reference_admission(
+                attempt,
+                plan.recipe,
+                prepared.boundary,
+                step_number=record.step_number,
+                delta_root=committer.delta_root,
+                fs=committer.fs,
+                verify_stored=read.require_stored,
+            )
     return publish_admission(
         attempt,
         plan.recipe,

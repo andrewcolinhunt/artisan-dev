@@ -15,6 +15,7 @@ from artisan.execution.inputs.occurrence_grouping import (
     partition_occurrence_inputs,
 )
 from artisan.execution.lineage.graph import OccurrenceGraph
+from artisan.orchestration.engine.pipeline_inputs import StoredInput
 from artisan.orchestration.engine.zip_ancestry import check_zip_ancestry
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
@@ -42,6 +43,8 @@ from artisan.schemas.provenance.projection import (
     FrozenBoundaryContext,
     FrozenConstant,
     FrozenReferences,
+    ProjectedOccurrence,
+    RoleOccurrences,
 )
 from artisan.storage.core.curator_reader import AcceptedCuratorResult, CuratorReader
 from artisan.storage.core.retained_reader import (
@@ -54,11 +57,14 @@ from artisan.storage.core.retained_reader import (
 
 @dataclass(frozen=True)
 class UnitInputs:
-    """Ordered occurrences and captured artifacts for one unit before authorization."""
+    """Ordered occurrences and captured artifacts for one unit before authorization.
+
+    ``artifacts`` is None if the content of the inputs stays in the store.
+    """
 
     assignment: AssignmentIdentity
     boundary: BoundaryProjection
-    artifacts: Mapping[OccurrenceAddress, Artifact]
+    artifacts: Mapping[OccurrenceAddress, Artifact] | None
 
 
 def prepare_step_inputs(
@@ -111,6 +117,50 @@ def prepare_step_inputs(
         for index, partition in enumerate(
             partition_occurrence_inputs(selected, recipe.policy, lineage=lineage)
         )
+    )
+
+
+def prepare_stored_inputs(
+    inputs: Mapping[str, Sequence[StoredInput]], *, step_run_id: str
+) -> UnitInputs:
+    """Describe a step's complete input streams as one unit, without their content."""
+    assignment = AssignmentIdentity(step_run_id=step_run_id, unit_index=0)
+    slots = {
+        role: tuple(
+            OccurrenceAddress(
+                invocation_id=assignment.assignment_id, role=role, index=index
+            )
+            for index in range(len(values))
+        )
+        for role, values in inputs.items()
+    }
+    entries = [
+        (address, value)
+        for role, values in inputs.items()
+        for address, value in zip(slots[role], values, strict=True)
+    ]
+    return UnitInputs(
+        assignment,
+        BoundaryProjection(
+            boundary_inputs=tuple(
+                RoleOccurrences(role=role, occurrences=addresses)
+                for role, addresses in slots.items()
+            ),
+            input_attribution=tuple(
+                BoundaryInputAttribution(boundary=address, producer=value.producer)
+                for address, value in entries
+            ),
+            occurrences=tuple(
+                ProjectedOccurrence(
+                    address=address,
+                    artifact_id=value.artifact_id,
+                    artifact_type=value.artifact_type,
+                )
+                for address, value in entries
+            ),
+            exports=(),
+        ),
+        None,
     )
 
 

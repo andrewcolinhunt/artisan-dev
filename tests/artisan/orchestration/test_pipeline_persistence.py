@@ -8,12 +8,13 @@ from pathlib import Path
 from typing import ClassVar
 
 import polars as pl
+import pytest
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 from pydantic import BaseModel, Field
 
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.curator.merge import Merge
+from artisan.operations.curator import Filter, Merge
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.pipeline_manager import PipelineManager
 from artisan.schemas.artifact.csv import CSVArtifact
@@ -127,14 +128,17 @@ def test_run_cache_hit_has_new_identity_and_original_accepted_outputs(
         assert state.compute_backend == runner.name
 
 
+@pytest.mark.parametrize(
+    ("curator", "role"), [(Merge, "source"), (Filter, "passthrough")]
+)
 def test_same_content_from_changed_producer_does_not_reuse_curator_membership(
-    tmp_path: Path,
+    tmp_path: Path, curator: type[OperationDefinition], role: str
 ) -> None:
     with _create(tmp_path) as first:
         runner = NativePipelineRunner(pipeline_store(first))
         source = first.run(RepeatableSource, step_runner=runner)
         selected = first.run(
-            Merge, inputs={"source": source.output("data")}, step_runner=runner
+            curator, inputs={role: source.output("data")}, step_runner=runner
         )
         assert selected.status == StepStatus.SUCCEEDED, selected.error
         accepted = read_current_step_outputs(
@@ -144,13 +148,11 @@ def test_same_content_from_changed_producer_does_not_reuse_curator_membership(
         runner = NativePipelineRunner(pipeline_store(second))
         changed = second.run(RepeatableSource, params={"seed": 99}, step_runner=runner)
         assert changed.disposition == StepDisposition.EXECUTED
-        assert runner.curator_launches == 1
         reused = second.run(
-            Merge, inputs={"source": changed.output("data")}, step_runner=runner
+            curator, inputs={role: changed.output("data")}, step_runner=runner
         )
         assert reused.status == StepStatus.SUCCEEDED, reused.error
         assert reused.disposition == StepDisposition.EXECUTED
-        assert runner.curator_launches == 2
         current = read_current_step_outputs(pipeline_store(second), reused.step_run_id)
         assert [item.artifact.artifact_id for item in current[0].occurrences] == [
             item.artifact.artifact_id for item in accepted[0].occurrences
@@ -159,10 +161,9 @@ def test_same_content_from_changed_producer_does_not_reuse_curator_membership(
             current[0].occurrences[0].reference != accepted[0].occurrences[0].reference
         )
         exact_retry = second.run(
-            Merge, inputs={"source": changed.output("data")}, step_runner=runner
+            curator, inputs={role: changed.output("data")}, step_runner=runner
         )
         assert exact_retry.disposition == StepDisposition.CACHE_HIT, exact_retry.error
-        assert runner.curator_launches == 2
         assert (
             read_current_step_outputs(pipeline_store(second), exact_retry.step_run_id)
             == current

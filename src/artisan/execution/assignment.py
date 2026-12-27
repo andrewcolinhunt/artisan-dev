@@ -19,6 +19,7 @@ from artisan.execution.compute.prepared import freeze_runtime_injections
 from artisan.execution.exceptions import AssignmentExecutionError
 from artisan.execution.executor import Executor
 from artisan.execution.external_access import verify_external_access
+from artisan.execution.passthrough import execute_passthrough
 from artisan.execution.progress import active_progress_file, progress_file_scope
 from artisan.execution.recording.delivery_diagnostics import (
     capture_delivery_diagnostics,
@@ -43,6 +44,7 @@ from artisan.schemas.execution.worker_transport import RuntimeCompatibility
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import (
     BoundaryInputAttribution,
+    BoundaryProjection,
     FrozenBoundaryContext,
 )
 from artisan.utils.command_supervisor import CommandOwnershipError, close_command_scope
@@ -81,7 +83,11 @@ class PreparedAssignmentSoftware(Protocol):
 
 @dataclass(frozen=True)
 class Assignment:
-    """Trusted live scientific inputs paired with controller-frozen admission."""
+    """Trusted live scientific inputs paired with controller-frozen admission.
+
+    ``references`` describes the inputs if their content stays in the store. The
+    assignment then holds no input artifacts.
+    """
 
     attempt: AssignmentAttempt
     plan: CompiledPlan
@@ -93,6 +99,7 @@ class Assignment:
     input_attribution: tuple[BoundaryInputAttribution, ...] = ()
     step_number: int | None = None
     external_access: ExternalAccessRecord | None = None
+    references: BoundaryProjection | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -192,18 +199,7 @@ def execute_assignment(
             with executor:
                 try:
                     with assignment_science(sensitive_values=sensitive_values):
-                        result = execute_compiled_plan(
-                            assignment.plan,
-                            assignment.inputs,
-                            executor,
-                            invocation_id=assignment.attempt.assignment.assignment_id,
-                            execute_adapter=adapter,
-                            context_artifacts=assignment.context_artifacts,
-                            frozen_context=assignment.frozen_context,
-                            input_attribution=assignment.input_attribution,
-                            expected_input_context_digest=assignment.attempt.input_context_digest,
-                            step_number=assignment.step_number,
-                        )
+                        result = _execute_plan(assignment, executor, adapter)
                 except AssignmentExecutionError as error:
                     authored_failure = AssignmentExecutionError(
                         redact_values(str(error), sensitive_values),
@@ -243,6 +239,28 @@ def execute_assignment(
                 error_envelope=error.error_envelope,
             ) from None
     return receipt
+
+
+def _execute_plan(
+    assignment: Assignment, executor: Executor, adapter: ExecuteAdapter
+) -> PlanExecution:
+    if assignment.references is not None:
+        assert assignment.step_number is not None
+        return execute_passthrough(
+            assignment.plan, assignment.references, step_number=assignment.step_number
+        )
+    return execute_compiled_plan(
+        assignment.plan,
+        assignment.inputs,
+        executor,
+        invocation_id=assignment.attempt.assignment.assignment_id,
+        execute_adapter=adapter,
+        context_artifacts=assignment.context_artifacts,
+        frozen_context=assignment.frozen_context,
+        input_attribution=assignment.input_attribution,
+        expected_input_context_digest=assignment.attempt.input_context_digest,
+        step_number=assignment.step_number,
+    )
 
 
 def verify_assignment(

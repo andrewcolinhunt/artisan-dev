@@ -185,6 +185,11 @@ def replay_execution(
                 runtime_replacements=dispatch.runtime_env,
                 allow_code_change=allow_code_change,
             )
+            if captured.plan.recipe.definition.kind == "curator" and not isinstance(
+                runner, CuratorRunner
+            ):
+                msg = f"Curator replay requires a CuratorRunner; got {type(runner).__name__}"
+                raise TypeError(msg)
             if captured.plan.definition is not operation:
                 raise _error(
                     ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,

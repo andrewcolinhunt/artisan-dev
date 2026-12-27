@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, ClassVar
 import polars as pl
 
 from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.operations.base.passthrough import selects_inputs
 from artisan.schemas.artifact.types import ArtifactTypes
 from artisan.schemas.execution.curator_result import PassthroughResult
 from artisan.schemas.specs.input_spec import InputSpec
@@ -27,6 +28,8 @@ class Merge(OperationDefinition):
 
     Accepts any number of named input streams via ``runtime_defined_inputs``
     and concatenates their artifact IDs into a single ``merged`` output.
+    The output keeps the order of the streams and of the artifacts in each
+    stream, and keeps an artifact as often as it was given.
     No new artifacts are created (passthrough semantics).
     """
 
@@ -51,6 +54,7 @@ class Merge(OperationDefinition):
     hydrate_inputs: ClassVar[bool] = False
     independent_input_streams: ClassVar[bool] = True
 
+    @selects_inputs
     def execute_curator(
         self,
         inputs: Mapping[str, pl.DataFrame],

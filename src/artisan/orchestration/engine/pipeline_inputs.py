@@ -11,6 +11,7 @@ from artisan.execution.inputs._validation import is_hex_id
 from artisan.orchestration.engine.current_outputs import (
     StepAttemptOutputs,
     read_exact_step_outputs,
+    read_recorded_step_outputs,
 )
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.types import ArtifactTypes
@@ -22,12 +23,13 @@ from artisan.schemas.orchestration.output_reference import (
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
+from artisan.schemas.provenance.projection import AcceptedProducer
 from artisan.schemas.specs.input_defaults import capture_input_defaults
 from artisan.schemas.specs.input_spec import InputSpec
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 from artisan.storage.core.registered_content import RegisteredContent
-from artisan.storage.core.retained_reader import AcceptedArtifact
+from artisan.storage.core.retained_reader import AcceptedArtifact, RecordedArtifact
 from artisan.storage.core.step_history import current_step_state, read_step_attempt
 from artisan.storage.io.curator_external_reads import (
     curator_carrier_read,
@@ -48,6 +50,16 @@ type PipelineInputs = (
 
 type FrozenMember = OutputReference | str | Artifact | AcceptedArtifact
 type ResolvedMember = str | Artifact | AcceptedArtifact
+type OutputsReader = Callable[[RetainedReadSnapshot, str], StepAttemptOutputs]
+
+
+@dataclass(frozen=True)
+class StoredInput:
+    """One input whose content stays in the store, with its producer if known."""
+
+    artifact_id: str
+    artifact_type: str
+    producer: AcceptedProducer | None = None
 
 
 @dataclass(frozen=True)
@@ -193,7 +205,15 @@ def resolve_creator_inputs(
     input_specs: Mapping[str, InputSpec] | None = None,
 ) -> dict[str, tuple[AcceptedArtifact | Artifact, ...]]:
     """Resolve registered IDs as verified unscoped artifacts for scientific admission."""
-    roles = _resolve(inputs, record, committer, storage, check_cancelled, input_specs)
+    roles = _resolve(
+        inputs,
+        record,
+        committer,
+        storage,
+        check_cancelled,
+        input_specs,
+        read_exact_step_outputs,
+    )
     raw_ids = {
         value for values in roles.values() for value in values if isinstance(value, str)
     }
@@ -224,7 +244,15 @@ def resolve_curator_inputs(
     input_specs: Mapping[str, InputSpec] | None = None,
 ) -> dict[str, tuple[AcceptedArtifact | str, ...]]:
     """Require existing registration for bare artifacts without reading carriers."""
-    roles = _resolve(inputs, record, committer, storage, check_cancelled, input_specs)
+    roles = _resolve(
+        inputs,
+        record,
+        committer,
+        storage,
+        check_cancelled,
+        input_specs,
+        read_exact_step_outputs,
+    )
     ids = {_artifact_id(value) for values in roles.values() for value in values}
     if ids:
         with committer._read_snapshot() as read:
@@ -237,6 +265,65 @@ def resolve_curator_inputs(
         result = dict.fromkeys(roles, ())
     check_cancelled()
     return result
+
+
+def resolve_stored_inputs(
+    inputs: FrozenPipelineInputs,
+    *,
+    record: StepStartRecord,
+    committer: RetainedCommitter,
+    storage: StorageConfig,
+    check_cancelled: Callable[[], None],
+    input_specs: Mapping[str, InputSpec] | None = None,
+) -> dict[str, tuple[StoredInput, ...]]:
+    """Resolve inputs from store records and leave their content in the store.
+
+    Only an artifact object that the caller supplied is compared with its stored
+    content.
+    """
+    roles = _resolve(
+        inputs,
+        record,
+        committer,
+        storage,
+        check_cancelled,
+        input_specs,
+        read_recorded_step_outputs,
+    )
+    members = [value for values in roles.values() for value in values]
+    supplied = [
+        value for value in members if not isinstance(value, str | RecordedArtifact)
+    ]
+    with committer._read_snapshot() as read:
+        types = read.stored_types(
+            {value for value in members if isinstance(value, str)}
+        )
+        if supplied:
+            ids = {_artifact_id(value) for value in supplied}
+            content = _registered(committer, ids, _read=read)
+            for value in supplied:
+                _curator_member(value, content)
+    check_cancelled()
+    return {
+        role: tuple(_stored_input(value, types) for value in values)
+        for role, values in roles.items()
+    }
+
+
+def _stored_input(value: ResolvedMember, types: Mapping[str, str]) -> StoredInput:
+    if isinstance(value, str):
+        return StoredInput(value, types[value])
+    producer = value.reference if isinstance(value, AcceptedArtifact) else None
+    if isinstance(value, RecordedArtifact):
+        return StoredInput(value.artifact_id, value.artifact_type, producer)
+    artifact = value.artifact if isinstance(value, AcceptedArtifact) else value
+    return StoredInput(_artifact_id(value), artifact.artifact_type, producer)
+
+
+def _artifact_type(value: AcceptedArtifact) -> str:
+    if isinstance(value, RecordedArtifact):
+        return value.artifact_type
+    return value.artifact.artifact_type
 
 
 def _freeze(value: object, store_identity: StoreIdentity) -> FrozenMember:
@@ -272,6 +359,7 @@ def _resolve(
     storage: StorageConfig,
     check_cancelled: Callable[[], None],
     input_specs: Mapping[str, InputSpec] | None,
+    read_outputs: OutputsReader,
 ) -> dict[str, tuple[ResolvedMember, ...]]:
     check_cancelled()
     roles: dict[str, tuple[ResolvedMember, ...]] = {}
@@ -294,7 +382,7 @@ def _resolve(
             return roles
     with committer._read_snapshot() as read:
         _require_pending(read_step_attempt(read, record.step_run_id).state, record)
-        roles.update(_resolve_roles(inputs.roles, read, input_specs))
+        roles.update(_resolve_roles(inputs.roles, read, input_specs, read_outputs))
     return roles
 
 
@@ -311,6 +399,7 @@ def _resolve_roles(
     groups: tuple[FrozenInputRole, ...],
     read: RetainedReadSnapshot,
     input_specs: Mapping[str, InputSpec] | None,
+    read_outputs: OutputsReader,
 ) -> dict[str, tuple[ResolvedMember, ...]]:
     roles: dict[str, tuple[ResolvedMember, ...]] = {}
     outputs: dict[str, StepAttemptOutputs] = {}
@@ -320,7 +409,7 @@ def _resolve_roles(
             if isinstance(member, OutputReference):
                 attempt = member.source.step_run_id
                 if attempt not in outputs:
-                    outputs[attempt] = read_exact_step_outputs(read, attempt)
+                    outputs[attempt] = read_outputs(read, attempt)
                 members.extend(
                     _output_members(
                         member,
@@ -358,9 +447,7 @@ def _output_members(
                 msg = "Selected output role has an incompatible artifact type"
                 raise ValueError(msg)
             if any(
-                not ArtifactTypes.matches(
-                    reference.artifact_type, item.artifact.artifact_type
-                )
+                not ArtifactTypes.matches(reference.artifact_type, _artifact_type(item))
                 for item in group.occurrences
             ):
                 msg = "Output reference type differs from its accepted membership"

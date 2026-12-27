@@ -15,9 +15,10 @@ from artisan.execution.assignment_transport import (
     AssignmentDispatch,
     WorkerExecutionContext,
 )
-from artisan.execution.composition import execute_compiled_plan
+from artisan.execution.composition import PlanExecution, execute_compiled_plan
 from artisan.execution.compute.local import LocalExecuteRouter
 from artisan.execution.executor import Executor
+from artisan.execution.passthrough import execute_passthrough
 from artisan.execution.scientific_failure import assignment_science
 from artisan.execution.worker_reply import capture_delivery_diagnostics_slot
 from artisan.orchestration.runners.assignment import (
@@ -36,7 +37,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
     CancellationAcknowledgement,
     CancellationStatus,
 )
-from artisan.storage.io.admission import load_staged_admission
+from artisan.storage.io.admission import CapturedAdmission, load_staged_admission
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_seal import stage_retained_result
 from artisan.utils.command_supervisor import close_command_scope
@@ -158,32 +159,7 @@ class NativeRunner:
             Executor(working_root=context.working_root) as executor,
             assignment_science(),
         ):
-            boundary = captured.record.boundary
-            roots = {
-                address
-                for values in boundary.input_roles().values()
-                for address in values
-            }
-            result = execute_compiled_plan(
-                assignment.plan,
-                {
-                    role: [captured.artifacts[address] for address in values]
-                    for role, values in boundary.input_roles().items()
-                },
-                executor,
-                invocation_id=delivery.attempt.assignment.assignment_id,
-                execute_adapter=lambda _operation, _path: LocalExecuteRouter(),
-                context_artifacts={
-                    address: artifact
-                    for address, artifact in captured.artifacts.items()
-                    if address not in roots
-                },
-                frozen_context=boundary.frozen_context,
-                input_attribution=boundary.input_attribution,
-                expected_input_context_digest=delivery.attempt.input_context_digest,
-                step_number=captured.record.step_number,
-                fs=fs,
-            )
+            result = self._run_plan(assignment.plan, captured, delivery, executor)
             assert close_command_scope()
             return stage_retained_result(
                 str(context.output_staging_root),
@@ -194,3 +170,40 @@ class NativeRunner:
                 result.retained_artifacts,
                 fs=fs,
             )
+
+    @staticmethod
+    def _run_plan(
+        plan: CompiledPlan,
+        captured: CapturedAdmission,
+        delivery: DeliveryIdentity,
+        executor: Executor,
+    ) -> PlanExecution:
+        boundary = captured.record.boundary
+        artifacts = captured.artifacts
+        if artifacts is None:
+            return execute_passthrough(
+                plan, boundary, step_number=captured.record.step_number
+            )
+        roots = {
+            address for values in boundary.input_roles().values() for address in values
+        }
+        return execute_compiled_plan(
+            plan,
+            {
+                role: [artifacts[address] for address in values]
+                for role, values in boundary.input_roles().items()
+            },
+            executor,
+            invocation_id=delivery.attempt.assignment.assignment_id,
+            execute_adapter=lambda _operation, _path: LocalExecuteRouter(),
+            context_artifacts={
+                address: artifact
+                for address, artifact in artifacts.items()
+                if address not in roots
+            },
+            frozen_context=boundary.frozen_context,
+            input_attribution=boundary.input_attribution,
+            expected_input_context_digest=delivery.attempt.input_context_digest,
+            step_number=captured.record.step_number,
+            fs=LocalFileSystem(),
+        )

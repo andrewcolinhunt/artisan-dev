@@ -204,7 +204,7 @@ def test_curator_steps_show_their_reason_in_the_run_output(pipeline_env):
     with _pipeline(pipeline_env) as (pipeline, _):
         result = merge(pipeline, _generate(pipeline))
         assert _shown(pipeline, result) == "not reused: no matching earlier result"
-        assert "cache_reuse" not in result.metadata
+        assert _counts(result) == {"no_match": 1}
     with _pipeline(pipeline_env) as (pipeline, _):
         source = _generate(pipeline)
         assert _shown(pipeline, merge(pipeline, source)) == ""
