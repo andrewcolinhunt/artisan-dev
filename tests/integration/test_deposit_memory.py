@@ -19,6 +19,7 @@ import pytest
 from fixtures.memory import peak_rss_bytes
 from fixtures.retained_acceptance import open_committer
 from fixtures.retained_curators import admit_curator, stage_curator
+from fixtures.streamed_results import StreamedCase
 from pydantic import BaseModel, Field
 
 from artisan.operations.base import OperationDefinition
@@ -32,12 +33,14 @@ from artisan.schemas import (
     OutputSpec,
 )
 from artisan.schemas.enums import TablePath
+from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.execution.curator_admission import CuratorAdmissionReference
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
+from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.repair import repair_store
 from artisan.storage.io.retained_commit import RetainedCommitter
 
@@ -45,6 +48,32 @@ pytestmark = pytest.mark.integration
 _MIB = 1024 * 1024
 _RSS_LIMIT = 768 * _MIB
 _ROWS_PER_TYPE = 192
+
+
+def payload_emissions(
+    count: int, size: int, offset: int, step_number: int
+) -> Iterator[ArtifactEmission]:
+    """Generate one draft at a time from distinct synthetic seeds."""
+    for kind in ("csv", "metric"):
+        for seed in range(offset, offset + count):
+            value = base64.b64encode(random.Random(seed).randbytes(size * 3 // 4))
+            artifact = (
+                CSVArtifact.draft(
+                    b"value\n"
+                    + b"\n".join(
+                        value[start : start + 64 * 1024]
+                        for start in range(0, len(value), 64 * 1024)
+                    )
+                    + b"\n",
+                    f"csv-{seed}.csv",
+                    step_number,
+                )
+                if kind == "csv"
+                else MetricArtifact.draft(
+                    {"value": value.decode()}, f"metric-{seed}.json", step_number
+                )
+            )
+            yield ArtifactEmission(role=kind, artifact=artifact, sources={})
 
 
 class StreamPayloads(OperationDefinition):
@@ -77,34 +106,11 @@ class StreamPayloads(OperationDefinition):
         step_number: int,
         artifact_store: ArtifactStore,
     ) -> ArtifactStreamResult:
-        def emit() -> Iterator[ArtifactEmission]:
-            for kind in ("csv", "metric"):
-                for index in range(self.params.count):
-                    seed = self.params.offset + index
-                    value = base64.b64encode(
-                        random.Random(seed).randbytes(self.params.size * 3 // 4)
-                    )
-                    artifact = (
-                        CSVArtifact.draft(
-                            b"value\n"
-                            + b"\n".join(
-                                value[offset : offset + 64 * 1024]
-                                for offset in range(0, len(value), 64 * 1024)
-                            )
-                            + b"\n",
-                            f"csv-{seed}.csv",
-                            step_number,
-                        )
-                        if kind == "csv"
-                        else MetricArtifact.draft(
-                            {"value": value.decode()},
-                            f"metric-{seed}.json",
-                            step_number,
-                        )
-                    )
-                    yield ArtifactEmission(role=kind, artifact=artifact, sources={})
-
-        return ArtifactStreamResult(items=emit())
+        return ArtifactStreamResult(
+            items=payload_emissions(
+                self.params.count, self.params.size, self.params.offset, step_number
+            )
+        )
 
 
 def _committer(root: Path) -> RetainedCommitter:
@@ -229,6 +235,68 @@ def _measure(root: Path, phase: str) -> None:
     )
 
 
+def _deliver(root: Path, phase: str) -> None:
+    """Take one creator delivery through a phase, as a fresh process would."""
+    started = time.monotonic()
+    storage = StorageConfig()
+    committer = open_committer(
+        str(root / "delta"),
+        storage.filesystem(),
+        storage,
+        initialize=phase == "seal",
+    )
+    fixture = json.loads((root / "fixture.json").read_text())
+    receipt_file = root / "receipt.json"
+    if phase == "seal":
+        case = StreamedCase(StreamPayloads.outputs)
+        case.admit(committer)
+        receipt = case.seal(
+            f"{committer.delta_root}/staging",
+            payload_emissions(fixture["count"], fixture["bytes"], 0, 7),
+            fs=committer.fs,
+        )
+        receipt_file.write_text(receipt.model_dump_json())
+    receipt = SealedDelivery.model_validate_json(receipt_file.read_text())
+    if phase == "accept":
+
+        def interrupt(
+            boundary: str, _receipt: SealedDelivery, table_path: str | None
+        ) -> None:
+            if (boundary, table_path) == ("table", "artifacts/csvs"):
+                raise InterruptedError(boundary)
+
+        committer._checkpoint = interrupt
+        with pytest.raises(InterruptedError):
+            committer.accept(receipt)
+    elif phase == "repair":
+        report = repair_store(
+            delta_root=committer.delta_root,
+            staging_root=f"{committer.delta_root}/staging",
+            files_root=committer.files_root,
+            fs=committer.fs,
+            apply=True,
+        )
+        assert not report.blocking, report
+    elif phase == "retry":
+        assert committer.accept(receipt).receipt == receipt
+    elif phase == "read":
+        accepted = RetainedReader(committer).read(receipt)
+        expected = payload_emissions(fixture["count"], fixture["bytes"], 0, 7)
+        for role in ("csv", "metric"):
+            for item, emission in zip(accepted.output(role), expected, strict=False):
+                assert item.artifact.artifact_id == (
+                    emission.artifact.finalize().artifact_id
+                )
+    (root / f"{phase}.json").write_text(
+        json.dumps(
+            {
+                "peak_bytes": peak_rss_bytes(),
+                "elapsed_seconds": time.monotonic() - started,
+            }
+        )
+    )
+
+
 def _rss(pid):
     if sys.platform.startswith("linux"):
         try:
@@ -326,9 +394,47 @@ def test_small_fixture_uses_selected_publication_and_keeps_original_origin(
         _measure(root, phase)
 
 
+_DELIVERY_PHASES = ("seal", "accept", "repair", "retry", "read")
+
+
+def _delivery_fixture(root: Path, count: int, size: int) -> None:
+    root.mkdir(parents=True)
+    (root / "fixture.json").write_text(json.dumps({"count": count, "bytes": size}))
+
+
+@pytest.mark.large_deposit
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="RSS qualification uses Linux process accounting",
+)
+def test_delivery_larger_than_rss_ceiling_survives_crash_repair_retry_and_read(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    root = tmp_path / "store"
+    _delivery_fixture(root, _ROWS_PER_TYPE, 3 * _MIB)
+    for phase in _DELIVERY_PHASES:
+        measured = _run_phase(root, phase, monitor=True)
+        request.node.user_properties.append(
+            (f"delivery_{phase}_json", json.dumps(measured, sort_keys=True))
+        )
+    staged = sum(
+        path.stat().st_size for path in (root / "delta/staging").rglob("*.parquet")
+    )
+    assert staged > _RSS_LIMIT
+
+
+def test_small_delivery_survives_crash_repair_retry_and_read(tmp_path: Path) -> None:
+    root = tmp_path / "store"
+    _delivery_fixture(root, count=3, size=1024)
+    for phase in _DELIVERY_PHASES:
+        _deliver(root, phase)
+
+
 if __name__ == "__main__":
     command, directory = sys.argv[1:]
     if command == "fixtures":
         _fixtures(Path(directory))
+    elif command in _DELIVERY_PHASES:
+        _deliver(Path(directory), command)
     else:
         _measure(Path(directory), command)
