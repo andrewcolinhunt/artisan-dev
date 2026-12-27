@@ -83,6 +83,14 @@ class StoredArtifact(AcceptedArtifact):
         content = cast(Mapping[OccurrenceAddress, Artifact], self.__dict__["_content"])
         return content[self.__dict__["_address"]]
 
+    def __eq__(self, other: object) -> bool:
+        """Compare by source and content, whichever way the content is held."""
+        if not isinstance(other, AcceptedArtifact):
+            return NotImplemented
+        return self.reference == other.reference and self.artifact == other.artifact
+
+    __hash__ = AcceptedArtifact.__hash__
+
 
 class AcceptedContent(Mapping[OccurrenceAddress, Artifact]):
     """One result's artifacts, where an unregistered type fails only its own lookup."""

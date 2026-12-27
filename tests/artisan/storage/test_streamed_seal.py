@@ -34,7 +34,7 @@ from artisan.schemas import (
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.execution.retained_result import StagedResultManifest
-from artisan.storage.core.retained_reader import RetainedReader
+from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReader
 from artisan.storage.io.bounded_io import write_parquet_rows
 from artisan.storage.io.retained_seal import capture_retained_delivery
 from artisan.utils.hashing import (
@@ -384,6 +384,13 @@ def test_accepted_stream_reads_back_exports_in_emission_order(
         assert [
             item.artifact.to_row()["content"] for item in accepted.output(role)
         ] == expected
+        for item in accepted.output(role):
+            same = AcceptedArtifact(item.reference, item.artifact)
+            assert item == same
+            assert same == item
+        first, second, _ = accepted.output(role)
+        assert first != second
+        assert first != AcceptedArtifact(first.reference, second.artifact)
     for path in ("artifacts/csvs", TablePath.ARTIFACT_INDEX.value):
         rows = pl.read_delta(
             f"{committer.delta_root}/{path}",
