@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING
 
 import polars as pl
 
@@ -29,12 +30,16 @@ from artisan.schemas.provenance.projection import (
 )
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_provenance import RetainedProjections
-from artisan.storage.core.curator_view import CuratorView
+from artisan.storage.core.curator_view import CuratorView, capture_curator_view
+from artisan.storage.core.stored_content import read_stored_content
 from artisan.storage.core.table_schemas import get_schema
 from artisan.storage.io.bounded_evidence import DiskTable
 from artisan.storage.io.curator_plan import CuratorCommitPlan
 from artisan.storage.io.projection_reads import ProjectionReads
 from artisan.storage.io.retained_plan import RetainedCommitPlan
+
+if TYPE_CHECKING:
+    from artisan.storage.io.retained_commit import RetainedCommitter
 
 
 def visible_sources(
@@ -289,37 +294,108 @@ def _reference_closure(
         definition = ArtifactTypeDef.get(content.types[source])
         if source in captured or definition.reference_policy() is None:
             continue
-        captured_members, captured_parents = evidence.get(source, (set(), set()))
-        parents = tuple(
-            sorted(
-                set(
-                    direct.filter(pl.col("target_artifact_id") == source)[
-                        "source_artifact_id"
-                    ]
-                )
-                | captured_parents
-            )
+        members, parents = _resolve_references(
+            source, content.artifact, direct, candidates, evidence
         )
-        available = candidates | set(parents) | captured_members
-        addresses = {
-            item: OccurrenceAddress(
-                invocation_id="curator-policy", role="content", index=index
-            )
-            for index, item in enumerate(sorted(available))
-        }
-        inventory = {addresses[item]: content.artifact(item) for item in available}
-        references = definition.resolve_required_references(
-            content.artifact(source),
-            ReferenceContext(
-                inventory, direct_parents=tuple(addresses[item] for item in parents)
-            ),
-        )
-        members = tuple(sorted({item.artifact_id for item in references}))
         captured[source] = members, parents
         pending.extend(set(members) - selected)
         selected.update(members)
         candidates.update(members)
     return captured
+
+
+def _resolve_references(
+    source: str,
+    read_artifact: Callable[[str], Artifact],
+    direct: pl.DataFrame,
+    candidates: Collection[str],
+    evidence: Mapping[str, tuple[set[str], set[str]]],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return the referents and direct parents of one artifact by artifact ID."""
+    artifact = read_artifact(source)
+    captured_members, captured_parents = evidence.get(source, (set(), set()))
+    parents = tuple(
+        sorted(
+            set(
+                direct.filter(pl.col("target_artifact_id") == source)[
+                    "source_artifact_id"
+                ]
+            )
+            | captured_parents
+        )
+    )
+    available = {*candidates, *parents, *captured_members}
+    addresses = {
+        item: OccurrenceAddress(
+            invocation_id="curator-policy", role="content", index=index
+        )
+        for index, item in enumerate(sorted(available))
+    }
+    references = ArtifactTypeDef.get(
+        artifact.artifact_type
+    ).resolve_required_references(
+        artifact,
+        ReferenceContext(
+            {addresses[item]: read_artifact(item) for item in available},
+            direct_parents=tuple(addresses[item] for item in parents),
+        ),
+    )
+    return tuple(sorted({item.artifact_id for item in references})), parents
+
+
+class StoredRelations:
+    """Find by artifact ID what ordinary accepted results recorded about artifacts.
+
+    This serves an artifact that was selected by its ID alone. The ID does not say
+    which of its producers is meant, so all of them count, as they do for a curator.
+    """
+
+    def __init__(self, committer: RetainedCommitter) -> None:
+        self._committer = committer
+        self._artifacts: dict[str, Artifact] = {}
+        with committer._read_snapshot() as read:
+            view = CuratorView(
+                committer, capture_curator_view(committer, _read=read), _read=read
+            )
+            self._direct = view.artifact_edges(direct=True).collect()
+            self._evidence = _reference_evidence(
+                view.projections(), _curator_plans(view, explicit=frozenset())
+            )
+
+    def artifact(self, artifact_id: str) -> Artifact:
+        """Return the verified content of one stored artifact."""
+        if artifact_id not in self._artifacts:
+            with self._committer._read_snapshot() as read:
+                types = read.stored_types({artifact_id})
+                self._artifacts.update(read_stored_content(types, read))
+        return self._artifacts[artifact_id]
+
+    def associated(self, artifact_id: str, artifact_type: str) -> tuple[str, ...]:
+        """Return the artifacts of one type that were derived directly from this one."""
+        members = self._direct.filter(
+            (pl.col("source_artifact_id") == artifact_id)
+            & (pl.col("target_artifact_type") == artifact_type)
+        )["target_artifact_id"]
+        return tuple(sorted(set(members)))
+
+    def references(
+        self, artifact_id: str, supplied: Iterable[Artifact]
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Resolve the referents and direct parents that the artifact's type requires.
+
+        ``supplied`` holds the artifact and all others that were selected with it.
+
+        Raises:
+            ValueError: If a referent is missing or ambiguous.
+        """
+        given = {}
+        for item in supplied:
+            assert item.artifact_id is not None
+            given[item.artifact_id] = item
+        self._artifacts.update(given)
+        return _resolve_references(
+            artifact_id, self.artifact, self._direct, given.keys(), self._evidence
+        )
 
 
 def _admitted_projections(
@@ -387,7 +463,13 @@ def _admitted_curator_plans(
         for source in member.producers
         if isinstance(source, AcceptedCuratorOccurrence)
     }
-    excluded = set(view.diagnostic_curator_owners()) - explicit
+    return _curator_plans(view, explicit=explicit)
+
+
+def _curator_plans(
+    view: CuratorView, *, explicit: Collection[str]
+) -> tuple[CuratorCommitPlan, ...]:
+    excluded = set(view.diagnostic_curator_owners()).difference(explicit)
     plans = (
         view.committer._control_plan(row)
         for row in view.controls.filter(

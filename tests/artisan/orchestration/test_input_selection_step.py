@@ -331,6 +331,7 @@ def test_merge_reads_no_content(
     source = _source(pipeline, 1, 2)
     kept = pipeline.run(Filter, inputs={"passthrough": source}).output("passthrough")
     earlier = pipeline.run(Merge, inputs=[source]).output("merged")
+    ids = [item.artifact.artifact_id for item in _members(pipeline, source)]
     read_rows = DeltaSnapshot.iter_located
 
     def refuse_content(
@@ -347,9 +348,11 @@ def test_merge_reads_no_content(
     with monkeypatch.context() as patched:
         patched.setattr(DeltaSnapshot, "iter_located", refuse_content)
         patched.setattr(CSVArtifact, "from_row", refuse)
-        merged = pipeline.run(Merge, inputs=[source, kept, earlier])
+        merged = pipeline.run(
+            Merge, inputs={"a": source, "b": kept, "c": earlier, "d": ids}
+        )
         assert merged.status == StepStatus.SUCCEEDED, merged.error
-    assert sorted(_values(pipeline, merged.output("merged"))) == [1, 1, 1, 2, 2, 2]
+    assert sorted(_values(pipeline, merged.output("merged"))) == [1] * 4 + [2] * 4
 
 
 class _Secretive(_Select):

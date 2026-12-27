@@ -53,6 +53,10 @@ from artisan.storage.core.retained_reader import (
     AssociationQuery,
     RetainedReader,
 )
+from artisan.storage.io.curator_projection import StoredRelations
+
+_STORED = "stored"
+"""Invocation of the keys that select an artifact of the store by its ID."""
 
 
 @dataclass(frozen=True)
@@ -222,7 +226,7 @@ def _freeze_partition(
     inputs: Mapping[str, Sequence[InputSelection]],
     assignment: AssignmentIdentity,
     sources: _InputSources,
-    associations: Mapping[AssociationQuery, tuple[AcceptedProducer, ...]],
+    associations: Mapping[AssociationQuery, tuple[SelectionKey, ...]],
     recipe: ExecutionRecipe,
     constants: tuple[tuple[InputSelection, ...], ...],
 ) -> UnitInputs:
@@ -251,7 +255,7 @@ def _freeze_partition(
                         kind,
                         tuple(
                             dict.fromkeys(
-                                sources.canonical(member) for member in members
+                                sources.canonical_key(member) for member in members
                             )
                         ),
                     )
@@ -353,6 +357,7 @@ class _InputSources:
         self._canonical: dict[AcceptedProducer, AcceptedProducer] = {}
         self._curator_reader = CuratorReader(reader.committer)
         self._curators: dict[tuple[str, str], AcceptedCuratorResult] = {}
+        self._relations: StoredRelations | None = None
 
     def select(
         self,
@@ -463,7 +468,7 @@ class _InputSources:
 
     def associated(
         self, recipe: ExecutionRecipe, inputs: Mapping[str, Sequence[InputSelection]]
-    ) -> dict[AssociationQuery, tuple[AcceptedProducer, ...]]:
+    ) -> dict[AssociationQuery, tuple[SelectionKey, ...]]:
         specs = {spec.role: spec for spec in recipe.inputs}
         queries: dict[AssociationQuery, None] = {}
         for role, selections in inputs.items():
@@ -473,15 +478,62 @@ class _InputSources:
                         msg = "Associated input queries require accepted producer scope"
                         raise ValueError(msg)
                     queries[AssociationQuery(item.producer, kind)] = None
-        found = self.reader.associated_many(tuple(queries))
-        return {
-            query: tuple(item.reference for item in members)
-            for query, members in zip(queries, found, strict=True)
-        }
+        associated: dict[AssociationQuery, tuple[SelectionKey, ...]] = {}
+        for query in queries:
+            source = self.canonical(query.primary)
+            if self._selected_by_id(source):
+                artifact_id = self.artifact(source).artifact_id
+                assert artifact_id is not None
+                associated[query] = self._stored(
+                    self.relations.associated(artifact_id, query.artifact_type)
+                )
+        recorded = [query for query in queries if query not in associated]
+        found = self.reader.associated_many(recorded)
+        for query, members in zip(recorded, found, strict=True):
+            associated[query] = tuple(item.reference for item in members)
+        return associated
+
+    @property
+    def relations(self) -> StoredRelations:
+        """Read what the store recorded by artifact ID, once and only if needed."""
+        if self._relations is None:
+            self._relations = StoredRelations(self.reader.committer)
+        return self._relations
+
+    def _selected_by_id(self, key: SelectionKey) -> bool:
+        """Return whether only the store knows how a canonical selection is related."""
+        if isinstance(key, OccurrenceAddress):
+            return key.invocation_id == _STORED
+        return (
+            isinstance(key, AcceptedOccurrence) and self.result(key).inputs_by_reference
+        )
+
+    def _stored(self, artifact_ids: Sequence[str]) -> tuple[OccurrenceAddress, ...]:
+        """Select stored artifacts by ID, which names no producer."""
+        keys = []
+        for artifact_id in artifact_ids:
+            key = OccurrenceAddress(invocation_id=_STORED, role=artifact_id, index=0)
+            self._artifacts[key] = self.relations.artifact(artifact_id)
+            keys.append(key)
+        return tuple(keys)
 
     def references(
         self, key: SelectionKey
     ) -> tuple[tuple[SelectionKey, ...], tuple[SelectionKey, ...]]:
+        if self._selected_by_id(key):
+            supplied = (
+                self.result(key).artifacts.values()
+                if isinstance(key, AcceptedOccurrence)
+                else ()
+            )
+            artifact = self.artifact(key)
+            assert artifact.artifact_id is not None
+            referents, direct = self.relations.references(
+                artifact.artifact_id, (artifact, *supplied)
+            )
+            return self._stored(referents), self._stored(
+                [item for item in direct if item in referents]
+            )
         if isinstance(key, OccurrenceAddress):
             context = ReferenceContext(
                 {

@@ -83,7 +83,9 @@ User-facing changes are recorded here using
   output twice, so a later step processes it twice. `ZIP` pairs a merged stream by
   position when the order is right. A `Merge` step is recorded like a creator step with
   one unit: `cancel_unit`, `metadata["cache_reuse"]`, and replay work as for creators,
-  and it no longer reads the content of its inputs. See
+  and it no longer reads the content of its inputs. If a config refers to
+  an artifact that the store cannot identify, the creator that takes the config fails.
+  Before, `Merge` failed. See
   [merging branches](docs/how-to-guides/building-a-pipeline.md#merging-branches).
 - **Units that finish together are committed together.** A step with many small units
   finishes sooner and writes far fewer files: 100 one-artifact units make 69 Delta

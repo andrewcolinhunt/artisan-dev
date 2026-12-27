@@ -180,7 +180,10 @@ class CuratorReader:
             )
         registered = ArtifactTypeDef.get_all()
         content = read_stored_content(
-            [item.occurrence for item in plan.projection.occurrences],
+            {
+                item.occurrence.artifact_id: item.occurrence.artifact_type
+                for item in plan.projection.occurrences
+            },
             read,
             verified=plan.logical_commit_id,
         )

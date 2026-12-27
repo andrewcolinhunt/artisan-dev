@@ -121,13 +121,18 @@ class AcceptedRole:
 
 @dataclass(frozen=True)
 class AcceptedResult:
-    """Ordered public membership is distinct from retained semantic support."""
+    """Ordered public membership is distinct from retained semantic support.
+
+    With ``inputs_by_reference`` the result only names artifacts that others stored.
+    It did not record how those artifacts relate to others.
+    """
 
     receipt: SealedDelivery
     projection: BoundaryProjection
     artifacts: AcceptedContent
     outputs: tuple[AcceptedRole, ...]
     support: tuple[AcceptedArtifact, ...]
+    inputs_by_reference: bool = False
 
     def output(self, role: str) -> tuple[AcceptedArtifact, ...]:
         for group in self.outputs:
@@ -192,7 +197,10 @@ class RetainedReader:
         plan = snapshot.verified_plan(receipt)
         projection = snapshot.projection_metadata(receipt)
         content = self._content(plan, snapshot)
-        content |= self._referenced_content(plan, projection, content.keys(), snapshot)
+        referenced = self._referenced_content(
+            plan, projection, content.keys(), snapshot
+        )
+        content |= referenced
         registered = ArtifactTypeDef.get_all()
         loaded = {}
         unregistered = {}
@@ -223,6 +231,7 @@ class RetainedReader:
                 for group in projection.exports
             ),
             tuple(accepted[address] for address in projection.support),
+            inputs_by_reference=bool(referenced),
         )
 
     def _recorded_outputs(
@@ -253,11 +262,11 @@ class RetainedReader:
         from artisan.storage.core.stored_content import read_stored_content
 
         registered = ArtifactTypeDef.get_all()
-        absent = [
-            item
+        absent = {
+            item.artifact_id: item.artifact_type
             for item in projection.occurrences
             if item.artifact_type in registered and item.artifact_id not in stored_here
-        ]
+        }
         if not absent:
             return {}
         committer = self.committer

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 from typing import cast
 
 import polars as pl
@@ -11,7 +11,6 @@ from artisan.errors import StoreIntegrityError
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
-from artisan.schemas.provenance.projection import ProjectedOccurrence
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 from artisan.storage.io.curator_plan import CuratorCommitPlan
@@ -23,21 +22,22 @@ from artisan.utils.path import uri_join
 
 
 def read_stored_content(
-    items: Collection[ProjectedOccurrence],
+    types: Mapping[str, str],
     read: RetainedReadSnapshot,
     *,
     verified: str | None = None,
 ) -> dict[str, Artifact]:
     """Verify and hydrate the selected artifacts, without unrelated outputs.
 
-    Artifacts whose type is not registered are left out. The caller has already
-    verified the effects of the ``verified`` commit.
+    ``types`` gives the type of each selected artifact by ID. Artifacts whose type
+    is not registered are left out. The caller has already verified the effects of
+    the ``verified`` commit.
     """
     committer = read.committer
     view = CuratorView(
         committer, capture_curator_view(committer, _read=read), _read=read
     )
-    _verify_content_owners(items, view, read, verified)
+    _verify_content_owners(types, view, read, verified)
     store = ArtifactStore(
         committer.delta_root,
         fs=committer.fs,
@@ -47,35 +47,32 @@ def read_stored_content(
     )
     registered = ArtifactTypeDef.get_all()
     content: dict[str, Artifact] = {}
-    for kind in sorted({item.artifact_type for item in items} & registered.keys()):
-        ids = sorted({item.artifact_id for item in items if item.artifact_type == kind})
+    for kind in sorted(set(types.values()) & registered.keys()):
+        ids = sorted(key for key, value in types.items() if value == kind)
         content.update(store.get_artifacts_by_type(ids, kind))
     _verify_hydrated_carriers(content, view, read)
     return content
 
 
 def _verify_content_owners(
-    items: Collection[ProjectedOccurrence],
+    types: Mapping[str, str],
     view: CuratorView,
     read: RetainedReadSnapshot,
     verified: str | None,
 ) -> None:
     """Verify the commits that own the selected rows."""
     paths: dict[str, set[str]] = {
-        TablePath.ARTIFACT_INDEX.value: set(),
+        TablePath.ARTIFACT_INDEX.value: set(types),
         TablePath.ARTIFACT_LOCATIONS.value: set(),
     }
     registered = ArtifactTypeDef.get_all()
-    for item in items:
-        paths[TablePath.ARTIFACT_INDEX.value].add(item.artifact_id)
-        if item.artifact_type not in registered:
+    for artifact_id, kind in types.items():
+        if kind not in registered:
             continue
-        paths.setdefault(ArtifactTypeDef.get_table_path(item.artifact_type), set()).add(
-            item.artifact_id
-        )
-        model = cast(type[Artifact], ArtifactTypeDef.get_model(item.artifact_type))
+        paths.setdefault(ArtifactTypeDef.get_table_path(kind), set()).add(artifact_id)
+        model = cast(type[Artifact], ArtifactTypeDef.get_model(kind))
         if model.EXTERNALLY_BACKED:
-            paths[TablePath.ARTIFACT_LOCATIONS.value].add(item.artifact_id)
+            paths[TablePath.ARTIFACT_LOCATIONS.value].add(artifact_id)
     for path, ids in paths.items():
         columns = ["artifact_id", "logical_commit_id"]
         if path == TablePath.ARTIFACT_LOCATIONS.value:
