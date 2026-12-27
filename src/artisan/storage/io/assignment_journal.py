@@ -129,20 +129,33 @@ class AssignmentJournal:
             and not self._storage_options
         )
 
-    def _sync_or_snapshot_state(
-        self, assignment: AssignmentIdentity
-    ) -> tuple[_VerifiedJournalState | None, DeltaSnapshot, AssignmentState | None]:
-        """Read one unit with the table version that a decision on it appends to."""
+    def _sync_or_snapshot_states(
+        self, assignments: Sequence[AssignmentIdentity]
+    ) -> tuple[
+        _VerifiedJournalState | None,
+        DeltaSnapshot,
+        dict[AssignmentIdentity, AssignmentState | None],
+    ]:
+        """Read units with the table version that a decision on them appends to."""
         if self._is_local_watermark():
             journal_state, _, _, _ = self._sync_incremental_journal()
             if journal_state is not None:
                 return (
                     journal_state,
                     self._snapshot(version=journal_state.verified_version),
-                    _fold_assignment_state(journal_state, assignment),
+                    {
+                        assignment: _fold_assignment_state(journal_state, assignment)
+                        for assignment in assignments
+                    },
                 )
         snapshot = self._snapshot()
-        return None, snapshot, _read_state(snapshot, assignment)
+        return None, snapshot, _read_states(snapshot, assignments)
+
+    def _sync_or_snapshot_state(
+        self, assignment: AssignmentIdentity
+    ) -> tuple[_VerifiedJournalState | None, DeltaSnapshot, AssignmentState | None]:
+        journal_state, snapshot, states = self._sync_or_snapshot_states((assignment,))
+        return journal_state, snapshot, states[assignment]
 
     def initialize(self) -> None:
         """Create the private journal schema without activating legacy stores."""
@@ -228,24 +241,8 @@ class AssignmentJournal:
             AdmissionReference.model_validate(admission) for admission in admissions
         )
         with self._lock:
-            journal_state = (
-                self._sync_incremental_journal()[0]
-                if self._is_local_watermark()
-                else None
-            )
-            snapshot = self._snapshot(
-                version=None
-                if journal_state is None
-                else journal_state.verified_version
-            )
-            assignments = [admission.attempt.assignment for admission in admissions]
-            states = (
-                _read_states(snapshot, assignments)
-                if journal_state is None
-                else {
-                    assignment: _fold_assignment_state(journal_state, assignment)
-                    for assignment in assignments
-                }
+            _, snapshot, states = self._sync_or_snapshot_states(
+                [admission.attempt.assignment for admission in admissions]
             )
             events = []
             for admission in admissions:
@@ -301,33 +298,48 @@ class AssignmentJournal:
         boundary artifacts. Recovery instead requires the prior durable claim
         through ``require_winner``; discovering an orphan seal cannot create one.
         """
-        receipt = SealedDelivery.model_validate(receipt)
-        _validate_capture(receipt, captured)
-        attempt = receipt.delivery.attempt
+        outcome = self.claim_many({receipt: captured})[receipt]
+        if isinstance(outcome, StoreIntegrityError):
+            raise outcome
+        return outcome
+
+    def claim_many(
+        self, captures: Mapping[SealedDelivery, CapturedRetainedDelivery]
+    ) -> dict[SealedDelivery, WinningDelivery | StoreIntegrityError]:
+        """Claim the units of several captured deliveries in one durable write.
+
+        A delivery that may not win is returned with its error. It does not keep the
+        others from winning.
+        """
+        outcomes: dict[SealedDelivery, WinningDelivery | StoreIntegrityError] = {}
+        events = []
         with self._lock:
-            journal_state, snapshot, raw = self._sync_or_snapshot_state(
-                attempt.assignment
+            journal_state, snapshot, states = self._sync_or_snapshot_states(
+                [receipt.delivery.attempt.assignment for receipt in captures]
             )
-            state = _require_attempt(raw, attempt)
-            if journal_state is not None:
-                _require_delivery_unclaimed(journal_state, receipt)
-            else:
-                _require_unique_delivery(snapshot, receipt)
-            if state.winner is not None:
-                return _require_receipt(state.winner, receipt)
-            result = self._append(
-                snapshot,
-                state,
-                AssignmentDecision(
-                    sequence=state.sequence + 1,
-                    action="claim",
-                    attempt=attempt,
-                    admission_digest=state.admission_digest,
-                    winner=receipt,
-                ),
-            )
-            assert result.winner is not None
-            return result.winner
+            for receipt, captured in captures.items():
+                assignment = receipt.delivery.attempt.assignment
+                try:
+                    _validate_capture(receipt, captured)
+                    state = _require_attempt(
+                        states[assignment], receipt.delivery.attempt
+                    )
+                    if journal_state is not None:
+                        _require_delivery_unclaimed(journal_state, receipt)
+                    else:
+                        _require_unique_deliveries(snapshot, (receipt,))
+                    if state.winner is None:
+                        event = _claim_decision(state, receipt)
+                        state = _apply_decision(state, event)
+                        states[assignment] = state
+                        events.append(event)
+                    assert state.winner is not None
+                    outcomes[receipt] = _require_receipt(state.winner, receipt)
+                except StoreIntegrityError as error:
+                    outcomes[receipt] = error
+            if events:
+                self._write(snapshot, events)
+        return outcomes
 
     def require_winner(self, receipt: SealedDelivery) -> WinningDelivery:
         """Require exact prior authorization before commit, recovery or cache use."""
@@ -707,6 +719,18 @@ def _read_states(
             state = _apply_decision(state, event)
         states[assignment] = state
     return states
+
+
+def _claim_decision(
+    state: AssignmentState, receipt: SealedDelivery
+) -> AssignmentDecision:
+    return AssignmentDecision(
+        sequence=state.sequence + 1,
+        action="claim",
+        attempt=receipt.delivery.attempt,
+        admission_digest=state.admission_digest,
+        winner=receipt,
+    )
 
 
 def _apply_decision(

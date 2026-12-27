@@ -199,13 +199,13 @@ def test_claim_decided_before_another_process_cancelled_is_refused(
     paused = _journal(backend_fs)
     paused.admit(attempt, admission_digest="d" * 32)
     receipt = _stage(case, attempt, root, fs)
-    append = paused._append
+    write = paused._write
 
-    def append_after_cancellation(snapshot, state, event):
+    def write_after_cancellation(snapshot, events):
         _journal(backend_fs).cancel(attempt)
-        return append(snapshot, state, event)
+        write(snapshot, events)
 
-    monkeypatch.setattr(paused, "_append", append_after_cancellation)
+    monkeypatch.setattr(paused, "_write", write_after_cancellation)
     with (
         capture_retained_delivery(
             receipt, case.boundary, expected_recipe=case.recipe, fs=fs

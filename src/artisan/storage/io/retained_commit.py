@@ -7,8 +7,8 @@ import logging
 import os
 import posixpath
 import threading
-from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from types import MappingProxyType
@@ -46,6 +46,7 @@ from artisan.storage.core.table_schemas import (
     is_content_table_path,
 )
 from artisan.storage.io.admission import (
+    CapturedAdmission,
     ProducerVerifier,
     admission_directory,
     capture_admission,
@@ -80,7 +81,7 @@ from artisan.storage.io.input_registration_plan import (
     registration_directory,
 )
 from artisan.storage.io.logical_control import (
-    complete_control,
+    complete_controls,
     control_for,
     planned_control,
     validate_control_rows,
@@ -98,18 +99,25 @@ from artisan.storage.io.retained_plan import (
     retained_table_paths,
 )
 from artisan.storage.io.retained_read import RetainedControlProof, RetainedReadSnapshot
-from artisan.storage.io.retained_seal import capture_retained_delivery
+from artisan.storage.io.retained_seal import (
+    CapturedRetainedDelivery,
+    capture_retained_delivery,
+    sealed_table_bytes,
+)
 from artisan.storage.io.step_result_plan import (
     StepResultPlan,
     WholeStepReuse,
     step_result_directory,
     verify_step_decisions,
 )
-from artisan.storage.io.table_effect import apply_table_effect
+from artisan.storage.io.table_effect import apply_group_effect
 from artisan.storage.io.terminal_plan import read_terminal_plan
 from artisan.storage.io.writer_lock import StoreWriter
 from artisan.utils.hashing import compute_content_digest, compute_stream_digest
 from artisan.utils.path import uri_join
+
+GROUP_UNITS = 16
+GROUP_BYTES = 64 * 1024 * 1024
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +182,37 @@ class _VerifiedStepsState:
     active_paths: set[str]
     rows_by_step_id: dict[str, list[pl.DataFrame]]
     rows_by_owner: dict[str, list[pl.DataFrame]]
+
+
+@dataclass(frozen=True)
+class _CheckedDelivery:
+    """One delivery that matches its admission and may be recorded as a winner."""
+
+    admission: CapturedAdmission
+    captured: CapturedRetainedDelivery
+
+
+def acceptance_groups(
+    receipts: Iterable[SealedDelivery], fs: AbstractFileSystem
+) -> Iterator[tuple[SealedDelivery, ...]]:
+    """Split deliveries of one step, in unit order, into groups to commit together.
+
+    The store stays locked while a group commits. ``GROUP_UNITS`` and
+    ``GROUP_BYTES`` of sealed table data bound that time. A larger unit is alone.
+    """
+    group: list[SealedDelivery] = []
+    group_bytes = 0
+    for receipt in sorted(
+        receipts, key=lambda item: item.delivery.attempt.assignment.unit_index
+    ):
+        size = sealed_table_bytes(receipt, fs)
+        if group and (len(group) == GROUP_UNITS or group_bytes + size > GROUP_BYTES):
+            yield tuple(group)
+            group, group_bytes = [], 0
+        group.append(receipt)
+        group_bytes += size
+    if group:
+        yield tuple(group)
 
 
 def _require_producer_content(
@@ -295,13 +334,67 @@ class RetainedCommitter:
         Filesystem errors during post-completion staging cleanup are logged and can
         be retried with the same receipt.
         """
-        with self._lock:
-            return self._accept(receipt, preserve_staging=preserve_staging)
+        (outcome,) = self.accept_group((receipt,), preserve_staging=preserve_staging)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
 
-    def _accept(
-        self, receipt: SealedDelivery, *, preserve_staging: bool
-    ) -> RetainedCommitPlan:
-        receipt = SealedDelivery.model_validate(receipt)
+    def accept_group(
+        self,
+        receipts: Sequence[SealedDelivery],
+        *,
+        preserve_staging: bool = False,
+        check_cancelled: Callable[[], None] | None = None,
+    ) -> tuple[RetainedCommitPlan | Exception, ...]:
+        """Commit deliveries of one step together, each with its own winner and plan.
+
+        A delivery that fails its checks is left out before any winner is recorded,
+        and the others commit. After an interruption, ``recover`` finishes each
+        winner separately and in any order.
+
+        Args:
+            receipts: Deliveries of distinct units of one step.
+            preserve_staging: Whether to keep the sealed files after completion.
+            check_cancelled: Called before each delivery is checked and before the
+                winners are recorded. It raises to accept none of them, so that a
+                cancellation does not have to wait for the whole group.
+
+        Returns:
+            The plan or the reason for refusal of each delivery, in the given order.
+        """
+        outcomes: dict[SealedDelivery, RetainedCommitPlan | Exception] = {}
+        with self._lock:
+            with ExitStack() as captures:
+                read = captures.enter_context(self._read_snapshot())
+                checked: dict[SealedDelivery, _CheckedDelivery] = {}
+                for receipt in receipts:
+                    if check_cancelled is not None:
+                        check_cancelled()
+                    try:
+                        found = self._check_delivery(receipt, read, captures)
+                    except Exception as error:
+                        outcomes[receipt] = error
+                        continue
+                    if isinstance(found, _CheckedDelivery):
+                        checked[receipt] = found
+                    else:
+                        outcomes[receipt] = found
+                if check_cancelled is not None:
+                    check_cancelled()
+                outcomes.update(self._commit_checked(checked))
+            if not preserve_staging:
+                for outcome in outcomes.values():
+                    if isinstance(outcome, RetainedCommitPlan):
+                        self._cleanup(outcome)
+        return tuple(outcomes[receipt] for receipt in receipts)
+
+    def _check_delivery(
+        self,
+        receipt: SealedDelivery,
+        read: RetainedReadSnapshot,
+        captures: ExitStack,
+    ) -> _CheckedDelivery | RetainedCommitPlan:
+        """Check one delivery against its admission, or return its completed plan."""
         assignment = receipt.delivery.attempt.assignment
         state = self.journal.state(assignment)
         if state is None or state.attempt != receipt.delivery.attempt:
@@ -317,55 +410,86 @@ class RetainedCommitter:
             control = control_for(plan, controls)
             if control is not None and control["state"] == "complete":
                 self._verify_complete(plan, controls)
-                if not preserve_staging:
-                    self._cleanup(plan)
                 return plan
-        with (
-            self._read_snapshot() as read,
+        admission = captures.enter_context(
             capture_admission(
                 reference,
                 delta_root=self.delta_root,
                 files_root=self.files_root,
                 fs=self.fs,
                 verify_producer=partial(self._verify_producer, _read=read),
-            ) as admission,
+            )
+        )
+        captured = captures.enter_context(
             capture_retained_delivery(
                 receipt,
                 admission.artifacts,
                 expected_recipe=admission.record.recipe,
                 fs=self.fs,
-            ) as captured,
-        ):
-            winner = self.journal.claim(receipt, captured)
-            self._checkpoint("claimed", receipt, None)
-            plan = prepare_retained_plan(
-                captured,
-                admission,
-                winner,
-                delta_root=self.delta_root,
-                files_root=self.files_root,
-                fs=self.fs,
             )
-            self._require_plan_owner(plan, receipt, reference)
-            self._checkpoint("plan", receipt, None)
-            for carrier in captured.manifest.carriers:
-                managed = ManagedCarrier(
-                    digest=carrier.digest, size_bytes=carrier.size_bytes
+        )
+        return _CheckedDelivery(admission, captured)
+
+    def _commit_checked(
+        self, checked: Mapping[SealedDelivery, _CheckedDelivery]
+    ) -> dict[SealedDelivery, RetainedCommitPlan | Exception]:
+        if not checked:
+            return {}
+        winners = self.journal.claim_many(
+            {receipt: unit.captured for receipt, unit in checked.items()}
+        )
+        outcomes: dict[SealedDelivery, RetainedCommitPlan | Exception] = {
+            receipt: winner
+            for receipt, winner in winners.items()
+            if isinstance(winner, Exception)
+        }
+        claimed = [receipt for receipt in checked if receipt not in outcomes]
+        for receipt in claimed:
+            self._checkpoint("claimed", receipt, None)
+        plans = []
+        with ExitStack() as evidence:
+            tables = []
+            for receipt in claimed:
+                plan = self._publish_plan(
+                    checked[receipt], cast(WinningDelivery, winners[receipt])
                 )
-                publish_immutable_file(
-                    self.fs,
-                    uri_join(self.files_root, managed.relative_path),
-                    captured.carriers[carrier.filename],
-                    source_fs=LocalFileSystem(),
+                captured = evidence.enter_context(
+                    capture_retained_plan(plan, delta_root=self.delta_root, fs=self.fs)
                 )
-                self._checkpoint("carrier", receipt, carrier.filename)
-            self._verify_carriers(plan)
-            with capture_retained_plan(
-                plan, delta_root=self.delta_root, fs=self.fs
-            ) as evidence:
-                self._apply(plan, evidence.tables)
-        if not preserve_staging:
-            self._cleanup(plan)
+                plans.append(plan)
+                tables.append(captured.tables)
+            if plans:
+                self._apply(plans, tables)
+        outcomes.update(zip(claimed, plans, strict=True))
+        return outcomes
+
+    def _publish_plan(
+        self, unit: _CheckedDelivery, winner: WinningDelivery
+    ) -> RetainedCommitPlan:
+        """Publish one winner's plan and the external files that it names."""
+        receipt = unit.captured.receipt
+        plan = prepare_retained_plan(
+            unit.captured,
+            unit.admission,
+            winner,
+            delta_root=self.delta_root,
+            files_root=self.files_root,
+            fs=self.fs,
+        )
+        self._require_plan_owner(plan, receipt, unit.admission.reference)
+        self._checkpoint("plan", receipt, None)
+        for carrier in unit.captured.manifest.carriers:
+            managed = ManagedCarrier(
+                digest=carrier.digest, size_bytes=carrier.size_bytes
+            )
+            publish_immutable_file(
+                self.fs,
+                uri_join(self.files_root, managed.relative_path),
+                unit.captured.carriers[carrier.filename],
+                source_fs=LocalFileSystem(),
+            )
+            self._checkpoint("carrier", receipt, carrier.filename)
+        self._verify_carriers(plan)
         return plan
 
     def recover(
@@ -465,47 +589,72 @@ class RetainedCommitter:
             msg = "Retained plan differs from the durable winner or admission"
             raise StoreIntegrityError(msg)
 
-    def _apply(self, plan: RetainedCommitPlan, tables: Mapping[str, DiskTable]) -> None:
-        self.journal._verify_incremental((), (plan.receipt,))
-        controls = self._controls()
-        control = control_for(plan, controls)
-        if control is not None and control["state"] != "planned":
-            msg = "Retained plan is not eligible for incomplete application"
-            raise StoreIntegrityError(msg)
-        if control is None:
-            append_table_files(
-                self._snapshot(TablePath.LOGICAL_COMMITS.value),
-                [planned_control(plan)],
-                step_number=plan.step_number,
-                statistics_columns=["logical_commit_id"],
-            )
-            controls = self._controls()
-            if control_for(plan, controls) is None:
-                msg = "Retained plan control was not durable"
-                raise StoreIntegrityError(msg)
-            self._checkpoint("planned", plan.receipt, None)
-        for table in plan.tables:
-            apply_table_effect(
-                plan,
-                table,
-                tables[table.table_path],
-                controls,
-                read_snapshot=self._snapshot,
-            )
-            self._checkpoint("table", plan.receipt, table.table_path)
+    def _apply(
+        self,
+        plans: Sequence[RetainedCommitPlan],
+        tables: Sequence[Mapping[str, DiskTable]],
+    ) -> None:
+        """Write the effects of claimed plans, then complete all in one update."""
+        self.journal._verify_incremental((), tuple(plan.receipt for plan in plans))
+        controls = self._record_planned(plans)
         for table_path in retained_table_paths():
-            if plan.table(table_path) is None:
-                verify_snapshot_effect(
-                    plan, table_path, self._snapshot(table_path), controls
-                )
-        self._verify_carriers(plan)
-        complete_control(
-            plan,
+            effects = [
+                (plan, table, rows[table_path])
+                for plan, rows in zip(plans, tables, strict=True)
+                if (table := plan.table(table_path)) is not None
+            ]
+            if effects:
+                apply_group_effect(effects, controls, read_snapshot=self._snapshot)
+            for plan, _, _ in effects:
+                self._checkpoint("table", plan.receipt, table_path)
+        for table_path in retained_table_paths():
+            absent = [plan for plan in plans if plan.table(table_path) is None]
+            if absent:
+                snapshot = self._snapshot(table_path)
+                for plan in absent:
+                    verify_snapshot_effect(plan, table_path, snapshot, controls)
+        for plan in plans:
+            self._verify_carriers(plan)
+        complete_controls(
+            plans,
             uri_join(self.delta_root, TablePath.LOGICAL_COMMITS.value),
             storage_options=self.storage_options,
         )
-        self._verify_complete(plan, self._controls())
-        self._checkpoint("complete", plan.receipt, None)
+        controls = self._controls()
+        for plan in plans:
+            self._verify_complete(plan, controls)
+        for plan in plans:
+            self._checkpoint("complete", plan.receipt, None)
+
+    def _record_planned(self, plans: Sequence[RetainedCommitPlan]) -> pl.DataFrame:
+        """Record the plans that no earlier application recorded; return the controls."""
+        controls = self._controls()
+        unrecorded = []
+        for plan in plans:
+            control = control_for(plan, controls)
+            if control is None:
+                unrecorded.append(plan)
+            elif control["state"] != "planned":
+                msg = "Retained plan is not eligible for incomplete application"
+                raise StoreIntegrityError(msg)
+        if not unrecorded:
+            return controls
+        # deltalake 1.4 cannot update a file's rows one after another, as recovery
+        # does, so each row gets its own file.
+        append_table_files(
+            self._snapshot(TablePath.LOGICAL_COMMITS.value),
+            [planned_control(plan) for plan in unrecorded],
+            step_number=unrecorded[0].step_number,
+            statistics_columns=["logical_commit_id"],
+            target_bytes=1,
+        )
+        controls = self._controls()
+        if any(control_for(plan, controls) is None for plan in unrecorded):
+            msg = "Retained plan control was not durable"
+            raise StoreIntegrityError(msg)
+        for plan in unrecorded:
+            self._checkpoint("planned", plan.receipt, None)
+        return controls
 
     def _controls(self, *, use_watermark: bool = True) -> pl.DataFrame:
         proof = (
