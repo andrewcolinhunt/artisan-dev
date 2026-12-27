@@ -17,6 +17,7 @@ from artisan.errors import StoreIntegrityError
 from artisan.operations.curator.merge import Merge
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
+from artisan.schemas.execution.cache_reuse import MissReason
 from artisan.schemas.execution.curator_admission import (
     CuratorAdmission,
     CuratorInputMember,
@@ -39,7 +40,6 @@ from artisan.storage.cache.curator_dependencies import (
 from artisan.storage.cache.curator_identity import curator_cache_key
 from artisan.storage.cache.curator_lookup import (
     CuratorCacheHit,
-    CuratorMiss,
     lookup_curator,
 )
 from artisan.storage.core.artifact_store import ArtifactStore
@@ -120,7 +120,7 @@ def test_query_free_dynamic_cache_reuses_exact_source_after_later_steps(
         software_digest="f" * 64,
     )
     assert isinstance(
-        lookup_curator(changed_ref, reader=CuratorReader(committer)), CuratorMiss
+        lookup_curator(changed_ref, reader=CuratorReader(committer)), MissReason
     )
 
 
@@ -280,13 +280,13 @@ def test_unqualified_admission_and_failed_source_never_hit(
         committer, operation, {}, step_run_id="b" * 32, **STAMPS
     )
     assert isinstance(
-        lookup_curator(current_ref, reader=CuratorReader(committer)), CuratorMiss
+        lookup_curator(current_ref, reader=CuratorReader(committer)), MissReason
     )
     _, unqualified, unqualified_ref = admit_curator(
         committer, operation, {}, step_run_id="c" * 32
     )
     assert isinstance(
-        lookup_curator(unqualified_ref, reader=CuratorReader(committer)), CuratorMiss
+        lookup_curator(unqualified_ref, reader=CuratorReader(committer)), MissReason
     )
     with (
         pytest.raises(ValueError, match="admitted code and software"),
@@ -534,7 +534,7 @@ def test_intrinsic_cacheability_is_bound_for_source_and_current_admission(
     assert current.cacheable is not source_cacheable
     assert curator_cache_key(source) != curator_cache_key(current)
     assert isinstance(
-        lookup_curator(current_ref, reader=CuratorReader(committer)), CuratorMiss
+        lookup_curator(current_ref, reader=CuratorReader(committer)), MissReason
     )
 
 
@@ -593,5 +593,5 @@ def test_software_cache_eligibility_does_not_replace_integrity_or_intrinsic_poli
         source_cacheable == current_cacheable
     )
     assert isinstance(
-        lookup_curator(current_ref, reader=CuratorReader(committer)), CuratorMiss
+        lookup_curator(current_ref, reader=CuratorReader(committer)), MissReason
     )

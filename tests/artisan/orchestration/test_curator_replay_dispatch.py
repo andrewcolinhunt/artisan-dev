@@ -47,12 +47,13 @@ from artisan.schemas import (
     OutputSpec,
     RunnerResources,
 )
+from artisan.schemas.execution.cache_reuse import MissReason
 from artisan.schemas.execution.replay import ReplaySnapshot
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
-from artisan.storage.cache.curator_lookup import CuratorMiss, lookup_curator
+from artisan.storage.cache.curator_lookup import lookup_curator
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.execution_source import (
@@ -331,7 +332,7 @@ def test_replay_freezes_explicit_inputs_but_uses_current_store_and_new_ownership
     )
     assert isinstance(
         lookup_curator(selected.plan.admission, reader=CuratorReader(case.committer)),
-        CuratorMiss,
+        MissReason,
     )
 
 

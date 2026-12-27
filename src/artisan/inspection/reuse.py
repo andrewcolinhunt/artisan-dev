@@ -73,10 +73,10 @@ def explain_reuse_payload(
 
 def _started(rows: Any) -> dict[str, Any]:
     from artisan.orchestration.engine.retained_run_status import (
-        _started_at_by_attempt,
+        started_at_by_attempt,
     )
 
-    return _started_at_by_attempt(rows)
+    return started_at_by_attempt(rows)
 
 
 def _comparison(
@@ -135,7 +135,7 @@ def _attempt(read: RetainedReadSnapshot, state: StepState) -> _Attempt:
     )
     from artisan.storage.cache.retained_identity import input_artifact_ids
     from artisan.storage.io.admission import read_admission_record
-    from artisan.visualization.history import _called_params, _creator_settings
+    from artisan.visualization.history import called_params, creator_settings
 
     committer = read.committer
     admission = read_step_admission_for(committer, state)
@@ -146,11 +146,11 @@ def _attempt(read: RetainedReadSnapshot, state: StepState) -> _Attempt:
         )
         for role, artifact_ids in input_artifact_ids(record.boundary).items():
             inputs.setdefault(role, []).append(artifact_ids)
-    called = json.loads(_called_params(admission.recipe) or "[]")
+    called = json.loads(called_params(admission.recipe) or "[]")
     settings = {
         "params": json.loads(state.params_json),
         "called_params": {call["path"]: call["params"] for call in called},
-        "other_settings": json.loads(_creator_settings(admission.recipe)),
+        "other_settings": json.loads(creator_settings(admission.recipe)),
     }
     return _Attempt(admission.software_digest, settings, inputs)
 

@@ -278,16 +278,19 @@ units.
 | `software_not_qualified` | The runner does not record its software |
 | `inputs_recomputed` | An earlier result has the same content, settings and software, but its inputs came from another execution; `recomputed_inputs` names the roles |
 | `no_match` | None of the above |
-| `not_started` | The step stopped before it could record the reuse of an earlier result |
+| `stopped_before_reuse` | A reusable result was found, but the step stopped before recording the reuse |
 
-A step that stopped before looking for earlier results has no counts. Curator
+A step reused as a whole has no counts, because its `cache_hit` disposition
+says that everything was reused. A step that stopped before looking for earlier
+results has no counts either. Curator
 steps show their reason only in the run output, where `store reads changed`
-means that what the curator read from the store differs from last time. At the
+means that what the curator read from the store differs from last time. They
+do not report recomputed inputs. At the
 end of a run, one line says how many steps cannot be reused later because their
 runner does not record its software.
 
 For `no_match` units, `explain_reuse` compares the step with the most recent
-earlier attempt of the same operation:
+earlier attempt of the same operation, preferring one with the same step name:
 
 ```bash
 echo '{"pipeline_run_id": "RUN_ID", "step_name": "STEP_NAME"}' |

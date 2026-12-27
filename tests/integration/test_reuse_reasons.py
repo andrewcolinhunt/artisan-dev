@@ -65,7 +65,7 @@ def test_counts_cover_reused_missed_and_whole_step_reuse(pipeline_env):
     with _pipeline(pipeline_env) as (pipeline, _):
         source = _generate(pipeline)
         mixed = _transform(pipeline, source)
-        assert _counts(source) == {"reused": 1}
+        assert "cache_reuse" not in source.metadata
         assert _counts(mixed) == {"reused": 2, "no_match": 1}
         assert _shown(pipeline, mixed) == "not reused: no matching earlier result"
         status = inspect_evidence(
@@ -77,7 +77,7 @@ def test_counts_cover_reused_missed_and_whole_step_reuse(pipeline_env):
     with _pipeline(pipeline_env, policy=CachePolicy.STEP_COMPLETED) as (pipeline, _):
         whole = _transform(pipeline, _generate(pipeline))
         assert whole.status == StepStatus.PARTIAL
-        assert _counts(whole) == {"reused": 3}
+        assert "cache_reuse" not in whole.metadata
 
 
 def test_recomputed_inputs_name_their_role(pipeline_env):
@@ -163,7 +163,7 @@ def test_counts_add_up_when_recording_reuse_fails(pipeline_env, monkeypatch):
         )
         result = _transform(pipeline, source, failure_policy="continue")
         counts = _counts(result)
-        assert counts == {"reused": 1, "not_started": 1, "no_match": 1}
+        assert counts == {"reused": 1, "stopped_before_reuse": 1, "no_match": 1}
 
 
 @pytest.mark.parametrize(
@@ -215,7 +215,7 @@ def test_curator_steps_show_their_reason_in_the_run_output(pipeline_env):
         )
         result = merge(pipeline, source)
         assert result.status == StepStatus.SUCCEEDED, result.error
-        assert _shown(pipeline, result).startswith("not reused: inputs recomputed (")
+        assert _shown(pipeline, result) == "not reused: no matching earlier result"
 
 
 def test_changed_store_reads_are_the_curator_reason(pipeline_env):

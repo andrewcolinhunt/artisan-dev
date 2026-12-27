@@ -118,11 +118,11 @@ def build_retained_step_statuses(
     if not states:
         return []
     now_utc = datetime.now(UTC)
-    started_at_by_attempt = _started_at_by_attempt(lifecycle)
+    started = started_at_by_attempt(lifecycle)
     resolutions = read_all_ownership_resolutions(committer.delta_root, committer.fs)
     summaries: list[RunStepStatus] = []
     for state in states:
-        started_at = started_at_by_attempt.get(state.step_run_id) or state.timestamp
+        started_at = started.get(state.step_run_id) or state.timestamp
         ownership_resolved = is_valid_ownership_resolution(
             resolutions.get(state.step_run_id), state
         )
@@ -248,7 +248,7 @@ def _terminal_unit_counts(
     return None, None, None, None, None
 
 
-def _started_at_by_attempt(lifecycle: pl.DataFrame) -> dict[str, datetime]:
+def started_at_by_attempt(lifecycle: pl.DataFrame) -> dict[str, datetime]:
     """Return earliest RUNNING timestamp per attempt, falling back to PENDING."""
     if lifecycle.is_empty():
         return {}

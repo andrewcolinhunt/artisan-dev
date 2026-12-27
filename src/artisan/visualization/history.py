@@ -214,14 +214,14 @@ def _step_rows(
             delta_root=read.committer.delta_root,
             fs=read.committer.fs,
         )
-        called_params = None
-        other_settings = _curator_settings(admission)
+        called = None
+        settings = _curator_settings(admission)
         outputs = _curator_outputs(read, source, admission)
     else:
         plan = read.completed_control_plan(f"step_result:{state.step_run_id}")
         assert isinstance(plan, StepResultPlan)
-        called_params = _called_params(plan.admission.recipe)
-        other_settings = _creator_settings(plan.admission.recipe)
+        called = called_params(plan.admission.recipe)
+        settings = creator_settings(plan.admission.recipe)
         outputs = _creator_outputs(read, source)
     step = {
         "pipeline_run_id": state.pipeline_run_id,
@@ -231,8 +231,8 @@ def _step_rows(
         "step_run_id": state.step_run_id,
         "operation": state.operation_class,
         "params": state.params_json,
-        "called_params": called_params,
-        "other_settings": other_settings,
+        "called_params": called,
+        "other_settings": settings,
         "finished_at": state.timestamp,
     }
     rows: dict[tuple[str, str], dict[str, Any]] = {}
@@ -288,7 +288,7 @@ def _creator_outputs(
         yield _Output(role, item, executed_by, item.address not in passed_through)
 
 
-def _creator_settings(recipe: ExecutionRecipe) -> str:
+def creator_settings(recipe: ExecutionRecipe) -> str:
     """Serialize everything the recipe's cache identity covers but parameters.
 
     ``params`` and ``called_params`` hold the parameters left out here.
@@ -326,7 +326,7 @@ def _settings_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
-def _called_params(recipe: ExecutionRecipe) -> str | None:
+def called_params(recipe: ExecutionRecipe) -> str | None:
     calls = list(_inner_calls(recipe, ()))
     return _settings_json(calls) if calls else None
 

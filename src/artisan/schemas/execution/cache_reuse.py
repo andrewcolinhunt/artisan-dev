@@ -19,8 +19,8 @@ class MissReason(StrEnum):
     INPUTS_RECOMPUTED = "inputs_recomputed"
     STORE_READS_CHANGED = "store_reads_changed"
     NO_MATCH = "no_match"
-    # The step stopped before it could reuse or run the unit.
-    NOT_STARTED = "not_started"
+    # A reusable result was found; the step stopped before recording the reuse.
+    STOPPED_BEFORE_REUSE = "stopped_before_reuse"
 
 
 _REASON_TEXT = {
@@ -48,7 +48,7 @@ class CacheReuse(BaseModel):
     inputs_recomputed: int = 0
     store_reads_changed: int = 0
     no_match: int = 0
-    not_started: int = 0
+    stopped_before_reuse: int = 0
     recomputed_inputs: tuple[str, ...] = ()
 
     def add(
@@ -60,7 +60,7 @@ class CacheReuse(BaseModel):
 
     def record_reuse(self) -> None:
         """Count a reusable unit as reused once the reuse is on record."""
-        self.not_started -= 1
+        self.stopped_before_reuse -= 1
         self.reused += 1
 
     def describe(self) -> str:

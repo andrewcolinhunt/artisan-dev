@@ -502,7 +502,7 @@ class CreatorStep:
                 )
             elif admission.attempt not in hit_attempts:
                 reuse.add(MissReason.NO_MATCH)
-        self._count_reuse(reuse, MissReason.NOT_STARTED, len(lookup.hits))
+        self._count_reuse(reuse, MissReason.STOPPED_BEFORE_REUSE, len(lookup.hits))
 
     def _reuse_metadata(self) -> dict[str, object] | None:
         if self._reuse is None:

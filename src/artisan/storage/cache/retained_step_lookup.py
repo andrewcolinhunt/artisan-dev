@@ -12,7 +12,7 @@ import polars as pl
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import CachePolicy
 from artisan.schemas.execution.admission import AdmissionReference
-from artisan.schemas.execution.cache_reuse import CACHE_REUSE_KEY, CacheReuse
+from artisan.schemas.execution.cache_reuse import CACHE_REUSE_KEY
 from artisan.schemas.execution.step_admission import StepAdmission
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
@@ -138,14 +138,12 @@ def verify_step_reuse_source(
     ):
         msg = "Whole-step reuse changed its complete ordered scientific inputs"
         raise StoreIntegrityError(msg)
-    expected = reused_step_result(
+    if plan.result != reused_step_result(
         source,
         plan.admission,
         step_name=plan.result.step_name,
         duration_seconds=plan.result.duration_seconds,
-    )
-    # The reuse counts are no historical fact, and earlier releases recorded none.
-    if _without_reuse_counts(plan.result) != _without_reuse_counts(expected):
+    ):
         msg = "Whole-step reuse changed historical counts, outputs, error or metadata"
         raise StoreIntegrityError(msg)
     return source
@@ -165,9 +163,6 @@ def reused_step_result(
         if key not in {"timings", "assignment_admission_digest", CACHE_REUSE_KEY}
     }
     metadata["assignment_admission_digest"] = admission.digest
-    metadata[CACHE_REUSE_KEY] = CacheReuse(
-        reused=len(admission.assignments)
-    ).model_dump(mode="json", exclude={"store_reads_changed"})
     return StepResult.model_validate(
         {
             **source.result.model_dump(),
@@ -183,11 +178,6 @@ def reused_step_result(
             "metadata": metadata,
         }
     )
-
-
-def _without_reuse_counts(result: StepResult) -> StepResult:
-    metadata = {k: v for k, v in result.metadata.items() if k != CACHE_REUSE_KEY}
-    return result.model_copy(update={"metadata": metadata})
 
 
 def metadata_step_keys(

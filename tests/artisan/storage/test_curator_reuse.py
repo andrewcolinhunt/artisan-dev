@@ -37,6 +37,7 @@ from artisan.schemas import (
 )
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import AssignmentAttempt
+from artisan.schemas.execution.cache_reuse import MissReason
 from artisan.schemas.execution.replay import ReplaySnapshot
 from artisan.schemas.execution.worker_config import WorkerConfig
 from artisan.schemas.orchestration.step_lifecycle import (
@@ -50,7 +51,6 @@ from artisan.storage.cache.curator_dependencies import CuratorReadRecorder
 from artisan.storage.cache.curator_identity import curator_cache_key
 from artisan.storage.cache.curator_lookup import (
     CuratorCacheHit,
-    CuratorMiss,
     lookup_curator,
 )
 from artisan.storage.cache.retained_identity import retained_cache_key
@@ -352,7 +352,7 @@ def test_reuse_rejects_forced_ineligible_current_admission(
     admission = current.model_copy(update=updates)
     reference = coordinator.admit(admission)
     assert isinstance(
-        lookup_curator(reference, reader=CuratorReader(committer)), CuratorMiss
+        lookup_curator(reference, reader=CuratorReader(committer)), MissReason
     )
     forced = replace(
         hit, admission=reference, cache_key=curator_cache_key(admission) or "0" * 32

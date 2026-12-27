@@ -33,7 +33,7 @@ from artisan.orchestration.runners.curator import (
     CuratorRunner,
 )
 from artisan.schemas.enums import GroupByStrategy
-from artisan.schemas.execution.cache_reuse import CacheReuse
+from artisan.schemas.execution.cache_reuse import CacheReuse, MissReason
 from artisan.schemas.execution.curator_admission import (
     CuratorAdmission,
     CuratorAdmissionReference,
@@ -56,7 +56,6 @@ from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.cache.curator_lookup import (
     CuratorCacheHit,
-    CuratorMiss,
     lookup_curator,
 )
 from artisan.storage.cache.retained_identity import ineligible_reason
@@ -142,14 +141,13 @@ class CuratorStep:
             unrecorded = not admission.software_cacheable and admission.cacheable
             if self.progress and unrecorded:
                 self.progress.unrecorded_runner = self.runner.name
-            miss = None if reason is None else CuratorMiss(reason)
-            if miss is None:
+            if reason is None:
                 found = lookup_curator(self._reference, reader=self.reader)
                 self.check_cancelled()
                 if isinstance(found, CuratorCacheHit):
                     return self.results.reuse(found)
-                miss = found
-            self._report_miss(miss)
+                reason = found
+            self._report_miss(reason)
             if self.progress:
                 self.progress.activity = "running"
             handle = self._launch_curator(operation, self._reference, software)
@@ -229,11 +227,11 @@ class CuratorStep:
         self._user_cancelled = False
         self._closure_unknown = False
 
-    def _report_miss(self, miss: CuratorMiss) -> None:
+    def _report_miss(self, reason: MissReason) -> None:
         """Show the reason in the run output; curator results do not store it."""
         if self.progress:
             reuse = CacheReuse()
-            reuse.add(miss.reason, roles=miss.recomputed_inputs)
+            reuse.add(reason)
             self.progress.reuse = reuse
 
     def _launch_curator(

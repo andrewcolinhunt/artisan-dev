@@ -658,6 +658,90 @@ def test_cancelling_a_unit_whose_crashed_worker_is_closing_keeps_it_from_running
     assert fenced.winner is None
 
 
+def _seed_and_rerun(
+    root: Path,
+    pool: ThreadPoolExecutor,
+    *,
+    seeded: int,
+    units: int,
+    batch: BatchStrategy | None = None,
+) -> CreatorStep:
+    """Return a second step whose first ``seeded`` units have earlier results."""
+    first = _execution(
+        root,
+        PredictMeasure,
+        {"structure": [structure(index) for index in range(seeded)]},
+        # Parallel in-process workers would share one command environment.
+        batch=BatchStrategy(max_workers=1),
+    )
+    assert isinstance(first.runner, NativeRunner)
+    seed = RunSteps().submit(first, pool).result(timeout=60)
+    assert seed.status == StepStatus.SUCCEEDED, seed.error
+    return _execution(
+        root,
+        PredictMeasure,
+        {"structure": [structure(index) for index in range(units)]},
+        step_number=1,
+        runner=first.runner,
+        batch=batch,
+    )
+
+
+def test_reuse_counts_add_up_when_cancelled_between_reuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with ThreadPoolExecutor() as pool:
+        execution = _seed_and_rerun(
+            tmp_path, pool, seeded=3, units=4, batch=BatchStrategy(max_workers=1)
+        )
+        journal = execution.tracker.committer.journal
+        reuse = journal.reuse
+
+        def reuse_then_cancel(*args: Any, **kwargs: Any) -> Any:
+            recorded = reuse(*args, **kwargs)
+            monkeypatch.setattr(journal, "reuse", reuse)
+            pool.submit(execution.cancel)
+            assert execution._stop.wait(10)
+            return recorded
+
+        monkeypatch.setattr(journal, "reuse", reuse_then_cancel)
+        final = RunSteps().submit(execution, pool).result(timeout=60)
+    assert final.status == StepStatus.CANCELLED, final.error
+    counts = final.metadata["cache_reuse"]
+    assert (counts["reused"], counts["stopped_before_reuse"]) == (1, 2)
+    assert counts["no_match"] == 1
+
+
+def test_reuse_counts_add_up_when_a_crashed_worker_requeues_units(
+    tmp_path: Path,
+) -> None:
+    with ThreadPoolExecutor() as pool:
+        execution = _seed_and_rerun(
+            tmp_path,
+            pool,
+            seeded=2,
+            units=5,
+            batch=BatchStrategy(units_per_worker=3, max_workers=1),
+        )
+        assert isinstance(execution.runner, NativeRunner)
+        runner = _CrashingRunner(execution.runner)
+        execution.runner = runner
+        future = RunSteps().submit(execution, pool)
+        deadline = time.monotonic() + 15
+        while len(execution.handles) != 3:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        runner.owner.state = OwnershipState.CLOSED
+        final = future.result(timeout=30)
+    assert [len(pack) for pack in runner.packs] == [3, 2]
+    assert (final.total_count, final.succeeded_count) == (5, 4), final.error
+    counts = final.metadata["cache_reuse"]
+    assert (counts["reused"], counts["no_match"]) == (2, 3)
+    assert (
+        sum(value for key, value in counts.items() if key != "recomputed_inputs") == 5
+    )
+
+
 def test_step_cancel_closes_shared_worker_after_all_unit_results(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

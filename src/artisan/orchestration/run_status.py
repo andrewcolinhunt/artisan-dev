@@ -60,7 +60,9 @@ class RunStepStatus(BaseModel):
         active_progress: Bounded diagnostic heartbeats for active units (max 5).
         active_progress_omitted: Count of active-unit heartbeats omitted by cap.
         cache_reuse: Units reused, and units run for each reason. Null while a
-            step runs, for curator steps and when no lookup was reached.
+            step runs, for curator steps, for a whole-step reuse (disposition
+            ``cache_hit`` says everything was reused) and when no lookup was
+            reached.
     """
 
     step_number: int
