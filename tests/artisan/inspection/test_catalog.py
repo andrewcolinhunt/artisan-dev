@@ -22,6 +22,8 @@ _NAMES = {
     "list_operations",
     "describe_operation",
     "list_runs",
+    "query_history",
+    "project_lineage",
     "get_run_status",
     "diagnose_run",
     "query_artifacts",
@@ -41,7 +43,7 @@ _NAMES = {
 def test_fixed_catalogue_context_and_separate_local_export():
     result = list_inspections()
     assert {item.name for item in result.inspections} == _NAMES
-    assert len(result.inspections) == 17
+    assert len(result.inspections) == 19
     assert result.projection_version == "1"
     assert all(item.read_only for item in result.inspections)
     assert {item.name for item in result.inspections if not item.requires_store} == {

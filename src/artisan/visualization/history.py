@@ -106,7 +106,11 @@ def read_history(
     )
     with committer._read_snapshot() as read:
         _, attempts = read_step_history(read)
-        names = _run_names(attempts)
+        names = {
+            state.pipeline_run_id: state.run_name
+            for state in attempts
+            if state.run_name is not None
+        }
         steps = [
             state
             for state in _current_steps(attempts)
@@ -126,14 +130,6 @@ def read_history(
     if artifact_ids is not None:
         frame = frame.filter(pl.col("artifact_id").is_in(artifact_ids))
     return frame.sort("pipeline_run_id", "step_number", "role", "artifact_id")
-
-
-def _run_names(attempts: list[StepState]) -> dict[str, str]:
-    return {
-        state.pipeline_run_id: name
-        for state in attempts
-        if (name := json.loads(state.compute_options_json).get("pipeline_name"))
-    }
 
 
 def _current_steps(attempts: list[StepState]) -> list[StepState]:

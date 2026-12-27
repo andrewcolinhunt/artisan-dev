@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, JsonValue
 
 from artisan import __version__
 from artisan.errors import ArtisanError, ErrorCode
@@ -14,6 +14,7 @@ from artisan.inspection import (
     artifact_detail,
     artifacts,
     diagnostics,
+    history,
     logs,
     metrics,
     models,
@@ -71,8 +72,22 @@ DEFINITIONS = (
         "list_runs",
         "List persisted pipeline runs in deterministic recency order.",
         requests.ListRunsRequest,
-        models.PageResponse[models.RunRow],
+        models.PageResponse[models.ListedRun],
         lambda **kwargs: runs.runs_payload(**kwargs),
+    ),
+    InspectionDefinition(
+        "query_history",
+        "Find which run and settings produced each accepted output of one store.",
+        requests.QueryHistoryRequest,
+        models.PageResponse[models.HistoryRow],
+        lambda **kwargs: history.history_payload(**kwargs),
+    ),
+    InspectionDefinition(
+        "project_lineage",
+        "Set ancestors and descendants beside selected artifacts, one row each.",
+        requests.ProjectLineageRequest,
+        models.PageResponse[dict[str, JsonValue]],
+        lambda **kwargs: history.lineage_payload(**kwargs),
     ),
     InspectionDefinition(
         "get_run_status",

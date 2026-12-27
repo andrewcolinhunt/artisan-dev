@@ -16,8 +16,10 @@ from fixtures.failure_ops import FailExecute
 from fixtures.history_ops import GenerateBeside, TaggedPassthrough, WaitForFile
 
 from artisan.composites.examples import GenerateAndScore
+from artisan.cli import main
 from artisan.errors import ArtisanError
 from artisan.execution import CalledOperation
+from artisan.inspection import inspect_evidence
 from artisan.operations.curator import Filter, IngestPipelineStep, Merge
 from artisan.operations.examples import (
     DataGenerator,
@@ -309,6 +311,77 @@ def test_read_history_reports_an_imported_output_as_produced(
     assert history["operation"][0].endswith(".IngestPipelineStep")
     source_ids = set(read_history(campaign["root"])["artifact_id"])
     assert source_ids.isdisjoint(history["artifact_id"])
+
+
+def test_inspection_pages_the_same_history_rows(campaign: dict[str, Any]) -> None:
+    arguments: dict[str, Any] = {"operation": "DataTransformer", "limit": 2}
+    rows: list[dict[str, Any]] = []
+    while True:
+        page = inspect_evidence(
+            "query_history", arguments, delta_root=campaign["root"]
+        ).model_dump(mode="json")
+        rows.extend(page["items"])
+        if page["follow_up"] is None:
+            break
+        arguments = page["follow_up"]["arguments"]
+
+    expected = read_history(campaign["root"], operation="DataTransformer")
+    assert [row["artifact_id"] for row in rows] == expected["artifact_id"].to_list()
+    assert [row["reused_from"] for row in rows] == expected["reused_from"].to_list()
+    assert list(rows[0]) == ["pipeline_run_id", *expected.columns[1:]]
+
+
+def test_inspection_reports_an_unknown_parameter(campaign: dict[str, Any]) -> None:
+    with pytest.raises(ArtisanError, match="'sed'"):
+        inspect_evidence(
+            "query_history", {"params": {"sed": 1}}, delta_root=campaign["root"]
+        )
+
+
+def test_inspection_projects_lineage(campaign: dict[str, Any]) -> None:
+    arguments: dict[str, Any] = {
+        "anchor": {
+            "pipeline_run_id": campaign["runs"]["alpha"],
+            "step_name": "score_transformed",
+        },
+        "ancestors": {"dataset": {"step_name": "generate"}},
+        "limit": 1,
+    }
+
+    first = inspect_evidence(
+        "project_lineage", arguments, delta_root=campaign["root"]
+    ).model_dump(mode="json")
+    second = inspect_evidence(
+        "project_lineage",
+        first["follow_up"]["arguments"],
+        delta_root=campaign["root"],
+    ).model_dump(mode="json")
+
+    assert first["total_items"] == 2
+    ids = {page["items"][0]["dataset::artifact_id"] for page in (first, second)}
+    assert len(ids) == 2
+
+
+def test_cli_queries_history_from_a_request_file(
+    campaign: dict[str, Any], tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps({"run_name": "gamma"}))
+
+    status = main(
+        [
+            "inspect",
+            "run",
+            "query_history",
+            "--delta-root",
+            campaign["root"],
+            "--request",
+            str(request),
+        ]
+    )
+
+    assert status == 0
+    assert json.loads(capfd.readouterr().out)["total_items"] == 2
 
 
 def test_read_history_separates_configured_calls_with_equal_parameters(

@@ -197,6 +197,7 @@ def test_run_timestamp_ties_use_identity_and_nulls_sort_last(monkeypatch):
     rows = [
         {
             "pipeline_run_id": name,
+            "run_name": name,
             "started_at": timestamp,
             "ended_at": None,
             "last_status": None,

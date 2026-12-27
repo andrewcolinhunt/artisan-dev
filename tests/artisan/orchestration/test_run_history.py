@@ -64,6 +64,7 @@ class TestListRuns:
 
         expected_cols = {
             "pipeline_run_id",
+            "run_name",
             "step_count",
             "last_status",
             "started_at",

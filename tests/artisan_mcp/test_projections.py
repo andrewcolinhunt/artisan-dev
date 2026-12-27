@@ -15,6 +15,7 @@ def test_resource_continuation_is_usable_by_tool(
     rows = [
         {
             "pipeline_run_id": f"run-{index:03d}",
+            "run_name": None,
             "started_at": None,
             "ended_at": None,
             "last_status": None,
