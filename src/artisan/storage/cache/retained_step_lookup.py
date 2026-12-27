@@ -16,7 +16,7 @@ from artisan.schemas.execution.cache_reuse import CACHE_REUSE_KEY
 from artisan.schemas.execution.step_admission import StepAdmission
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
-from artisan.storage.cache.retained_identity import retained_cache_key
+from artisan.storage.cache.retained_identity import match_inputs
 from artisan.storage.io.admission import capture_admission, read_admission_record
 from artisan.storage.io.logical_control import control_for
 from artisan.storage.io.step_result_plan import (
@@ -67,9 +67,7 @@ def lookup_completed_step(
             or not eligible_step_status(candidate.result.status, cache_policy)
         ):
             continue
-        if metadata_step_keys(candidate.decision_admissions, reader.committer) != tuple(
-            keys
-        ):
+        if step_match_keys(candidate.decision_admissions) != tuple(keys):
             continue
         verify_source(candidate)
         source = canonical_step_source(candidate, reader.committer)
@@ -130,14 +128,15 @@ def verify_step_reuse_source(
     if control is None or control["state"] != "complete":
         msg = "Whole-step reuse source is not complete"
         raise StoreIntegrityError(msg)
-    current_keys = metadata_step_keys(plan.decision_admissions, committer)
-    if (
-        not current_keys
-        or None in current_keys
-        or current_keys != metadata_step_keys(source.decision_admissions, committer)
-    ):
-        msg = "Whole-step reuse changed its complete ordered scientific inputs"
-        raise StoreIntegrityError(msg)
+    _require_equal_units(plan.decision_admissions, source.decision_admissions)
+    for units in zip(plan.decision_admissions, source.decision_admissions, strict=True):
+        current, original = (
+            read_admission_record(
+                item, delta_root=committer.delta_root, fs=committer.fs
+            ).boundary
+            for item in units
+        )
+        match_inputs(original, current)
     if plan.result != reused_step_result(
         source,
         plan.admission,
@@ -180,19 +179,20 @@ def reused_step_result(
     )
 
 
-def metadata_step_keys(
+def step_match_keys(
     admissions: Sequence[AdmissionReference],
-    committer: RetainedCommitter,
 ) -> tuple[str | None, ...]:
-    """Read closed identity only; metadata gives no content or completion authority."""
-    records = (
-        read_admission_record(item, delta_root=committer.delta_root, fs=committer.fs)
-        for item in admissions
-    )
-    return tuple(
-        retained_cache_key(record.recipe, record.attempt, record.boundary)
-        for record in records
-    )
+    """Return the stored match keys of a step's ordered units."""
+    return tuple(item.attempt.match_key for item in admissions)
+
+
+def _require_equal_units(
+    current: Sequence[AdmissionReference], source: Sequence[AdmissionReference]
+) -> None:
+    keys = step_match_keys(current)
+    if not keys or None in keys or keys != step_match_keys(source):
+        msg = "Whole-step reuse changed its complete ordered scientific inputs"
+        raise StoreIntegrityError(msg)
 
 
 def verify_step_inputs(
@@ -203,15 +203,13 @@ def verify_step_inputs(
     _read: RetainedReadSnapshot,
 ) -> None:
     """Recheck every current and historical input, including source failed slots."""
-    if len(current) != len(source):
-        msg = "Whole-step reuse changed finite assignment membership"
-        raise StoreIntegrityError(msg)
+    _require_equal_units(current, source)
     committer = reader.committer
     _read.require_committer(committer)
     for expected, previous in zip(current, source, strict=True):
         _read.check_cancelled()
-        keys = []
-        for reference in (expected, previous):
+        boundaries = []
+        for reference in (previous, expected):
             with capture_admission(
                 reference,
                 delta_root=committer.delta_root,
@@ -220,13 +218,5 @@ def verify_step_inputs(
                 verify_producer=partial(committer._verify_producer, _read=_read),
                 verify_stored=_read.require_stored,
             ) as captured:
-                keys.append(
-                    retained_cache_key(
-                        captured.record.recipe,
-                        reference.attempt,
-                        captured.record.boundary,
-                    )
-                )
-        if keys[0] is None or keys[0] != keys[1]:
-            msg = "Whole-step reuse changed complete frozen scientific inputs"
-            raise StoreIntegrityError(msg)
+                boundaries.append(captured.record.boundary)
+        match_inputs(*boundaries)

@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from fixtures.retained_results import retained_case
 
+from artisan.errors import StoreIntegrityError
 from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.execution.assignment import AssignmentAttempt, AssignmentIdentity
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
@@ -20,7 +21,10 @@ from artisan.schemas.provenance.projection import (
     ProjectedOccurrence,
     RoleOccurrences,
 )
-from artisan.storage.cache.retained_identity import retained_cache_key
+from artisan.storage.cache.retained_identity import (
+    match_inputs,
+    retained_match_key,
+)
 
 
 def _inputs(
@@ -103,9 +107,9 @@ def test_fresh_consuming_addresses_share_a_key_but_exact_admission_differs(
             "generation": 4,
         }
     )
-    assert retained_cache_key(
+    assert retained_match_key(
         recipe, _attempt(recipe, first), first
-    ) == retained_cache_key(recipe, attempt, second)
+    ) == retained_match_key(recipe, attempt, second)
 
 
 @pytest.mark.parametrize(
@@ -152,14 +156,12 @@ def test_input_and_frozen_context_semantics_invalidate_keys(
                 )
             }
         )
-    assert retained_cache_key(
+    assert retained_match_key(
         recipe, _attempt(recipe, first), first
-    ) != retained_cache_key(recipe, _attempt(recipe, changed), changed)
+    ) != retained_match_key(recipe, _attempt(recipe, changed), changed)
 
 
-def test_selected_historical_producer_and_unscoped_content_remain_distinct(
-    tmp_path: Path,
-) -> None:
+def test_producers_of_equal_inputs_do_not_change_the_key(tmp_path: Path) -> None:
     recipe = retained_case(tmp_path, kind="alias").recipe
     selected = AcceptedOccurrence(
         delivery_id="e" * 32,
@@ -179,19 +181,24 @@ def test_selected_historical_producer_and_unscoped_content_remain_distinct(
             ),
         ),
     ]
-    assert (
-        len(
-            {
-                retained_cache_key(recipe, _attempt(recipe, item), item)
-                for item in inputs
-            }
-        )
-        == 4
-    )
-    equivalent = _inputs("another-consumer", producer=selected)
-    assert retained_cache_key(
-        recipe, _attempt(recipe, inputs[1]), inputs[1]
-    ) == retained_cache_key(recipe, _attempt(recipe, equivalent), equivalent)
+    assert len({item.input_context_digest for item in inputs}) == 4
+    keys = {retained_match_key(recipe, _attempt(recipe, item), item) for item in inputs}
+    assert len(keys) == 1
+    assert None not in keys
+
+
+def test_match_inputs_pairs_positions_and_refuses_other_content() -> None:
+    first, second = _inputs("first"), _inputs("second")
+    pairs = match_inputs(first, second)
+    assert pairs.keys() == first.boundary_addresses()
+    assert set(pairs.values()) == second.boundary_addresses()
+    ids = [
+        {item.address: item.artifact_id for item in inputs.occurrences}
+        for inputs in (first, second)
+    ]
+    assert all(ids[0][old] == ids[1][new] for old, new in pairs.items())
+    with pytest.raises(StoreIntegrityError, match="other input content"):
+        match_inputs(first, _inputs("second", metric="e"))
 
 
 def test_metadata_record_order_does_not_change_scientific_key(tmp_path: Path) -> None:
@@ -203,31 +210,31 @@ def test_metadata_record_order_does_not_change_scientific_key(tmp_path: Path) ->
             "input_attribution": tuple(reversed(inputs.input_attribution)),
         }
     )
-    assert retained_cache_key(
+    assert retained_match_key(
         recipe, _attempt(recipe, inputs), inputs
-    ) == retained_cache_key(recipe, _attempt(recipe, reordered), reordered)
+    ) == retained_match_key(recipe, _attempt(recipe, reordered), reordered)
 
 
 def test_software_recipe_and_admission_are_independently_bound(tmp_path: Path) -> None:
     recipe = retained_case(tmp_path, kind="alias").recipe
     inputs = _inputs("first")
     attempt = _attempt(recipe, inputs)
-    original = retained_cache_key(recipe, attempt, inputs)
+    original = retained_match_key(recipe, attempt, inputs)
     assert (
-        retained_cache_key(
+        retained_match_key(
             recipe, attempt.model_copy(update={"software_digest": "e" * 64}), inputs
         )
         != original
     )
     changed_recipe = recipe.model_copy(update={"params_json": '{"number":2}'})
     assert (
-        retained_cache_key(changed_recipe, _attempt(changed_recipe, inputs), inputs)
+        retained_match_key(changed_recipe, _attempt(changed_recipe, inputs), inputs)
         != original
     )
     with pytest.raises(ValueError, match="exact admitted"):
-        retained_cache_key(changed_recipe, attempt, inputs)
+        retained_match_key(changed_recipe, attempt, inputs)
     with pytest.raises(ValueError, match="exact admitted"):
-        retained_cache_key(recipe, attempt, _inputs("other"))
+        retained_match_key(recipe, attempt, _inputs("other"))
 
 
 def test_diagnostics_and_noncacheable_recipes_never_get_ordinary_keys(
@@ -238,13 +245,13 @@ def test_diagnostics_and_noncacheable_recipes_never_get_ordinary_keys(
     attempt = _attempt(recipe, inputs).model_copy(
         update={"replay_of_execution_run_id": "e" * 32}
     )
-    assert retained_cache_key(recipe, attempt, inputs) is None
+    assert retained_match_key(recipe, attempt, inputs) is None
     noncacheable = recipe.model_copy(update={"cacheable": False})
     assert (
-        retained_cache_key(noncacheable, _attempt(noncacheable, inputs), inputs) is None
+        retained_match_key(noncacheable, _attempt(noncacheable, inputs), inputs) is None
     )
     observed = _attempt(recipe, inputs).model_copy(update={"software_cacheable": False})
-    assert retained_cache_key(recipe, observed, inputs) is None
+    assert retained_match_key(recipe, observed, inputs) is None
 
 
 def test_configuration_reference_membership_is_normalized_and_ordered(
@@ -307,9 +314,9 @@ def test_configuration_reference_membership_is_normalized_and_ordered(
         with_config("second"),
         with_config("third", reverse=True),
     )
-    key = retained_cache_key(recipe, _attempt(recipe, first), first)
-    assert retained_cache_key(recipe, _attempt(recipe, equivalent), equivalent) == key
-    assert retained_cache_key(recipe, _attempt(recipe, changed), changed) != key
+    key = retained_match_key(recipe, _attempt(recipe, first), first)
+    assert retained_match_key(recipe, _attempt(recipe, equivalent), equivalent) == key
+    assert retained_match_key(recipe, _attempt(recipe, changed), changed) != key
     capture = first.frozen_context.references[0]
     changed_parents = first.model_copy(
         update={
@@ -323,7 +330,7 @@ def test_configuration_reference_membership_is_normalized_and_ordered(
         }
     )
     assert (
-        retained_cache_key(recipe, _attempt(recipe, changed_parents), changed_parents)
+        retained_match_key(recipe, _attempt(recipe, changed_parents), changed_parents)
         != key
     )
 
@@ -354,6 +361,6 @@ def test_an_explicit_empty_input_role_differs_from_an_omitted_role(
             ),
         }
     )
-    assert retained_cache_key(
+    assert retained_match_key(
         recipe, _attempt(recipe, inputs), inputs
-    ) != retained_cache_key(recipe, _attempt(recipe, empty), empty)
+    ) != retained_match_key(recipe, _attempt(recipe, empty), empty)

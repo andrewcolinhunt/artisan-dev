@@ -17,7 +17,7 @@ from artisan.orchestration.engine.retained_inputs import prepare_step_inputs
 from artisan.schemas.execution.assignment import AssignmentAttempt, DeliveryIdentity
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.provenance.projection import FrozenBoundaryContext
-from artisan.storage.cache.retained_identity import retained_cache_key
+from artisan.storage.cache.retained_identity import retained_match_key
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.admission import _validate_input_contract
 from artisan.storage.io.projection_encoding import decode_projection, encode_projection
@@ -71,9 +71,9 @@ def test_constant_capture_preserves_batches_occurrences_and_cache_identity(
             for unit in (left, right)
         ]
         assert left.boundary.input_context_digest != right.boundary.input_context_digest
-        assert retained_cache_key(
+        assert retained_match_key(
             plan.recipe, attempts[0], left.boundary
-        ) == retained_cache_key(plan.recipe, attempts[1], right.boundary)
+        ) == retained_match_key(plan.recipe, attempts[1], right.boundary)
         delivery = DeliveryIdentity.new(attempts[0])
         encoded = encode_projection(left.boundary, delivery=delivery)
         tables = {}

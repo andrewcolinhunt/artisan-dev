@@ -89,8 +89,8 @@ from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.schemas.specs.input_models import PreprocessInput
-from artisan.storage.cache import retained_lookup
 from artisan.storage.core.retained_reader import AcceptedArtifact
+from artisan.storage.io import admission as admission_io
 from artisan.storage.io.admission import ProducerVerifier
 from artisan.storage.io.delta_files import DeltaSnapshot
 from artisan.storage.io.retained_commit import RetainedCommitter, _CheckedDelivery
@@ -737,9 +737,7 @@ def test_reuse_counts_add_up_when_a_crashed_worker_requeues_units(
     assert (final.total_count, final.succeeded_count) == (5, 4), final.error
     counts = final.metadata["cache_reuse"]
     assert (counts["reused"], counts["no_match"]) == (2, 3)
-    assert (
-        sum(value for key, value in counts.items() if key != "recomputed_inputs") == 5
-    )
+    assert sum(counts.values()) == 5
 
 
 def test_step_cancel_closes_shared_worker_after_all_unit_results(
@@ -2826,12 +2824,8 @@ def test_step_admission_verifies_one_producer_once_and_writes_the_journal_once(
     }
 
 
-@pytest.mark.parametrize(("cacheable", "captures"), [(True, 3), (False, 0)])
-def test_cache_lookup_reads_each_unit_once_and_nothing_for_unreusable_software(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    cacheable: bool,
-    captures: int,
+def test_cache_lookup_reads_no_unit_that_does_not_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     execution = _execution(
         tmp_path,
@@ -2839,23 +2833,28 @@ def test_cache_lookup_reads_each_unit_once_and_nothing_for_unreusable_software(
         {"structure": [structure(index) for index in range(3)]},
         batch=BatchStrategy(units_per_worker=3),
     )
-    monkeypatch.setattr(
-        execution.runner,
-        "resolve",
-        lambda *args, **kwargs: NativeSoftware(software_cacheable=cacheable),
-    )
-    observed: Counter[str] = Counter()
-    capture = retained_lookup.capture_admission
+    reads: Counter[str] = Counter()
+    read_record = admission_io._read_admission_record_at
+    lookup = _creator_step.lookup_units
 
     def counted(*args: Any, **kwargs: Any) -> Any:
-        observed["captures"] += 1
-        return capture(*args, **kwargs)
+        reads["records"] += 1
+        return read_record(*args, **kwargs)
 
-    monkeypatch.setattr(retained_lookup, "capture_admission", counted)
+    def observed(*args: Any, **kwargs: Any) -> Any:
+        reads.clear()
+        hits = lookup(*args, **kwargs)
+        assert hits == ()
+        assert not reads
+        reads["lookups"] += 1
+        return hits
+
+    monkeypatch.setattr(admission_io, "_read_admission_record_at", counted)
+    monkeypatch.setattr(_creator_step, "lookup_units", observed)
     with ThreadPoolExecutor() as pool:
         result = RunSteps().submit(execution, pool).result()
     assert result.status == StepStatus.SUCCEEDED, result.error
-    assert observed["captures"] == captures
+    assert reads["lookups"] == 1
 
 
 def test_step_file_reads_do_not_depend_on_its_number_of_artifacts(
@@ -2918,11 +2917,10 @@ def _consumer_of_separate_producers(
     )
 
 
-@pytest.mark.parametrize("read", [0, 1])
 def test_cancelling_a_wide_step_stops_its_producer_checks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Cancel in the second producer check of the admission or cache-key read."""
+    """Cancel in the second producer check of the admission."""
     verified: list[RetainedReadSnapshot] = []
     verify = RetainedReadSnapshot._verified_occurrences
     with ThreadPoolExecutor() as pool:
@@ -2931,8 +2929,7 @@ def test_cancelling_a_wide_step_stops_its_producer_checks(
 
         def cancel_during(self: RetainedReadSnapshot, producer: Any) -> Any:
             verified.append(self)
-            reads = list(dict.fromkeys(verified))
-            if len(reads) == read + 1 and verified.count(self) == 2:
+            if len(verified) == 2:
                 cancelling.append(pool.submit(execution.cancel))
                 assert execution._stop.wait(30)
             return verify(self, producer)
@@ -2943,8 +2940,8 @@ def test_cancelling_a_wide_step_stops_its_producer_checks(
         result = RunSteps().submit(execution, pool).result()
         (cancelled,) = cancelling
         assert cancelled.result().status != CancellationStatus.UNKNOWN
-    assert verified.count(verified[-1]) == 2
-    assert len(set(verified)) == read + 1
+    assert len(verified) == 2
+    assert len(set(verified)) == 1
     assert result.cancellation_status == CancellationStatus.CONFIRMED
     assert execution.ownership_state() == OwnershipState.CLOSED
     assert not execution.handles

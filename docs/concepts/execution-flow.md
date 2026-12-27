@@ -116,9 +116,11 @@ software. A hit selects an accepted source delivery while other units may
 execute. Whole-step and per-unit reuse retain the source's ordered outputs and
 producer attribution.
 
-Input identity includes role, order, type, content ID, selected producer, and
-frozen associations and references. Fresh consuming IDs are normalized; changing
-the selected producer or dependency context changes the identity.
+Input identity includes role, order, type, content ID, and frozen associations
+and references. It leaves out which step or run produced an input, so an input
+computed again with equal content still matches. The content ID covers an
+artifact's name and metadata as well as its bytes. Each admitted unit stores the
+key made from this identity, and a lookup compares stored keys.
 
 ```
 prev = pipeline.run(definition=PrevOp, ...)

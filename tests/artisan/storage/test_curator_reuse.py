@@ -53,7 +53,7 @@ from artisan.storage.cache.curator_lookup import (
     CuratorCacheHit,
     lookup_curator,
 )
-from artisan.storage.cache.retained_identity import retained_cache_key
+from artisan.storage.cache.retained_identity import with_match_key
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_view import CuratorView
 from artisan.storage.core.retained_reader import RetainedReader
@@ -302,6 +302,7 @@ def test_curator_reuse_preserves_downstream_creator_cache_key_and_hit(
         software_digest="c" * 64,
         input_context_digest=second.boundary.input_context_digest,
     )
+    attempt = with_match_key(attempt, plan.recipe, second.boundary)
     current = publish_admission(
         attempt,
         plan.recipe,
@@ -314,9 +315,7 @@ def test_curator_reuse_preserves_downstream_creator_cache_key_and_hit(
         verify_producer=verify_each_producer(committer),
     )
     committer.journal.admit(attempt, admission_digest=current.record_digest)
-    assert retained_cache_key(
-        plan.recipe, admitted.attempt, first.boundary
-    ) == retained_cache_key(plan.recipe, attempt, second.boundary)
+    assert attempt.match_key == admitted.attempt.match_key
     (downstream,) = lookup_unit_hits([current], reader=reader)
     assert downstream.receipt == receipt
 

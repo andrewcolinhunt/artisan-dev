@@ -81,7 +81,7 @@ def test_counts_cover_reused_missed_and_whole_step_reuse(pipeline_env):
         assert "cache_reuse" not in whole.metadata
 
 
-def test_recomputed_inputs_name_their_role(pipeline_env):
+def test_equal_inputs_from_another_execution_are_reused(pipeline_env):
     with _pipeline(pipeline_env) as (pipeline, _):
         _transform(pipeline, _generate(pipeline))
     with _pipeline(pipeline_env) as (pipeline, _):
@@ -91,14 +91,7 @@ def test_recomputed_inputs_name_their_role(pipeline_env):
         result = _transform(pipeline, source)
         assert _counts(source) == {"disabled": 1}
         # The unit that failed before has no earlier result at all.
-        assert _counts(result) == {
-            "inputs_recomputed": 2,
-            "no_match": 1,
-            "recomputed_inputs": ["dataset"],
-        }
-        assert _shown(pipeline, result) == (
-            "not reused: 2 inputs recomputed (dataset), 1 no matching earlier result"
-        )
+        assert _counts(result) == {"reused": 2, "no_match": 1}
 
 
 @pytest.mark.parametrize("composite", [False, True])
@@ -214,12 +207,7 @@ def test_curator_steps_show_their_reason_in_the_run_output(pipeline_env):
         source = pipeline.run(
             DataGenerator, params={"count": 3, "seed": 42}, skip_cache=True
         )
-        result = merge(pipeline, source)
-        assert result.status == StepStatus.SUCCEEDED, result.error
-        assert (
-            _shown(pipeline, result)
-            == "not reused: inputs recomputed (_merged_streams)"
-        )
+        assert _shown(pipeline, merge(pipeline, source)) == ""
 
 
 def test_changed_store_reads_are_the_curator_reason(pipeline_env):

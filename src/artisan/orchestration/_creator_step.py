@@ -91,11 +91,13 @@ from artisan.schemas.orchestration.step_lifecycle import (
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.storage.cache.retained_identity import ineligible_reason
+from artisan.storage.cache.retained_identity import (
+    ineligible_reason,
+    with_match_key,
+)
 from artisan.storage.cache.retained_lookup import (
     RetainedCacheHit,
-    UnitLookup,
-    admitted_cache_keys,
+    admitted_match_keys,
     lookup_units,
 )
 from artisan.storage.cache.retained_reuse import verify_cache_source
@@ -223,13 +225,11 @@ class CreatorStep:
                 self.progress.activity = "running"
             hits: tuple[RetainedCacheHit, ...] = ()
             if reason is None:
-                keys = admitted_cache_keys(
-                    admission, reader=self.reader, check_cancelled=self.check_cancelled
-                )
+                keys = admitted_match_keys(admissions, self.tracker.committer.journal)
                 whole = self.results.lookup(
                     self.record.step_run_id,
                     self.cache_policy,
-                    tuple(None if unit is None else unit.key for unit in keys),
+                    keys,
                     check_cancelled=self.check_cancelled,
                 )
                 self.check_cancelled()
@@ -237,14 +237,13 @@ class CreatorStep:
                     return self.results.reuse(
                         whole, duration_seconds=time.monotonic() - started
                     )
-                lookup = lookup_units(
+                hits = lookup_units(
                     admissions,
                     keys,
                     reader=self.reader,
                     check_cancelled=self.check_cancelled,
                 )
-                hits = lookup.hits
-                self._count_lookup(admissions, lookup)
+                self._count_lookup(len(admissions), hits)
             pending = self._record_reuse_and_select_misses(plan, admissions, hits)
             observed, infrastructure_error = self._dispatch_and_collect(
                 pending, software
@@ -527,21 +526,11 @@ class CreatorStep:
         if self.progress:
             self.progress.reuse = reuse
 
-    def _count_lookup(
-        self, admissions: Sequence[AdmissionReference], lookup: UnitLookup
-    ) -> None:
+    def _count_lookup(self, units: int, hits: Sequence[RetainedCacheHit]) -> None:
         """Give every unit one reason; hits wait until their reuse is recorded."""
         reuse = CacheReuse()
-        hit_attempts = {hit.admission.attempt for hit in lookup.hits}
-        for position, admission in enumerate(admissions):
-            if position in lookup.recomputed_inputs:
-                reuse.add(
-                    MissReason.INPUTS_RECOMPUTED,
-                    roles=lookup.recomputed_inputs[position],
-                )
-            elif admission.attempt not in hit_attempts:
-                reuse.add(MissReason.NO_MATCH)
-        self._count_reuse(reuse, MissReason.STOPPED_BEFORE_REUSE, len(lookup.hits))
+        reuse.add(MissReason.NO_MATCH, units - len(hits))
+        self._count_reuse(reuse, MissReason.STOPPED_BEFORE_REUSE, len(hits))
 
     def _reuse_metadata(self) -> dict[str, object] | None:
         if self._reuse is None:
@@ -1600,6 +1589,7 @@ def _publish_assignment(
         input_context_digest=prepared.boundary.input_context_digest,
         replay_of_execution_run_id=record.replay_of_execution_run_id,
     )
+    attempt = with_match_key(attempt, plan.recipe, prepared.boundary)
     if prepared.artifacts is None:
         with committer._read_snapshot() as read:
             return publish_reference_admission(

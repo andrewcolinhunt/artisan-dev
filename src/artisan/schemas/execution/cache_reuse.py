@@ -16,7 +16,6 @@ class MissReason(StrEnum):
     DISABLED = "disabled"
     OPERATION_NOT_CACHEABLE = "operation_not_cacheable"
     SOFTWARE_NOT_QUALIFIED = "software_not_qualified"
-    INPUTS_RECOMPUTED = "inputs_recomputed"
     STORE_READS_CHANGED = "store_reads_changed"
     NO_MATCH = "no_match"
     # A reusable result was found; the step stopped before recording the reuse.
@@ -27,17 +26,13 @@ _REASON_TEXT = {
     MissReason.DISABLED: "cache skipped",
     MissReason.OPERATION_NOT_CACHEABLE: "operation is not cacheable",
     MissReason.SOFTWARE_NOT_QUALIFIED: "software not recorded",
-    MissReason.INPUTS_RECOMPUTED: "inputs recomputed",
     MissReason.STORE_READS_CHANGED: "store reads changed",
     MissReason.NO_MATCH: "no matching earlier result",
 }
 
 
 class CacheReuse(BaseModel):
-    """Count the units of one step. The counts add up to the number of units.
-
-    ``recomputed_inputs`` names the input roles behind ``inputs_recomputed``.
-    """
+    """Count the units of one step. The counts add up to the number of units."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -45,18 +40,12 @@ class CacheReuse(BaseModel):
     disabled: int = 0
     operation_not_cacheable: int = 0
     software_not_qualified: int = 0
-    inputs_recomputed: int = 0
     store_reads_changed: int = 0
     no_match: int = 0
     stopped_before_reuse: int = 0
-    recomputed_inputs: tuple[str, ...] = ()
 
-    def add(
-        self, reason: MissReason, count: int = 1, *, roles: tuple[str, ...] = ()
-    ) -> None:
+    def add(self, reason: MissReason, count: int = 1) -> None:
         setattr(self, reason.value, getattr(self, reason.value) + count)
-        if roles:
-            self.recomputed_inputs = tuple(sorted({*self.recomputed_inputs, *roles}))
 
     def record_reuse(self) -> None:
         """Count a reusable unit as reused once the reuse is on record."""
@@ -76,7 +65,5 @@ class CacheReuse(BaseModel):
         parts = []
         for reason, count in counts.items():
             text = _REASON_TEXT[reason]
-            if reason == MissReason.INPUTS_RECOMPUTED:
-                text += f" ({', '.join(self.recomputed_inputs)})"
             parts.append(text if single else f"{count:,} {text}")
         return "not reused: " + ", ".join(parts)

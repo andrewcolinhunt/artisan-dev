@@ -449,6 +449,7 @@ def test_abandon_all_four_blocking_cases_unblock_resume_and_publication(
                 software_digest=old_ref.attempt.software_digest,
                 software_cacheable=old_ref.attempt.software_cacheable,
                 input_context_digest=old_ref.attempt.input_context_digest,
+                match_key=old_ref.attempt.match_key,
             )
             ref = publish_admission(
                 att,

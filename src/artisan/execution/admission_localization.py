@@ -24,7 +24,11 @@ def localize_admission(
     directory: Path,
     fs: AbstractFileSystem,
 ) -> Assignment:
-    """Copy each full carrier once into worker-owned scratch before any science."""
+    """Copy each full carrier once into worker-owned scratch before any science.
+
+    The inputs carry no step number, because an earlier result is reused for equal
+    content whichever step produced it.
+    """
     if (
         captured.reference != admitted.admission
         or captured.record.recipe != admitted.plan.recipe
@@ -56,11 +60,12 @@ def localize_admission(
     artifacts = {}
     for address, artifact in captured.artifacts.items():
         binding = captured.carriers.get(artifact.artifact_id or "")
-        artifacts[address] = (
+        localized = (
             _localized_artifact(artifact, paths[binding.digest])
             if binding is not None
-            else artifact.model_copy(deep=True)
+            else artifact
         )
+        artifacts[address] = localized._for_operation()
     boundary = captured.record.boundary
     inputs = {
         role: tuple(artifacts[address] for address in addresses)

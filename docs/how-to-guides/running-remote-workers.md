@@ -158,10 +158,9 @@ Pass each family's configured `ModalRunner` to
 implements `AssignmentRunner` (creators and composites) only, not
 `CuratorRunner`, so running a curator on `ModalRunner` raises `TypeError`.
 Keep `default_step_runner` set to a local `CuratorRunner` — use a prepared
-`LocalRunner(environment=...)` rather than bare `LocalRunner()`. Running any
-upstream creator or curator on bare `LocalRunner()` disables software caching
-for that step, produces fresh producer identity on every run, and cascades
-cache misses into every downstream step, including cacheable Modal steps.
+`LocalRunner(environment=...)` rather than bare `LocalRunner()`, which runs its
+steps every time. A Modal step after them is still reused when they produce the
+same content again.
 Operations and composites use the same `step_runner` submission interface. No
 Modal fields belong on the operation and no execute-only HTTP endpoint is
 required.

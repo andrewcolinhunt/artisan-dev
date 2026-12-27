@@ -223,11 +223,9 @@ for the outcome. See [failure policies](../concepts/error-handling.md#you-contro
 
 Persistent cache reuse requires a prepared worker environment. The default bare
 `LocalRunner()` observes the current interpreter and disables
-`software_cacheable`, minting fresh producer attribution on every run. Any
-upstream creator or curator run on bare `LocalRunner()` therefore cascades cache
-misses into every downstream step, including cacheable Modal steps. Use a
-prepared `LocalRunner(environment=...)` for upstream local and curator steps
-whenever downstream reuse is expected; see
+`software_cacheable`, so its steps run every time. A later step with a prepared
+runner is still reused when those steps produce the same content again. Use a
+prepared `LocalRunner(environment=...)` to reuse the local steps too; see
 [environment preparation](execute-environments.md).
 
 Whole-step reuse and individual successful-unit reuse are separate:
@@ -258,9 +256,11 @@ unit again. Neither policy treats a failed unit as successful.
 
 Use `skip_cache=True` to force execution. A definition with `cacheable=False`
 disables reuse for its submitted boundary, including an outer composite containing
-it. Software identity, scientific parameters, input occurrences, and the compiled
-composition determine eligibility; worker packing does not change scientific
-identity. Resume retains already accepted outcomes and uses the supplied policy
+it. Software identity, scientific parameters, the content, roles and order of the
+inputs, and the compiled composition determine eligibility. Which earlier step or
+run produced an input does not, and neither does worker packing. A step after one
+that ran again is therefore reused when it receives the same content in the same
+order. Resume retains already accepted outcomes and uses the supplied policy
 for new submissions.
 
 ### See why a step ran again
@@ -276,7 +276,6 @@ units.
 | `disabled` | `skip_cache` was set for the step or the run |
 | `operation_not_cacheable` | The operation, or one inside the composite, sets `cacheable = False` |
 | `software_not_qualified` | The runner does not record its software |
-| `inputs_recomputed` | An earlier result has the same content, settings and software, but its inputs came from another execution; `recomputed_inputs` names the roles |
 | `no_match` | None of the above |
 | `stopped_before_reuse` | A reusable result was found, but the step stopped before recording the reuse |
 
@@ -285,7 +284,7 @@ says that everything was reused. A step that stopped before looking for earlier
 results has no counts either. `Merge` reports its reasons like a creator step with
 one unit. Other curator steps show their reason only in the run output, where
 `store reads changed` means that what the curator read from the store differs from
-last time. They do not report recomputed inputs. At the end of a run, one line says
+last time. At the end of a run, one line says
 how many steps cannot be reused later because their runner does not record its
 software.
 

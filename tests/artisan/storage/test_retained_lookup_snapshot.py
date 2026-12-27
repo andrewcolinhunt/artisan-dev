@@ -107,12 +107,12 @@ def test_cache_lookup_shares_one_proof_for_current_and_selected_input_producers(
     monkeypatch.setattr(committer.journal, "_verify_incremental", count_winners)
     hits = lookup_unit_hits(current, reader=reader)
     assert tuple(hit.receipt for hit in hits) == (source, source)
-    # One read makes the keys and one finds the sources, whatever the number of units.
+    # The keys are stored, so one read serves any number of units.
+    assert proofs == 1
+    assert winner_batches == 1
+    assert lookup_unit_hits(current[:1], reader=reader) == hits[:1]
     assert proofs == 2
     assert winner_batches == 2
-    assert lookup_unit_hits(current[:1], reader=reader) == hits[:1]
-    assert proofs == 4
-    assert winner_batches == 4
 
 
 def _plain(value: int) -> RetainedCase:

@@ -32,6 +32,7 @@ class Artifact(BaseModel):
         artifact_id: Content-addressed ID (xxh3_128 hash). None for drafts.
         artifact_type: Discriminator for artifact type (plain string).
         origin_step_number: Pipeline step where this artifact was originally produced.
+            None on the inputs that a pipeline gives an operation.
         metadata: JSON-serializable dict for extensibility.
         materialized_path: Runtime-only path where content was written for execution.
     """
@@ -151,6 +152,14 @@ class Artifact(BaseModel):
         return self.model_copy(
             deep=True, update={self._managed_location_field(): location}
         )
+
+    def _for_operation(self) -> Self:
+        """Deep-copy the artifact without the step that produced it."""
+        self._assert_identity_intact()
+        clone = self.model_copy(deep=True, update={"origin_step_number": None})
+        if clone._protected_fields_snapshot is not None:
+            clone._protected_fields_snapshot = clone._protected_state_bytes()
+        return clone
 
     @property
     def external_root(self) -> Path:

@@ -131,6 +131,7 @@ def _seed_running_multi_unit_step(
             recipe_digest=recipe.digest,
             software_digest=source_plan.admission.attempt.software_digest,
             input_context_digest=source_plan.admission.attempt.input_context_digest,
+            match_key=source_plan.admission.attempt.match_key,
         )
         ref = publish_admission(
             attempt,

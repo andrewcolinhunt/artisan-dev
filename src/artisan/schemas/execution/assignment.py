@@ -41,6 +41,10 @@ class AssignmentAttempt(_AssignmentModel):
     is explicit so diagnostic results cannot enter ordinary acceptance or caches.
     An observed runtime can have a transport identity without qualifying its
     full dependency set for scientific cache reuse.
+
+    Units with equal ``match_key`` compute the same result, so one can reuse the
+    other's. A unit without a key takes no part in reuse. The key is stored and never
+    recomputed, so a new definition of it only makes later units miss.
     """
 
     assignment: AssignmentIdentity
@@ -50,6 +54,7 @@ class AssignmentAttempt(_AssignmentModel):
     software_digest: SoftwareDigest
     software_cacheable: bool = Field(default=True, strict=True)
     input_context_digest: ContentDigest
+    match_key: ContentDigest | None = None
     replay_of_execution_run_id: ContentDigest | None = None
 
 

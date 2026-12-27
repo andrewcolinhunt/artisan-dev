@@ -26,6 +26,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
     CancellationStatus,
 )
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
+from artisan.storage.cache.retained_identity import with_match_key
 from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.admission import capture_admission, publish_admission
@@ -163,6 +164,7 @@ def commit_inspection_attempt(
             input_context_digest=boundary.input_context_digest,
             replay_of_execution_run_id=replay_of,
         )
+        attempt = with_match_key(attempt, recipe, boundary)
         reference = publish_admission(
             attempt,
             recipe,

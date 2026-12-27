@@ -78,6 +78,13 @@ User-facing changes are recorded here using
 
 ### Changed
 
+- **A step is reused when it receives equal content, whichever step produced it.**
+  Before, a step ran again whenever an earlier step had run again, even with the same
+  output. The settings, the software, and the content, names, roles and order of the
+  inputs must still match. Input artifacts no longer have an `origin_step_number`
+  inside an operation, and names and content must not depend on
+  `PostprocessInput.step_number`. See
+  [bypass caching and resume](docs/how-to-guides/configuring-execution.md#bypass-caching-and-resume).
 - **`Merge` keeps the order and the repeats of its inputs.** Before, its output held each
   artifact once, sorted by ID. An artifact that is in two merged streams is now in the
   output twice, so a later step processes it twice. `ZIP` pairs a merged stream by

@@ -31,7 +31,7 @@ from artisan.orchestration.runner_api import (
 from artisan.schemas.execution.assignment import AssignmentIdentity
 from artisan.schemas.execution.delivery_diagnostics import ExecutionResourcesObservation
 from artisan.schemas.provenance.projection import BoundaryProjection
-from artisan.storage.cache.retained_identity import retained_cache_key
+from artisan.storage.cache.retained_identity import retained_match_key
 
 
 def allocation(
@@ -206,12 +206,12 @@ def test_resolve_performs_zero_gpu_probes_and_caches_by_canonical_gpu(
     l4_attempt = a100_attempt_1.model_copy(
         update={"software_digest": l4.software_digest}
     )
-    assert retained_cache_key(
+    assert retained_match_key(
         plan.recipe, a100_attempt_1, boundary
-    ) == retained_cache_key(plan.recipe, a100_attempt_2, boundary)
-    assert retained_cache_key(
+    ) == retained_match_key(plan.recipe, a100_attempt_2, boundary)
+    assert retained_match_key(
         plan.recipe, a100_attempt_1, boundary
-    ) != retained_cache_key(plan.recipe, l4_attempt, boundary)
+    ) != retained_match_key(plan.recipe, l4_attempt, boundary)
 
 
 @pytest.mark.parametrize("phase", ["code", "driver"])

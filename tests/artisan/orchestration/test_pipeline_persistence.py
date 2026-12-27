@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import ClassVar
 
 import polars as pl
-import pytest
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 from pydantic import BaseModel, Field
@@ -128,12 +127,25 @@ def test_run_cache_hit_has_new_identity_and_original_accepted_outputs(
         assert state.compute_backend == runner.name
 
 
-@pytest.mark.parametrize(
-    ("curator", "role"), [(Merge, "source"), (Filter, "passthrough")]
-)
-def test_same_content_from_changed_producer_does_not_reuse_curator_membership(
-    tmp_path: Path, curator: type[OperationDefinition], role: str
+def test_merge_of_equal_content_from_a_changed_producer_is_reused(
+    tmp_path: Path,
 ) -> None:
+    with _create(tmp_path) as first:
+        runner = NativePipelineRunner(pipeline_store(first))
+        source = first.run(RepeatableSource, step_runner=runner)
+        first.run(Merge, inputs=[source.output("data")], step_runner=runner)
+    with _create(tmp_path) as second:
+        runner = NativePipelineRunner(pipeline_store(second))
+        changed = second.run(RepeatableSource, params={"seed": 99}, step_runner=runner)
+        assert changed.disposition == StepDisposition.EXECUTED
+        merged = second.run(Merge, inputs=[changed.output("data")], step_runner=runner)
+        assert merged.disposition == StepDisposition.CACHE_HIT, merged.error
+
+
+def test_same_content_from_changed_producer_does_not_reuse_curator_membership(
+    tmp_path: Path,
+) -> None:
+    curator, role = Filter, "passthrough"
     with _create(tmp_path) as first:
         runner = NativePipelineRunner(pipeline_store(first))
         source = first.run(RepeatableSource, step_runner=runner)
