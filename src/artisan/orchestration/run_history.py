@@ -32,8 +32,9 @@ def list_runs(
             local filesystem.
 
     Returns:
-        DataFrame with columns ``pipeline_run_id``, ``step_count``,
-        ``last_status``, ``started_at``, ``ended_at`` — one row per run.
+        DataFrame with columns ``pipeline_run_id``, ``run_name``,
+        ``step_count``, ``last_status``, ``started_at``, ``ended_at`` — one row
+        per run. ``run_name`` is null for a diagnostic replay.
 
     Raises:
         StoreIntegrityError: Required evidence is missing or inconsistent.

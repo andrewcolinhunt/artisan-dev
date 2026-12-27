@@ -87,6 +87,7 @@ def test_empty_history_preserves_existing_columns_and_dtypes(
     assert history.is_empty()
     assert history.schema == {
         "pipeline_run_id": pl.String,
+        "run_name": pl.String,
         "step_count": pl.UInt32,
         "last_status": pl.String,
         "started_at": pl.Datetime("us", "UTC"),

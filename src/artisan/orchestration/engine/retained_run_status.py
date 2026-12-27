@@ -328,6 +328,7 @@ def _summarize_runs(rows: pl.DataFrame, states: list[StepState]) -> pl.DataFrame
     """Roll up one captured history using its already validated current attempts."""
     schema: dict[str, DataType | DataTypeClass] = {
         "pipeline_run_id": pl.String,
+        "run_name": pl.String,
         "step_count": pl.UInt32,
         "last_status": pl.String,
         "started_at": pl.Datetime("us", "UTC"),
@@ -337,9 +338,8 @@ def _summarize_runs(rows: pl.DataFrame, states: list[StepState]) -> pl.DataFrame
         return pl.DataFrame(schema=schema)
     result: list[dict[str, Any]] = []
     for run_id in {state.pipeline_run_id for state in states}:
-        latest_positions = latest_steps_by_position(
-            [state for state in states if state.pipeline_run_id == run_id]
-        )
+        run_states = [state for state in states if state.pipeline_run_id == run_id]
+        latest_positions = latest_steps_by_position(run_states)
         latest = max(latest_positions, key=lambda state: state.timestamp)
         started_at = rows.filter(
             (pl.col("pipeline_run_id") == run_id)
@@ -355,6 +355,9 @@ def _summarize_runs(rows: pl.DataFrame, states: list[StepState]) -> pl.DataFrame
         result.append(
             {
                 "pipeline_run_id": run_id,
+                "run_name": next(
+                    (s.run_name for s in run_states if s.run_name is not None), None
+                ),
                 "step_count": len({state.step_number for state in latest_positions}),
                 "last_status": latest.status.value,
                 "started_at": started_at,

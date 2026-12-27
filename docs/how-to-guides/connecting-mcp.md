@@ -119,6 +119,7 @@ Start the server through your client and inspect it in this order:
 | Find an operation | `artisan_list_operations`, `query="data_transformer"` | The example transformer appears when its module was loaded. |
 | Inspect its contract | `artisan_describe_operation`, `name="data_transformer"` | Complete input/output and parameter contracts, including `scale_factor`. |
 | Choose a run | `artisan_list_runs` | A page of run IDs from your store. |
+| Find the settings behind results | `artisan_query_history`, filters such as `operation` or `params` | One row per accepted output of every run, with `params`, `called_params`, `other_settings`, `produced`, and `reused_from`. |
 | Inspect the run | `artisan_get_run_status`, `pipeline_run_id` | Current statuses in `steps.items`. `last_status` describes the latest updated step, not overall quality. |
 | Inspect outputs | `artisan_get_step_result`, run ID and step selector | Role-tagged `items` plus `available_roles`; filter by `role`, `step_number`, or `step_run_id`. |
 | Discover metrics | `artisan_inspect_metrics`, run ID and step selector | `view="schema"` discovers exact nested `metric_paths` and unrounded ranges; `view="values"` reads exact JSON numbers. |

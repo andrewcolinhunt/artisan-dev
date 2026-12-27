@@ -336,6 +336,48 @@ per_design = table.group_by(["design::artifact_id", "config::meta::condition"]).
 )
 ```
 
+### Find the settings behind a result
+
+`read_history` lists the accepted outputs of every run in one store, with the
+settings recorded for the step that accepted each one:
+
+```python
+from artisan.visualization import read_history
+
+history = read_history(delta_root, operation="DataTransformer", params={"seed": 3})
+```
+
+`params` holds the step's own parameters, `called_params` the fixed parameters
+of its composite or configured inner calls, and `other_settings` the rest of the
+recorded definition, such as versions, tools and grouping. All are JSON text.
+Names are as recorded and can differ between versions of an operation. Compare
+all three, with `operation`, before calling two results' settings equal. These
+columns do not cover installed software: two runs that differ only in their
+environment look equal here. A
+nested `params` filter value must be complete, as recorded. `produced` is false
+when the step passed an input through, and `reused_from` names the run that
+first executed a reused result.
+
+To set the settings of every ancestor beside a result, join lineage IDs to the
+rows that produced them:
+
+```python
+made = (
+    read_history(delta_root)
+    .filter(pl.col("produced"))
+    .select("artifact_id", "operation", "params", "called_params", "other_settings")
+    .unique()
+)
+settings = table.join(
+    made, left_on="design::artifact_id", right_on="artifact_id", how="left"
+)
+```
+
+This finds settings from any run in the store. If equal content was made with
+different settings, each set appears as its own row. From the command line, use
+`artisan inspect run query_history` and `artisan inspect run project_lineage`
+with a `--request` file.
+
 ### Inspect a limited neighborhood
 
 When you need the edges near an artifact, continue with the same store and

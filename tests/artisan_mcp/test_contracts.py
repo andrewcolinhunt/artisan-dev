@@ -60,7 +60,7 @@ def test_all_advertised_schemas_include_typed_success_and_error_branches(make_ap
     async def check():
         async with Client(make_app()) as client:
             tools = await client.list_tools()
-            assert len(tools) == 17
+            assert len(tools) == 18
             for tool in tools:
                 schema = tool.outputSchema
                 assert schema["type"] == "object", tool.name

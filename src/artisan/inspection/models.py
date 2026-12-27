@@ -294,6 +294,32 @@ class RunRow(Projection):
     ended_at: datetime | None
 
 
+class ListedRun(RunRow):
+    """A run rollup with the name its pipeline was given."""
+
+    run_name: str | None
+
+
+class HistoryRow(Projection):
+    """One accepted output of one run, with the settings recorded for its step."""
+
+    pipeline_run_id: str
+    run_name: str | None
+    step_number: int
+    step_name: str
+    step_run_id: str
+    operation: str
+    params: str
+    called_params: str | None
+    other_settings: str
+    role: str
+    artifact_type: str
+    artifact_id: str
+    produced: bool
+    reused_from: str | None
+    finished_at: datetime
+
+
 class StatusResponse(RunRow, Response):
     """A run rollup and one page of current steps."""
 
@@ -441,7 +467,7 @@ class DiagnosisFailures(DiagnosisHeader, Page[FailureRow | FailureIdentity]):
     detail: Literal["full", "identity"]
 
 
-class DiagnosisRuns(DiagnosisHeader, Page[RunRow]):
+class DiagnosisRuns(DiagnosisHeader, Page[ListedRun]):
     """A page within the most recent matching failed-run window."""
 
     view: Literal["similar_runs"] = "similar_runs"
@@ -816,4 +842,20 @@ ComparisonResult = (
 def output_schema(success_type: Any) -> dict[str, Any]:
     """Generate the actual success/error schema advertised to MCP clients."""
     schema = TypeAdapter(success_type | ErrorPayload | CommitErrorPayload).json_schema()
-    return {**schema, "type": "object"}
+    return {**_without_titles(schema), "type": "object"}
+
+
+def _without_titles(schema: Any) -> Any:
+    """Drop titles, which validate nothing, without touching stated values."""
+    if isinstance(schema, list):
+        return [_without_titles(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    return {
+        key: value
+        if key in {"const", "default", "enum", "examples"}
+        else _without_titles(value)
+        for key, value in schema.items()
+        # A property may itself be called "title"; its value is a schema.
+        if key != "title" or not isinstance(value, str)
+    }

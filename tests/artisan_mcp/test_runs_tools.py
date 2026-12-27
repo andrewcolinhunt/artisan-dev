@@ -120,6 +120,7 @@ class TestRunResources:
 
         rows = {
             "pipeline_run_id": [f"run-{index}" for index in range(101)],
+            "run_name": ["campaign"] * 101,
             "step_count": [1] * 101,
             "last_status": ["succeeded"] * 101,
             "started_at": [datetime(2026, 1, 1, tzinfo=UTC)] * 101,

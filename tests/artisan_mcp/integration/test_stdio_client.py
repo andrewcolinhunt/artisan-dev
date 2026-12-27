@@ -38,6 +38,7 @@ _READ_TOOLS = {
     "artisan_list_operations",
     "artisan_describe_operation",
     "artisan_list_runs",
+    "artisan_query_history",
     "artisan_get_run_status",
     "artisan_get_step_result",
     "artisan_query_artifacts",
