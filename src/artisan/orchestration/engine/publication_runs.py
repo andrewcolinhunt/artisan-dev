@@ -173,7 +173,10 @@ def _capture_runs(
         ):
             msg = "Run publication has incomplete selected evidence"
             raise StoreIntegrityError(msg)
-        assignments = committer.journal.all_states()
+        # Every step is terminal here, so a fenced unit is settled without a result.
+        assignments = tuple(
+            state for state in committer.journal.all_states() if not state.cancelled
+        )
         resolved = {
             reference.attempt.assignment.assignment_id
             for plan in plans.values()
