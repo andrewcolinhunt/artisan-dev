@@ -4,10 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
-import os
 import shutil
-import subprocess
-import sys
 from pathlib import Path
 
 import polars as pl
@@ -20,6 +17,7 @@ from fixtures.retained_acceptance import (
     admit_prepared_case,
     boundary_projection,
     open_committer,
+    stop_controller,
     verify_each_producer,
 )
 from fixtures.retained_results import RetainedCase, _derive, boundary_artifact
@@ -440,23 +438,7 @@ def test_controller_process_death_recovers_only_claimed_exact_effects(
     scratch = tmp_path / "worker"
     case, receipt = admit_case(committer, scratch)
     shutil.rmtree(scratch)
-    request = {
-        "root": committer.delta_root,
-        "storage": storage.model_dump(),
-        "receipt": receipt.model_dump(mode="json"),
-        "boundary": boundary,
-        "table_path": table_path,
-    }
-    process = subprocess.run(
-        [sys.executable, "-m", "fixtures.retained_acceptance"],
-        input=json.dumps(request),
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=45,
-        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2])},
-    )
-    assert process.returncode == 41, process.stderr
+    stop_controller(committer, [receipt], storage, boundary, table_path)
     if boundary == "claimed":
         assert (
             read_retained_plan(
