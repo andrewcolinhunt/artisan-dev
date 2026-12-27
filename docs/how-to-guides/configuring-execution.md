@@ -263,6 +263,40 @@ composition determine eligibility; worker packing does not change scientific
 identity. Resume retains already accepted outcomes and uses the supplied policy
 for new submissions.
 
+### See why a step ran again
+
+The run output ends each step row with the reason its units were not reused.
+Creator steps also store the counts in `StepResult.metadata["cache_reuse"]`,
+and run status returns them as `cache_reuse`. The counts add up to the number of
+units.
+
+| Count | Meaning |
+| --- | --- |
+| `reused` | Units taken from an earlier result |
+| `disabled` | `skip_cache` was set for the step or the run |
+| `operation_not_cacheable` | The operation, or one inside the composite, sets `cacheable = False` |
+| `software_not_qualified` | The runner does not record its software |
+| `inputs_recomputed` | An earlier result has the same content, settings and software, but its inputs came from another execution; `recomputed_inputs` names the roles |
+| `no_match` | None of the above |
+| `not_started` | The step stopped before it could record the reuse of an earlier result |
+
+A step that stopped before looking for earlier results has no counts. Curator
+steps show their reason only in the run output, where `store reads changed`
+means that what the curator read from the store differs from last time. At the
+end of a run, one line says how many steps cannot be reused later because their
+runner does not record its software.
+
+For `no_match` units, `explain_reuse` compares the step with the most recent
+earlier attempt of the same operation:
+
+```bash
+echo '{"pipeline_run_id": "RUN_ID", "step_name": "STEP_NAME"}' |
+  artisan inspect run explain_reuse --delta-root runs/delta --request -
+```
+
+It names the settings and input roles that differ, without their values. For
+software it can only say that it changed.
+
 ## Submit work while keeping the caller available
 
 `pipeline.submit` freezes the call and records a pending step, then returns a

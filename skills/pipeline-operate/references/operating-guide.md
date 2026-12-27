@@ -73,6 +73,7 @@ from live schemas rather than treating this table as a signature catalogue.
 | Find which settings produced a result | `query_history` | One row per accepted output of every run; see below. |
 | Set ancestors beside results | `project_lineage` | Command line and Python only; join its IDs to the history rows for settings. |
 | Inspect progress | `get_run_status` | `last_status` is the most recently updated step/attempt, not whole-run success. |
+| See why units ran again | `get_run_status`, then `explain_reuse` | `cache_reuse` counts units per reason; `explain_reuse` names changed settings and inputs. Command line and Python only; curator reasons are not stored. |
 | Diagnose a failure | `diagnose_run` | Suggested actions are hypotheses to verify against logs and provenance. |
 | Inspect accepted outputs | `query_artifacts`, `get_step_result` | `get_step_result` preserves each output `role` and lists `available_roles`; membership references are not quality verdicts. |
 | Discover metric schema & values | `inspect_metrics` | `view="schema"` discovers exact nested paths and unrounded min/max before `assess_outcomes`; `view="values"` reads exact unrounded JSON (`role` auto-selects if unique). |

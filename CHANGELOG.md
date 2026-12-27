@@ -7,6 +7,12 @@ User-facing changes are recorded here using
 
 ### Added
 
+- See why a step ran again. The run output gives each step's reason, creator
+  steps count reused and recomputed units in
+  `StepResult.metadata["cache_reuse"]`, and `artisan inspect run explain_reuse`
+  names the settings and inputs that differ from the previous attempt. Curator
+  operations can no longer set a `cache_reuse` metadata key. See
+  [why a step ran again](docs/how-to-guides/configuring-execution.md#see-why-a-step-ran-again).
 - Ask which run and settings produced a result. `read_history` in
   `artisan.visualization` lists the accepted outputs of every run in a store,
   with the `query_history` inspection and the `artisan_query_history` MCP tool
