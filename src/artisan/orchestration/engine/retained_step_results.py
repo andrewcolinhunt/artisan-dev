@@ -19,6 +19,7 @@ from artisan.schemas.enums import CachePolicy, FailurePolicy, TablePath
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.step_admission import ADMISSION_DIGEST, StepAdmission
 from artisan.schemas.orchestration.step_lifecycle import (
+    TERMINAL_STEP_STATUSES,
     CancellationAcknowledgement,
     CancellationStatus,
     StepDisposition,
@@ -348,6 +349,8 @@ class RetainedStepResults:
             terminal = None
             with self.committer._read_snapshot() as read:
                 state = read_step_attempt(read, step_run_id).state
+                if state.status in TERMINAL_STEP_STATUSES:
+                    return state.to_step_result()
                 admission = read_step_admission_for(self.committer, state)
                 if not admission.assignments:
                     return state.to_step_result()

@@ -25,6 +25,7 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
 from deltalake import DeltaTable
+from deltalake.exceptions import CommitFailedError
 from deltalake.transaction import AddAction, CommitProperties
 from fsspec import AbstractFileSystem
 from fsspec.implementations.local import LocalFileSystem
@@ -890,7 +891,11 @@ def append_table_files(
     statistics_columns: list[str],
     target_bytes: int = FILE_BYTES,
 ) -> int:
-    """Write bounded files then register the complete effect in one transaction."""
+    """Write bounded files then register the complete effect in one transaction.
+
+    Raises:
+        StoreIntegrityError: If another writer changed the table after ``snapshot``.
+    """
     if target_bytes <= 0:
         msg = "Delta file target must be positive"
         raise ValueError(msg)
@@ -977,13 +982,24 @@ def append_table_files(
             if writer is not None:
                 writer.close()
         if actions:
-            snapshot.delta.create_write_transaction(
-                list(actions),
-                mode="append",
-                schema=snapshot.delta.schema(),
-                partition_by=snapshot.partitions,
-                commit_properties=CommitProperties(max_commit_retries=0),
-            )
+            try:
+                snapshot.delta.create_write_transaction(
+                    list(actions),
+                    mode="append",
+                    schema=snapshot.delta.schema(),
+                    partition_by=snapshot.partitions,
+                    commit_properties=CommitProperties(max_commit_retries=0),
+                )
+            except CommitFailedError as error:
+                following = f"{snapshot.version + 1:020d}.json"
+                if snapshot.fs.exists(uri_join(snapshot.path, "_delta_log", following)):
+                    msg = (
+                        "Another process changed the store while this one was writing "
+                        "to it, for example by abandoning its step. This write was "
+                        "refused. Stop this process."
+                    )
+                    raise StoreIntegrityError(msg) from error
+                raise
     return sum(json.loads(action.stats)["numRecords"] for action in actions)
 
 

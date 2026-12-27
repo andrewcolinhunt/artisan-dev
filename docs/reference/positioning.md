@@ -143,8 +143,8 @@ Account for these current boundaries when deciding where Artisan fits:
   integration by hand takes more boilerplate than writing a plain function.
   The return appears when methods are reused across studies, scaled across
   workers, or authored with coding agents against Artisan's skills.
-- **Single-writer storage:** Only one pipeline controller or offline repair
-  process may mutate a Delta store at a time. Today, teams collaborate by
+- **Single-writer storage:** Only one process can write to a Delta store at a
+  time, and Artisan refuses a second one. Today, teams collaborate by
   sharing versioned domain packages and by sharing read-only evidence through
   sanitized
   [publication exports](../how-to-guides/exporting-publication-stores.md), not

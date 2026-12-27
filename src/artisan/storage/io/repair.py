@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import closing
+
 from fsspec import AbstractFileSystem
 from fsspec.utils import get_protocol
 
@@ -30,9 +32,9 @@ def repair_store(
     preserve_staging: bool = False,
     files_root: str | None = None,
 ) -> RepairReport:
-    """Report evidence or finish durable selections under exclusive offline ownership.
+    """Report evidence or finish durable selections while no other process writes.
 
-    Inspection changes no storage. Applying repair first audits the store, then
+    Inspection changes no storage and can run beside a writer. Applying repair first audits the store, then
     finishes only existing winners and immutable plans using ordinary recovery.
     Unclaimed staging and unresolved worker ownership remain unchanged. Repair
     never chooses a different winner, infers worker exit or retries science.
@@ -48,6 +50,9 @@ def repair_store(
 
     Returns:
         Evidence findings, including unresolved and blocking conditions.
+
+    Raises:
+        StoreInUseError: If ``apply`` is set while another process is writing.
     """
     validate_persistable_uri(staging_root)
     protocols = fs.protocol
@@ -56,10 +61,15 @@ def repair_store(
         msg = "Repair staging root must use the configured storage backend"
         raise ValueError(msg)
     committer = open_configured_store(
-        delta_root, files_root=files_root, fs=fs, storage_options=storage_options
+        delta_root,
+        files_root=files_root,
+        fs=fs,
+        storage_options=storage_options,
+        writer="a store repair" if apply else None,
     )
-    if apply:
+    if not apply:
+        return inspect_retained_store(committer, staging_root=staging_root)
+    with closing(committer):
         return apply_retained_repair(
             committer, staging_root=staging_root, preserve_staging=preserve_staging
         )
-    return inspect_retained_store(committer, staging_root=staging_root)

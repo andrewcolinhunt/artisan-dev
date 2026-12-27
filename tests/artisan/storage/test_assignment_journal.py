@@ -189,6 +189,36 @@ def test_delivery_id_cannot_be_claimed_by_two_units(backend_fs, tmp_path: Path) 
     assert journal.state(other.assignment).winner is None
 
 
+def test_claim_decided_before_another_process_cancelled_is_refused(
+    backend_fs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fs, _, root = backend_fs
+    case = retained_case(tmp_path, kind="empty")
+    attempt = case.completion().delivery.attempt
+    paused = _journal(backend_fs)
+    paused.admit(attempt, admission_digest="d" * 32)
+    receipt = _stage(case, attempt, root, fs)
+    append = paused._append
+
+    def append_after_cancellation(snapshot, state, event):
+        _journal(backend_fs).cancel(attempt)
+        return append(snapshot, state, event)
+
+    monkeypatch.setattr(paused, "_append", append_after_cancellation)
+    with (
+        capture_retained_delivery(
+            receipt, case.boundary, expected_recipe=case.recipe, fs=fs
+        ) as captured,
+        pytest.raises(StoreIntegrityError, match="Another process changed the store"),
+    ):
+        paused.claim(receipt, captured)
+
+    state = _journal(backend_fs).state(attempt.assignment)
+    assert state is not None
+    assert state.cancelled
+    assert state.winner is None
+
+
 def test_orphan_and_substituted_capture_cannot_claim(
     backend_fs, tmp_path: Path
 ) -> None:

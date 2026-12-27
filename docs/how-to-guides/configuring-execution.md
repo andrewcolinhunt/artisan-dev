@@ -283,7 +283,7 @@ new run does not scan orphan staging and claim arbitrary old output. Recovery
 can finish a result whose acceptance claim was already recorded; it cannot
 turn an unclaimed late result into success after cancellation.
 
-With other writers stopped, inspect the store before applying repair:
+Inspect the store before applying repair:
 
 ```bash
 artisan store repair --delta-root runs/delta --staging-root runs/staging
@@ -324,3 +324,41 @@ still active (pass `--skip-remote-check` only when remote inspection is
 unavailable after independently confirming termination). Already-accepted unit
 winners remain committed and are automatically reused from cache when the
 resumed pipeline re-submits the step.
+
+### A store that another process is writing
+
+One process writes to a store at a time. A second one that creates or resumes a
+pipeline, replays an execution, applies repair, or abandons a step stops with
+`StoreInUseError`:
+
+```text
+This store is being written by run 'campaign_20260309_091402_5f0c1a2b' (process
+4121 on 'node-3', since 2026-03-09 09:14:05 UTC). Wait for it to finish, or stop
+it first.
+```
+
+- **The other run is still working:** wait, or use another store. You can inspect
+  the store meanwhile, because reading never waits for a writer.
+- **The other run is finished, but its process is still open,** for example in a
+  notebook: call `pipeline.finalize()` or `pipeline.close()` there, or stop that
+  process. A `with` block does this for you, also after an error or Ctrl-C.
+- **The other process no longer responds:** stop it. Its lock goes with it, even
+  after `kill -9`, so there is no lock file to delete. Then abandon its step as
+  above.
+- **You cannot reach it,** for example because its host is gone: confirm that the
+  controller and the step's workers have stopped and can never continue, then add
+  `--take-over` to `abandon-step`. That command ignores the lock. Never use it for
+  a process that is only paused and may continue. If the old controller continues
+  anyway, the step stays abandoned. Other writes to the store stay refused until
+  the lock is released.
+- **`abandon-step` asks for a repair:** the controller stopped while it was saving
+  results, and `--take-over` cannot skip that. Stop the old process first, because
+  `repair --apply` is refused while it holds the store. Then run
+  `artisan store repair --apply`, and abandon the step if it is still unfinished.
+
+Several pipelines in one process can use one store, one after another or at the
+same time.
+
+Some shared filesystems reject file locks. Artisan then warns once and continues
+without this protection. Others apply a lock only within one host, which Artisan
+cannot detect. In both cases, make sure yourself that only one process writes.

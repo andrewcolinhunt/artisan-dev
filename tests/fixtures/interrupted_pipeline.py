@@ -5,9 +5,12 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+import polars as pl
 
 from artisan.operations.curator import IngestCSV
 from artisan.operations.examples import DataGeneratorWithMetrics
@@ -38,6 +41,32 @@ def submit_source(pipeline: PipelineManager, operation: str, root: Path) -> Step
     return pipeline.submit(
         DataGeneratorWithMetrics, params={"count": 2, "seed": 7}, name="source"
     )
+
+
+def interrupt_pipeline(
+    root: Path, operation: str, module: str | None, location: str
+) -> tuple[str, str]:
+    """Kill a run in its own process and return its run and step identities."""
+    (root / "source.csv").write_text("value\n1\n2\n")
+    process = subprocess.run(
+        [sys.executable, "-m", "fixtures.interrupted_pipeline"],
+        input=json.dumps(
+            {
+                "root": str(root),
+                "operation": operation,
+                "module": module,
+                "location": location,
+            }
+        ),
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=60,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+    )
+    assert process.returncode == INTERRUPTED, process.stderr
+    steps = pl.read_delta(str(root / "delta/orchestration/steps"))
+    return steps["pipeline_run_id"][0], steps["step_run_id"][0]
 
 
 def _exit_after_table(module_name: str, table_path: str) -> None:

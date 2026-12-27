@@ -9,7 +9,6 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import polars as pl
-from deltalake import WriterProperties
 
 from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
 from artisan.schemas.enums import TablePath
@@ -38,17 +37,15 @@ from artisan.storage.core.step_history import (
     validate_step_history,
 )
 from artisan.storage.core.store_format import assert_retained_store
-from artisan.storage.core.table_schemas import STEPS_SCHEMA, get_physical_schema
+from artisan.storage.core.table_schemas import STEPS_SCHEMA, get_natural_key
 from artisan.storage.io.admission import read_admission_record
+from artisan.storage.io.delta_files import DeltaSnapshot, append_table_files
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.step_admission import (
     publish_step_admission,
     read_step_admission,
 )
 from artisan.storage.io.terminal_plan import read_terminal_plan
-from artisan.utils.path import uri_join
-
-WRITER_PROPS = WriterProperties(compression="ZSTD")
 
 
 class RetainedStepTracker:
@@ -58,8 +55,6 @@ class RetainedStepTracker:
         self.committer = committer
         self._delta_root = committer.delta_root
         self._fs = committer.fs
-        self._storage_options = committer.storage_options
-        self._steps_path = uri_join(self._delta_root, TablePath.STEPS)
         self._pipeline_run_id = pipeline_run_id
         self._lock = threading.RLock()
         assert_retained_store(self._delta_root, self._fs)
@@ -86,6 +81,7 @@ class RetainedStepTracker:
             self.committer.create_type_tables()
             with self.committer._read_snapshot() as read:
                 existing = find_step_attempt(read, record.step_run_id)
+                steps = read.snapshot(TablePath.STEPS.value)
             if existing is not None:
                 current = existing.state
                 if self._record_matches(current, record):
@@ -95,7 +91,7 @@ class RetainedStepTracker:
             row = self._base_row(record, StepStatus.PENDING, state_sequence=0)
             validate_step_history([row])
             state = decode_step_state(row)
-            self._write_row(row)
+            self._write_row(row, steps)
             return state
 
     def transition(
@@ -120,6 +116,7 @@ class RetainedStepTracker:
                 raise PersistenceIntegrityError(msg)
             with self.committer._read_snapshot() as read:
                 history = read_step_attempt(read, step_run_id)
+                steps = read.snapshot(TablePath.STEPS.value)
             row, current = self._prepare_transition_row(
                 step_run_id,
                 expected,
@@ -133,7 +130,7 @@ class RetainedStepTracker:
             if row is None:
                 return current
             state = decode_step_state(row)
-            self._write_row(row)
+            self._write_row(row, steps)
             return state
 
     def prepare_terminal_candidate(
@@ -260,6 +257,7 @@ class RetainedStepTracker:
         with self.committer._lock, self._lock:
             with self.committer._read_snapshot() as read:
                 history = read_step_attempt(read, step_run_id)
+                steps = read.snapshot(TablePath.STEPS.value)
             current = history.state
             if current.status not in TERMINAL_STEP_STATUSES and (
                 read_terminal_plan(self._delta_root, step_run_id, self._fs) is not None
@@ -294,7 +292,7 @@ class RetainedStepTracker:
             if outcome.status != CancellationStatus.REQUESTED and outcome.message:
                 row["error"] = outcome.message
             state = decode_step_state(row)
-            self._write_row(row)
+            self._write_row(row, steps)
             return state
 
     def skip_pending(self, step_run_id: str) -> StepResult:
@@ -534,18 +532,20 @@ class RetainedStepTracker:
             and current.metadata == (metadata or result.metadata)
         )
 
-    def _write_row(self, row: dict[str, Any]) -> None:
-        """Append one physical snapshot."""
-        df = pl.DataFrame([row], schema=STEPS_SCHEMA).with_columns(
+    def _write_row(self, row: dict[str, Any], steps: DeltaSnapshot) -> None:
+        """Append one row, unless the table changed since it was read as ``steps``.
+
+        A controller that decided on the row before another process abandoned its
+        step is refused here.
+        """
+        frame = pl.DataFrame([row], schema=STEPS_SCHEMA).with_columns(
             pl.lit(None).cast(pl.String).alias("logical_commit_id")
         )
-        df = df.cast(pl.Schema(get_physical_schema(TablePath.STEPS)))
-        delta_write_options: dict[str, Any] = {"writer_properties": WRITER_PROPS}
-        df.write_delta(
-            self._steps_path,
-            mode="append",
-            storage_options=self._storage_options,
-            delta_write_options=delta_write_options,
+        append_table_files(
+            steps,
+            [frame.cast(pl.Schema(steps.schema))],
+            step_number=row["step_number"],
+            statistics_columns=list(get_natural_key(TablePath.STEPS)),
         )
 
     @staticmethod

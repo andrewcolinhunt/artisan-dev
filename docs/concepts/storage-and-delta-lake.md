@@ -66,6 +66,7 @@ The store separates artifact content, provenance, and orchestration history:
 delta_root/
 ├── _artisan/
 │   ├── store.json              Store format and version manifest
+│   ├── writer.lock             Locked by the process that writes to the store
 │   ├── ownership-resolutions/  Immutable operator confirmations for unknown cancellation states
 │   ├── diagnostics/            Non-authoritative delivery, progress, dispatch, and abandonment diagnostics
 │   ├── ...                     Immutable admissions, seals, and commit plans
@@ -399,8 +400,16 @@ unfinished attempt.
 not make them acceptance authority. Diagnostic replay attempts cannot become
 ordinary cache entries or supply ordinary recovery results.
 
-Only one controller or offline repair process may mutate a store at a time.
-Confirm that the previous writer has stopped before recovery. Use
+Only one process writes to a store at a time. Creating or resuming a pipeline,
+replaying an execution, `artisan store repair --apply`, and `artisan store
+abandon-step` take a lock on `_artisan/writer.lock`. A second process is refused
+with `StoreInUseError`, which names the run, process, host, and start time of the
+first. Pipelines in one process share the lock and can run at the same time.
+Readers never take it. The operating system releases the lock when the process
+ends, however it ends, so the file never needs to be removed. See
+[a store that another process is writing](../how-to-guides/configuring-execution.md#a-store-that-another-process-is-writing).
+
+Use
 [explicit store repair](../how-to-guides/configuring-execution.md#recovering-from-crashes)
 to inspect evidence read-only, then apply eligible recovery deliberately. The
 supported repair path does not modify incompatible store manifests or fabricate missing decisions.

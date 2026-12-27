@@ -181,7 +181,8 @@ print(summary["overall_success"])
 ```
 
 Call `finalize()` when you have finished submitting steps, including when every
-step used `run()`. It releases the pipeline's executor and runner resources.
+step used `run()`. It releases the pipeline's executor and runner resources, and
+lets [another process write to the store](configuring-execution.md#a-store-that-another-process-is-writing).
 `overall_success` is true when the run has at least one step and every current
 step succeeded or was skipped. When skipped work matters, check `status` and
 `skip_reason` in each entry of `summary["steps"]`.
@@ -229,7 +230,8 @@ with PipelineManager.create(
 ```
 
 Leaving the block finalizes the pipeline. For a notebook that adds steps across
-cells, keep the manager open and call `finalize()` in the last cell.
+cells, keep the manager open and call `finalize()` in the last cell. Until then,
+other processes can read the store but not write to it.
 
 ### Step-level overrides
 

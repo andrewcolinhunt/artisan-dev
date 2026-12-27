@@ -197,6 +197,7 @@ class ErrorCode:
     STORE_INTEGRITY_FAILED = "store_integrity_failed"
     COMMIT_FAILED = "commit_failed"
     INCOMPATIBLE_STORE = "incompatible_store"
+    STORE_IN_USE = "store_in_use"
     APPLICATION_REGISTRATION_FAILED = "application_registration_failed"
 
     INPUT_RESOLUTION_FAILED = "input_resolution_failed"
@@ -340,6 +341,25 @@ class IncompatibleStoreError(ArtisanError):
             message=message,
             error_type="config",
             recovery_hint="CHECK_INPUT",
+        )
+
+
+class StoreInUseError(ArtisanError):
+    """Raised when another process is writing to the store."""
+
+    def __init__(self, message: str) -> None:
+        """Refuse a second writing process with a description of the first."""
+        super().__init__(
+            code=ErrorCode.STORE_IN_USE,
+            message=message,
+            error_type="runtime",
+            recovery_hint="RETRY_LATER",
+            hint=(
+                "Reading the store still works. If that process no longer responds, "
+                "stop it, which frees the store. If you cannot reach it and it will "
+                "never continue, end its step with "
+                "`artisan store abandon-step --take-over`."
+            ),
         )
 
 

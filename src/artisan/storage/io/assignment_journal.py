@@ -99,12 +99,12 @@ class _VerifiedJournalState:
 
 
 class AssignmentJournal:
-    """Serialize decisions through one controller instance for one store.
+    """Serialize one process's decisions for one store.
 
-    Provider workers never write this journal. All acceptance and cancellation
-    paths of the controller must share this instance. Concurrent independent
-    controllers are outside the store's writer contract. Construction is read-only;
-    candidate store initialization calls ``initialize`` explicitly.
+    Provider workers never write this journal. Only the process that holds the
+    store's writer lock does, and its controllers pass the same ``lock``.
+    Construction is read-only; candidate store initialization calls
+    ``initialize`` explicitly.
     """
 
     def __init__(
@@ -113,12 +113,13 @@ class AssignmentJournal:
         *,
         fs: AbstractFileSystem,
         storage_options: dict[str, str] | None = None,
+        lock: threading.RLock | None = None,
     ) -> None:
         assert_retained_store(delta_root, fs)
         self._path = uri_join(delta_root, ASSIGNMENT_DECISIONS_PATH)
         self._fs = fs
         self._storage_options = storage_options or {}
-        self._lock = threading.RLock()
+        self._lock = threading.RLock() if lock is None else lock
         self._verified_journal: _VerifiedJournalState | None = None
 
     def _is_local_watermark(self) -> bool:
@@ -130,15 +131,14 @@ class AssignmentJournal:
 
     def _sync_or_snapshot_state(
         self, assignment: AssignmentIdentity
-    ) -> tuple[
-        _VerifiedJournalState | None, DeltaSnapshot | None, AssignmentState | None
-    ]:
+    ) -> tuple[_VerifiedJournalState | None, DeltaSnapshot, AssignmentState | None]:
+        """Read one unit with the table version that a decision on it appends to."""
         if self._is_local_watermark():
             journal_state, _, _, _ = self._sync_incremental_journal()
             if journal_state is not None:
                 return (
                     journal_state,
-                    None,
+                    self._snapshot(version=journal_state.verified_version),
                     _fold_assignment_state(journal_state, assignment),
                 )
         snapshot = self._snapshot()
@@ -226,8 +226,6 @@ class AssignmentJournal:
                     )
                     raise StoreIntegrityError(msg)
                 return state
-            if snapshot is None:
-                snapshot = self._snapshot()
             event = AssignmentDecision(
                 sequence=0 if state is None else state.sequence + 1,
                 action="admit",
@@ -244,8 +242,6 @@ class AssignmentJournal:
             state = _require_attempt(raw, attempt)
             if state.cancelled:
                 return state
-            if snapshot is None:
-                snapshot = self._snapshot()
             return self._append(
                 snapshot,
                 state,
@@ -277,12 +273,9 @@ class AssignmentJournal:
             if journal_state is not None:
                 _require_delivery_unclaimed(journal_state, receipt)
             else:
-                assert snapshot is not None
                 _require_unique_delivery(snapshot, receipt)
             if state.winner is not None:
                 return _require_receipt(state.winner, receipt)
-            if snapshot is None:
-                snapshot = self._snapshot()
             result = self._append(
                 snapshot,
                 state,
@@ -561,7 +554,6 @@ class AssignmentJournal:
                     raise StoreIntegrityError(msg)
                 _require_delivery_unclaimed(journal_state, receipt)
             else:
-                assert snapshot is not None
                 source = _read_state(snapshot, receipt.delivery.attempt.assignment)
                 if source is None or source.winner is None:
                     msg = "Reuse source has no durable controller winner claim"
@@ -570,8 +562,6 @@ class AssignmentJournal:
             _require_receipt(source.winner, receipt)
             if state.reuse is not None:
                 return _require_reuse_receipt(state.reuse, receipt)
-            if snapshot is None:
-                snapshot = self._snapshot()
             result = self._append(
                 snapshot,
                 state,
@@ -606,12 +596,15 @@ class AssignmentJournal:
             self.require_winner(receipt)
             return _require_reuse_receipt(state.reuse, receipt)
 
-    def _snapshot(self, *, allow_log_advance: bool = False) -> DeltaSnapshot:
+    def _snapshot(
+        self, *, version: int | None = None, allow_log_advance: bool = False
+    ) -> DeltaSnapshot:
         return DeltaSnapshot(
             self._path,
             ASSIGNMENT_DECISIONS_SCHEMA,
             fs=self._fs,
             storage_options=self._storage_options,
+            version=version,
             allow_log_advance=allow_log_advance,
         )
 

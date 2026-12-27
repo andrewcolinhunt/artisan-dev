@@ -7,7 +7,7 @@ import os
 import posixpath
 import re
 import uuid
-from contextlib import suppress
+from contextlib import closing, suppress
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -86,6 +86,7 @@ def abandon_unfinished_step(
     files_root: str | None = None,
     storage: StorageConfig | None = None,
     verify_remote: bool = True,
+    take_over: bool = False,
 ) -> AbandonStepResult:
     """Finalize an interrupted step or resolve ``CancellationStatus.UNKNOWN`` offline.
 
@@ -106,11 +107,17 @@ def abandon_unfinished_step(
         verify_remote: When ``True``, check recorded Modal dispatch receipts and
             refuse abandonment if any remote parent or callback call is still
             ``PENDING`` or ``RUNNING``.
+        take_over: Abandon the step even while another process holds the store.
+            That process must be stopped, or unable to continue, for example
+            because its host is gone. Never let it continue afterwards. If it
+            does, the step stays abandoned.
 
     Returns:
         ``AbandonStepResult`` describing the durable transition performed.
 
     Raises:
+        StoreInUseError: When another process is writing and ``take_over`` is
+            not set.
         ValueError: When confirmation/reason/staging_root is invalid or the step
             is unknown or already cleanly terminal.
         StoreIntegrityError: When store integrity is blocking, a frozen terminal
@@ -131,15 +138,18 @@ def abandon_unfinished_step(
 
     validate_persistable_uri(staging_root)
     committer = bind_configured_store(
-        delta_root, files_root=files_root, storage=storage
+        delta_root,
+        files_root=files_root,
+        storage=storage,
+        writer=None if take_over else f"the abandonment of step {step_run_id!r}",
     )
-    protocols = committer.fs.protocol
-    protocols = (protocols,) if isinstance(protocols, str) else protocols
-    if not staging_root.strip() or get_protocol(staging_root) not in protocols:
-        msg = "Abandonment staging root must use the configured storage backend"
-        raise ValueError(msg)
+    with closing(committer), committer._lock:
+        protocols = committer.fs.protocol
+        protocols = (protocols,) if isinstance(protocols, str) else protocols
+        if not staging_root.strip() or get_protocol(staging_root) not in protocols:
+            msg = "Abandonment staging root must use the configured storage backend"
+            raise ValueError(msg)
 
-    with committer._lock:
         committer._verified_proof = None
         committer._verified_steps = None
         committer._table_indices.clear()
@@ -199,8 +209,9 @@ def abandon_unfinished_step(
             is not None
         ):
             msg = (
-                f"Step attempt {step_run_id} already has a frozen terminal plan; "
-                "run `artisan store repair --apply` first to finish committing it"
+                f"Step attempt {step_run_id} already has a frozen terminal plan. "
+                "Make sure that its controller has stopped, then run "
+                "`artisan store repair --apply` to finish committing it"
             )
             raise StoreIntegrityError(msg)
 
@@ -224,8 +235,9 @@ def abandon_unfinished_step(
                     if owner in incomplete_owners:
                         msg = (
                             f"Step attempt {step_run_id} has claimed winning unit(s) with "
-                            "incomplete commits; run `artisan store repair --apply` first "
-                            "to preserve completed work"
+                            "incomplete commits. Make sure that its controller has "
+                            "stopped, then run `artisan store repair --apply` to "
+                            "preserve completed work"
                         )
                         raise StoreIntegrityError(msg)
 

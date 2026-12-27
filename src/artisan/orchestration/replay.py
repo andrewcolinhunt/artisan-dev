@@ -107,6 +107,7 @@ def replay_execution(
 
     Raises:
         ArtisanError: Source, trusted definitions or replacements fail preflight.
+        StoreInUseError: Another process is writing to the store.
         StoreIntegrityError: Required store evidence is inconsistent.
         ValueError: Root configuration or definition selection is invalid.
     """
@@ -118,101 +119,87 @@ def replay_execution(
     bootstrap_applications(modules, purpose="replay")
     storage = StorageConfig() if storage is None else storage
     committer = open_configured_store(
-        delta_root, files_root=files_root, storage=storage
+        delta_root,
+        files_root=files_root,
+        storage=storage,
+        writer=f"a replay of execution {execution_run_id!r}",
     )
-    source = read_execution_source(committer, execution_run_id)
-    if source is None:
-        raise _error(
-            ErrorCode.REPLAY_EXECUTION_NOT_FOUND, "Unknown completed execution ID"
-        )
-    runner = _select_runner(committer, source, step_runner)
-    dispatch = _diagnostic_dispatch(
-        committer,
-        storage,
-        runtime_replacements or {},
-        working_root,
-        staging_root,
-        modules,
-    )
-    resources = runner_resources or RunnerResources.model_validate({})
-    if isinstance(source, CuratorExecutionSource):
-        if not isinstance(runner, CuratorRunner):
-            msg = (
-                f"Curator replay requires a CuratorRunner; got {type(runner).__name__}"
-            )
-            raise TypeError(msg)
-        if definitions or not issubclass(operation, OperationDefinition):
+    with committer.close_on_failure():
+        source = read_execution_source(committer, execution_run_id)
+        if source is None:
             raise _error(
-                ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
-                "Curator replay requires one explicit operation class",
+                ErrorCode.REPLAY_EXECUTION_NOT_FOUND, "Unknown completed execution ID"
             )
-        replay = prepare_curator_replay(
+        runner = _select_runner(committer, source, step_runner)
+        dispatch = _diagnostic_dispatch(
             committer,
-            execution_run_id,
-            operation_class=operation,
-            configuration_replacements=configuration_replacements or {},
-            runtime_replacements=dispatch.runtime_env,
-            allow_code_change=allow_code_change,
+            storage,
+            runtime_replacements or {},
+            working_root,
+            staging_root,
+            modules,
         )
-        execution: CreatorStep | CuratorStep = CuratorStep(
-            curator_replay_record(replay, runner_name=runner.name),
-            source=replay,
-            tracker=RetainedStepTracker(committer, f"replay-{uuid4().hex}"),
-            runner=runner,
-            dispatch=dispatch,
-            replay_resources=resources,
-        )
-        manager_dispatch = dispatch
-    else:
-        if not isinstance(runner, AssignmentRunner):
-            msg = (
-                "Scientific replay requires an AssignmentRunner; "
-                f"got {type(runner).__name__}"
+        resources = runner_resources or RunnerResources.model_validate({})
+        if isinstance(source, CuratorExecutionSource):
+            if not isinstance(runner, CuratorRunner):
+                msg = f"Curator replay requires a CuratorRunner; got {type(runner).__name__}"
+                raise TypeError(msg)
+            if definitions or not issubclass(operation, OperationDefinition):
+                raise _error(
+                    ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
+                    "Curator replay requires one explicit operation class",
+                )
+            replay = prepare_curator_replay(
+                committer,
+                execution_run_id,
+                operation_class=operation,
+                configuration_replacements=configuration_replacements or {},
+                runtime_replacements=dispatch.runtime_env,
+                allow_code_change=allow_code_change,
             )
-            raise TypeError(msg)
-        if configuration_replacements:
-            raise _error(
-                ErrorCode.REPLAY_CONFIGURATION_INVALID,
-                "Scientific replay restores parameters from its captured recipe",
+            execution: CreatorStep | CuratorStep = CuratorStep(
+                curator_replay_record(replay, runner_name=runner.name),
+                source=replay,
+                tracker=RetainedStepTracker(committer, f"replay-{uuid4().hex}"),
+                runner=runner,
+                dispatch=dispatch,
+                replay_resources=resources,
             )
-        captured = prepare_retained_replay(
-            committer,
-            execution_run_id,
-            registered_definitions=registered,
-            runtime_replacements=dispatch.runtime_env,
-            allow_code_change=allow_code_change,
-        )
-        if captured.plan.definition is not operation:
-            raise _error(
-                ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
-                "Supplied root operation differs from the captured root",
+            manager_dispatch = dispatch
+        else:
+            if not isinstance(runner, AssignmentRunner):
+                msg = (
+                    "Scientific replay requires an AssignmentRunner; "
+                    f"got {type(runner).__name__}"
+                )
+                raise TypeError(msg)
+            if configuration_replacements:
+                raise _error(
+                    ErrorCode.REPLAY_CONFIGURATION_INVALID,
+                    "Scientific replay restores parameters from its captured recipe",
+                )
+            captured = prepare_retained_replay(
+                committer,
+                execution_run_id,
+                registered_definitions=registered,
+                runtime_replacements=dispatch.runtime_env,
+                allow_code_change=allow_code_change,
             )
-        execution = CreatorStep.from_replay(
-            captured,
-            committer=committer,
-            runner=runner,
-            dispatch=dispatch.for_assignments(),
-            storage=storage,
-            runner_resources=resources,
-        )
-        manager_dispatch = replace(dispatch, runtime_env=captured.runtime_env)
-    run_id = execution.tracker._pipeline_run_id
-    config = PipelineConfig(
-        name=run_id,
-        pipeline_run_id=run_id,
-        delta_root=dispatch.delta_root,
-        files_root=dispatch.files_root,
-        staging_root=dispatch.staging_root,
-        working_root=str(dispatch.working_root),
-        storage=dispatch.storage,
-        application_modules=dispatch.application_modules,
-        default_step_runner=runner.name,
-        skip_cache=True,
-        recover_staging=False,
-        preserve_staging=dispatch.preserve_staging,
-        preserve_working=dispatch.preserve_working,
-    )
-    manager = PipelineManager._open_run(committer, manager_dispatch, config, runner)
+            if captured.plan.definition is not operation:
+                raise _error(
+                    ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
+                    "Supplied root operation differs from the captured root",
+                )
+            execution = CreatorStep.from_replay(
+                captured,
+                committer=committer,
+                runner=runner,
+                dispatch=dispatch.for_assignments(),
+                storage=storage,
+                runner_resources=resources,
+            )
+            manager_dispatch = replace(dispatch, runtime_env=captured.runtime_env)
+        manager = _open_manager(committer, execution, manager_dispatch, runner)
     try:
         with manager:
             result = manager._queue_step(execution).result()
@@ -247,6 +234,32 @@ def replay_execution(
             "The selected provider and software are resolved for this diagnostic run.",
         ],
     )
+
+
+def _open_manager(
+    committer: RetainedCommitter,
+    execution: CreatorStep | CuratorStep,
+    dispatch: CuratorDispatch,
+    runner: StepRunner,
+) -> PipelineManager:
+    """Open the run that executes only this replay."""
+    run_id = execution.tracker._pipeline_run_id
+    config = PipelineConfig(
+        name=run_id,
+        pipeline_run_id=run_id,
+        delta_root=dispatch.delta_root,
+        files_root=dispatch.files_root,
+        staging_root=dispatch.staging_root,
+        working_root=str(dispatch.working_root),
+        storage=dispatch.storage,
+        application_modules=dispatch.application_modules,
+        default_step_runner=runner.name,
+        skip_cache=True,
+        recover_staging=False,
+        preserve_staging=dispatch.preserve_staging,
+        preserve_working=dispatch.preserve_working,
+    )
+    return PipelineManager._open_run(committer, dispatch, config, runner)
 
 
 def _registered_definitions(

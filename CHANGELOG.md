@@ -72,6 +72,15 @@ User-facing changes are recorded here using
 
 ### Changed
 
+- **A store has one writing process at a time.** Two processes that wrote to one
+  store could leave a duplicate row that `repair` cannot fix. Creating or resuming a
+  pipeline, replay, `artisan store repair --apply`, and `abandon-step` now fail with
+  `StoreInUseError` while another process writes, and name its run, process, host, and
+  start time. `finalize()`, `close()`, the end of a `with` block, or the end of the
+  process frees the store. Reading is unaffected, and pipelines in one process can
+  still share a store. `abandon-step --take-over` ignores the lock of a controller that
+  can never continue. See
+  [a store that another process is writing](docs/how-to-guides/configuring-execution.md#a-store-that-another-process-is-writing).
 - **A step with empty inputs no longer stops the rest of the run.** Only steps
   that need its outputs are skipped; other branches run. `ZIP` pairing with one
   empty input now skips the step instead of failing it. `StepResult.output(role)`

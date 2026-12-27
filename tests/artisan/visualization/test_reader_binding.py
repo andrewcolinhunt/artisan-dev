@@ -65,7 +65,7 @@ def test_configured_open_preserves_exact_fs_options_and_custom_root(
             storage_options=options,
         )
     opened.assert_called_once_with(
-        delta_root, files_root, fs=fs, storage_options=options
+        delta_root, files_root, fs=fs, storage_options=options, writer=None
     )
     checked.assert_called_once_with(opened.return_value)
 
