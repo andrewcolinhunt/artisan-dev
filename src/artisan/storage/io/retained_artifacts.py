@@ -91,37 +91,16 @@ def validate_retained_membership(
 
     Staged artifacts are read one at a time, and again when a caller looks one up.
     Without boundary artifacts the inputs are by reference. Their content is not
-    here to check, so the result may only pass inputs on.
+    here to check, so new artifacts can refer to them only by ID.
     """
     boundary = projection.boundary_addresses()
-    if boundary_artifacts is None:
-        if staged or any(
-            item.address not in boundary for item in projection.occurrences
-        ):
-            msg = "A result with inputs by reference cannot hold new artifacts"
-            raise StoreIntegrityError(msg)
-        return OccurrenceArtifacts.in_memory({})
-    if set(boundary_artifacts) != boundary:
-        msg = "Trusted artifact inventory must match the frozen boundary exactly"
-        raise StoreIntegrityError(msg)
-    expected = {item.address: item for item in projection.occurrences}
     boundary_ids = set()
-    for address, artifact in boundary_artifacts.items():
-        ArtifactOccurrence(address, artifact)
-        artifact.to_row()
-        artifact.verify_external_content(fs=artifact_fs)
-        item = expected[address]
-        if (artifact.artifact_id, artifact.artifact_type) != (
-            item.artifact_id,
-            item.artifact_type,
-        ):
-            msg = "Trusted boundary artifact does not match admitted occurrence"
-            raise StoreIntegrityError(msg)
-        boundary_ids.add(item.artifact_id)
+    if boundary_artifacts is not None:
+        boundary_ids = _verified_boundary(projection, boundary_artifacts, artifact_fs)
     required = {
         item.artifact_id: item
         for item in projection.occurrences
-        if item.artifact_id not in boundary_ids
+        if item.address not in boundary and item.artifact_id not in boundary_ids
     }
     if set(staged) != set(required):
         msg = "Staged content must match retained content absent from trusted inputs"
@@ -137,8 +116,9 @@ def validate_retained_membership(
             msg = "Captured content does not match retained occurrence identity or type"
             raise StoreIntegrityError(msg)
     artifacts = occurrence_artifacts(projection, staged, boundary_artifacts)
-    references = _boundary_references(projection, boundary_artifacts)
-    references |= produced_references(projection, artifacts)
+    references = produced_references(projection, artifacts)
+    if boundary_artifacts is not None:
+        references |= _boundary_references(projection, boundary_artifacts)
     if references != set(projection.references):
         msg = (
             "Sealed required-reference membership differs from artifact type contracts"
@@ -147,12 +127,43 @@ def validate_retained_membership(
     return artifacts
 
 
+def _verified_boundary(
+    projection: BoundaryProjection,
+    boundary_artifacts: Mapping[OccurrenceAddress, Artifact],
+    artifact_fs: AbstractFileSystem | None,
+) -> set[str]:
+    """Match every trusted input to its occurrence and return the input IDs."""
+    if set(boundary_artifacts) != projection.boundary_addresses():
+        msg = "Trusted artifact inventory must match the frozen boundary exactly"
+        raise StoreIntegrityError(msg)
+    expected = {item.address: item for item in projection.occurrences}
+    verified = set()
+    for address, artifact in boundary_artifacts.items():
+        ArtifactOccurrence(address, artifact)
+        artifact.to_row()
+        artifact.verify_external_content(fs=artifact_fs)
+        item = expected[address]
+        if (artifact.artifact_id, artifact.artifact_type) != (
+            item.artifact_id,
+            item.artifact_type,
+        ):
+            msg = "Trusted boundary artifact does not match admitted occurrence"
+            raise StoreIntegrityError(msg)
+        verified.add(item.artifact_id)
+    return verified
+
+
 def occurrence_artifacts(
     projection: BoundaryProjection,
     staged: Mapping[str, Artifact],
-    boundary_artifacts: Mapping[OccurrenceAddress, Artifact],
+    boundary_artifacts: Mapping[OccurrenceAddress, Artifact] | None,
 ) -> OccurrenceArtifacts:
-    """View staged content and trusted inputs by producer occurrence."""
+    """View staged content and trusted inputs by producer occurrence.
+
+    Without boundary artifacts an input is known by its ID and type, and looking
+    up its content fails.
+    """
+    boundary_artifacts = boundary_artifacts or {}
     identities = {
         item.address: (item.artifact_id, item.artifact_type)
         for item in projection.occurrences
@@ -166,7 +177,12 @@ def occurrence_artifacts(
         if address in boundary_artifacts:
             return boundary_artifacts[address]
         artifact_id, _ = identities[address]
-        return inputs[artifact_id] if artifact_id in inputs else staged[artifact_id]
+        if artifact_id in inputs:
+            return inputs[artifact_id]
+        if artifact_id not in staged:
+            msg = f"The content of input {artifact_id} stays in the store"
+            raise StoreIntegrityError(msg)
+        return staged[artifact_id]
 
     return OccurrenceArtifacts(identities, read)
 

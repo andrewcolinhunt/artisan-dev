@@ -18,8 +18,8 @@ from artisan.execution.assignment_transport import (
 from artisan.execution.composition import PlanExecution, execute_compiled_plan
 from artisan.execution.compute.local import LocalExecuteRouter
 from artisan.execution.executor import Executor
-from artisan.execution.passthrough import execute_passthrough
 from artisan.execution.scientific_failure import assignment_science
+from artisan.execution.store_free_curator import execute_store_free_curator
 from artisan.execution.worker_reply import capture_delivery_diagnostics_slot
 from artisan.orchestration.runners.assignment import (
     AssignmentSoftware,
@@ -40,6 +40,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
 from artisan.storage.io.admission import CapturedAdmission, load_staged_admission
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_seal import stage_retained_result
+from artisan.storage.io.streamed_seal import StreamedResult, stage_streamed_result
 from artisan.utils.command_supervisor import close_command_scope
 
 
@@ -161,11 +162,15 @@ class NativeRunner:
         ):
             result = self._run_plan(assignment.plan, captured, delivery, executor)
             assert close_command_scope()
+            staging_root = str(context.output_staging_root)
+            successful = SuccessfulDelivery(
+                delivery=delivery, computation_complete=True, cleanup_complete=True
+            )
+            if isinstance(result, StreamedResult):
+                return stage_streamed_result(staging_root, successful, result, fs=fs)
             return stage_retained_result(
-                str(context.output_staging_root),
-                SuccessfulDelivery(
-                    delivery=delivery, computation_complete=True, cleanup_complete=True
-                ),
+                staging_root,
+                successful,
                 result.projection,
                 result.retained_artifacts,
                 fs=fs,
@@ -177,12 +182,16 @@ class NativeRunner:
         captured: CapturedAdmission,
         delivery: DeliveryIdentity,
         executor: Executor,
-    ) -> PlanExecution:
+    ) -> PlanExecution | StreamedResult:
         boundary = captured.record.boundary
         artifacts = captured.artifacts
         if artifacts is None:
-            return execute_passthrough(
-                plan, boundary, step_number=captured.record.step_number
+            return execute_store_free_curator(
+                plan,
+                boundary,
+                executor,
+                invocation_id=delivery.attempt.assignment.assignment_id,
+                step_number=captured.record.step_number,
             )
         roots = {
             address for values in boundary.input_roles().values() for address in values

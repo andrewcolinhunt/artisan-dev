@@ -59,7 +59,7 @@ def _emit(role: str, artifact: Artifact, source: Artifact) -> ArtifactEmission:
 
 def _capture(case: StreamedCase, receipt: SealedDelivery):
     return capture_retained_delivery(
-        receipt, case.artifacts, expected_recipe=case.recipe, fs=LocalFileSystem()
+        receipt, None, expected_recipe=case.recipe, fs=LocalFileSystem()
     )
 
 
@@ -123,14 +123,20 @@ def test_stream_records_occurrences_roles_parents_and_references(
         assert {item.origin_step_number for item in captured.content.values()} == {7}
         produced = {address for members in exports.values() for address in members}
         assert {(edge.source, edge.target) for edge in projection.associations} == {
-            (address, target) for address in case.artifacts for target in produced
+            (address, target)
+            for address in case.boundary.boundary_addresses()
+            for target in produced
         }
         assert projection.parents == projection.associations
         assert projection.support == ()
         config_address, file_address = exports["extra"]
         assert {(edge.source, edge.target) for edge in projection.references} == {
             (config_address, target)
-            for target in (exports["csv"][2], file_address, *case.artifacts)
+            for target in (
+                exports["csv"][2],
+                file_address,
+                *case.boundary.boundary_addresses(),
+            )
         }
 
 
@@ -158,16 +164,13 @@ def test_stream_captures_an_external_file_again_as_it_grows(
         assert len(captured.manifest.external_bindings) == 2
 
 
-def test_stream_releases_each_artifact_and_closes_commands_last(
-    case: StreamedCase, tmp_path: Path
-) -> None:
+def test_stream_releases_each_artifact(case: StreamedCase, tmp_path: Path) -> None:
     alive: list[weakref.ref[Artifact]] = []
 
     def emissions() -> Iterator[ArtifactEmission]:
         for value in range(20):
             gc.collect()
             assert sum(item() is not None for item in alive) <= 1
-            assert not case.closed
             artifact = _csv(value)
             alive.append(weakref.ref(artifact))
             emission = _emit("csv", artifact, case.inputs["data"][0])
@@ -176,7 +179,6 @@ def test_stream_releases_each_artifact_and_closes_commands_last(
             del emission
 
     receipt = case.seal(str(tmp_path / "staging"), emissions(), fs=LocalFileSystem())
-    assert case.closed
     with _capture(case, receipt) as captured:
         assert len(captured.content) == 20
 
@@ -222,60 +224,6 @@ def test_invalid_stream_leaves_no_seal(
     with pytest.raises(error, match=message):
         case.seal(str(staging), emissions(), fs=LocalFileSystem())
     assert not list(staging.rglob("retained-result.json"))
-
-
-def test_stream_requires_an_exact_input_position(tmp_path: Path) -> None:
-    source = boundary_artifact()
-    case = StreamedCase(
-        {"csv": OutputSpec(artifact_type="csv", derives_from=FROM_DATA)},
-        {"data": [source, source]},
-    )
-    with pytest.raises(LineageIntegrityError, match="repeats this artifact"):
-        case.seal(
-            str(tmp_path / "staging"),
-            [_emit("csv", _csv(1), source)],
-            fs=LocalFileSystem(),
-        )
-
-
-def test_stream_keeps_input_content_with_the_input(
-    case: StreamedCase, tmp_path: Path
-) -> None:
-    source = case.inputs["data"][0]
-    same = CSVArtifact.draft(b"x\n1\n", "input.csv", 1)
-    receipt = case.seal(
-        str(tmp_path / "staging"), [_emit("csv", same, source)], fs=LocalFileSystem()
-    )
-    with _capture(case, receipt) as captured:
-        assert not captured.content
-        (address,) = captured.projection.exports[0].occurrences
-        assert captured.artifacts[address] is source
-
-
-def test_completed_stream_must_belong_to_this_delivery(
-    case: StreamedCase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from fixtures import streamed_results
-
-    stage = streamed_results.stage_streamed_result
-    other = StreamedCase(case.outputs, case.inputs)
-
-    def swapped(*args, complete, **kwargs):
-        completion = complete()
-        delivery = completion.delivery.new(other.attempt())
-        return stage(
-            *args,
-            complete=lambda: completion.model_copy(update={"delivery": delivery}),
-            **kwargs,
-        )
-
-    monkeypatch.setattr(streamed_results, "stage_streamed_result", swapped)
-    with pytest.raises(StoreIntegrityError, match="another delivery"):
-        case.seal(
-            str(tmp_path / "staging"),
-            [_emit("csv", _csv(1), case.inputs["data"][0])],
-            fs=LocalFileSystem(),
-        )
 
 
 def _tamper(receipt: SealedDelivery, change: str) -> SealedDelivery:
@@ -368,6 +316,14 @@ def test_accepted_stream_reads_back_exports_in_emission_order(
 ) -> None:
     fs, storage, root = raw_backend_fs
     committer = open_committer(f"{root}/delta", fs, storage, initialize=True)
+    maker = StreamedCase(
+        {"data": OutputSpec(artifact_type="csv", derives_from={"inputs": []})},
+        step_run_id="b" * 32,
+    )
+    maker.admit(committer)
+    draft = CSVArtifact.draft(b"x\n1\n", "input.csv", 1)
+    made = [ArtifactEmission(role="data", artifact=draft, sources={})]
+    committer.accept(maker.seal(f"{root}/delta/staging", made, fs=fs))
     case.admit(committer)
     source = case.inputs["data"][0]
     emissions = [
@@ -396,4 +352,4 @@ def test_accepted_stream_reads_back_exports_in_emission_order(
             f"{committer.delta_root}/{path}",
             storage_options=storage.delta_storage_options(),
         )
-        assert sorted(rows["origin_step_number"]) == [1, 7, 7, 7]
+        assert rows["origin_step_number"].to_list() == [7] * 4

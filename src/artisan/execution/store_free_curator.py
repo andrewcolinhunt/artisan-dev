@@ -1,31 +1,51 @@
-"""Run a curator that only selects among its admitted inputs."""
+"""Run a curator that gets its input IDs and never reads the store."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import polars as pl
 
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.execution.composition import PlanExecution
-from artisan.execution.exceptions import PassthroughValidationError
+from artisan.execution.exceptions import (
+    ArtifactValidationError,
+    PassthroughValidationError,
+)
+from artisan.execution.executor import Executor
 from artisan.execution.scientific_failure import scientific_phase
 from artisan.execution.utils import validate_passthrough_result
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.schemas.execution.curator_result import ArtifactResult, PassthroughResult
+from artisan.schemas.execution.curator_result import (
+    ArtifactResult,
+    ArtifactStreamResult,
+    PassthroughResult,
+)
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import BoundaryProjection, RoleOccurrences
 from artisan.schemas.specs.input_models import CuratorInput
+from artisan.storage.io.streamed_seal import StreamedResult, StreamedResultWriter
 
 if TYPE_CHECKING:
     from artisan.storage.core.artifact_store import ArtifactStore
 
 
-def execute_passthrough(
-    plan: CompiledPlan, boundary: BoundaryProjection, *, step_number: int
-) -> PlanExecution:
-    """Run the curator on artifact IDs and export the input entries that it returns."""
+def execute_store_free_curator(
+    plan: CompiledPlan,
+    boundary: BoundaryProjection,
+    executor: Executor,
+    *,
+    invocation_id: str,
+    step_number: int,
+) -> PlanExecution | StreamedResult:
+    """Run the curator on artifact IDs alone.
+
+    Returns:
+        The input entries that a ``PassthroughResult`` selects, or the finished
+        files of an ``ArtifactStreamResult``. The executor owns those files.
+    """
     operation = plan.instantiate()
     assert isinstance(operation, OperationDefinition)
     ids = {item.address: item.artifact_id for item in boundary.occurrences}
@@ -38,12 +58,22 @@ def execute_passthrough(
         )
         for artifact_id, address in zip(members, addresses, strict=True):
             entries.setdefault(artifact_id, []).append(address)
-    with scientific_phase("execute"):
+    with executor.invocation() as paths, scientific_phase("execute"):
         result = operation.execute_curator(
             inputs=CuratorInput(frames),
             step_number=step_number,
             artifact_store=cast("ArtifactStore", None),
         )
+        if isinstance(result, ArtifactStreamResult):
+            assert paths.execute is not None
+            writer = StreamedResultWriter(
+                boundary,
+                operation.outputs,
+                invocation_id=f"{invocation_id}/curator",
+                step_number=step_number,
+                scratch=Path(paths.execute),
+            )
+            return _write_stream(operation, result, writer)
         selection = _validated_selection(operation, result)
         exports = tuple(
             RoleOccurrences(
@@ -58,11 +88,34 @@ def execute_passthrough(
     return PlanExecution(ArtifactResult(), projection, {})
 
 
+def _write_stream(
+    operation: OperationDefinition,
+    result: ArtifactStreamResult,
+    writer: StreamedResultWriter,
+) -> StreamedResult:
+    """Write every draft, and close the iterator even if one of them fails."""
+    if result.metadata:
+        msg = f"{operation.name} is recorded as a unit, so it cannot return metadata"
+        raise ArtifactValidationError(msg)
+    try:
+        for emission in result.items:
+            writer.add(emission)
+            del emission
+    finally:
+        close = getattr(result.items, "close", None)
+        if close is not None:
+            close()
+    return writer.finish()
+
+
 def _validated_selection(
     operation: OperationDefinition, result: object
 ) -> Mapping[str, Sequence[str]]:
     if not isinstance(result, PassthroughResult):
-        msg = f"{operation.name} must return a PassthroughResult, not {type(result).__name__}"
+        msg = (
+            f"{operation.name} must return a PassthroughResult or an "
+            f"ArtifactStreamResult, not {type(result).__name__}"
+        )
         raise PassthroughValidationError(msg)
     if not result.success:
         raise RuntimeError(result.error or "Unknown error")

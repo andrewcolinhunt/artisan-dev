@@ -37,7 +37,7 @@ from artisan.composites.base.snapshots import (
 from artisan.execution.recording.commands import CommandRecorder
 from artisan.execution.recording.durable import configuration_recorder
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.base.passthrough import is_input_selection
+from artisan.operations.base.store_free import is_store_free
 from artisan.orchestration.engine.pipeline_inputs import (
     FrozenPipelineInputs,
     complete_pipeline_inputs,
@@ -209,7 +209,7 @@ def _reads_store(definition: Definition) -> bool:
     return (
         issubclass(definition, OperationDefinition)
         and _is_curator(definition)
-        and not is_input_selection(definition.execute_curator)
+        and not is_store_free(definition.execute_curator)
     )
 
 

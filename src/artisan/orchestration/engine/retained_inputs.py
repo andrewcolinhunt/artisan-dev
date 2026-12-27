@@ -504,8 +504,12 @@ class _InputSources:
         """Return whether only the store knows how a canonical selection is related."""
         if isinstance(key, OccurrenceAddress):
             return key.invocation_id == _STORED
+        if not isinstance(key, AcceptedOccurrence):
+            return False
+        result = self.result(key)
         return (
-            isinstance(key, AcceptedOccurrence) and self.result(key).inputs_by_reference
+            result.inputs_by_reference
+            and key.address in result.projection.boundary_addresses()
         )
 
     def _stored(self, artifact_ids: Sequence[str]) -> tuple[OccurrenceAddress, ...]:

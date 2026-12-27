@@ -111,7 +111,9 @@ def prepare_retained_plan(
     logical_id = f"retained_result:{assignment.assignment_id}"
     bindings = _carrier_bindings(captured, admission)
     with TemporaryDirectory(prefix="artisan-retained-plan-") as scratch:
-        sources = _table_sources(captured, bindings, files_root, Path(scratch))
+        sources = _table_sources(
+            captured, admission, bindings, files_root, Path(scratch)
+        )
         tables = tuple(
             publish_table_effect(
                 logical_id, path, sources[path], directory, scratch, fs
@@ -140,15 +142,15 @@ def prepare_retained_plan(
     return plan
 
 
-def _boundary_content(captured: CapturedRetainedDelivery) -> dict[str, Artifact]:
+def _boundary_content(admission: CapturedAdmission) -> dict[str, Artifact]:
     """Select one artifact per trusted input ID; no staged artifact shares these IDs.
 
     Inputs by reference have no content here.
     """
     content: dict[str, Artifact] = {}
-    boundary = captured.projection.boundary_addresses() & captured.artifacts.keys()
-    for address in sorted(boundary, key=lambda address: address.key):
-        artifact = captured.artifacts[address]
+    artifacts = admission.artifacts or {}
+    for address in sorted(artifacts, key=lambda address: address.key):
+        artifact = artifacts[address]
         assert artifact.artifact_id is not None
         previous = content.setdefault(artifact.artifact_id, artifact)
         if {
@@ -182,6 +184,7 @@ def _carrier_bindings(
 
 def _table_sources(
     captured: CapturedRetainedDelivery,
+    admission: CapturedAdmission,
     bindings: Mapping[str, ManagedCarrier],
     files_root: str,
     scratch: Path,
@@ -190,7 +193,7 @@ def _table_sources(
         table.table_path: captured.tables[table.table_path].path
         for table in PROJECTION_TABLES
     }
-    sections = (_boundary_content(captured), captured.content)
+    sections = (_boundary_content(admission), captured.content)
     kinds = {
         item.artifact_id: item.artifact_type
         for item in captured.projection.occurrences

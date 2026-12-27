@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import cast
 
-from artisan.execution.exceptions import ArtifactValidationError, LineageIntegrityError
+from artisan.execution.exceptions import ArtifactValidationError
 from artisan.execution.lineage.validation import (
     validate_artifacts_match_specs,
     validate_lineage_completeness,
@@ -122,11 +122,11 @@ class StreamedOccurrences:
         self._invocation_id = invocation_id
         self._step_number = step_number
         identities = {item.address: item.artifact_id for item in boundary.occurrences}
-        self._inputs: dict[str, dict[str, list[OccurrenceAddress]]] = {}
+        self._inputs: dict[str, dict[str, OccurrenceAddress]] = {}
         for group in boundary.boundary_inputs:
             members = self._inputs.setdefault(group.role, {})
             for address in group.occurrences:
-                members.setdefault(identities[address], []).append(address)
+                members.setdefault(identities[address], address)
         self._input_ids = {role: set(items) for role, items in self._inputs.items()}
         self._produced: list[ProjectedOccurrence] = []
         self._exports: dict[str, list[OccurrenceAddress]] = {
@@ -137,12 +137,14 @@ class StreamedOccurrences:
     def record(self, value: object) -> Artifact:
         """Finalize one emission and record its occurrence.
 
+        A parent ID that its input role repeats names the first entry with that ID.
+
         Returns:
             The finalized artifact, which this record does not keep.
         """
         emission, _ = validate_emission(value, self._input_ids, self._specs)
         sources = dict.fromkeys(
-            self._parent(role, artifact_id)
+            self._inputs[role][artifact_id]
             for role, artifact_ids in emission.sources.items()
             for artifact_id in artifact_ids
         )
@@ -164,13 +166,6 @@ class StreamedOccurrences:
             OccurrenceRelation(source=source, target=address) for source in sources
         )
         return artifact
-
-    def _parent(self, role: str, artifact_id: str) -> OccurrenceAddress:
-        members = self._inputs[role][artifact_id]
-        if len(members) != 1:
-            msg = "Input ID lineage is ambiguous; the input role repeats this artifact"
-            raise LineageIntegrityError(msg)
-        return members[0]
 
     def project(self) -> BoundaryProjection:
         """Project the complete stream, without its required references.

@@ -1,13 +1,15 @@
-"""A curator that only selects inputs runs as one unit on creator records."""
+"""A curator that never reads the store runs as one unit on creator records."""
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable, Iterator, Mapping
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, ClassVar
 
+import polars as pl
 import pytest
 from fixtures.composition_operations import (
     Measure,
@@ -17,17 +19,26 @@ from fixtures.composition_operations import (
     structure,
 )
 from fixtures.pipeline_store import pipeline_store
+from fixtures.reference_ops import AssociationConsumer, ReferenceConsumer
 from fixtures.retained_pipeline import NativePipelineRunner
 from pydantic import BaseModel, Field
 
 from artisan.composites.base.compiler import compile_definition
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.base.passthrough import selects_inputs
+from artisan.operations.base.store_free import store_free
 from artisan.operations.curator import Filter, Merge
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.engine.retained_inputs import _InputSources
 from artisan.orchestration.pipeline_manager import PipelineManager
-from artisan.schemas import CSVArtifact, InputSpec, OutputSpec
+from artisan.schemas import (
+    ArtifactEmission,
+    ArtifactStreamResult,
+    CSVArtifact,
+    ExecutionConfigArtifact,
+    InputSpec,
+    MetricArtifact,
+    OutputSpec,
+)
 from artisan.schemas.execution.curator_result import PassthroughResult
 from artisan.schemas.orchestration.output_reference import OutputReference
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
@@ -37,6 +48,7 @@ from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReade
 from artisan.storage.io.admission import read_admission_record
 from artisan.storage.io.delta_files import DeltaSnapshot
 
+_TABLES = ("index", "csvs")
 _ANSWER: dict[str, Callable[[Mapping[str, list[str]]], Any]] = {}
 
 
@@ -58,7 +70,7 @@ class _Select(OperationDefinition):
     hydrate_inputs: ClassVar[bool] = False
     independent_input_streams: ClassVar[bool] = True
 
-    @selects_inputs
+    @store_free
     def execute_curator(
         self, inputs: Any, step_number: int, artifact_store: Any
     ) -> Any:
@@ -66,6 +78,44 @@ class _Select(OperationDefinition):
         return _ANSWER["now"](
             {role: frame["artifact_id"].to_list() for role, frame in inputs.items()}
         )
+
+
+class _Stream(OperationDefinition):
+    """Stream whatever the test asks for, given the input IDs by role."""
+
+    name = "stream_probe"
+
+    class InputRole(StrEnum):
+        a = "a"
+        b = "b"
+
+    class OutputRole(StrEnum):
+        csv = "csv"
+        extra = "extra"
+
+    inputs: ClassVar = {
+        "a": InputSpec(artifact_type="any"),
+        "b": InputSpec(artifact_type="any", required=False),
+    }
+    outputs: ClassVar = {
+        "csv": OutputSpec(artifact_type="csv", derives_from={"inputs": ["a"]}),
+        "extra": OutputSpec(
+            artifact_type="any", required=False, derives_from={"inputs": ["a"]}
+        ),
+    }
+    hydrate_inputs: ClassVar[bool] = False
+    independent_input_streams: ClassVar[bool] = True
+
+    @store_free
+    def execute_curator(
+        self, inputs: Any, step_number: int, artifact_store: Any
+    ) -> ArtifactStreamResult:
+        assert artifact_store is None
+        ids = {role: frame["artifact_id"].to_list() for role, frame in inputs.items()}
+        answer = _ANSWER["now"](ids)
+        if isinstance(answer, ArtifactStreamResult):
+            return answer
+        return ArtifactStreamResult(items=answer)
 
 
 @pytest.fixture
@@ -115,6 +165,27 @@ def _select(
 ) -> StepResult:
     monkeypatch.setitem(_ANSWER, "now", answer)
     return pipeline.run(_Select, inputs=dict(inputs), skip_cache=True)
+
+
+def _stream(
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: PipelineManager,
+    inputs: Mapping[str, Any],
+    answer: Callable[[Mapping[str, list[str]]], Any],
+) -> StepResult:
+    monkeypatch.setitem(_ANSWER, "now", answer)
+    return pipeline.run(_Stream, inputs=dict(inputs))
+
+
+def _draft(role: str, value: int, *parents: str) -> ArtifactEmission:
+    draft = CSVArtifact.draft(f"coordinate\n{value}\n".encode(), "structure.csv")
+    return ArtifactEmission(
+        role=role, artifact=draft, sources={"a": list(parents)} if parents else {}
+    )
+
+
+def _seals(pipeline: PipelineManager) -> set[Path]:
+    return set(Path(pipeline.config.staging_root).rglob("retained-result.json"))
 
 
 def _slots(
@@ -224,7 +295,7 @@ def test_each_output_role_counts_uses_on_its_own(
             ),
             "cannot return metadata or lineage",
         ),
-        (lambda ids: list(ids["a"]), "must return a PassthroughResult, not list"),
+        (lambda ids: list(ids["a"]), "or an ArtifactStreamResult, not list"),
         (lambda _: PassthroughResult(success=False, error="no match"), "no match"),
         (lambda _: 1 / 0, "division by zero"),
     ],
@@ -397,3 +468,264 @@ def test_an_overridden_method_loses_the_declaration(pipeline: PipelineManager) -
     assert result.status == StepStatus.SUCCEEDED
     assert isinstance(pipeline.runner, NativePipelineRunner)
     assert pipeline.runner.curator_launches == 1
+
+
+def test_a_stream_makes_new_artifacts_from_inputs_it_did_not_read(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _source(pipeline, 1, 2)
+
+    def answer(ids: Mapping[str, list[str]]) -> Iterator[ArtifactEmission]:
+        first, second = ids["a"]
+        yield _draft("csv", 30, second)
+        yield _draft("extra", 10, first, second)
+        yield _draft("csv", 20, first)
+        yield _draft("csv", 30, first)
+
+    result = _stream(monkeypatch, pipeline, {"a": source}, answer)
+    assert result.status == StepStatus.SUCCEEDED, result.error
+    assert (result.total_count, result.succeeded_count) == (1, 1)
+    outputs = _members(pipeline, result.output("csv"))
+    assert [coordinate(item.artifact) for item in outputs] == [30, 20, 30]
+    assert _values(pipeline, result.output("extra")) == [10]
+    assert {item.artifact.origin_step_number for item in outputs} == {1}
+    sources = _InputSources(RetainedReader(pipeline_store(pipeline)))
+    first, second = (item.reference for item in _members(pipeline, source))
+    assert [
+        [sources.canonical(parent) for parent in sources.parents(item.reference)]
+        for item in (*outputs, *_members(pipeline, result.output("extra")))
+    ] == [[second], [first], [first], [first, second]]
+
+
+def test_a_repeated_parent_id_names_its_first_input_entry(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one, two = _source(pipeline, 1), _source(pipeline, 2)
+    result = _stream(
+        monkeypatch,
+        pipeline,
+        {"a": [two, one, one, two]},
+        lambda ids: iter([_draft("csv", 3, ids["a"][2])]),
+    )
+    ((made),) = _members(pipeline, result.output("csv"))
+    assert isinstance(made.reference, AcceptedOccurrence)
+    parents = _InputSources(RetainedReader(pipeline_store(pipeline))).parents(
+        made.reference
+    )
+    assert [(item.address.role, item.address.index) for item in parents] == [("a", 1)]
+
+
+@pytest.mark.parametrize(
+    ("problem", "message"),
+    [
+        (lambda _: 1 / 0, "division by zero"),
+        (lambda ids: _draft("other", 2, ids["a"][0]), "Unexpected output roles"),
+        (
+            lambda ids: ArtifactEmission(
+                role="csv",
+                artifact=ExecutionConfigArtifact.draft({}, "config.json"),
+                sources={"a": ids["a"]},
+            ),
+            "type mismatch",
+        ),
+        (lambda _: _draft("csv", 2, "f" * 32), "non-existent input"),
+        (lambda _: _draft("csv", 2), "missing lineage"),
+        (
+            lambda ids: ArtifactEmission(
+                role="csv", artifact=structure(2), sources={"a": ids["a"]}
+            ),
+            "must emit draft artifacts",
+        ),
+        (lambda _: structure(2), "must yield ArtifactEmission values"),
+    ],
+    ids=["raised", "role", "type", "parent", "root", "finalized", "value"],
+)
+def test_a_stream_that_fails_half_way_leaves_nothing_visible(
+    pipeline: PipelineManager,
+    monkeypatch: pytest.MonkeyPatch,
+    problem: Callable[[Mapping[str, list[str]]], Any],
+    message: str,
+) -> None:
+    source = _source(pipeline, 1)
+    closed = []
+
+    def answer(ids: Mapping[str, list[str]]) -> Iterator[ArtifactEmission]:
+        try:
+            yield _draft("csv", 50, ids["a"][0])
+            yield problem(ids)
+        finally:
+            closed.append(True)
+
+    before = _seals(pipeline)
+    result = _stream(monkeypatch, pipeline, {"a": source}, answer)
+    assert result.status == StepStatus.FAILED
+    assert (result.total_count, result.failed_count) == (1, 1)
+    assert message in (result.error or "")
+    assert closed == [True]
+    stored = pl.read_delta(f"{pipeline.config.delta_root}/artifacts/index")
+    assert stored["artifact_id"].to_list() == [structure(1).artifact_id]
+    assert _seals(pipeline) == before
+
+
+def test_a_stream_must_fill_its_required_roles(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = _stream(
+        monkeypatch,
+        pipeline,
+        {"a": _source(pipeline, 1)},
+        lambda ids: iter([_draft("extra", 2, ids["a"][0])]),
+    )
+    assert result.status == StepStatus.FAILED
+    assert "Missing required output role: csv" in (result.error or "")
+
+
+def test_a_stream_cannot_return_metadata_that_no_record_holds(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = _stream(
+        monkeypatch,
+        pipeline,
+        {"a": _source(pipeline, 1)},
+        lambda _: ArtifactStreamResult(items=iter(()), metadata={"note": 1}),
+    )
+    assert result.status == StepStatus.FAILED
+    assert "cannot return metadata" in (result.error or "")
+
+
+def test_a_streamed_config_refers_to_inputs_and_siblings(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _source(pipeline, 1, 2)
+
+    def answer(ids: Mapping[str, list[str]]) -> Iterator[ArtifactEmission]:
+        referents = [ids["a"][1], structure(9).artifact_id]
+        yield ArtifactEmission(
+            role="extra",
+            artifact=ExecutionConfigArtifact.draft(
+                {str(at): {"$artifact": item} for at, item in enumerate(referents)},
+                "config.json",
+            ),
+            sources={"a": ids["a"][:1]},
+        )
+        yield _draft("csv", 9, ids["a"][0])
+
+    result = _stream(monkeypatch, pipeline, {"a": source}, answer)
+    assert result.status == StepStatus.SUCCEEDED, result.error
+    (config,) = _members(pipeline, result.output("extra"))
+    sources = _InputSources(RetainedReader(pipeline_store(pipeline)))
+    referents, parents = sources.references(config.reference)
+    original = [item.reference for item in _members(pipeline, source)]
+    made = [item.reference for item in _members(pipeline, result.output("csv"))]
+    assert {sources.canonical_key(item) for item in referents} == {original[1], *made}
+    assert [sources.canonical_key(item) for item in parents] == [original[0]]
+    read = pipeline.run(ReferenceConsumer, inputs={"config": result.output("extra")})
+    assert read.status == StepStatus.SUCCEEDED, read.error
+
+
+def test_a_streamed_config_without_its_referent_fails(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = ExecutionConfigArtifact.draft(
+        {"input": {"$artifact": "f" * 32}}, "config.json"
+    )
+    result = _stream(
+        monkeypatch,
+        pipeline,
+        {"a": _source(pipeline, 1)},
+        lambda ids: iter(
+            [
+                _draft("csv", 2, ids["a"][0]),
+                ArtifactEmission(
+                    role="extra", artifact=config, sources={"a": ids["a"]}
+                ),
+            ]
+        ),
+    )
+    assert result.status == StepStatus.FAILED
+    assert "referent is missing or ambiguous" in (result.error or "")
+
+
+def test_a_draft_equal_to_an_input_keeps_the_stored_artifact(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _source(pipeline, 1)
+    tables = [f"{pipeline.config.delta_root}/artifacts/{name}" for name in _TABLES]
+    before = [pl.read_delta(path) for path in tables]
+    result = _stream(
+        monkeypatch,
+        pipeline,
+        {"a": source},
+        lambda ids: iter([_draft("csv", 1, ids["a"][0])]),
+    )
+    assert result.status == StepStatus.SUCCEEDED, result.error
+    (item,) = _members(pipeline, result.output("csv"))
+    assert item.artifact.artifact_id == structure(1).artifact_id
+    for path, rows in zip(tables, before, strict=True):
+        assert pl.read_delta(path).equals(rows)
+
+
+def test_streamed_artifacts_reach_every_kind_of_consumer(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _source(pipeline, 1, 2)
+    made = _stream(
+        monkeypatch,
+        pipeline,
+        {"a": source},
+        lambda ids: (_draft("csv", at + 5, item) for at, item in enumerate(ids["a"])),
+    ).output("csv")
+    pipeline.run(
+        Measure, inputs={"structure": made}, batch_strategy={"artifacts_per_unit": 6}
+    )
+    merged = pipeline.run(Merge, inputs=[made, source]).output("merged")
+    assert _values(pipeline, merged) == [5, 6, 1, 2]
+    criterion = {"metric": "score", "step_number": 2, "operator": "eq", "value": 6}
+    kept = pipeline.run(
+        Filter, inputs={"passthrough": made}, params={"criteria": [criterion]}
+    )
+    assert _values(pipeline, kept.output("passthrough")) == [6]
+
+
+def test_streamed_metrics_are_associated_with_their_parents(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _source(pipeline, 1, 2)
+
+    def answer(ids: Mapping[str, list[str]]) -> Iterator[ArtifactEmission]:
+        yield _draft("csv", 5, ids["a"][0])
+        yield ArtifactEmission(
+            role="extra",
+            artifact=MetricArtifact.draft({"score": 5}, "metric.json"),
+            sources={"a": ids["a"][1:]},
+        )
+
+    made = _stream(monkeypatch, pipeline, {"a": source}, answer)
+    (metric,) = _members(pipeline, made.output("extra"))
+    found = pipeline.run(
+        AssociationConsumer,
+        inputs={"dataset": source},
+        batch_strategy={"artifacts_per_unit": 1, "units_per_worker": 2},
+    )
+    assert found.status == StepStatus.SUCCEEDED, found.error
+    assert [
+        json.loads(item.artifact.to_row()["content"])["ids"]
+        for item in _members(pipeline, found.output("metrics"))
+    ] == [[], [metric.artifact.artifact_id]]
+
+
+def test_a_stream_is_reused_across_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = []
+
+    def answer(ids: Mapping[str, list[str]]) -> Iterator[ArtifactEmission]:
+        calls.append(ids)
+        yield _draft("csv", 7, ids["a"][0])
+
+    for expected in (StepDisposition.EXECUTED, StepDisposition.CACHE_HIT):
+        with _open(tmp_path) as pipeline:
+            result = _stream(monkeypatch, pipeline, {"a": _source(pipeline, 1)}, answer)
+            assert result.disposition == expected
+            assert _values(pipeline, result.output("csv")) == [7]
+    assert len(calls) == 1

@@ -26,6 +26,7 @@ from artisan.schemas.execution.assignment import SealedDelivery, SuccessfulDeliv
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.storage.io.admission import load_staged_admission
 from artisan.storage.io.retained_seal import stage_retained_result
+from artisan.storage.io.streamed_seal import StreamedResult, stage_streamed_result
 from artisan.utils.command_supervisor import CommandOwnershipError
 
 
@@ -54,7 +55,13 @@ def execute_staged_assignment(
     )
     local_fs = LocalFileSystem()
 
-    def seal(successful: SuccessfulDelivery, result: PlanExecution) -> SealedDelivery:
+    def seal(
+        successful: SuccessfulDelivery, result: PlanExecution | StreamedResult
+    ) -> SealedDelivery:
+        if isinstance(result, StreamedResult):
+            return stage_streamed_result(
+                str(context.output_staging_root), successful, result, fs=local_fs
+            )
         return stage_retained_result(
             str(context.output_staging_root),
             successful,

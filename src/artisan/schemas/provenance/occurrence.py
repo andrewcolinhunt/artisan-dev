@@ -180,16 +180,12 @@ class ReferenceContext:
         object.__setattr__(self, "direct_parents", parents)
 
     def validate(self, reference: RequiredReference) -> None:
-        """Reject missing, changed, or incorrectly typed policy targets."""
-        artifact = self.artifacts.get(reference.address)
-        if artifact is None:
+        """Reject missing or incorrectly typed policy targets, reading no content."""
+        if reference.address not in self.artifacts:
             msg = "Required referent is not an admitted occurrence"
             raise ValueError(msg)
-        artifact.finalize()
-        if (artifact.artifact_id, artifact.artifact_type) != (
-            reference.artifact_id,
-            reference.artifact_type,
-        ):
+        artifacts = cast(OccurrenceArtifacts, self.artifacts)
+        if reference not in artifacts.references(reference.artifact_id):
             msg = "Required referent identity or type does not match"
             raise ValueError(msg)
 

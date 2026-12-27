@@ -19,13 +19,13 @@ from artisan.execution.compute.prepared import freeze_runtime_injections
 from artisan.execution.exceptions import AssignmentExecutionError
 from artisan.execution.executor import Executor
 from artisan.execution.external_access import verify_external_access
-from artisan.execution.passthrough import execute_passthrough
 from artisan.execution.progress import active_progress_file, progress_file_scope
 from artisan.execution.recording.delivery_diagnostics import (
     capture_delivery_diagnostics,
 )
 from artisan.execution.runtime_injections import runtime_injections
 from artisan.execution.scientific_failure import assignment_science
+from artisan.execution.store_free_curator import execute_store_free_curator
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
@@ -47,6 +47,7 @@ from artisan.schemas.provenance.projection import (
     BoundaryProjection,
     FrozenBoundaryContext,
 )
+from artisan.storage.io.streamed_seal import StreamedResult
 from artisan.utils.command_supervisor import CommandOwnershipError, close_command_scope
 from artisan.utils.configuration_secrets import sensitive_environment
 from artisan.utils.external_tools import redact_values
@@ -121,7 +122,7 @@ class RetainedResultSealer(Protocol):
     """Stage retained bytes while files exist, using storage I/O only."""
 
     def __call__(
-        self, successful: SuccessfulDelivery, result: PlanExecution
+        self, successful: SuccessfulDelivery, result: PlanExecution | StreamedResult
     ) -> SealedDelivery:
         """Write the complete seal last and return its typed locator and digest."""
         ...
@@ -243,11 +244,15 @@ def execute_assignment(
 
 def _execute_plan(
     assignment: Assignment, executor: Executor, adapter: ExecuteAdapter
-) -> PlanExecution:
+) -> PlanExecution | StreamedResult:
     if assignment.references is not None:
         assert assignment.step_number is not None
-        return execute_passthrough(
-            assignment.plan, assignment.references, step_number=assignment.step_number
+        return execute_store_free_curator(
+            assignment.plan,
+            assignment.references,
+            executor,
+            invocation_id=assignment.attempt.assignment.assignment_id,
+            step_number=assignment.step_number,
         )
     return execute_compiled_plan(
         assignment.plan,
