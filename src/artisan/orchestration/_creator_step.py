@@ -1095,9 +1095,11 @@ class CreatorStep:
         failures: dict[int, StepUnitFailure],
     ) -> list[SealedDelivery]:
         """Fence units of a stopped group; return those already recorded as winners."""
+        states = self.tracker.committer.journal.cancel_many(
+            [receipt.delivery.attempt for receipt in receipts]
+        )
         claimed = []
-        for receipt in receipts:
-            state = self.tracker.committer.journal.cancel(receipt.delivery.attempt)
+        for receipt, state in zip(receipts, states, strict=True):
             if state.winner is None:
                 self._record_fenced(receipt, failures)
             else:
@@ -1288,8 +1290,9 @@ class CreatorStep:
             self._cancel_deadline = self._cancel_deadline or (
                 time.monotonic() + CLEANUP_SECONDS
             )
-        for reference in references:
-            self.tracker.committer.journal.cancel(reference.attempt)
+        self.tracker.committer.journal.cancel_many(
+            [reference.attempt for reference in references]
+        )
         outcomes = []
         for handle in handles:
             try:

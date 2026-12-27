@@ -272,22 +272,36 @@ class AssignmentJournal:
 
     def cancel(self, attempt: AssignmentAttempt) -> AssignmentState:
         """Fence late results without revoking an existing winner or reused source."""
-        attempt = AssignmentAttempt.model_validate(attempt)
+        return self.cancel_many((attempt,))[0]
+
+    def cancel_many(
+        self, attempts: Sequence[AssignmentAttempt]
+    ) -> tuple[AssignmentState, ...]:
+        """Fence late results of several units in one durable write."""
+        attempts = tuple(
+            AssignmentAttempt.model_validate(attempt) for attempt in attempts
+        )
         with self._lock:
-            _, snapshot, raw = self._sync_or_snapshot_state(attempt.assignment)
-            state = _require_attempt(raw, attempt)
-            if state.cancelled:
-                return state
-            return self._append(
-                snapshot,
-                state,
-                AssignmentDecision(
-                    sequence=state.sequence + 1,
-                    action="cancel",
-                    attempt=attempt,
-                    admission_digest=state.admission_digest,
-                ),
+            _, snapshot, states = self._sync_or_snapshot_states(
+                [attempt.assignment for attempt in attempts]
             )
+            events = []
+            fenced = []
+            for attempt in attempts:
+                state = _require_attempt(states[attempt.assignment], attempt)
+                if not state.cancelled:
+                    event = AssignmentDecision(
+                        sequence=state.sequence + 1,
+                        action="cancel",
+                        attempt=attempt,
+                        admission_digest=state.admission_digest,
+                    )
+                    state = _apply_decision(state, event)
+                    events.append(event)
+                fenced.append(state)
+            if events:
+                self._write(snapshot, events)
+            return tuple(fenced)
 
     def claim(
         self, receipt: SealedDelivery, captured: CapturedRetainedDelivery

@@ -2548,6 +2548,40 @@ def test_step_cancel_is_answered_before_a_group_commit_ends(
     assert [unit for event, unit in reached if event == "complete"] == [0, 1, 2, 3]
 
 
+def test_step_cancel_fences_all_units_in_one_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execution = _execution(
+        tmp_path,
+        PredictMeasure,
+        {"structure": [structure(index) for index in range(6)]},
+        batch=BatchStrategy(units_per_worker=6),
+    )
+    assert isinstance(execution.runner, NativeRunner)
+    runner = _GatedRunner(execution.runner, blocked_index=0)
+    execution.runner = runner
+    journal = execution.tracker.committer.journal
+    writes: list[list[str]] = []
+    write = journal._write
+    monkeypatch.setattr(
+        journal,
+        "_write",
+        lambda snapshot, events: (
+            writes.append([event.action for event in events]),
+            write(snapshot, events),
+        ),
+    )
+    with ThreadPoolExecutor() as pool:
+        future = RunSteps().submit(execution, pool)
+        try:
+            assert runner.entered.wait(20)
+            execution.cancel()
+        finally:
+            runner.release.set()
+        assert future.result(timeout=30).status != StepStatus.SUCCEEDED
+    assert writes == [["admit"] * 6, ["cancel"] * 6]
+
+
 def test_unit_cancel_is_answered_once_its_group_recorded_the_winners(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
