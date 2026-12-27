@@ -1,439 +1,223 @@
-"""Bounded publication/retry/audit of streamed inline payloads larger than RAM cap."""
+"""A step with streamed payloads larger than the memory limit of its processes."""
 
 from __future__ import annotations
 
-import base64
 import json
 import os
-import random
 import subprocess
 import sys
 import time
-from collections.abc import Iterator, Mapping
-from enum import StrEnum
 from pathlib import Path
-from typing import ClassVar
 
 import polars as pl
 import pytest
+from fixtures.installed_application import install_interpreter
 from fixtures.memory import peak_rss_bytes
-from fixtures.retained_acceptance import open_committer
-from fixtures.retained_curators import admit_curator, stage_curator
-from fixtures.streamed_results import StreamedCase
-from pydantic import BaseModel, Field
+from fixtures.pipeline_store import pipeline_store
 
-from artisan.operations.base import OperationDefinition
-from artisan.orchestration.engine.retained_curator import CuratorResults
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
-from artisan.schemas import (
-    ArtifactEmission,
-    ArtifactStreamResult,
-    CSVArtifact,
-    MetricArtifact,
-    OutputSpec,
-)
-from artisan.schemas.enums import TablePath
-from artisan.schemas.execution.assignment import SealedDelivery
-from artisan.schemas.execution.curator_admission import CuratorAdmissionReference
-from artisan.schemas.execution.storage_config import StorageConfig
+from artisan.orchestration import PipelineManager
+from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
-from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.curator_view import CuratorView, capture_curator_view
-from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.repair import repair_store
 from artisan.storage.io.retained_commit import RetainedCommitter
 
-pytestmark = pytest.mark.integration
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.skipif(
+        not sys.platform.startswith("linux"),
+        reason="Memory qualification uses Linux process accounting",
+    ),
+]
 _MIB = 1024 * 1024
 _RSS_LIMIT = 768 * _MIB
-_ROWS_PER_TYPE = 192
+_PHASES = ("publish", "interrupt", "repair", "retry", "audit")
 
 
-def payload_emissions(
-    count: int, size: int, offset: int, step_number: int
-) -> Iterator[ArtifactEmission]:
-    """Generate one draft at a time from distinct synthetic seeds."""
-    for kind in ("csv", "metric"):
-        for seed in range(offset, offset + count):
-            value = base64.b64encode(random.Random(seed).randbytes(size * 3 // 4))
-            artifact = (
-                CSVArtifact.draft(
-                    b"value\n"
-                    + b"\n".join(
-                        value[start : start + 64 * 1024]
-                        for start in range(0, len(value), 64 * 1024)
-                    )
-                    + b"\n",
-                    f"csv-{seed}.csv",
-                    step_number,
-                )
-                if kind == "csv"
-                else MetricArtifact.draft(
-                    {"value": value.decode()}, f"metric-{seed}.json", step_number
-                )
-            )
-            yield ArtifactEmission(role=kind, artifact=artifact, sources={})
-
-
-class StreamPayloads(OperationDefinition):
-    """Generate bounded drafts; publication never retains the entire stream."""
-
-    name = "memory_payloads"
-
-    class OutputRole(StrEnum):
-        csv = "csv"
-        metric = "metric"
-
-    inputs: ClassVar[dict] = {}
-    outputs: ClassVar[dict[str, OutputSpec]] = {
-        kind: OutputSpec(artifact_type=kind, derives_from={"inputs": []})
-        for kind in ("csv", "metric")
-    }
-
-    class Params(BaseModel):
-        """Synthetic payload count and size, not execution software configuration."""
-
-        count: int = Field(description="Rows per type.")
-        size: int = Field(description="Decoded payload bytes per row.")
-        offset: int = Field(default=0, description="Distinct synthetic content seeds.")
-
-    params: Params
-
-    def execute_curator(
-        self,
-        inputs: Mapping[str, pl.DataFrame],
-        step_number: int,
-        artifact_store: ArtifactStore,
-    ) -> ArtifactStreamResult:
-        return ArtifactStreamResult(
-            items=payload_emissions(
-                self.params.count, self.params.size, self.params.offset, step_number
-            )
-        )
-
-
-def _committer(root: Path) -> RetainedCommitter:
-    storage = StorageConfig()
-    return open_committer(
-        str(root / "delta"), storage.filesystem(), storage, initialize=True
-    )
-
-
-def _coordinator(committer: RetainedCommitter) -> CuratorResults:
-    return CuratorResults(
-        RetainedStepTracker(committer, "synthetic-pipeline"),
-        f"{committer.delta_root}/curator-staging",
-    )
-
-
-def _fixtures(root: Path, count: int = _ROWS_PER_TYPE, size: int = 3 * _MIB) -> None:
-    root.mkdir(parents=True)
-    committer = _committer(root)
-    requests = {}
-    staged_bytes = {}
-    for number, (phase, rows, offset) in enumerate(
-        (("bulk", count, 0), ("small", 2, count - 1), ("recovery", count, 0))
-    ):
-        operation = StreamPayloads(
-            params={"count": rows, "size": size, "offset": offset}
-        )
-        coordinator, admission, reference = admit_curator(
-            committer,
-            operation,
-            {},
-            step_run_id=f"{number + 1:032x}",
-            step_number=number,
-        )
-        staged, result = stage_curator(coordinator, admission, operation)
-        assert staged.success, staged.error
-        requests[phase] = {
-            "reference": reference.model_dump(mode="json"),
-            "execution_run_id": staged.execution_run_id,
-            "result": result.model_dump(mode="json"),
-        }
-        staged_bytes[phase] = sum(
-            Path(path).stat().st_size
-            for path in committer.fs.find(coordinator.staging.staging_dir)
-            if str(staged.execution_run_id) in path
-        )
-    (root / "requests.json").write_text(json.dumps(requests))
-    (root / "fixture.json").write_text(
-        json.dumps(
-            {
-                "rows_per_type": count,
-                "payload_bytes": 2 * count * size,
-                "staged_bytes": staged_bytes,
-            }
-        )
-    )
-
-
-def _finish(coordinator: CuratorResults, request: dict) -> StepResult:
-    return coordinator.finish(
-        CuratorAdmissionReference.model_validate(request["reference"]),
-        request["execution_run_id"],
-        StepResult.model_validate(request["result"]),
-    )
-
-
-def _measure(root: Path, phase: str) -> None:
-    started = time.monotonic()
-    committer = _committer(root)
-    coordinator = _coordinator(committer)
-    requests = json.loads((root / "requests.json").read_text())
-    if phase in {"bulk", "small", "recovery"}:
-        if phase != "small":
-            boundary = "table:artifacts/csvs" if phase == "bulk" else "plan"
-
-            def interrupt(event: str) -> None:
-                if event == boundary:
-                    raise InterruptedError(boundary)
-
-            coordinator._checkpoint = interrupt
-            with pytest.raises(InterruptedError, match=boundary):
-                _finish(coordinator, requests[phase])
-            coordinator._checkpoint = lambda _event: None
-        if phase == "recovery":
-            report = repair_store(
-                delta_root=committer.delta_root,
-                staging_root=coordinator.staging.staging_dir,
-                files_root=committer.files_root,
-                fs=committer.fs,
-                apply=True,
-            )
-            assert not report.blocking, report
-        else:
-            assert _finish(coordinator, requests[phase]).status == StepStatus.SUCCEEDED
-        assert _finish(coordinator, requests[phase]).status == StepStatus.SUCCEEDED
-    else:
-        report = repair_store(
-            delta_root=committer.delta_root,
-            staging_root=coordinator.staging.staging_dir,
-            files_root=committer.files_root,
-            fs=committer.fs,
-        )
-        assert not report.blocking, report
-    count = json.loads((root / "fixture.json").read_text())["rows_per_type"]
-    expected = 2 * count + (0 if phase == "bulk" else 2)
-    frame = (
-        CuratorView(committer, capture_curator_view(committer))
-        .scan(TablePath.ARTIFACT_INDEX.value)
-        .select("artifact_id", "origin_step_number")
-        .collect()
-    )
-    assert frame.height == frame["artifact_id"].n_unique() == expected
-    assert frame.filter(pl.col("origin_step_number") == 0).height == 2 * count
-    (root / f"{phase}.json").write_text(
-        json.dumps(
-            {
-                "peak_bytes": peak_rss_bytes(),
-                "visible_artifacts": expected,
-                "elapsed_seconds": time.monotonic() - started,
-            }
-        )
-    )
-
-
-def _deliver(root: Path, phase: str) -> None:
-    """Take one creator delivery through a phase, as a fresh process would."""
-    started = time.monotonic()
-    storage = StorageConfig()
-    committer = open_committer(
+def _open(root: Path) -> PipelineManager:
+    return PipelineManager.create(
+        "payloads",
         str(root / "delta"),
-        storage.filesystem(),
-        storage,
-        initialize=phase == "seal",
+        str(root / "staging"),
+        working_root=str(root / "working"),
+        display=False,
     )
-    fixture = json.loads((root / "fixture.json").read_text())
-    receipt_file = root / "receipt.json"
-    if phase == "seal":
-        case = StreamedCase(StreamPayloads.outputs)
-        case.admit(committer)
-        receipt = case.seal(
-            f"{committer.delta_root}/staging",
-            payload_emissions(fixture["count"], fixture["bytes"], 0, 7),
-            fs=committer.fs,
-        )
-        receipt_file.write_text(receipt.model_dump_json())
-    receipt = SealedDelivery.model_validate_json(receipt_file.read_text())
-    if phase == "accept":
 
-        def interrupt(
-            boundary: str, _receipt: SealedDelivery, table_path: str | None
-        ) -> None:
-            if (boundary, table_path) == ("table", "artifacts/csvs"):
-                raise InterruptedError(boundary)
 
-        committer._checkpoint = interrupt
-        with pytest.raises(InterruptedError):
-            committer.accept(receipt)
-    elif phase == "repair":
+def _run(pipeline: PipelineManager, count: int, size: int, offset: int) -> StepResult:
+    from payload_application import StreamPayloads
+
+    params = {"count": count, "size": size, "offset": offset}
+    result = pipeline.run(StreamPayloads, params=params)
+    assert result.status == StepStatus.SUCCEEDED, result.error
+    return result
+
+
+def _publish(root: Path, count: int, size: int) -> None:
+    with _open(root) as pipeline:
+        _run(pipeline, count, size, 0)
+
+
+def _submit_second(root: Path, count: int, size: int, *, interrupt: bool) -> None:
+    """Add a step whose first artifacts are already stored by an earlier step."""
+    with _open(root) as pipeline:
+        _run(pipeline, 1, size, count - 1)
+        if interrupt:
+            RetainedCommitter._checkpoint = staticmethod(_stop_after_first_table)
+        result = _run(pipeline, count, size, count - 1)
+        assert not interrupt
+        _compare(pipeline, result, count, size, count - 1)
+
+
+def _stop_after_first_table(
+    _boundary: str, _receipt: object, table_path: str | None
+) -> None:
+    if table_path == "artifacts/csvs":
+        _report(Path(sys.argv[2]))
+        os._exit(0)
+
+
+def _compare(
+    pipeline: PipelineManager, result: StepResult, count: int, size: int, offset: int
+) -> None:
+    from payload_application import payload_emissions
+
+    expected = payload_emissions(count, size, offset)
+    outputs = read_current_step_outputs(pipeline_store(pipeline), result.step_run_id)
+    for group in outputs:
+        assert len(group.occurrences) == count
+        for item, emission in zip(group.occurrences, expected, strict=False):
+            artifact = emission.artifact.finalize()
+            assert item.artifact.artifact_id == artifact.artifact_id
+
+
+def _repair(root: Path, *, apply: bool) -> None:
+    with _open(root) as pipeline:
+        config = pipeline.config
         report = repair_store(
-            delta_root=committer.delta_root,
-            staging_root=f"{committer.delta_root}/staging",
-            files_root=committer.files_root,
-            fs=committer.fs,
-            apply=True,
+            delta_root=config.delta_root,
+            staging_root=config.staging_root,
+            files_root=config.files_root,
+            fs=config.storage.filesystem(),
+            apply=apply,
         )
-        assert not report.blocking, report
-    elif phase == "retry":
-        assert committer.accept(receipt).receipt == receipt
-    elif phase == "read":
-        accepted = RetainedReader(committer).read(receipt)
-        expected = payload_emissions(fixture["count"], fixture["bytes"], 0, 7)
-        for role in ("csv", "metric"):
-            for item, emission in zip(accepted.output(role), expected, strict=False):
-                assert item.artifact.artifact_id == (
-                    emission.artifact.finalize().artifact_id
-                )
-    (root / f"{phase}.json").write_text(
-        json.dumps(
-            {
-                "peak_bytes": peak_rss_bytes(),
-                "elapsed_seconds": time.monotonic() - started,
-            }
-        )
-    )
+    assert not report.blocking, report
 
 
-def _rss(pid):
-    if sys.platform.startswith("linux"):
-        try:
-            for line in Path(f"/proc/{pid}/status").read_text().splitlines():
-                if line.startswith("VmRSS:"):
-                    return int(line.split()[1]) * 1024
-        except FileNotFoundError:
-            return 0
+def _check_index(root: Path, count: int) -> None:
+    """Require one row for each artifact of both large steps, with its first origin."""
+    index = pl.read_delta(str(root / "delta/artifacts/index"))
+    assert index.height == index["artifact_id"].n_unique() == 2 * (2 * count - 1)
+    origins = index["origin_step_number"].value_counts().sort("origin_step_number")
+    assert origins["count"].to_list() == [2 * count, 2 * (count - 1)]
+
+
+def _report(root: Path) -> None:
+    (root / "peak.json").write_text(json.dumps(peak_rss_bytes()))
+
+
+def _descendants(pid: int) -> set[int]:
+    """Return the processes below one process, however deep."""
+    found: set[int] = set()
+    pending = [pid]
+    while pending:
+        for children in Path(f"/proc/{pending.pop()}/task").glob("*/children"):
+            try:
+                listed = {int(child) for child in children.read_text().split()}
+            except OSError:
+                continue
+            pending.extend(listed - found)
+            found |= listed
+    return found
+
+
+def _peak(pid: int) -> int:
+    try:
+        lines = Path(f"/proc/{pid}/status").read_text().splitlines()
+    except OSError:
         return 0
-    output = subprocess.run(
-        ["ps", "-o", "rss=", "-p", str(pid)],
-        capture_output=True,
-        text=True,
-        check=False,
+    return next(
+        (int(line.split()[1]) * 1024 for line in lines if line.startswith("VmHWM:")), 0
     )
-    return int(output.stdout.strip() or 0) * 1024
 
 
-def _run_phase(root, phase, *, monitor):
-    log = root.parent / f"{phase}.log"
+def _run_phase(python: Path, arguments: list[str], root: Path) -> dict[str, float]:
+    """Run one phase as a fresh process and return the peak memory of each side."""
+    started = time.monotonic()
+    log = root.parent / f"{arguments[0]}.log"
+    worker = 0
     with log.open("w") as output:
         process = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), phase, str(root)],
+            [str(python), str(Path(__file__).resolve()), *arguments],
             stdout=output,
             stderr=subprocess.STDOUT,
             env={
                 **os.environ,
                 "POLARS_MAX_THREADS": "2",
                 "RAYON_NUM_THREADS": "2",
-                "PYTHONPATH": str(Path(__file__).resolve().parents[1])
-                + os.pathsep
-                + os.environ.get("PYTHONPATH", ""),
+                "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
             },
         )
-        deadline = time.monotonic() + 600
-        sampled_peak = 0
         try:
             while process.poll() is None:
-                if monitor:
-                    sampled_peak = max(sampled_peak, _rss(process.pid))
-                    assert sampled_peak < _RSS_LIMIT, (
-                        f"{phase} exceeded {_RSS_LIMIT // _MIB}MiB RSS: {sampled_peak / _MIB:.1f}MiB"
-                    )
-                assert time.monotonic() < deadline, (
-                    f"{phase} exceeded ten-minute timeout"
-                )
-                time.sleep(0.05)
+                worker = max([worker, *map(_peak, _descendants(process.pid))])
+                assert worker < _RSS_LIMIT, (arguments[0], worker / _MIB)
+                assert _peak(process.pid) < _RSS_LIMIT, arguments[0]
+                assert time.monotonic() - started < 600, arguments[0]
+                time.sleep(0.02)
         finally:
             if process.poll() is None:
                 process.kill()
             process.wait()
     assert process.returncode == 0, log.read_text()[-6000:]
-    if monitor:
-        result = json.loads((root / f"{phase}.json").read_text())
-        result["sampled_peak_bytes"] = sampled_peak
-        assert result["peak_bytes"] < _RSS_LIMIT, {"phase": phase, **result}
-        return result
-    return None
+    controller = json.loads((root / "peak.json").read_text())
+    assert controller < _RSS_LIMIT, (arguments[0], controller / _MIB)
+    return {
+        "controller_mib": round(controller / _MIB, 1),
+        "worker_mib": round(worker / _MIB, 1),
+        "elapsed_seconds": round(time.monotonic() - started, 1),
+    }
 
 
-@pytest.mark.large_deposit
-@pytest.mark.skipif(
-    not sys.platform.startswith("linux"),
-    reason="RSS qualification uses Linux process accounting",
+@pytest.mark.parametrize(
+    ("count", "size"),
+    [
+        pytest.param(3, 1024, id="small"),
+        pytest.param(192, 3 * _MIB, id="over_1_gib", marks=pytest.mark.large_deposit),
+    ],
 )
-def test_deposits_larger_than_rss_ceiling_survive_retry_audit_and_recovery(
-    tmp_path: Path, request: pytest.FixtureRequest
+def test_streamed_step_survives_crash_repair_retry_and_audit(
+    tmp_path: Path, request: pytest.FixtureRequest, count: int, size: int
 ) -> None:
+    python = install_interpreter(tmp_path, "payload_application")
     root = tmp_path / "store"
-    _run_phase(root, "fixtures", monitor=False)
-    fixture = json.loads((root / "fixture.json").read_text())
-    assert fixture["payload_bytes"] > 1024 * _MIB
-    assert fixture["staged_bytes"]["bulk"] > _RSS_LIMIT
-    assert fixture["staged_bytes"]["recovery"] > _RSS_LIMIT
-    request.node.user_properties.append(
-        ("deposit_fixture_json", json.dumps(fixture, sort_keys=True))
-    )
-    measurements = {}
-    for phase in ("bulk", "small", "audit", "recovery"):
-        measurements[phase] = _run_phase(root, phase, monitor=True)
+    root.mkdir()
+    for phase in _PHASES:
+        arguments = [phase, str(root), str(count), str(size)]
+        measured = _run_phase(python, arguments, root)
         request.node.user_properties.append(
-            (f"deposit_{phase}_json", json.dumps(measurements[phase], sort_keys=True))
+            (f"deposit_{phase}_json", json.dumps(measured, sort_keys=True))
         )
-    (tmp_path / "rss-measurements.json").write_text(
-        json.dumps({"fixture": fixture, "phases": measurements}, indent=2)
-    )
+        assert (measured["worker_mib"] > 0) == (phase not in {"repair", "audit"})
+        if phase == "publish" and size > _MIB:
+            assert 2 * count * size > 1024 * _MIB
+            tables = (root / "delta/artifacts").rglob("*.parquet")
+            assert sum(path.stat().st_size for path in tables) > _RSS_LIMIT
 
 
-def test_small_fixture_uses_selected_publication_and_keeps_original_origin(
-    tmp_path: Path,
-) -> None:
-    root = tmp_path / "small-proof"
-    _fixtures(root, count=3, size=1024)
-    for phase in ("bulk", "small", "audit", "recovery"):
-        _measure(root, phase)
-
-
-_DELIVERY_PHASES = ("seal", "accept", "repair", "retry", "read")
-
-
-def _delivery_fixture(root: Path, count: int, size: int) -> None:
-    root.mkdir(parents=True)
-    (root / "fixture.json").write_text(json.dumps({"count": count, "bytes": size}))
-
-
-@pytest.mark.large_deposit
-@pytest.mark.skipif(
-    not sys.platform.startswith("linux"),
-    reason="RSS qualification uses Linux process accounting",
-)
-def test_delivery_larger_than_rss_ceiling_survives_crash_repair_retry_and_read(
-    tmp_path: Path, request: pytest.FixtureRequest
-) -> None:
-    root = tmp_path / "store"
-    _delivery_fixture(root, _ROWS_PER_TYPE, 3 * _MIB)
-    for phase in _DELIVERY_PHASES:
-        measured = _run_phase(root, phase, monitor=True)
-        request.node.user_properties.append(
-            (f"delivery_{phase}_json", json.dumps(measured, sort_keys=True))
-        )
-        if phase == "seal":
-            staged = (root / "delta/staging").rglob("*.parquet")
-            assert sum(path.stat().st_size for path in staged) > _RSS_LIMIT
-
-
-def test_small_delivery_survives_crash_repair_retry_and_read(tmp_path: Path) -> None:
-    root = tmp_path / "store"
-    _delivery_fixture(root, count=3, size=1024)
-    for phase in _DELIVERY_PHASES:
-        _deliver(root, phase)
+def main() -> None:
+    phase, directory, *numbers = sys.argv[1:]
+    root = Path(directory)
+    count, size = map(int, numbers)
+    if phase == "publish":
+        _publish(root, count, size)
+    elif phase in {"repair", "audit"}:
+        _repair(root, apply=phase == "repair")
+        _check_index(root, count)
+    else:
+        _submit_second(root, count, size, interrupt=phase == "interrupt")
+    _report(root)
 
 
 if __name__ == "__main__":
-    command, directory = sys.argv[1:]
-    if command == "fixtures":
-        _fixtures(Path(directory))
-    elif command in _DELIVERY_PHASES:
-        _deliver(Path(directory), command)
-    else:
-        _measure(Path(directory), command)
+    main()

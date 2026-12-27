@@ -11,8 +11,8 @@ from pathlib import Path
 from textwrap import dedent
 
 
-def install_application(root: Path, name: str) -> Callable[..., str]:
-    """Return a function that runs a program where ``fixtures/<name>.py`` is installed."""
+def install_interpreter(root: Path, name: str) -> Path:
+    """Return a Python interpreter where ``fixtures/<name>.py`` is installed."""
     environment = root / "environment"
     venv = [sys.executable, "-m", "venv", "--without-pip", "--system-site-packages"]
     subprocess.run([*venv, str(environment)], check=True)
@@ -22,10 +22,16 @@ def install_application(root: Path, name: str) -> Callable[..., str]:
     metadata.mkdir()
     (metadata / "METADATA").write_text(f"Name: {name}\nVersion: 1.0\n")
     (metadata / "RECORD").write_text(f"{name}.py,,\n")
+    return environment / "bin/python"
+
+
+def install_application(root: Path, name: str) -> Callable[..., str]:
+    """Return a function that runs a program where ``fixtures/<name>.py`` is installed."""
+    interpreter = install_interpreter(root, name)
 
     def run(program: str, root: Path, **variables: str) -> str:
         completed = subprocess.run(
-            [str(environment / "bin/python"), "-c", dedent(program), str(root)],
+            [str(interpreter), "-c", dedent(program), str(root)],
             check=False,
             env={**os.environ, **variables},
             capture_output=True,
