@@ -41,19 +41,16 @@ def read_current_step_outputs(
 
 
 def read_exact_step_outputs(
-    read: RetainedReadSnapshot, step_run_id: str
+    read: RetainedReadSnapshot, step_run_id: str, *, recorded: bool = False
 ) -> StepAttemptOutputs:
-    """Read the exact producer and its ordered membership under the caller's proof."""
-    state = read_step_attempt(read, step_run_id).state
-    return StepAttemptOutputs(state, _read_terminal_outputs(read, state))
+    """Read the exact producer and its ordered membership under the caller's proof.
 
-
-def read_recorded_step_outputs(
-    read: RetainedReadSnapshot, step_run_id: str
-) -> StepAttemptOutputs:
-    """Read the exact producer and its membership without any artifact content."""
+    ``recorded`` leaves the content of the artifacts in the store.
+    """
     state = read_step_attempt(read, step_run_id).state
-    return StepAttemptOutputs(state, _read_terminal_outputs(read, state, recorded=True))
+    return StepAttemptOutputs(
+        state, _read_terminal_outputs(read, state, recorded=recorded)
+    )
 
 
 def _read_terminal_outputs(

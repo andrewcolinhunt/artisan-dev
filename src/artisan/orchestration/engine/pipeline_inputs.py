@@ -11,7 +11,6 @@ from artisan.execution.inputs._validation import is_hex_id
 from artisan.orchestration.engine.current_outputs import (
     StepAttemptOutputs,
     read_exact_step_outputs,
-    read_recorded_step_outputs,
 )
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.types import ArtifactTypes
@@ -29,7 +28,7 @@ from artisan.schemas.specs.input_spec import InputSpec
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 from artisan.storage.core.registered_content import RegisteredContent
-from artisan.storage.core.retained_reader import AcceptedArtifact, RecordedArtifact
+from artisan.storage.core.retained_reader import AcceptedArtifact, StoredArtifact
 from artisan.storage.core.step_history import current_step_state, read_step_attempt
 from artisan.storage.io.curator_external_reads import (
     curator_carrier_read,
@@ -50,7 +49,6 @@ type PipelineInputs = (
 
 type FrozenMember = OutputReference | str | Artifact | AcceptedArtifact
 type ResolvedMember = str | Artifact | AcceptedArtifact
-type OutputsReader = Callable[[RetainedReadSnapshot, str], StepAttemptOutputs]
 
 
 @dataclass(frozen=True)
@@ -205,15 +203,7 @@ def resolve_creator_inputs(
     input_specs: Mapping[str, InputSpec] | None = None,
 ) -> dict[str, tuple[AcceptedArtifact | Artifact, ...]]:
     """Resolve registered IDs as verified unscoped artifacts for scientific admission."""
-    roles = _resolve(
-        inputs,
-        record,
-        committer,
-        storage,
-        check_cancelled,
-        input_specs,
-        read_exact_step_outputs,
-    )
+    roles = _resolve(inputs, record, committer, storage, check_cancelled, input_specs)
     raw_ids = {
         value for values in roles.values() for value in values if isinstance(value, str)
     }
@@ -244,15 +234,7 @@ def resolve_curator_inputs(
     input_specs: Mapping[str, InputSpec] | None = None,
 ) -> dict[str, tuple[AcceptedArtifact | str, ...]]:
     """Require existing registration for bare artifacts without reading carriers."""
-    roles = _resolve(
-        inputs,
-        record,
-        committer,
-        storage,
-        check_cancelled,
-        input_specs,
-        read_exact_step_outputs,
-    )
+    roles = _resolve(inputs, record, committer, storage, check_cancelled, input_specs)
     ids = {_artifact_id(value) for values in roles.values() for value in values}
     if ids:
         with committer._read_snapshot() as read:
@@ -288,11 +270,11 @@ def resolve_stored_inputs(
         storage,
         check_cancelled,
         input_specs,
-        read_recorded_step_outputs,
+        recorded=True,
     )
     members = [value for values in roles.values() for value in values]
     supplied = [
-        value for value in members if not isinstance(value, str | RecordedArtifact)
+        value for value in members if not isinstance(value, str | StoredArtifact)
     ]
     with committer._read_snapshot() as read:
         types = read.stored_types(
@@ -314,15 +296,15 @@ def _stored_input(value: ResolvedMember, types: Mapping[str, str]) -> StoredInpu
     if isinstance(value, str):
         return StoredInput(value, types[value])
     producer = value.reference if isinstance(value, AcceptedArtifact) else None
-    if isinstance(value, RecordedArtifact):
-        return StoredInput(value.artifact_id, value.artifact_type, producer)
+    if isinstance(value, StoredArtifact):
+        return StoredInput(*value.identity, producer)
     artifact = value.artifact if isinstance(value, AcceptedArtifact) else value
     return StoredInput(_artifact_id(value), artifact.artifact_type, producer)
 
 
 def _artifact_type(value: AcceptedArtifact) -> str:
-    if isinstance(value, RecordedArtifact):
-        return value.artifact_type
+    if isinstance(value, StoredArtifact):
+        return value.identity[1]
     return value.artifact.artifact_type
 
 
@@ -359,7 +341,8 @@ def _resolve(
     storage: StorageConfig,
     check_cancelled: Callable[[], None],
     input_specs: Mapping[str, InputSpec] | None,
-    read_outputs: OutputsReader,
+    *,
+    recorded: bool = False,
 ) -> dict[str, tuple[ResolvedMember, ...]]:
     check_cancelled()
     roles: dict[str, tuple[ResolvedMember, ...]] = {}
@@ -382,7 +365,7 @@ def _resolve(
             return roles
     with committer._read_snapshot() as read:
         _require_pending(read_step_attempt(read, record.step_run_id).state, record)
-        roles.update(_resolve_roles(inputs.roles, read, input_specs, read_outputs))
+        roles.update(_resolve_roles(inputs.roles, read, input_specs, recorded=recorded))
     return roles
 
 
@@ -399,7 +382,8 @@ def _resolve_roles(
     groups: tuple[FrozenInputRole, ...],
     read: RetainedReadSnapshot,
     input_specs: Mapping[str, InputSpec] | None,
-    read_outputs: OutputsReader,
+    *,
+    recorded: bool,
 ) -> dict[str, tuple[ResolvedMember, ...]]:
     roles: dict[str, tuple[ResolvedMember, ...]] = {}
     outputs: dict[str, StepAttemptOutputs] = {}
@@ -409,7 +393,9 @@ def _resolve_roles(
             if isinstance(member, OutputReference):
                 attempt = member.source.step_run_id
                 if attempt not in outputs:
-                    outputs[attempt] = read_outputs(read, attempt)
+                    outputs[attempt] = read_exact_step_outputs(
+                        read, attempt, recorded=recorded
+                    )
                 members.extend(
                     _output_members(
                         member,

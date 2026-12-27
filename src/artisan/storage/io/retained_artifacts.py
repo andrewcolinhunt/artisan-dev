@@ -257,6 +257,24 @@ def hydrate_artifact_content(
     )
 
 
+def verified_artifact(
+    model: type[Artifact],
+    row: dict[str, Any],
+    locations: Mapping[str, str],
+    fs: AbstractFileSystem | None,
+) -> Artifact:
+    """Hydrate one row and verify the file that an external artifact is bound to."""
+    artifact = model.from_row(row)
+    if artifact.EXTERNALLY_BACKED:
+        artifact_id = cast(str, artifact.artifact_id)
+        if artifact_id not in locations:
+            msg = "External artifact has no managed carrier"
+            raise StoreIntegrityError(msg)
+        artifact._bind_managed_location(locations[artifact_id])
+        artifact.verify_external_content(fs=fs)
+    return artifact
+
+
 def verified_artifact_content(
     tables: Mapping[str, str],
     carriers: Mapping[str, str],
@@ -288,20 +306,14 @@ def verified_artifact_content(
         if definition.table_path in tables
     }
 
-    def hydrate(model: type[Artifact], row: dict[str, Any]) -> Artifact:
-        artifact = model.from_row(row)
-        if artifact.EXTERNALLY_BACKED:
-            artifact_id = cast(str, artifact.artifact_id)
-            if artifact_id not in bindings:
-                msg = "Retained external artifact is missing its carrier binding"
-                raise StoreIntegrityError(msg)
-            artifact._bind_managed_location(carriers[bindings[artifact_id]])
-            artifact.verify_external_content(fs=artifact_fs)
-        return artifact
+    locations = {key: carriers[filename] for key, filename in bindings.items()}
 
     def read(kind: str, positions: Sequence[int]) -> Iterator[Artifact]:
         model, path = staged[kind]
-        return (hydrate(model, row) for row in iter_parquet_rows(path, positions))
+        return (
+            verified_artifact(model, row, locations, artifact_fs)
+            for row in iter_parquet_rows(path, positions)
+        )
 
     content = BoundedArtifacts(read, max_bytes=max_bytes)
     external = set()
@@ -312,7 +324,7 @@ def verified_artifact_content(
             for row in frame.iter_rows(named=True)
         )
         for position, row in enumerate(rows):
-            artifact = hydrate(model, row)
+            artifact = verified_artifact(model, row, locations, artifact_fs)
             content.add(artifact, value_size(row), position)
             if artifact.EXTERNALLY_BACKED:
                 external.add(artifact.artifact_id)

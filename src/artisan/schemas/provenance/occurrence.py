@@ -121,6 +121,10 @@ class OccurrenceArtifacts(Mapping[OccurrenceAddress, Artifact]):
     def __len__(self) -> int:
         return len(self._identities)
 
+    def identity(self, address: OccurrenceAddress) -> tuple[str, str]:
+        """Return an artifact's ID and type without reading its content."""
+        return self._identities[address]
+
     def references(self, artifact_id: str) -> tuple[RequiredReference, ...]:
         """Name every occurrence of one artifact ID."""
         return tuple(

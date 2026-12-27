@@ -85,12 +85,6 @@ def _stage_emission(
     session.append(emission.role, finalized, edges)
 
 
-def _close_iterator(result: ArtifactStreamResult) -> None:
-    close = getattr(result.items, "close", None)
-    if close is not None:
-        close()
-
-
 def handle_artifact_stream(
     result: ArtifactStreamResult,
     context: ExecutionContext,
@@ -134,7 +128,7 @@ def handle_artifact_stream(
             del emission
         iterator_closed = True
         with read_recorder.authored() if read_recorder is not None else nullcontext():
-            _close_iterator(result)
+            result.close()
         require_stream_roles(context.operation.outputs, session.output_ids)
         close_command_scope()
         if read_recorder is not None:
@@ -175,7 +169,7 @@ def handle_artifact_stream(
         error = format_error(exc)
         if not iterator_closed:
             try:
-                _close_iterator(result)
+                result.close()
             except Exception as cleanup:
                 error += f" | Iterator close failed: {format_error(cleanup)}"
         try:

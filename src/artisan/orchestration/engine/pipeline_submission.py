@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import cast
+from typing import TypeGuard, cast
 
 from pydantic import BaseModel
 
@@ -199,18 +199,14 @@ def freeze_submission(
     )
 
 
-def _is_curator(definition: Definition) -> bool:
+def _is_curator(definition: Definition) -> TypeGuard[type[OperationDefinition]]:
     return issubclass(definition, OperationDefinition) and (
         definition._kind() == "curator"
     )
 
 
 def _reads_store(definition: Definition) -> bool:
-    return (
-        issubclass(definition, OperationDefinition)
-        and _is_curator(definition)
-        and not is_store_free(definition.execute_curator)
-    )
+    return _is_curator(definition) and not is_store_free(definition.execute_curator)
 
 
 def _model_patch[M: BaseModel](

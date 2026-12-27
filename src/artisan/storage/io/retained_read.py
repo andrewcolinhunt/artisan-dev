@@ -296,10 +296,11 @@ class RetainedReadSnapshot:
             from artisan.storage.core.curator_reader import CuratorReader
 
             result = CuratorReader(self.committer)._read(producer, self)
+            registered = ArtifactTypeDef.get_all()
             return tuple(
                 item.occurrence
                 for item in result.projection.occurrences
-                if item.occurrence.address not in result.artifacts.unregistered
+                if item.occurrence.artifact_type in registered
             )
         return self.projection(self._producer_receipt(producer)).occurrences
 

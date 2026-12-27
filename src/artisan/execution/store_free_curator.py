@@ -15,6 +15,7 @@ from artisan.execution.exceptions import (
     PassthroughValidationError,
 )
 from artisan.execution.executor import Executor
+from artisan.execution.lineage.stream import StreamedOccurrences
 from artisan.execution.scientific_failure import scientific_phase
 from artisan.execution.utils import validate_passthrough_result
 from artisan.operations.base.operation_definition import OperationDefinition
@@ -66,13 +67,13 @@ def execute_store_free_curator(
         )
         if isinstance(result, ArtifactStreamResult):
             assert paths.execute is not None
-            writer = StreamedResultWriter(
+            occurrences = StreamedOccurrences(
                 boundary,
                 operation.outputs,
                 invocation_id=f"{invocation_id}/curator",
                 step_number=step_number,
-                scratch=Path(paths.execute),
             )
+            writer = StreamedResultWriter(occurrences, Path(paths.execute))
             return _write_stream(operation, result, writer)
         selection = _validated_selection(operation, result)
         exports = tuple(
@@ -102,9 +103,7 @@ def _write_stream(
             writer.add(emission)
             del emission
     finally:
-        close = getattr(result.items, "close", None)
-        if close is not None:
-            close()
+        result.close()
     return writer.finish()
 
 

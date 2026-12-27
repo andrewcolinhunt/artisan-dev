@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
-from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
 import polars as pl
@@ -23,6 +22,7 @@ from artisan.schemas.provenance.projection import (
     AcceptedProducer,
     BoundaryProjection,
     ProjectedOccurrence,
+    RoleOccurrences,
 )
 from artisan.storage.core.committed_scan import scan_plan_keys
 from artisan.storage.io.admission import (
@@ -34,6 +34,7 @@ from artisan.storage.io.bounded_artifacts import BoundedArtifacts
 from artisan.storage.io.bounded_io import value_size
 from artisan.storage.io.curator_admission import read_curator_admission
 from artisan.storage.io.curator_plan import CuratorCommitPlan
+from artisan.storage.io.retained_artifacts import verified_artifact
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 
@@ -51,55 +52,32 @@ class AcceptedArtifact:
     artifact: Artifact
 
 
-class UnregisteredArtifact(AcceptedArtifact):
-    """An accepted occurrence whose artifact type this process has not registered."""
-
-    def __init__(self, reference: AcceptedProducer, artifact_type: str) -> None:
-        object.__setattr__(self, "reference", reference)
-        object.__setattr__(self, "artifact_type", artifact_type)
-
-    @property
-    def artifact(self) -> Artifact:
-        """Fail on access, so other artifacts in the same result stay readable."""
-        raise unregistered_type_error(self.__dict__["artifact_type"])
-
-
-class RecordedArtifact(AcceptedArtifact):
-    """An accepted occurrence read from its records, without its content."""
-
-    artifact_id: str
-    artifact_type: str
-
-    def __init__(self, reference: AcceptedProducer, item: ProjectedOccurrence) -> None:
-        object.__setattr__(self, "reference", reference)
-        object.__setattr__(self, "artifact_id", item.artifact_id)
-        object.__setattr__(self, "artifact_type", item.artifact_type)
-
-    @property
-    def artifact(self) -> Artifact:
-        """Fail on access, because the content was left in the store."""
-        msg = f"The content of artifact {self.artifact_id} was not read"
-        raise StoreIntegrityError(msg)
-
-
 class StoredArtifact(AcceptedArtifact):
-    """An accepted occurrence whose content is looked up when it is used."""
+    """An accepted occurrence whose content is looked up when it is used.
+
+    The lookup may read the content again. It fails if this process has not
+    registered the type, or if only the records of the result were read.
+    """
 
     def __init__(
-        self,
-        reference: AcceptedProducer,
-        content: Mapping[OccurrenceAddress, Artifact],
-        address: OccurrenceAddress,
+        self, reference: AcceptedProducer, artifacts: OccurrenceArtifacts
     ) -> None:
         object.__setattr__(self, "reference", reference)
-        object.__setattr__(self, "_content", content)
-        object.__setattr__(self, "_address", address)
+        object.__setattr__(self, "_artifacts", artifacts)
 
     @property
     def artifact(self) -> Artifact:
-        """Return the content, reading it again if the result is too large to hold."""
-        content = cast(Mapping[OccurrenceAddress, Artifact], self.__dict__["_content"])
-        return content[self.__dict__["_address"]]
+        """Return the content."""
+        return self._result_artifacts[self.reference.address]
+
+    @property
+    def identity(self) -> tuple[str, str]:
+        """Return the artifact's ID and type without its content."""
+        return self._result_artifacts.identity(self.reference.address)
+
+    @property
+    def _result_artifacts(self) -> OccurrenceArtifacts:
+        return cast(OccurrenceArtifacts, self.__dict__["_artifacts"])
 
     def __eq__(self, other: object) -> bool:
         """Compare by source and content, whichever way the content is held."""
@@ -110,57 +88,56 @@ class StoredArtifact(AcceptedArtifact):
     __hash__ = AcceptedArtifact.__hash__
 
 
-class AcceptedContent(Mapping[OccurrenceAddress, Artifact]):
-    """One result's artifacts, where an unregistered type fails only its own lookup."""
-
-    def __init__(
-        self,
-        loaded: Mapping[OccurrenceAddress, Artifact],
-        unregistered: Mapping[OccurrenceAddress, str],
-    ) -> None:
-        self.unregistered = MappingProxyType(dict(unregistered))
-        self._loaded = loaded
-
-    def __getitem__(self, address: OccurrenceAddress) -> Artifact:
-        if address in self.unregistered:
-            raise unregistered_type_error(self.unregistered[address])
-        return self._loaded[address]
-
-    def __contains__(self, address: object) -> bool:
-        return address in self._loaded or address in self.unregistered
-
-    def __iter__(self) -> Iterator[OccurrenceAddress]:
-        return iter((*self._loaded, *self.unregistered))
-
-    def __len__(self) -> int:
-        return len(self._loaded) + len(self.unregistered)
-
-    def accepted(
-        self, reference: AcceptedProducer, address: OccurrenceAddress
-    ) -> AcceptedArtifact:
-        """Bind one occurrence to its source without reading an unregistered type."""
-        if address in self.unregistered:
-            return UnregisteredArtifact(reference, self.unregistered[address])
-        return StoredArtifact(reference, self._loaded, address)
-
-
 @dataclass(frozen=True)
 class AcceptedRole:
     role: str
     occurrences: tuple[AcceptedArtifact, ...]
 
 
+def accepted_roles(
+    groups: Iterable[RoleOccurrences],
+    artifacts: OccurrenceArtifacts,
+    reference: Callable[[OccurrenceAddress], AcceptedProducer],
+) -> tuple[AcceptedRole, ...]:
+    """Bind each output occurrence to its accepted result."""
+    return tuple(
+        AcceptedRole(
+            group.role,
+            tuple(
+                StoredArtifact(reference(address), artifacts)
+                for address in group.occurrences
+            ),
+        )
+        for group in groups
+    )
+
+
+def recorded_artifacts(
+    occurrences: Iterable[ProjectedOccurrence],
+) -> OccurrenceArtifacts:
+    """Identify artifacts from their records and leave their content in the store."""
+    identities = {
+        item.address: (item.artifact_id, item.artifact_type) for item in occurrences
+    }
+
+    def refuse(address: OccurrenceAddress) -> Artifact:
+        msg = f"The content of artifact {identities[address][0]} was not read"
+        raise StoreIntegrityError(msg)
+
+    return OccurrenceArtifacts(identities, refuse)
+
+
 @dataclass(frozen=True)
 class AcceptedResult:
     """Ordered public membership is distinct from retained semantic support.
 
-    With ``inputs_by_reference`` the result only names artifacts that others stored.
-    It did not record how those artifacts relate to others.
+    With ``inputs_by_reference`` the result only names its inputs, which others
+    stored. It did not record how those inputs relate to other artifacts.
     """
 
     receipt: SealedDelivery
     projection: BoundaryProjection
-    artifacts: AcceptedContent
+    artifacts: OccurrenceArtifacts
     outputs: tuple[AcceptedRole, ...]
     support: tuple[AcceptedArtifact, ...]
     inputs_by_reference: bool = False
@@ -232,43 +209,36 @@ class RetainedReader:
             plan, projection, content.keys(), snapshot
         )
         registered = ArtifactTypeDef.get_all()
-        loaded = {}
-        unregistered = {}
-        for item in projection.occurrences:
-            if item.artifact_type not in registered:
-                unregistered[item.address] = item.artifact_type
-                continue
-            artifact_type = (
-                referenced[item.artifact_id].artifact_type
-                if item.artifact_id in referenced
-                else content.artifact_type(item.artifact_id)
-            )
-            if artifact_type != item.artifact_type:
+        identities = {
+            item.address: (item.artifact_id, item.artifact_type)
+            for item in projection.occurrences
+        }
+        for artifact_id, artifact_type in identities.values():
+            if artifact_type in registered and artifact_type != (
+                referenced[artifact_id].artifact_type
+                if artifact_id in referenced
+                else content.artifact_type(artifact_id)
+            ):
                 msg = "Accepted occurrence disagrees with its registered content type"
                 raise StoreIntegrityError(msg)
-            loaded[item.address] = (item.artifact_id, item.artifact_type)
 
         def read(address: OccurrenceAddress) -> Artifact:
-            artifact_id, _ = loaded[address]
+            artifact_id, artifact_type = identities[address]
+            if artifact_type not in registered:
+                raise unregistered_type_error(artifact_type)
             return (referenced if artifact_id in referenced else content)[artifact_id]
 
-        artifacts = AcceptedContent(OccurrenceArtifacts(loaded, read), unregistered)
-        accepted = {
-            address: artifacts.accepted(_reference(receipt, address), address)
-            for address in artifacts
-        }
+        artifacts = OccurrenceArtifacts(identities, read)
+        reference = partial(_reference, receipt)
         return AcceptedResult(
             receipt,
             projection,
             artifacts,
+            accepted_roles(projection.exports, artifacts, reference),
             tuple(
-                AcceptedRole(
-                    group.role,
-                    tuple(accepted[address] for address in group.occurrences),
-                )
-                for group in projection.exports
+                StoredArtifact(reference(address), artifacts)
+                for address in projection.support
             ),
-            tuple(accepted[address] for address in projection.support),
             inputs_by_reference=bool(referenced),
         )
 
@@ -277,16 +247,10 @@ class RetainedReader:
     ) -> tuple[AcceptedRole, ...]:
         """Read output membership without the content that it names."""
         projection = snapshot.projection_metadata(receipt)
-        items = {item.address: item for item in projection.occurrences}
-        return tuple(
-            AcceptedRole(
-                group.role,
-                tuple(
-                    RecordedArtifact(_reference(receipt, address), items[address])
-                    for address in group.occurrences
-                ),
-            )
-            for group in projection.exports
+        return accepted_roles(
+            projection.exports,
+            recorded_artifacts(projection.occurrences),
+            partial(_reference, receipt),
         )
 
     def _referenced_content(
@@ -498,14 +462,7 @@ class RetainedReader:
             ):
                 content = frame.drop("logical_commit_id").iter_rows(named=True)
                 for ordinal, row in zip(ordinals, content, strict=True):
-                    artifact = model.from_row(row)
-                    if artifact.EXTERNALLY_BACKED:
-                        assert artifact.artifact_id is not None
-                        if artifact.artifact_id not in uris:
-                            msg = "Accepted external artifact has no planned managed carrier"
-                            raise StoreIntegrityError(msg)
-                        artifact._bind_managed_location(uris[artifact.artifact_id])
-                        artifact.verify_external_content(fs=self.committer.fs)
+                    artifact = verified_artifact(model, row, uris, self.committer.fs)
                     yield artifact, value_size(row), (path, ordinal)
 
         def read(kind: str, positions: Sequence[tuple[str, int]]) -> Iterator[Artifact]:

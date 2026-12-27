@@ -4,14 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from functools import partial
 
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.artifact.base import Artifact
-from artisan.schemas.artifact.registry import ArtifactTypeDef
+from artisan.schemas.artifact.registry import ArtifactTypeDef, unregistered_type_error
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.provenance.curator_projection import CuratorProjection
-from artisan.schemas.provenance.occurrence import OccurrenceAddress, ReferenceContext
+from artisan.schemas.provenance.occurrence import (
+    OccurrenceAddress,
+    OccurrenceArtifacts,
+    ReferenceContext,
+)
 from artisan.schemas.provenance.projection import (
     AcceptedCuratorOccurrence,
     AcceptedProducer,
@@ -21,9 +26,9 @@ from artisan.storage.cache.curator_reuse_proof import curator_source_matches
 from artisan.storage.core.curator_view import CuratorView
 from artisan.storage.core.retained_reader import (
     AcceptedArtifact,
-    AcceptedContent,
     AcceptedRole,
-    RecordedArtifact,
+    accepted_roles,
+    recorded_artifacts,
 )
 from artisan.storage.core.stored_content import read_stored_content
 from artisan.storage.io.curator_admission import read_curator_admission
@@ -34,7 +39,11 @@ from artisan.storage.io.curator_plan import (
     curator_table_paths,
     sealed_curator_cache_proof,
 )
-from artisan.storage.io.curator_reuse_plan import CuratorReusePlan, curator_reuse_result
+from artisan.storage.io.curator_reuse_plan import (
+    CuratorReusePlan,
+    CuratorReuseSource,
+    curator_reuse_result,
+)
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_metadata import read_terminal_metadata
 from artisan.storage.io.retained_read import RetainedReadSnapshot
@@ -44,7 +53,7 @@ from artisan.storage.io.retained_read import RetainedReadSnapshot
 class AcceptedCuratorResult:
     plan: CuratorPlan
     projection: CuratorProjection
-    artifacts: AcceptedContent
+    artifacts: OccurrenceArtifacts
     outputs: tuple[AcceptedRole, ...]
     result: StepResult
 
@@ -61,11 +70,7 @@ class AcceptedCuratorResult:
         source = (
             self.plan.source if isinstance(self.plan, CuratorReusePlan) else self.plan
         )
-        return AcceptedCuratorOccurrence(
-            step_run_id=source.step_run_id,
-            plan_digest=source.plan_digest,
-            address=address,
-        )
+        return _reference(source, address)
 
 
 class CuratorReader:
@@ -138,26 +143,10 @@ class CuratorReader:
             return self._recorded_outputs(
                 plan.source.step_run_id, plan.source.plan_digest, read
             )
-        items = {
-            item.occurrence.address: item.occurrence
-            for item in plan.projection.occurrences
-        }
-        return tuple(
-            AcceptedRole(
-                group.role,
-                tuple(
-                    RecordedArtifact(
-                        AcceptedCuratorOccurrence(
-                            step_run_id=plan.step_run_id,
-                            plan_digest=plan.plan_digest,
-                            address=address,
-                        ),
-                        items[address],
-                    )
-                    for address in group.occurrences
-                ),
-            )
-            for group in plan.projection.outputs
+        return accepted_roles(
+            plan.projection.outputs,
+            recorded_artifacts(item.occurrence for item in plan.projection.occurrences),
+            partial(_reference, plan),
         )
 
     def _read_result(
@@ -188,41 +177,36 @@ class CuratorReader:
             verified=plan.logical_commit_id,
         )
         loaded = {}
-        unregistered = {}
+        identities = {}
         for item in plan.projection.occurrences:
-            if item.occurrence.artifact_type not in registered:
-                unregistered[item.occurrence.address] = item.occurrence.artifact_type
+            occurrence = item.occurrence
+            identities[occurrence.address] = (
+                occurrence.artifact_id,
+                occurrence.artifact_type,
+            )
+            if occurrence.artifact_type not in registered:
                 continue
-            artifact = content.get(item.occurrence.artifact_id)
-            if (
-                artifact is None
-                or artifact.artifact_type != item.occurrence.artifact_type
-            ):
+            artifact = content.get(occurrence.artifact_id)
+            if artifact is None or artifact.artifact_type != occurrence.artifact_type:
                 msg = "Curator occurrence has missing or conflicting content"
                 raise StoreIntegrityError(msg)
-            loaded[item.occurrence.address] = artifact
-        _validate_references(plan.projection, loaded, unregistered=unregistered)
-        artifacts = AcceptedContent(loaded, unregistered)
+            loaded[occurrence.address] = artifact
+        _validate_references(
+            plan.projection, loaded, unregistered=identities.keys() - loaded.keys()
+        )
+
+        def read_content(address: OccurrenceAddress) -> Artifact:
+            if address not in loaded:
+                raise unregistered_type_error(identities[address][1])
+            return loaded[address]
+
+        artifacts = OccurrenceArtifacts(identities, read_content)
         return AcceptedCuratorResult(
             plan,
             plan.projection,
             artifacts,
-            tuple(
-                AcceptedRole(
-                    group.role,
-                    tuple(
-                        artifacts.accepted(
-                            AcceptedCuratorOccurrence(
-                                step_run_id=plan.step_run_id,
-                                plan_digest=plan.plan_digest,
-                                address=address,
-                            ),
-                            address,
-                        )
-                        for address in group.occurrences
-                    ),
-                )
-                for group in plan.projection.outputs
+            accepted_roles(
+                plan.projection.outputs, artifacts, partial(_reference, plan)
             ),
             self._terminal(plan, read),
         )
@@ -301,6 +285,16 @@ class CuratorReader:
             if edge.target == reference.address
         )
         return tuple(sorted(parents, key=lambda item: item.model_dump_json()))
+
+
+def _reference(
+    source: CuratorCommitPlan | CuratorReuseSource, address: OccurrenceAddress
+) -> AcceptedCuratorOccurrence:
+    return AcceptedCuratorOccurrence(
+        step_run_id=source.step_run_id,
+        plan_digest=source.plan_digest,
+        address=address,
+    )
 
 
 def _validate_references(

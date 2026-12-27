@@ -244,5 +244,11 @@ class ArtifactStreamResult(BaseModel):
     items: Iterator[ArtifactEmission]
     metadata: dict[str, Any] = Field(default_factory=dict)
 
+    def close(self) -> None:
+        """Release what the iterator holds, if it can be closed."""
+        close = getattr(self.items, "close", None)
+        if close is not None:
+            close()
+
 
 CuratorResult = ArtifactResult | ArtifactStreamResult | PassthroughResult

@@ -23,7 +23,6 @@ from artisan.schemas.execution.retained_result import (
     RetainedTableFile,
 )
 from artisan.schemas.provenance.projection import BoundaryProjection
-from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.io.bounded_io import BATCH_BYTES
 from artisan.storage.io.external_carriers import stage_external_carriers
 from artisan.storage.io.publication import publish_immutable_file
@@ -63,27 +62,19 @@ class StreamedResultWriter:
 
     def __init__(
         self,
-        boundary: BoundaryProjection,
-        output_specs: dict[str, OutputSpec],
-        *,
-        invocation_id: str,
-        step_number: int,
+        occurrences: StreamedOccurrences,
         scratch: Path,
+        *,
         max_bytes: int = BATCH_BYTES,
     ) -> None:
-        """Bind the inputs, whose content stays in the store.
+        """Bind the record of the stream and the directory for its content.
 
         Args:
-            boundary: Projection of the admitted inputs alone.
-            output_specs: Declared outputs by role.
-            invocation_id: Producer identity of every streamed occurrence.
-            step_number: Origin step given to each finalized artifact.
+            occurrences: Checks each draft and keeps its identity.
             scratch: Empty local directory that outlives the seal.
             max_bytes: Pending rows to hold before writing them.
         """
-        self._recorded = StreamedOccurrences(
-            boundary, output_specs, invocation_id=invocation_id, step_number=step_number
-        )
+        self._occurrences = occurrences
         self._scratch = scratch
         self._rows = RowSpool(
             lambda filename: str(scratch / f"{uuid4().hex}-{filename}"),
@@ -96,7 +87,7 @@ class StreamedResultWriter:
 
     def add(self, emission: object) -> None:
         """Check one draft, then write its content if its ID is new."""
-        artifact = self._recorded.record(emission)
+        artifact = self._occurrences.record(emission)
         artifact_id = cast(str, artifact.artifact_id)
         digest = compute_content_digest(artifact._protected_state_bytes())
         if artifact_id in self._digests:
@@ -124,7 +115,7 @@ class StreamedResultWriter:
 
     def finish(self) -> StreamedResult:
         """Complete the files and resolve what each produced artifact requires."""
-        projection = self._recorded.project()
+        projection = self._occurrences.project()
         tables = tuple(
             stage_artifact_table(
                 kind,

@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from fsspec import AbstractFileSystem
 
 from artisan.execution.lineage.graph import OccurrenceGraph
+from artisan.execution.lineage.stream import StreamedOccurrences
 from artisan.schemas import Artifact, ArtifactEmission, OutputSpec
 from artisan.schemas.composites.plan import ExecutionRecipe, OutputContract
 from artisan.schemas.execution.assignment import (
@@ -85,13 +86,11 @@ class StreamedCase:
         max_bytes: int = BATCH_BYTES,
     ) -> SealedDelivery:
         with TemporaryDirectory() as scratch:
+            occurrences = StreamedOccurrences(
+                self.boundary, self.outputs, invocation_id="work", step_number=7
+            )
             writer = StreamedResultWriter(
-                self.boundary,
-                self.outputs,
-                invocation_id="work",
-                step_number=7,
-                scratch=Path(scratch),
-                max_bytes=max_bytes,
+                occurrences, Path(scratch), max_bytes=max_bytes
             )
             for emission in emissions:
                 writer.add(emission)

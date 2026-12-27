@@ -41,7 +41,7 @@ from artisan.orchestration import _curator_step as curator_module
 from artisan.orchestration.engine.current_outputs import (
     StepAttemptOutputs,
     read_current_step_outputs,
-    read_recorded_step_outputs,
+    read_exact_step_outputs,
 )
 from artisan.orchestration.engine.pipeline_inputs import (
     FrozenPipelineInputs,
@@ -582,12 +582,14 @@ def test_optional_empty_output_does_not_stop_until_exact_consumer_resolution(
         assert pipeline.run(DynamicCurator).status == StepStatus.SUCCEEDED
         calls = []
 
-        def resolve(read: RetainedReadSnapshot, step_run_id: str) -> StepAttemptOutputs:
+        def resolve(
+            read: RetainedReadSnapshot, step_run_id: str, *, recorded: bool
+        ) -> StepAttemptOutputs:
             calls.append(step_run_id)
-            return read_recorded_step_outputs(read, step_run_id)
+            return read_exact_step_outputs(read, step_run_id, recorded=recorded)
 
         monkeypatch.setattr(
-            "artisan.orchestration.engine.pipeline_inputs.read_recorded_step_outputs",
+            "artisan.orchestration.engine.pipeline_inputs.read_exact_step_outputs",
             resolve,
         )
         result = pipeline.run(
