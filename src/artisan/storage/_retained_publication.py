@@ -555,6 +555,7 @@ def _write_inspection(
         reader.completed_plans(ordinary=False),
         key=lambda plan: plan.receipt.delivery.delivery_id,
     )
+    by_uri = _carriers_by_uri(reader)
     for plan in plans:
         accepted = reader.read(plan.receipt)
         with reader.capture_inputs(plan.receipt) as inputs:
@@ -595,10 +596,6 @@ def _write_inspection(
             "retained source identity, recipe and relationships",
         )
         sources.append(source)
-        by_uri = {
-            uri_join(reader.committer.files_root, item.relative_path): item
-            for item in plan.carriers
-        }
         _copy_content(
             accepted.artifacts.values(),
             by_uri,
@@ -613,7 +610,7 @@ def _write_inspection(
         reader, target, policy, content, bindings, carriers
     )
     curator_sources, curator_edges = _write_curators(
-        reader, target, policy, content, bindings, carriers
+        reader, target, policy, content, bindings, carriers, by_uri
     )
     with TemporaryDirectory(prefix="artisan-inspection-stage-") as scratch:
         artifact_index = stage_table_payload(
@@ -679,6 +676,25 @@ def _write_inspection(
     )
 
 
+def _carriers_by_uri(reader: RetainedReader) -> dict[str, ManagedCarrier]:
+    """Find the external files of the store, also for results that only refer to them."""
+    with reader.committer._read_snapshot() as snapshot:
+        plans = [
+            snapshot.completed_control_plan(owner)
+            for owner in snapshot.controls.filter(pl.col("state") == "complete")[
+                "logical_commit_id"
+            ]
+        ]
+    return {
+        uri_join(reader.committer.files_root, item.relative_path): item
+        for plan in plans
+        if isinstance(
+            plan, (RetainedCommitPlan, CuratorCommitPlan, InputRegistrationPlan)
+        )
+        for item in plan.carriers
+    }
+
+
 def _write_registrations(
     reader: RetainedReader,
     target: Path,
@@ -737,6 +753,7 @@ def _write_curators(
     content: dict[str, Artifact],
     bindings: dict[str, ManagedArtifactBinding],
     carriers: dict[str, ManagedCarrier],
+    by_uri: Mapping[str, ManagedCarrier],
 ) -> tuple[tuple[InspectedCurator, ...], RetainedTableFile]:
     sources = []
     curator_reader = CuratorReader(reader.committer)
@@ -747,14 +764,6 @@ def _write_curators(
                 "logical_commit_id"
             ]
         ]
-        by_uri = {
-            uri_join(reader.committer.files_root, item.relative_path): item
-            for plan in plans
-            if isinstance(
-                plan, (RetainedCommitPlan, CuratorCommitPlan, InputRegistrationPlan)
-            )
-            for item in plan.carriers
-        }
         selected = sorted(
             (plan for plan in plans if isinstance(plan, CuratorCommitPlan)),
             key=lambda plan: plan.step_run_id,
