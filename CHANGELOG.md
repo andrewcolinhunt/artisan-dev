@@ -68,8 +68,8 @@ User-facing changes are recorded here using
   `StoreInUseError` while another process writes, and name its run, process, host, and
   start time. `finalize()`, `close()`, the end of a `with` block, or the end of the
   process frees the store. Reading is unaffected, and pipelines in one process can
-  still share a store. `abandon-step --take-over` ignores a controller that no longer
-  responds. See
+  still share a store. `abandon-step --take-over` ignores the lock of a controller that
+  can never continue. See
   [a store that another process is writing](docs/how-to-guides/configuring-execution.md#a-store-that-another-process-is-writing).
 - **A step with empty inputs no longer stops the rest of the run.** Only steps
   that need its outputs are skipped; other branches run. `ZIP` pairing with one

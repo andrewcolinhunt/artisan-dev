@@ -405,6 +405,9 @@ class TestRuns:
         assert envelope["code"] == "delta_root_unset"
         assert envelope["recovery_hint"] == "CHECK_INPUT"
 
+        assert main(["runs"]) == 1
+        assert capsys.readouterr().err.endswith(f"\nHint: {envelope['hint']}\n")
+
     def test_lists_seeded_runs(self, tmp_path, capsys):
         _seed_steps(tmp_path, ["run-a", "run-b"])
         rc = main(["runs", "--delta-root", str(tmp_path), "--json"])

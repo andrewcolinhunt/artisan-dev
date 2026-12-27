@@ -323,12 +323,18 @@ it first.
   notebook: call `pipeline.finalize()` or `pipeline.close()` there, or stop that
   process. A `with` block does this for you, also after an error or Ctrl-C.
 - **The other process no longer responds:** stop it. Its lock goes with it, even
-  after `kill -9`, so there is no lock file to delete.
-- **You cannot stop it,** for example because its host is unreachable: confirm that
-  the step's workers have stopped, then add `--take-over` to `abandon-step`. That
-  command then ignores the lock. If the old controller continues, it cannot accept
-  results for the units that you abandoned. Other writes to the store stay refused
-  until that process ends.
+  after `kill -9`, so there is no lock file to delete. Then abandon its step as
+  above.
+- **You cannot reach it,** for example because its host is gone: confirm that the
+  controller and the step's workers have stopped and can never continue, then add
+  `--take-over` to `abandon-step`. That command ignores the lock. Never use it for
+  a process that is only paused and may continue. If the old controller continues
+  anyway, the step stays abandoned. Other writes to the store stay refused until
+  the lock is released.
+- **`abandon-step` asks for a repair:** the controller stopped while it was saving
+  results, and `--take-over` cannot skip that. Stop the old process first, because
+  `repair --apply` is refused while it holds the store. Then run
+  `artisan store repair --apply`, and abandon the step if it is still unfinished.
 
 Several pipelines in one process can use one store, one after another or at the
 same time.

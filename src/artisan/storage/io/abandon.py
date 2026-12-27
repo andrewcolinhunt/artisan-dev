@@ -108,8 +108,9 @@ def abandon_unfinished_step(
             refuse abandonment if any remote parent or callback call is still
             ``PENDING`` or ``RUNNING``.
         take_over: Abandon the step even while another process holds the store.
-            Use it for a controller that no longer responds. Units that are
-            fenced here stay ineligible if that controller continues.
+            That process must be stopped, or unable to continue, for example
+            because its host is gone. Never let it continue afterwards. If it
+            does, the step stays abandoned.
 
     Returns:
         ``AbandonStepResult`` describing the durable transition performed.
@@ -208,8 +209,9 @@ def abandon_unfinished_step(
             is not None
         ):
             msg = (
-                f"Step attempt {step_run_id} already has a frozen terminal plan; "
-                "run `artisan store repair --apply` first to finish committing it"
+                f"Step attempt {step_run_id} already has a frozen terminal plan. "
+                "Make sure that its controller has stopped, then run "
+                "`artisan store repair --apply` to finish committing it"
             )
             raise StoreIntegrityError(msg)
 
@@ -233,8 +235,9 @@ def abandon_unfinished_step(
                     if owner in incomplete_owners:
                         msg = (
                             f"Step attempt {step_run_id} has claimed winning unit(s) with "
-                            "incomplete commits; run `artisan store repair --apply` first "
-                            "to preserve completed work"
+                            "incomplete commits. Make sure that its controller has "
+                            "stopped, then run `artisan store repair --apply` to "
+                            "preserve completed work"
                         )
                         raise StoreIntegrityError(msg)
 

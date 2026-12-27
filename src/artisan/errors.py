@@ -356,7 +356,8 @@ class StoreInUseError(ArtisanError):
             recovery_hint="RETRY_LATER",
             hint=(
                 "Reading the store still works. If that process no longer responds, "
-                "stop it, or end its step with "
+                "stop it, which frees the store. If you cannot reach it and it will "
+                "never continue, end its step with "
                 "`artisan store abandon-step --take-over`."
             ),
         )

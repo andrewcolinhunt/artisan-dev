@@ -216,8 +216,8 @@ def _build_parser() -> argparse.ArgumentParser:
     abandon.add_argument(
         "--take-over",
         action="store_true",
-        help="Abandon the step even while another process, such as a controller "
-        "that no longer responds, holds the store",
+        help="Abandon the step even while another process holds the store. That "
+        "process must be stopped and never allowed to continue",
     )
     abandon.set_defaults(func=_store_abandon_step)
 
@@ -538,7 +538,8 @@ def _emit_error(args: argparse.Namespace, exc: ArtisanError) -> int:
     if args.json:
         sys.stdout.write(json.dumps(exc.to_dict()) + "\n")
     else:
-        sys.stderr.write(f"{exc}\n")
+        hint = f"Hint: {exc.envelope.hint}\n" if exc.envelope.hint else ""
+        sys.stderr.write(f"{exc}\n{hint}")
     return 1
 
 
