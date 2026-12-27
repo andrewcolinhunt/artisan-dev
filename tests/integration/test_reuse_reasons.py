@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, ClassVar
 
 import pytest
+from fixtures.retained_execution import NativeRunner, NativeSoftware
 
 from artisan.inspection import inspect_evidence
 from artisan.operations.curator import Filter, Merge
@@ -244,3 +245,66 @@ def test_changed_store_reads_are_the_curator_reason(pipeline_env):
             )
             assert result.status == StepStatus.SUCCEEDED, result.error
             assert _shown(pipeline, result) == expected
+
+
+def test_explanation_prefers_the_earlier_step_of_the_same_name(pipeline_env):
+    def run(pipeline, first_factor, second_factor):
+        source = _generate(pipeline)
+        return [
+            pipeline.run(
+                DataTransformer,
+                name=name,
+                inputs={"dataset": source.output("datasets")},
+                params={"scale_factor": factor},
+                batch_strategy=_ONE_WORKER,
+            )
+            for name, factor in (("early", first_factor), ("late", second_factor))
+        ]
+
+    with _pipeline(pipeline_env) as (pipeline, _):
+        first, second = run(pipeline, 2.0, 3.0)
+    with _pipeline(pipeline_env) as (pipeline, _):
+        changed_first, changed_second = run(pipeline, 4.0, 5.0)
+        for earlier, later in ((first, changed_first), (second, changed_second)):
+            report = _explain(pipeline_env, pipeline, later)
+            assert report.compared_step_run_id == earlier.step_run_id
+
+
+def test_explanation_reports_a_software_change_alone(pipeline_env, monkeypatch):
+    def run(pipeline):
+        return pipeline.run(
+            DataTransformer,
+            inputs={"dataset": _generate(pipeline).output("datasets")},
+            batch_strategy=_ONE_WORKER,
+        )
+
+    with _pipeline(pipeline_env) as (pipeline, _):
+        first = run(pipeline)
+    monkeypatch.setattr(
+        NativeRunner,
+        "resolve",
+        lambda self, plan, *args, **kwargs: NativeSoftware(software_digest="d" * 64),
+    )
+    with _pipeline(pipeline_env) as (pipeline, _):
+        second = run(pipeline)
+        report = _explain(pipeline_env, pipeline, second)
+    assert report.compared_step_run_id == first.step_run_id
+    assert report.software_changed is True
+    assert report.settings_changed == report.inputs_changed == []
+
+
+class ReservedKeyCurator(Merge):
+    name = "reserved_key_curator"
+
+    def execute_curator(self, *args: Any, **kwargs: Any) -> Any:
+        result = super().execute_curator(*args, **kwargs)
+        return result.model_copy(update={"metadata": {"cache_reuse": {"reused": 9}}})
+
+
+def test_an_operation_cannot_set_the_reuse_counts(pipeline_env):
+    with _pipeline(pipeline_env) as (pipeline, _):
+        result = pipeline.run(
+            ReservedKeyCurator, inputs=[_generate(pipeline).output("datasets")]
+        )
+    assert result.status == StepStatus.FAILED
+    assert "reserved framework keys" in result.error

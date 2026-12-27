@@ -39,6 +39,9 @@ def explain_reuse_payload(
     storage: StorageConfig | None = None,
 ) -> dict[str, Any]:
     """Explain one step, naming changed settings and inputs but never values."""
+    from artisan.orchestration.engine.retained_run_status import (
+        started_at_by_attempt,
+    )
     from artisan.storage.core.step_history import read_step_history
     from artisan.storage.io.retained_store import open_configured_store
 
@@ -55,7 +58,7 @@ def explain_reuse_payload(
         ]
         if not selected:
             invalid_input("step_name", "No step of this run matches the selection")
-        started = _started(rows)
+        started = started_at_by_attempt(rows)
         state = max(selected, key=lambda item: started[item.step_run_id])
         payload: dict[str, Any] = {
             "projection_version": "1",
@@ -69,14 +72,6 @@ def explain_reuse_payload(
         }
         payload |= _comparison(read, state, attempts, started)
     return ensure_fits(payload)
-
-
-def _started(rows: Any) -> dict[str, Any]:
-    from artisan.orchestration.engine.retained_run_status import (
-        started_at_by_attempt,
-    )
-
-    return started_at_by_attempt(rows)
 
 
 def _comparison(
@@ -103,7 +98,9 @@ def _comparison(
     ]
     if not earlier:
         return {"note": "There is no earlier attempt of this operation."}
-    previous = max(earlier, key=lambda item: started[item.step_run_id])
+    # One pipeline may use an operation twice; compare like with like.
+    same_name = [item for item in earlier if item.step_name == state.step_name]
+    previous = max(same_name or earlier, key=lambda item: started[item.step_run_id])
     old, new = _attempt(read, previous), _attempt(read, state)
     settings = _changed(old.settings, new.settings)
     inputs = sorted(
