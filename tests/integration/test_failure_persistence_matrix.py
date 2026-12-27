@@ -288,18 +288,23 @@ def test_cancelled_steps_report_the_reasons_that_were_stored(
         running = pipeline.submit(Wait, params={"duration": 60.0})
         _wait_for_worker(pipeline_env)
         curator = pipeline.submit(Merge, inputs={"a": running.output("output")})
+        creator = pipeline.submit(
+            DataTransformer, inputs={"dataset": curator.output("merged")}
+        )
         pipeline.cancel()
-        assert running.result().status is StepStatus.CANCELLED
-        assert curator.result().status is StepStatus.CANCELLED
+        for future in (running, curator, creator):
+            assert future.result().status is StepStatus.CANCELLED
 
     rows = inspect_failures(pipeline_env["delta_root"]).to_dicts()
     assert [(row["step"], row["scope"], row["units"]) for row in rows] == [
         (0, "unit", "0"),
         (1, "step", None),
+        (2, "step", None),
     ]
     assert all(row["error"] for row in rows)
-    _assert_short_error(pipeline_env, 0)
-    _assert_short_error(pipeline_env, 1)
+    assert rows[2]["error"] == "Step cancelled before its units were admitted"
+    for step in range(3):
+        _assert_short_error(pipeline_env, step)
 
 
 def test_unqualified_command_exit_does_not_claim_scientific_failure(

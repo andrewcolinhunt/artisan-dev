@@ -1188,7 +1188,7 @@ class CreatorStep:
             else CancellationStatus.CONFIRMED,
             error="Controller cleanup could not be confirmed"
             if self._closure_unknown
-            else None,
+            else "Step cancelled before its units were admitted",
         )
         return self.tracker.transition(
             state.step_run_id, state.status, result.status, result=result

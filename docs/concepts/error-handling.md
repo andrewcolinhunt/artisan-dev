@@ -74,9 +74,7 @@ its `scope` column says what failed:
 | `unit` | Failed units without an execution record. Units with the same error share a row, and `units` lists their indexes |
 | `step` | A step that failed for a reason no other row states |
 
-Only `execution` rows can have an execution ID, structured columns, and a log. A
-step cancelled before its units were recorded can have no stored reason. It has
-no row, and `inspect_pipeline()` shows it as `cancelled`.
+Only `execution` rows can have an execution ID, structured columns, and a log.
 
 ### Failure evidence and logs
 

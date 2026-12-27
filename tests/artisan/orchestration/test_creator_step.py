@@ -1024,6 +1024,7 @@ def test_cancel_pending_resolution_prevents_late_launch(
         final = future.result(timeout=15)
     assert final.status == StepStatus.CANCELLED
     assert final.cancellation_status == CancellationStatus.CONFIRMED
+    assert final.error == "Step cancelled before its units were admitted"
     assert not execution.handles
 
 

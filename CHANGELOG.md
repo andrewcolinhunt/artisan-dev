@@ -213,6 +213,8 @@ User-facing changes are recorded here using
 
 ### Fixed
 
+- A creator step that is cancelled before its units are admitted now stores a reason, so
+  `inspect_failures` and `artisan failures` list it.
 - An environment variable such as `TOKENIZERS_PARALLELISM=false` or `MAX_TOKENS=8` no
   longer makes creator steps fail or removes text from logs. A variable is treated as a
   credential when its name looks like one and its value has at least eight characters and
