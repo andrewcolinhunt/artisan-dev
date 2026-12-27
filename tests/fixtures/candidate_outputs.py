@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
+from itertools import repeat
 from pathlib import Path
 
 from artisan.execution.lineage.graph import OccurrenceGraph
@@ -51,6 +53,7 @@ def prepare_scientific(
     *,
     step_run_id: str = "a" * 32,
     count: int = 1,
+    siblings: Sequence[RetainedCase] = (),
     admit: bool = True,
 ) -> tuple[RetainedStepResults, StepAdmission, tuple[SealedDelivery, ...]]:
     recipe = case.recipe
@@ -72,8 +75,8 @@ def prepare_scientific(
         )
     )
     admitted = tuple(
-        admit_read_case(committer, case, step_run_id=step_run_id, unit_index=index)
-        for index in range(count)
+        admit_read_case(committer, unit, step_run_id=step_run_id, unit_index=index)
+        for index, unit in enumerate((*repeat(case, count), *siblings))
     )
     admission = StepAdmission(
         step_run_id=step_run_id,

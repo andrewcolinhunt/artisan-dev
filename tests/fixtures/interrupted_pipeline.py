@@ -7,14 +7,17 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 
 from artisan.operations.curator import IngestCSV
-from artisan.operations.examples import DataGeneratorWithMetrics
+from artisan.operations.examples import DataGeneratorWithMetrics, DataTransformer
 from artisan.orchestration import PipelineManager
+from artisan.orchestration.runners import LocalRunner
+from artisan.orchestration.runners.assignment import AssignmentHandle
 from artisan.orchestration.step_future import StepFuture
 from artisan.storage.io.retained_commit import RetainedCommitter
 
@@ -41,6 +44,31 @@ def submit_source(pipeline: PipelineManager, operation: str, root: Path) -> Step
     return pipeline.submit(
         DataGeneratorWithMetrics, params={"count": 2, "seed": 7}, name="source"
     )
+
+
+def submit_group(pipeline: PipelineManager, source: StepFuture) -> StepFuture:
+    """Submit two units whose worker returns only when both can commit together."""
+    launch = LocalRunner.launch
+
+    def launch_and_wait(*args: Any, **kwargs: Any) -> tuple[AssignmentHandle, ...]:
+        handles = launch(*args, **kwargs)
+        while not all(handle.done() for handle in handles):
+            time.sleep(0.01)
+        return handles
+
+    LocalRunner.launch = launch_and_wait
+    try:
+        step = pipeline.submit(
+            DataTransformer,
+            inputs={"dataset": source.output("datasets")},
+            batch_strategy={"artifacts_per_unit": 1, "units_per_worker": 2},
+            name="group",
+        )
+        while len(step.dispatched_attempts()) < 2 and not step.done:
+            time.sleep(0.01)
+    finally:
+        LocalRunner.launch = launch
+    return step
 
 
 def interrupt_pipeline(
@@ -82,9 +110,9 @@ def _exit_after_table(module_name: str, table_path: str) -> None:
     module.apply_table_effect = apply_then_exit
 
 
-def _exit_at_boundary(boundary: str) -> None:
-    def checkpoint(reached: str, _receipt: Any, _table_path: str | None) -> None:
-        if reached == boundary:
+def _exit_at_boundary(location: str) -> None:
+    def checkpoint(reached: str, _receipt: Any, table_path: str | None) -> None:
+        if location in (reached, table_path):
             os._exit(INTERRUPTED)
 
     RetainedCommitter._checkpoint = staticmethod(checkpoint)

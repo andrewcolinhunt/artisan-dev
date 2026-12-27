@@ -9,8 +9,10 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -48,6 +50,7 @@ from artisan.execution.exceptions import (
 from artisan.operations.base import OperationDefinition
 from artisan.orchestration import _creator_step
 from artisan.orchestration._creator_step import CreatorStep
+from artisan.orchestration._run_display import StepProgress
 from artisan.orchestration._step_queue import RunSteps
 from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
 from artisan.orchestration.engine.pipeline_submission import (
@@ -91,7 +94,7 @@ from artisan.storage.cache.retained_lookup import RetainedCacheHit, lookup_units
 from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReader
 from artisan.storage.io.admission import ProducerVerifier
 from artisan.storage.io.delta_files import DeltaSnapshot
-from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_commit import RetainedCommitter, _CheckedDelivery
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.storage.io.retained_store import create_retained_store
@@ -397,16 +400,16 @@ def test_slow_sibling_acceptance_does_not_block_targeted_cancel(
     )
     writing, release = threading.Event(), threading.Event()
     committer = execution.tracker.committer
-    original = committer.accept
+    original = committer.accept_group
 
     def accept(
-        receipt: SealedDelivery, *, preserve_staging: bool = False
-    ) -> RetainedCommitPlan:
+        receipts: Sequence[SealedDelivery], **options: Any
+    ) -> tuple[RetainedCommitPlan | Exception, ...]:
         writing.set()
         assert release.wait(15)
-        return original(receipt, preserve_staging=preserve_staging)
+        return original(receipts, **options)
 
-    monkeypatch.setattr(committer, "accept", accept)
+    monkeypatch.setattr(committer, "accept_group", accept)
     with ThreadPoolExecutor() as pool:
         step = RunSteps().submit(execution, pool)
         try:
@@ -523,13 +526,16 @@ def test_accepted_unit_retains_pack_capacity_until_transport_closes(
     runner = _TransportRunner(execution.runner)
     execution.runner = runner
     accepted = threading.Event()
-    original = execution.tracker.committer.accept
+    original = execution.tracker.committer.accept_group
 
-    def accept(receipt: SealedDelivery, *, preserve_staging: bool = False) -> None:
-        original(receipt, preserve_staging=preserve_staging)
+    def accept(
+        receipts: Sequence[SealedDelivery], **options: Any
+    ) -> tuple[RetainedCommitPlan | Exception, ...]:
+        outcomes = original(receipts, **options)
         accepted.set()
+        return outcomes
 
-    monkeypatch.setattr(execution.tracker.committer, "accept", accept)
+    monkeypatch.setattr(execution.tracker.committer, "accept_group", accept)
     with ThreadPoolExecutor() as pool:
         future = RunSteps().submit(execution, pool)
         try:
@@ -668,17 +674,20 @@ def test_step_cancel_closes_shared_worker_after_all_unit_results(
     execution.runner = runner
     independent = _TransportOwner()
     accepted = threading.Event()
-    original = execution.tracker.committer.accept
+    original = execution.tracker.committer.accept_group
     count = 0
 
-    def accept(receipt: SealedDelivery, *, preserve_staging: bool = False) -> None:
+    def accept(
+        receipts: Sequence[SealedDelivery], **options: Any
+    ) -> tuple[RetainedCommitPlan | Exception, ...]:
         nonlocal count
-        original(receipt, preserve_staging=preserve_staging)
-        count += 1
+        outcomes = original(receipts, **options)
+        count += len(receipts)
         if count == 2:
             accepted.set()
+        return outcomes
 
-    monkeypatch.setattr(execution.tracker.committer, "accept", accept)
+    monkeypatch.setattr(execution.tracker.committer, "accept_group", accept)
     with ThreadPoolExecutor() as pool:
         future = RunSteps().submit(execution, pool)
         try:
@@ -706,12 +715,15 @@ def test_terminal_unknown_before_future_completion_still_retains_cleanup(
     runner = _TransportRunner(execution.runner)
     execution.runner = runner
     persisted, release = threading.Event(), threading.Event()
-    original_accept = execution.tracker.committer.accept
+    original_accept = execution.tracker.committer.accept_group
     original_publish = execution.results.publish_step_result
 
-    def accept(receipt: SealedDelivery, *, preserve_staging: bool = False) -> None:
-        original_accept(receipt, preserve_staging=preserve_staging)
+    def accept(
+        receipts: Sequence[SealedDelivery], **options: Any
+    ) -> tuple[RetainedCommitPlan | Exception, ...]:
+        outcomes = original_accept(receipts, **options)
         runner.owner.state = OwnershipState.UNKNOWN
+        return outcomes
 
     def finish(step_run_id: str, **kwargs: Any) -> StepResult:
         result = original_publish(step_run_id, **kwargs)
@@ -719,7 +731,7 @@ def test_terminal_unknown_before_future_completion_still_retains_cleanup(
         assert release.wait(15)
         return result
 
-    monkeypatch.setattr(execution.tracker.committer, "accept", accept)
+    monkeypatch.setattr(execution.tracker.committer, "accept_group", accept)
     monkeypatch.setattr(execution.results, "publish_step_result", finish)
     with ThreadPoolExecutor() as pool:
         future = RunSteps().submit(execution, pool)
@@ -1428,15 +1440,15 @@ def test_cancel_between_dispatch_completion_and_claim_wins(
 ) -> None:
     execution = _execution(tmp_path, PredictMeasure, {"structure": [structure(0)]})
     committer = execution.tracker.committer
-    original = committer.accept
+    original = committer.accept_group
 
     def cancel_before_claim(
-        receipt: SealedDelivery, *, preserve_staging: bool = False
-    ) -> RetainedCommitPlan:
+        receipts: Sequence[SealedDelivery], **options: Any
+    ) -> tuple[RetainedCommitPlan | Exception, ...]:
         execution.cancel()
-        return original(receipt, preserve_staging=preserve_staging)
+        return original(receipts, **options)
 
-    monkeypatch.setattr(committer, "accept", cancel_before_claim)
+    monkeypatch.setattr(committer, "accept_group", cancel_before_claim)
     with ThreadPoolExecutor() as pool:
         final = RunSteps().submit(execution, pool).result()
     assert final.status == StepStatus.CANCELLED
@@ -2272,6 +2284,382 @@ def _count_calls(
     for name in names:
         count(name)
     return counts
+
+
+def _launch_until_finished(
+    monkeypatch: pytest.MonkeyPatch, execution: CreatorStep
+) -> None:
+    """Return a worker's units only once all have finished, so they form one pass."""
+    launch = execution.runner.launch
+
+    def launch_and_wait(*args: Any, **kwargs: Any) -> tuple[AssignmentHandle, ...]:
+        handles = launch(*args, **kwargs)
+        deadline = time.monotonic() + 60
+        while not all(handle.done() for handle in handles):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        return handles
+
+    monkeypatch.setattr(execution.runner, "launch", launch_and_wait)
+
+
+def _delta_commits(execution: CreatorStep) -> int:
+    store = Path(execution.tracker.committer.delta_root)
+    return sum(1 for _ in store.rglob("_delta_log/*.json"))
+
+
+def _commits_of_step(root: Path, monkeypatch: pytest.MonkeyPatch, *, units: int) -> int:
+    execution = _execution(
+        root,
+        PredictMeasure,
+        {"structure": [structure(index) for index in range(units)]},
+        batch=BatchStrategy(units_per_worker=units),
+    )
+    _launch_until_finished(monkeypatch, execution)
+    before = _delta_commits(execution)
+    with ThreadPoolExecutor() as pool:
+        result = RunSteps().submit(execution, pool).result(timeout=120)
+    assert result.status == StepStatus.SUCCEEDED, result.error
+    assert result.succeeded_count == units
+    return _delta_commits(execution) - before
+
+
+def test_sixteen_units_make_no_more_delta_commits_than_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one = _commits_of_step(tmp_path / "one", monkeypatch, units=1)
+    assert _commits_of_step(tmp_path / "many", monkeypatch, units=16) <= one
+
+
+@dataclass(frozen=True)
+class _WaveHandle(NativeHandle):
+    """Look unfinished until every unit of the same wave has finished."""
+
+    wave: list[Future[SealedDelivery]]
+    size: int
+
+    def done(self) -> bool:
+        return len(self.wave) == self.size and all(item.done() for item in self.wave)
+
+
+class _WaveRunner(NativeRunner):
+    """Finish one-unit workers in waves, with chosen units failing on their first run."""
+
+    def __init__(
+        self,
+        source: NativeRunner,
+        failures: Mapping[int, Exception],
+        *,
+        units: int,
+        size: int,
+    ) -> None:
+        super().__init__(source.committer)
+        self.failures = dict(failures)
+        self.remaining = units
+        self.size = size
+        self.expected = 0
+        self.wave: list[Future[SealedDelivery]] = []
+        self.invocation = threading.Lock()
+
+    def _invoke(
+        self, assignment: AdmittedAssignment, dispatch: AssignmentDispatch
+    ) -> SealedDelivery:
+        with self.invocation:
+            return super()._invoke(assignment, dispatch)
+
+    def launch(
+        self,
+        assignments: Sequence[AdmittedAssignment],
+        *,
+        software: AssignmentSoftware,
+        dispatch: AssignmentDispatch,
+    ) -> tuple[NativeHandle, ...]:
+        (unit,) = assignments
+        if len(self.wave) == self.expected:
+            self.wave = []
+            self.expected = min(self.size, self.remaining) or 1
+        self.remaining = max(0, self.remaining - 1)
+        failure = self.failures.pop(unit.admission.attempt.assignment.unit_index, None)
+        if failure is None:
+            (handle,) = super().launch(
+                assignments, software=software, dispatch=dispatch
+            )
+            future = handle.future
+        else:
+            future = Future()
+            future.set_exception(failure)
+        self.wave.append(future)
+        return (_WaveHandle(unit.admission.attempt, future, self.wave, self.expected),)
+
+
+def _wave_execution(
+    root: Path, failures: Mapping[int, Exception], *, units: int, size: int
+) -> tuple[CreatorStep, _WaveRunner]:
+    execution = _execution(
+        root,
+        PredictMeasure,
+        {"structure": [structure(index) for index in range(units)]},
+        batch=BatchStrategy(units_per_worker=1, max_workers=size),
+    )
+    assert isinstance(execution.runner, NativeRunner)
+    runner = _WaveRunner(execution.runner, failures, units=units, size=size)
+    execution.runner = runner
+    return execution, runner
+
+
+def _accepted_units(execution: CreatorStep) -> set[int]:
+    return {
+        plan.receipt.delivery.attempt.assignment.unit_index
+        for plan in execution.reader.completed_plans()
+    }
+
+
+@pytest.mark.parametrize(
+    ("failure", "policy", "accepted"),
+    [
+        (
+            WorkerExitError("worker exited with code 7", started=True),
+            FailurePolicy.CONTINUE,
+            {0, 1, 3},
+        ),
+        (
+            WorkerExitError("unit exceeded its time limit", started=True),
+            FailurePolicy.FAIL_FAST,
+            {0, 1, 3},
+        ),
+        (
+            WorkerExitError("worker exited with code 7", started=False),
+            FailurePolicy.CONTINUE,
+            {0, 1, 2, 3},
+        ),
+        (
+            AssignmentInfrastructureError("transport failed"),
+            FailurePolicy.CONTINUE,
+            {0, 1, 3},
+        ),
+        (
+            AssignmentInfrastructureError("transport failed"),
+            FailurePolicy.FAIL_FAST,
+            {0, 1},
+        ),
+    ],
+    ids=["crash", "time-limit", "requeue", "infrastructure", "raised"],
+)
+def test_unit_that_waits_for_its_group_survives_a_failure_beside_it(
+    tmp_path: Path, failure: Exception, policy: FailurePolicy, accepted: set[int]
+) -> None:
+    execution, _ = _wave_execution(tmp_path, {2: failure}, units=4, size=4)
+    execution.failure_policy = policy
+    with ThreadPoolExecutor() as pool:
+        final = RunSteps().submit(execution, pool).result(timeout=60)
+    assert _accepted_units(execution) == accepted
+    assert final.succeeded_count == len(accepted)
+
+
+def test_unit_that_waits_for_its_group_ends_a_row_of_crashes(tmp_path: Path) -> None:
+    crash = partial(WorkerExitError, "worker exited with code 7", started=True)
+    execution, runner = _wave_execution(
+        tmp_path, {index: crash() for index in range(3)}, units=6, size=2
+    )
+    with ThreadPoolExecutor() as pool:
+        final = RunSteps().submit(execution, pool).result(timeout=60)
+    assert len(runner.packs) == 3
+    assert (final.status, final.succeeded_count) == (StepStatus.PARTIAL, 3)
+
+
+def _pause_at(
+    monkeypatch: pytest.MonkeyPatch, execution: CreatorStep, boundary: str
+) -> tuple[threading.Event, threading.Event]:
+    """Hold the first unit of a group commit at one boundary until released."""
+    reached, release = threading.Event(), threading.Event()
+
+    def checkpoint(event: str, _receipt: SealedDelivery, _table: str | None) -> None:
+        if event == boundary and not reached.is_set():
+            reached.set()
+            assert release.wait(20)
+
+    monkeypatch.setattr(execution.tracker.committer, "_checkpoint", checkpoint)
+    return reached, release
+
+
+def test_progress_shows_units_only_after_their_group_committed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execution, _ = _wave_execution(tmp_path, {}, units=4, size=4)
+    observed: list[tuple[int, set[int]]] = []
+    execution.progress = Mock(spec=StepProgress)
+    execution.progress.observe.side_effect = lambda index, state: (
+        observed.append((index, _accepted_units(execution)))
+        if state == "accepted"
+        else None
+    )
+    reached, release = _pause_at(monkeypatch, execution, "planned")
+    with ThreadPoolExecutor() as pool:
+        future = RunSteps().submit(execution, pool)
+        try:
+            assert reached.wait(30)
+            assert observed == []
+        finally:
+            release.set()
+        assert future.result(timeout=30).status == StepStatus.SUCCEEDED
+    assert observed == [(index, {0, 1, 2, 3}) for index in range(4)]
+
+
+def _boundaries(
+    monkeypatch: pytest.MonkeyPatch, execution: CreatorStep
+) -> list[tuple[str, int]]:
+    """Record each boundary that a group commit reaches, with the unit there."""
+    reached: list[tuple[str, int]] = []
+    checkpoint = execution.tracker.committer._checkpoint
+
+    def record(event: str, receipt: SealedDelivery, table: str | None) -> None:
+        reached.append((event, receipt.delivery.attempt.assignment.unit_index))
+        checkpoint(event, receipt, table)
+
+    monkeypatch.setattr(execution.tracker.committer, "_checkpoint", record)
+    return reached
+
+
+@pytest.mark.parametrize("boundary", ["claimed", "plan", "planned", "table"])
+def test_step_cancel_is_answered_before_a_group_commit_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    execution, _ = _wave_execution(tmp_path, {}, units=5, size=4)
+    arrived, release = _pause_at(monkeypatch, execution, boundary)
+    reached = _boundaries(monkeypatch, execution)
+    with ThreadPoolExecutor() as pool:
+        future = RunSteps().submit(execution, pool)
+        try:
+            assert arrived.wait(30)
+            answer = pool.submit(
+                lambda: (execution.cancel(), [event for event, _ in reached])
+            )
+            while not execution._user_cancelled:
+                time.sleep(0.01)
+        finally:
+            release.set()
+        acknowledgement, events = answer.result(timeout=30)
+        final = future.result(timeout=30)
+    assert acknowledgement.status == CancellationStatus.REQUESTED
+    assert "complete" not in events
+    assert final.status == StepStatus.CANCELLED
+    assert final.cancellation_status == CancellationStatus.CONFIRMED
+    assert _accepted_units(execution) == {0, 1, 2, 3}
+    assert [unit for event, unit in reached if event == "complete"] == [0, 1, 2, 3]
+
+
+def test_step_cancel_fences_all_units_in_one_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execution = _execution(
+        tmp_path,
+        PredictMeasure,
+        {"structure": [structure(index) for index in range(6)]},
+        batch=BatchStrategy(units_per_worker=6),
+    )
+    assert isinstance(execution.runner, NativeRunner)
+    runner = _GatedRunner(execution.runner, blocked_index=0)
+    execution.runner = runner
+    journal = execution.tracker.committer.journal
+    writes: list[list[str]] = []
+    write = journal._write
+    monkeypatch.setattr(
+        journal,
+        "_write",
+        lambda snapshot, events: (
+            writes.append([event.action for event in events]),
+            write(snapshot, events),
+        ),
+    )
+    with ThreadPoolExecutor() as pool:
+        future = RunSteps().submit(execution, pool)
+        try:
+            assert runner.entered.wait(20)
+            execution.cancel()
+        finally:
+            runner.release.set()
+        assert future.result(timeout=30).status != StepStatus.SUCCEEDED
+    assert writes == [["admit"] * 6, ["cancel"] * 6]
+
+
+def test_unit_cancel_is_answered_once_its_group_recorded_the_winners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execution, _ = _wave_execution(tmp_path, {}, units=4, size=4)
+    arrived, release = _pause_at(monkeypatch, execution, "claimed")
+    with ThreadPoolExecutor() as pool:
+        future = RunSteps().submit(execution, pool)
+        try:
+            assert arrived.wait(30)
+            attempt = execution.handles[1].attempt
+            answer = pool.submit(execution.cancel_unit, attempt).result(timeout=10)
+        finally:
+            release.set()
+        final = future.result(timeout=30)
+    assert answer.status == CancellationStatus.REJECTED
+    assert final.status == StepStatus.SUCCEEDED
+
+
+def test_unit_cancel_during_the_checks_of_its_group_waits_for_the_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execution, _ = _wave_execution(tmp_path, {}, units=4, size=4)
+    journal = execution.tracker.committer.journal
+    claim = journal.claim_many
+    checked, release = threading.Event(), threading.Event()
+
+    def claim_when_released(*args: Any) -> Any:
+        checked.set()
+        assert release.wait(20)
+        return claim(*args)
+
+    monkeypatch.setattr(journal, "claim_many", claim_when_released)
+    with ThreadPoolExecutor() as pool:
+        future = RunSteps().submit(execution, pool)
+        try:
+            assert checked.wait(30)
+            attempt = execution.handles[1].attempt
+            answer = pool.submit(execution.cancel_unit, attempt)
+            time.sleep(0.2)
+            assert not answer.done()
+        finally:
+            release.set()
+        assert answer.result(timeout=30).status == CancellationStatus.REJECTED
+        final = future.result(timeout=30)
+    assert final.succeeded_count == 4
+
+
+def test_step_cancel_does_not_wait_for_the_checks_of_a_whole_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execution, _ = _wave_execution(tmp_path, {}, units=4, size=4)
+    committer = execution.tracker.committer
+    check = committer._check_delivery
+    checked, cancelled = [], threading.Event()
+
+    def check_until_cancelled(
+        receipt: SealedDelivery, *args: Any
+    ) -> _CheckedDelivery | RetainedCommitPlan:
+        checked.append(receipt)
+        assert cancelled.wait(20)
+        return check(receipt, *args)
+
+    monkeypatch.setattr(committer, "_check_delivery", check_until_cancelled)
+    with ThreadPoolExecutor() as pool:
+        future = RunSteps().submit(execution, pool)
+        while not checked:
+            assert not future.done
+            time.sleep(0.01)
+        step = pool.submit(execution.cancel)
+        while not execution._user_cancelled:
+            time.sleep(0.01)
+        cancelled.set()
+        assert step.result(timeout=30).status == CancellationStatus.REQUESTED
+        final = future.result(timeout=30)
+    assert len(checked) == 1
+    assert final.status == StepStatus.CANCELLED
+    assert final.cancellation_status == CancellationStatus.CONFIRMED
+    assert _accepted_units(execution) == set()
 
 
 class _StopAfterAdmissionError(Exception):

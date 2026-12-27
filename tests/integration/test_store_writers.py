@@ -18,12 +18,17 @@ from fixtures.competing_writer import competing_writer, is_locked
 from fixtures.interrupted_pipeline import (
     interrupt_pipeline,
     open_pipeline,
+    submit_group,
     submit_source,
 )
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan import cli
-from artisan.errors import StoreIntegrityError, StoreInUseError
+from artisan.errors import (
+    PersistenceIntegrityError,
+    StoreIntegrityError,
+    StoreInUseError,
+)
 from artisan.operations.examples import Wait
 from artisan.orchestration import (
     PipelineManager,
@@ -31,6 +36,8 @@ from artisan.orchestration import (
     list_runs,
     replay_execution,
 )
+from artisan.schemas.orchestration.step_lifecycle import CancellationStatus
+from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_PATH
 from artisan.storage.io.repair import (
     AbandonStepResult,
     RepairReport,
@@ -84,6 +91,18 @@ def _resume(root: Path, run_id: str | None = None) -> PipelineManager:
 
 def _only_step(root: Path) -> str:
     return pl.read_delta(str(root / "delta/orchestration/steps"))["step_run_id"][0]
+
+
+def _group_step(root: Path) -> str:
+    steps = pl.read_delta(str(root / "delta/orchestration/steps"))
+    return steps.filter(pl.col("step_name") == "group")["step_run_id"][0]
+
+
+def _winners(root: Path, step_run_id: str) -> int:
+    decisions = pl.read_delta(f"{root}/delta/{ASSIGNMENT_DECISIONS_PATH}")
+    return decisions.filter(
+        (pl.col("action") == "claim") & (pl.col("step_run_id") == step_run_id)
+    ).height
 
 
 def test_repair_is_refused_while_another_run_writes(tmp_path: Path) -> None:
@@ -181,6 +200,65 @@ def test_controller_that_continues_after_take_over_cannot_change_its_step(
     with open_pipeline(tmp_path, "next") as following:
         result = submit_source(following, source, tmp_path).result()
     assert result.status is StepStatus.SUCCEEDED
+
+
+def test_controller_that_continues_after_take_over_cannot_commit_a_group(
+    tmp_path: Path,
+) -> None:
+    with competing_writer(tmp_path, "before group claim") as (process, _held):
+        step_run_id = _group_step(tmp_path)
+        assert _abandon(tmp_path, step_run_id, take_over=True).fenced_units == 2
+        output, _ = process.communicate("continue\n", timeout=60)
+    assert json.loads(output.splitlines()[-1]) == {
+        "status": "failed",
+        "error": "Abandoned by operator: controller was killed",
+    }
+    assert _winners(tmp_path, step_run_id) == 0
+    assert not _repair(tmp_path).blocking
+
+
+def test_resume_accepts_every_unit_of_a_killed_group_commit(tmp_path: Path) -> None:
+    with competing_writer(tmp_path, "after group claim") as (process, held):
+        process.kill()
+        process.wait()
+    step_run_id = _group_step(tmp_path)
+    with pytest.raises(PersistenceIntegrityError, match="Resolve unfinished"):
+        _resume(tmp_path, held["run_id"])
+    assert pl.read_delta(f"{tmp_path}/delta/orchestration/logical_commits")[
+        "state"
+    ].unique().to_list() == ["complete"]
+    assert _abandon(tmp_path, step_run_id).preserved_units == 2
+    _resume(tmp_path, held["run_id"]).close()
+    assert _winners(tmp_path, step_run_id) == 2
+    assert not _repair(tmp_path).blocking
+
+
+def test_pipeline_cancel_during_a_group_commit_keeps_its_units(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    committing, release = threading.Event(), threading.Event()
+    with open_pipeline(tmp_path, "cancelled") as pipeline:
+        source = submit_source(pipeline, "generate", tmp_path)
+        assert source.result().status is StepStatus.SUCCEEDED
+
+        def checkpoint(reached: str, _receipt: Any, _table_path: str | None) -> None:
+            if reached == "planned" and not committing.is_set():
+                committing.set()
+                assert release.wait(30)
+
+        monkeypatch.setattr(RetainedCommitter, "_checkpoint", staticmethod(checkpoint))
+        step = submit_group(pipeline, source)
+        assert committing.wait(30)
+        cancel = threading.Thread(target=pipeline.cancel)
+        cancel.start()
+        release.set()
+        cancel.join(30)
+        result = step.result()
+    assert not cancel.is_alive()
+    assert result.status is StepStatus.CANCELLED
+    assert result.cancellation_status is CancellationStatus.CONFIRMED
+    assert _winners(tmp_path, result.step_run_id) == 2
+    assert not _repair(tmp_path).blocking
 
 
 def test_take_over_during_a_commit_asks_to_stop_the_controller_and_repair(

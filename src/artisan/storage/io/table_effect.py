@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
+from itertools import chain
+from typing import Any
 
 import polars as pl
 
@@ -21,6 +23,7 @@ from artisan.storage.io.delta_files import (
     append_table_files,
     delete_owned_rows,
 )
+from artisan.storage.io.logical_control import completing_controls
 
 
 def apply_table_effect(
@@ -37,33 +40,64 @@ def apply_table_effect(
     written again and completed. This plan's identical copies are deleted, so an
     artifact keeps one eligible row in whichever order its commits finish.
     """
-    snapshot = read_snapshot(table.table_path)
+    return apply_group_effect(
+        ((plan, table, expected),), controls, read_snapshot=read_snapshot
+    )
+
+
+def apply_group_effect(
+    effects: Sequence[tuple[LogicalEffect, TableEffect, DiskTable]],
+    controls: pl.DataFrame,
+    *,
+    read_snapshot: Callable[[str], DeltaSnapshot],
+) -> int:
+    """Write one table for plans that will complete in the same update.
+
+    Equal artifact rows are written once, for the first plan that needs them. The
+    later plans rely on that row, because no plan completes without the others.
+    """
+    table_path = effects[0][1].table_path
+    snapshot = read_snapshot(table_path)
     schema = pl.Schema(snapshot.schema)
-    selected = compare_effect_rows(plan, table, expected, controls, snapshot)
-    missing = set(table.row_keys) - selected.satisfied
+    earlier: list[LogicalEffect] = []
+    assigned: set[tuple[Any, ...]] = set()
+    frames: list[Iterator[pl.DataFrame]] = []
+    deleted = False
+    for plan, table, expected in effects:
+        selected = compare_effect_rows(
+            plan, table, expected, completing_controls(controls, earlier), snapshot
+        )
+        superseded = selected.superseded | (selected.owned & assigned)
+        if superseded:
+            delete_owned_rows(
+                snapshot,
+                plan.logical_commit_id,
+                natural_key=table.natural_key,
+                keys=superseded,
+            )
+            snapshot = read_snapshot(table_path)
+            deleted = True
+        missing = set(table.row_keys) - selected.satisfied - assigned
+        if missing:
+            frames.append(_owned_frames(plan, expected, missing, schema))
+            assigned |= missing
+        earlier.append(plan)
     written = 0
-    if selected.superseded:
-        delete_owned_rows(
-            snapshot,
-            plan.logical_commit_id,
-            natural_key=table.natural_key,
-            keys=selected.superseded,
-        )
-        snapshot = read_snapshot(table.table_path)
-    if missing:
-        frames = (
-            _inject_owner(frame, table.table_path, plan.logical_commit_id).cast(schema)
-            for frame in expected.iter_frames(keys=missing)
-        )
-        stats = list(table.natural_key)
+    if frames:
+        stats = list(effects[0][1].natural_key)
         if "logical_commit_id" in schema:
             stats.append("logical_commit_id")
         written = append_table_files(
-            snapshot, frames, step_number=plan.step_number, statistics_columns=stats
+            snapshot,
+            chain.from_iterable(frames),
+            step_number=earlier[0].step_number,
+            statistics_columns=stats,
         )
-        snapshot = read_snapshot(table.table_path)
-    if missing or selected.superseded:
-        verify_snapshot_effect(plan, table.table_path, snapshot, controls)
+        snapshot = read_snapshot(table_path)
+    if frames or deleted:
+        completing = completing_controls(controls, earlier)
+        for plan in earlier:
+            verify_snapshot_effect(plan, table_path, snapshot, completing)
     return written
 
 
@@ -93,6 +127,18 @@ def compare_effect_rows(
         msg = f"Table plan key disagrees for {table.table_path}"
         raise StoreIntegrityError(msg)
     return selected
+
+
+def _owned_frames(
+    plan: LogicalEffect,
+    expected: DiskTable,
+    keys: set[tuple[Any, ...]],
+    schema: pl.Schema,
+) -> Iterator[pl.DataFrame]:
+    for frame in expected.iter_frames(keys=keys):
+        yield _inject_owner(frame, expected.table_path, plan.logical_commit_id).cast(
+            schema
+        )
 
 
 def _inject_owner(
