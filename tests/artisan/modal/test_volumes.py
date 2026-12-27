@@ -77,6 +77,9 @@ def test_function_profile_serializes_volumes_canonically_and_rejects_extra_field
     assert type(profile) is ModalFunctionRuntime
     assert profile.model_dump(mode="json") == expected
     assert profile.model_dump_json() == json.dumps(expected, separators=(",", ":"))
+    unlimited = function_profile("im-example", RunnerResources())
+    assert unlimited.timeout_seconds == 3600
+
     mounted = function_profile("im-example", _resources(), volumes=(_volume(),))
     assert type(mounted) is ModalFunctionRuntime
     assert mounted.volumes == (_volume(),)

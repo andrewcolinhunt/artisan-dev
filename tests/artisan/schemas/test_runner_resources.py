@@ -14,7 +14,8 @@ class TestRunnerResources:
         assert rc.cpus == 1
         assert rc.memory_gb == 4
         assert rc.gpus == 0
-        assert rc.time_limit == "01:00:00"
+        assert rc.time_limit is None
+        assert rc.time_limit_seconds is None
         assert rc.extra == {}
 
     def test_non_default(self):
@@ -70,7 +71,9 @@ class TestRunnerResources:
             RunnerResources(time_limit=time_limit)
 
     def test_time_limit_allows_hours_above_one_day(self):
-        assert RunnerResources(time_limit="99:59:59").time_limit == "99:59:59"
+        resources = RunnerResources(time_limit="99:59:59")
+        assert resources.time_limit == "99:59:59"
+        assert resources.time_limit_seconds == 359_999
 
     def test_unknown_field_rejected(self):
         with pytest.raises(ValidationError, match="cpu"):
