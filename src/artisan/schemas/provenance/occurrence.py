@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Protocol
@@ -84,13 +85,24 @@ class ReferenceContext:
         artifacts = dict(self.artifacts)
         for address, artifact in artifacts.items():
             ArtifactOccurrence(address, artifact)
-        parents = tuple(self.direct_parents)
+        object.__setattr__(self, "artifacts", MappingProxyType(artifacts))
+        self._bind_parents(self.direct_parents)
+
+    def with_direct_parents(
+        self, direct_parents: Iterable[OccurrenceAddress]
+    ) -> ReferenceContext:
+        """Name other parents among artifacts that this context already verified."""
+        context = copy(self)
+        context._bind_parents(direct_parents)
+        return context
+
+    def _bind_parents(self, direct_parents: Iterable[OccurrenceAddress]) -> None:
+        parents = tuple(direct_parents)
         if len(set(parents)) != len(parents) or any(
-            parent not in artifacts for parent in parents
+            parent not in self.artifacts for parent in parents
         ):
             msg = "Direct parents must be unique admitted occurrences"
             raise ValueError(msg)
-        object.__setattr__(self, "artifacts", MappingProxyType(artifacts))
         object.__setattr__(self, "direct_parents", parents)
 
     def validate(self, reference: RequiredReference) -> None:

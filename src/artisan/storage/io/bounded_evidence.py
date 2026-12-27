@@ -215,6 +215,10 @@ class DiskTable:
         """Read one representative from its original typed Parquet row group."""
         return self._get_frame(key).row(0, named=True)
 
+    def origin(self, key: tuple[Any, ...]) -> Any:
+        """Return the indexed origin step of one representative row."""
+        return self._rows[key].origin
+
     def _get_frame(self, key: tuple[Any, ...]) -> pl.DataFrame:
         reference = self._rows[key]
         ordinal = 0
