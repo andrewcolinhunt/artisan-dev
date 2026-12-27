@@ -200,7 +200,9 @@ def execute_assignment(
             with executor:
                 try:
                     with assignment_science(sensitive_values=sensitive_values):
-                        result = _execute_plan(assignment, executor, adapter)
+                        result = _execute_plan(
+                            assignment, executor, adapter, sensitive_values
+                        )
                 except AssignmentExecutionError as error:
                     authored_failure = AssignmentExecutionError(
                         redact_values(str(error), sensitive_values),
@@ -243,7 +245,10 @@ def execute_assignment(
 
 
 def _execute_plan(
-    assignment: Assignment, executor: Executor, adapter: ExecuteAdapter
+    assignment: Assignment,
+    executor: Executor,
+    adapter: ExecuteAdapter,
+    sensitive_values: tuple[str, ...],
 ) -> PlanExecution | StreamedResult:
     if assignment.references is not None:
         assert assignment.step_number is not None
@@ -253,6 +258,7 @@ def _execute_plan(
             executor,
             invocation_id=assignment.attempt.assignment.assignment_id,
             step_number=assignment.step_number,
+            sensitive_values=sensitive_values,
         )
     return execute_compiled_plan(
         assignment.plan,

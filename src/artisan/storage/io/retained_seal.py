@@ -13,6 +13,7 @@ from typing import Any
 
 import polars as pl
 from fsspec import AbstractFileSystem
+from pydantic import JsonValue
 
 from artisan.errors import StoreIntegrityError
 from artisan.execution.lineage.validation import validate_types_match_specs
@@ -89,6 +90,7 @@ def stage_retained_result(
     *,
     fs: AbstractFileSystem,
     artifact_fs: AbstractFileSystem | None = None,
+    metadata: Mapping[str, JsonValue] | None = None,
 ) -> SealedDelivery:
     """Publish complete delivery-owned files first and the immutable seal last.
 
@@ -114,7 +116,15 @@ def stage_retained_result(
             for kind in kinds
         ]
         return seal_delivery(
-            completion, projection, tables, carriers, bindings, directory, scratch, fs
+            completion,
+            projection,
+            tables,
+            carriers,
+            bindings,
+            directory,
+            scratch,
+            fs,
+            metadata=metadata or {},
         )
 
 
@@ -162,6 +172,8 @@ def seal_delivery(
     directory: str,
     scratch: Path,
     fs: AbstractFileSystem,
+    *,
+    metadata: Mapping[str, JsonValue],
 ) -> SealedDelivery:
     """Publish the projection tables, then the seal that names every staged file."""
     frames = encode_projection(projection, delivery=completion.delivery)
@@ -185,6 +197,7 @@ def seal_delivery(
         ),
         carriers=carriers,
         external_bindings=bindings,
+        metadata=dict(metadata),
     )
     encoded = canonical_json_bytes(manifest.model_dump(mode="json"))
     seal_uri = uri_join(directory, RETAINED_SEAL_FILENAME)

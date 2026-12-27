@@ -69,6 +69,7 @@ def execute_staged_assignment(
             result.retained_artifacts,
             fs=local_fs,
             artifact_fs=local_fs,
+            metadata=result.metadata,
         )
 
     working_root.mkdir(parents=True, exist_ok=True)

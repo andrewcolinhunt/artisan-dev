@@ -174,6 +174,7 @@ class NativeRunner:
                 result.projection,
                 result.retained_artifacts,
                 fs=fs,
+                metadata=result.metadata,
             )
 
     @staticmethod

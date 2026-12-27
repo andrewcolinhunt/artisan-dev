@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 from artisan.schemas.execution.assignment import ContentDigest, SuccessfulDelivery
 
@@ -56,6 +56,7 @@ class StagedResultManifest(_SealModel):
     tables: tuple[RetainedTableFile, ...]
     carriers: tuple[ExternalCarrier, ...] = ()
     external_bindings: tuple[ExternalBinding, ...] = ()
+    metadata: dict[str, JsonValue] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _validate_inventory(self) -> StagedResultManifest:

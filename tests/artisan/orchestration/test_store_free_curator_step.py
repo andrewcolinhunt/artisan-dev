@@ -293,15 +293,21 @@ def test_each_output_role_counts_uses_on_its_own(
         ),
         (
             lambda ids: PassthroughResult(
-                passthrough={"first": ids["a"]}, metadata={"note": 1}
+                passthrough={"first": ids["a"]}, metadata={"timings": {}}
             ),
-            "cannot return metadata or lineage",
+            "reserved framework keys",
+        ),
+        (
+            lambda ids: PassthroughResult(
+                passthrough={"first": ids["a"]}, metadata={"mean": float("nan")}
+            ),
+            "Out of range float values",
         ),
         (lambda ids: list(ids["a"]), "or an ArtifactStreamResult, not list"),
         (lambda _: PassthroughResult(success=False, error="no match"), "no match"),
         (lambda _: 1 / 0, "division by zero"),
     ],
-    ids=["unknown_id", "role", "metadata", "type", "reported", "raised"],
+    ids=["unknown_id", "role", "reserved", "nan", "type", "reported", "raised"],
 )
 def test_a_failure_in_the_curator_is_a_failed_unit(
     pipeline: PipelineManager,
@@ -634,17 +640,71 @@ def test_a_stream_must_fill_its_required_roles(
     assert "Missing required output role: csv" in (result.error or "")
 
 
-def test_a_stream_cannot_return_metadata_that_no_record_holds(
+@pytest.mark.parametrize("streamed", [False, True], ids=["selection", "stream"])
+def test_metadata_is_stored_with_the_unit_and_returned_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streamed: bool
+) -> None:
+    note = {"limits": [1, None], "source": {"name": "import"}, "at": Path("x")}
+    expected = {**note, "at": "x"}
+
+    def answer(ids: Mapping[str, list[str]]) -> Any:
+        metadata = dict(note)
+        if not streamed:
+            return PassthroughResult(passthrough={"first": ids["a"]}, metadata=metadata)
+
+        def items() -> Iterator[ArtifactEmission]:
+            metadata["limits"] = "changed too late"
+            yield _draft("csv", 2, ids["a"][0])
+
+        return ArtifactStreamResult(items=items(), metadata=metadata)
+
+    def noted(result: StepResult) -> dict[str, Any]:
+        assert result.status == StepStatus.SUCCEEDED, result.error
+        return {key: result.metadata.get(key) for key in expected}
+
+    monkeypatch.setitem(_ANSWER, "now", answer)
+    operation = _Stream if streamed else _Select
+    dispositions = []
+    for extra_steps in (0, 0, 1):
+        with _open(tmp_path) as pipeline:
+            for _ in range(extra_steps):
+                _source(pipeline, 8)
+            result = pipeline.run(operation, inputs={"a": _source(pipeline, 1)})
+            assert noted(result) == expected
+            dispositions.append(result.disposition)
+            run_id = pipeline.config.pipeline_run_id
+        reopened = PipelineManager.resume(
+            str(tmp_path / "store"),
+            str(tmp_path / "staging"),
+            pipeline_run_id=run_id,
+            working_root=str(tmp_path / "work"),
+        )
+        with reopened:
+            assert noted(reopened[result.step_number]) == expected
+    assert dispositions == [
+        StepDisposition.EXECUTED,
+        StepDisposition.CACHE_HIT,
+        StepDisposition.CACHE_HIT,
+    ]
+
+
+def test_metadata_does_not_hold_the_credentials_of_the_worker(
     pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    result = _stream(
+    monkeypatch.setenv("PROBE_API_KEY", "not-for-the-store")
+    result = _select(
         monkeypatch,
         pipeline,
         {"a": _source(pipeline, 1)},
-        lambda _: ArtifactStreamResult(items=iter(()), metadata={"note": 1}),
+        lambda ids: PassthroughResult(
+            passthrough={"first": ids["a"]}, metadata={"url": "x?k=not-for-the-store"}
+        ),
     )
-    assert result.status == StepStatus.FAILED
-    assert "cannot return metadata" in (result.error or "")
+    assert result.metadata["url"] == "x?k=<redacted>"
+    stored = Path(pipeline.config.delta_root).rglob("*")
+    assert not any(
+        b"not-for-the-store" in item.read_bytes() for item in stored if item.is_file()
+    )
 
 
 def test_a_streamed_config_refers_to_inputs_and_siblings(

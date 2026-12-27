@@ -8,6 +8,7 @@ from contextlib import ExitStack
 from typing import Any
 
 import polars as pl
+from pydantic import JsonValue
 
 from artisan.errors import StoreIntegrityError
 from artisan.orchestration.engine.retained_step_tracker import (
@@ -184,6 +185,15 @@ def _verify_input_content(source: StepResultPlan, read: RetainedReadSnapshot) ->
         )
         if record.inputs_by_reference:
             read.require_stored_content(record.boundary)
+
+
+def _unit_metadata(
+    units: tuple[StepUnitResolution, ...], read: RetainedReadSnapshot
+) -> dict[str, JsonValue]:
+    """Return the metadata that a unit returned if it is the whole step."""
+    if len(units) != 1 or units[0].receipt is None:
+        return {}
+    return read.verified_plan(units[0].receipt).metadata
 
 
 class RetainedStepResults:
@@ -459,6 +469,7 @@ class RetainedStepResults:
                     duration_seconds=duration_seconds,
                     metadata={
                         **state.metadata,
+                        **(_unit_metadata(units, read) if usable else {}),
                         **(dict(extra_metadata) if extra_metadata else {}),
                         ADMISSION_DIGEST: admission.digest,
                     },

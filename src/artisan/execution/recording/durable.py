@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 from pydantic_core import PydanticUndefined
 
 from artisan.execution.recording.commands import CommandRecorder, current_recorder
+from artisan.execution.utils import validate_curator_metadata
+from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.execution.replay import ReplaySnapshot
+from artisan.utils.json import artisan_json_default
 
 
 def configuration_recorder(
@@ -51,6 +56,25 @@ def sanitize_metadata(recorder: CommandRecorder, metadata: Any) -> dict[str, Any
         **recorder.sanitize_json(user),
         **{key: value for key, value in (metadata or {}).items() if key in framework},
     }
+
+
+def record_curator_metadata(
+    operation: OperationDefinition,
+    metadata: Mapping[str, object],
+    sensitive_values: tuple[str, ...],
+) -> dict[str, JsonValue]:
+    """Copy a curator's result metadata as JSON values without its credentials.
+
+    Raises:
+        ValueError: If a key belongs to the framework or a number is not finite.
+    """
+    validate_curator_metadata(metadata)
+    copied = json.loads(
+        json.dumps(metadata, default=artisan_json_default, allow_nan=False)
+    )
+    recorder = configuration_recorder(operation)
+    recorder.add_sensitive_data(sensitive_values)
+    return sanitize_metadata(recorder, copied)
 
 
 def sanitize_replay_snapshot(

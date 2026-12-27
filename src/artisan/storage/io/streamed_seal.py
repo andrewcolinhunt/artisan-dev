@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from fsspec import AbstractFileSystem
 from fsspec.implementations.local import LocalFileSystem
+from pydantic import JsonValue
 
 from artisan.errors import StoreIntegrityError
 from artisan.execution.lineage.stream import StreamedOccurrences
@@ -50,6 +51,7 @@ class StreamedResult:
     carriers: tuple[ExternalCarrier, ...]
     bindings: tuple[ExternalBinding, ...]
     scratch: Path
+    metadata: Mapping[str, JsonValue]
 
 
 class StreamedResultWriter:
@@ -113,7 +115,7 @@ class StreamedResultWriter:
             definition.parquet_filename(), artifact.to_row(), definition.polars_schema()
         )
 
-    def finish(self) -> StreamedResult:
+    def finish(self, metadata: Mapping[str, JsonValue] | None = None) -> StreamedResult:
         """Complete the files and resolve what each produced artifact requires."""
         projection = self._occurrences.project()
         tables = tuple(
@@ -140,6 +142,7 @@ class StreamedResultWriter:
             tuple(self._carriers[name] for name in sorted(self._carriers)),
             tuple(self._bindings[key] for key in sorted(self._bindings)),
             self._scratch,
+            metadata or {},
         )
 
     def _read_back(
@@ -187,6 +190,7 @@ def stage_streamed_result(
         directory,
         streamed.scratch,
         fs,
+        metadata=streamed.metadata,
     )
 
 

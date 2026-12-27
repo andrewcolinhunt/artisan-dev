@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import polars as pl
+from pydantic import JsonValue
 
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.execution.composition import PlanExecution
-from artisan.execution.exceptions import (
-    ArtifactValidationError,
-    PassthroughValidationError,
-)
+from artisan.execution.exceptions import PassthroughValidationError
 from artisan.execution.executor import Executor
 from artisan.execution.lineage.stream import StreamedOccurrences
+from artisan.execution.recording.durable import record_curator_metadata
 from artisan.execution.scientific_failure import scientific_phase
 from artisan.execution.utils import validate_passthrough_result
 from artisan.operations.base.operation_definition import OperationDefinition
@@ -40,6 +40,7 @@ def execute_store_free_curator(
     *,
     invocation_id: str,
     step_number: int,
+    sensitive_values: tuple[str, ...] = (),
 ) -> PlanExecution | StreamedResult:
     """Run the curator on artifact IDs alone.
 
@@ -59,6 +60,9 @@ def execute_store_free_curator(
         )
         for artifact_id, address in zip(members, addresses, strict=True):
             entries.setdefault(artifact_id, []).append(address)
+    record = partial(
+        record_curator_metadata, operation, sensitive_values=sensitive_values
+    )
     with executor.invocation() as paths, scientific_phase("execute"):
         result = operation.execute_curator(
             inputs=CuratorInput(frames),
@@ -74,8 +78,9 @@ def execute_store_free_curator(
                 step_number=step_number,
             )
             writer = StreamedResultWriter(occurrences, Path(paths.execute))
-            return _write_stream(operation, result, writer)
+            return _write_stream(result, writer, record)
         selection = _validated_selection(operation, result)
+        metadata = record(result.metadata)
         exports = tuple(
             RoleOccurrences(
                 role=role,
@@ -86,25 +91,23 @@ def execute_store_free_curator(
     projection = BoundaryProjection.model_validate(
         {**dict(boundary), "exports": exports}
     )
-    return PlanExecution(ArtifactResult(), projection, {})
+    return PlanExecution(ArtifactResult(), projection, {}, metadata)
 
 
 def _write_stream(
-    operation: OperationDefinition,
     result: ArtifactStreamResult,
     writer: StreamedResultWriter,
+    record: Callable[[Mapping[str, object]], dict[str, JsonValue]],
 ) -> StreamedResult:
     """Write every draft, and close the iterator even if one of them fails."""
-    if result.metadata:
-        msg = f"{operation.name} is recorded as a unit, so it cannot return metadata"
-        raise ArtifactValidationError(msg)
     try:
+        metadata = record(result.metadata)
         for emission in result.items:
             writer.add(emission)
             del emission
     finally:
         result.close()
-    return writer.finish()
+    return writer.finish(metadata)
 
 
 def _validated_selection(
@@ -118,10 +121,8 @@ def _validated_selection(
         raise PassthroughValidationError(msg)
     if not result.success:
         raise RuntimeError(result.error or "Unknown error")
-    if result.metadata or result.lineage_edges:
-        msg = (
-            f"{operation.name} selects inputs, so it cannot return metadata or lineage"
-        )
+    if result.lineage_edges:
+        msg = f"{operation.name} selects inputs, so it cannot return lineage"
         raise PassthroughValidationError(msg)
     if undeclared := result.passthrough.keys() - operation.outputs.keys():
         msg = f"{operation.name} returned undeclared output roles: {sorted(undeclared)}"

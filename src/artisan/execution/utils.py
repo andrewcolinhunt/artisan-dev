@@ -15,6 +15,7 @@ from artisan.schemas.execution.cache_reuse import CACHE_REUSE_KEY
 from artisan.schemas.execution.curator_cache import CURATOR_CACHE_PROOF_KEY
 from artisan.schemas.execution.curator_carriers import CURATOR_CARRIER_INVENTORY_KEY
 from artisan.schemas.execution.curator_result import PassthroughResult
+from artisan.schemas.execution.step_admission import ADMISSION_DIGEST
 from artisan.schemas.specs.output_spec import OutputSpec
 
 _RESERVED_METADATA = {
@@ -26,6 +27,7 @@ _RESERVED_METADATA = {
     CURATOR_CACHE_PROOF_KEY,
     CURATOR_CARRIER_INVENTORY_KEY,
     CACHE_REUSE_KEY,
+    ADMISSION_DIGEST,
 }
 
 

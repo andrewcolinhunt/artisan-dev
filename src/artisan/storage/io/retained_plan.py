@@ -6,7 +6,7 @@ from functools import cached_property
 from types import MappingProxyType
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
@@ -109,6 +109,7 @@ class RetainedCommitPlan(_PlanModel):
     step_number: int = Field(ge=0, strict=True)
     tables: tuple[RetainedPlannedTable, ...]
     carriers: tuple[ManagedCarrier, ...]
+    metadata: dict[str, JsonValue] = Field(default_factory=dict)
     plan_digest: ContentDigest
 
     @model_validator(mode="after")
