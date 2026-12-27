@@ -115,6 +115,25 @@ step = pipeline.run(
 A tool's `environment` controls its command process. It does not select worker
 placement or remote hardware. See [Prepare Execute Environments](execute-environments.md).
 
+(limit-how-long-a-unit-runs)=
+### Limit how long a unit runs
+
+Set `time_limit` in `runner_resources`, as `HH:MM:SS`. `LocalRunner` times each unit
+from its own start, so units that share a worker each get the full limit. A unit
+that runs longer fails with `time_limit exceeded`, and Artisan ends its worker as
+described in [When a local worker dies](../concepts/error-handling.md#when-a-local-worker-dies).
+The limit also ends a worker that stays alive after its last unit, for example because
+an operation left a thread running. The finished units keep their results.
+
+Without a `time_limit`, local units can run for any length of time, and
+`ModalRunner` gives each call one hour. Other runners apply their own default.
+
+`LocalRunner` applies the limit to creators and composites only. A composite's limit
+covers all of its child calls, and the limit of an operation that a unit calls
+through `called_operations` is not applied separately. If a unit is running a
+container command when its limit passes, Artisan cannot confirm that the container
+stopped, so the whole step fails.
+
 ## Control batching
 
 `artifacts_per_unit` partitions the inputs. `units_per_worker` packs compatible
@@ -192,7 +211,8 @@ failure) occurs under `FailurePolicy.CONTINUE`, Artisan stops dispatching new
 packs, marks queued units failed without launching them, lets already-active
 sibling packs finish and commit their accepted unit results for cache reuse on
 retry, and terminates the step as `StepStatus.FAILED` (exposing no downstream
-outputs).
+outputs). A local worker that dies fails only the unit it was running, unless
+workers keep dying.
 
 `FailurePolicy.FAIL_FAST` stops further work after any observed failure. The
 failed step exposes no downstream outputs. The store keeps failure evidence and

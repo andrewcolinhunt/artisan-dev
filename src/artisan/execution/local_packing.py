@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import threading
@@ -13,6 +14,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import CancelledError, Future
 from concurrent.futures import TimeoutError as FutureTimeout
+from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from typing import Protocol, cast
@@ -20,6 +22,7 @@ from typing import Protocol, cast
 from pydantic import BaseModel, ConfigDict
 
 from artisan.execution.compute.prepared import freeze_runtime_injections
+from artisan.execution.exceptions import WorkerExitError
 from artisan.execution.local_call import (
     InertLocalCallHandle,
     InertWorkerCall,
@@ -51,6 +54,10 @@ from artisan.utils.configuration_secrets import (
     COMMAND_ATTACHMENT_ENV,
     validate_public_env,
 )
+from artisan.utils.external_tools import redact_values
+
+_OUTPUT_LINES = 20
+_OUTPUT_CHARACTERS = 2000
 
 
 class _UnitEntry(BaseModel):
@@ -95,9 +102,11 @@ class _LocalPack[ResultT]:
         factories: Sequence[_CallFactory[ResultT]],
         working_root: Path,
         runtime_env: Mapping[str, str],
+        time_limit_seconds: int | None,
     ) -> None:
         self.profile = profile
         self.runtime_env = runtime_env
+        self.time_limit_seconds = time_limit_seconds
         self.directory = Path(
             tempfile.mkdtemp(prefix="artisan-pack-", dir=working_root)
         )
@@ -112,6 +121,9 @@ class _LocalPack[ResultT]:
         self.handles: list[LocalCallHandle[ResultT]] = []
         self.failed: BaseException | None = None
         self.outcome: OwnershipOutcome | None = None
+        self.current_unit: LocalCallHandle[ResultT] | None = None
+        self.unit_timer: threading.Timer | None = None
+        self.timed_out = False
         self._thread: threading.Thread | None = None
         self._finished = threading.Event()
         self._stop = threading.Event()
@@ -122,7 +134,7 @@ class _LocalPack[ResultT]:
                     factory(
                         dispatch=self.dispatch,
                         worker_owner=self,
-                        gate=PackedUnitGate(self.gate_endpoint),
+                        gate=PackedUnitGate(self.gate_endpoint, self.start_unit),
                     )
                 )
             self._thread = threading.Thread(target=self.run, name="artisan-local-pack")
@@ -226,8 +238,77 @@ class _LocalPack[ResultT]:
                     reply.set_exception(error)
             self.condition.notify_all()
 
-    def collect(self, _line: str = "") -> None:
+    def start_unit(self, gate: PackedUnitGate) -> None:
+        """Time the unit that the worker is about to load."""
         with self.condition:
+            if self.timed_out:
+                raise CancelledError()
+            self.current_unit = next(item for item in self.handles if item.gate is gate)
+            self.start_timer(self.current_unit)
+
+    def start_timer(self, handle: LocalCallHandle[ResultT]) -> None:
+        self.stop_timer()
+        if self.time_limit_seconds is not None:
+            self.unit_timer = threading.Timer(
+                self.time_limit_seconds, self.time_out, (handle,)
+            )
+            self.unit_timer.start()
+
+    def stop_timer(self) -> None:
+        with self.condition:
+            if self.unit_timer is not None:
+                self.unit_timer.cancel()
+
+    def time_out(self, handle: LocalCallHandle[ResultT]) -> None:
+        """Close a worker whose unit is over the limit, or that outlives its last unit.
+
+        An operation can leave a thread behind that keeps the worker alive after every
+        unit has replied. Those units keep their results. A worker that is between two
+        units continues, and is checked again if it does not start the next one.
+        """
+        with self.condition:
+            if handle is not self.current_unit:
+                return
+            self.collect()
+            waiting = [
+                item
+                for item, (_directory, reply) in self.ready.items()
+                if not reply.done()
+            ]
+            if waiting and handle not in waiting:
+                self.start_timer(handle)
+                return
+            self.timed_out = bool(waiting)
+        self.owner.request_close(time.monotonic() + CLEANUP_SECONDS)
+
+    def fail_lost_units(self, returncode: int, error_output: str) -> None:
+        """Tell each unit without a reply why, and whether its work had begun."""
+        cause = (
+            f"time_limit exceeded ({timedelta(seconds=self.time_limit_seconds)})"
+            if self.timed_out and self.time_limit_seconds is not None
+            else _exit_cause(returncode)
+        )
+        sensitive_values = (
+            self.owner.attachment["secret"],
+            *(value for handle in self.handles for value in handle.sensitive_values),
+        )
+        lines = redact_values(error_output, sensitive_values).splitlines()
+        output = "\n".join(lines[-_OUTPUT_LINES:])[-_OUTPUT_CHARACTERS:]
+        with self.condition:
+            for handle, (_directory, reply) in self.ready.items():
+                if not reply.done():
+                    assert handle.gate is not None
+                    reply.set_exception(
+                        WorkerExitError(
+                            cause, output=output, started=handle.gate.started
+                        )
+                    )
+
+    def collect(self, _line: str = "") -> None:
+        """Read finished replies. After a time-out, a late reply no longer counts."""
+        with self.condition:
+            if self.timed_out:
+                return
             for handle, (directory, reply) in self.ready.items():
                 path = directory / "reply.json"
                 if reply.done() or not path.exists():
@@ -296,11 +377,14 @@ class _LocalPack[ResultT]:
                 merged=False,
                 external=False,
             )
-            process.communicate(on_line=self.collect)
+            _stdout, stderr = process.communicate(
+                on_line=self.collect, decode_errors="replace"
+            )
             self.collect()
-            if process.returncode != 0:
-                msg = "Packed local worker exited before completing its units"
-                raise RuntimeError(msg)
+            assert process.returncode is not None
+            if not all(reply.done() for _directory, reply in self.ready.values()):
+                self.owner.request_close(time.monotonic() + CLEANUP_SECONDS)
+                self.fail_lost_units(process.returncode, stderr)
         except BaseException as error:
             self.owner.request_close(time.monotonic() + CLEANUP_SECONDS)
             if process is not None:
@@ -312,6 +396,7 @@ class _LocalPack[ResultT]:
                     if gates is not None:
                         gates.close()
                 finally:
+                    self.stop_timer()
                     self.finish_transport(process)
             finally:
                 self.fail_pending(
@@ -343,6 +428,15 @@ class _LocalPack[ResultT]:
         self.record_outcome(outcome)
 
 
+def _exit_cause(returncode: int) -> str:
+    """Name how a worker ended, including a signal that a launcher reports as a code."""
+    number = -returncode if returncode < 0 else returncode - 128
+    name = signal.Signals(number).name if number in set(signal.Signals) else None
+    if returncode < 0:
+        return f"worker killed by {name or f'signal {number}'}"
+    return f"worker exited with code {returncode}" + (f" ({name})" if name else "")
+
+
 def launch_local_assignments(
     requests: Sequence[LocalAssignmentRequest],
     *,
@@ -354,11 +448,14 @@ def launch_local_assignments(
     Each pack requires identical worker and transport profiles; tool targets may
     differ. A running native Python phase cannot be forcibly cancelled alone in
     a shared interpreter. Its cancellation remains unresolved until it returns.
+    A unit that runs past its bindings' time limit closes its whole worker.
     """
     reject_nested_native_scope()
     if units_per_worker < 1 or not working_root.is_absolute():
         msg = "Packing requires a positive size and absolute owned working root"
         raise ValueError(msg)
+    if not requests:
+        return ()
     groups = [
         requests[index : index + units_per_worker]
         for index in range(0, len(requests), units_per_worker)
@@ -392,7 +489,12 @@ def launch_local_assignments(
             )
         )
     return cast(
-        tuple[LocalAssignmentHandle, ...], _launch_packs(factories, working_root)
+        tuple[LocalAssignmentHandle, ...],
+        _launch_packs(
+            factories,
+            working_root,
+            time_limit_seconds=requests[0].bindings.time_limit_seconds,
+        ),
     )
 
 
@@ -452,13 +554,20 @@ def _launch_packs[ResultT](
     working_root: Path,
     *,
     runtime_env: Mapping[str, str] | None = None,
+    time_limit_seconds: int | None = None,
 ) -> tuple[LocalCallHandle[ResultT], ...]:
     working_root.mkdir(parents=True, exist_ok=True)
     packs: list[_LocalPack[ResultT]] = []
     try:
         for profile, factories in groups:
             packs.append(
-                _LocalPack(profile, factories, working_root, runtime_env or {})
+                _LocalPack(
+                    profile,
+                    factories,
+                    working_root,
+                    runtime_env or {},
+                    time_limit_seconds,
+                )
             )
     except BaseException as error:
         deadline = time.monotonic() + CLEANUP_SECONDS

@@ -170,7 +170,9 @@ Under `FailurePolicy.CONTINUE`, a closed unit infrastructure failure
 (`AssignmentInfrastructureError`) halts new pack dispatches and fails queued
 units, while letting already-active sibling packs drain and commit their
 accepted unit results for cache reuse on retry before failing the step
-(`StepStatus.FAILED`).
+(`StepStatus.FAILED`). A local worker that dies, or a unit that exceeds its
+`time_limit`, costs only the unit that was running. Three crashes in a row without a
+successful unit between them fail the step.
 
 Cancellation is a request: unresolved worker ownership must remain visible and
 must not be interpreted as accepted output or safe scratch removal.

@@ -85,6 +85,9 @@ batch = BatchStrategy(artifacts_per_unit=10, units_per_worker=2, max_workers=2)
 - `artifacts_per_unit` defines the scientific persistence and cache boundary.
 - `units_per_worker` packs sequential units onto one worker assignment without
   merging their cache keys or accepted results.
+- `time_limit` has no default. `LocalRunner` applies it to each creator unit and
+  fails a unit that runs longer; curators have no local limit. Modal uses one hour
+  when it is unset.
 - Submission overrides (`runner_resources`, `batch_strategy`, `group_by`) patch
   only supplied fields over operation or composite defaults; `None` as the whole
   option keeps the default, while `None` inside a mapping resets a nullable
@@ -111,7 +114,7 @@ registered artifact IDs.
 | `CachePolicy.ALL_SUCCEEDED` | Reuses whole-step succeeded attempts; for partial history, reuses eligible succeeded units and retries missing ones. |
 | `CachePolicy.STEP_COMPLETED` | Reuses succeeded or partial whole-step attempts (preserving partial status and accepted outputs). |
 | `skip_cache=True` | Forces recomputation for that submission. `cacheable=False` on a definition (or child inside a composite) disables reuse for the whole submitted boundary. |
-| `FailurePolicy.CONTINUE` | Allows independent units to complete after scientific unit failures (`StepStatus.PARTIAL`). On a closed unit infrastructure failure (`AssignmentInfrastructureError`), stops dispatching new packs, fails queued units, drains active sibling packs so accepted unit results commit for cache reuse on retry, and finishes the step as `StepStatus.FAILED`. |
+| `FailurePolicy.CONTINUE` | Allows independent units to complete after scientific unit failures (`StepStatus.PARTIAL`). On a closed unit infrastructure failure (`AssignmentInfrastructureError`), stops dispatching new packs, fails queued units, drains active sibling packs so accepted unit results commit for cache reuse on retry, and finishes the step as `StepStatus.FAILED`. When a local worker dies, only the unit it was running fails and units it had not started run in a new worker; three crashes in a row without a successful unit between them fail the step. |
 | `FailurePolicy.FAIL_FAST` | Stops further work after any observed failure; exposes no downstream outputs while keeping failure evidence and already-accepted unit results. |
 
 ## Configured calls, remote runners, and recovery

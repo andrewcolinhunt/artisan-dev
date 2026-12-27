@@ -116,6 +116,18 @@ User-facing changes are recorded here using
   `execution_run_id`, so filter on `scope` before using it. `inspect_pipeline` has
   a short `error` column. See
   [failures](docs/how-to-guides/inspecting-provenance.md#diagnose-failures-and-timing).
+- When a local worker process dies, only the unit it was running fails. Finished units
+  keep their results, units that had not started run in a new worker, and the step ends
+  as `partial`. Three crashes in a row with no successful unit between them fail the
+  step. The unit's error gives the signal or exit code and the last lines of the
+  worker's error output. See
+  [when a local worker dies](docs/concepts/error-handling.md#when-a-local-worker-dies).
+- **Breaking: `time_limit` works for local runs and has no default.** `LocalRunner`
+  used to ignore it. It now fails a creator unit that runs longer than the limit its
+  operation or step declares. `RunnerResources().time_limit` is `None` instead of
+  `"01:00:00"`: local units then have no limit, and Modal still allows one hour. A
+  runner provider must accept `None`. See
+  [limiting how long a unit runs](docs/how-to-guides/configuring-execution.md#limit-how-long-a-unit-runs).
 - **Breaking: `Filter` fails instead of guessing.** The step fails when no metric
   has a criterion's field or belongs to an artifact being filtered, when a named
   step does not exist, when one artifact has different values for a field, and when
@@ -223,6 +235,8 @@ User-facing changes are recorded here using
 
 ### Fixed
 
+- A creator step that is cancelled before its units are admitted now stores a reason, so
+  `inspect_failures` and `artisan failures` list it.
 - An environment variable such as `TOKENIZERS_PARALLELISM=false` or `MAX_TOKENS=8` no
   longer makes creator steps fail or removes text from logs. A variable is treated as a
   credential when its name looks like one and its value has at least eight characters and

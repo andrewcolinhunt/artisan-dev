@@ -44,6 +44,8 @@ from artisan.orchestration.runner_api import (
     verify_runtime_compatibility,
 )
 
+DEFAULT_TIMEOUT_SECONDS = 3600
+
 
 def validate_modal_plan(
     plan: CompiledPlan,
@@ -152,7 +154,6 @@ def function_profile(
             "omit gpu_type or set gpus >= 1"
         )
         raise ValueError(message)
-    hours, minutes, seconds = (int(value) for value in resources.time_limit.split(":"))
     return ModalFunctionRuntime(
         image_id=image_id,
         milli_cpu=resources.cpus * 1000,
@@ -160,7 +161,7 @@ def function_profile(
         gpu_count=resources.gpus,
         gpu_type=gpu_type,
         max_inputs=1,
-        timeout_seconds=hours * 3600 + minutes * 60 + seconds,
+        timeout_seconds=resources.time_limit_seconds or DEFAULT_TIMEOUT_SECONDS,
         volumes=volumes,
     )
 

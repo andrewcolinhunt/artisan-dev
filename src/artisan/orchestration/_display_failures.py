@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from heapq import nsmallest
 
+from artisan.execution.exceptions import WORKER_OUTPUT_HEADING
 from artisan.execution.recording.delivery_diagnostics import read_delivery_diagnostics
 from artisan.schemas.execution.assignment import DeliveryIdentity
 from artisan.storage.io.retained_commit import RetainedCommitter
@@ -41,6 +42,7 @@ def failure_cause(error: str) -> FailureCause | None:
     """Extract a complete single-line cause from plain or framework traceback text."""
     if "[truncated]" in error:
         return None
+    error = error.partition(f"\n{WORKER_OUTPUT_HEADING}\n")[0]
     context = ""
     if error.startswith("Call "):
         prefix, sep, message = error.partition(": ")

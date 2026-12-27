@@ -7,6 +7,7 @@ import secrets
 import socketserver
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import CancelledError
 from typing import Any, cast
 
@@ -124,16 +125,31 @@ class RemoteUnitGate:
 
 
 class PackedUnitGate(UnitCommandGate):
-    """One unit capability on a worker's shared control socket."""
+    """One unit capability on a worker's shared control socket.
 
-    def __init__(self, endpoint: str) -> None:
+    A worker asks for its first check just before it loads the unit. ``on_start``
+    sees that request before the worker does any of the unit's work, and refuses the
+    unit by raising.
+    """
+
+    def __init__(
+        self, endpoint: str, on_start: Callable[[PackedUnitGate], None]
+    ) -> None:
         super().__init__()
+        self.started = False
+        self._on_start = on_start
         self.attachment = {
             "socket": endpoint,
             "secret": secrets.token_hex(32),
             "scope": "root",
             "parent": "",
         }
+
+    def check(self) -> None:
+        super().check()
+        if not self.started:
+            self._on_start(self)
+            self.started = True
 
 
 class _GateRequest(socketserver.BaseRequestHandler):
