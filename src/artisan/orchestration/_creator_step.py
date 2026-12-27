@@ -96,6 +96,7 @@ from artisan.storage.cache.retained_lookup import (
 from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.io.admission import ProducerVerifier, publish_admission
 from artisan.storage.io.retained_commit import RetainedCommitter, acceptance_groups
+from artisan.storage.io.retained_plan import RetainedCommitPlan
 from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
 from artisan.storage.io.step_result_plan import StepUnitFailure
 from artisan.utils._command_supervisor import CLEANUP_SECONDS
@@ -1084,7 +1085,8 @@ class CreatorStep:
         A unit's decision stays locked until its group has committed, so cancelling
         it either wins beforehand or finds it accepted. Cancelling the step stops a
         group so that the request can use the store. Its recorded winners are
-        finished once that request has been answered.
+        finished one by one once that request has been answered, because the same
+        cancellation may still have to reach other steps.
         """
         committer = self.tracker.committer
         for group in acceptance_groups(
@@ -1115,14 +1117,18 @@ class CreatorStep:
         accept = partial(
             committer.accept_group, preserve_staging=self.dispatch.preserve_staging
         )
+        outcomes: list[RetainedCommitPlan | Exception] = []
         try:
-            outcomes = accept(current, check_cancelled=self._check_user_cancelled)
+            outcomes += accept(current, check_cancelled=self._check_user_cancelled)
         except CancelledError:
             current = self._fence_unclaimed(current, failures)
             if not current:
                 return
             self._cancel_answered.wait(CLEANUP_SECONDS)
-            outcomes = accept(current)
+            for receipt in current:
+                outcomes += accept([receipt])
+                # The store's lock is not fair: a waiting thread needs time to take it.
+                time.sleep(0.01)
         refusals = []
         for receipt, outcome in zip(current, outcomes, strict=True):
             if isinstance(outcome, Exception):

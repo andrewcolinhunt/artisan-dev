@@ -2627,6 +2627,36 @@ def test_step_cancel_is_answered_before_a_group_commit_ends(
     assert [unit for event, unit in reached if event == "complete"] == [0, 1, 2, 3]
 
 
+def test_step_cancel_frees_the_store_between_recorded_winners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execution, _ = _wave_execution(tmp_path, {}, units=4, size=4)
+    committer = execution.tracker.committer
+    arrived, release = _pause_at(monkeypatch, execution, "claimed")
+    accept = committer.accept_group
+    seen_by_others: list[set[int]] = []
+    with ThreadPoolExecutor() as pool:
+
+        def accept_and_read_elsewhere(*args: Any, **kwargs: Any) -> Any:
+            outcomes = accept(*args, **kwargs)
+            reading = pool.submit(_accepted_units, execution)
+            seen_by_others.append(reading.result(timeout=30))
+            return outcomes
+
+        monkeypatch.setattr(committer, "accept_group", accept_and_read_elsewhere)
+        future = RunSteps().submit(execution, pool)
+        try:
+            assert arrived.wait(30)
+            answer = pool.submit(execution.cancel)
+            while not execution._user_cancelled:
+                time.sleep(0.01)
+        finally:
+            release.set()
+        assert answer.result(timeout=30).status == CancellationStatus.REQUESTED
+        assert future.result(timeout=30).status == StepStatus.CANCELLED
+    assert seen_by_others == [{0}, {0, 1}, {0, 1, 2}, {0, 1, 2, 3}]
+
+
 def test_step_cancel_fences_all_units_in_one_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
