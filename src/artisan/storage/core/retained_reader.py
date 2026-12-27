@@ -127,12 +127,35 @@ def recorded_artifacts(
     return OccurrenceArtifacts(identities, refuse)
 
 
+def _result_ids(projection: BoundaryProjection) -> set[str]:
+    """Return the artifacts that a result consists of, without its other inputs."""
+    members = {
+        *projection.support,
+        *(address for group in projection.exports for address in group.occurrences),
+    }
+    return {
+        item.artifact_id for item in projection.occurrences if item.address in members
+    }
+
+
+def _read_referenced(
+    types: Mapping[str, str],
+    artifact_ids: Collection[str],
+    snapshot: RetainedReadSnapshot,
+) -> dict[str, Artifact]:
+    from artisan.storage.core.stored_content import read_stored_content
+
+    selected = {key: types[key] for key in artifact_ids if key in types}
+    return read_stored_content(selected, snapshot) if selected else {}
+
+
 @dataclass(frozen=True)
 class AcceptedResult:
     """Ordered public membership is distinct from retained semantic support.
 
     With ``inputs_by_reference`` the result only names its inputs, which others
-    stored. It did not record how those inputs relate to other artifacts.
+    stored. It did not record how those inputs relate to other artifacts. An input
+    that is not also an output is read from the store when it is first looked up.
     """
 
     receipt: SealedDelivery
@@ -205,9 +228,7 @@ class RetainedReader:
         plan = snapshot.verified_plan(receipt)
         projection = snapshot.projection_metadata(receipt)
         content = self._content(plan, snapshot)
-        referenced = self._referenced_content(
-            plan, projection, content.keys(), snapshot
-        )
+        referenced = self._referenced_types(plan, projection, content.keys())
         registered = ArtifactTypeDef.get_all()
         identities = {
             item.address: (item.artifact_id, item.artifact_type)
@@ -215,18 +236,29 @@ class RetainedReader:
         }
         for artifact_id, artifact_type in identities.values():
             if artifact_type in registered and artifact_type != (
-                referenced[artifact_id].artifact_type
+                referenced[artifact_id]
                 if artifact_id in referenced
                 else content.artifact_type(artifact_id)
             ):
                 msg = "Accepted occurrence disagrees with its registered content type"
                 raise StoreIntegrityError(msg)
 
+        supplied = _read_referenced(referenced, _result_ids(projection), snapshot)
+
         def read(address: OccurrenceAddress) -> Artifact:
             artifact_id, artifact_type = identities[address]
             if artifact_type not in registered:
                 raise unregistered_type_error(artifact_type)
-            return (referenced if artifact_id in referenced else content)[artifact_id]
+            if artifact_id not in referenced:
+                return content[artifact_id]
+            if artifact_id not in supplied:
+                with self.committer._read_snapshot() as later:
+                    supplied.update(
+                        _read_referenced(
+                            referenced, referenced.keys() - supplied.keys(), later
+                        )
+                    )
+            return supplied[artifact_id]
 
         artifacts = OccurrenceArtifacts(identities, read)
         reference = partial(_reference, receipt)
@@ -253,16 +285,13 @@ class RetainedReader:
             partial(_reference, receipt),
         )
 
-    def _referenced_content(
+    def _referenced_types(
         self,
         plan: RetainedCommitPlan,
         projection: BoundaryProjection,
         stored_here: Collection[str],
-        snapshot: RetainedReadSnapshot,
-    ) -> dict[str, Artifact]:
-        """Read inputs by reference from the commits that stored them."""
-        from artisan.storage.core.stored_content import read_stored_content
-
+    ) -> dict[str, str]:
+        """Return the type of each input by reference, which other commits stored."""
         registered = ArtifactTypeDef.get_all()
         absent = {
             item.artifact_id: item.artifact_type
@@ -277,7 +306,7 @@ class RetainedReader:
         ).inputs_by_reference:
             msg = "Accepted result lacks content that its commit should have stored"
             raise StoreIntegrityError(msg)
-        return read_stored_content(absent, snapshot)
+        return absent
 
     @contextmanager
     def capture_inputs(self, receipt: SealedDelivery) -> Iterator[CapturedAdmission]:

@@ -44,6 +44,7 @@ from artisan.schemas.orchestration.output_reference import OutputReference
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.provenance.projection import AcceptedOccurrence, AcceptedProducer
+from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReader
 from artisan.storage.io import delta_files
 from artisan.storage.io.admission import read_admission_record
@@ -507,6 +508,47 @@ def test_a_stream_makes_new_artifacts_from_inputs_it_did_not_read(
         [sources.canonical(parent) for parent in sources.parents(item.reference)]
         for item in (*outputs, *_members(pipeline, result.output("extra")))
     ] == [[second], [first], [first], [first, second]]
+
+
+def test_reading_a_result_leaves_inputs_that_it_does_not_return(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _source(pipeline, 1, 2, 3)
+
+    result = _select(
+        monkeypatch,
+        pipeline,
+        {"a": source},
+        lambda ids: PassthroughResult(passthrough={"first": ids["a"][:1]}),
+    )
+    assert result.status == StepStatus.SUCCEEDED, result.error
+    inputs = {
+        item.artifact.artifact_id: coordinate(item.artifact)
+        for item in _members(pipeline, source)
+    }
+    (output,) = _members(pipeline, result.output("first"))
+    assert isinstance(output.reference, AcceptedOccurrence)
+    committer = pipeline_store(pipeline)
+    with committer._read_snapshot() as read:
+        receipt = read.plan_for_delivery(output.reference.delivery_id).receipt
+    hydrated: list[int] = []
+    from_store = ArtifactStore.get_artifacts_by_type
+
+    def record(self: ArtifactStore, ids: list[str], kind: str) -> Any:
+        hydrated.extend(inputs[artifact_id] for artifact_id in ids)
+        return from_store(self, ids, kind)
+
+    monkeypatch.setattr(ArtifactStore, "get_artifacts_by_type", record)
+    accepted = RetainedReader(committer).read(receipt)
+    assert [coordinate(item.artifact) for item in accepted.output("first")] == [1]
+    assert hydrated == [1]
+    supplied = accepted.projection.boundary_addresses()
+    assert sorted(coordinate(accepted.artifacts[item]) for item in supplied) == [
+        1,
+        2,
+        3,
+    ]
+    assert sorted(hydrated) == [1, 2, 3]
 
 
 def test_a_repeated_parent_id_names_its_first_input_entry(
