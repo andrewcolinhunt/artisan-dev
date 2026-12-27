@@ -112,7 +112,8 @@ no output references. If a unit hits a closed infrastructure failure
 queued and remaining same-pack units failed, lets healthy active sibling packs
 drain and commit for audit and cache reuse, and publishes the step as `failed`
 with no downstream outputs. Use `StepResult` and `inspect_failures()` to
-diagnose it.
+diagnose it. A [local worker that dies](#when-a-local-worker-dies) costs only the
+unit it was running.
 
 With `fail_fast`, any observed unit failure or `AssignmentInfrastructureError`
 stops new dispatches, cancels active sibling work immediately, and makes the
@@ -126,6 +127,30 @@ Set the policy as a default or override:
 
 A composite uses its outer submission's policy. Children have no separate
 failure policy, persisted step, or retry boundary.
+
+(when-a-local-worker-dies)=
+### When a local worker dies
+
+A segmentation fault, `os._exit()`, or the system's out-of-memory killer can end a
+local worker process without a result. A unit that runs past its
+[time limit](../how-to-guides/configuring-execution.md#limit-how-long-a-unit-runs)
+ends its worker too. With `continue`:
+
+- The unit that was running fails. Its error gives the unit's index, the signal or
+  exit code (or `time_limit exceeded`), and the last lines of the worker's error
+  output, with known credentials redacted.
+- Units that the worker had finished keep their results.
+- Units that it had not started run in a new worker, once Artisan has confirmed that
+  the old one is gone. A worker that dies before its first unit costs no unit.
+- Other workers continue, and the step ends as `partial`.
+
+After three crashes in a row with no successful unit between them, Artisan starts no
+more units. Running units finish, the step becomes `failed`, and the units left over
+report `not started`.
+
+With `fail_fast`, a crash stops the step like any other failure. If Artisan cannot
+confirm that the worker's processes are gone, for example because it died while
+running a container, the step fails under either policy and starts no more units.
 
 ---
 

@@ -10,8 +10,8 @@ import time
 from collections import deque
 from collections.abc import Iterator, Sequence
 from concurrent.futures import CancelledError, Future
-from contextlib import suppress
-from dataclasses import replace
+from contextlib import ExitStack, suppress
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Literal
@@ -25,6 +25,7 @@ from artisan.execution.assignment_transport import (
 from artisan.execution.exceptions import (
     AssignmentExecutionError,
     AssignmentInfrastructureError,
+    WorkerExitError,
 )
 from artisan.execution.external_access import capture_external_access
 from artisan.execution.progress import MAX_PROGRESS_BYTES
@@ -102,6 +103,19 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 LOCAL_PROGRESS_POLL_SECONDS = 2.0
+MAX_WORKER_CRASHES_IN_A_ROW = 3
+_UNIT_CANCELLED = "Unit cancelled before controller acceptance"
+
+
+@dataclass
+class _RunningPack:
+    """One launched pack, and what its worker left behind if it exited early."""
+
+    units: dict[AssignmentAttempt, AdmittedAssignment]
+    handles: tuple[AssignmentHandle, ...]
+    exit_cause: str | None = None
+    exit_failed_unit: bool = False
+    unstarted: list[AdmittedAssignment] = field(default_factory=list)
 
 
 class CreatorStep:
@@ -290,6 +304,7 @@ class CreatorStep:
         self._cancel_deadline: float | None = None
         self._user_cancelled = False
         self._closure_unknown = False
+        self._worker_crashes_in_a_row = 0
         self._observed_failures: dict[
             int, tuple[AssignmentHandle, StepUnitFailure]
         ] = {}
@@ -408,14 +423,14 @@ class CreatorStep:
             tuple(assignments[index : index + size])
             for index in range(0, len(assignments), size)
         )
-        active: list[tuple[AssignmentHandle, ...]] = []
+        active: list[_RunningPack] = []
         observed: set[AssignmentAttempt] = set()
         progress_poll: dict[
             AssignmentAttempt, tuple[float, tuple[int, int] | None]
         ] = {}
         failures: dict[int, StepUnitFailure] = {}
         failed_pack_attempts: set[AssignmentAttempt] = set()
-        stop_dispatch = False
+        stop_reason: str | None = None
         infrastructure_error: str | None = None
         limit = self.batch_strategy.max_workers or len(pending)
         while pending or active:
@@ -423,21 +438,21 @@ class CreatorStep:
                 pending
                 and len(active) < limit
                 and not self._stop.is_set()
-                and not stop_dispatch
+                and stop_reason is None
             ):
-                pack = pending.popleft()
-                handles = self._launch_pack(pack, software)
-                if handles:
-                    active.append(handles)
+                launched = self._launch_next(pending.popleft(), software, failures)
+                if launched is not None:
+                    active.append(launched)
             for running in active:
                 ready = [
                     handle
-                    for handle in reversed(running)
+                    for handle in reversed(running.handles)
                     if handle.attempt not in observed and handle.done()
                 ]
                 for handle in reversed(ready):
                     unit_infra_error = self._accept_finished_unit(
                         handle,
+                        running,
                         failures,
                         failed_pack_attempts=failed_pack_attempts,
                     )
@@ -445,49 +460,62 @@ class CreatorStep:
                     if unit_infra_error is not None:
                         if infrastructure_error is None:
                             infrastructure_error = unit_infra_error
-                        stop_dispatch = True
-                        failed_pack_attempts.update(item.attempt for item in running)
-                for handle in running:
+                        stop_reason = "a unit infrastructure failure stopped dispatch"
+                        failed_pack_attempts.update(running.units)
+                for handle in running.handles:
                     if handle.attempt not in observed:
                         self._poll_local_handle_progress(handle, progress_poll)
             retained = []
             for running in active:
-                ownership = self._pack_ownership(running)
+                ownership = self._pack_ownership(running.handles)
                 if ownership == OwnershipState.UNKNOWN:
                     self._closure_unknown = True
                     self._stop.set()
                 if ownership != OwnershipState.CLOSED or any(
-                    handle.attempt not in observed for handle in running
+                    attempt not in observed for attempt in running.units
                 ):
                     retained.append(running)
+                    continue
+                if running.exit_cause is None:
+                    continue
+                self._worker_crashes_in_a_row += 1
+                if running.unstarted:
+                    self._release_unstarted(running.unstarted)
+                    observed.difference_update(
+                        unit.admission.attempt for unit in running.unstarted
+                    )
+                    pending.append(tuple(running.unstarted))
+                if self.failure_policy == FailurePolicy.FAIL_FAST:
+                    if infrastructure_error is None and not running.exit_failed_unit:
+                        infrastructure_error = running.exit_cause
+                elif (
+                    stop_reason is None
+                    and self._worker_crashes_in_a_row >= MAX_WORKER_CRASHES_IN_A_ROW
+                ):
+                    stop_reason = (
+                        f"{MAX_WORKER_CRASHES_IN_A_ROW} worker crashes in a row "
+                        "stopped dispatch"
+                    )
+                    infrastructure_error = f"{stop_reason}. Last: {running.exit_cause}"
             active = retained
-            if stop_dispatch and not self._stop.is_set() and pending:
-                for pack in pending:
-                    for unit in pack:
-                        failures[unit.admission.attempt.assignment.unit_index] = (
-                            StepUnitFailure(
-                                error=(
-                                    "Assignment was not dispatched after unit "
-                                    "infrastructure failure"
-                                )
-                            )
-                        )
+            if self._stop.is_set():
+                stop_reason = "execution stopped"
+            if stop_reason is not None:
+                for unit in (unit for pack in pending for unit in pack):
+                    attempt = unit.admission.attempt
+                    failures[attempt.assignment.unit_index] = StepUnitFailure(
+                        error=_UNIT_CANCELLED
+                        if attempt in self._cancelled_units
+                        else f"not started: {stop_reason}"
+                    )
                 pending.clear()
             if self._stop.is_set():
-                for pack in pending:
-                    for unit in pack:
-                        failures[unit.admission.attempt.assignment.unit_index] = (
-                            StepUnitFailure(
-                                error="Assignment was not dispatched after execution stopped"
-                            )
-                        )
-                pending.clear()
                 outcome = self._cancel_live()
                 if outcome.status == CancellationStatus.UNKNOWN:
                     for running in active:
-                        for handle in running:
+                        for attempt in running.units:
                             failures.setdefault(
-                                handle.attempt.assignment.unit_index,
+                                attempt.assignment.unit_index,
                                 StepUnitFailure(
                                     error="Assignment cleanup could not be confirmed"
                                 ),
@@ -496,6 +524,47 @@ class CreatorStep:
             if active:
                 time.sleep(0.02)
         return failures, infrastructure_error
+
+    def _launch_next(
+        self,
+        pack: tuple[AdmittedAssignment, ...],
+        software: AssignmentSoftware,
+        failures: dict[int, StepUnitFailure],
+    ) -> _RunningPack | None:
+        """Launch the units of one pack that nobody cancelled while they waited.
+
+        A unit from a crashed worker can already be cancelled by its identity. Its
+        decision stays locked until the new handle is known, so a cancellation finds
+        either no worker or the new one.
+        """
+        with ExitStack() as decisions:
+            for unit in pack:
+                decision = self._unit_decisions.get(unit.admission.attempt)
+                if decision is not None:
+                    decisions.enter_context(decision)
+            units = {}
+            for unit in pack:
+                attempt = unit.admission.attempt
+                if attempt in self._cancelled_units:
+                    failures[attempt.assignment.unit_index] = StepUnitFailure(
+                        error=_UNIT_CANCELLED
+                    )
+                else:
+                    units[attempt] = unit
+            if not units:
+                return None
+            handles = self._launch_pack(tuple(units.values()), software)
+        return _RunningPack(units, handles) if handles else None
+
+    def _release_unstarted(self, units: Sequence[AdmittedAssignment]) -> None:
+        """Close the dispatch receipts of units that go back to the queue."""
+        for unit in units:
+            attempt = unit.admission.attempt
+            self._record_fallback_dispatch(
+                attempt, ended=True, ownership_state="closed"
+            )
+            with self.lock:
+                self._dispatch_receipts.pop(attempt.assignment.unit_index, None)
 
     def _pack_ownership(
         self, handles: Sequence[AssignmentHandle | WorkerOwner]
@@ -782,6 +851,7 @@ class CreatorStep:
     def _accept_finished_unit(
         self,
         handle: AssignmentHandle,
+        running: _RunningPack,
         failures: dict[int, StepUnitFailure],
         *,
         failed_pack_attempts: set[AssignmentAttempt] | None = None,
@@ -805,12 +875,15 @@ class CreatorStep:
             committer.journal.cancel(handle.attempt)
             failures[index] = StepUnitFailure(error=diagnostic)
             return diagnostic
+        except WorkerExitError as error:
+            self._record_worker_exit(handle, error, running, failures)
+            return None
         except CancelledError as error:
             self._publish_handle_diagnostics(handle)
             with self._unit_decisions[handle.attempt]:
                 if handle.attempt in self._cancelled_units:
                     failures[handle.attempt.assignment.unit_index] = StepUnitFailure(
-                        error="Unit cancelled before controller acceptance"
+                        error=_UNIT_CANCELLED
                     )
                     return None
             pack_aborted = (
@@ -902,6 +975,7 @@ class CreatorStep:
                     fs=committer.fs,
                 )
             committer.accept(receipt, preserve_staging=self.dispatch.preserve_staging)
+            self._worker_crashes_in_a_row = 0
         if self.progress:
             self.progress.observe(handle.attempt.assignment.unit_index, "accepted")
         if self.replay_diagnostic is not None:
@@ -912,6 +986,34 @@ class CreatorStep:
                 fs=committer.fs,
             )
         return None
+
+    def _record_worker_exit(
+        self,
+        handle: AssignmentHandle,
+        error: WorkerExitError,
+        running: _RunningPack,
+        failures: dict[int, StepUnitFailure],
+    ) -> None:
+        """Fail the unit the worker was running; keep a unit it never began."""
+        attempt = handle.attempt
+        index = attempt.assignment.unit_index
+        running.exit_cause = self._diagnostic(error)
+        if self.failure_policy == FailurePolicy.FAIL_FAST:
+            self._stop.set()
+        with self._unit_decisions[attempt]:
+            if attempt in self._cancelled_units:
+                failure = _UNIT_CANCELLED
+            elif error.started:
+                running.exit_failed_unit = True
+                failure = f"Unit {index}: {running.exit_cause}"
+                if self.progress:
+                    self.progress.failure(failure, index)
+            else:
+                running.unstarted.append(running.units[attempt])
+                return
+            self._publish_handle_diagnostics(handle)
+            self.tracker.committer.journal.cancel(attempt)
+            failures[index] = StepUnitFailure(error=failure)
 
     @property
     def handles(self) -> tuple[AssignmentHandle, ...]:
@@ -984,13 +1086,7 @@ class CreatorStep:
         return outcome
 
     def cancel_unit(self, attempt: AssignmentAttempt) -> CancellationAcknowledgement:
-        """Fence one dispatched attempt and ask only its runner to stop it."""
-        handle = next((item for item in self.handles if item.attempt == attempt), None)
-        if handle is None:
-            return CancellationAcknowledgement(
-                CancellationStatus.REJECTED,
-                "This owner has no handle for the selected unit",
-            )
+        """Fence one dispatched attempt and ask only its newest worker to stop it."""
         with self.lock:
             decision = self._unit_decisions.get(attempt)
         if decision is None:
@@ -1012,6 +1108,9 @@ class CreatorStep:
                     "Unit was superseded or already accepted",
                 )
             journal.cancel(attempt)
+            handle = next(
+                item for item in reversed(self.handles) if item.attempt == attempt
+            )
             try:
                 outcome = handle.cancel()
             except Exception:
@@ -1020,17 +1119,22 @@ class CreatorStep:
                     "Runner did not acknowledge unit cancellation",
                 )
             if outcome.status == CancellationStatus.REJECTED:
-                closed = (
-                    handle.done() and handle.ownership_state() == OwnershipState.CLOSED
-                )
-                outcome = CancellationAcknowledgement(
-                    CancellationStatus.CONFIRMED
-                    if closed
-                    else CancellationStatus.UNKNOWN,
-                    "Unit closed before result acceptance"
-                    if closed
-                    else "Unit was fenced but closure is unconfirmed",
-                )
+                ownership = handle.ownership_state()
+                if handle.done() and ownership == OwnershipState.CLOSED:
+                    outcome = CancellationAcknowledgement(
+                        CancellationStatus.CONFIRMED,
+                        "Unit closed before result acceptance",
+                    )
+                elif handle.done() and ownership == OwnershipState.PENDING:
+                    outcome = CancellationAcknowledgement(
+                        CancellationStatus.REQUESTED,
+                        "Unit was fenced; its worker is still closing",
+                    )
+                else:
+                    outcome = CancellationAcknowledgement(
+                        CancellationStatus.UNKNOWN,
+                        "Unit was fenced but closure is unconfirmed",
+                    )
             self._cancelled_units[attempt] = outcome
             if outcome.status == CancellationStatus.UNKNOWN:
                 self._closure_unknown = True

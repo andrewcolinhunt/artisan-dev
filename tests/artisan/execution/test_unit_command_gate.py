@@ -20,7 +20,7 @@ from artisan.utils.command_supervisor import CommandOwnershipError, CommandSuper
 
 def test_foreign_gate_and_cancelled_unit_cannot_activate_owner(tmp_path: Path) -> None:
     endpoint = str(tmp_path / "u.sock")
-    gate = PackedUnitGate(endpoint)
+    gate = PackedUnitGate(endpoint, lambda _gate: None)
     server = PackGateServer(endpoint, [gate])
     try:
         client = RemoteUnitGate(gate.attachment)
@@ -45,7 +45,7 @@ def test_concurrent_first_command_activates_exactly_one_owner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     endpoint = str(tmp_path / "u.sock")
-    gate = PackedUnitGate(endpoint)
+    gate = PackedUnitGate(endpoint, lambda _gate: None)
     count = 0
     start = CommandSupervisor.start
     barrier = threading.Barrier(2)

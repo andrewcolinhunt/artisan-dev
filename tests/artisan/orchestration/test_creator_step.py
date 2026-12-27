@@ -40,6 +40,7 @@ from artisan.execution.composition import ExecuteAdapter
 from artisan.execution.exceptions import (
     AssignmentExecutionError,
     AssignmentInfrastructureError,
+    WorkerExitError,
 )
 from artisan.operations.base import OperationDefinition
 from artisan.orchestration import _creator_step
@@ -59,6 +60,7 @@ from artisan.orchestration.runners.assignment import (
     AssignmentLaunchError,
     AssignmentSoftware,
 )
+from artisan.orchestration.step_future import StepFuture
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.enums import CachePolicy, FailurePolicy
 from artisan.schemas.execution.admission import AdmissionReference
@@ -550,6 +552,98 @@ def test_accepted_unit_retains_pack_capacity_until_transport_closes(
         runner.owner.state = OwnershipState.CLOSED
         assert execution.ownership_state() == OwnershipState.UNKNOWN
         assert execution.cancel().status == CancellationStatus.UNKNOWN
+
+
+class _CrashingRunner(_TransportRunner):
+    """Report the first worker as crashed on its first unit; run every later pack."""
+
+    def launch(
+        self,
+        assignments: Sequence[AdmittedAssignment],
+        *,
+        software: AssignmentSoftware,
+        dispatch: AssignmentDispatch,
+    ) -> tuple[NativeHandle, ...]:
+        if self.packs:
+            self.owner = _TransportOwner()
+            self.owner.state = OwnershipState.CLOSED
+            return super().launch(assignments, software=software, dispatch=dispatch)
+        self.packs.append(tuple(range(len(assignments))))
+        handles = tuple(
+            _TransportHandle(unit.admission.attempt, Future(), self.owner)
+            for unit in assignments
+        )
+        for index, handle in enumerate(handles):
+            handle.future.set_exception(
+                WorkerExitError("worker exited with code 7", started=index == 0)
+            )
+        return handles
+
+
+def _start_with_a_crash(
+    root: Path, pool: ThreadPoolExecutor
+) -> tuple[CreatorStep, _CrashingRunner, StepFuture]:
+    execution = _execution(
+        root,
+        PredictMeasure,
+        {"structure": [structure(index) for index in range(3)]},
+        batch=BatchStrategy(units_per_worker=3, max_workers=1),
+    )
+    assert isinstance(execution.runner, NativeRunner)
+    runner = _CrashingRunner(execution.runner)
+    execution.runner = runner
+    future = RunSteps().submit(execution, pool)
+    deadline = time.monotonic() + 15
+    while len(execution.handles) != 3:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    time.sleep(0.2)
+    return execution, runner, future
+
+
+@pytest.mark.parametrize("closure", [OwnershipState.CLOSED, OwnershipState.UNKNOWN])
+def test_unstarted_units_run_again_only_after_their_worker_closed(
+    tmp_path: Path, closure: OwnershipState
+) -> None:
+    with ThreadPoolExecutor() as pool:
+        execution, runner, future = _start_with_a_crash(tmp_path, pool)
+        crashed_owner = runner.owner
+        try:
+            assert runner.packs == [(0, 1, 2)]
+            assert not future.done
+        finally:
+            crashed_owner.state = closure
+        final = future.result(timeout=30)
+    if closure == OwnershipState.CLOSED:
+        assert runner.packs == [(0, 1, 2), (1, 2)]
+        assert (final.status, final.succeeded_count) == (StepStatus.PARTIAL, 2)
+        assert execution.ownership_state() == OwnershipState.CLOSED
+    else:
+        assert runner.packs == [(0, 1, 2)]
+        assert (final.status, final.succeeded_count) == (StepStatus.FAILED, 0)
+        assert final.cancellation_status == CancellationStatus.UNKNOWN
+
+
+def test_cancelling_a_unit_whose_crashed_worker_is_closing_keeps_it_from_running(
+    tmp_path: Path,
+) -> None:
+    with ThreadPoolExecutor() as pool:
+        execution, runner, future = _start_with_a_crash(tmp_path, pool)
+        attempt = execution.handles[1].attempt
+        crashed_owner = runner.owner
+        try:
+            first = execution.cancel_unit(attempt).status
+        finally:
+            crashed_owner.state = OwnershipState.CLOSED
+        assert first == CancellationStatus.REQUESTED
+        assert execution.cancel_unit(attempt).status == CancellationStatus.CONFIRMED
+        final = future.result(timeout=30)
+    assert runner.packs == [(0, 1, 2), (2,)]
+    assert (final.status, final.succeeded_count) == (StepStatus.PARTIAL, 1)
+    fenced = runner.committer.journal.state(attempt.assignment)
+    assert fenced is not None
+    assert fenced.cancelled
+    assert fenced.winner is None
 
 
 def test_step_cancel_closes_shared_worker_after_all_unit_results(

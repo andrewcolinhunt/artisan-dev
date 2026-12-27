@@ -12,6 +12,7 @@ from fixtures.pipeline_store import pipeline_store
 from fixtures.retained_pipeline import NativePipelineRunner
 from rich.console import Console
 
+from artisan.execution.exceptions import WORKER_OUTPUT_HEADING
 from artisan.orchestration import PipelineManager
 from artisan.orchestration._display_failures import (
     failure_cause,
@@ -77,6 +78,11 @@ def test_failure_display_sanitizes_untrusted_labels() -> None:
     assert first
     assert second
     assert first.message != second.message
+    crashed = failure_cause(
+        f"Unit 3: worker killed by SIGSEGV\n{WORKER_OUTPUT_HEADING}\nOSError: noise"
+    )
+    assert crashed
+    assert crashed.message == "Unit 3: worker killed by SIGSEGV"
 
 
 def test_overlapping_runs_keep_distinct_plain_rows() -> None:
