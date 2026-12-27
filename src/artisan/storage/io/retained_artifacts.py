@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import cast
+import sys
+from collections.abc import Iterator, Mapping, Sequence
+from typing import Any, cast
 
 from fsspec import AbstractFileSystem
 
@@ -14,10 +15,21 @@ from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.provenance.occurrence import (
     ArtifactOccurrence,
     OccurrenceAddress,
+    OccurrenceArtifacts,
     ReferenceContext,
 )
-from artisan.schemas.provenance.projection import BoundaryProjection
-from artisan.storage.io.bounded_io import CapturedParquet, iter_parquet_frames
+from artisan.schemas.provenance.projection import (
+    BoundaryProjection,
+    OccurrenceRelation,
+)
+from artisan.storage.io.bounded_artifacts import BoundedArtifacts
+from artisan.storage.io.bounded_io import (
+    BATCH_BYTES,
+    CapturedParquet,
+    iter_parquet_frames,
+    iter_parquet_rows,
+    value_size,
+)
 
 
 def retained_content(
@@ -74,14 +86,17 @@ def validate_retained_membership(
     boundary_artifacts: Mapping[OccurrenceAddress, Artifact],
     *,
     artifact_fs: AbstractFileSystem | None = None,
-) -> dict[OccurrenceAddress, Artifact]:
-    """Validate trusted input bytes, staged content and exact required references."""
+) -> OccurrenceArtifacts:
+    """Validate trusted input bytes, staged content and exact required references.
+
+    Staged artifacts are read one at a time, and again when a caller looks one up.
+    """
     boundary = projection.boundary_addresses()
     if set(boundary_artifacts) != boundary:
         msg = "Trusted artifact inventory must match the frozen boundary exactly"
         raise StoreIntegrityError(msg)
     expected = {item.address: item for item in projection.occurrences}
-    boundary_content: dict[str, Artifact] = {}
+    boundary_ids = set()
     for address, artifact in boundary_artifacts.items():
         ArtifactOccurrence(address, artifact)
         artifact.to_row()
@@ -93,78 +108,109 @@ def validate_retained_membership(
         ):
             msg = "Trusted boundary artifact does not match admitted occurrence"
             raise StoreIntegrityError(msg)
-        boundary_content[item.artifact_id] = artifact
-    required = {item.artifact_id for item in projection.occurrences} - set(
-        boundary_content
-    )
-    if set(staged) != required:
+        boundary_ids.add(item.artifact_id)
+    required = {
+        item.artifact_id: item
+        for item in projection.occurrences
+        if item.artifact_id not in boundary_ids
+    }
+    if set(staged) != set(required):
         msg = "Staged content must match retained content absent from trusted inputs"
         raise StoreIntegrityError(msg)
-    content = dict(boundary_content)
-    content.update(staged)
-    artifacts = {}
-    for address, item in expected.items():
-        artifact = (
-            boundary_artifacts[address]
-            if address in boundary
-            else content[item.artifact_id]
-        )
-        ArtifactOccurrence(address, artifact)
+    for artifact_id, artifact in staged.items():
+        item = required[artifact_id]
+        ArtifactOccurrence(item.address, artifact)
         artifact.to_row()
         if (artifact.artifact_id, artifact.artifact_type) != (
-            item.artifact_id,
+            artifact_id,
             item.artifact_type,
         ):
             msg = "Captured content does not match retained occurrence identity or type"
             raise StoreIntegrityError(msg)
-        artifacts[address] = artifact
-    _validate_references(projection, artifacts, boundary_artifacts)
+    artifacts = occurrence_artifacts(projection, staged, boundary_artifacts)
+    references = _boundary_references(projection, boundary_artifacts)
+    references |= produced_references(projection, artifacts)
+    if references != set(projection.references):
+        msg = (
+            "Sealed required-reference membership differs from artifact type contracts"
+        )
+        raise StoreIntegrityError(msg)
     return artifacts
 
 
-def _validate_references(
+def occurrence_artifacts(
     projection: BoundaryProjection,
-    artifacts: Mapping[OccurrenceAddress, Artifact],
+    staged: Mapping[str, Artifact],
     boundary_artifacts: Mapping[OccurrenceAddress, Artifact],
-) -> None:
+) -> OccurrenceArtifacts:
+    """View staged content and trusted inputs by producer occurrence."""
+    identities = {
+        item.address: (item.artifact_id, item.artifact_type)
+        for item in projection.occurrences
+    }
+    inputs = {
+        cast(str, artifact.artifact_id): artifact
+        for artifact in boundary_artifacts.values()
+    }
+
+    def read(address: OccurrenceAddress) -> Artifact:
+        if address in boundary_artifacts:
+            return boundary_artifacts[address]
+        artifact_id, _ = identities[address]
+        return inputs[artifact_id] if artifact_id in inputs else staged[artifact_id]
+
+    return OccurrenceArtifacts(identities, read)
+
+
+def _boundary_references(
+    projection: BoundaryProjection,
+    boundary_artifacts: Mapping[OccurrenceAddress, Artifact],
+) -> set[OccurrenceRelation]:
     graph = OccurrenceGraph()
     for group in projection.boundary_inputs:
         graph.declare_input_role(group.role)
         for address in group.occurrences:
-            graph.add_input(group.role, artifacts[address], address=address)
+            graph.add_input(group.role, boundary_artifacts[address], address=address)
     for address, artifact in boundary_artifacts.items():
         graph.add_context_input(address, artifact)
     graph.validate_boundary_context(
         projection.frozen_context, input_attribution=projection.input_attribution
     )
-    references: set[tuple[OccurrenceAddress, OccurrenceAddress]] = set()
-    retained = {
+    exported = {
         address for group in projection.exports for address in group.occurrences
-    } | set(projection.support)
-    for address in retained & boundary_artifacts.keys():
-        resolved = graph.required_references(
+    }
+    return {
+        OccurrenceRelation(source=address, target=reference.address)
+        for address in exported & boundary_artifacts.keys()
+        for reference in graph.required_references(
             address, frozen_context=projection.frozen_context
         )
-        references.update((address, reference.address) for reference in resolved)
-    produced = retained - boundary_artifacts.keys()
-    if produced:
-        context = ReferenceContext(artifacts)
-        parents: dict[OccurrenceAddress, list[OccurrenceAddress]] = {}
-        for edge in projection.associations:
-            parents.setdefault(edge.target, []).append(edge.source)
-        for address in produced:
-            artifact = artifacts[address]
-            resolved = ArtifactTypeDef.get(
-                artifact.artifact_type
-            ).resolve_required_references(
-                artifact, context.with_direct_parents(parents.get(address, ()))
-            )
-            references.update((address, reference.address) for reference in resolved)
-    if references != {(edge.source, edge.target) for edge in projection.references}:
-        msg = (
-            "Sealed required-reference membership differs from artifact type contracts"
+    }
+
+
+def produced_references(
+    projection: BoundaryProjection, artifacts: OccurrenceArtifacts
+) -> set[OccurrenceRelation]:
+    """Resolve what each produced artifact requires, reading one source at a time."""
+    boundary = projection.boundary_addresses()
+    parents: dict[OccurrenceAddress, list[OccurrenceAddress]] = {}
+    for edge in projection.associations:
+        parents.setdefault(edge.target, []).append(edge.source)
+    context = ReferenceContext(artifacts)
+    references: set[OccurrenceRelation] = set()
+    for item in projection.occurrences:
+        definition = ArtifactTypeDef.get(item.artifact_type)
+        if item.address in boundary or definition.reference_policy() is None:
+            continue
+        resolved = definition.resolve_required_references(
+            artifacts[item.address],
+            context.with_direct_parents(parents.get(item.address, ())),
         )
-        raise StoreIntegrityError(msg)
+        references.update(
+            OccurrenceRelation(source=item.address, target=reference.address)
+            for reference in resolved
+        )
+    return references
 
 
 def hydrate_artifact_content(
@@ -174,33 +220,77 @@ def hydrate_artifact_content(
     *,
     artifact_fs: AbstractFileSystem | None = None,
 ) -> dict[str, Artifact]:
-    """Hydrate registered artifact rows and verify their exact carrier membership."""
-    by_path = {
-        definition.table_path: definition
-        for definition in ArtifactTypeDef.get_all().values()
+    """Verify registered artifact rows and hold all of their content in memory."""
+    return dict(
+        verified_artifact_content(
+            {path: captured.path for path, captured in tables.items()},
+            carriers,
+            bindings,
+            artifact_fs=artifact_fs,
+            max_bytes=sys.maxsize,
+        )
+    )
+
+
+def verified_artifact_content(
+    tables: Mapping[str, str],
+    carriers: Mapping[str, str],
+    bindings: Mapping[str, str],
+    *,
+    artifact_fs: AbstractFileSystem | None = None,
+    max_bytes: int = BATCH_BYTES,
+) -> BoundedArtifacts:
+    """Verify registered artifact rows and their exact carrier membership.
+
+    Args:
+        tables: Private local files by table path.
+        carriers: A readable location for each carrier file.
+        bindings: The carrier file of each external artifact.
+        artifact_fs: Filesystem that holds the carrier locations.
+        max_bytes: Content to hold in memory.
+
+    Returns:
+        The artifacts by ID. The files must outlive it, because it reads content
+        beyond ``max_bytes`` from them again.
+    """
+    registered = ArtifactTypeDef.get_all().values()
+    staged = {
+        definition.key: (
+            cast(type[Artifact], definition.model),
+            tables[definition.table_path],
+        )
+        for definition in registered
+        if definition.table_path in tables
     }
-    content, external = {}, set()
-    for table_path, captured in tables.items():
-        definition = by_path.get(table_path)
-        if definition is None:
-            continue
-        for frame in iter_parquet_frames(captured.path):
-            for row in frame.iter_rows(named=True):
-                artifact = cast(type[Artifact], definition.model).from_row(row)
-                artifact_id = cast(str, artifact.artifact_id)
-                if artifact_id in content:
-                    msg = "Retained artifact rows repeat a content identity"
-                    raise StoreIntegrityError(msg)
-                if artifact.EXTERNALLY_BACKED:
-                    if artifact_id not in bindings:
-                        msg = (
-                            "Retained external artifact is missing its carrier binding"
-                        )
-                        raise StoreIntegrityError(msg)
-                    artifact._bind_managed_location(carriers[bindings[artifact_id]])
-                    artifact.verify_external_content(fs=artifact_fs)
-                    external.add(artifact_id)
-                content[artifact_id] = artifact
+
+    def hydrate(model: type[Artifact], row: dict[str, Any]) -> Artifact:
+        artifact = model.from_row(row)
+        if artifact.EXTERNALLY_BACKED:
+            artifact_id = cast(str, artifact.artifact_id)
+            if artifact_id not in bindings:
+                msg = "Retained external artifact is missing its carrier binding"
+                raise StoreIntegrityError(msg)
+            artifact._bind_managed_location(carriers[bindings[artifact_id]])
+            artifact.verify_external_content(fs=artifact_fs)
+        return artifact
+
+    def read(kind: str, positions: Sequence[int]) -> Iterator[Artifact]:
+        model, path = staged[kind]
+        return (hydrate(model, row) for row in iter_parquet_rows(path, positions))
+
+    content = BoundedArtifacts(read, max_bytes=max_bytes)
+    external = set()
+    for model, path in staged.values():
+        rows = (
+            row
+            for frame in iter_parquet_frames(path)
+            for row in frame.iter_rows(named=True)
+        )
+        for position, row in enumerate(rows):
+            artifact = hydrate(model, row)
+            content.add(artifact, value_size(row), position)
+            if artifact.EXTERNALLY_BACKED:
+                external.add(artifact.artifact_id)
     if external != set(bindings):
         msg = "Retained carrier bindings contain unowned or nonexternal artifacts"
         raise StoreIntegrityError(msg)
