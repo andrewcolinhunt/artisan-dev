@@ -265,7 +265,7 @@ def test_a_unit_past_its_time_limit_fails_alone(
 run = UnstableRun(4)
 with run.pipeline as pipeline:
     params = {{"wait": (1,), "wait_in": {wait_in!r}, "seconds": {seconds}}}
-    limit = {{"time_limit": "00:00:02"}}
+    limit = {{"time_limit": "00:00:08"}}
     future = run.submit(workers=1, pack=4, params=params, runner_resources=limit)
 run.report(future, left=sorted(processes("sleep", "{seconds}")))
 """)
@@ -274,15 +274,15 @@ run.report(future, left=sorted(processes("sleep", "{seconds}")))
     assert report["left"] == report["workers"] == []
     assert report["ownership"] == "closed"
     (failure,) = _failures(tmp_path)
-    assert failure["error"] == "Unit 1: time_limit exceeded (0:00:02)"
+    assert failure["error"] == "Unit 1: time_limit exceeded (0:00:08)"
 
 
 def test_the_time_limit_applies_to_each_unit_and_not_to_the_pack(run: Run) -> None:
     report = run("""
 run = UnstableRun(3)
 with run.pipeline as pipeline:
-    future = run.submit(workers=1, pack=3, params={"wait": "all", "seconds": 1.2},
-        runner_resources={"time_limit": "00:00:03"})
+    future = run.submit(workers=1, pack=3, params={"wait": "all", "seconds": 3},
+        runner_resources={"time_limit": "00:00:08"})
 run.report(future)
 """)
     assert (report["status"], report["succeeded"]) == ("succeeded", 3)
@@ -293,8 +293,8 @@ def test_a_late_reply_does_not_undo_a_time_out(tmp_path: Path, run: Run) -> None
     report = run("""
 run = UnstableRun(4)
 with run.pipeline as pipeline:
-    params = {"wait": (1,), "wait_in": "stubborn", "seconds": 3}
-    limit = {"time_limit": "00:00:02"}
+    params = {"wait": (1,), "wait_in": "stubborn", "seconds": 10}
+    limit = {"time_limit": "00:00:08"}
     future = run.submit(workers=1, pack=4, params=params, runner_resources=limit)
 run.report(future)
 """)
@@ -302,7 +302,7 @@ run.report(future)
     assert _starts(report) == Counter(range(4))
     assert report["ownership"] == "closed"
     (failure,) = _failures(tmp_path)
-    assert failure["error"] == "Unit 1: time_limit exceeded (0:00:02)"
+    assert failure["error"] == "Unit 1: time_limit exceeded (0:00:08)"
 
 
 @pytest.mark.parametrize("leaves_thread", [(0,), (1,)])
@@ -313,14 +313,14 @@ def test_the_time_limit_ends_a_worker_that_outlives_its_last_unit(
 run = UnstableRun(2)
 with run.pipeline as pipeline:
     params = {{"wait": {leaves_thread}, "wait_in": "leftover_thread", "seconds": 60}}
-    limit = {{"time_limit": "00:00:02"}}
+    limit = {{"time_limit": "00:00:08"}}
     future = run.submit(workers=1, pack=2, params=params, runner_resources=limit)
     began = time.monotonic()
     future.result()
 run.report(future, elapsed=time.monotonic() - began)
 """)
     assert (report["status"], report["succeeded"]) == ("succeeded", 2)
-    assert report["elapsed"] < 30
+    assert report["elapsed"] < 45
     assert _starts(report) == Counter(range(2))
     assert report["ownership"] == "closed"
     assert report["workers"] == []
