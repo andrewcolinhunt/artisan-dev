@@ -210,6 +210,12 @@ User-facing changes are recorded here using
   lineage, read other types and add results; only that type's artifacts, `resume`
   of a run that wrote them, and `repair` ask for its module. See
   [creating artifact types](docs/how-to-guides/creating-artifact-types.md#load-the-type-in-every-process).
+- Steps with many small artifacts, cached reruns, curators such as `Merge` after many
+  units, and `list_runs` finish much sooner. Artisan checks each producer and reads each
+  stored file once per operation instead of once per input. Accepted results pass the
+  same integrity checks as before.
+- The units of a step are admitted together. A step that fails while it is still
+  publishing unit inputs leaves no admitted units.
 
 ### Fixed
 
