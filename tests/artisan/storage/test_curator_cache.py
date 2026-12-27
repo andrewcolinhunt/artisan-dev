@@ -37,7 +37,11 @@ from artisan.storage.cache.curator_dependencies import (
     validate_curator_cache_proof,
 )
 from artisan.storage.cache.curator_identity import curator_cache_key
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import (
+    CuratorCacheHit,
+    CuratorMiss,
+    lookup_curator,
+)
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
@@ -97,7 +101,7 @@ def test_query_free_dynamic_cache_reuses_exact_source_after_later_steps(
         lambda *_: pytest.fail("Cache lookup must not invoke authored code"),
     )
     hit = lookup_curator(current_ref, reader=CuratorReader(committer))
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     assert hit.source.plan.admission == reference
     assert hit.source.plan.cache_proof == recorder.proof
     if empty:
@@ -115,7 +119,9 @@ def test_query_free_dynamic_cache_reuses_exact_source_after_later_steps(
         step_run_id="c" * 32,
         software_digest="f" * 64,
     )
-    assert lookup_curator(changed_ref, reader=CuratorReader(committer)) is None
+    assert isinstance(
+        lookup_curator(changed_ref, reader=CuratorReader(committer)), CuratorMiss
+    )
 
 
 def test_relevant_visible_content_invalidates_but_untouched_tables_do_not(
@@ -273,11 +279,15 @@ def test_unqualified_admission_and_failed_source_never_hit(
     _, _, current_ref = admit_curator(
         committer, operation, {}, step_run_id="b" * 32, **STAMPS
     )
-    assert lookup_curator(current_ref, reader=CuratorReader(committer)) is None
+    assert isinstance(
+        lookup_curator(current_ref, reader=CuratorReader(committer)), CuratorMiss
+    )
     _, unqualified, unqualified_ref = admit_curator(
         committer, operation, {}, step_run_id="c" * 32
     )
-    assert lookup_curator(unqualified_ref, reader=CuratorReader(committer)) is None
+    assert isinstance(
+        lookup_curator(unqualified_ref, reader=CuratorReader(committer)), CuratorMiss
+    )
     with (
         pytest.raises(ValueError, match="admitted code and software"),
         observe_curator_reads(CuratorView(committer, unqualified.view), unqualified),
@@ -523,7 +533,9 @@ def test_intrinsic_cacheability_is_bound_for_source_and_current_admission(
     assert source.cacheable is source_cacheable
     assert current.cacheable is not source_cacheable
     assert curator_cache_key(source) != curator_cache_key(current)
-    assert lookup_curator(current_ref, reader=CuratorReader(committer)) is None
+    assert isinstance(
+        lookup_curator(current_ref, reader=CuratorReader(committer)), CuratorMiss
+    )
 
 
 def test_worker_rejects_changed_intrinsic_cacheability_before_authored_call(
@@ -580,4 +592,6 @@ def test_software_cache_eligibility_does_not_replace_integrity_or_intrinsic_poli
     assert (curator_cache_key(source) == curator_cache_key(current)) == (
         source_cacheable == current_cacheable
     )
-    assert lookup_curator(current_ref, reader=CuratorReader(committer)) is None
+    assert isinstance(
+        lookup_curator(current_ref, reader=CuratorReader(committer)), CuratorMiss
+    )

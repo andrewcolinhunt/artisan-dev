@@ -1040,6 +1040,11 @@ class PipelineManager:
                         success=summary["overall_success"],
                         elapsed=time.monotonic() - self._started,
                         prior=self._prior_steps,
+                        unrecorded_runners=(
+                            attempt.progress.unrecorded_runner
+                            for attempt in self._steps.attempts.values()
+                            if attempt.progress
+                        ),
                     )
                     logger.info("%s", footer, extra={"run_summary": True})
                     if self._output:

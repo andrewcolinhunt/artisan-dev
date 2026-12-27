@@ -30,7 +30,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
 )
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.retained_reader import RetainedReader
@@ -226,7 +226,7 @@ def test_curator_reuse_counts_current_steps_without_payload_hydration(
         committer, operation, {}, step_run_id="b" * 32, step_number=9, **STAMPS
     )
     hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     results.reuse(hit)
     committer.fs.rm(
         uri_join(committer.delta_root, ArtifactTypeDef.get_table_path("csv")),

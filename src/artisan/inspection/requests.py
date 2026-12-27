@@ -189,6 +189,20 @@ class StepResultRequest(QueryArtifactsRequest):
         return self
 
 
+class ExplainReuseRequest(Request):
+    """Select one step attempt whose reuse to explain."""
+
+    pipeline_run_id: str
+    step_name: str | None = None
+    step_number: StepNumber | None = None
+    step_run_id: ArtifactId | None = None
+
+    @model_validator(mode="after")
+    def validate_step_selector(self) -> Self:
+        _require_step_selector(self.step_name, self.step_number, self.step_run_id)
+        return self
+
+
 class StepLogsRequest(Request):
     """Request a bounded failure-log excerpt for one selected step attempt."""
 

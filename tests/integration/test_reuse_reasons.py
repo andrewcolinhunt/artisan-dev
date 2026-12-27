@@ -1,0 +1,246 @@
+"""Every step says how many units it reused and why the others ran."""
+
+from __future__ import annotations
+
+from typing import Any, ClassVar
+
+import pytest
+
+from artisan.inspection import inspect_evidence
+from artisan.operations.curator import Filter, Merge
+from artisan.operations.examples import (
+    DataGenerator,
+    DataTransformer,
+    MetricCalculator,
+)
+from artisan.orchestration import PipelineManager
+from artisan.orchestration._run_display import software_notices
+from artisan.schemas.enums import CachePolicy
+from artisan.schemas.orchestration.step_lifecycle import StepStatus
+from artisan.schemas.orchestration.step_result import StepResult
+from artisan.storage.io.assignment_journal import AssignmentJournal
+
+from .test_cache_policies import _generate, _pipeline, _PolicyNested, _transform
+
+pytestmark = pytest.mark.integration
+
+
+class UncachedTransformer(DataTransformer):
+    name = "uncached_transformer"
+    cacheable: ClassVar[bool] = False
+
+
+def _counts(result: StepResult) -> dict[str, Any]:
+    """Return the nonzero reuse counts of one step."""
+    return {
+        name: value for name, value in result.metadata["cache_reuse"].items() if value
+    }
+
+
+def _shown(pipeline: PipelineManager, result: StepResult) -> str:
+    """Return what the run output says about a step's reuse."""
+    progress = pipeline._steps.attempts[result.step_run_id].progress
+    assert progress is not None
+    return progress.reuse.describe() if progress.reuse else ""
+
+
+_ONE_WORKER = {"max_workers": 1}
+
+
+def _explain(roots: dict[str, str], pipeline: PipelineManager, result: StepResult):
+    return inspect_evidence(
+        "explain_reuse",
+        {
+            "pipeline_run_id": pipeline.config.pipeline_run_id,
+            "step_run_id": result.step_run_id,
+        },
+        delta_root=roots["delta_root"],
+    )
+
+
+def test_counts_cover_reused_missed_and_whole_step_reuse(pipeline_env):
+    with _pipeline(pipeline_env) as (pipeline, _):
+        first = _transform(pipeline, _generate(pipeline))
+        assert _counts(first) == {"no_match": 3}
+    with _pipeline(pipeline_env) as (pipeline, _):
+        source = _generate(pipeline)
+        mixed = _transform(pipeline, source)
+        assert _counts(source) == {"reused": 1}
+        assert _counts(mixed) == {"reused": 2, "no_match": 1}
+        assert _shown(pipeline, mixed) == "not reused: no matching earlier result"
+        status = inspect_evidence(
+            "get_run_status",
+            {"pipeline_run_id": pipeline.config.pipeline_run_id},
+            delta_root=pipeline_env["delta_root"],
+        ).model_dump()
+        assert status["steps"]["items"][1]["cache_reuse"]["reused"] == 2
+    with _pipeline(pipeline_env, policy=CachePolicy.STEP_COMPLETED) as (pipeline, _):
+        whole = _transform(pipeline, _generate(pipeline))
+        assert whole.status == StepStatus.PARTIAL
+        assert _counts(whole) == {"reused": 3}
+
+
+def test_recomputed_inputs_name_their_role(pipeline_env):
+    with _pipeline(pipeline_env) as (pipeline, _):
+        _transform(pipeline, _generate(pipeline))
+    with _pipeline(pipeline_env) as (pipeline, _):
+        source = pipeline.run(
+            DataGenerator, params={"count": 3, "seed": 42}, skip_cache=True
+        )
+        result = _transform(pipeline, source)
+        assert _counts(source) == {"disabled": 1}
+        # The unit that failed before has no earlier result at all.
+        assert _counts(result) == {
+            "inputs_recomputed": 2,
+            "no_match": 1,
+            "recomputed_inputs": ["dataset"],
+        }
+        assert _shown(pipeline, result) == (
+            "not reused: 2 inputs recomputed (dataset), 1 no matching earlier result"
+        )
+
+
+@pytest.mark.parametrize("composite", [False, True])
+def test_noncacheable_operation_is_one_reason_per_unit(pipeline_env, composite):
+    class Outer(_PolicyNested):
+        name = "uncached_outer"
+
+        def compose(self, ctx) -> None:
+            result = ctx.call(
+                UncachedTransformer, inputs={"dataset": ctx.input("dataset")}
+            )
+            ctx.output("dataset", result.output("dataset"))
+
+    with _pipeline(pipeline_env) as (pipeline, _):
+        source = _generate(pipeline)
+        result = pipeline.run(
+            Outer if composite else UncachedTransformer,
+            inputs={"dataset": source.output("datasets")},
+            batch_strategy=_ONE_WORKER,
+        )
+        assert result.status == StepStatus.SUCCEEDED, result.error
+        counts = _counts(result)
+        assert counts.keys() == {"operation_not_cacheable"}
+        assert counts["operation_not_cacheable"] == result.total_count
+
+
+def test_unrecorded_software_is_counted_and_reported(pipeline_env):
+    with PipelineManager.create("unrecorded", **pipeline_env) as pipeline:
+        source = _generate(pipeline)
+        result = pipeline.run(
+            DataTransformer, inputs={"dataset": source.output("datasets")}
+        )
+        assert _counts(result) == {"software_not_qualified": result.total_count}
+        runners = [
+            attempt.progress.unrecorded_runner
+            for attempt in pipeline._steps.attempts.values()
+        ]
+    assert software_notices(runners) == [
+        "2 steps cannot be reused later, because `LocalRunner()` does not record "
+        "its software. Use `LocalRunner(environment=...)` to enable reuse."
+    ]
+
+
+def test_counts_add_up_when_recording_reuse_fails(pipeline_env, monkeypatch):
+    with _pipeline(pipeline_env) as (pipeline, _):
+        _transform(pipeline, _generate(pipeline))
+    original = AssignmentJournal.reuse
+    calls = []
+
+    def fail_second(self, admission, receipt, **kwargs):
+        calls.append(admission)
+        if len(calls) == 2:
+            msg = "injected"
+            raise OSError(msg)
+        return original(self, admission, receipt, **kwargs)
+
+    monkeypatch.setattr(AssignmentJournal, "reuse", fail_second)
+    with _pipeline(pipeline_env) as (pipeline, _):
+        source = pipeline.run(
+            DataGenerator,
+            params={"count": 3, "seed": 42},
+            cache_policy=CachePolicy.STEP_COMPLETED,
+        )
+        result = _transform(pipeline, source, failure_policy="continue")
+        counts = _counts(result)
+        assert counts == {"reused": 1, "not_started": 1, "no_match": 1}
+
+
+@pytest.mark.parametrize(
+    ("changed", "settings", "inputs"),
+    [
+        ({"params": {"scale_factor": 2.0}}, ["params.scale_factor"], []),
+        ({"seed": 7}, [], ["dataset"]),
+    ],
+)
+def test_explanation_names_what_differs_without_values(
+    pipeline_env, changed, settings, inputs
+):
+    def run(pipeline, seed=42, params=None):
+        source = pipeline.run(DataGenerator, params={"count": 2, "seed": seed})
+        return pipeline.run(
+            DataTransformer,
+            inputs={"dataset": source.output("datasets")},
+            params=params,
+            batch_strategy=_ONE_WORKER,
+        )
+
+    with _pipeline(pipeline_env) as (pipeline, _):
+        first = run(pipeline)
+    with _pipeline(pipeline_env) as (pipeline, _):
+        second = run(pipeline, **changed)
+        report = _explain(pipeline_env, pipeline, second)
+    assert report.compared_step_run_id == first.step_run_id
+    assert report.settings_changed == settings
+    assert report.inputs_changed == inputs
+    assert report.software_changed is False
+
+
+def test_curator_steps_show_their_reason_in_the_run_output(pipeline_env):
+    def merge(pipeline, source, **options):
+        return pipeline.run(Merge, inputs=[source.output("datasets")], **options)
+
+    with _pipeline(pipeline_env) as (pipeline, _):
+        result = merge(pipeline, _generate(pipeline))
+        assert _shown(pipeline, result) == "not reused: no matching earlier result"
+        assert "cache_reuse" not in result.metadata
+    with _pipeline(pipeline_env) as (pipeline, _):
+        source = _generate(pipeline)
+        assert _shown(pipeline, merge(pipeline, source)) == ""
+        skipped = merge(pipeline, source, skip_cache=True)
+        assert _shown(pipeline, skipped) == "not reused: cache skipped"
+    with _pipeline(pipeline_env) as (pipeline, _):
+        source = pipeline.run(
+            DataGenerator, params={"count": 3, "seed": 42}, skip_cache=True
+        )
+        result = merge(pipeline, source)
+        assert result.status == StepStatus.SUCCEEDED, result.error
+        assert _shown(pipeline, result).startswith("not reused: inputs recomputed (")
+
+
+def test_changed_store_reads_are_the_curator_reason(pipeline_env):
+    for expected in (
+        "not reused: no matching earlier result",
+        "not reused: store reads changed",
+    ):
+        with _pipeline(pipeline_env) as (pipeline, _):
+            source = _generate(pipeline)
+            metrics = pipeline.run(
+                MetricCalculator,
+                inputs={"dataset": source.output("datasets")},
+                batch_strategy=_ONE_WORKER,
+            )
+            result = pipeline.run(
+                Filter,
+                inputs={
+                    "passthrough": source.output("datasets"),
+                    "metrics": metrics.output("metrics"),
+                },
+                params={
+                    "criteria": [
+                        {"metric": "summary.row_count", "operator": "gt", "value": 0}
+                    ]
+                },
+            )
+            assert result.status == StepStatus.SUCCEEDED, result.error
+            assert _shown(pipeline, result) == expected

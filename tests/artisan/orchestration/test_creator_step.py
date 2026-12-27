@@ -6,7 +6,7 @@ import json
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
@@ -90,8 +90,7 @@ from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.schemas.specs.input_models import PreprocessInput
 from artisan.storage.cache import retained_lookup
-from artisan.storage.cache.retained_lookup import RetainedCacheHit, lookup_units
-from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReader
+from artisan.storage.core.retained_reader import AcceptedArtifact
 from artisan.storage.io.admission import ProducerVerifier
 from artisan.storage.io.delta_files import DeltaSnapshot
 from artisan.storage.io.retained_commit import RetainedCommitter, _CheckedDelivery
@@ -1361,20 +1360,16 @@ def test_partial_cache_failure_fences_unselected_units(
             runner=first.runner,
         )
 
-        def broken_cache(
-            admissions: Sequence[AdmissionReference],
-            keys: Sequence[str | None],
-            *,
-            reader: RetainedReader,
-            check_cancelled: Callable[[], None],
-        ) -> Iterator[RetainedCacheHit]:
-            yield lookup_units(
-                admissions, keys, reader=reader, check_cancelled=check_cancelled
-            )[0]
+        record_reuse = execution._record_reuse_and_select_misses
+
+        def record_then_fail(*args):
+            record_reuse(*args)
             message = "synthetic cache read failure"
             raise RuntimeError(message)
 
-        monkeypatch.setattr(_creator_step, "lookup_units", broken_cache)
+        monkeypatch.setattr(
+            execution, "_record_reuse_and_select_misses", record_then_fail
+        )
         final = RunSteps().submit(execution, pool).result()
     assert final.status == StepStatus.FAILED
     assert (final.total_count, final.succeeded_count, final.failed_count) == (2, 1, 1)

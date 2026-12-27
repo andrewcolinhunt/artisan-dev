@@ -33,6 +33,7 @@ from artisan.registry.retention import (
     EphemeralCompositeOutputRetention,
     PersistedOutputRetention,
 )
+from artisan.schemas.execution.cache_reuse import CacheReuse
 from artisan.schemas.execution.command_record import CommandRecording
 from artisan.schemas.execution.delivery_diagnostics import ExecutionResourcesObservation
 from artisan.schemas.execution.gpu import ObservedGPUHost
@@ -318,6 +319,24 @@ class HistoryRow(Projection):
     produced: bool
     reused_from: str | None
     finished_at: datetime
+
+
+class ReuseExplanation(Response):
+    """Why one step's units ran, beside the latest earlier attempt."""
+
+    pipeline_run_id: str
+    step_name: str
+    step_number: int
+    step_run_id: str
+    operation: str
+    cache_reuse: CacheReuse | None
+    compared_pipeline_run_id: str | None = None
+    compared_step_run_id: str | None = None
+    software_changed: bool | None = None
+    settings_changed: list[str] = Field(default_factory=list)
+    inputs_changed: list[str] = Field(default_factory=list)
+    omitted_setting_count: int = 0
+    note: str | None = None
 
 
 class StatusResponse(RunRow, Response):

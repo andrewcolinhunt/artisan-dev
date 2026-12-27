@@ -33,6 +33,7 @@ from artisan.orchestration.runners.curator import (
     CuratorRunner,
 )
 from artisan.schemas.enums import GroupByStrategy
+from artisan.schemas.execution.cache_reuse import CacheReuse
 from artisan.schemas.execution.curator_admission import (
     CuratorAdmission,
     CuratorAdmissionReference,
@@ -53,7 +54,12 @@ from artisan.schemas.orchestration.step_lifecycle import (
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import (
+    CuratorCacheHit,
+    CuratorMiss,
+    lookup_curator,
+)
+from artisan.storage.cache.retained_identity import ineligible_reason
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_staging import read_staged_curator_execution
 from artisan.utils._command_supervisor import CLEANUP_SECONDS
@@ -128,11 +134,22 @@ class CuratorStep:
                 self.check_cancelled()
                 self._reference = self.results.admit(admission)
             self.check_cancelled()
-            if not self.skip_cache:
-                hit = lookup_curator(self._reference, reader=self.reader)
+            reason = ineligible_reason(
+                skip_cache=self.skip_cache,
+                cacheable=admission.cacheable,
+                software_cacheable=admission.software_cacheable,
+            )
+            unrecorded = not admission.software_cacheable and admission.cacheable
+            if self.progress and unrecorded:
+                self.progress.unrecorded_runner = self.runner.name
+            miss = None if reason is None else CuratorMiss(reason)
+            if miss is None:
+                found = lookup_curator(self._reference, reader=self.reader)
                 self.check_cancelled()
-                if hit is not None:
-                    return self.results.reuse(hit)
+                if isinstance(found, CuratorCacheHit):
+                    return self.results.reuse(found)
+                miss = found
+            self._report_miss(miss)
             if self.progress:
                 self.progress.activity = "running"
             handle = self._launch_curator(operation, self._reference, software)
@@ -211,6 +228,13 @@ class CuratorStep:
         self._cancel_deadline: float | None = None
         self._user_cancelled = False
         self._closure_unknown = False
+
+    def _report_miss(self, miss: CuratorMiss) -> None:
+        """Show the reason in the run output; curator results do not store it."""
+        if self.progress:
+            reuse = CacheReuse()
+            reuse.add(miss.reason, roles=miss.recomputed_inputs)
+            self.progress.reuse = reuse
 
     def _launch_curator(
         self,

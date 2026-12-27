@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections import Counter
+from collections.abc import Iterable
 from contextlib import suppress
 from datetime import datetime
 from threading import Lock
@@ -17,6 +18,7 @@ from artisan.orchestration._display_failures import (
 )
 from artisan.orchestration._run_output import RunOutput, StepRow
 from artisan.schemas.execution.assignment import DeliveryIdentity
+from artisan.schemas.execution.cache_reuse import CacheReuse
 from artisan.schemas.execution.progress import UnitProgress
 from artisan.schemas.orchestration.step_lifecycle import (
     CancellationStatus,
@@ -52,6 +54,9 @@ class StepProgress:
         self.first_delivery: DeliveryIdentity | None = None
         self.curator_log: tuple[str, datetime] | None = None
         self.cancelling = False
+        self.reuse: CacheReuse | None = None
+        # Runner whose unrecorded software rules out reusing this step later.
+        self.unrecorded_runner: str | None = None
         self._active_progress: dict[int, UnitProgress] = {}
         self._lock = Lock()
 
@@ -139,6 +144,8 @@ class StepProgress:
         selected: tuple[str, StepResultPlan] | None,
         committer: RetainedCommitter,
     ) -> None:
+        if result.status not in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:
+            self.unrecorded_runner = None
         failures = FailureSummary()
         if result.failed_count or result.status == StepStatus.FAILED:
             pointer = f"Run {safe_text(self.run_id)} · step attempt {self.attempt}"
@@ -178,6 +185,8 @@ class StepProgress:
             detail = " · ".join(filter(None, [detail, "reused from cache"]))
         elif self.counts["reused"]:
             detail += f" · {self.counts['reused']:,} reused"
+        if self.reuse and result.disposition != StepDisposition.CACHE_HIT:
+            detail = " · ".join(filter(None, [detail, self.reuse.describe()]))
         if result.status == StepStatus.SKIPPED:
             detail = safe_text(
                 str(result.metadata.get("skip_reason", "")).replace("_", " ")
@@ -211,8 +220,29 @@ class StepProgress:
                 )
 
 
+def software_notices(runners: Iterable[str | None]) -> list[str]:
+    """Say once per runner how many steps it keeps from being reused later."""
+    notices = []
+    for runner, count in Counter(name for name in runners if name).items():
+        steps = f"{count} {'step' if count == 1 else 'steps'}"
+        if runner == "local":
+            reason = "`LocalRunner()` does not record its software"
+            remedy = "Use `LocalRunner(environment=...)` to enable reuse."
+        else:
+            reason = f"the `{runner}` runner does not record its software"
+            remedy = "Give it a prepared environment to enable reuse."
+        notices.append(f"{steps} cannot be reused later, because {reason}. {remedy}")
+    return notices
+
+
 def run_footer(
-    name: str, results: list[StepResult], *, success: bool, elapsed: float, prior: int
+    name: str,
+    results: list[StepResult],
+    *,
+    success: bool,
+    elapsed: float,
+    prior: int,
+    unrecorded_runners: Iterable[str | None] = (),
 ) -> str:
     counts = Counter(result.status.value for result in results)
     outcome = "succeeded" if success else "finished with errors"
@@ -227,4 +257,4 @@ def run_footer(
         footer += f"\n{totals}"
     if prior:
         footer += f" · {prior} prior {'step' if prior == 1 else 'steps'}"
-    return footer
+    return "\n".join([footer, *software_notices(unrecorded_runners)])

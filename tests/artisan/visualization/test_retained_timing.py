@@ -28,7 +28,7 @@ from artisan.schemas.execution.delivery_diagnostics import (
     InvocationDiagnostic,
 )
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.retained_reader import RetainedReader
@@ -367,7 +367,7 @@ def test_curator_uses_original_execution_observations_and_reuse_has_no_worker_ti
         committer, operation, {}, step_run_id="b" * 32, step_number=9, **STAMPS
     )
     hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     coordinator.reuse(hit)
     timing = read_retained_timings(committer)
     assert timing.execution_timings(8).height == 1

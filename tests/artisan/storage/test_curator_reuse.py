@@ -48,7 +48,11 @@ from artisan.schemas.orchestration.step_lifecycle import (
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage.cache.curator_dependencies import CuratorReadRecorder
 from artisan.storage.cache.curator_identity import curator_cache_key
-from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
+from artisan.storage.cache.curator_lookup import (
+    CuratorCacheHit,
+    CuratorMiss,
+    lookup_curator,
+)
 from artisan.storage.cache.retained_identity import retained_cache_key
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_view import CuratorView
@@ -81,7 +85,7 @@ def _hit(
         committer, operation, {}, step_run_id="b" * 32, step_number=9, **STAMPS
     )
     hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     return committer, coordinator, hit
 
 
@@ -210,7 +214,7 @@ def test_reuse_cancellation_fence_and_plan_first_ordering(
         committer, DynamicCurator(), {}, step_run_id="c" * 32, step_number=10, **STAMPS
     )
     second = lookup_curator(reference, reader=CuratorReader(committer))
-    assert second is not None
+    assert isinstance(second, CuratorCacheHit)
 
     def interrupt(event: str) -> None:
         if event == "plan":
@@ -347,7 +351,9 @@ def test_reuse_rejects_forced_ineligible_current_admission(
         updates.update(definition=None, software_digest=None)
     admission = current.model_copy(update=updates)
     reference = coordinator.admit(admission)
-    assert lookup_curator(reference, reader=CuratorReader(committer)) is None
+    assert isinstance(
+        lookup_curator(reference, reader=CuratorReader(committer)), CuratorMiss
+    )
     forced = replace(
         hit, admission=reference, cache_key=curator_cache_key(admission) or "0" * 32
     )
@@ -436,7 +442,7 @@ def test_reuse_preserves_source_sets_frozen_queries_and_required_support(
         **STAMPS,
     )
     hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     assert hit.source.projection.references
     assert any(
         item.artifact_type == "metric" and item.members

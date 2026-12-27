@@ -26,7 +26,7 @@ from artisan.storage.cache.curator_dependencies import (
     observe_curator_reads,
     validate_curator_cache_proof,
 )
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_membership import ACCEPTED_STEP_VIEW
@@ -333,7 +333,7 @@ def test_frozen_membership_reads_curator_reuse_without_hydration(
         **STAMPS,
     )
     hit = lookup_curator(reference, reader=CuratorReader(committer))
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     results.reuse(hit)
     view, _ = _view(committer, "c", "synthetic-pipeline")
     monkeypatch.setattr(

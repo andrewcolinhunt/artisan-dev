@@ -102,7 +102,9 @@ def lookup_unit_hits(
         assignments=tuple(admissions),
     )
     keys = admitted_cache_keys(admission, reader=reader, check_cancelled=lambda: None)
-    return lookup_units(admissions, keys, reader=reader, check_cancelled=lambda: None)
+    return lookup_units(
+        admissions, keys, reader=reader, check_cancelled=lambda: None
+    ).hits
 
 
 def lookup_step_hit(
@@ -114,4 +116,9 @@ def lookup_step_hit(
         reader=results.reader,
         check_cancelled=lambda: None,
     )
-    return results.lookup(step_run_id, policy, keys, check_cancelled=lambda: None)
+    return results.lookup(
+        step_run_id,
+        policy,
+        tuple(None if unit is None else unit.key for unit in keys),
+        check_cancelled=lambda: None,
+    )

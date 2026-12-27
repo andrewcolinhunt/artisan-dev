@@ -38,7 +38,7 @@ from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_config import WorkerConfig
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_reader import CuratorReader
@@ -231,7 +231,7 @@ def test_import_deduplicates_sorted_typed_content_and_records_current_contributo
         source, operation, {}, step_run_id="d" * 32, step_number=9, **STAMPS
     )
     hit = lookup_curator(current_curator, reader=CuratorReader(source))
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     coordinator.reuse(hit)
     importer = _operation(source, through=True)
     importer.params.source_step = 9

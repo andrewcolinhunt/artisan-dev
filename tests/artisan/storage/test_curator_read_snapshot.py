@@ -23,7 +23,7 @@ from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.provenance.projection import AcceptedCuratorOccurrence
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReader
@@ -57,7 +57,7 @@ def _completed(
             committer, operation, {}, step_run_id="b" * 32, **STAMPS
         )
         hit = lookup_curator(reference, reader=CuratorReader(committer))
-        assert hit is not None
+        assert isinstance(hit, CuratorCacheHit)
         coordinator.reuse(hit)
     plan = read_curator_plan(committer.delta_root, reference.step_run_id, fs)
     assert plan is not None

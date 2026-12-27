@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 
@@ -11,8 +11,9 @@ from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.execution.step_admission import StepAdmission
 from artisan.storage.cache.retained_identity import (
+    UnitKey,
     cache_eligible,
-    retained_cache_key,
+    retained_unit_key,
 )
 from artisan.storage.core.retained_reader import (
     ResultSelection,
@@ -35,12 +36,24 @@ class RetainedCacheHit:
         return ResultSelection(self.admission.attempt.assignment, self.receipt)
 
 
+@dataclass(frozen=True)
+class UnitLookup:
+    """Hits in unit order, and why other units were recomputed.
+
+    ``recomputed_inputs`` maps the position of each missed unit that an earlier
+    result matches in all but the origin of its inputs to the roles concerned.
+    """
+
+    hits: tuple[RetainedCacheHit, ...]
+    recomputed_inputs: Mapping[int, tuple[str, ...]]
+
+
 def admitted_cache_keys(
     admission: StepAdmission,
     *,
     reader: RetainedReader,
     check_cancelled: Callable[[], None],
-) -> tuple[str | None, ...]:
+) -> tuple[UnitKey | None, ...]:
     """Verify each unit's frozen inputs once and return the ordered cache keys.
 
     A key only finds candidates. Recording reuse verifies the inputs and the
@@ -59,11 +72,11 @@ def admitted_cache_keys(
 
 def lookup_units(
     admissions: Sequence[AdmissionReference],
-    keys: Sequence[str | None],
+    keys: Sequence[UnitKey | None],
     *,
     reader: RetainedReader,
     check_cancelled: Callable[[], None],
-) -> tuple[RetainedCacheHit, ...]:
+) -> UnitLookup:
     """Return a verified hit, in unit order, for every unit that has one.
 
     Sources may come from different historical steps, including successful units
@@ -71,9 +84,11 @@ def lookup_units(
     selection before making it visible. ``check_cancelled`` may raise to stop
     between candidates.
     """
-    wanted = {key for key in keys if key is not None}
+    wanted = {unit.key for unit in keys if unit is not None}
     if not wanted:
-        return ()
+        return UnitLookup((), {})
+    contents = {unit.content_key for unit in keys if unit is not None}
+    same_content: dict[str, UnitKey] = {}
     committer = reader.committer
     sources: dict[str, SealedDelivery] = {}
     with committer._read_snapshot(check_cancelled=check_cancelled) as snapshot:
@@ -84,22 +99,31 @@ def lookup_units(
             metadata = read_admission_record(
                 candidate.admission, delta_root=committer.delta_root, fs=committer.fs
             )
-            key = retained_cache_key(
+            earlier = retained_unit_key(
                 metadata.recipe, metadata.attempt, metadata.boundary
             )
-            if key in wanted and key not in sources:
+            if earlier is None:
+                continue
+            if earlier.content_key in contents:
+                same_content.setdefault(earlier.content_key, earlier)
+            if earlier.key in wanted and earlier.key not in sources:
                 with reader._capture_inputs(candidate.receipt, snapshot):
-                    sources[key] = candidate.receipt
-    return tuple(
-        RetainedCacheHit(admission, key, sources[key])
-        for admission, key in zip(admissions, keys, strict=True)
-        if key in sources
-    )
+                    sources[earlier.key] = candidate.receipt
+    hits: list[RetainedCacheHit] = []
+    recomputed: dict[int, tuple[str, ...]] = {}
+    for position, (admission, unit) in enumerate(zip(admissions, keys, strict=True)):
+        if unit is None:
+            continue
+        if unit.key in sources:
+            hits.append(RetainedCacheHit(admission, unit.key, sources[unit.key]))
+        elif unit.content_key in same_content:
+            recomputed[position] = unit.recomputed_roles(same_content[unit.content_key])
+    return UnitLookup(tuple(hits), recomputed)
 
 
 def _admitted_key(
     admission: AdmissionReference, reader: RetainedReader, read: RetainedReadSnapshot
-) -> str | None:
+) -> UnitKey | None:
     read.check_cancelled()
     committer = reader.committer
     state = committer.journal.state(admission.attempt.assignment)
@@ -118,6 +142,6 @@ def _admitted_key(
         fs=committer.fs,
         verify_producer=partial(committer._verify_producer, _read=read),
     ) as captured:
-        return retained_cache_key(
+        return retained_unit_key(
             captured.record.recipe, admission.attempt, captured.record.boundary
         )

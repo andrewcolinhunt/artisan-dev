@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TypeGuard
+from typing import Any, TypeGuard
 
 from artisan.schemas.execution.curator_admission import CuratorAdmission
 from artisan.schemas.execution.curator_cache import CuratorCacheProof
@@ -18,6 +18,23 @@ def curator_cache_key(admission: CuratorAdmission) -> str | None:
     """
     if admission.definition_digest is None or admission.software_digest is None:
         return None
+    return _digest(b"artisan.curator-cache\0", _descriptor(admission))
+
+
+def curator_content_key(admission: CuratorAdmission) -> str:
+    """Return the cache key without the executions that produced the inputs."""
+    descriptor = _descriptor(admission)
+    for role in descriptor["inputs"]:
+        for member in role["members"]:
+            del member["producers"]
+    return _digest(b"artisan.curator-content\0", descriptor)
+
+
+def _digest(domain: bytes, descriptor: dict[str, Any]) -> str:
+    return compute_content_digest(domain + canonical_json_bytes(descriptor))
+
+
+def _descriptor(admission: CuratorAdmission) -> dict[str, Any]:
     inputs = [
         {
             "role": role.role,
@@ -35,7 +52,7 @@ def curator_cache_key(admission: CuratorAdmission) -> str | None:
         }
         for role in admission.inputs
     ]
-    descriptor = {
+    return {
         "definition": admission.definition_digest,
         "software": admission.software_digest,
         "software_cacheable": admission.software_cacheable,
@@ -49,9 +66,6 @@ def curator_cache_key(admission: CuratorAdmission) -> str | None:
         "output_roles": json.loads(admission.record.output_roles_json),
         "output_types": json.loads(admission.record.output_types_json),
     }
-    return compute_content_digest(
-        b"artisan.curator-cache\0" + canonical_json_bytes(descriptor)
-    )
 
 
 def curator_cache_eligible(admission: CuratorAdmission) -> bool:

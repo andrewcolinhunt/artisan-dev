@@ -61,6 +61,11 @@ from artisan.schemas.enums import CachePolicy, FailurePolicy
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import AssignmentAttempt, SealedDelivery
 from artisan.schemas.execution.batch_strategy import BatchStrategy
+from artisan.schemas.execution.cache_reuse import (
+    CACHE_REUSE_KEY,
+    CacheReuse,
+    MissReason,
+)
 from artisan.schemas.execution.dispatch_receipt import DispatchEvent, DispatchReceipt
 from artisan.schemas.execution.progress import UnitProgress
 from artisan.schemas.execution.retained_replay import RetainedReplayDiagnostic
@@ -81,8 +86,10 @@ from artisan.schemas.orchestration.step_lifecycle import (
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
+from artisan.storage.cache.retained_identity import ineligible_reason
 from artisan.storage.cache.retained_lookup import (
     RetainedCacheHit,
+    UnitLookup,
     admitted_cache_keys,
     lookup_units,
 )
@@ -203,19 +210,29 @@ class CreatorStep:
                 assignments=admissions,
             )
             self.tracker.admit(admission)
+            reason = ineligible_reason(
+                skip_cache=self.skip_cache,
+                cacheable=admission.recipe.cacheable,
+                software_cacheable=software.software_cacheable,
+            )
+            if reason is not None:
+                self._count_reuse(CacheReuse(), reason, len(admissions))
+            unrecorded = not software.software_cacheable and admission.recipe.cacheable
+            if self.progress and unrecorded:
+                self.progress.unrecorded_runner = self.runner.name
             self.check_cancelled()
             if self.progress:
                 self.progress.total = len(admissions)
                 self.progress.activity = "running"
             hits: tuple[RetainedCacheHit, ...] = ()
-            if not self.skip_cache:
+            if reason is None:
                 keys = admitted_cache_keys(
                     admission, reader=self.reader, check_cancelled=self.check_cancelled
                 )
                 whole = self.results.lookup(
                     self.record.step_run_id,
                     self.cache_policy,
-                    keys,
+                    tuple(None if unit is None else unit.key for unit in keys),
                     check_cancelled=self.check_cancelled,
                 )
                 self.check_cancelled()
@@ -223,12 +240,14 @@ class CreatorStep:
                     return self.results.reuse(
                         whole, duration_seconds=time.monotonic() - started
                     )
-                hits = lookup_units(
+                lookup = lookup_units(
                     admissions,
                     keys,
                     reader=self.reader,
                     check_cancelled=self.check_cancelled,
                 )
+                hits = lookup.hits
+                self._count_lookup(admissions, lookup)
             pending = self._record_reuse_and_select_misses(plan, admissions, hits)
             observed, infrastructure_error = self._dispatch_and_collect(
                 pending, software
@@ -243,6 +262,7 @@ class CreatorStep:
                 infrastructure_error=(
                     None if self._user_cancelled else infrastructure_error
                 ),
+                extra_metadata=self._reuse_metadata(),
             )
             if self.replay_diagnostic is not None:
                 for failure in failures.values():
@@ -268,6 +288,7 @@ class CreatorStep:
         replay_resources: RunnerResources | None = None,
     ) -> None:
         self.progress: StepProgress | None = None
+        self._reuse: CacheReuse | None = None
         self.record = record
         self.source = source
         self.tracker = tracker
@@ -449,6 +470,8 @@ class CreatorStep:
                 verify_source=partial(verify_cache_source, reader=self.reader),
             )
             reused.add(hit.admission.attempt.assignment)
+            assert self._reuse is not None
+            self._reuse.record_reuse()
             if self.progress:
                 self.progress.observe(
                     hit.admission.attempt.assignment.unit_index, "reused"
@@ -458,6 +481,34 @@ class CreatorStep:
             for reference in admissions
             if reference.attempt.assignment not in reused
         )
+
+    def _count_reuse(self, reuse: CacheReuse, reason: MissReason, count: int) -> None:
+        reuse.add(reason, count)
+        self._reuse = reuse
+        if self.progress:
+            self.progress.reuse = reuse
+
+    def _count_lookup(
+        self, admissions: Sequence[AdmissionReference], lookup: UnitLookup
+    ) -> None:
+        """Give every unit one reason; hits wait until their reuse is recorded."""
+        reuse = CacheReuse()
+        hit_attempts = {hit.admission.attempt for hit in lookup.hits}
+        for position, admission in enumerate(admissions):
+            if position in lookup.recomputed_inputs:
+                reuse.add(
+                    MissReason.INPUTS_RECOMPUTED,
+                    roles=lookup.recomputed_inputs[position],
+                )
+            elif admission.attempt not in hit_attempts:
+                reuse.add(MissReason.NO_MATCH)
+        self._count_reuse(reuse, MissReason.NOT_STARTED, len(lookup.hits))
+
+    def _reuse_metadata(self) -> dict[str, object] | None:
+        if self._reuse is None:
+            return None
+        counts = self._reuse.model_dump(mode="json", exclude={"store_reads_changed"})
+        return {CACHE_REUSE_KEY: counts}
 
     def _dispatch_and_collect(
         self, assignments: Sequence[AdmittedAssignment], software: AssignmentSoftware
@@ -1359,6 +1410,7 @@ class CreatorStep:
             infrastructure_error=None
             if self._user_cancelled
             else self._diagnostic(error),
+            extra_metadata=self._reuse_metadata(),
         )
 
     def _terminal_failures(

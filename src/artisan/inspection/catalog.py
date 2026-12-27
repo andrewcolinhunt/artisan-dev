@@ -22,6 +22,7 @@ from artisan.inspection import (
     outcomes,
     provenance,
     requests,
+    reuse,
     runs,
     timings,
 )
@@ -95,6 +96,13 @@ DEFINITIONS = (
         requests.RunStatusRequest,
         models.StatusResponse,
         lambda **kwargs: runs.status_payload(**kwargs),
+    ),
+    InspectionDefinition(
+        "explain_reuse",
+        "Say what differs from the previous attempt for units that matched nothing.",
+        requests.ExplainReuseRequest,
+        models.ReuseExplanation,
+        lambda **kwargs: reuse.explain_reuse_payload(**kwargs),
     ),
     InspectionDefinition(
         "diagnose_run",

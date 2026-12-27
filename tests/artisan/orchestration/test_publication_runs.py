@@ -46,7 +46,7 @@ from artisan.storage._retained_publication import (
     RetainedInspectionManifest,
     _inspection_digest,
 )
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_reader import CuratorReader
@@ -245,7 +245,7 @@ def test_curator_reuse_keeps_one_original_execution_and_terminal_roles(
         committer, operation, {}, step_run_id="b" * 32, step_number=9, **STAMPS
     )
     hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     results.reuse(hit)
     expected = retained_run_status(committer, "synthetic-pipeline")
     publication = _export(committer, tmp_path / "bundle")
