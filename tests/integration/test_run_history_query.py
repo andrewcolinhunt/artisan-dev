@@ -13,7 +13,13 @@ import polars as pl
 import pyarrow.parquet as pq
 import pytest
 from fixtures.failure_ops import FailExecute
-from fixtures.history_ops import GenerateBeside, TaggedPassthrough, WaitForFile
+from fixtures.history_ops import (
+    ConstantMetric,
+    GenerateBeside,
+    TaggedPassthrough,
+    TypedPassthrough,
+    WaitForFile,
+)
 
 from artisan.cli import main
 from artisan.composites.examples import GenerateAndScore
@@ -21,10 +27,13 @@ from artisan.errors import ArtisanError
 from artisan.execution import CalledOperation
 from artisan.inspection import inspect_evidence
 from artisan.operations.curator import Filter, IngestPipelineStep, Merge
+from artisan.operations.curator.filter import Criterion
 from artisan.operations.examples import (
+    CsvPair,
     DataGenerator,
     DataTransformer,
     MetricCalculator,
+    StreamingEcho,
 )
 from artisan.operations.examples.configured_generator import ConfiguredGenerator
 from artisan.orchestration import (
@@ -34,7 +43,12 @@ from artisan.orchestration import (
     run_status,
 )
 from artisan.orchestration.runners import LocalRunner
+from artisan.schemas.composites.plan import CalledOperationContract, ExecutionRecipe
+from artisan.schemas.enums import GroupByStrategy
+from artisan.schemas.execution.curator_definition import CuratorDefinitionContract
+from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage import ArtifactStore
+from artisan.storage.io.retained_store import open_configured_store
 from artisan.visualization import (
     AncestorSpec,
     AnchorSpec,
@@ -42,7 +56,7 @@ from artisan.visualization import (
     read_history,
 )
 
-from .conftest import create_native_pipeline
+from .conftest import _SerialNativePipelineRunner, create_native_pipeline
 
 pytestmark = pytest.mark.integration
 
@@ -273,7 +287,7 @@ def test_read_history_joins_to_project_lineage(campaign: dict[str, Any]) -> None
 
     made = (
         history.filter(pl.col("produced"))
-        .select("artifact_id", "operation", "params", "called_params")
+        .select("artifact_id", "operation", "params", "called_params", "other_settings")
         .unique()
     )
     joined = top.join(
@@ -335,6 +349,21 @@ def test_inspection_reports_an_unknown_parameter(campaign: dict[str, Any]) -> No
         inspect_evidence(
             "query_history", {"params": {"sed": 1}}, delta_root=campaign["root"]
         )
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"descendants": {"dataset": {}}},
+        {"descendants": {"score": {"from_ancestor": "missing"}}},
+    ],
+)
+def test_inspection_rejects_invalid_lineage_aliases(
+    campaign: dict[str, Any], extra: dict[str, Any]
+) -> None:
+    arguments = {"anchor": {}, "ancestors": {"dataset": {}}} | extra
+    with pytest.raises(ArtisanError):
+        inspect_evidence("project_lineage", arguments, delta_root=campaign["root"])
 
 
 def test_inspection_projects_lineage(campaign: dict[str, Any]) -> None:
@@ -408,7 +437,141 @@ def test_read_history_separates_configured_calls_with_equal_parameters(
     )
     assert first[0]["path"] == "generator"
     assert [first[0]["params"]["count"], second[0]["params"]["count"]] == [1, 2]
-    assert first[0]["params"]["rows_per_file"] == 10
+    assert first[0]["params"] == {"count": 1}
+    assert history["other_settings"].n_unique() == 1
+    recorded = json.loads(history["other_settings"][0])
+    assert set(recorded) == set(ExecutionRecipe.model_fields) - {"params_json"}
+    assert set(recorded["called_operations"][0]) == set(
+        CalledOperationContract.model_fields
+    ) - {"fixed_params_json"}
+
+
+def test_read_history_shows_settings_that_parameters_leave_out(
+    pipeline_env: dict[str, str], tmp_path: Path
+) -> None:
+    scripts = [tmp_path / "one.sh", tmp_path / "two.sh"]
+    for index, script in enumerate(scripts):
+        script.write_text(f'printf "lines\\nv{index}\\n" > m.csv\n')
+    with create_native_pipeline(name="settings", **pipeline_env) as pipeline:
+        gen = pipeline.run(DataGenerator, params={"count": 2, "seed": 1})
+        for script in scripts:
+            pipeline.run(
+                StreamingEcho,
+                params={"seconds": 1},
+                tool={"interpreter": "bash", "executable": str(script)},
+                name="tool",
+            )
+        for strategy in (GroupByStrategy.ZIP, GroupByStrategy.CROSS_PRODUCT):
+            pipeline.run(
+                CsvPair,
+                inputs={role: gen.output("datasets") for role in CsvPair.inputs},
+                group_by=strategy,
+                name="pair",
+            )
+            pipeline.run(
+                Merge, inputs=[gen.output("datasets")], group_by=None, name="merge"
+            )
+        assert all(step.status == StepStatus.SUCCEEDED for step in pipeline), [
+            step.error for step in pipeline
+        ]
+
+    history = read_history(pipeline_env["delta_root"])
+
+    for name in ("tool", "pair"):
+        step = history.filter(pl.col("step_name") == name)
+        assert step["params"].n_unique() == 1
+        assert step["other_settings"].n_unique() == 2
+    merged = history.filter(pl.col("step_name") == "merge")
+    assert set(json.loads(merged["other_settings"][0])) == set(
+        CuratorDefinitionContract.model_fields
+    ) - {"params_digest"}
+
+
+def test_read_history_converts_wanted_values_to_their_recorded_form(
+    pipeline_env: dict[str, str], tmp_path: Path
+) -> None:
+    criterion = Criterion(metric="x", operator="gt", value=0)
+    with create_native_pipeline(name="values", **pipeline_env) as pipeline:
+        gen = pipeline.run(DataGenerator, params={"seed": 1})
+        pipeline.run(
+            TypedPassthrough,
+            inputs={"dataset": gen.output("datasets")},
+            params={
+                "pairing": GroupByStrategy.ZIP,
+                "criteria": [criterion],
+                "source": tmp_path,
+            },
+        )
+
+    for wanted in (
+        {"pairing": GroupByStrategy.ZIP},
+        {"criteria": [criterion]},
+        {"source": tmp_path},
+    ):
+        found = read_history(pipeline_env["delta_root"], params=wanted)
+        assert found.height == 1, wanted
+    partial = {"criteria": [{"metric": "x", "operator": "gt", "value": 0}]}
+    assert read_history(pipeline_env["delta_root"], params=partial).is_empty()
+
+
+def test_read_history_shows_only_the_latest_attempt_at_a_position(
+    pipeline_env: dict[str, str],
+) -> None:
+    with create_native_pipeline(name="retried", **pipeline_env) as pipeline:
+        run_id = pipeline.config.pipeline_run_id
+        pipeline.run(DataGenerator, params={"seed": 1})
+
+    def resume() -> PipelineManager:
+        committer = open_configured_store(pipeline_env["delta_root"])
+        return PipelineManager.resume(
+            pipeline_env["delta_root"],
+            pipeline_env["staging_root"],
+            pipeline_run_id=run_id,
+            working_root=pipeline_env["working_root"],
+            default_step_runner=_SerialNativePipelineRunner(committer),
+        )
+
+    # Two managers opened together give their next step the same position.
+    with resume() as earlier, resume() as later:
+        first = earlier.run(DataGenerator, params={"seed": 2}, name="first")
+        second = later.run(DataGenerator, params={"seed": 3}, name="second")
+    assert first.step_number == second.step_number == 1
+
+    history = read_history(pipeline_env["delta_root"])
+
+    assert history.sort("step_number")["step_name"].to_list() == [
+        "data_generator",
+        "second",
+    ]
+
+
+def test_read_history_reports_shared_content_as_this_runs_own_work(
+    pipeline_env: dict[str, str],
+) -> None:
+    def run(name: str, seeds: list[int]) -> StepResult:
+        with create_native_pipeline(name=name, **pipeline_env) as pipeline:
+            sources = [
+                pipeline.run(DataGenerator, params={"seed": seed}).output("datasets")
+                for seed in seeds
+            ]
+            return pipeline.run(
+                ConstantMetric, inputs={"dataset": sources}, name="constant"
+            )
+
+    run("old", [1])
+    result = run("new", [1, 2])
+    status = run_status(
+        pipeline_env["delta_root"],
+        read_history(pipeline_env["delta_root"], run_name="new")["pipeline_run_id"][0],
+    )
+    assert result.total_count == 2
+    assert status.steps[-1].reused_units == 1
+
+    rows = read_history(
+        pipeline_env["delta_root"], run_name="new", step_name="constant"
+    )
+
+    assert rows.select("produced", "reused_from").rows() == [(True, None)]
 
 
 def test_read_history_leaves_out_a_running_step(

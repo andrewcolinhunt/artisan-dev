@@ -17,7 +17,12 @@ from artisan.errors import ErrorCode
 from artisan.inspection._boundary import invalid_input
 from artisan.inspection._evidence import evidence_error
 from artisan.inspection._pagination import reject_cursor
-from artisan.provenance.projection import AncestorSpec, AnchorSpec, DescendantSpec
+from artisan.provenance.projection import (
+    AncestorSpec,
+    AnchorSpec,
+    DescendantSpec,
+    _validate_projection_inputs,
+)
 from artisan.visualization.comparison import ComparisonSpec
 from artisan.visualization.outcomes import (
     ArtifactId,
@@ -126,6 +131,11 @@ class ProjectLineageRequest(PagedRequest):
     anchor: AnchorSpec
     ancestors: dict[str, AncestorSpec] | None = None
     descendants: dict[str, DescendantSpec] | None = None
+
+    @model_validator(mode="after")
+    def validate_aliases(self) -> Self:
+        _validate_projection_inputs(self.ancestors or {}, self.descendants or {}, "::")
+        return self
 
 
 class RunStatusRequest(PagedRequest):

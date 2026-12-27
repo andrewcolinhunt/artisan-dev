@@ -311,6 +311,7 @@ class HistoryRow(Projection):
     operation: str
     params: str
     called_params: str | None
+    other_settings: str
     role: str
     artifact_type: str
     artifact_id: str

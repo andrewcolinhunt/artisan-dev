@@ -13,10 +13,16 @@ from pydantic import BaseModel, Field
 
 from artisan.composites import CompositeContext, CompositeDefinition
 from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.operations.curator.filter import Criterion
 from artisan.operations.examples.data_generator import DataGenerator
-from artisan.schemas import InputSpec, OutputSpec
+from artisan.schemas import ArtifactResult, InputSpec, MetricArtifact, OutputSpec
+from artisan.schemas.enums import GroupByStrategy
 from artisan.schemas.execution.curator_result import PassthroughResult
-from artisan.schemas.specs.input_models import ExecuteInput
+from artisan.schemas.specs.input_models import (
+    ExecuteInput,
+    PostprocessInput,
+    PreprocessInput,
+)
 from artisan.storage.core.artifact_store import ArtifactStore
 
 
@@ -53,6 +59,51 @@ class TaggedPassthrough(OperationDefinition):
         return PassthroughResult(
             passthrough={"dataset": inputs["dataset"]["artifact_id"].to_list()}
         )
+
+
+class TypedPassthrough(TaggedPassthrough):
+    """Pass datasets through under parameters that JSON records differently."""
+
+    name = "history_typed_passthrough"
+
+    class Params(BaseModel):
+        pairing: GroupByStrategy = Field(description="A pairing choice")
+        criteria: list[Criterion] = Field(description="Selection criteria")
+        source: Path = Field(description="A source location")
+
+    params: Params
+
+
+class ConstantMetric(OperationDefinition):
+    """Score every dataset with the same value."""
+
+    name = "history_constant_metric"
+    description = "Score every dataset identically"
+
+    class InputRole(StrEnum):
+        dataset = "dataset"
+
+    class OutputRole(StrEnum):
+        metrics = "metrics"
+
+    inputs: ClassVar[dict[str, InputSpec]] = {
+        InputRole.dataset: InputSpec(artifact_type="csv")
+    }
+    outputs: ClassVar[dict[str, OutputSpec]] = {
+        OutputRole.metrics: OutputSpec(
+            artifact_type="metric", derives_from={"inputs": []}
+        )
+    }
+
+    def preprocess(self, inputs: PreprocessInput) -> dict[str, Any]:
+        return {}
+
+    def execute_function(self, inputs: ExecuteInput) -> dict[str, int]:
+        return {"value": 1}
+
+    def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
+        metric = MetricArtifact.draft({"value": 1}, "constant.json", inputs.step_number)
+        return ArtifactResult(artifacts={"metrics": [metric]}, lineage={"metrics": []})
 
 
 class GenerateBeside(CompositeDefinition):

@@ -99,9 +99,12 @@ readers that otherwise include origin-wide results. Do not construct or resume
 
 `query_history` (Python: `artisan.visualization.read_history`) reads every run
 in one store, so no table needs to be read directly. `params` holds the step's
-own parameters and `called_params` its composite or configured inner calls,
-both as JSON text recorded at the time. Compare both before calling two results'
-settings equal. `produced` is false when the step passed an input through, and
+own parameters, `called_params` the fixed parameters of its composite or
+configured inner calls, and `other_settings` the rest of the recorded
+definition, such as versions, tools and grouping. All are JSON text recorded at
+the time. Compare all three, with `operation`, before calling two results'
+settings equal. A nested `params` filter value must be complete, as recorded;
+criteria written without their defaults match nothing. `produced` is false when the step passed an input through, and
 `reused_from` names the run that first executed a reused result.
 
 To set the settings of every ancestor beside a result, join lineage IDs to the
@@ -123,7 +126,7 @@ top = project_lineage(
 made = (
     read_history(delta_root)
     .filter(pl.col("produced"))
-    .select("artifact_id", "operation", "params", "called_params")
+    .select("artifact_id", "operation", "params", "called_params", "other_settings")
     .unique()
 )
 settings = top.join(

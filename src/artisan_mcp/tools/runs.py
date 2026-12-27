@@ -65,9 +65,12 @@ def register(mcp: FastMCP) -> None:
 
         One row per run, step, role and artifact, across every run. Filters
         combine with AND; operation takes a class name or import path, and
-        params matches top-level parameters of the step itself. params and
-        called_params (composite and configured inner calls) are JSON text as
-        recorded. produced is false for an input passed through, so select
+        params matches top-level parameters of the step itself, and a nested
+        value must be complete as recorded. params, called_params (fixed
+        parameters of composite and configured inner calls) and other_settings
+        (versions, tools, grouping and the rest of the recorded definition) are
+        JSON text; compare all three before calling two settings equal.
+        produced is false for an input passed through, so select
         produced rows to find the settings that made an artifact; reused_from
         names the run that first executed it. Unfinished and failed steps add
         no rows.
