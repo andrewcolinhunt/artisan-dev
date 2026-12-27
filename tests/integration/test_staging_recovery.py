@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker
@@ -41,20 +43,19 @@ def _cancel_before_selection(
         preserve_staging=preserve,
     )
     receipts: list[SealedDelivery] = []
-    accept = RetainedCommitter.accept
+    accept = RetainedCommitter.accept_group
 
     def cancel(
         owner: RetainedCommitter,
-        receipt: SealedDelivery,
-        *,
-        preserve_staging: bool = False,
-    ) -> RetainedCommitPlan:
-        receipts.append(receipt)
+        group: Sequence[SealedDelivery],
+        **options: Any,
+    ) -> tuple[RetainedCommitPlan | Exception, ...]:
+        receipts.extend(group)
         manager.cancel()
-        return accept(owner, receipt, preserve_staging=preserve_staging)
+        return accept(owner, group, **options)
 
     with monkeypatch.context() as patch, manager:
-        patch.setattr(RetainedCommitter, "accept", cancel)
+        patch.setattr(RetainedCommitter, "accept_group", cancel)
         result = manager.run(DataGenerator, params={"count": 1, "seed": 91})
     assert result.status is StepStatus.CANCELLED, result.error
     assert manager.ownership_state() is OwnershipState.CLOSED

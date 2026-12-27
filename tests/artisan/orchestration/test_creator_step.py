@@ -397,16 +397,16 @@ def test_slow_sibling_acceptance_does_not_block_targeted_cancel(
     )
     writing, release = threading.Event(), threading.Event()
     committer = execution.tracker.committer
-    original = committer.accept
+    original = committer.accept_group
 
     def accept(
-        receipt: SealedDelivery, *, preserve_staging: bool = False
-    ) -> RetainedCommitPlan:
+        receipts: Sequence[SealedDelivery], **options: Any
+    ) -> tuple[RetainedCommitPlan | Exception, ...]:
         writing.set()
         assert release.wait(15)
-        return original(receipt, preserve_staging=preserve_staging)
+        return original(receipts, **options)
 
-    monkeypatch.setattr(committer, "accept", accept)
+    monkeypatch.setattr(committer, "accept_group", accept)
     with ThreadPoolExecutor() as pool:
         step = RunSteps().submit(execution, pool)
         try:
@@ -523,13 +523,16 @@ def test_accepted_unit_retains_pack_capacity_until_transport_closes(
     runner = _TransportRunner(execution.runner)
     execution.runner = runner
     accepted = threading.Event()
-    original = execution.tracker.committer.accept
+    original = execution.tracker.committer.accept_group
 
-    def accept(receipt: SealedDelivery, *, preserve_staging: bool = False) -> None:
-        original(receipt, preserve_staging=preserve_staging)
+    def accept(
+        receipts: Sequence[SealedDelivery], **options: Any
+    ) -> tuple[RetainedCommitPlan | Exception, ...]:
+        outcomes = original(receipts, **options)
         accepted.set()
+        return outcomes
 
-    monkeypatch.setattr(execution.tracker.committer, "accept", accept)
+    monkeypatch.setattr(execution.tracker.committer, "accept_group", accept)
     with ThreadPoolExecutor() as pool:
         future = RunSteps().submit(execution, pool)
         try:
@@ -668,17 +671,20 @@ def test_step_cancel_closes_shared_worker_after_all_unit_results(
     execution.runner = runner
     independent = _TransportOwner()
     accepted = threading.Event()
-    original = execution.tracker.committer.accept
+    original = execution.tracker.committer.accept_group
     count = 0
 
-    def accept(receipt: SealedDelivery, *, preserve_staging: bool = False) -> None:
+    def accept(
+        receipts: Sequence[SealedDelivery], **options: Any
+    ) -> tuple[RetainedCommitPlan | Exception, ...]:
         nonlocal count
-        original(receipt, preserve_staging=preserve_staging)
-        count += 1
+        outcomes = original(receipts, **options)
+        count += len(receipts)
         if count == 2:
             accepted.set()
+        return outcomes
 
-    monkeypatch.setattr(execution.tracker.committer, "accept", accept)
+    monkeypatch.setattr(execution.tracker.committer, "accept_group", accept)
     with ThreadPoolExecutor() as pool:
         future = RunSteps().submit(execution, pool)
         try:
@@ -706,12 +712,15 @@ def test_terminal_unknown_before_future_completion_still_retains_cleanup(
     runner = _TransportRunner(execution.runner)
     execution.runner = runner
     persisted, release = threading.Event(), threading.Event()
-    original_accept = execution.tracker.committer.accept
+    original_accept = execution.tracker.committer.accept_group
     original_publish = execution.results.publish_step_result
 
-    def accept(receipt: SealedDelivery, *, preserve_staging: bool = False) -> None:
-        original_accept(receipt, preserve_staging=preserve_staging)
+    def accept(
+        receipts: Sequence[SealedDelivery], **options: Any
+    ) -> tuple[RetainedCommitPlan | Exception, ...]:
+        outcomes = original_accept(receipts, **options)
         runner.owner.state = OwnershipState.UNKNOWN
+        return outcomes
 
     def finish(step_run_id: str, **kwargs: Any) -> StepResult:
         result = original_publish(step_run_id, **kwargs)
@@ -719,7 +728,7 @@ def test_terminal_unknown_before_future_completion_still_retains_cleanup(
         assert release.wait(15)
         return result
 
-    monkeypatch.setattr(execution.tracker.committer, "accept", accept)
+    monkeypatch.setattr(execution.tracker.committer, "accept_group", accept)
     monkeypatch.setattr(execution.results, "publish_step_result", finish)
     with ThreadPoolExecutor() as pool:
         future = RunSteps().submit(execution, pool)
@@ -1428,15 +1437,15 @@ def test_cancel_between_dispatch_completion_and_claim_wins(
 ) -> None:
     execution = _execution(tmp_path, PredictMeasure, {"structure": [structure(0)]})
     committer = execution.tracker.committer
-    original = committer.accept
+    original = committer.accept_group
 
     def cancel_before_claim(
-        receipt: SealedDelivery, *, preserve_staging: bool = False
-    ) -> RetainedCommitPlan:
+        receipts: Sequence[SealedDelivery], **options: Any
+    ) -> tuple[RetainedCommitPlan | Exception, ...]:
         execution.cancel()
-        return original(receipt, preserve_staging=preserve_staging)
+        return original(receipts, **options)
 
-    monkeypatch.setattr(committer, "accept", cancel_before_claim)
+    monkeypatch.setattr(committer, "accept_group", cancel_before_claim)
     with ThreadPoolExecutor() as pool:
         final = RunSteps().submit(execution, pool).result()
     assert final.status == StepStatus.CANCELLED
@@ -2272,6 +2281,51 @@ def _count_calls(
     for name in names:
         count(name)
     return counts
+
+
+def _launch_until_finished(
+    monkeypatch: pytest.MonkeyPatch, execution: CreatorStep
+) -> None:
+    """Return a worker's units only once all have finished, so they form one pass."""
+    launch = execution.runner.launch
+
+    def launch_and_wait(*args: Any, **kwargs: Any) -> tuple[AssignmentHandle, ...]:
+        handles = launch(*args, **kwargs)
+        deadline = time.monotonic() + 60
+        while not all(handle.done() for handle in handles):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        return handles
+
+    monkeypatch.setattr(execution.runner, "launch", launch_and_wait)
+
+
+def _delta_commits(execution: CreatorStep) -> int:
+    store = Path(execution.tracker.committer.delta_root)
+    return sum(1 for _ in store.rglob("_delta_log/*.json"))
+
+
+def _commits_of_step(root: Path, monkeypatch: pytest.MonkeyPatch, *, units: int) -> int:
+    execution = _execution(
+        root,
+        PredictMeasure,
+        {"structure": [structure(index) for index in range(units)]},
+        batch=BatchStrategy(units_per_worker=units),
+    )
+    _launch_until_finished(monkeypatch, execution)
+    before = _delta_commits(execution)
+    with ThreadPoolExecutor() as pool:
+        result = RunSteps().submit(execution, pool).result(timeout=120)
+    assert result.status == StepStatus.SUCCEEDED, result.error
+    assert result.succeeded_count == units
+    return _delta_commits(execution) - before
+
+
+def test_sixteen_units_make_no_more_delta_commits_than_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one = _commits_of_step(tmp_path / "one", monkeypatch, units=1)
+    assert _commits_of_step(tmp_path / "many", monkeypatch, units=16) <= one
 
 
 class _StopAfterAdmissionError(Exception):

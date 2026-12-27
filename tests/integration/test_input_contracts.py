@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fixtures.input_contract_operations import (
@@ -192,20 +194,19 @@ def test_cancellation_before_selection_cannot_publish_part_of_a_shared_batch(
         staging_root=tmp_path / "staging",
         working_root=tmp_path / "work",
     ) as pipeline:
-        accepted = RetainedCommitter.accept
+        accepted = RetainedCommitter.accept_group
         receipts: list[SealedDelivery] = []
 
         def cancel(
             owner: RetainedCommitter,
-            receipt: SealedDelivery,
-            *,
-            preserve_staging: bool = False,
-        ) -> RetainedCommitPlan:
-            receipts.append(receipt)
+            group: Sequence[SealedDelivery],
+            **options: Any,
+        ) -> tuple[RetainedCommitPlan | Exception, ...]:
+            receipts.extend(group)
             pipeline.cancel()
-            return accepted(owner, receipt, preserve_staging=preserve_staging)
+            return accepted(owner, group, **options)
 
-        monkeypatch.setattr(RetainedCommitter, "accept", cancel)
+        monkeypatch.setattr(RetainedCommitter, "accept_group", cancel)
         result = pipeline.run(
             SharedOffset,
             inputs={

@@ -59,7 +59,7 @@ from artisan.orchestration.runners.assignment import (
 )
 from artisan.schemas.enums import CachePolicy, FailurePolicy
 from artisan.schemas.execution.admission import AdmissionReference
-from artisan.schemas.execution.assignment import AssignmentAttempt
+from artisan.schemas.execution.assignment import AssignmentAttempt, SealedDelivery
 from artisan.schemas.execution.batch_strategy import BatchStrategy
 from artisan.schemas.execution.dispatch_receipt import DispatchEvent, DispatchReceipt
 from artisan.schemas.execution.progress import UnitProgress
@@ -88,7 +88,7 @@ from artisan.storage.cache.retained_lookup import (
 )
 from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.io.admission import ProducerVerifier, publish_admission
-from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_commit import RetainedCommitter, acceptance_groups
 from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
 from artisan.storage.io.step_result_plan import StepUnitFailure
 from artisan.utils._command_supervisor import CLEANUP_SECONDS
@@ -483,28 +483,35 @@ class CreatorStep:
                 launched = self._launch_next(pending.popleft(), software, failures)
                 if launched is not None:
                     active.append(launched)
-            for running in active:
-                ready = [
-                    handle
-                    for handle in reversed(running.handles)
-                    if handle.attempt not in observed and handle.done()
-                ]
-                for handle in reversed(ready):
-                    unit_infra_error = self._accept_finished_unit(
-                        handle,
-                        running,
-                        failures,
-                        failed_pack_attempts=failed_pack_attempts,
-                    )
-                    observed.add(handle.attempt)
-                    if unit_infra_error is not None:
-                        if infrastructure_error is None:
-                            infrastructure_error = unit_infra_error
-                        stop_reason = "a unit infrastructure failure stopped dispatch"
-                        failed_pack_attempts.update(running.units)
-                for handle in running.handles:
-                    if handle.attempt not in observed:
-                        self._poll_local_handle_progress(handle, progress_poll)
+            finished: list[SealedDelivery] = []
+            try:
+                for running in active:
+                    ready = [
+                        handle
+                        for handle in reversed(running.handles)
+                        if handle.attempt not in observed and handle.done()
+                    ]
+                    for handle in reversed(ready):
+                        unit_infra_error = self._collect_finished_unit(
+                            handle,
+                            running,
+                            failures,
+                            finished,
+                            failed_pack_attempts=failed_pack_attempts,
+                        )
+                        observed.add(handle.attempt)
+                        if unit_infra_error is not None:
+                            if infrastructure_error is None:
+                                infrastructure_error = unit_infra_error
+                            stop_reason = (
+                                "a unit infrastructure failure stopped dispatch"
+                            )
+                            failed_pack_attempts.update(running.units)
+                    for handle in running.handles:
+                        if handle.attempt not in observed:
+                            self._poll_local_handle_progress(handle, progress_poll)
+            finally:
+                self._accept_finished(finished, failures)
             retained = []
             for running in active:
                 ownership = self._pack_ownership(running.handles)
@@ -888,14 +895,16 @@ class CreatorStep:
                     type(error).__name__,
                 )
 
-    def _accept_finished_unit(
+    def _collect_finished_unit(
         self,
         handle: AssignmentHandle,
         running: _RunningPack,
         failures: dict[int, StepUnitFailure],
+        finished: list[SealedDelivery],
         *,
         failed_pack_attempts: set[AssignmentAttempt] | None = None,
     ) -> str | None:
+        """Record why a unit failed, or add its delivery to those to accept."""
         committer = self.tracker.committer
         admission_ref = self._admission_by_attempt.get(handle.attempt)
         try:
@@ -999,33 +1008,86 @@ class CreatorStep:
             )
             raise ValueError(msg)
         self._publish_handle_diagnostics(handle)
-        with self._unit_decisions[handle.attempt]:
-            state = committer.journal.state(handle.attempt.assignment)
-            if state is not None and state.cancelled and state.winner is None:
-                failures[handle.attempt.assignment.unit_index] = StepUnitFailure(
-                    error="Assignment was fenced before controller acceptance"
-                )
-                return None
-            if admission_ref is not None:
-                record_replay_configuration(
-                    receipt,
-                    self._sensitive_runtime_env,
-                    admission=admission_ref,
-                    delta_root=committer.delta_root,
-                    fs=committer.fs,
-                )
-            committer.accept(receipt, preserve_staging=self.dispatch.preserve_staging)
-            self._worker_crashes_in_a_row = 0
-        if self.progress:
-            self.progress.observe(handle.attempt.assignment.unit_index, "accepted")
-        if self.replay_diagnostic is not None:
-            record_replay_diagnostic(
+        if admission_ref is not None:
+            record_replay_configuration(
                 receipt,
-                self.replay_diagnostic,
+                self._sensitive_runtime_env,
+                admission=admission_ref,
                 delta_root=committer.delta_root,
                 fs=committer.fs,
             )
+        finished.append(receipt)
         return None
+
+    def _accept_finished(
+        self,
+        finished: Sequence[SealedDelivery],
+        failures: dict[int, StepUnitFailure],
+    ) -> None:
+        """Commit the units that finished since the last pass, in bounded groups.
+
+        A unit's decision stays locked until its group has committed, so cancelling
+        it either wins beforehand or finds it accepted.
+        """
+        for group in acceptance_groups(finished, self.tracker.committer.fs):
+            with ExitStack() as decisions:
+                for receipt in group:
+                    decisions.enter_context(
+                        self._unit_decisions[receipt.delivery.attempt]
+                    )
+                self._accept_group(group, failures)
+
+    def _accept_group(
+        self,
+        group: Sequence[SealedDelivery],
+        failures: dict[int, StepUnitFailure],
+    ) -> None:
+        committer = self.tracker.committer
+        current = []
+        for receipt in group:
+            state = committer.journal.state(receipt.delivery.attempt.assignment)
+            if state is not None and state.cancelled and state.winner is None:
+                self._record_fenced(receipt, failures)
+            else:
+                current.append(receipt)
+        try:
+            outcomes = committer.accept_group(
+                current,
+                preserve_staging=self.dispatch.preserve_staging,
+                check_cancelled=self._check_user_cancelled,
+            )
+        except CancelledError:
+            for receipt in current:
+                committer.journal.cancel(receipt.delivery.attempt)
+                self._record_fenced(receipt, failures)
+            return
+        refusals = []
+        for receipt, outcome in zip(current, outcomes, strict=True):
+            if isinstance(outcome, Exception):
+                refusals.append(outcome)
+                continue
+            self._worker_crashes_in_a_row = 0
+            if self.progress:
+                self.progress.observe(
+                    receipt.delivery.attempt.assignment.unit_index, "accepted"
+                )
+            if self.replay_diagnostic is not None:
+                record_replay_diagnostic(
+                    receipt,
+                    self.replay_diagnostic,
+                    delta_root=committer.delta_root,
+                    fs=committer.fs,
+                )
+        if refusals:
+            raise refusals[0]
+
+    @staticmethod
+    def _record_fenced(
+        receipt: SealedDelivery, failures: dict[int, StepUnitFailure]
+    ) -> None:
+        failures[receipt.delivery.attempt.assignment.unit_index] = StepUnitFailure(
+            error="Assignment was fenced before controller acceptance"
+        )
 
     def _record_worker_exit(
         self,
@@ -1312,6 +1374,10 @@ class CreatorStep:
 
     def check_cancelled(self) -> None:
         if self._stop.is_set():
+            raise CancelledError()
+
+    def _check_user_cancelled(self) -> None:
+        if self._user_cancelled:
             raise CancelledError()
 
     def _cancel_unadmitted(self) -> StepResult:
