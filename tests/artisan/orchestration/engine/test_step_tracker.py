@@ -10,7 +10,7 @@ import pytest
 from fixtures.candidate_outputs import prepare_scientific
 from fixtures.retained_results import retained_case
 
-from artisan.errors import PersistenceIntegrityError
+from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
 from artisan.orchestration.engine.retained_run_status import list_retained_runs
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.enums import CachePolicy
@@ -191,13 +191,43 @@ def test_cancelled_transition_requires_persisted_confirmation(tmp_path) -> None:
         )
 
 
+@pytest.mark.parametrize("write", ["create", "transition", "cancel"])
+def test_row_decided_before_another_writer_is_refused(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, write: str
+) -> None:
+    tracker, other = _tracker(tmp_path), _tracker(tmp_path, "other")
+    if write != "create":
+        tracker.create_attempt(_record())
+    write_row = tracker._write_row
+
+    def write_after_another_writer(row, steps) -> None:
+        other.create_attempt(_record("b" * 32))
+        write_row(row, steps)
+
+    monkeypatch.setattr(tracker, "_write_row", write_after_another_writer)
+    with pytest.raises(StoreIntegrityError, match="Another process changed the store"):
+        if write == "create":
+            tracker.create_attempt(_record())
+        elif write == "transition":
+            tracker.transition("a" * 32, StepStatus.PENDING, StepStatus.RUNNING)
+        else:
+            tracker.record_cancellation(
+                "a" * 32,
+                StepStatus.PENDING,
+                CancellationAcknowledgement(CancellationStatus.REQUESTED),
+            )
+
+    rows = pl.read_delta(str(tmp_path / "orchestration/steps"))
+    assert rows["state_sequence"].to_list() == [0] * (1 if write == "create" else 2)
+
+
 def test_conflicting_maximum_sequence_is_rejected(tmp_path) -> None:
     tracker = _tracker(tmp_path)
     tracker.create_attempt(_record())
     current = tracker.current_state("a" * 32)
     row = tracker._state_to_row(current)
     row.update(status="running", timestamp=datetime.now(UTC))
-    tracker._write_row(row)
+    tracker._write_row(row, tracker.committer._snapshot("orchestration/steps"))
     with pytest.raises(PersistenceIntegrityError, match="conflicting snapshots"):
         tracker.current_state("a" * 32)
 
@@ -215,7 +245,7 @@ def test_reader_rejects_combined_status_and_cancellation_change(tmp_path) -> Non
         output_types_json="{}",
         timestamp=datetime.now(UTC),
     )
-    tracker._write_row(row)
+    tracker._write_row(row, tracker.committer._snapshot("orchestration/steps"))
 
     with pytest.raises(PersistenceIntegrityError, match="cannot change status"):
         tracker.current_state("a" * 32)

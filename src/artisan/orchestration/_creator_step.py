@@ -1202,6 +1202,8 @@ class CreatorStep:
         for reference in self._admissions:
             self.tracker.committer.journal.cancel(reference.attempt)
         state = self.tracker.current_state(self.record.step_run_id)
+        if state.status in TERMINAL_STEP_STATUSES:
+            return state.to_step_result()
         if state.status == StepStatus.PENDING:
             state = self.tracker.transition(
                 state.step_run_id, state.status, StepStatus.RUNNING

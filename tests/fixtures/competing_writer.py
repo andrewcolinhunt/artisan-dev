@@ -14,6 +14,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from deltalake import DeltaTable
+
 from artisan.operations.examples import Wait
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.writer_lock import WRITER_LOCK_PATH
@@ -72,6 +74,21 @@ def _pause_before_writing_artifacts(run_id: str) -> None:
     RetainedCommitter._checkpoint = staticmethod(checkpoint)
 
 
+def _pause_before_second_step_row(run_id: str) -> None:
+    append = DeltaTable.create_write_transaction
+    reached = 0
+
+    def pausing_append(table: DeltaTable, *args: Any, **kwargs: Any) -> None:
+        nonlocal reached
+        if table.table_uri.rstrip("/").endswith("orchestration/steps"):
+            reached += 1
+            if reached == 2:
+                _pause(run_id)
+        append(table, *args, **kwargs)
+
+    DeltaTable.create_write_transaction = pausing_append
+
+
 def main() -> None:
     root, moment = Path(sys.argv[1]), sys.argv[2]
     with open_pipeline(root, "first") as pipeline:
@@ -79,6 +96,11 @@ def main() -> None:
         if moment == "commit":
             _pause_before_writing_artifacts(run_id)
             submit_source(pipeline, "generate", root).result()
+        elif moment.startswith("step row of "):
+            _pause_before_second_step_row(run_id)
+            source = moment.removeprefix("step row of ")
+            result = submit_source(pipeline, source, root).result()
+            print(json.dumps({"status": result.status, "error": result.error}))
         elif moment == "worker":
             step = pipeline.submit(Wait, params={"duration": 600})
             while not step.dispatched_attempts():

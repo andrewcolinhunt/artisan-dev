@@ -23,7 +23,7 @@ from fixtures.interrupted_pipeline import (
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan import cli
-from artisan.errors import StoreInUseError
+from artisan.errors import StoreIntegrityError, StoreInUseError
 from artisan.operations.examples import Wait
 from artisan.orchestration import (
     PipelineManager,
@@ -59,13 +59,16 @@ def _repair(root: Path, *, apply: bool = True) -> RepairReport:
     )
 
 
-def _abandon(root: Path, step_run_id: str) -> AbandonStepResult:
+def _abandon(
+    root: Path, step_run_id: str, *, take_over: bool = False
+) -> AbandonStepResult:
     return abandon_unfinished_step(
         str(root / "delta"),
         step_run_id=step_run_id,
         staging_root=str(root / "staging"),
         confirmed_terminated=True,
         reason="controller was killed",
+        take_over=take_over,
     )
 
 
@@ -156,6 +159,44 @@ def test_take_over_abandons_the_step_of_a_controller_that_hangs(
         process.kill()
         process.wait()
         _resume(tmp_path, held["run_id"]).close()
+
+
+@pytest.mark.parametrize("source", ["generate", "ingest"])
+def test_controller_that_continues_after_take_over_cannot_change_its_step(
+    tmp_path: Path, source: str
+) -> None:
+    (tmp_path / "source.csv").write_text("value\n1\n2\n")
+    with competing_writer(tmp_path, f"step row of {source}") as (process, _held):
+        abandoned = _abandon(tmp_path, _only_step(tmp_path), take_over=True)
+        output, _ = process.communicate("continue\n", timeout=60)
+        assert json.loads(output.splitlines()[-1]) == {
+            "status": "failed",
+            "error": "Abandoned by operator: controller was killed",
+        }
+        assert process.returncode == 0
+
+    assert abandoned.new_status is StepStatus.FAILED
+    assert list_runs(str(tmp_path / "delta"))["last_status"].to_list() == ["failed"]
+    assert not _repair(tmp_path).blocking
+    with open_pipeline(tmp_path, "next") as following:
+        result = submit_source(following, source, tmp_path).result()
+    assert result.status is StepStatus.SUCCEEDED
+
+
+def test_take_over_during_a_commit_asks_to_stop_the_controller_and_repair(
+    tmp_path: Path,
+) -> None:
+    with competing_writer(tmp_path, "commit") as (process, _held):
+        step_run_id = _only_step(tmp_path)
+        with pytest.raises(
+            StoreIntegrityError,
+            match=r"controller has stopped, then run `artisan store repair --apply`",
+        ):
+            _abandon(tmp_path, step_run_id, take_over=True)
+        process.kill()
+        process.wait()
+        _repair(tmp_path)
+        assert _abandon(tmp_path, step_run_id).preserved_units == 1
 
 
 @pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
