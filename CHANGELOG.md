@@ -93,6 +93,12 @@ User-facing changes are recorded here using
   still share a store. `abandon-step --take-over` ignores the lock of a controller that
   can never continue. See
   [a store that another process is writing](docs/how-to-guides/configuring-execution.md#a-store-that-another-process-is-writing).
+- **Accepting and reading a creator result takes less memory.** The orchestrator checks,
+  commits, and reads back one artifact at a time, so memory depends on the largest
+  artifact and the number of artifacts, not on the size of the result. Every check
+  still runs. Custom reference policies can find an artifact with
+  `ReferenceContext.referent`. See
+  [memory and local scratch space](docs/concepts/storage-and-delta-lake.md#memory-and-local-scratch-space).
 - **A step with empty inputs no longer stops the rest of the run.** Only steps
   that need its outputs are skipped; other branches run. `ZIP` pairing with one
   empty input now skips the step instead of failing it. `StepResult.output(role)`

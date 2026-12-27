@@ -273,6 +273,12 @@ size substantially. Exhausting scratch fails the operation and retains durable
 staging for inspection or retry. Artisan does not fall back to collecting the
 payload in memory.
 
+The orchestrator checks a creator result one artifact at a time and commits its
+content from the captured files. Reading an accepted result also checks every
+artifact, then keeps the first 16 MiB in memory. Larger artifacts beyond that are
+read and checked again each time you use one, so go through them once rather than
+in repeated random order.
+
 Memory still includes planned keys, file metadata, lineage, the largest
 individual artifact or metadata row, and the Parquet decoder's page and
 dictionary buffers. A legacy file with a very large page or dictionary can
