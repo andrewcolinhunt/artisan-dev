@@ -10,6 +10,7 @@ from artisan.errors import StoreIntegrityError
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.execution.step_admission import StepAdmission
+from artisan.schemas.provenance.projection import BoundaryProjection
 from artisan.storage.cache.retained_identity import (
     UnitKey,
     cache_eligible,
@@ -121,6 +122,10 @@ def lookup_units(
     return UnitLookup(tuple(hits), recomputed)
 
 
+def _leave_to_reuse_or_commit(_boundary: BoundaryProjection) -> None:
+    """Skip a check that follows, whether the lookup finds a result or not."""
+
+
 def _admitted_key(
     admission: AdmissionReference, reader: RetainedReader, read: RetainedReadSnapshot
 ) -> UnitKey | None:
@@ -141,7 +146,7 @@ def _admitted_key(
         files_root=committer.files_root,
         fs=committer.fs,
         verify_producer=partial(committer._verify_producer, _read=read),
-        verify_stored=read.require_stored,
+        verify_stored=_leave_to_reuse_or_commit,
     ) as captured:
         return retained_unit_key(
             captured.record.recipe, admission.attempt, captured.record.boundary

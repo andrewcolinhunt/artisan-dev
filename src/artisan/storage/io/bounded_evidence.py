@@ -135,7 +135,12 @@ class DiskTable:
     ) -> None:
         key = tuple(row[name] for name in self.natural_key)
         encoded = encode_table_row(row, self._comparable_columns)
-        full_digest = compute_content_digest(encode_table_row(row, list(self.schema)))
+        digest = compute_content_digest(encoded)
+        full_digest = (
+            digest
+            if len(self._comparable_columns) == len(self.schema)
+            else compute_content_digest(encode_table_row(row, list(self.schema)))
+        )
         if key in self._rows:
             self._validate_duplicate(
                 key, row, encoded, full_digest, spool, frame.slice(row_index, 1)
@@ -151,7 +156,7 @@ class DiskTable:
             offset,
             len(encoded),
             full_digest,
-            compute_content_digest(encoded),
+            digest,
             row.get("origin_step_number"),
         )
         self._selected[path].add(ordinal)

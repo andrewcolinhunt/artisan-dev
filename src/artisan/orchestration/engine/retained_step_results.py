@@ -689,7 +689,7 @@ class RetainedStepResults:
         for receipt in dict.fromkeys(
             unit.receipt for unit in units if unit.receipt is not None
         ):
-            read.projection(receipt)
+            read.verified_plan(receipt)
         terminal = self.tracker._terminal_candidate(
             step_run_id,
             StepStatus.RUNNING,
@@ -727,7 +727,7 @@ class RetainedStepResults:
             )
             return source_run_id, source
         for receipt in dict.fromkeys(plan.selected_receipts):
-            read.projection(receipt)
+            read.verified_plan(receipt)
         return state.pipeline_run_id, plan
 
     def _validate_terminal(
