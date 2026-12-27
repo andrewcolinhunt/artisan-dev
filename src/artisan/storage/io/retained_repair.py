@@ -24,7 +24,10 @@ from artisan.storage.core.committed_scan import (
     verify_snapshot_effect,
 )
 from artisan.storage.core.step_history import read_step_history
-from artisan.storage.core.table_schemas import FRAMEWORK_SCHEMAS
+from artisan.storage.core.table_schemas import (
+    FRAMEWORK_SCHEMAS,
+    require_registered_tables,
+)
 from artisan.storage.io.assignment_journal import AssignmentState
 from artisan.storage.io.curator_carrier_effects import verify_curator_carriers
 from artisan.storage.io.curator_control import CandidatePlan
@@ -77,6 +80,10 @@ def inspect_retained_store(
     can finish those decisions. Unclaimed worker seals are diagnostic evidence,
     including after cancellation, and never confer acceptance or worker closure.
     The caller must own the offline store inspection exclusively.
+
+    Raises:
+        ApplicationRegistrationError: If a plan names the table of an artifact type
+            that is not registered, because its rows cannot be verified.
     """
     if not staging_root.strip():
         message = "Store inspection requires an explicit staging root"
@@ -101,6 +108,9 @@ def inspect_retained_store(
             }
             with committer._read_snapshot(use_watermark=False) as snapshot:
                 plans = _plans(committer, snapshot, items)
+                require_registered_tables(
+                    table.table_path for plan in plans.values() for table in plan.tables
+                )
                 selected_seals.update(_curator_seals(committer, staging_root, plans))
                 _audit_tables(snapshot, items)
                 for plan in plans.values():

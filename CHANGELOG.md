@@ -20,6 +20,9 @@ User-facing changes are recorded here using
   supervised isolated local child workers (`_isolated_callback_worker`) and
   remote Modal `CallbackWorker` deployments, with depth-1 callback nesting
   enforced.
+- Filter on scores from another run by passing their output as the optional
+  `metrics` input of `Filter`. See
+  [which metrics are used](docs/how-to-guides/writing-curator-operations.md#choose-which-metrics-are-used).
 - Choose where runners store prepared software with `ARTISAN_CACHE_ROOT`. See
   [where prepared software is stored](docs/how-to-guides/execute-environments.md#know-where-prepared-software-is-stored).
 - `prepare` removes prepared environments that nothing has used for 14 days. Run
@@ -59,6 +62,26 @@ User-facing changes are recorded here using
 
 ### Changed
 
+- **A step with empty inputs no longer stops the rest of the run.** Only steps
+  that need its outputs are skipped; other branches run. `ZIP` pairing with one
+  empty input now skips the step instead of failing it. `StepResult.output(role)`
+  works on a skipped result and refers to no artifacts. Each entry in the `steps`
+  list from `finalize()` has a `skip_reason`. The `pipeline_stopped` reason is
+  gone. See [empty inputs](docs/concepts/error-handling.md#empty-inputs-skip-a-step).
+- **`ZIP` fails instead of pairing the wrong items.** A step or `DeclareLineage`
+  that pairs by position now fails when recorded ancestry shows that two items of
+  different pairs belong together, for example after `Filter` or `Merge` reordered
+  one input. The error names the items and says how to pair them. An intended order
+  that it refuses, such as a negative control, can be passed as registered artifact
+  IDs. See
+  [misplaced pairs](docs/how-to-guides/building-a-pipeline.md#fix-misplaced-pairs).
+- **`DeclareLineage` records its pairs in every run.** Before, a rerun in the same
+  store dropped the pairs that an earlier run had declared. `LINEAGE` then lost
+  those pairs, and `ZIP` could join the wrong items.
+- `get_associated`, `load_edges_df`, the direct ancestor and descendant queries, and
+  the artifact graph show a relation once when several executions recorded it.
+- `LINEAGE` and `NAME` pairing fail when nonempty inputs have no matches. Before,
+  the step was skipped and the run could still report success.
 - Rename `execute_as_tool` to `run_function_as_command` in operation classes.
   Upgrade Artisan in both the worker and the command environment.
 - The Modal runner now ships with Artisan. Install `dexterity-artisan[modal]`
@@ -70,6 +93,25 @@ User-facing changes are recorded here using
   no longer reinstalls dependencies. Call `prepare` again after upgrading, also for
   Apptainer images. Existing results stay reusable, because software identities are
   unchanged. A provider that builds paths from `target.prefix` must call `native_executable` instead.
+- Runner providers can list variables that say where a unit runs, such as a job ID, in
+  `public_runtime_env` on a dispatch or in `launch_inert_calls`. Their values stay
+  readable in errors, logs, and command records, and replay does not ask for them. Every
+  other `runtime_env` value is still redacted. A name that looks like a credential raises
+  unless its value is a flag or a number. An implementation of
+  `PreparedAssignmentSoftware.create_adapter` must accept `public_runtime_env`.
+- Failure reports now include every failed step and its reason, also when a step
+  failed before its units ran or a worker crashed. `inspect_failures`,
+  `artisan failures` and `diagnose_run` have a `scope` column (`execution`, `unit`
+  or `step`) and a `units` column. `unit` and `step` rows have no
+  `execution_run_id`, so filter on `scope` before using it. `inspect_pipeline` has
+  a short `error` column. See
+  [failures](docs/how-to-guides/inspecting-provenance.md#diagnose-failures-and-timing).
+- **Breaking: `Filter` fails instead of guessing.** The step fails when no metric
+  has a criterion's field or belongs to an artifact being filtered, when a named
+  step does not exist, when one artifact has different values for a field, and when
+  an artifact ID does not tell which metrics belong together. These cases used to
+  select nothing or one of the values. See
+  [missing and conflicting values](docs/how-to-guides/writing-curator-operations.md#missing-and-conflicting-values).
 - When several current steps share a name, pipeline wiring, named artifact
   inspection, failure logs and metric requests select the highest step number
   in the run. A pending or failed attempt at that position still takes
@@ -102,9 +144,11 @@ User-facing changes are recorded here using
   persistence. Output occurrences preserve order, repetition, and exact producer
   attribution even when content deduplicates. See
   [composition](docs/concepts/composites-and-composition.md).
-- **Breaking: Artisan store format v1.** Stores use
-  `{"format":"artisan.store","version":1}`. Acceptance and recovery require the
-  recorded owner and complete verified result. Incompatible or unlabeled store
+- **Breaking: Artisan store format v2.** Stores use
+  `{"format":"artisan.store","version":2}`. Acceptance and recovery require the
+  recorded owner and complete verified result. Version 2 tables keep their complete
+  transaction log. Stores from earlier development versions, which could stop
+  opening 30 days after a curator step, are rejected. Incompatible or unlabeled store
   roots reject with `IncompatibleStoreError` without mutation; use fresh Delta
   and staging roots instead of editing `_artisan/store.json`. Publication exports
   are portable read-only inspection bundles without writer or replay authority.
@@ -161,9 +205,37 @@ User-facing changes are recorded here using
   keys; all files for one table effect still enter Delta in one transaction.
   The orchestrator needs local scratch space.
   PyArrow 26 and delta-rs 1.4 are the minimum supported versions for this path.
+- An existing store accepts new artifact types: the next pipeline or step creates
+  their tables. A process that has not loaded a type can still list runs, trace
+  lineage, read other types and add results; only that type's artifacts, `resume`
+  of a run that wrote them, and `repair` ask for its module. See
+  [creating artifact types](docs/how-to-guides/creating-artifact-types.md#load-the-type-in-every-process).
 
 ### Fixed
 
+- An environment variable such as `TOKENIZERS_PARALLELISM=false` or `MAX_TOKENS=8` no
+  longer makes creator steps fail or removes text from logs. A variable is treated as a
+  credential when its name looks like one and its value has at least eight characters and
+  is not a number or a flag word. Parameters named `tokenizer` or `secretion_signal`
+  are accepted.
+- When a step is refused because a setting contains a credential, the error names the
+  setting and any matching environment variable without showing the value. A credential
+  in a configured call is refused in the same way, whether it is a fixed setting or a
+  default, example or allowed value of a parameter. See
+  [supplying credentials](docs/how-to-guides/debugging-executions.md#supply-credentials-safely).
+- A run stopped while committing results can be repaired, abandoned, and resumed
+  after another run has produced the same artifacts. Before a repair, curators and
+  inspection helpers in the other run no longer fail on those artifacts.
+- `Filter` selects only on metrics from its own run. A store that held the same
+  artifacts from several runs could select on another run's scores without an error.
+  Step names and numbers now refer to steps of the current run, also when a
+  score was reused from cache.
+- `Filter` matches metrics through the steps that led to them. When two steps made
+  equal artifacts from different parents, a metric could count for the wrong parent.
+- `Filter` diagnostics tell in `uses_ancestor_metrics` whether a criterion used the
+  metrics of the artifacts' ancestors.
+- `Filter` reads each metric separately. A decimal after many whole numbers is no
+  longer cut, and NaN counts as a missing value.
 - Runner providers that use `launch_inert_calls` can read the log, tool output, and
   command records of a failed creator unit from its handle's
   `delivery_diagnostics()`. Use `matching_failure_diagnostics` to pass them on in a

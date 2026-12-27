@@ -318,20 +318,29 @@ class ProvenanceResponse(Response):
 
 
 class FailureIdentity(Projection):
-    """Failure reference without potentially large diagnostics."""
+    """Failure reference without potentially large diagnostics.
+
+    ``execution_run_id`` is set only for ``execution`` scope and ``units`` only
+    for ``unit`` scope.
+    """
 
     step: int
     operation: str
-    execution_run_id: str
+    scope: Literal["execution", "unit", "step"]
+    execution_run_id: str | None
     timestamp_start: datetime | None
     code: str | None
     recovery_hint: str | None
     field: str | None
+    units: str | None
     log: str | None
 
 
 class FailureRow(FailureIdentity):
-    """Failure identity plus its complete selected diagnostics."""
+    """Failure identity plus its diagnostics.
+
+    A long ``error`` of a unit or step row is cut short and says so at its end.
+    """
 
     suggestions: list[str] | None
     error: str | None
@@ -426,7 +435,7 @@ class DiagnosisSummary(DiagnosisHeader):
 
 
 class DiagnosisFailures(DiagnosisHeader, Page[FailureRow | FailureIdentity]):
-    """One page of selected failed executions."""
+    """One page of selected execution, unit and step failures."""
 
     view: Literal["failures"] = "failures"
     detail: Literal["full", "identity"]

@@ -13,6 +13,7 @@ from artisan.errors import ArtisanError, IncompatibleStoreError
 from artisan.storage.io.retained_read import RetainedControlProof
 from artisan.visualization import inspect
 from artisan.visualization.inspect import (
+    _NO_EXECUTION_ACTION,
     DiagnosisUpstreamScope,
     RunDiagnosis,
     _diagnosis,
@@ -68,8 +69,18 @@ def test_steps_without_executions_preserve_status(tmp_path: Path, status: str) -
     )
     diag = diagnose_run(str(tmp_path), "run-1")
     assert diag.last_status == status
-    assert diag.failed_steps == []
-    assert diag.suggested_actions == []
+    if status == "failed":
+        (row,) = diag.failed_steps
+        assert (row["scope"], row["units"], row["error"]) == (
+            "unit",
+            "0",
+            "fixture failure",
+        )
+        assert row["execution_run_id"] is None
+        assert diag.suggested_actions == [_NO_EXECUTION_ACTION]
+    else:
+        assert diag.failed_steps == []
+        assert diag.suggested_actions == []
     assert diag.upstream_scope.model_dump() == {
         "seed_limit": 10,
         "seed_count": 0,
@@ -141,6 +152,16 @@ def test_suggested_actions_deduplicate_unknown_hints() -> None:
     assert result.suggested_actions == [
         "Check the operation's inputs and parameters against its schema.",
         "Read the failure log for the full error and traceback.",
+    ]
+
+
+def test_suggested_actions_do_not_send_unit_failures_to_a_missing_log() -> None:
+    execution = {"execution_run_id": "failed", "recovery_hint": None}
+    unit = {"execution_run_id": None, "recovery_hint": None}
+    result = _diagnosis("run", [execution, unit], [], [], DiagnosisUpstreamScope())
+    assert result.suggested_actions == [
+        "Read the failure log for the full error and traceback.",
+        _NO_EXECUTION_ACTION,
     ]
 
 

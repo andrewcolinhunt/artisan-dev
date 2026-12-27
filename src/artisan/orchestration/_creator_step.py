@@ -93,6 +93,7 @@ from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
 from artisan.storage.io.step_result_plan import StepUnitFailure
 from artisan.utils._command_supervisor import CLEANUP_SECONDS
 from artisan.utils.command_supervisor import CommandOwnershipError
+from artisan.utils.configuration_secrets import sensitive_environment
 from artisan.utils.external_tools import redact_values
 from artisan.utils.path import uri_join
 
@@ -115,9 +116,7 @@ class CreatorStep:
             self.check_cancelled()
             source = self.source
             if isinstance(source, CapturedStepRequest):
-                skipped = run.wait_to_start(self, source.inputs)
-                if skipped is not None:
-                    return skipped
+                run.wait_to_start(self, source.inputs)
                 roles = resolve_creator_inputs(
                     source.inputs,
                     record=self.record,
@@ -127,7 +126,7 @@ class CreatorStep:
                     input_specs=source.definition.inputs,
                 )
                 if roles and not any(roles.values()):
-                    return run.stop_for_empty_inputs(self)
+                    return run.skip_empty_inputs(self)
                 run.check_cancellation(self)
                 assert plan is not None
                 prepared = prepare_step_inputs(
@@ -273,7 +272,11 @@ class CreatorStep:
             msg = "Diagnostic execution requires its exact fresh replay owner"
             raise ValueError(msg)
         self.recorder._learn_json(self.storage)
-        self.recorder.add_sensitive_data(dict(dispatch.runtime_env))
+        self._sensitive_runtime_env = sensitive_environment(
+            dispatch.runtime_env, dispatch.public_runtime_env
+        )
+        self._sensitive_runtime_values = tuple(self._sensitive_runtime_env.values())
+        self.recorder.add_sensitive_data(self._sensitive_runtime_values)
         self.lock = threading.RLock()
         self._stop = threading.Event()
         self._admissions: list[AdmissionReference] = []
@@ -561,7 +564,7 @@ class CreatorStep:
             dict.fromkeys(
                 (
                     *self.recorder.sensitive_values,
-                    *self.dispatch.runtime_env.values(),
+                    *self._sensitive_runtime_values,
                 )
             )
         )
@@ -836,7 +839,7 @@ class CreatorStep:
             if delivery is not None and admission_ref is not None:
                 record_replay_configuration(
                     delivery,
-                    self.dispatch.runtime_env,
+                    self._sensitive_runtime_env,
                     admission=admission_ref,
                     delta_root=committer.delta_root,
                     fs=committer.fs,
@@ -893,7 +896,7 @@ class CreatorStep:
             if admission_ref is not None:
                 record_replay_configuration(
                     receipt,
-                    self.dispatch.runtime_env,
+                    self._sensitive_runtime_env,
                     admission=admission_ref,
                     delta_root=committer.delta_root,
                     fs=committer.fs,
@@ -1222,8 +1225,7 @@ class CreatorStep:
             phase = f" [{error.phase}]" if error.phase is not None else ""
             message = f"Call {call}{phase}: {message}"
         return redact_values(
-            self.recorder.sanitize(message),
-            tuple(self.dispatch.runtime_env.values()),
+            self.recorder.sanitize(message), self._sensitive_runtime_values
         )
 
 

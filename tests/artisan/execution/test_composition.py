@@ -843,7 +843,16 @@ def test_child_pairing_preserves_scientific_values_and_exact_root_sources(
 def test_unequal_child_pairing_fails_before_scientific_phases(tmp_path: Path) -> None:
     _Summary.observed.clear()
     with pytest.raises(ValueError, match="equal lengths"):
-        _run(_Pairing, {"final": [_structure(0)], "history": []}, tmp_path)
+        _run(
+            _Pairing,
+            {
+                "final": [_structure(0), _structure(1)],
+                "history": [
+                    MetricArtifact.draft({"score": 3}, "score.json").finalize()
+                ],
+            },
+            tmp_path,
+        )
     assert _Summary.observed == []
 
 

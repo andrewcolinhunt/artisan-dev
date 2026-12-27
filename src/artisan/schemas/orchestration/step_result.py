@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any
 
 from pydantic import BaseModel, Field, PrivateAttr, field_serializer, model_validator
@@ -57,6 +59,7 @@ class StepResult(BaseModel):
     )
 
     _source: StepSource | None = PrivateAttr(default=None)
+    _skipped_outputs: dict[str, str | None] = PrivateAttr(default_factory=dict)
 
     def _repr_mimebundle_(self, **kwargs: object) -> dict[str, str]:
         """Show a compact notebook value without loading artifacts or diagnostics."""
@@ -70,13 +73,24 @@ class StepResult(BaseModel):
             fields.append("reused from cache")
         return {"text/plain": f"StepResult({', '.join(fields)})"}
 
-    def _bind_source(self, source: StepSource) -> StepResult:
-        """Attach live source context to a copy, leaving durable facts unchanged."""
+    def _bind_source(
+        self,
+        source: StepSource,
+        *,
+        declared_outputs: Mapping[str, str | None] = MappingProxyType({}),
+    ) -> StepResult:
+        """Attach live source context to a copy, leaving durable facts unchanged.
+
+        A skipped step keeps its declared roles so later steps can still be wired
+        to it. They resolve to no artifacts.
+        """
         if self.step_run_id != source.step_run_id:
             msg = "Result does not match the selected source attempt"
             raise ValueError(msg)
         bound = self.model_copy(deep=True)
         bound._source = source
+        if self.status == StepStatus.SKIPPED:
+            bound._skipped_outputs = dict(declared_outputs)
         return bound
 
     @field_serializer("output_roles", when_used="json")
@@ -86,6 +100,10 @@ class StepResult(BaseModel):
 
     def output(self, role: str) -> OutputReference:
         """Reference this exact attempt's output role without accessing the store.
+
+        A skipped step's declared roles stay available and hold no artifacts, so
+        a script can go on wiring later steps. Steps that receive only empty
+        inputs are skipped in turn.
 
         Args:
             role: Output role name to reference.
@@ -97,8 +115,9 @@ class StepResult(BaseModel):
             ValueError: If the role is unavailable or the result was not loaded
                 from its authoritative store.
         """
-        if role not in self.output_roles:
-            available = ", ".join(sorted(self.output_roles)) or "(none)"
+        roles = self.output_roles | self._skipped_outputs.keys()
+        if role not in roles:
+            available = ", ".join(sorted(roles)) or "(none)"
             msg = f"Output role '{role}' not available. Available roles: {available}"
             raise ValueError(msg)
 
@@ -112,7 +131,9 @@ class StepResult(BaseModel):
         return OutputReference(
             source=self._source,
             role=role,
-            artifact_type=self.output_types.get(role) or ArtifactTypes.ANY,
+            artifact_type=self.output_types.get(role)
+            or self._skipped_outputs.get(role)
+            or ArtifactTypes.ANY,
         )
 
     @property

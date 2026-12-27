@@ -14,7 +14,7 @@ import time
 import uuid
 from bisect import bisect_left
 from collections import OrderedDict
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from functools import cached_property
@@ -53,6 +53,11 @@ _ARROW_SCHEMA_CACHE: OrderedDict[_SchemaKey, pa.Schema] = OrderedDict()
 _DELTA_METADATA_CACHE: OrderedDict[_MetadataKey, _DeltaMetadata] = OrderedDict()
 _DELTA_LATEST_VERSION: OrderedDict[tuple[str, _SchemaKey], int] = OrderedDict()
 _DELTA_COMMIT_NAME_RE = re.compile(r"^[0-9]{20}\.json$")
+
+# Accepted evidence names exact table versions. By default, Delta Lake writes a
+# checkpoint every 100 commits, and the first commit after a checkpoint turns 30
+# days old deletes the log before it, so earlier versions no longer open.
+TABLE_CONFIGURATION = {"delta.enableExpiredLogCleanup": "false"}
 
 
 @dataclass(frozen=True)
@@ -378,6 +383,32 @@ def read_append_only_paths(
     return added
 
 
+def table_exists(path: str, *, fs: AbstractFileSystem) -> bool:
+    """Return whether the first commit of a table exists.
+
+    Delta Lake makes the log folder before that commit, so a process killed while
+    it creates a table leaves a folder that holds no table. The commit's file stays
+    for as long as the table does, because expired log cleanup is off.
+    """
+    return bool(fs.exists(uri_join(path, "_delta_log", f"{0:020d}.json")))
+
+
+def create_table(
+    path: str,
+    schema: Mapping[str, Any],
+    *,
+    fs: AbstractFileSystem,
+    storage_options: dict[str, str] | None = None,
+) -> None:
+    """Create one empty table that keeps its complete log, unless a table exists."""
+    if not table_exists(path, fs=fs):
+        pl.DataFrame(schema=schema).write_delta(
+            path,
+            storage_options=storage_options,
+            delta_write_options={"configuration": TABLE_CONFIGURATION},
+        )
+
+
 def _delta_type(dtype: pa.DataType) -> pa.DataType:
     if pa.types.is_large_string(dtype) or pa.types.is_string_view(dtype):
         return pa.string()
@@ -597,7 +628,10 @@ class DeltaSnapshot:
             and set(protocol.reader_features or ()) == {"timestampNtz"}
             and set(protocol.writer_features or ()) == {"timestampNtz"}
         )
-        if not (ordinary or timestamp_ntz) or metadata.configuration:
+        if (
+            not (ordinary or timestamp_ntz)
+            or metadata.configuration != TABLE_CONFIGURATION
+        ):
             msg = "Unsupported Delta protocol, features, or table configuration"
             raise StoreIntegrityError(msg)
 
@@ -829,6 +863,25 @@ def _statistics_value(value: date | datetime) -> str:
     return value.isoformat()
 
 
+class AbsentTableSnapshot(DeltaSnapshot):
+    """The rows of a table that has not been created: none, at no version."""
+
+    def __init__(
+        self, path: str, schema: dict[str, Any], *, fs: AbstractFileSystem
+    ) -> None:
+        self.path = path
+        self.schema = dict(schema)
+        self.fs = fs
+        self._storage_options = {}
+        self._key_index = None
+        self._local_anchors = None
+        self.version = -1
+        self.table_id = ""
+        self.arrow_schema = _arrow_schema(self.schema)
+        self.partitions = []
+        self.files = ()
+
+
 def append_table_files(
     snapshot: DeltaSnapshot,
     frames: Iterable[pl.DataFrame],
@@ -932,6 +985,34 @@ def append_table_files(
                 commit_properties=CommitProperties(max_commit_retries=0),
             )
     return sum(json.loads(action.stats)["numRecords"] for action in actions)
+
+
+def delete_owned_rows(
+    snapshot: DeltaSnapshot,
+    owner: str,
+    *,
+    natural_key: tuple[str, ...],
+    keys: Collection[tuple[Any, ...]],
+) -> None:
+    """Delete exactly one owner's rows for the given keys in one transaction.
+
+    This uses a merge because deltalake 1.4 row predicates fail on long key lists
+    and on files that an earlier rewrite produced.
+    """
+    selected = pl.DataFrame(
+        list(keys),
+        schema={name: snapshot.schema[name] for name in natural_key},
+        orient="row",
+    )
+    escaped = owner.replace("'", "''")
+    matches = [f"target.logical_commit_id = '{escaped}'"]
+    matches.extend(f"target.{name} = source.{name}" for name in natural_key)
+    DeltaTable(snapshot.path, storage_options=snapshot._storage_options).merge(
+        selected.to_arrow().cast(_arrow_schema(dict(selected.schema))),
+        predicate=" AND ".join(matches),
+        source_alias="source",
+        target_alias="target",
+    ).when_matched_delete().execute()
 
 
 def _publish_file(

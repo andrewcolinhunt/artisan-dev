@@ -61,7 +61,8 @@ def register(mcp: FastMCP) -> None:
         instructions = (
             "Explain the selected run's failures and recommend a justified next action. "
             "Request the named diagnosis views for details and artisan_get_step_logs "
-            "for bounded failure-log excerpts. Empty failure rows or failed status do "
+            "for bounded failure-log excerpts. Unit and step failures have no execution "
+            "or log; their rows hold the reason. Empty failure rows or failed status do "
             "not prove workload termination or safe retry. Preserve redaction markers."
         )
 

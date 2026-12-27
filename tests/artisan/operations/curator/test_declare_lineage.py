@@ -6,8 +6,7 @@ Tests cover:
 2. Source-existence checks via artifact_index lookup.
 3. Self-loop rejection.
 4. LINEAGE-as-pairing rejection.
-5. Idempotence via (source, target, role, role, group_id) dedup.
-6. Passthrough semantics — children IDs preserved unchanged.
+5. Passthrough semantics — children IDs preserved unchanged.
 """
 
 from __future__ import annotations
@@ -41,27 +40,11 @@ def _make_store(
     *,
     types: dict[str, str] | None = None,
     original_names: dict[str, str] | None = None,
-    existing_edges: pl.DataFrame | None = None,
-    step_range: tuple[int, int] | None = None,
 ) -> Mock:
     """Build a Mock ArtifactStore with the provided fixtures."""
     store = Mock()
     store.provenance.load_type_map.return_value = types or {}
     store.load_original_names.return_value = original_names or {}
-    store.provenance.get_step_range.return_value = step_range or (0, 0)
-    store.provenance.load_edges_df.return_value = (
-        existing_edges
-        if existing_edges is not None
-        else pl.DataFrame(
-            schema={
-                "source_artifact_id": pl.String,
-                "target_artifact_id": pl.String,
-                "source_role": pl.String,
-                "target_role": pl.String,
-                "group_id": pl.String,
-            }
-        )
-    )
     return store
 
 
@@ -188,6 +171,34 @@ class TestDeclareLineageNAME:
                 step_number=0,
                 artifact_store=store,
             )
+
+    def test_should_raise_when_no_name_matches(self):
+        """Names that never match raise instead of declaring nothing."""
+        names = {_id("a"): "a.json", _id("x"): "x.json"}
+        op = _make_op(GroupByStrategy.NAME)
+        with pytest.raises(ValueError, match="NAME found no pairs"):
+            op.execute_curator(
+                inputs={"parents": _df([_id("a")]), "children": _df([_id("x")])},
+                step_number=0,
+                artifact_store=_make_store(
+                    types=dict.fromkeys(names, "csv"), original_names=names
+                ),
+            )
+
+
+@pytest.mark.parametrize(
+    "pairing",
+    [GroupByStrategy.ZIP, GroupByStrategy.NAME, GroupByStrategy.CROSS_PRODUCT],
+)
+def test_empty_parents_declare_nothing_and_keep_the_children(pairing):
+    children = [_id("x"), _id("y")]
+    result = _make_op(pairing).execute_curator(
+        inputs={"parents": _df([]), "children": _df(children)},
+        step_number=0,
+        artifact_store=_make_store(types=dict.fromkeys(children, "csv")),
+    )
+    assert result.lineage_edges is None
+    assert result.passthrough["children"] == children
 
 
 class TestDeclareLineageCrossProduct:
@@ -348,126 +359,6 @@ class TestDeclareLineagePassthrough:
         assert result.success
         assert result.passthrough["children"] == []
         assert result.lineage_edges is None
-
-
-class TestDeclareLineageIdempotence:
-    """Dedup against existing edges in artifact_edges."""
-
-    def test_rerun_emits_empty_edge_list(self):
-        """A re-run where all candidate edges already exist returns lineage_edges=None."""
-        parents = [_id("a"), _id("b"), _id("c")]
-        children = [_id("x"), _id("y"), _id("z")]
-
-        existing = pl.DataFrame(
-            {
-                "source_artifact_id": parents,
-                "target_artifact_id": children,
-                "source_role": ["parents"] * 3,
-                "target_role": ["children"] * 3,
-                "group_id": [None, None, None],
-            },
-            schema={
-                "source_artifact_id": pl.String,
-                "target_artifact_id": pl.String,
-                "source_role": pl.String,
-                "target_role": pl.String,
-                "group_id": pl.String,
-            },
-        )
-        store = _make_store(
-            types=dict.fromkeys(parents, "csv") | dict.fromkeys(children, "csv"),
-            existing_edges=existing,
-            step_range=(0, 5),
-        )
-
-        op = _make_op(GroupByStrategy.ZIP)
-        result = op.execute_curator(
-            inputs={"parents": _df(parents), "children": _df(children)},
-            step_number=0,
-            artifact_store=store,
-        )
-
-        assert result.success
-        assert result.lineage_edges is None
-        assert result.passthrough["children"] == children
-
-    def test_partial_overlap_emits_only_new_edges(self):
-        """When only some candidate edges exist, the rest are emitted."""
-        parents = [_id("a"), _id("b"), _id("c")]
-        children = [_id("x"), _id("y"), _id("z")]
-
-        existing = pl.DataFrame(
-            {
-                "source_artifact_id": [parents[0]],
-                "target_artifact_id": [children[0]],
-                "source_role": ["parents"],
-                "target_role": ["children"],
-                "group_id": [None],
-            },
-            schema={
-                "source_artifact_id": pl.String,
-                "target_artifact_id": pl.String,
-                "source_role": pl.String,
-                "target_role": pl.String,
-                "group_id": pl.String,
-            },
-        )
-        store = _make_store(
-            types=dict.fromkeys(parents, "csv") | dict.fromkeys(children, "csv"),
-            existing_edges=existing,
-            step_range=(0, 5),
-        )
-
-        op = _make_op(GroupByStrategy.ZIP)
-        result = op.execute_curator(
-            inputs={"parents": _df(parents), "children": _df(children)},
-            step_number=0,
-            artifact_store=store,
-        )
-
-        assert result.lineage_edges is not None
-        assert len(result.lineage_edges) == 2
-        pairs = {
-            (e.source_artifact_id, e.target_artifact_id) for e in result.lineage_edges
-        }
-        assert pairs == {(parents[1], children[1]), (parents[2], children[2])}
-
-    def test_different_role_edges_are_not_deduped(self):
-        """Existing edges with different roles or non-null group_id are ignored by dedup."""
-        parents = [_id("a")]
-        children = [_id("x")]
-
-        existing = pl.DataFrame(
-            {
-                "source_artifact_id": parents,
-                "target_artifact_id": children,
-                "source_role": ["inputs"],
-                "target_role": ["children"],
-                "group_id": [None],
-            },
-            schema={
-                "source_artifact_id": pl.String,
-                "target_artifact_id": pl.String,
-                "source_role": pl.String,
-                "target_role": pl.String,
-                "group_id": pl.String,
-            },
-        )
-        store = _make_store(
-            types={parents[0]: "csv", children[0]: "csv"},
-            existing_edges=existing,
-            step_range=(0, 5),
-        )
-
-        op = _make_op(GroupByStrategy.ZIP)
-        result = op.execute_curator(
-            inputs={"parents": _df(parents), "children": _df(children)},
-            step_number=0,
-            artifact_store=store,
-        )
-
-        assert result.lineage_edges is not None
-        assert len(result.lineage_edges) == 1
 
 
 class TestDeclareLineageShape:

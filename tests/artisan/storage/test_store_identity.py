@@ -5,7 +5,6 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
-import polars as pl
 import pytest
 from deltalake import DeltaTable
 from fsspec import AbstractFileSystem
@@ -14,7 +13,6 @@ from fsspec.implementations.local import LocalFileSystem
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
-from artisan.storage.core.table_schemas import get_physical_schema_for_path
 from artisan.storage.io.retained_commit import RetainedCommitter, _identity_root
 from artisan.storage.io.retained_store import create_retained_store, open_retained_store
 
@@ -98,9 +96,7 @@ def test_replaced_steps_table_changes_store_identity(tmp_path: Path) -> None:
     identity = committer.store_identity
     steps = tmp_path / "delta" / TablePath.STEPS.value
     shutil.rmtree(steps)
-    pl.DataFrame(
-        schema=get_physical_schema_for_path(TablePath.STEPS.value)
-    ).write_delta(str(steps))
+    committer.create_table(TablePath.STEPS.value)
     reopened = open_retained_store(
         committer.delta_root, committer.files_root, fs=committer.fs
     )

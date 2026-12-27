@@ -94,6 +94,7 @@ class CalleeInvocationRequest(_WireModel):
     config_references: tuple[ConfigReferenceWireItem, ...] = ()
     step_number: int | None = None
     runtime_env: dict[str, str] = Field(default_factory=dict)
+    public_runtime_env: tuple[str, ...] = ()
     preserve_working: bool = False
 
 

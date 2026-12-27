@@ -24,7 +24,11 @@ from artisan.storage.core.table_schemas import (
 )
 from artisan.storage.io.bounded_evidence import DiskTable
 from artisan.storage.io.bounded_io import write_parquet_rows
-from artisan.storage.io.delta_files import DeltaSnapshot, append_table_files
+from artisan.storage.io.delta_files import (
+    DeltaSnapshot,
+    append_table_files,
+    table_exists,
+)
 from artisan.storage.io.input_registration_plan import (
     REGISTRATION_TABLES,
     InputRegistrationPlan,
@@ -54,7 +58,7 @@ from artisan.storage.io.published_effects import (
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_plan import retained_table_paths
 from artisan.storage.io.retained_read import RetainedReadSnapshot
-from artisan.storage.io.table_effect import apply_table_effect, missing_effect_keys
+from artisan.storage.io.table_effect import apply_table_effect, compare_effect_rows
 from artisan.utils.hashing import canonical_json_bytes, compute_stream_digest
 from artisan.utils.path import uri_join
 
@@ -424,22 +428,9 @@ def _preflight(
     tables: Mapping[str, DiskTable],
     controls: pl.DataFrame,
 ) -> None:
-    complete = set(controls.filter(pl.col("state") == "complete")["logical_commit_id"])
     for table in plan.tables:
         snapshot = committer._snapshot(table.table_path)
-        wanted = set(table.row_keys)
-        for frame in snapshot.iter_frames([*table.natural_key, "logical_commit_id"]):
-            for row in frame.iter_rows(named=True):
-                key = tuple(row[name] for name in table.natural_key)
-                owner = row["logical_commit_id"]
-                if (
-                    key in wanted
-                    and owner != plan.logical_commit_id
-                    and owner not in complete
-                ):
-                    msg = "Raw registration overlaps an incomplete foreign owner"
-                    raise StoreIntegrityError(msg)
-        missing_effect_keys(plan, table, tables[table.table_path], controls, snapshot)
+        compare_effect_rows(plan, table, tables[table.table_path], controls, snapshot)
 
 
 def _verify_effects(
@@ -453,7 +444,7 @@ def _verify_effects(
     paths = set(retained_table_paths()) | {table.value for table in FRAMEWORK_SCHEMAS}
     paths.discard(TablePath.LOGICAL_COMMITS.value)
     for path in sorted(paths):
-        exists = committer.fs.exists(uri_join(committer.delta_root, path, "_delta_log"))
+        exists = table_exists(uri_join(committer.delta_root, path), fs=committer.fs)
         if not exists and plan.table(path) is not None:
             msg = "Registration is missing a declared table effect"
             raise StoreIntegrityError(msg)

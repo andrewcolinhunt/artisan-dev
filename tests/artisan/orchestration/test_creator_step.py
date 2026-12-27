@@ -19,6 +19,12 @@ from fixtures.composition_operations import (
     coordinate,
     structure,
 )
+from fixtures.public_environment import (
+    MESSAGE,
+    PUBLIC_RUNTIME_ENV,
+    REDACTED_MESSAGE,
+    RUNTIME_ENV,
+)
 from fixtures.retained_execution import NativeHandle, NativeRunner, NativeSoftware
 
 from artisan.composites.base.compiled import CompiledPlan
@@ -93,6 +99,8 @@ def _execution(
     runner: NativeRunner | None = None,
     batch: BatchStrategy | None = None,
     preserve_staging: bool = False,
+    runtime_env: Mapping[str, str] | None = None,
+    public_runtime_env: tuple[str, ...] = (),
 ) -> CreatorStep:
     storage = StorageConfig()
     committer = (
@@ -136,6 +144,8 @@ def _execution(
             Path(committer.files_root),
             root / "staging",
             root / "workers",
+            runtime_env=runtime_env or {},
+            public_runtime_env=public_runtime_env,
             preserve_staging=preserve_staging,
         ),
         storage=storage,
@@ -1374,6 +1384,26 @@ def _registered(plan: CompiledPlan) -> dict[tuple[str, str], Definition]:
     return definitions
 
 
+def test_replay_does_not_ask_for_public_variables(tmp_path: Path) -> None:
+    first = _execution(
+        tmp_path,
+        PredictMeasure,
+        {"structure": [structure(0)]},
+        runtime_env=RUNTIME_ENV,
+        public_runtime_env=PUBLIC_RUNTIME_ENV,
+    )
+    with ThreadPoolExecutor() as pool:
+        RunSteps().submit(first, pool).result()
+    replacements = {"API_KEY": RUNTIME_ENV["API_KEY"]}
+    replay = prepare_retained_replay(
+        first.tracker.committer,
+        first.handles[0].result().delivery.delivery_id,
+        registered_definitions=_registered(first.source.compile()),
+        runtime_replacements=replacements,
+    )
+    assert replay.runtime_env == replacements
+
+
 def test_diagnostic_replay_dispatches_frozen_inputs_without_cache_reuse(
     tmp_path: Path,
 ) -> None:
@@ -1474,6 +1504,25 @@ def test_software_resolution_failure_precedes_available_cache_hit(
     assert not next_execution.handles
 
 
+def test_controller_error_keeps_public_variables_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise ValueError(MESSAGE)
+
+    monkeypatch.setattr(NativeRunner, "resolve", fail)
+    execution = _execution(
+        tmp_path,
+        PredictMeasure,
+        {"structure": [structure(0)]},
+        runtime_env=RUNTIME_ENV,
+        public_runtime_env=PUBLIC_RUNTIME_ENV,
+    )
+    with ThreadPoolExecutor() as pool:
+        result = RunSteps().submit(execution, pool).result()
+    assert result.error == REDACTED_MESSAGE
+
+
 class _AdmittedFailureSoftware(NativeSoftware):
     def verify(self, plan: CompiledPlan) -> None:
         plan.instantiate()
@@ -1484,6 +1533,7 @@ class _AdmittedFailureSoftware(NativeSoftware):
         *,
         working_root: Path,
         runtime_env: Mapping[str, str],
+        public_runtime_env: tuple[str, ...] = (),
     ) -> ExecuteAdapter:
         from artisan.execution.compute.local import LocalExecuteRouter
 

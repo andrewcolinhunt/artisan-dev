@@ -623,7 +623,7 @@ def test_known_secret_alias_dominates_public_environment(monkeypatch, source):
     assert recorder.sanitize(value) == "<redacted>"
 
 
-def test_typed_and_credential_parameter_aliases_remain_sensitive():
+def test_typed_parameters_remain_sensitive_while_numbers_and_flags_stay_readable():
     from pydantic import BaseModel, Field, SecretStr
 
     from artisan.operations.examples.data_generator import DataGenerator
@@ -633,8 +633,8 @@ def test_typed_and_credential_parameter_aliases_remain_sensitive():
 
         class Params(BaseModel):
             value: SecretStr = Field(description="Typed sensitive value.")
-            token: int = Field(description="Numeric credential.")
-            auth: bool = Field(description="Boolean credential.")
+            token: int = Field(description="Ordinary number.")
+            auth: bool = Field(description="Ordinary flag.")
 
         params: Params
 
@@ -650,10 +650,10 @@ def test_typed_and_credential_parameter_aliases_remain_sensitive():
     )
     recorder = CommandRecorder(operation)
     recorder.prepare(environment, ["tool", *env.values()], ())
-    for key in ("ROOT", "NUMBER", "FLAG"):
-        assert recorder.sanitize(env[key]) == "<redacted>"
-    assert recorder.sanitize_data([839271, False]) == ["<redacted>", "<redacted>"]
-    assert recorder.sanitize(env["PUBLIC"]) == env["PUBLIC"]
+    assert recorder.sanitize(env["ROOT"]) == "<redacted>"
+    for key in ("NUMBER", "FLAG", "PUBLIC"):
+        assert recorder.sanitize(env[key]) == env[key]
+    assert recorder.sanitize_data([839271, False]) == [839271, False]
 
 
 def test_password_only_uri_is_safe_without_prior_environment_registration():
@@ -675,15 +675,15 @@ def test_credential_parameter_path_uses_its_supported_json_value():
         name = "recording_path_parameter"
 
         class Params(BaseModel):
-            tokenizer_path: Path = Field(
+            token_path: Path = Field(
                 description="Path matching the credential-name predicate."
             )
 
         params: Params
 
-    value = "/private/tokenizer"
+    value = "/private/token"
     operation = PathParameter(
-        params={"tokenizer_path": Path(value)},
+        params={"token_path": Path(value)},
     )
     recorder = CommandRecorder(operation)
     assert recorder.sanitize(value) == "<redacted>"

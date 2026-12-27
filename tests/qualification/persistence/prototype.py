@@ -31,7 +31,11 @@ from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.execution_config import ExecutionConfigArtifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.storage.io.bounded_evidence import DiskTable
-from artisan.storage.io.delta_files import DeltaSnapshot, append_table_files
+from artisan.storage.io.delta_files import (
+    DeltaSnapshot,
+    append_table_files,
+    create_table,
+)
 from artisan.storage.io.publication import publish_immutable_bytes
 from artisan.utils.hashing import canonical_json_bytes
 
@@ -85,11 +89,12 @@ class CandidateStore:
             "inputs": INPUT_SCHEMA,
         }
         for name, schema in schemas.items():
-            path = f"{root}/{name}"
-            if not fs.exists(f"{path}/_delta_log"):
-                pl.DataFrame(schema=schema).write_delta(
-                    path, storage_options=self.storage_options
-                )
+            create_table(
+                f"{root}/{name}",
+                schema,
+                fs=fs,
+                storage_options=self.storage_options,
+            )
             self._snapshot(name, schema)
 
     def _physical_schema(self, name: str) -> dict[str, object]:

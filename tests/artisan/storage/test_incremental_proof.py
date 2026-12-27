@@ -38,9 +38,11 @@ from artisan.storage.io.delta_files import (
     _ARROW_SCHEMA_MAX,
     _DELTA_METADATA_CACHE,
     _DELTA_METADATA_MAX,
+    TABLE_CONFIGURATION,
     DeltaSnapshot,
     _arrow_schema,
     append_table_files,
+    create_table,
 )
 from artisan.storage.io.retained_effects import retained_plan_directory
 from artisan.storage.io.retained_plan import retained_plan_digest
@@ -218,9 +220,7 @@ def test_logical_commits_watermark_rejects_terminal_row_update_and_recreation(
     import shutil
 
     shutil.rmtree(logical_path)
-    pl.DataFrame(schema=LOGICAL_COMMITS_SCHEMA).write_delta(
-        logical_path, storage_options=committer.storage_options
-    )
+    committer.create_table(TablePath.LOGICAL_COMMITS.value)
     rebuilt = committer._control_proof()
     assert cold_calls == 2
     assert rebuilt.controls.is_empty()
@@ -435,7 +435,10 @@ def test_delta_snapshot_cache_hit_laziness_and_symlink_escape(tmp_path: Path) ->
     schema = {"id": pl.String, "origin_step_number": pl.Int64}
     table_dir = tmp_path / "bounded"
     DeltaTable.create(
-        str(table_dir), _arrow_schema(schema), partition_by=["origin_step_number"]
+        str(table_dir),
+        _arrow_schema(schema),
+        partition_by=["origin_step_number"],
+        configuration=TABLE_CONFIGURATION,
     )
     fs = LocalFileSystem()
     s0 = DeltaSnapshot(str(table_dir), schema, fs=fs)
@@ -580,7 +583,7 @@ def test_delta_caches_remain_bounded_and_thread_safe(tmp_path: Path) -> None:
     schema = {"id": pl.String}
     fs = LocalFileSystem()
     table_dir = tmp_path / "concurrent"
-    DeltaTable.create(str(table_dir), _arrow_schema(schema))
+    create_table(str(table_dir), schema, fs=fs)
 
     def open_snap(_: int) -> tuple[int, str]:
         snap = DeltaSnapshot(str(table_dir), schema, fs=fs)

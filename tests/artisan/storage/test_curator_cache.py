@@ -42,6 +42,7 @@ from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 from artisan.storage.core.retained_reader import RetainedReader
+from artisan.storage.io.delta_files import create_table
 from artisan.storage.io.retained_commit import RetainedCommitter
 
 
@@ -163,7 +164,7 @@ def test_absent_table_reads_are_captured_and_later_appearance_misses(
     assert len(reads.proof.views) == 1
     assert reads.proof.views[0].present is False
     schema = view.physical(table).collect_schema()
-    pl.DataFrame(schema=schema).write_delta(path)
+    create_table(path, schema, fs=committer.fs)
     assert not curator_views_match(
         reads.proof, CuratorView(committer, capture_curator_view(committer))
     )

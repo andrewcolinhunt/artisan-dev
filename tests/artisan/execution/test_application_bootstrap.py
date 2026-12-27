@@ -64,7 +64,9 @@ class Software:
     def verify(self, plan):
         self.verify_worker()
         plan.instantiate()
-    def create_adapter(self, assignment, *, working_root, runtime_env):
+    def create_adapter(
+        self, assignment, *, working_root, runtime_env, public_runtime_env
+    ):
         return lambda operation, path: LocalExecuteRouter()
 """
 APPLICATION_SOURCE = """

@@ -26,6 +26,7 @@ class LocalSoftware:
     pixi: Path
     system_env: Path
     runtime_env: Mapping[str, str] = field(default_factory=dict, repr=False)
+    public_runtime_env: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         from artisan.execution.compute.prepared import freeze_runtime_injections
@@ -47,6 +48,7 @@ class LocalSoftware:
             pixi=self.pixi,
             system_env=self.system_env,
             runtime_keys=tuple(sorted(self.runtime_env)),
+            public_runtime_keys=self.public_runtime_env,
         )
         return {LOCAL_SOFTWARE_ENV: payload.model_dump_json()}
 
@@ -68,6 +70,7 @@ def local_software() -> LocalSoftware:
             payload.pixi,
             payload.system_env,
             {key: os.environ[key] for key in payload.runtime_keys},
+            payload.public_runtime_keys,
         )
     return LocalSoftware(
         default_cache_root(),
@@ -120,6 +123,7 @@ class _LocalSoftwarePayload(BaseModel):
     pixi: Path
     system_env: Path
     runtime_keys: tuple[str, ...] = ()
+    public_runtime_keys: tuple[str, ...] = ()
 
     @field_validator("cache_root", "pixi", "system_env")
     @classmethod

@@ -30,6 +30,7 @@ from artisan.storage.io.admission import publish_admission
 from artisan.storage.io.assignment_journal import AssignmentJournal
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_read import RetainedReadSnapshot
+from artisan.storage.io.retained_store import initialize_framework_tables
 from artisan.utils.hashing import canonical_json_bytes
 
 type Backend = tuple[AbstractFileSystem, StorageConfig, str]
@@ -60,6 +61,7 @@ def _prepare(
         storage_options=storage.delta_storage_options(),
     )
     committer.initialize()
+    initialize_framework_tables(committer)
     tracker = RetainedStepTracker(committer, "synthetic-pipeline")
     recipe = compile_definition(DataGenerator, params={"seed": 17}).recipe
     step_id = "a" * 32

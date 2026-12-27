@@ -97,12 +97,15 @@ class ObservedWorker:
     @property
     def sensitive_values(self) -> tuple[str, ...]:
         """Keep observed credential values out of command and worker diagnostics."""
-        from artisan.utils.configuration_secrets import credential_name, credential_url
+        from artisan.utils.configuration_secrets import (
+            credential_url,
+            guessed_credential,
+        )
 
         return tuple(
             value
             for name, value in self.environment.items()
-            if value and (credential_name(name) or credential_url(value))
+            if guessed_credential(name, value) or credential_url(value)
         )
 
 
@@ -279,8 +282,8 @@ class ObservedCommandEnvironment:
     witness: WitnessInvocation | None = None
     gpu: NativeGPUAllocation | None = None
     local_software: LocalSoftware | None = None
+    public_env: tuple[str, ...] = ()
     cancellation_scope: ClassVar[Literal["process_group"]] = "process_group"
-    public_env: ClassVar[tuple[str, ...]] = ()
 
     def __post_init__(self) -> None:
         from artisan.execution.compute.prepared import freeze_runtime_injections

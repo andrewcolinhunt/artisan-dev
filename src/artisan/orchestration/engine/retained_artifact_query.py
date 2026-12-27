@@ -13,7 +13,10 @@ from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.schemas.provenance.projection import ProjectedOccurrence
 from artisan.storage.core.artifact_query import ArtifactRef, _parse_metadata
-from artisan.storage.core.committed_scan import verify_snapshot_effect
+from artisan.storage.core.committed_scan import (
+    filter_committed_rows,
+    verify_snapshot_effect,
+)
 from artisan.storage.core.step_history import (
     read_named_current_step,
     read_step_history,
@@ -184,9 +187,10 @@ def _step_exports(
         yield item
 
 
-def _step_role_exports(
-    snapshot: RetainedReadSnapshot, state: StepState, *, role: str | None = None
-) -> Iterator[tuple[str, ProjectedOccurrence]]:
+def _accepted_source(
+    snapshot: RetainedReadSnapshot, state: StepState
+) -> StepResultPlan | CuratorCommitPlan:
+    """Resolve the original plan behind a step's result, following reuse."""
     plan = snapshot.completed_control_plan(f"step_result:{state.step_run_id}")
     if not isinstance(plan, (StepResultPlan, CuratorCommitPlan, CuratorReusePlan)):
         msg = "Current step has no matching terminal selection plan"
@@ -195,37 +199,48 @@ def _step_role_exports(
     if terminal != state.to_step_result():
         msg = "Current step differs from its exact terminal selection"
         raise StoreIntegrityError(msg)
-    if isinstance(plan, StepResultPlan):
-        source = plan
-        if isinstance(plan.selection, WholeStepReuse):
-            selected_source = snapshot.completed_control_plan(
-                f"step_result:{plan.selection.source_step_run_id}"
-            )
-            if not isinstance(selected_source, StepResultPlan):
-                msg = "Whole-step selection has no scientific source"
-                raise StoreIntegrityError(msg)
-            source = selected_source
-            read_terminal_metadata(snapshot, source)
-        for receipt in source.selected_receipts:
-            projection = snapshot.projection_metadata(receipt)
-            occurrences = {item.address: item for item in projection.occurrences}
-            for group in projection.exports:
-                if role is None or group.role == role:
-                    yield from (
-                        (group.role, occurrences[address])
-                        for address in group.occurrences
-                    )
-        return
-    curator, _ = read_curator_source_metadata(snapshot, plan, terminal)
-    occurrences = {
-        item.occurrence.address: item.occurrence
-        for item in curator.projection.occurrences
-    }
-    for group in curator.projection.outputs:
-        if role is None or group.role == role:
-            yield from (
-                (group.role, occurrences[address]) for address in group.occurrences
-            )
+    if not isinstance(plan, StepResultPlan):
+        curator, _ = read_curator_source_metadata(snapshot, plan, terminal)
+        return curator
+    if not isinstance(plan.selection, WholeStepReuse):
+        return plan
+    source = snapshot.completed_control_plan(
+        f"step_result:{plan.selection.source_step_run_id}"
+    )
+    if not isinstance(source, StepResultPlan):
+        msg = "Whole-step selection has no scientific source"
+        raise StoreIntegrityError(msg)
+    read_terminal_metadata(snapshot, source)
+    return source
+
+
+def _step_role_exports(
+    snapshot: RetainedReadSnapshot, state: StepState, *, role: str | None = None
+) -> Iterator[tuple[str, ProjectedOccurrence]]:
+    source = _accepted_source(snapshot, state)
+    for _, output_role, occurrence in _source_exports(snapshot, source):
+        if role is None or output_role == role:
+            yield output_role, occurrence
+
+
+def _source_exports(
+    snapshot: RetainedReadSnapshot, source: StepResultPlan | CuratorCommitPlan
+) -> Iterator[tuple[str, str, ProjectedOccurrence]]:
+    """List outputs with their role and the delivery or curator that owns them."""
+    if isinstance(source, CuratorCommitPlan):
+        members = tuple(item.occurrence for item in source.projection.occurrences)
+        projections = [(source.step_run_id, members, source.projection.outputs)]
+    else:
+        projections = [
+            (receipt.delivery.delivery_id, found.occurrences, found.exports)
+            for receipt in source.selected_receipts
+            for found in (snapshot.projection_metadata(receipt),)
+        ]
+    for owner, occurrences, groups in projections:
+        by_address = {item.address: item for item in occurrences}
+        for group in groups:
+            for address in group.occurrences:
+                yield owner, group.role, by_address[address]
 
 
 def _references(
@@ -243,6 +258,7 @@ def _references(
         for frame in physical.iter_frames()
     ]
     rows = pl.concat(frames) if frames else pl.DataFrame(schema=physical.schema)
+    rows = filter_committed_rows(rows, path, snapshot.controls)
     if set(rows["artifact_id"]) != ids or rows.height != len(ids):
         msg = "Exported content has missing or duplicate artifact index metadata"
         raise StoreIntegrityError(msg)

@@ -13,6 +13,7 @@ import polars as pl
 from fsspec import AbstractFileSystem
 
 from artisan.schemas.enums import TablePath
+from artisan.storage.core.curator_view import CuratorView
 from artisan.storage.core.store_read_scope import (
     active_query_view,
     bind_store_reads,
@@ -21,6 +22,7 @@ from artisan.storage.core.store_read_scope import (
 )
 
 if TYPE_CHECKING:
+    from artisan.storage.core.curator_lineage import AcceptedLineage
     from artisan.storage.core.query_view import QueryScope, QueryView
 
 
@@ -90,6 +92,7 @@ class ProvenanceStore:
         result = (
             self._scan(TablePath.ARTIFACT_EDGES)
             .select(["source_artifact_id", "target_artifact_id"])
+            .unique()
             .collect()
         )
 
@@ -236,6 +239,7 @@ class ProvenanceStore:
             self._scan(TablePath.ARTIFACT_EDGES, direct=True)
             .filter(pl.col("target_artifact_id") == artifact_id)
             .select("source_artifact_id")
+            .unique()
             .collect()
         )
 
@@ -275,7 +279,11 @@ class ProvenanceStore:
         if target_artifact_type is not None:
             query = query.filter(pl.col("target_artifact_type") == target_artifact_type)
 
-        result = query.select(["source_artifact_id", "target_artifact_id"]).collect()
+        result = (
+            query.select(["source_artifact_id", "target_artifact_id"])
+            .unique()
+            .collect()
+        )
 
         if result.is_empty():
             return {}
@@ -447,6 +455,26 @@ class ProvenanceStore:
         return df
 
     @with_read_scope
+    def load_accepted_lineage(self, *, before_step: int) -> AcceptedLineage:
+        """Load exact ancestry for this run's accepted outputs and curator inputs.
+
+        Use it instead of artifact edges when equal content from several
+        executions must not be mixed.
+
+        Args:
+            before_step: Leave out this step of the run and later ones.
+
+        Returns:
+            Outputs and parents of the admitted curator's owning run. Ordinary
+            stores select the latest run and have no curator inputs.
+        """
+        view = self._view
+        if not isinstance(view, CuratorView):
+            msg = "Accepted lineage requires an active query of a live store"
+            raise RuntimeError(msg)
+        return view.accepted_lineage(before_step=before_step)
+
+    @with_read_scope
     def load_step_name_map(self, pipeline_run_id: str | None = None) -> dict[int, str]:
         """Load a mapping of step number to human-readable step name.
 
@@ -486,9 +514,7 @@ class ProvenanceStore:
             include_target_type: When True, include ``target_artifact_type``
                 column in the output.
             include_roles: When True, include ``source_role``,
-                ``target_role``, and ``group_id`` columns. Used by
-                callers that need to dedup edges by their full identity
-                tuple (e.g. ``DeclareLineage``).
+                ``target_role``, and ``group_id`` columns.
             execution_ids: When provided, restrict edges to executions in an
                 authoritative current-run membership projection.
 
@@ -497,7 +523,8 @@ class ProvenanceStore:
             target_artifact_id]`` (plus ``target_artifact_type`` when
             ``include_target_type`` is True; plus ``source_role``,
             ``target_role``, ``group_id`` when ``include_roles`` is True).
-            Empty with correct schema when no edges match.
+            An edge that several executions recorded appears once. Empty with
+            correct schema when no edges match.
         """
         base_cols = ["source_artifact_id", "target_artifact_id"]
         extra_cols: list[str] = []
@@ -511,7 +538,7 @@ class ProvenanceStore:
         edges = self._scan(TablePath.ARTIFACT_EDGES)
         if execution_ids is not None:
             edges = edges.filter(pl.col("execution_run_id").is_in(execution_ids))
-        edges = edges.select(output_cols)
+        edges = edges.select(output_cols).unique()
         index = self._scan(TablePath.ARTIFACT_INDEX).select(
             ["artifact_id", "origin_step_number"]
         )

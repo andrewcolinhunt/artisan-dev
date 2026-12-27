@@ -46,7 +46,7 @@ Pass the result of one step to the next explicitly. If a reader needs to know
 that a callback filled in a field before another function can use it, return
 the value and pass it as an argument when possible. Show decisions where
 their consequences matter. For example, input resolution can report empty
-inputs. The workflow that skips later work should show that decision.
+inputs. The workflow that skips the step should show that decision.
 
 When reviewing a refactor, start at an ordinary caller. Can you find the
 entry point, follow the normal behavior, and point to the code you would
@@ -211,6 +211,26 @@ CI integration stage excludes it. Keep that marker limited to tests with an
 explicit CI owner. The local `test` task still includes it, while
 `test-integration` excludes it by default to match CI (`test-large-deposit`
 runs it directly); its existing Linux-only requirement is unchanged.
+
+### Change the stored format
+
+A store records its format version, and Artisan opens only its own version. Raise
+`STORE_VERSION` in `artisan/storage/core/store_format.py` whenever earlier stores
+stop matching the code. Two checks catch a change that forgot this:
+
+- `STORE_FORMAT_DIGEST` covers the fields of every stored model that Artisan reads
+  back and the columns of every built-in table. Its test fails when a shape
+  changes. List a new stored model in `tests/fixtures/stored_format.py`.
+- `tests/fixtures/saved_store.tar.gz` is a small store that the integration tests
+  copy, open, repair, and extend. It fails when digests, encodings, or validators
+  no longer accept what the same version wrote.
+
+After raising the version, set the new digest from the failing test and rebuild the
+saved store:
+
+```bash
+PYTHONPATH=tests pixi run -e dev python -m fixtures.saved_store
+```
 
 ### Qualify Docker commands
 

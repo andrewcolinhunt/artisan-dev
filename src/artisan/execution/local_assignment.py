@@ -108,6 +108,7 @@ class _PreparedExecuteAdapter:
 
     bindings: PreparedLocalBindings
     runtime_env: Mapping[str, str]
+    public_runtime_env: tuple[str, ...]
     input_files: tuple[Path, ...]
     external_files: tuple[PreparedExternalFiles, ...]
     step_number: int | None
@@ -122,6 +123,7 @@ class _PreparedExecuteAdapter:
             operation,
             path,
             runtime_env=self.runtime_env,
+            public_runtime_env=self.public_runtime_env,
             input_files=self.input_files,
             external_files=self.external_files,
             step_number=self.step_number,
@@ -455,6 +457,7 @@ class PreparedLocalBindings:
         *,
         working_root: Path,
         runtime_env: Mapping[str, str],
+        public_runtime_env: tuple[str, ...] = (),
         isolated_dispatcher: IsolatedCallbackDispatcher | None = None,
         execution_resources: ExecutionResourcesObservation | None = None,
     ) -> ExecuteAdapter:
@@ -489,11 +492,13 @@ class PreparedLocalBindings:
             inventory=inventory,
             working_root=working_root,
             runtime_env=runtime_env,
+            public_runtime_env=public_runtime_env,
             isolated_dispatcher=isolated_dispatcher,
         )
         return _PreparedExecuteAdapter(
             bindings=self,
             runtime_env=runtime_env,
+            public_runtime_env=public_runtime_env,
             input_files=input_files,
             external_files=external_files,
             step_number=assignment.step_number,
@@ -511,6 +516,7 @@ class PreparedLocalBindings:
         inventory: Sequence[Artifact],
         working_root: Path,
         runtime_env: Mapping[str, str],
+        public_runtime_env: tuple[str, ...],
         isolated_dispatcher: IsolatedCallbackDispatcher | None,
     ) -> CallbackRouter | None:
         if not self.called_operations:
@@ -550,7 +556,13 @@ class PreparedLocalBindings:
                     sensitive_values=self.diagnostic_sensitive_values,
                 )
         local_sw = (
-            LocalSoftware(self.cache_root, self.pixi, self.system_env, runtime_env)
+            LocalSoftware(
+                self.cache_root,
+                self.pixi,
+                self.system_env,
+                runtime_env,
+                public_runtime_env,
+            )
             if self.cache_root is not None
             else None
         )
@@ -561,6 +573,7 @@ class PreparedLocalBindings:
             pixi=self.pixi,
             system_env=self.system_env,
             runtime_env=runtime_env,
+            public_runtime_env=public_runtime_env,
             working_root=working_root,
             command_witness=self.command_witness,
             native_gpu=self.native_gpu,
@@ -578,6 +591,7 @@ class PreparedLocalBindings:
         path: tuple[str, ...],
         *,
         runtime_env: Mapping[str, str],
+        public_runtime_env: tuple[str, ...] = (),
         input_files: tuple[Path, ...] = (),
         external_files: tuple[PreparedExternalFiles, ...] = (),
         step_number: int | None = None,
@@ -610,6 +624,7 @@ class PreparedLocalBindings:
                 pixi=self.pixi,
                 system_env=self.system_env,
                 runtime_env=runtime_env,
+                public_runtime_env=public_runtime_env,
                 sensitive_values=self.diagnostic_sensitive_values,
                 gpu=self.native_gpu,
                 command_environment=lambda sandbox,
@@ -621,11 +636,18 @@ class PreparedLocalBindings:
                     input_files,
                     witness,
                     external_files,
+                    public_runtime_env,
                 ),
                 witness=self.command_witness,
             )
         local = (
-            LocalSoftware(self.cache_root, self.pixi, self.system_env, runtime_env)
+            LocalSoftware(
+                self.cache_root,
+                self.pixi,
+                self.system_env,
+                runtime_env,
+                public_runtime_env,
+            )
             if self.cache_root is not None
             else None
         )
@@ -634,6 +656,7 @@ class PreparedLocalBindings:
             pixi=self.pixi,
             system_env=self.system_env,
             runtime_env=runtime_env,
+            public_runtime_env=public_runtime_env,
             witness=self.command_witness,
             sensitive_values=self.diagnostic_sensitive_values,
             gpu=self.native_gpu,

@@ -62,8 +62,21 @@ When a recorded failure carries an Artisan error, `inspect_failures()` exposes
 structured code, recovery hint, offending field, and suggestions alongside the error and
 log location. An ordinary exception such as `ValueError` may have no envelope;
 its structured columns are then null, while its error text remains available.
-Not every result object carries an envelope, and a step-level infrastructure
-failure need not have a failed execution row.
+Not every result object carries an envelope.
+
+A step can also fail without a failed execution, for example when its inputs are
+invalid or its worker crashes. `inspect_failures()` reports each failure once, and
+its `scope` column says what failed:
+
+| Scope | One row for |
+|-------|-------------|
+| `execution` | Each failed execution |
+| `unit` | Failed units without an execution record. Units with the same error share a row, and `units` lists their indexes |
+| `step` | A step that failed for a reason no other row states |
+
+Only `execution` rows can have an execution ID, structured columns, and a log. A
+step cancelled before its units were recorded can have no stored reason. It has
+no row, and `inspect_pipeline()` shows it as `cancelled`.
 
 ### Failure evidence and logs
 
@@ -135,19 +148,26 @@ step reuses eligible successful units and executes the remaining units. With
 
 ---
 
-## Empty inputs and pipeline stopping
+## Empty inputs skip a step
 
-When a supplied input boundary is empty, Artisan records
-`status="skipped"` and `metadata["skip_reason"] == "empty_inputs"` on the
-returned `StepResult`. This can happen after a filter removes every item or an
-upstream step produces nothing.
+When every input supplied to a step is empty, Artisan skips that step. This can
+happen after a filter removes every item or an upstream step produces nothing.
+The returned `StepResult` has `status="skipped"` and a reason in
+`metadata["skip_reason"]`:
 
-After validating that empty boundary, the manager stops subsequent work
-for that pipeline. Later submissions, including independent steps, are skipped
-with `metadata["skip_reason"] == "pipeline_stopped"`. A source operation with
-no input contract can still start a pipeline normally. A valid nonempty
-boundary that produces zero pairing groups skips that step with
-`metadata["skip_reason"] == "no_outer_work"` without stopping the pipeline.
+| Reason | Meaning |
+| --- | --- |
+| `empty_inputs` | Every supplied input was empty |
+| `no_outer_work` | Pairing left no work because one of the paired inputs was empty |
+
+A skip affects only the steps that need its outputs. `output(role)` still works
+on a skipped result and refers to no artifacts, so a step that receives nothing
+else is skipped in turn. Steps on other branches run as usual. An operation that
+takes whole streams, such as `Merge`, runs on the inputs that do have artifacts.
+
+`finalize()` counts a skipped step as success, because selecting nothing can be
+a valid result. Each entry in its `steps` list has a `skip_reason`, which is
+`None` for steps that were not skipped.
 
 ---
 
@@ -231,7 +251,7 @@ for inspecting evidence or applying recovery separately.
 
 ## Deciding how to respond
 
-Inspect the terminal step state first, then execution failures where present.
+Inspect the terminal step state first, then its failures where present.
 Use the preserved evidence to correct inputs or configuration, retry applicable
 work, or inspect the store before attempting repair.
 

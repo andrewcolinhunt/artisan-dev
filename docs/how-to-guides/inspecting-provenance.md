@@ -216,9 +216,10 @@ edges = store.provenance.load_direct_edges_df({artifact_id}, include_roles=True)
 
 This includes direct parents without an origin step, such as externally
 referenced artifacts. The same target content ID can occur in several
-executions. Pass `execution_ids` from authoritative run or attempt membership
-to restrict the result to those producers. An empty execution selection returns
-no edges. Use `load_edges_df` for a graph scoped by both endpoints' origin steps.
+executions, and each execution that recorded a relation has a row for it. Pass
+`execution_ids` from authoritative run or attempt membership to restrict the
+result to those producers. An empty execution selection returns no edges. Use
+`load_edges_df` for a graph scoped by both endpoints' origin steps.
 
 To load directly associated metrics as artifact objects:
 
@@ -370,7 +371,7 @@ For that task, use the run-scoped inspection helpers above.
 
 ## Diagnose failures and timing
 
-Start with the selected run's status, then retrieve failed execution details:
+Start with the selected run's status, then retrieve the details of its failures:
 
 ```python
 from artisan.visualization import inspect_failures
@@ -380,9 +381,19 @@ failures = inspect_failures(delta_root, pipeline_run_id=run_id)
 print(failures)
 ```
 
-The failure report includes execution IDs, error codes, recovery hints, and log
-locations. Use an execution ID to [inspect command evidence or replay the
-execution](debugging-executions.md).
+The `error` column of `inspect_pipeline` is a shortened summary. The failure
+report has the full error text. Its `scope` column says whether a row describes a
+failed `execution`, failed `unit`s that have no execution record (listed in
+`units`), or the `step` itself.
+
+Rows with `execution` scope also include the execution ID and any error code,
+recovery hint, and log location. Use the execution ID to [inspect command
+evidence or replay the execution](debugging-executions.md).
+
+With `pipeline_run_id`, the report covers the current attempt of each step number.
+A step that you submit again after `resume()` gets a new number, so the original
+failure stays in the report. Without a run ID, the report is a history of every
+attempt in every run in the store.
 
 For phase-level timing:
 

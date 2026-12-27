@@ -93,8 +93,9 @@ def _load_artifact_labels(
 ) -> dict[str, str]:
     """Read only selected registered name fields, never external carrier bytes."""
     labels: dict[str, str] = {}
-    for kind in sorted(set(index["artifact_type"])):
-        definition = ArtifactTypeDef.get(kind)
+    registered = ArtifactTypeDef.get_all()
+    for kind in sorted(registered.keys() & set(index["artifact_type"])):
+        definition = registered[kind]
         schema = snapshot.snapshot(definition.table_path).schema
         column = (
             "original_name"
@@ -212,8 +213,10 @@ def _read_graph_data(
             )
             .select("execution_run_id", "direction", "artifact_id")
         )
-        artifact_edges = artifact_edges.filter(
-            pl.col("execution_run_id").is_in(actual_ids)
+        artifact_edges = (
+            artifact_edges.filter(pl.col("execution_run_id").is_in(actual_ids))
+            .drop("execution_run_id")
+            .unique()
         )
         if pipeline_run_id is not None:
             included_ids = set(exec_edges["artifact_id"])

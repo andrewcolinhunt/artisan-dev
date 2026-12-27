@@ -250,13 +250,15 @@ def _queries(
     outputs: dict[str, tuple[str, ...]], direct: pl.DataFrame
 ) -> dict[tuple[str, str], tuple[str, ...]]:
     selected = {artifact_id for members in outputs.values() for artifact_id in members}
+    registered = list(ArtifactTypeDef.get_all())
     queries: dict[tuple[str, str], set[str]] = {
-        (artifact_id, kind): set()
-        for artifact_id in selected
-        for kind in ArtifactTypeDef.get_all()
+        (artifact_id, kind): set() for artifact_id in selected for kind in registered
     }
     for primary, kind, member in (
-        direct.filter(pl.col("source_artifact_id").is_in(selected))
+        direct.filter(
+            pl.col("source_artifact_id").is_in(selected)
+            & pl.col("target_artifact_type").is_in(registered)
+        )
         .select("source_artifact_id", "target_artifact_type", "target_artifact_id")
         .iter_rows()
     ):

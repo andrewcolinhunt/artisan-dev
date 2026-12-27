@@ -53,7 +53,6 @@ class TestFilterProvenance:
         assert spec.derives_from is None
 
     def test_fixed_inputs(self):
-        """Test that Filter declares fixed passthrough input only."""
+        """Test that Filter declares its fixed input roles only."""
         assert Filter.runtime_defined_inputs is False
-        assert "passthrough" in Filter.inputs
-        assert len(Filter.inputs) == 1
+        assert set(Filter.inputs) == {"passthrough", "metrics"}

@@ -71,8 +71,9 @@ store = ArtifactStore("runs/delta")
 
 CLI store readers accept repeatable `--load-module` arguments. Resume and replay
 require trusted configuration again: stored module names cannot authorize
-imports. Missing registrations are configuration errors; install and load the
-required definitions before trying to repair a store.
+imports. A missing registration blocks the artifacts of that type, resuming a run
+that wrote them, and store repair. Install and load the required definitions
+before you try those again. Other reads and new runs still work.
 
 If registration reports `RETRY_LATER`, retry after the other application
 import finishes. If an import failed or Artisan reports that registrations
@@ -277,6 +278,10 @@ unresolved evidence; it does not invent missing claims. On an incompatible
 manifest, `artisan store repair` leaves files unchanged and exits with status 1
 (writing an error message to stderr, or an Artisan JSON error envelope to stdout
 with `--json`); in Python, `repair_store()` raises `IncompatibleStoreError`.
+
+Apply repair before ingesting a raw file again if the previous run stopped while
+registering it. Until then the new run reports `Raw input overlaps an incomplete
+or unknown owner`.
 
 If a run still contains an unfinished `pending`/`running` step without a frozen
 terminal plan, or a terminal step with `cancellation_status=unknown`, verify

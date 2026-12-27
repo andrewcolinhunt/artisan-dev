@@ -41,7 +41,11 @@ from artisan.utils.hashing import canonical_json_bytes
 from artisan.utils.log_paths import failure_log_relative_path
 from artisan.utils.path import uri_join, uri_parent
 from artisan.visualization.inspect import _FAILURES_SCHEMA
-from artisan.visualization.retained_inspect import retained_commands, retained_failures
+from artisan.visualization.retained_inspect import (
+    _unit_ranges,
+    retained_commands,
+    retained_failures,
+)
 
 
 class StructuredFailureCurator(DynamicCurator):
@@ -228,7 +232,7 @@ def test_malformed_or_mismatched_scientific_observations_are_not_silently_absent
         retained_commands(committer, receipt.delivery.delivery_id)
 
 
-def test_whole_partial_failures_keep_required_identity_and_error_without_infrastructure_rows(
+def test_whole_partial_failures_keep_required_identity_and_error(
     committer: RetainedCommitter, tmp_path: Path
 ) -> None:
     case = retained_case(tmp_path, kind="alias")
@@ -244,16 +248,21 @@ def test_whole_partial_failures_keep_required_identity_and_error_without_infrast
             2: StepUnitFailure(error="infrastructure without a delivery"),
         },
     )
-    original = retained_failures(committer, pipeline_run_id="synthetic-pipeline")
-    assert original.schema == _FAILURES_SCHEMA
-    assert original.height == 1
+    failures = retained_failures(committer, pipeline_run_id="synthetic-pipeline")
+    assert failures.schema == _FAILURES_SCHEMA
+    unit = failures.filter(pl.col("scope") == "unit")
+    assert unit["error"].to_list() == ["infrastructure without a delivery"]
+    original = failures.filter(pl.col("scope") == "execution")
+    assert original.height == failures.height - 1 == 1
     assert original["execution_run_id"][0] == failed.delivery_id
     assert original["error"][0] == "required scientific failure"
     assert original["timestamp_start"][0] is original["log"][0] is None
     publish_delivery_diagnostics(
         _diagnostic(failed, seal=None), delta_root=committer.delta_root, fs=committer.fs
     )
-    observed = retained_failures(committer, pipeline_run_id="synthetic-pipeline")
+    failures = retained_failures(committer, pipeline_run_id="synthetic-pipeline")
+    assert failures.filter(pl.col("scope") == "unit").equals(unit)
+    observed = failures.filter(pl.col("scope") == "execution")
     assert observed.drop("timestamp_start", "log").equals(
         original.drop("timestamp_start", "log")
     )
@@ -261,7 +270,6 @@ def test_whole_partial_failures_keep_required_identity_and_error_without_infrast
     assert observed["log"][0] == failure_log_relative_path(
         failed.delivery_id, datetime(2024, 1, 1, tzinfo=UTC)
     )
-    original = observed
     current, selected, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=3
     )
@@ -269,7 +277,7 @@ def test_whole_partial_failures_keep_required_identity_and_error_without_infrast
     assert hit is not None
     current.reuse(hit)
     assert retained_failures(committer, pipeline_run_id="synthetic-pipeline").equals(
-        original
+        failures
     )
     committer.fs.pipe_file(_path(committer.delta_root, failed), b"{}")
     with pytest.raises(StoreIntegrityError):
@@ -406,3 +414,21 @@ def test_accepted_seal_may_have_later_infrastructure_diagnostics(
     assert commands.status == "complete"
     assert commands.invocations[0].invocation_id == "child"
     assert retained_failures(committer, pipeline_run_id="synthetic-pipeline").is_empty()
+
+
+@pytest.mark.parametrize(
+    ("indexes", "expected"),
+    [
+        ([4], "4"),
+        ([0, 1, 2, 5], "0-2, 5"),
+        (list(range(10_000)), "0-9999"),
+        (
+            list(range(0, 10_000, 2)),
+            ", ".join(str(index) for index in range(0, 40, 2)) + ", ... (5000 units)",
+        ),
+    ],
+)
+def test_unit_ranges_stay_short_for_any_number_of_units(
+    indexes: list[int], expected: str
+) -> None:
+    assert _unit_ranges(indexes) == expected

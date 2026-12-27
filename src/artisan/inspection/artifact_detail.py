@@ -19,7 +19,10 @@ from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.storage.core.artifact_query import _parse_metadata
-from artisan.storage.core.committed_scan import verify_snapshot_effect
+from artisan.storage.core.committed_scan import (
+    filter_committed_rows,
+    verify_snapshot_effect,
+)
 from artisan.storage.core.step_history import read_step_history
 from artisan.storage.io.retained_store import open_configured_store
 from artisan.visualization._read import (
@@ -72,6 +75,7 @@ def inspect_artifact_payload(
         index_rows = (
             pl.concat(frames) if frames else pl.DataFrame(schema=physical_index.schema)
         )
+        index_rows = filter_committed_rows(index_rows, index_table, snapshot.controls)
         if index_rows.height == 0:
             invalid_input(
                 "artifact_id",

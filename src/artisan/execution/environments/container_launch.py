@@ -7,7 +7,7 @@ import posixpath
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import ClassVar, Literal
+from typing import Literal
 
 from artisan.execution.compute.prepared import freeze_runtime_injections
 from artisan.execution.environments.command_witness import WitnessInvocation
@@ -60,7 +60,7 @@ class PreparedContainerCommandEnvironment:
     input_files: tuple[Path, ...] = ()
     witness: WitnessInvocation | None = None
     external_files: tuple[PreparedExternalFiles, ...] = ()
-    public_env: ClassVar[tuple[str, ...]] = ()
+    public_env: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "env", freeze_runtime_injections(self.env))

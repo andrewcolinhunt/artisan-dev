@@ -32,7 +32,11 @@ from artisan.storage.core.table_schemas import (
     get_natural_key,
     get_physical_schema_for_path,
 )
-from artisan.storage.io.delta_files import DeltaSnapshot, append_table_files
+from artisan.storage.io.delta_files import (
+    DeltaSnapshot,
+    append_table_files,
+    create_table,
+)
 from artisan.storage.io.projection_encoding import decode_projection, encode_projection
 from artisan.storage.io.publication import publish_immutable_bytes
 
@@ -161,8 +165,8 @@ def test_projection_roundtrips_registered_parquet_and_delta(
         schema = get_physical_schema_for_path(table.table_path)
         assert get_natural_key(table.table_path) == table.natural_key
         path = f"{root}/tables/{table.table_path}"
-        pl.DataFrame(schema=schema).write_delta(
-            path, storage_options=storage.delta_storage_options()
+        create_table(
+            path, schema, fs=fs, storage_options=storage.delta_storage_options()
         )
         snapshot = DeltaSnapshot(
             path, schema, fs=fs, storage_options=storage.delta_storage_options()

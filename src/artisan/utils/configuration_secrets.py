@@ -5,18 +5,21 @@ from __future__ import annotations
 import ipaddress
 import re
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set
+from enum import Enum
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+from pydantic import BaseModel, SecretBytes, SecretStr
 
 from artisan.utils._attachment_env import COMMAND_ATTACHMENT_ENV
 
 __all__ = [
     "COMMAND_ATTACHMENT_ENV",
-    "credential_name",
     "credential_url",
+    "guessed_credential",
+    "possible_credential",
     "safe_text",
     "safe_uri_display",
     "sensitive_environment",
@@ -44,15 +47,65 @@ _AUTHENTICATION = re.compile(
 )
 
 
-def credential_name(name: str) -> bool:
+_ORDINARY_WORD = re.compile(
+    r"[Tt]okeniz(?!ation[_-]?[Kk]ey)|TOKENIZ(?!ATION[_-]?KEY)"
+    r"|(?:secret|Secret)(?:ed|ions?|ory|omes?|ary)(?![a-z0-9])"
+    r"|SECRET(?:ED|IONS?|ORY|OMES?|ARY)(?![A-Z0-9])"
+)
+_FLAG_OR_NUMBER = re.compile(
+    r"true|false|yes|no|on|off|enabled|disabled"
+    r"|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]\d+)?",
+    re.I,
+)
+_MIN_CREDENTIAL_LENGTH = 8
+
+
+def _credential_name(name: str) -> bool:
     """Recognize the documented credential variable/key names."""
     words = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
     words = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", words)
     return (
-        bool(_CREDENTIAL.search(name.replace("-", "_")))
+        bool(_CREDENTIAL.search(_ORDINARY_WORD.sub(" ", name).replace("-", "_")))
         or bool(_AUTHENTICATION.search(words))
         or name.upper() in {"AWS_ACCESS_KEY_ID", "XAUTHORITY"}
     )
+
+
+def possible_credential(value: object) -> bool:
+    """Return whether a value is long and irregular enough to be a credential.
+
+    Text qualifies when it has at least eight characters and is neither a number
+    nor a flag word such as ``disabled``. Numbers and booleans never qualify. A
+    container qualifies when any of its keys or items does.
+    """
+    if isinstance(value, (SecretStr, SecretBytes)):
+        return True
+    if isinstance(value, BaseModel):
+        return any(
+            possible_credential(getattr(value, name))
+            for name in type(value).model_fields
+        )
+    if isinstance(value, Mapping):
+        return any(map(possible_credential, (*value.keys(), *value.values())))
+    if isinstance(value, (list, tuple, Set)):
+        return any(map(possible_credential, value))
+    if isinstance(value, Enum):
+        return possible_credential(value.value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return False
+    text = value.decode(errors="replace") if isinstance(value, bytes) else str(value)
+    text = text.strip()
+    return len(text) >= _MIN_CREDENTIAL_LENGTH and not _FLAG_OR_NUMBER.fullmatch(text)
+
+
+def guessed_credential(name: str, value: object) -> bool:
+    """Guess whether a named variable or setting holds a credential.
+
+    The name must look like a credential name and the value must be a
+    ``possible_credential``. Values declared secret need no guess: redaction
+    protects them at any length.
+    """
+    return _credential_name(name) and possible_credential(value)
 
 
 def credential_url(value: object) -> bool:
@@ -66,8 +119,11 @@ def credential_url(value: object) -> bool:
     return bool(parsed.username or parsed.password or parsed.query or parsed.fragment)
 
 
-def validate_public_env(env: dict[str, str], public_env: object) -> None:
+def validate_public_env(env: Mapping[str, str], public_env: object) -> None:
     """Validate a local declaration, including unvalidated model-copy updates.
+
+    A name that looks like a credential may be public only when its value is a
+    flag or a number. A short password is therefore never made public by mistake.
 
     Raises:
         ValueError: If names are invalid, missing, duplicated, or sensitive.
@@ -83,14 +139,16 @@ def validate_public_env(env: dict[str, str], public_env: object) -> None:
         if name not in env:
             msg = "public_env names must exist in the same env mapping"
             raise ValueError(msg)
-        if credential_name(name) or credential_url(env[name]):
+        if credential_url(env[name]) or (
+            _credential_name(name) and not _FLAG_OR_NUMBER.fullmatch(env[name].strip())
+        ):
             msg = "public_env cannot declare a recognized credential public"
             raise ValueError(msg)
         seen.add(name)
 
 
 def sensitive_environment(
-    env: dict[str, str], public_env: tuple[str, ...] = ()
+    env: Mapping[str, str], public_env: tuple[str, ...] = ()
 ) -> dict[str, str]:
     """Select conservative env sensitivity; known redactor values remain intact."""
     validate_public_env(env, public_env)

@@ -34,9 +34,9 @@ class DurableSecretGenerator(DataGenerator):
 
     class Params(DataGenerator.Params):
         nested: NestedValues = Field(description="Nested typed credential input.")
-        token: int = Field(default=47, description="Numeric credential.")
-        password: bool = Field(default=True, description="Boolean credential.")
-        tokenizer_path: Path = Field(
+        token: int = Field(default=47, description="Ordinary number.")
+        password: bool = Field(default=True, description="Ordinary flag.")
+        token_path: Path = Field(
             default=Path("/private/default"), description="Credential path."
         )
         label: str = Field(default="public label", description="Ordinary public value.")
@@ -88,8 +88,8 @@ def test_configuration_classifies_defaults_and_environment_aliases():
         "HIDDEN": "<redacted>",
     }
     assert recorder.sanitize_json({"value": 47, "flag": True}) == {
-        "value": "<redacted>",
-        "flag": "<redacted>",
+        "value": 47,
+        "flag": True,
     }
 
 

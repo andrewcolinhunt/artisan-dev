@@ -9,8 +9,10 @@ from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, ClassVar
+from unittest.mock import Mock
 
 import pytest
+from fixtures.public_environment import PUBLIC_RUNTIME_ENV, RUNTIME_ENV
 
 from artisan.composites import CompositeContext
 from artisan.composites.base.compiler import compile_definition
@@ -27,6 +29,7 @@ from artisan.execution.local_profile import LocalLauncherIdentity
 from artisan.execution.local_software import LOCAL_SOFTWARE_ENV, LocalSoftware
 from artisan.execution.local_worker import launch_local_assignment
 from artisan.operations.base import OperationDefinition, PerArtifact
+from artisan.operations.examples import WaitTool
 from artisan.schemas import ArtifactResult, InputSpec, OutputSpec
 from artisan.schemas.artifact.file_ref import FileRefArtifact
 from artisan.schemas.artifact.metric import MetricArtifact
@@ -37,6 +40,7 @@ from artisan.schemas.execution.assignment import (
     SealedDelivery,
     SuccessfulDelivery,
 )
+from artisan.schemas.execution.container_environment import PreparedOCIEnvironment
 from artisan.schemas.execution.prepared_environment import (
     EnvironmentSource,
     PreparedNativeEnvironment,
@@ -377,6 +381,48 @@ def test_prepared_command_passes_local_locations_through_pixi_activation(
     assert command.prepare_env()[LOCAL_SOFTWARE_ENV] == encoded
     assert f"{LOCAL_SOFTWARE_ENV}={encoded}" in command.wrap_command(["python"])
     assert "SERVICE_TOKEN=synthetic" in command.wrap_command(["python"])
+
+
+@pytest.mark.parametrize("kind", ["native", "inherited", "container"])
+def test_command_environments_receive_public_names(
+    tmp_path: Path, bindings: PreparedLocalBindings, kind: str
+) -> None:
+    from artisan.execution.environments.container_runtime import DockerRuntime
+    from artisan.execution.environments.observed_worker import observe_current_worker
+    from artisan.execution.local_assignment import PreparedToolBinding
+
+    target: Any = {
+        "native": bindings.worker,
+        "inherited": observe_current_worker(TRANSPORT_PACKAGES),
+        "container": Mock(spec=PreparedOCIEnvironment),
+    }[kind]
+    container = (
+        Mock(spec=DockerRuntime, gpu_devices=()) if kind == "container" else None
+    )
+    selected = replace(
+        bindings,
+        tools=(PreparedToolBinding((), target),),
+        command_witness=Mock(),
+        container_runtime=container,
+        container_launcher=container,
+        cache_root=tmp_path,
+    )
+    router = selected.adapter(
+        WaitTool(),
+        (),
+        runtime_env=RUNTIME_ENV,
+        public_runtime_env=PUBLIC_RUNTIME_ENV,
+    )
+    assert router.public_runtime_env == PUBLIC_RUNTIME_ENV
+    if kind == "native":
+        assert router.command_environment is None
+    else:
+        assert router.command_environment is not None
+        environment: Any = router.command_environment(tmp_path, None)
+        assert environment.public_env == PUBLIC_RUNTIME_ENV
+    if kind != "container":
+        assert router.local_software is not None
+        assert router.local_software.public_runtime_env == PUBLIC_RUNTIME_ENV
 
 
 def test_unsupported_process_packing_rejects_before_owner_start(

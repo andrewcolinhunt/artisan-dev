@@ -54,6 +54,9 @@ Use `execution_run_id` from an execution record or failure report:
 artisan failures --delta-root runs/delta --json
 ```
 
+Only failures with `execution` scope have an ID to replay. Failures with `unit` or
+`step` scope have no recorded execution; read their `error` instead.
+
 A pipeline or step ID does not identify one unit. For a composite, select its
 outer execution ID; internal calls are part of that same recorded boundary.
 
@@ -103,8 +106,9 @@ result = replay_execution(
 )
 ```
 
-Only recorded omitted slots accept replacements. Scientific parameters cannot
-carry private credentials; use the runner's runtime configuration. Replacement
+Only recorded omitted slots accept replacements. Creator and composite
+parameters cannot contain credentials; see
+[Supply credentials safely](#supply-credentials-safely). Replacement
 sensitivity carries into new framework diagnostic records. Raw tool output and
 operation-produced files can contain whatever the operation writes and are
 outside that filtering guarantee.
@@ -317,10 +321,27 @@ Command recordings and execution diagnostics have size limits. Truncation keeps
 an ordered prefix and makes coverage partial. Inspection reads the selected
 execution's evidence; it never reconstructs missing commands from logs.
 
+(supply-credentials-safely)=
 ### Supply credentials safely
 
-Prefer environment variables or recognizable credential flags such as `--token`
-and `--password`. For opaque values, pass `sensitive_values` to `run_command`:
+Step settings are stored permanently, so Artisan refuses a creator or composite
+step whose parameters or tool fields contain a credential. The check covers
+configured calls too, including the defaults, examples and allowed values of
+their parameters. The error names each setting and any
+environment variable whose value it contains, but never shows the value. With a
+plain `LocalRunner()`, set the credential as an environment variable and read it
+in the operation's Python code. Prepared and remote workers do not receive your
+environment variables.
+
+Artisan recognizes a credential in your environment by a name such as
+`SERVICE_TOKEN` or `DB_PASSWORD` together with a value of at least eight
+characters that is not a number or a flag word. Settings such as
+`TOKENIZERS_PARALLELISM=false` and `MAX_TOKENS=8` therefore change nothing.
+Shorter credentials are not recognized, so declare them as described below.
+
+In commands, prefer environment variables or recognizable credential flags such
+as `--token` and `--password`. For opaque values, pass `sensitive_values` to
+`run_command`:
 
 ```python
 from artisan.utils import run_command
@@ -335,6 +356,8 @@ result = run_command(
 
 Recording removes explicit environment values, inherited credential values,
 recognized credential arguments, and URL capabilities from diagnostic copies.
+Variables that a runner adds to say where a unit runs, such as a SLURM job ID,
+stay readable.
 Ephemeral command-owner authentication values are also protected, including
 aliases and values otherwise declared public. They are never restored from a
 replay snapshot.

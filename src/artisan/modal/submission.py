@@ -18,6 +18,7 @@ from artisan.orchestration.runner_api import (
     serialize_worker_call,
     strip_isolated_called_operations,
 )
+from artisan.utils.configuration_secrets import sensitive_environment
 
 
 def _require_local_root(path: object, label: str) -> None:
@@ -40,9 +41,15 @@ def validate_dispatch(dispatch: AssignmentDispatch, software: ModalSoftware) -> 
         raise ValueError(message)
 
 
-def sensitive_values(dispatch: AssignmentDispatch) -> tuple[str, ...]:
+def sensitive_values(
+    dispatch: AssignmentDispatch | WorkerExecutionContext,
+) -> tuple[str, ...]:
     """Capture explicit injected runtime values before writing any worker reply."""
-    return tuple(dispatch.runtime_env.values())
+    return tuple(
+        sensitive_environment(
+            dispatch.runtime_env, dispatch.public_runtime_env
+        ).values()
+    )
 
 
 def prepare_call(
@@ -78,7 +85,7 @@ def prepare_call(
         application_modules=software.application_modules,
         overlay_packages=overlay_package_versions(software.local.worker),
     )
-    redacted = tuple(dict.fromkeys((*sensitive, *context.runtime_env.values())))
+    redacted = tuple(dict.fromkeys((*sensitive, *sensitive_values(context))))
     reply_context = AssignmentReplyContext(
         attempt=admitted.attempt,
         payload_sha256=prepared.header.payload_sha256,

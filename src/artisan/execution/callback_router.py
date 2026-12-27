@@ -416,6 +416,7 @@ class CallbackRouter:
     system_env: Path
     runtime_env: Mapping[str, str]
     working_root: Path
+    public_runtime_env: tuple[str, ...] = ()
     command_witness: PreparedCommandWitness | None = None
     native_gpu: NativeGPUAllocation | None = None
     local_software: LocalSoftware | None = None
@@ -488,6 +489,7 @@ class CallbackRouter:
                 pixi=self.pixi,
                 system_env=self.system_env,
                 runtime_env=self.runtime_env,
+                public_runtime_env=self.public_runtime_env,
                 witness=self.command_witness,
                 sensitive_values=self.sensitive_values,
                 gpu=self.native_gpu,
@@ -611,6 +613,7 @@ class CallbackRouter:
             config_references=wire_refs,
             step_number=self.step_number,
             runtime_env=dict(self.runtime_env),
+            public_runtime_env=self.public_runtime_env,
             preserve_working=self.preserve_working,
         )
         with self._callback_progress_scope(selection_key):
@@ -684,6 +687,7 @@ class CallbackRouter:
             config_references=resolved_refs,
             step_number=self.step_number,
             runtime_env=dict(self.runtime_env),
+            public_runtime_env=self.public_runtime_env,
             preserve_working=self.preserve_working,
         )
         with self._callback_progress_scope(request.selection_key):

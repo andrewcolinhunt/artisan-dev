@@ -97,6 +97,7 @@ def test_sequence_named_outputs_and_resume_use_logical_step_positions(
         "step_number",
         "name",
         "status",
+        "skip_reason",
         "total",
         "succeeded",
         "failed",

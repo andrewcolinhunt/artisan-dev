@@ -183,7 +183,8 @@ print(summary["overall_success"])
 Call `finalize()` when you have finished submitting steps, including when every
 step used `run()`. It releases the pipeline's executor and runner resources.
 `overall_success` is true when the run has at least one step and every current
-step succeeded or was skipped. Check individual statuses when skipped work matters.
+step succeeded or was skipped. When skipped work matters, check `status` and
+`skip_reason` in each entry of `summary["steps"]`.
 
 ---
 
@@ -307,9 +308,29 @@ filtered = pipeline.run(
 ```
 
 `"passthrough"` names both the input and output role. `Filter` follows provenance
-to match metrics to inputs. Each artifact must meet every criterion. See the
-[Filter guide](writing-curator-operations.md#filter) for metric discovery and
-threshold previews.
+to match this run's metrics to inputs. Each artifact must meet every criterion.
+See the [Filter guide](writing-curator-operations.md#filter) for metrics from
+another run, matching rules, and threshold previews.
+
+### Fix misplaced pairs
+
+A step that pairs its inputs by position (`ZIP`, the default) fails with "pairs
+are misplaced" when recorded ancestry shows that items of different pairs belong
+together. Usually a `Filter` or `Merge` reordered one input, or the inputs lost
+different items. The error names one item, its partner, and the closer match.
+
+- If one input descends from the other, pass `group_by=GroupByStrategy.LINEAGE`.
+  The error suggests this only if it gives every item exactly one partner.
+- If related items have the same file name, pass `group_by=GroupByStrategy.NAME`.
+- Otherwise, pair the inputs before the step that filters or merges them, rerun
+  failed units, or run one operation on the other's output.
+
+If the order is what you want, pass one of the inputs as a list of registered
+artifact IDs, which `ZIP` does not check. A negative control that pairs each item
+with another item's partner is one example.
+[Read the IDs from the store](inspecting-provenance.md#batch-membership-and-multi-hop-traversal),
+where the outputs of a step are sorted by artifact ID, and put them in the order you
+want.
 
 ### Composing operations with composites
 

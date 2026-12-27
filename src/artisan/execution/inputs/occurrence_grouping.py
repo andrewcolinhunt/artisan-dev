@@ -8,7 +8,10 @@ from dataclasses import dataclass
 
 import polars as pl
 
-from artisan.execution.inputs.grouping import validate_stem_match_uniqueness
+from artisan.execution.inputs.grouping import (
+    names_in_every_role,
+    validate_stem_match_uniqueness,
+)
 from artisan.execution.inputs.lineage_matching import match_by_ancestry
 from artisan.execution.inputs.partitioning import partition_local_inputs
 from artisan.schemas.artifact.base import Artifact
@@ -56,7 +59,12 @@ def partition_occurrence_inputs(
     *,
     lineage: LineageSnapshot | None = None,
 ) -> Iterator[dict[str, tuple[InputSelection, ...]]]:
-    """Pair once at the boundary and reuse local scientific partition semantics."""
+    """Pair once at the boundary and reuse local scientific partition semantics.
+
+    Raises:
+        ValueError: If the streams cannot be paired as the policy asks. NAME and
+            LINEAGE must find at least one pair among nonempty streams.
+    """
     paired, shared = split_shared_inputs(inputs, policy.shared_input_roles)
     if shared:
         if not any(paired.values()):
@@ -100,7 +108,7 @@ def _by_name(
                 named.append((strip_extensions(name, strip_all=True), item))
         validate_stem_match_uniqueness(role, [name for name, _ in named])
         names[role] = dict(named)
-    common = sorted(set.intersection(*(set(items) for items in names.values())))
+    common = names_in_every_role(names) if all(inputs.values()) else []
     return {
         role: tuple(items[name] for name in common) for role, items in names.items()
     }
@@ -181,4 +189,13 @@ def _by_lineage(
             if encode[ancestor] in found:
                 paired[target].append(selected)
                 paired[candidate].append(other)
+    if not paired[target]:
+        first, second = (f"{len(items)} {role!r}" for role, items in inputs.items())
+        msg = (
+            f"LINEAGE found no pairs between the {first} and {second} inputs, because "
+            f"no input of either role descends from an input of the other. Inputs that "
+            f"only share an ancestor are not paired. Run one of the operations on the "
+            f"other's output, or use ZIP or NAME if positions or names match."
+        )
+        raise ValueError(msg)
     return {role: tuple(items) for role, items in paired.items()}

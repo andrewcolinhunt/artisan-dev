@@ -129,7 +129,7 @@ def _install_pythonless_tool(target: PreparedNativeEnvironment) -> None:
     tool.chmod(0o755)
     noisy = bin_dir / "noisytool"
     noisy.write_text(
-        '#!/bin/sh\necho "out:$PROBE_ACTIVATION"\necho "err:$SELECTED_SECRET" >&2\nexit 3\n',
+        '#!/bin/sh\necho "out:$PROBE_ACTIVATION part 10"\necho "err:$SELECTED_SECRET" >&2\nexit 3\n',
         encoding="utf-8",
     )
     noisy.chmod(0o755)
@@ -600,7 +600,8 @@ def test_static_activation_keeps_redaction_witness_gpu_and_subtree_reaping(
         target,
         pixi=pixi,
         system_env=system_env,
-        runtime_env={"SELECTED_SECRET": "super-secret-token"},
+        runtime_env={"SELECTED_SECRET": "super-secret-token", "SLURM_PROCID": "0"},
+        public_runtime_env=("SLURM_PROCID",),
         witness=witness,
     )
     op = SimpleNamespace(
@@ -618,6 +619,7 @@ def test_static_activation_keeps_redaction_witness_gpu_and_subtree_reaping(
         )
     assert exec_err.value.phase == "execute"
     assert "exit code 3" in str(exec_err.value)
+    assert "out:public-activation-token part 10" in str(exec_err.value)
     assert "super-secret-token" not in str(exec_err.value)
 
     # 4. native_gpu_command preserves activation LD_LIBRARY_PATH after <scratch>/gpu-driver.

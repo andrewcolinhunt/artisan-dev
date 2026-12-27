@@ -22,7 +22,13 @@ from fsspec.spec import AbstractBufferedFile
 
 from artisan.errors import StoreIntegrityError
 from artisan.storage.io import delta_files
-from artisan.storage.io.delta_files import DeltaSnapshot, append_table_files
+from artisan.storage.io.delta_files import (
+    TABLE_CONFIGURATION,
+    DeltaSnapshot,
+    append_table_files,
+    create_table,
+    table_exists,
+)
 from artisan.utils.hashing import STREAM_CHUNK_BYTES
 
 SCHEMA = {"id": pl.String, "payload": pl.Binary, "origin_step_number": pl.Int64}
@@ -35,6 +41,7 @@ def _table(root, fs, options=None, *, partitioned=True):
         delta_files._arrow_schema(SCHEMA),
         partition_by=["origin_step_number"] if partitioned else [],
         storage_options=options or {},
+        configuration=TABLE_CONFIGURATION,
     )
     return DeltaSnapshot(path, SCHEMA, fs=fs, storage_options=options)
 
@@ -49,6 +56,28 @@ def _frames(count=5):
             },
             schema=SCHEMA,
         )
+
+
+@pytest.mark.parametrize("leftover", [(), ("00000000000000000000.json#1",)])
+def test_table_is_created_over_the_log_folder_of_a_killed_creation(
+    tmp_path: Path, leftover: tuple[str, ...]
+) -> None:
+    """Delta Lake makes the log folder, then a temporary file, then the commit."""
+    root, fs = str(tmp_path / "table"), LocalFileSystem()
+    log = Path(root, "_delta_log")
+    log.mkdir(parents=True)
+    for name in leftover:
+        (log / name).write_text("{")
+    assert not table_exists(root, fs=fs)
+
+    create_table(root, SCHEMA, fs=fs)
+    assert table_exists(root, fs=fs)
+    snapshot = DeltaSnapshot(root, SCHEMA, fs=fs)
+    append_table_files(snapshot, _frames(2), step_number=7, statistics_columns=["id"])
+
+    create_table(root, SCHEMA, fs=fs)
+    rows = pl.concat(DeltaSnapshot(root, SCHEMA, fs=fs).iter_frames())
+    assert rows.equals(pl.concat(_frames(2)))
 
 
 def test_snapshot_reads_arrow_table_actions(tmp_path, monkeypatch):
@@ -315,14 +344,21 @@ def test_snapshot_rejects_inexact_arrow_contract(tmp_path, change):
             metadata={"comment": "restricted"} if change == "nested_metadata" else None,
         )
         fields[1] = pa.field("nested", pa.struct([child]))
-    DeltaTable.create(str(tmp_path), pa.schema(fields))
+    DeltaTable.create(
+        str(tmp_path), pa.schema(fields), configuration=TABLE_CONFIGURATION
+    )
     with pytest.raises(StoreIntegrityError, match="unexpected schema"):
         DeltaSnapshot(str(tmp_path), schema, fs=LocalFileSystem())
 
 
 @pytest.mark.parametrize(
     "configuration",
-    [{"delta.appendOnly": "true"}, {"delta.enableChangeDataFeed": "true"}],
+    [
+        {},
+        {"delta.enableExpiredLogCleanup": "true"},
+        {**TABLE_CONFIGURATION, "delta.appendOnly": "true"},
+        {**TABLE_CONFIGURATION, "delta.enableChangeDataFeed": "true"},
+    ],
 )
 def test_snapshot_rejects_unimplemented_delta_contract(tmp_path, configuration):
     DeltaTable.create(
@@ -449,7 +485,7 @@ def test_nested_and_temporal_values_round_trip_with_delta_statistics(
         },
         schema=schema,
     )
-    DeltaTable.create(str(tmp_path), delta_files._arrow_schema(schema))
+    create_table(str(tmp_path), schema, fs=LocalFileSystem())
     snapshot = DeltaSnapshot(str(tmp_path), schema, fs=LocalFileSystem())
     append_table_files(
         snapshot,
@@ -521,7 +557,7 @@ class _CountingFileSystem(LocalFileSystem):
 def _counted_snapshot(
     root: Path, frame: pl.DataFrame
 ) -> tuple[DeltaSnapshot, _CountingFileSystem]:
-    DeltaTable.create(str(root), delta_files._arrow_schema(dict(frame.schema)))
+    create_table(str(root), dict(frame.schema), fs=LocalFileSystem())
     empty = DeltaSnapshot(str(root), dict(frame.schema), fs=LocalFileSystem())
     append_table_files(empty, [frame], step_number=7, statistics_columns=[])
     fs = _CountingFileSystem(skip_instance_cache=True)

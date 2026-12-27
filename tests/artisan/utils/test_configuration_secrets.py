@@ -2,21 +2,112 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
+from pydantic import SecretStr
 
 from artisan.utils.configuration_secrets import (
-    credential_name,
     credential_url,
+    guessed_credential,
+    possible_credential,
     sensitive_environment,
     validate_public_env,
 )
 
 
 @pytest.mark.parametrize(
-    "name", ["api-key", "TOKEN", "db_password", "AWS_ACCESS_KEY_ID", "Auth"]
+    "name",
+    [
+        "api-key",
+        "TOKEN",
+        "TOKENID",
+        "TOKENISSUER",
+        "API_TOKENS",
+        "TOKENIZER_AUTH_TOKEN",
+        "TOKENIZATION_KEY",
+        "PAYMENT_TOKENIZATION_KEY",
+        "tokenizationKey",
+        "db_password",
+        "AWS_ACCESS_KEY_ID",
+        "Auth",
+        "clientSecretEditor",
+        "SECRETEDGE",
+        "secretEd25519",
+        "secretOryKey",
+        "secretion_secret",
+    ],
 )
 def test_credential_names_keep_existing_recognition(name):
-    assert credential_name(name)
+    assert guessed_credential(name, "opaque-credential-value")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "TOKENIZERS_PARALLELISM",
+        "tokenizer",
+        "tokenizerPath",
+        "tokenize",
+        "tokenization_model",
+        "tokenization_method",
+        "TOKENIZATION_METHOD",
+        "secreted",
+        "SECRETION_SIGNAL",
+        "secretionSignal",
+        "secretory-pathway",
+        "secretome",
+        "secretary",
+    ],
+)
+def test_ordinary_words_containing_credential_words_are_not_credentials(name):
+    assert not guessed_credential(name, "opaque-credential-value")
+    validate_public_env({name: "opaque-credential-value"}, (name,))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "1",
+        "false",
+        "disabled",
+        "Disabled",
+        " disabled ",
+        "short",
+        "7-chars",
+        "12345678",
+        "-1234567.5",
+        "1.25e-0010",
+        12345678,
+        1234567.125,
+        True,
+        None,
+        b"short",
+        [1, "short", {"count": 8}],
+    ],
+)
+def test_flags_numbers_and_short_values_are_not_credentials(value):
+    assert not possible_credential(value)
+    assert not guessed_credential("API_TOKEN", value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "8-chars!",
+        "required",
+        "12345e67",
+        "0x12345678",
+        b"8-chars!",
+        Path("/private/token"),
+        SecretStr("xyz"),
+        ["short", {"nested": "8-chars!"}],
+        {"8-chars!": 1},
+    ],
+)
+def test_other_values_of_at_least_eight_characters_can_be_credentials(value):
+    assert guessed_credential("API_TOKEN", value)
 
 
 @pytest.mark.parametrize(
@@ -50,9 +141,16 @@ def test_credential_names_keep_existing_recognition(name):
     ],
 )
 def test_authentication_words_and_compounds_remain_sensitive(name):
-    assert credential_name(name)
+    assert guessed_credential(name, "opaque-credential-value")
     with pytest.raises(ValueError, match="recognized credential"):
         validate_public_env({name: "opaque-credential-value"}, (name,))
+
+
+def test_a_credential_name_is_public_only_with_a_flag_or_number():
+    with pytest.raises(ValueError, match="recognized credential"):
+        validate_public_env({"API_TOKEN": "xyz"}, ("API_TOKEN",))
+    env = {"MAX_TOKENS": "8", "OAUTH": "false", "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1"}
+    assert sensitive_environment(env, tuple(env)) == {}
 
 
 @pytest.mark.parametrize(
@@ -76,7 +174,7 @@ def test_authentication_words_and_compounds_remain_sensitive(name):
     ],
 )
 def test_auth_substrings_in_ordinary_words_remain_public(name):
-    assert not credential_name(name)
+    assert not guessed_credential(name, "ordinary value")
     assert sensitive_environment({name: "ordinary value"}, (name,)) == {}
 
 
@@ -118,4 +216,4 @@ def test_public_environment_is_explicit_and_does_not_discard_secrets():
     assert sensitive_environment(env) == env
     assert sensitive_environment(env, ("ROOT",)) == {"MODE": "private-mode"}
     assert not credential_url("/opt/application")
-    assert not credential_name("ROOT")
+    assert not guessed_credential("ROOT", "/opt/application")

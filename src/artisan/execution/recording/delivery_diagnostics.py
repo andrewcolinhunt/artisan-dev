@@ -72,8 +72,9 @@ class DeliveryRecorder:
         self.redactor = CommandRecorder()
         self.redactor.add_sensitive_data(sensitive_values)
         if storage is not None:
-            self.redactor.add_sensitive_data(storage.options)
-            self.redactor.add_sensitive_data(storage.delta_options)
+            # Providers name their secret options differently, so judge values alone.
+            self.redactor._learn_json(storage.options, credential=True)
+            self.redactor._learn_json(storage.delta_options, credential=True)
         self.gpu_host = gpu_host
         self.execution_resources = execution_resources
         self.invocations: list[InvocationDiagnostic] = []

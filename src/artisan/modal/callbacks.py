@@ -83,6 +83,7 @@ from artisan.utils.command_supervisor import (
     mark_active_invocation_uncertain,
     reject_nested_native_scope,
 )
+from artisan.utils.configuration_secrets import sensitive_environment
 from artisan.utils.external_tools import redact_values
 
 CALLBACK_WORKING_ROOT = Path("/tmp/artisan-modal-callbacks")
@@ -279,7 +280,12 @@ def invoke_callback(encoded: bytes) -> bytes:
         response: CallbackResponse | None = None
         error_payload: CallbackError | None = None
         output_attempt_id: UUID | None = None
-        sensitive = (*request.request.runtime_env.values(), gate.secret)
+        sensitive = (
+            *sensitive_environment(
+                request.request.runtime_env, request.request.public_runtime_env
+            ).values(),
+            gate.secret,
+        )
 
         try:
             verify_worker_activation()
@@ -354,6 +360,7 @@ def invoke_callback(encoded: bytes) -> bytes:
                             op,
                             path,
                             runtime_env=request.request.runtime_env,
+                            public_runtime_env=request.request.public_runtime_env,
                             step_number=request.request.step_number,
                         ),
                         step_number=request.request.step_number,

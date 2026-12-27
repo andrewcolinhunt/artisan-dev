@@ -14,6 +14,7 @@ from artisan.execution.curator_worker import AdmittedCurator
 from artisan.execution.recording.durable import configuration_recorder
 from artisan.execution.recording.parquet_writer import StagingResult
 from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.operations.curator.declare_lineage import DeclareLineage
 from artisan.orchestration._run_display import StepProgress
 from artisan.orchestration.curator_replay import (
     CuratorReplayPreparation,
@@ -24,12 +25,14 @@ from artisan.orchestration.engine.pipeline_inputs import resolve_curator_inputs
 from artisan.orchestration.engine.pipeline_submission import CapturedStepRequest
 from artisan.orchestration.engine.retained_curator import CuratorResults
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
+from artisan.orchestration.engine.zip_ancestry import check_zip_ancestry
 from artisan.orchestration.runners.assignment import AssignmentSoftware
 from artisan.orchestration.runners.curator import (
     CuratorHandle,
     CuratorLaunchError,
     CuratorRunner,
 )
+from artisan.schemas.enums import GroupByStrategy
 from artisan.schemas.execution.curator_admission import (
     CuratorAdmission,
     CuratorAdmissionReference,
@@ -55,6 +58,7 @@ from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_staging import read_staged_curator_execution
 from artisan.utils._command_supervisor import CLEANUP_SECONDS
 from artisan.utils.command_supervisor import CommandOwnershipError
+from artisan.utils.configuration_secrets import sensitive_environment
 from artisan.utils.external_tools import redact_values
 
 if TYPE_CHECKING:
@@ -74,9 +78,7 @@ class CuratorStep:
             self.check_cancelled()
             source = self.source
             if isinstance(source, CapturedStepRequest):
-                skipped = run.wait_to_start(self, source.inputs)
-                if skipped is not None:
-                    return skipped
+                run.wait_to_start(self, source.inputs)
                 operation = cast(OperationDefinition, source.instantiate())
                 inputs = resolve_curator_inputs(
                     source.inputs,
@@ -87,7 +89,14 @@ class CuratorStep:
                     input_specs=operation.inputs,
                 )
                 if inputs and not any(inputs.values()):
-                    return run.stop_for_empty_inputs(self)
+                    return run.skip_empty_inputs(self)
+                if (
+                    isinstance(operation, DeclareLineage)
+                    and operation.params.pairing == GroupByStrategy.ZIP
+                ):
+                    check_zip_ancestry(
+                        inputs, self.tracker.committer, setting="pairing", lineage=False
+                    )
                 run.check_cancellation(self)
             else:
                 operation = source.operation
@@ -186,7 +195,12 @@ class CuratorStep:
             raise ValueError(msg)
         self._replay_diagnostic = None
         self.recorder._learn_json(dispatch.storage)
-        self.recorder.add_sensitive_data(dict(dispatch.runtime_env))
+        self._sensitive_runtime_values = tuple(
+            sensitive_environment(
+                dispatch.runtime_env, dispatch.public_runtime_env
+            ).values()
+        )
+        self.recorder.add_sensitive_data(self._sensitive_runtime_values)
         self.lock = threading.RLock()
         self._stop = threading.Event()
         self._launching: CuratorAdmissionReference | None = None
@@ -362,7 +376,7 @@ class CuratorStep:
     def finish_failure(self, error: Exception) -> StepResult:
         message = redact_values(
             self.recorder.sanitize(str(error) or type(error).__name__),
-            tuple(self.dispatch.runtime_env.values()),
+            self._sensitive_runtime_values,
         )
         if self.progress and not self._user_cancelled:
             self.progress.failure(message, step_error=True)

@@ -6,7 +6,7 @@ import json
 import threading
 from concurrent.futures import CancelledError
 from datetime import UTC, datetime
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 import polars as pl
 from deltalake import WriterProperties
@@ -77,8 +77,13 @@ class RetainedStepTracker:
         return select_current_steps(attempts, pipeline_run_id)
 
     def create_attempt(self, record: StepStartRecord) -> StepState:
-        """Persist sequence zero as pending, idempotently."""
+        """Persist sequence zero as pending, idempotently.
+
+        An artifact type can be registered after the store was opened, for example
+        by importing the submitted operation, so admission also creates its table.
+        """
         with self.committer._lock, self._lock:
+            self.committer.create_type_tables()
             with self.committer._read_snapshot() as read:
                 existing = find_step_attempt(read, record.step_run_id)
             if existing is not None:
@@ -292,13 +297,8 @@ class RetainedStepTracker:
             self._write_row(row)
             return state
 
-    def skip_pending(
-        self,
-        step_run_id: str,
-        *,
-        reason: Literal["empty_inputs", "pipeline_stopped"],
-    ) -> StepResult:
-        """Persist pipeline no-work before admission or provider resolution."""
+    def skip_pending(self, step_run_id: str) -> StepResult:
+        """Persist an empty-input skip before admission or provider resolution."""
         with self.committer._lock, self._lock:
             state = self.current_state(step_run_id)
             if state.cancellation_status not in (None, CancellationStatus.REJECTED):
@@ -308,7 +308,7 @@ class RetainedStepTracker:
                 step_number=state.step_number,
                 step_name=state.step_name,
                 status=StepStatus.SKIPPED,
-                metadata={"skip_reason": reason},
+                metadata={"skip_reason": "empty_inputs"},
             )
             return self.transition(
                 step_run_id, StepStatus.PENDING, StepStatus.SKIPPED, result=result
@@ -540,13 +540,10 @@ class RetainedStepTracker:
             pl.lit(None).cast(pl.String).alias("logical_commit_id")
         )
         df = df.cast(pl.Schema(get_physical_schema(TablePath.STEPS)))
-        mode: Literal["append", "overwrite"] = (
-            "append" if self._fs.exists(self._steps_path) else "overwrite"
-        )
         delta_write_options: dict[str, Any] = {"writer_properties": WRITER_PROPS}
         df.write_delta(
             self._steps_path,
-            mode=mode,
+            mode="append",
             storage_options=self._storage_options,
             delta_write_options=delta_write_options,
         )

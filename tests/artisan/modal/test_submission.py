@@ -38,7 +38,8 @@ def local_dispatch(root: Path) -> AssignmentDispatch:
         files_root=root / "files",
         staging_root=root / "staging",
         working_root=root / "work",
-        runtime_env={"TOKEN": "synthetic-runtime-value"},
+        runtime_env={"TOKEN": "synthetic-runtime-value", "REGION": "us-1"},
+        public_runtime_env=("REGION",),
         preserve_working=True,
     )
 
@@ -104,7 +105,8 @@ def test_prepare_call_serializes_execute_staged_assignment_and_redacts_secrets(
         carriers_root=tmp_path / "unit/files",
         output_staging_root=tmp_path / "unit/staged",
         working_root=tmp_path / "unit/work",
-        runtime_env={"TOKEN": "synthetic-runtime-value"},
+        runtime_env={"TOKEN": "synthetic-runtime-value", "REGION": "us-1"},
+        public_runtime_env=("REGION",),
         application_modules=(),
         preserve_working=True,
     )

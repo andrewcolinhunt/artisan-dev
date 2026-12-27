@@ -50,18 +50,17 @@ class RegisteredContent:
 
     def _rows(self, path: str, ids: set[str]) -> pl.DataFrame:
         rows = (
-            self.view.physical(path).filter(pl.col("artifact_id").is_in(ids)).collect()
+            self.view.committed(path).filter(pl.col("artifact_id").is_in(ids)).collect()
         )
         if set(rows["artifact_id"]) != ids or rows.height != len(ids):
             msg = "Registered input has missing or duplicate registered content rows"
             raise StoreIntegrityError(msg)
         committer = self.view.committer
         for owner in rows["logical_commit_id"].unique():
-            control = self.view.controls.filter(pl.col("logical_commit_id") == owner)
-            if control.height != 1 or control["state"][0] != "complete":
-                msg = "Registered input lacks a completed physical owner in its captured view"
-                raise StoreIntegrityError(msg)
             if owner not in self._plans:
+                control = self.view.controls.filter(
+                    pl.col("logical_commit_id") == owner
+                )
                 self._plans[owner] = (
                     committer._control_plan(control.row(0, named=True))
                     if self.view._read is None

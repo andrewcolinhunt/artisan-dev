@@ -328,7 +328,10 @@ def _run_curator_flow(
             verify_replay_worker(operation, replay["replay_snapshot"])
 
             input_dfs = {
-                role: pl.DataFrame({"artifact_id": ids}) for role, ids in inputs.items()
+                role: pl.DataFrame(
+                    {"artifact_id": ids}, schema={"artifact_id": pl.String}
+                )
+                for role, ids in inputs.items()
             }
             associated = hydrate_associated(
                 inputs,

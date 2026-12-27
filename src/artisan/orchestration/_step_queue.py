@@ -1,4 +1,4 @@
-"""Run-wide ordering, cancellation and empty-input stops for submitted steps."""
+"""Run-wide ordering and cancellation for submitted steps."""
 
 from __future__ import annotations
 
@@ -28,7 +28,6 @@ class RunSteps:
         self.attempts: dict[str, CreatorStep | CuratorStep] = {}
         self.futures: dict[str, StepFuture] = {}
         self.cancelled = threading.Event()
-        self.stopped = False
 
     def submit(self, step: CreatorStep | CuratorStep, pool: Executor) -> StepFuture:
         """Record pending, capture ordinary creator plans, and queue one attempt."""
@@ -109,8 +108,8 @@ class RunSteps:
 
     def wait_to_start(
         self, step: CreatorStep | CuratorStep, inputs: FrozenPipelineInputs
-    ) -> StepResult | None:
-        """Wait for dependencies and return a persisted skip if the run stopped."""
+    ) -> None:
+        """Wait for dependencies and refuse to start beside an unresolved worker."""
         with self.lock:
             predecessors = tuple(
                 self.futures[identity]
@@ -131,24 +130,14 @@ class RunSteps:
         ):
             msg = "An earlier pipeline worker still has unresolved ownership"
             raise CommandOwnershipError(msg)
-        with self.lock:
-            if self.stopped:
-                self.check_cancellation(step)
-                return step.tracker.skip_pending(
-                    step.record.step_run_id, reason="pipeline_stopped"
-                )
-        return None
 
     def check_cancellation(self, step: CreatorStep | CuratorStep) -> None:
         if self.cancelled.is_set():
             step.cancel()
         step.check_cancelled()
 
-    def stop_for_empty_inputs(self, step: CreatorStep | CuratorStep) -> StepResult:
+    def skip_empty_inputs(self, step: CreatorStep | CuratorStep) -> StepResult:
+        """Skip one step whose inputs are all empty, unless cancellation came first."""
         with self.lock:
             self.check_cancellation(step)
-            result = step.tracker.skip_pending(
-                step.record.step_run_id, reason="empty_inputs"
-            )
-            self.stopped = True
-            return result
+            return step.tracker.skip_pending(step.record.step_run_id)

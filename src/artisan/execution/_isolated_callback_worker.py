@@ -46,6 +46,7 @@ from artisan.utils.command_supervisor import (
     close_command_scope,
     managed_invocation,
 )
+from artisan.utils.configuration_secrets import sensitive_environment
 from artisan.utils.external_tools import redact_values
 
 
@@ -63,6 +64,7 @@ def _callee_adapter_factory(
     bindings: PreparedLocalBindings,
     *,
     runtime_env: dict[str, str],
+    public_runtime_env: tuple[str, ...],
     inventory: tuple[Artifact, ...],
     work_root: Path,
     step_number: int | None,
@@ -85,6 +87,7 @@ def _callee_adapter_factory(
         operation,
         path,
         runtime_env=runtime_env,
+        public_runtime_env=public_runtime_env,
         input_files=input_files,
         external_files=external_files,
         step_number=step_number,
@@ -141,6 +144,7 @@ def execute_isolated_directory(isolated_dir: Path) -> None:
             adapter = _callee_adapter_factory(
                 callee_bindings,
                 runtime_env=request.runtime_env,
+                public_runtime_env=request.public_runtime_env,
                 inventory=inventory,
                 work_root=work_root,
                 step_number=request.step_number,
@@ -176,7 +180,9 @@ def execute_isolated_directory(isolated_dir: Path) -> None:
         if not isinstance(error, Exception):
             raise
         sensitive = (
-            *request.runtime_env.values(),
+            *sensitive_environment(
+                request.runtime_env, request.public_runtime_env
+            ).values(),
             *attachment_sensitive_values(),
         )
         error_type = "CommandOwnershipError" if uncertain else type(error).__name__

@@ -11,6 +11,12 @@ from unittest.mock import Mock
 
 import pytest
 from conftest import InMemoryVolume
+from fixtures.public_environment import (
+    MESSAGE,
+    PUBLIC_RUNTIME_ENV,
+    REDACTED_MESSAGE,
+    RUNTIME_ENV,
+)
 
 from artisan.composites import CompositeContext, CompositeDefinition
 from artisan.composites.base.compiler import compile_definition
@@ -898,6 +904,47 @@ def test_remote_callback_dispatcher_cancels_spawned_call_on_base_exception(
             "zero", req, call_dir=call_dir, cancel_callback=lambda _h: None
         )
     assert cancelled == [False]
+
+
+def test_callback_error_keeps_public_variables_readable(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from uuid import uuid4
+
+    from artisan.modal.callbacks import ModalCallbackCall, ModalCallbackResult
+
+    def fail() -> None:
+        raise ValueError(MESSAGE)
+
+    monkeypatch.setattr(callbacks, "_lease", threading.Lock())
+    monkeypatch.setattr(callbacks, "CALLBACK_WORKING_ROOT", tmp_path / "callbacks")
+    monkeypatch.setattr(callbacks, "verify_worker_activation", fail)
+    monkeypatch.setattr(callbacks, "try_capture_modal_task_id", lambda _r: "ta-public1")
+    callee = _make_remote_callee(
+        prepared[0], CalledOperation(ZeroBlobCallee), key="zero"
+    )
+    call = ModalCallbackCall(
+        nonce=uuid4(),
+        call_id="call-public",
+        transfer_volume_id="vo-unused",
+        transfer_prefix="/callbacks/unit-0/call-public",
+        function=callee.function,
+        runtime=callee.runtime,
+        callee_payload=callee.callee_payload,
+        request=CalleeInvocationRequest(
+            call_id="call-public",
+            selection_key="zero",
+            runtime_env=RUNTIME_ENV,
+            public_runtime_env=PUBLIC_RUNTIME_ENV,
+        ),
+    )
+    raw = invoke_callback(call.model_dump_json().encode())
+    error = ModalCallbackResult.model_validate_json(raw).error
+    assert error is not None
+    assert error.message == REDACTED_MESSAGE
+    assert "xyz" not in raw.decode()
 
 
 @pytest.mark.parametrize("failure_kind", ["input_cancellation", "ordinary_exception"])

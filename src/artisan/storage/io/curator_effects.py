@@ -74,8 +74,7 @@ class CuratorEffects(BaseModel):
         if len(file_paths) != len(set(file_paths)):
             msg = f"Commit plan {self.logical_commit_id} repeats a staged file"
             raise ValueError(msg)
-        order = [path for path in ordered_table_paths() if path in table_paths]
-        if table_paths != order:
+        if table_paths != ordered_table_paths(table_paths):
             msg = f"Commit plan {self.logical_commit_id} has invalid table order"
             raise ValueError(msg)
         terminal = self.table(TablePath.STEPS.value)
@@ -470,7 +469,7 @@ def _validate_ownership(
 def _ordered_table_files(
     files: dict[str, list[tuple[PlannedFile, CapturedParquet]]],
 ) -> list[tuple[str, list[tuple[PlannedFile, CapturedParquet]]]]:
-    return [(table, files[table]) for table in ordered_table_paths() if table in files]
+    return [(table, files[table]) for table in ordered_table_paths(files)]
 
 
 def _schema_signature(schema: dict[str, Any]) -> tuple[tuple[str, str], ...]:

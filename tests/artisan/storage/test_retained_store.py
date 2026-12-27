@@ -24,10 +24,11 @@ from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_PATH
 from artisan.storage.core.curator_reader import CuratorReader
+from artisan.storage.core.curator_view import capture_curator_view
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.core.store_format import initialize_retained_store
-from artisan.storage.core.table_schemas import FRAMEWORK_SCHEMAS
+from artisan.storage.core.table_schemas import FRAMEWORK_SCHEMAS, get_physical_schema
 from artisan.storage.io.assignment_journal import AssignmentJournal
 from artisan.storage.io.curator_plan import read_curator_plan
 from artisan.storage.io.retained_store import (
@@ -125,6 +126,21 @@ def test_configured_open_does_not_initialize_missing_store(tmp_path: Path) -> No
     assert not root.exists()
 
 
+def _pending_step() -> StepStartRecord:
+    return StepStartRecord(
+        step_run_id="a" * 32,
+        step_number=0,
+        step_name="pending",
+        operation_class="synthetic.Pending",
+        params_json="{}",
+        input_refs_json="{}",
+        compute_backend="local",
+        compute_options_json="{}",
+        output_roles_json="[]",
+        output_types_json="{}",
+    )
+
+
 @pytest.fixture
 def application_type(monkeypatch: pytest.MonkeyPatch) -> type[ArtifactTypeDef]:
     monkeypatch.setattr(ArtifactTypeDef, "_registry", dict(ArtifactTypeDef._registry))
@@ -140,6 +156,86 @@ def application_type(monkeypatch: pytest.MonkeyPatch) -> type[ArtifactTypeDef]:
         model = ApplicationCSV
 
     return ApplicationCSVType
+
+
+def _index_artifact(root: str, storage: StorageConfig, artifact_type: str) -> None:
+    pl.DataFrame(
+        [
+            {
+                "artifact_id": hashlib.md5(artifact_type.encode()).hexdigest(),
+                "artifact_type": artifact_type,
+                "origin_step_number": 0,
+                "metadata": None,
+                "logical_commit_id": "retained_result:synthetic",
+            }
+        ],
+        schema=get_physical_schema(TablePath.ARTIFACT_INDEX),
+    ).write_delta(
+        uri_join(root, TablePath.ARTIFACT_INDEX),
+        mode="append",
+        storage_options=storage.delta_storage_options(),
+    )
+
+
+def test_new_type_reads_as_empty_until_the_next_writer_creates_its_table(
+    raw_backend_fs: Backend, application_type: type[ArtifactTypeDef]
+) -> None:
+    fs, storage, base = raw_backend_fs
+    root, files = f"{base}/candidate", f"{base}/managed"
+    options = storage.delta_storage_options()
+    create_retained_store(root, files, fs=fs, storage_options=options)
+    _index_artifact(root, storage, "csv")
+    path = uri_join(root, application_type.table_path)
+    fs.rm(path, recursive=True)
+    before = _objects(fs, root)
+
+    opened = open_retained_store(root, files, fs=fs, storage_options=options)
+    assert not list(opened._snapshot(application_type.table_path).iter_frames())
+    assert _objects(fs, root) == before
+
+    create_retained_store(root, files, fs=fs, storage_options=options)
+    created = _objects(fs, root)
+    assert before.items() <= created.items()
+    assert all(item.startswith(path) for item in created.keys() - before.keys())
+    create_retained_store(root, files, fs=fs, storage_options=options)
+    assert _objects(fs, root) == created
+
+
+def test_step_admission_creates_the_table_of_a_type_registered_after_opening(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    fs = StorageConfig().filesystem()
+    committer = create_retained_store(
+        str(tmp_path / "delta"), str(tmp_path / "files"), fs=fs
+    )
+    table = tmp_path / "delta" / "artifacts" / "open_store_csv"
+    request.getfixturevalue("application_type")
+    assert not table.exists()
+    RetainedStepTracker(committer, "store-test").create_attempt(_pending_step())
+    assert table.exists()
+
+
+@pytest.mark.parametrize("action", ["open", "create", "admit"])
+def test_missing_type_table_with_indexed_artifacts_is_damage(
+    raw_backend_fs: Backend, application_type: type[ArtifactTypeDef], action: str
+) -> None:
+    fs, storage, base = raw_backend_fs
+    root, files = f"{base}/candidate", f"{base}/managed"
+    options = storage.delta_storage_options()
+    committer = create_retained_store(root, files, fs=fs, storage_options=options)
+    _index_artifact(root, storage, application_type.key)
+    fs.rm(uri_join(root, application_type.table_path), recursive=True)
+    before = _objects(fs, root)
+    with pytest.raises(
+        StoreIntegrityError,
+        match="missing required table 'artifacts/open_store_csv'.*'open_store_csv'",
+    ):
+        if action == "admit":
+            RetainedStepTracker(committer, "store-test").create_attempt(_pending_step())
+        else:
+            method = open_retained_store if action == "open" else create_retained_store
+            method(root, files, fs=fs, storage_options=options)
+    assert _objects(fs, root) == before
 
 
 def test_create_and_open_validate_all_registered_tables_without_writes(
@@ -195,6 +291,38 @@ def test_explicit_create_finishes_same_domain_interrupted_initialization(
     assert _objects(fs, root) == completed
 
 
+@pytest.mark.parametrize(
+    "table",
+    [
+        ArtifactTypeDef.get("csv").table_path,
+        TablePath.STEPS.value,
+        ASSIGNMENT_DECISIONS_PATH,
+    ],
+)
+def test_log_folder_without_a_commit_counts_as_a_missing_table(
+    raw_backend_fs: Backend, table: str
+) -> None:
+    """A process killed while it creates a table leaves only the folder."""
+    fs, _, base = raw_backend_fs
+    root, files = f"{base}/candidate", f"{base}/managed"
+    create_retained_store(root, files, fs=fs)
+    fs.rm(uri_join(root, table), recursive=True)
+    fs.makedirs(uri_join(root, table, "_delta_log"))
+
+    if table == ArtifactTypeDef.get("csv").table_path:
+        committer = open_retained_store(root, files, fs=fs)
+        assert table not in {
+            item.table_path for item in capture_curator_view(committer).tables
+        }
+    else:
+        with pytest.raises(StoreIntegrityError, match="missing required table"):
+            open_retained_store(root, files, fs=fs)
+
+    create_retained_store(root, files, fs=fs)
+    committer = open_retained_store(root, files, fs=fs)
+    RetainedStepTracker(committer, "store-test").create_attempt(_pending_step())
+
+
 def test_create_does_not_repair_a_missing_table_after_lifecycle_data(
     raw_backend_fs: Backend,
 ) -> None:
@@ -203,20 +331,7 @@ def test_create_does_not_repair_a_missing_table_after_lifecycle_data(
     committer = create_retained_store(
         root, files, fs=fs, storage_options=storage.delta_storage_options()
     )
-    RetainedStepTracker(committer, "store-test").create_attempt(
-        StepStartRecord(
-            step_run_id="a" * 32,
-            step_number=0,
-            step_name="pending",
-            operation_class="synthetic.Pending",
-            params_json="{}",
-            input_refs_json="{}",
-            compute_backend="local",
-            compute_options_json="{}",
-            output_roles_json="[]",
-            output_types_json="{}",
-        )
-    )
+    RetainedStepTracker(committer, "store-test").create_attempt(_pending_step())
     fs.rm(uri_join(root, PROJECTION_TABLES[0].table_path), recursive=True)
     before = _objects(fs, root)
     with pytest.raises(StoreIntegrityError, match="after retained store data"):
@@ -244,6 +359,7 @@ def test_open_rejects_missing_or_changed_required_table_without_repair(
     create_retained_store(
         root, files, fs=fs, storage_options=storage.delta_storage_options()
     )
+    _index_artifact(root, storage, "csv")
     path = uri_join(root, table)
     fs.rm(path, recursive=True)
     if changed == "schema":

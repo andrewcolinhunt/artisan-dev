@@ -37,7 +37,7 @@ from artisan.orchestration.runners.local import LocalRunner
 from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
 from artisan.schemas.specs.input_models import FrozenInputContext
 from artisan.utils.command_supervisor import managed_invocation
-from artisan.utils.external_tools import run_command
+from artisan.utils.external_tools import ExternalToolError, run_command
 
 
 @pytest.fixture
@@ -46,7 +46,8 @@ def software(tmp_path: Path) -> LocalSoftware:
         tmp_path / "prepared-cache",
         tmp_path / "launchers/pixi",
         Path("/usr/bin/env"),
-        {"SERVICE_TOKEN": "synthetic-runtime-value"},
+        {"SERVICE_TOKEN": "synthetic-runtime-value", "SLURM_PROCID": "0"},
+        ("SLURM_PROCID",),
     )
 
 
@@ -146,6 +147,28 @@ print(json.dumps({
     assert measured["home"] == str(tmp_path / "command/home")
     assert measured["pid"] != os.getpid()
     assert measured["python"] == sys.executable
+
+
+def test_managed_python_error_keeps_public_variables_readable(
+    software: LocalSoftware, tmp_path: Path
+) -> None:
+    environment = ObservedCommandEnvironment(
+        observe_current_worker(TRANSPORT_PACKAGES),
+        tmp_path / "command",
+        software.runtime_env,
+        local_software=software,
+        public_env=software.public_runtime_env,
+    )
+    program = """
+import sys
+from artisan.execution.local_software import local_software
+software = local_software()
+token = software.runtime_env["SERVICE_TOKEN"]
+sys.exit(f"part 10 of 1001 {software.public_runtime_env} {token}")
+"""
+    with managed_invocation(), pytest.raises(ExternalToolError) as error:
+        run_command(environment, ["python", "-I", "-c", program])
+    assert "part 10 of 1001 ('SLURM_PROCID',) <redacted>" in str(error.value)
 
 
 def test_observed_worker_does_not_capture_internal_software_locator(

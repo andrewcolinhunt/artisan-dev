@@ -191,6 +191,7 @@ def select_local_software(
         operation,
         path,
         runtime_env=software.runtime_env,
+        public_runtime_env=software.public_runtime_env,
         input_files=files,
         external_files=installations,
     )

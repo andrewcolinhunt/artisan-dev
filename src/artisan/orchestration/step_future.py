@@ -125,7 +125,8 @@ class StepFuture:
 
         Returns:
             The terminal summary bound to its store and step attempt. For each
-            available role, ``output(role)`` selects the output published by that attempt.
+            available role, ``output(role)`` selects the output published by that
+            attempt. A skipped step's declared roles select nothing.
 
         Raises:
             TimeoutError: If timeout expires before completion.
@@ -139,4 +140,4 @@ class StepFuture:
                 f"did not complete within {timeout}s"
             )
             raise TimeoutError(msg) from None
-        return result._bind_source(self._source)
+        return result._bind_source(self._source, declared_outputs=self._output_types)

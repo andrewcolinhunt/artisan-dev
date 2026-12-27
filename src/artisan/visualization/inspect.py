@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
@@ -173,8 +174,10 @@ def inspect_pipeline(
 
     Returns:
         DataFrame with columns: step, operation, status, progress, produced,
-        duration. ``status`` uses the authoritative lifecycle vocabulary,
-        including pending and running attempts.
+        duration, error. ``status`` uses the authoritative lifecycle vocabulary,
+        including pending and running attempts. ``error`` is a shortened, single
+        line summary of why units or the step failed; ``inspect_failures``
+        returns the full text.
 
     Raises:
         FileNotFoundError: If steps table doesn't exist.
@@ -211,6 +214,7 @@ def inspect_pipeline(
         summaries = build_retained_step_statuses(
             committer, snapshot, rows, states, counts
         )
+    errors = {state.step_number: state.error for state in states}
     return pl.DataFrame(
         [
             {
@@ -220,6 +224,7 @@ def inspect_pipeline(
                 "progress": format_step_progress(item),
                 "produced": item.produced,
                 "duration": item.duration,
+                "error": _short_error(errors[item.step_number]),
             }
             for item in summaries
         ],
@@ -230,19 +235,43 @@ def inspect_pipeline(
             "progress": pl.String,
             "produced": pl.String,
             "duration": pl.String,
+            "error": pl.String,
         },
     )
+
+
+_MAX_SHORT_ERROR = 200
+_TRACEBACK_FRAMES = re.compile(
+    r"Traceback \(most recent call last\):|^  File \".*\", line \d+.*(?:\n    .*)*",
+    re.MULTILINE,
+)
+
+
+def _short_error(error: str | None) -> str | None:
+    """Reduce a step error to one bounded line without its traceback frames.
+
+    A step joins its units' errors with ``"; "``, so repeated parts are kept once.
+    """
+    if error is None:
+        return None
+    message = " ".join(_TRACEBACK_FRAMES.sub("", error).split())
+    message = "; ".join(dict.fromkeys(message.split("; ")))
+    if len(message) <= _MAX_SHORT_ERROR:
+        return message
+    return message[: _MAX_SHORT_ERROR - 3] + "..."
 
 
 _FAILURES_SCHEMA: dict[str, DataType | DataTypeClass] = {
     "step": pl.Int32,
     "operation": pl.String,
+    "scope": pl.String,
     "execution_run_id": pl.String,
     "timestamp_start": pl.Datetime("us", "UTC"),
     "code": pl.String,
     "recovery_hint": pl.String,
     "field": pl.String,
     "suggestions": pl.List(pl.String),
+    "units": pl.String,
     "error": pl.String,
     "log": pl.String,
 }
@@ -256,33 +285,48 @@ def inspect_failures(
     fs: AbstractFileSystem | None = None,
     files_root: str | None = None,
 ) -> pl.DataFrame:
-    """Report failed executions and their structured errors.
+    """Report every failure and its reason, once, at its narrowest scope.
 
-    Exact terminal selections identify original failed deliveries and curator
-    executions. Optional curator and scientific diagnostics supply structured
-    fields and log references. Failures retain their durable error and original
-    ID; unavailable timestamps and logs remain null.
+    ``scope`` says what a row describes:
 
-    Complements ``inspect_pipeline`` (the step overview): this surfaces the
-    failed *executions* within any step, including partial failures inside
-    a terminal step attempt.
+    - ``execution``: one failed execution. Optional diagnostics supply its
+      structured fields and log reference.
+    - ``unit``: units that failed without an execution record, such as those of
+      a crashed worker. Units of a step that share an error share a row, and
+      ``units`` lists their indexes, such as ``"0-3, 7"``. A long list is cut
+      short and ends with the number of units.
+    - ``step``: a step that failed for a reason that none of its other rows
+      state, such as invalid inputs found before any unit ran.
+
+    Unit and step rows have no execution ID, structured fields or log. Units that
+    a cancellation stopped are reported too. A step cancelled before its units
+    were recorded can have no stored reason. It has no row, and
+    ``inspect_pipeline`` shows it as ``cancelled``.
 
     Args:
         delta_root: Path to Delta Lake root.
-        pipeline_run_id: Exact run whose execution participation to inspect.
-            Reused executions appear at their current logical positions while
-            retaining source execution/log identity. None reports executions
-            across all runs at their origin steps.
+        pipeline_run_id: Exact run to inspect. Only the current attempt of each
+            step number counts. A step submitted again after ``resume()`` gets
+            a new number, so the failed step keeps its rows. Reused
+            executions appear at their current logical positions while
+            retaining source execution/log identity. None reports the failures
+            of every attempt in every run at their origin steps, including
+            attempts that a later one replaced.
         storage_options: Delta-rs storage options for cloud backends.
         fs: Filesystem for existence checks. Local if None.
         files_root: Managed carrier root; required for nonlocal/custom storage.
 
     Returns:
-        DataFrame with columns: step, operation, execution_run_id, timestamp_start, code,
-        recovery_hint, field, suggestions, error, log. ``log`` is the
-        relative fragment ``YYYYMMDD/YYYYMMDDTHHMMSSffffffZ_executionID.log``;
-        prefix it with ``<runs_dir>/logs/failures/``. Rows sort by source
-        start time, execution ID, then current step, oldest first.
+        DataFrame with columns: step, operation, scope, execution_run_id,
+        timestamp_start, code, recovery_hint, field, suggestions, units, error,
+        log. ``error`` is the full stored text and is never empty.
+        ``operation`` is the step name when the step failed before an operation
+        was recorded.
+        ``timestamp_start`` is when the execution started, or the step attempt
+        for unit and step rows; it is null when it was not recorded. ``log`` is
+        the relative fragment ``YYYYMMDD/YYYYMMDDTHHMMSSffffffZ_executionID.log``;
+        prefix it with ``<runs_dir>/logs/failures/``. Rows sort by start time,
+        execution ID, then current step, oldest first.
 
     Raises:
         IncompatibleStoreError: The root lacks the current store-format contract.
@@ -308,6 +352,9 @@ _RECOVERY_ACTIONS = {
 """Deterministic recovery_hint → next-action mapping (no heuristics)."""
 
 _DEFAULT_ACTION = "Read the failure log for the full error and traceback."
+_NO_EXECUTION_ACTION = (
+    "Read the error of each unit and step failure; they have no execution or log."
+)
 
 
 class DiagnosisUpstreamScope(BaseModel):
@@ -327,14 +374,14 @@ class RunDiagnosis(BaseModel):
     Attributes:
         pipeline_run_id: The diagnosed run.
         last_status: The run's most recent step status, or None if unknown.
-        failed_steps: One deserialized ``inspect_failures`` row per failed
-            execution in the run.
+        failed_steps: The run's ``inspect_failures`` rows. Only rows with
+            ``execution`` scope have an execution ID.
         similar_runs: Recent runs whose ``last_status`` was ``failed``,
             excluding this run (context for a recurring failure).
         upstream_edges: Backward provenance edges from the artifacts the
             failed steps produced, deduplicated and depth-bounded.
         suggested_actions: Deterministic next actions derived from the
-            failed steps' ``recovery_hint`` values.
+            failed steps' ``recovery_hint`` values and scopes.
         matching_failed_run_count: All other failed run rollups before the
             recent-run window is applied; not a causal similarity count.
         similar_run_limit: Maximum number of recent failed runs retained.
@@ -374,17 +421,14 @@ def diagnose_run(
         files_root: Managed carrier root; required for nonlocal/custom storage.
 
     Returns:
-        A ``RunDiagnosis``. An initialized store without failed executions
-        yields a diagnosis with no failed steps.
+        A ``RunDiagnosis``. A run without failures yields a diagnosis with no
+        failed steps.
 
     Raises:
         IncompatibleStoreError: The root lacks the current store-format contract.
         FileNotFoundError: Required tables are missing after store-format
             validation, propagated from the underlying readers.
     """
-    from artisan.orchestration.engine.retained_execution_query import (
-        _execution_membership,
-    )
     from artisan.orchestration.engine.retained_run_status import _summarize_runs
     from artisan.storage.core.step_history import (
         read_step_history,
@@ -398,9 +442,7 @@ def diagnose_run(
     with read_view(committer) as (snapshot, view):
         lifecycle, attempts = read_step_history(snapshot)
         states = select_current_steps(attempts, pipeline_run_id)
-        failed_steps = _failure_rows(
-            committer, _execution_membership(snapshot, states)
-        ).to_dicts()
+        failed_steps = _failure_rows(snapshot, lifecycle, states).to_dicts()
         runs = _summarize_runs(lifecycle, attempts).to_dicts()
         edges, scope = _failure_upstream_edges(committer, view, failed_steps)
     return _diagnosis(pipeline_run_id, failed_steps, runs, edges, scope)
@@ -440,8 +482,11 @@ def _diagnosis(
             _RECOVERY_ACTIONS.get(hint, _DEFAULT_ACTION) for hint in sorted(hints)
         )
     )
-    if not suggested and failed_steps:
+    executions = [step for step in failed_steps if step["execution_run_id"]]
+    if not suggested and executions:
         suggested = [_DEFAULT_ACTION]
+    if len(executions) < len(failed_steps):
+        suggested.append(_NO_EXECUTION_ACTION)
 
     return RunDiagnosis(
         pipeline_run_id=pipeline_run_id,
@@ -463,7 +508,11 @@ def _failure_upstream_edges(
     """Read failed-output membership and provenance from the same captured view."""
     from artisan.storage.core.provenance_store import ProvenanceStore
 
-    execution_ids = {step["execution_run_id"] for step in failed_steps}
+    execution_ids = {
+        step["execution_run_id"]
+        for step in failed_steps
+        if step["execution_run_id"] is not None
+    }
     if not execution_ids:
         return [], DiagnosisUpstreamScope()
     output_ids = (
@@ -574,10 +623,20 @@ def inspect_step(
         )
         for kind in sorted(set(membership["artifact_type"])):
             ids = set(membership.filter(pl.col("artifact_type") == kind)["artifact_id"])
-            model = ArtifactTypeDef.get_model(kind) if kind in ArtifactTypes else None
+            if kind not in ArtifactTypes:
+                all_rows.extend(
+                    {
+                        "name": artifact_id[:16],
+                        "artifact_type": kind,
+                        "step": step_number,
+                        "details": "type not registered",
+                    }
+                    for artifact_id in ids
+                )
+                continue
             columns = (
                 _INSPECT_STEP_ARRAY_COLUMNS
-                if model is not None and issubclass(model, ArrayArtifact)
+                if issubclass(ArtifactTypeDef.get_model(kind), ArrayArtifact)
                 else None
             )
             rows = registered_rows(
@@ -851,6 +910,11 @@ def inspect_arrays(
 ) -> pl.DataFrame:
     """Inspect ArrayArtifact and subclass descriptors without reading payloads.
 
+    An artifact whose type is not registered in this process may be an array.
+    Unless ``artifact_type`` is given, it has a row with only ``name``,
+    ``artifact_type``, ``step`` and ``artifact_id``, whatever ``array_name`` is
+    selected. Load the module that registers the type to read the rest.
+
     Args:
         delta_root: Path to Delta Lake root.
         step_number: Origin step by default, or current logical step when a
@@ -906,12 +970,21 @@ def inspect_arrays(
             step_number=step_number,
             artifact_type=str(artifact_type) if artifact_type is not None else None,
         )
-        if artifact_type is None:
-            membership = membership.filter(
-                pl.col("artifact_type").is_in(list(target_types))
-            )
         for kind in sorted(set(membership["artifact_type"])):
             sub = membership.filter(pl.col("artifact_type") == kind)
+            if kind not in ArtifactTypes:
+                entries.extend(
+                    {
+                        "name": row["artifact_id"][:16],
+                        "artifact_type": kind,
+                        "step": row["current_step_number"],
+                        "artifact_id": row["artifact_id"],
+                    }
+                    for row in sub.iter_rows(named=True)
+                )
+                continue
+            if kind not in target_types:
+                continue
             ids = set(sub["artifact_id"])
             rows = registered_rows(
                 snapshot,

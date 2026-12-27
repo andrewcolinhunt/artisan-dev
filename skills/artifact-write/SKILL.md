@@ -67,8 +67,9 @@ inspection does not make internal helpers public: authoring imports come from
   JSON-encoded metadata; `pl.Int32` for origin steps; `pl.Binary` for content;
   `pl.Int64` for byte sizes. Use supported scalar columns for other fields.
   Encode structured fields as JSON strings instead of nested List/Struct
-  columns. Stores enforce exact schemas: use a fresh Delta root when adding a
-  type or changing its schema; registration does not migrate an existing store.
+  columns. Stores enforce exact schemas. An existing store accepts a new
+  type; to change the columns of a type it already holds, use a new `key` and
+  `table_path`.
 - **Drafts and identity:** A factory accepts payload, name where applicable,
   and step number, derives descriptors, and returns an unfinalized `cls`.
   Operations choose names and declare exact parents, then return drafts for finalization.

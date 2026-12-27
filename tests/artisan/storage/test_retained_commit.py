@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import shutil
@@ -27,6 +28,7 @@ from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_PATH
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.io import retained_commit
+from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_effects import (
     read_retained_plan,
     retained_plan_directory,
@@ -452,3 +454,107 @@ def test_controller_process_death_recovers_only_claimed_exact_effects(
     plan = reopened.recover(receipt.delivery.attempt.assignment)
     assert reopened.accepted_projection(receipt) == case.projection
     assert reopened.recover(receipt.delivery.attempt.assignment) == plan
+
+
+def _interrupt_after(
+    monkeypatch: pytest.MonkeyPatch,
+    committer: RetainedCommitter,
+    boundary: str,
+    table_path: str | None,
+) -> None:
+    def stop(reached: str, _receipt: object, reached_table: str | None) -> None:
+        if (reached, reached_table if boundary == "table" else None) == (
+            boundary,
+            table_path,
+        ):
+            msg = "interrupted controller"
+            raise RuntimeError(msg)
+
+    monkeypatch.setattr(committer, "_checkpoint", stop)
+
+
+def _duplicate_artifact_rows(committer: RetainedCommitter) -> dict[str, int]:
+    duplicates = {}
+    for path, key in {
+        "artifacts/csvs": ["artifact_id"],
+        TablePath.ARTIFACT_INDEX.value: ["artifact_id"],
+        TablePath.ARTIFACT_LOCATIONS.value: ["artifact_id", "uri"],
+    }.items():
+        rows = pl.read_delta(
+            f"{committer.delta_root}/{path}",
+            storage_options=committer.storage_options,
+        )
+        duplicates[path] = rows.height - rows.select(key).unique().height
+    return duplicates
+
+
+@pytest.mark.parametrize(
+    ("boundary", "table_path"),
+    [crash for crash in _CRASHES if crash[0] not in {"complete", "cleanup"}],
+)
+def test_interrupted_commit_recovers_after_equal_content_was_committed_again(
+    raw_backend_fs,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: str,
+    table_path: str | None,
+) -> None:
+    fs, storage, root = raw_backend_fs
+    committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
+    case, interrupted = admit_case(committer, tmp_path / "worker")
+    repeated = admit_prepared_case(committer, case, unit_index=1)
+    with monkeypatch.context() as patch:
+        _interrupt_after(patch, committer, boundary, table_path)
+        with pytest.raises(RuntimeError, match="interrupted controller"):
+            committer.accept(interrupted)
+
+    controller = open_committer(committer.delta_root, fs, storage)
+    controller.accept(repeated)
+    assert controller.accepted_projection(repeated) == case.projection
+
+    assignment = interrupted.delivery.attempt.assignment
+    for stopped_table in [path for state, path in _CRASHES if state == "table"]:
+        controller = open_committer(committer.delta_root, fs, storage)
+        with monkeypatch.context() as patch:
+            _interrupt_after(patch, controller, "table", stopped_table)
+            with pytest.raises(RuntimeError, match="interrupted controller"):
+                controller.recover(assignment)
+    controller = open_committer(committer.delta_root, fs, storage)
+    controller.recover(assignment)
+    assert set(_duplicate_artifact_rows(controller).values()) == {0}
+    for receipt in (interrupted, repeated):
+        assert controller.accepted_projection(receipt) == case.projection
+
+
+@pytest.mark.parametrize("order", itertools.permutations(range(3)))
+def test_interrupted_commits_with_equal_content_recover_in_any_order(
+    raw_backend_fs,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    order: tuple[int, ...],
+) -> None:
+    fs, storage, root = raw_backend_fs
+    committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
+    case, first = admit_case(committer, tmp_path / "worker")
+    receipts = [
+        first,
+        *(admit_prepared_case(committer, case, unit_index=index) for index in (1, 2)),
+    ]
+    last_artifact_table = [path for state, path in _CRASHES if state == "table"][-1]
+    for receipt, table_path in zip(
+        receipts,
+        ("artifacts/csvs", TablePath.ARTIFACT_INDEX.value, last_artifact_table),
+        strict=True,
+    ):
+        controller = open_committer(committer.delta_root, fs, storage)
+        with monkeypatch.context() as patch:
+            _interrupt_after(patch, controller, "table", table_path)
+            with pytest.raises(RuntimeError, match="interrupted controller"):
+                controller.accept(receipt)
+
+    controller = open_committer(committer.delta_root, fs, storage)
+    for position in order:
+        controller.recover(receipts[position].delivery.attempt.assignment)
+    assert set(_duplicate_artifact_rows(controller).values()) == {0}
+    for receipt in receipts:
+        assert controller.accepted_projection(receipt) == case.projection

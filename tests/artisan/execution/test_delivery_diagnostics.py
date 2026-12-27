@@ -14,6 +14,12 @@ from typing import Any, ClassVar, Literal
 
 import pytest
 from fixtures.commands import IdentityCommandEnvironment
+from fixtures.public_environment import (
+    MESSAGE,
+    PUBLIC_RUNTIME_ENV,
+    REDACTED_MESSAGE,
+    RUNTIME_ENV,
+)
 from fsspec.implementations.local import LocalFileSystem
 from pydantic import BaseModel
 
@@ -41,6 +47,7 @@ from artisan.schemas.execution.assignment import (
     SuccessfulDelivery,
 )
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
+from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.operation_config.tool_spec import ToolSpec
 from artisan.schemas.specs.input_models import PostprocessInput, PreprocessInput
 from artisan.storage.io.retained_seal import (
@@ -102,6 +109,18 @@ class _CommandMetric(OperationDefinition):
         return result
 
 
+class _SchedulerFailure(_CommandMetric):
+    """Show scheduler numbers and a private value in a command and in the error."""
+
+    name = "scheduler_failure"
+
+    def execute_command(self, inputs: dict[str, Any]) -> list[str]:
+        return [sys.executable, "-c", "import sys; print(sys.argv[1])", MESSAGE]
+
+    def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
+        raise ValueError(MESSAGE)
+
+
 class _TwoCalls(CompositeDefinition):
     name = "diagnostic_two_calls"
     inputs: ClassVar = {}
@@ -160,14 +179,16 @@ class _DirectSoftware:
         *,
         working_root: Path,
         runtime_env: Mapping[str, str],
+        public_runtime_env: tuple[str, ...] = (),
     ) -> ExecuteAdapter:
         return lambda _operation, _path: PreparedExecuteRouter(
             None,
             pixi=Path("unused-test-launcher"),
             system_env=Path("/usr/bin/env"),
             runtime_env=runtime_env,
-            command_environment=lambda _root, _witness: IdentityCommandEnvironment(),
-            sensitive_values=tuple(runtime_env.values()),
+            command_environment=lambda _root, _witness: IdentityCommandEnvironment(
+                env=runtime_env, public_env=public_runtime_env
+            ),
         )
 
 
@@ -200,6 +221,8 @@ def _run(
     sink: Callable[[DeliveryDiagnostics], None],
     *,
     assignment: Assignment | None = None,
+    runtime_env: Mapping[str, str] | None = None,
+    public_runtime_env: tuple[str, ...] = (),
 ) -> SealedDelivery:
     def seal(success: SuccessfulDelivery, result: PlanExecution) -> SealedDelivery:
         return stage_retained_result(
@@ -215,7 +238,8 @@ def _run(
         _DirectSoftware(),
         seal,
         working_root=tmp_path / "work",
-        runtime_env={"DIAGNOSTIC_VALUE": _SECRET},
+        runtime_env=runtime_env or {"DIAGNOSTIC_VALUE": _SECRET},
+        public_runtime_env=public_runtime_env,
         diagnostic_sink=sink,
     )
 
@@ -299,6 +323,47 @@ def test_delivery_failure_preserves_phase_redacts_secrets_and_never_seals(
     assert diagnostic.delivery.delivery_id in text
     assert f"Phase: {phase}" in text
     assert not (tmp_path / "staging").exists()
+
+
+def test_public_variables_leave_errors_logs_and_command_records_readable(
+    tmp_path: Path,
+) -> None:
+    captured: list[DeliveryDiagnostics] = []
+    with pytest.raises(AssignmentExecutionError) as error:
+        _run(
+            tmp_path,
+            captured.append,
+            assignment=_assignment(_SchedulerFailure),
+            runtime_env=RUNTIME_ENV,
+            public_runtime_env=PUBLIC_RUNTIME_ENV,
+        )
+    assert str(error.value).endswith(f"ValueError: {REDACTED_MESSAGE}")
+    (diagnostic,) = captured
+    (invocation,) = diagnostic.invocations
+    assert invocation.error is not None
+    assert invocation.error.endswith(f"ValueError: {REDACTED_MESSAGE}")
+    assert invocation.tool_output is not None
+    assert REDACTED_MESSAGE in invocation.tool_output
+    (command,) = invocation.command_recording.commands
+    assert command.requested_argv[-1] == REDACTED_MESSAGE
+    assert command.required_environment == ["API_KEY"]
+    log = recording._failure_log(diagnostic).decode()
+    assert log.count("<redacted>") == log.count(REDACTED_MESSAGE)
+    assert "xyz" not in log
+    line = _SchedulerFailure.postprocess.__code__.co_firstlineno + 1
+    assert f'File "{__file__}", line {line}, in postprocess' in log
+
+
+def test_storage_options_hide_long_text_whatever_the_provider_calls_it() -> None:
+    recorder = recording.DeliveryRecorder(
+        sensitive_values=(),
+        storage=StorageConfig(
+            options={"account_key": "synthetic-key", "anon": True, "retries": 1},
+            delta_options={"region": "us-1", "session": "synthetic-session"},
+        ),
+    )
+    message = "synthetic-key synthetic-session True 1 us-1"
+    assert recorder.redactor.sanitize(message) == "<redacted> <redacted> True 1 us-1"
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -827,9 +892,13 @@ def test_execute_assignment_ignores_non_observed_gpu_host_attribute(
             *,
             working_root: Path,
             runtime_env: Mapping[str, str],
+            public_runtime_env: tuple[str, ...] = (),
         ) -> ExecuteAdapter:
             router = super().create_adapter(
-                assignment, working_root=working_root, runtime_env=runtime_env
+                assignment,
+                working_root=working_root,
+                runtime_env=runtime_env,
+                public_runtime_env=public_runtime_env,
             )
 
             class _Adapter:

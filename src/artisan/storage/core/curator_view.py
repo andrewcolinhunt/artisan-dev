@@ -18,6 +18,7 @@ from artisan.schemas.execution.curator_admission import (
 )
 from artisan.schemas.execution.curator_cache import CuratorCacheExclusion
 from artisan.storage.core.committed_scan import _visibility_expression
+from artisan.storage.core.curator_lineage import AcceptedLineage, accepted_lineage
 from artisan.storage.core.curator_membership import (
     ACCEPTED_MEMBERSHIP_SCHEMA,
     ACCEPTED_STEP_VIEW,
@@ -38,6 +39,7 @@ from artisan.storage.core.table_schemas import (
 )
 from artisan.storage.io.curator_admission import read_curator_admission
 from artisan.storage.io.curator_plan import CuratorCommitPlan
+from artisan.storage.io.delta_files import table_exists
 from artisan.storage.io.input_registration_plan import REGISTRATION_TABLES
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_plan import retained_table_paths
@@ -45,6 +47,7 @@ from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.utils.path import uri_join
 
 if TYPE_CHECKING:
+    from artisan.schemas.orchestration.step_state import StepState
     from artisan.storage.cache.curator_dependencies import CuratorReadRecorder
 
 
@@ -62,7 +65,7 @@ def capture_curator_view(
         (
             path
             for path in paths
-            if committer.fs.exists(uri_join(committer.delta_root, path, "_delta_log"))
+            if table_exists(uri_join(committer.delta_root, path), fs=committer.fs)
         ),
     )
 
@@ -122,6 +125,8 @@ class CuratorView:
             )
         )
         self._projections: RetainedProjections | None = None
+        self._metadata_read: RetainedReadSnapshot | None = None
+        self._step_states: list[StepState] | None = None
         self._read_recorder: CuratorReadRecorder | None = None
         self._admission: CuratorAdmission | None = None
         self._pipeline_run_id: str | None = None
@@ -191,6 +196,16 @@ class CuratorView:
             .sort("step_number", "role", "artifact_id")
         )
 
+    def accepted_lineage(self, *, before_step: int) -> AcceptedLineage:
+        """Read the exact ancestry of the owning run's outputs and this curator's inputs."""
+        self._observe(ACCEPTED_STEP_VIEW)
+        self._bind_owning_run()
+        return accepted_lineage(self, before_step=before_step)
+
+    def _bind_owning_run(self) -> None:
+        if self._admission is not None and self._pipeline_run_id is None:
+            self._pipeline_run_id = owning_pipeline_run(self, self._admission)
+
     def exclude_cache(self, reason: CuratorCacheExclusion) -> None:
         """Record an unsupported authored dependency without preventing execution."""
         if self._read_recorder is not None:
@@ -235,8 +250,7 @@ class CuratorView:
         table_path = table.value if isinstance(table, TablePath) else table
         self._observe(table_path)
         if table_path == ACCEPTED_STEP_VIEW:
-            if self._admission is not None and self._pipeline_run_id is None:
-                self._pipeline_run_id = owning_pipeline_run(self, self._admission)
+            self._bind_owning_run()
             return accepted_step_frame(self).lazy()
         if table_path == TablePath.LOGICAL_COMMITS.value:
             return self.controls.lazy()
@@ -297,7 +311,7 @@ class CuratorView:
             ):
                 msg = "Raw registration owns an undeclared curator table effect"
                 raise StoreIntegrityError(msg)
-        visible = physical.filter(_visibility_expression(table_path, self.controls))
+        visible = self.committed(table_path)
         if table_path in {
             TablePath.ARTIFACT_EDGES.value,
             TablePath.EXECUTION_EDGES.value,
@@ -331,6 +345,12 @@ class CuratorView:
                 if admission.record.replay_of_execution_run_id is not None:
                     owners.append(plan.logical_commit_id)
         return tuple(owners)
+
+    def committed(self, table_path: str) -> pl.LazyFrame:
+        """Read rows with their owners, ignoring copies from unfinished commits."""
+        return self.physical(table_path).filter(
+            _visibility_expression(table_path, self.controls)
+        )
 
     def physical(self, table_path: str) -> pl.LazyFrame:
         """Read registered physical metadata or content at its captured version."""

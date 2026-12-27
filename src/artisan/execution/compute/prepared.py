@@ -109,10 +109,10 @@ class PreparedCommandEnvironment:
     witness: WitnessInvocation | None = None
     gpu: NativeGPUAllocation | None = None
     local_software: LocalSoftware | None = None
+    public_env: tuple[str, ...] = ()
     _activation_env: Mapping[str, str] | None = field(
         default=None, init=False, repr=False, compare=False
     )
-    public_env: ClassVar[tuple[str, ...]] = ()
     cancellation_scope: ClassVar[Literal["process_group"]] = "process_group"
 
     def __post_init__(self) -> None:
@@ -281,6 +281,7 @@ class PreparedExecuteRouter(ExecuteRouter):
         pixi: Path,
         system_env: Path,
         runtime_env: Mapping[str, str],
+        public_runtime_env: tuple[str, ...] = (),
         command_environment: Callable[
             [Path, WitnessInvocation | None], CommandEnvironment
         ]
@@ -295,6 +296,7 @@ class PreparedExecuteRouter(ExecuteRouter):
         self.pixi = pixi
         self.system_env = system_env
         self.runtime_env = freeze_runtime_injections(runtime_env)
+        self.public_runtime_env = public_runtime_env
         native_gpu_environment(gpu, self.runtime_env)
         self.gpu = gpu
         self.command_environment = command_environment
@@ -354,6 +356,7 @@ class PreparedExecuteRouter(ExecuteRouter):
                         witness,
                         self.gpu,
                         self.local_software,
+                        self.public_runtime_env,
                     )
                 prepared = (
                     inputs.inputs

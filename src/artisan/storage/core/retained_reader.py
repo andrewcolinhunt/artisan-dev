@@ -13,7 +13,7 @@ import polars as pl
 
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.artifact.base import Artifact
-from artisan.schemas.artifact.registry import ArtifactTypeDef
+from artisan.schemas.artifact.registry import ArtifactTypeDef, unregistered_type_error
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import AssignmentIdentity, SealedDelivery
 from artisan.schemas.provenance.occurrence import ArtifactOccurrence, OccurrenceAddress
@@ -48,6 +48,53 @@ class AcceptedArtifact:
     artifact: Artifact
 
 
+class UnregisteredArtifact(AcceptedArtifact):
+    """An accepted occurrence whose artifact type this process has not registered."""
+
+    def __init__(self, reference: AcceptedProducer, artifact_type: str) -> None:
+        object.__setattr__(self, "reference", reference)
+        object.__setattr__(self, "artifact_type", artifact_type)
+
+    @property
+    def artifact(self) -> Artifact:
+        """Fail on access, so other artifacts in the same result stay readable."""
+        raise unregistered_type_error(self.__dict__["artifact_type"])
+
+
+class AcceptedContent(Mapping[OccurrenceAddress, Artifact]):
+    """One result's artifacts, where an unregistered type fails only its own lookup."""
+
+    def __init__(
+        self,
+        loaded: Mapping[OccurrenceAddress, Artifact],
+        unregistered: Mapping[OccurrenceAddress, str],
+    ) -> None:
+        self.unregistered = MappingProxyType(dict(unregistered))
+        self._loaded = dict(loaded)
+
+    def __getitem__(self, address: OccurrenceAddress) -> Artifact:
+        if address in self.unregistered:
+            raise unregistered_type_error(self.unregistered[address])
+        return self._loaded[address]
+
+    def __contains__(self, address: object) -> bool:
+        return address in self._loaded or address in self.unregistered
+
+    def __iter__(self) -> Iterator[OccurrenceAddress]:
+        return iter((*self._loaded, *self.unregistered))
+
+    def __len__(self) -> int:
+        return len(self._loaded) + len(self.unregistered)
+
+    def accepted(
+        self, reference: AcceptedProducer, address: OccurrenceAddress
+    ) -> AcceptedArtifact:
+        """Bind one occurrence to its source without reading an unregistered type."""
+        if address in self.unregistered:
+            return UnregisteredArtifact(reference, self.unregistered[address])
+        return AcceptedArtifact(reference, self._loaded[address])
+
+
 @dataclass(frozen=True)
 class AcceptedRole:
     role: str
@@ -60,7 +107,7 @@ class AcceptedResult:
 
     receipt: SealedDelivery
     projection: BoundaryProjection
-    artifacts: Mapping[OccurrenceAddress, Artifact]
+    artifacts: AcceptedContent
     outputs: tuple[AcceptedRole, ...]
     support: tuple[AcceptedArtifact, ...]
 
@@ -127,22 +174,28 @@ class RetainedReader:
         plan = snapshot.verified_plan(receipt)
         projection = snapshot.projection_metadata(receipt)
         content = self._content(plan, snapshot)
-        artifacts = {}
+        registered = ArtifactTypeDef.get_all()
+        loaded = {}
+        unregistered = {}
         for item in projection.occurrences:
+            if item.artifact_type not in registered:
+                unregistered[item.address] = item.artifact_type
+                continue
             artifact = content[item.artifact_id]
             ArtifactOccurrence(item.address, artifact)
             if artifact.artifact_type != item.artifact_type:
                 msg = "Accepted occurrence disagrees with its registered content type"
                 raise StoreIntegrityError(msg)
-            artifacts[item.address] = artifact
+            loaded[item.address] = artifact
+        artifacts = AcceptedContent(loaded, unregistered)
         accepted = {
-            address: AcceptedArtifact(_reference(receipt, address), artifact)
-            for address, artifact in artifacts.items()
+            address: artifacts.accepted(_reference(receipt, address), address)
+            for address in artifacts
         }
         return AcceptedResult(
             receipt,
             projection,
-            MappingProxyType(artifacts),
+            artifacts,
             tuple(
                 AcceptedRole(
                     group.role,
@@ -475,6 +528,37 @@ class _Associations:
         self.canonical.update(dict.fromkeys(chain, target))
         return target
 
+    def _require_no_members(
+        self,
+        plan: CuratorCommitPlan,
+        source: AcceptedCuratorOccurrence,
+        artifact_type: str,
+    ) -> None:
+        """Accept a type the curator had not registered if it saw no such artifacts."""
+        from artisan.storage.core.curator_view import CuratorView
+
+        committer = self.curator_reader.committer
+        admission = read_curator_admission(
+            plan.admission, delta_root=committer.delta_root, fs=committer.fs
+        )
+        seen = CuratorView(committer, admission.view, _read=self._read).artifact_edges(
+            direct=True
+        )
+        if (
+            seen.filter(
+                (pl.col("source_artifact_id") == self.occurrence(source).artifact_id)
+                & (pl.col("target_artifact_type") == artifact_type)
+            )
+            .collect()
+            .height
+        ):
+            msg = (
+                f"Curator step ran without the module that registers {artifact_type!r}, "
+                "so its associations were not captured; "
+                "run the step again with skip_cache=True"
+            )
+            raise StoreIntegrityError(msg)
+
     def lookup(self, query: AssociationQuery) -> tuple[AcceptedProducer, ...]:
         source = self.resolve(query.primary)
         if source is None:
@@ -495,12 +579,12 @@ class _Associations:
                 None,
             )
             if capture is None:
-                msg = "Curator association type was not captured for this membership"
-                raise StoreIntegrityError(msg)
-            references.extend(
-                source.model_copy(update={"address": address})
-                for address in capture.members
-            )
+                self._require_no_members(plan, source, query.artifact_type)
+            else:
+                references.extend(
+                    source.model_copy(update={"address": address})
+                    for address in capture.members
+                )
         references.extend(self.edges.get(source, ()))
         return tuple(
             reference
