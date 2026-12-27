@@ -74,8 +74,8 @@ def read_history(
 
     ``params``, ``called_params`` and ``other_settings`` hold settings as
     recorded, so their names can differ between versions of an operation.
-    Compare all three before calling two settings equal. Redacted values stay
-    redacted.
+    Compare all three before calling two settings equal. They do not cover
+    installed software. Redacted values stay redacted.
 
     Args:
         store: Delta root of one store.

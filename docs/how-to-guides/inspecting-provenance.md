@@ -351,7 +351,9 @@ history = read_history(delta_root, operation="DataTransformer", params={"seed": 
 of its composite or configured inner calls, and `other_settings` the rest of the
 recorded definition, such as versions, tools and grouping. All are JSON text.
 Names are as recorded and can differ between versions of an operation. Compare
-all three, with `operation`, before calling two results' settings equal. A
+all three, with `operation`, before calling two results' settings equal. These
+columns do not cover installed software: two runs that differ only in their
+environment look equal here. A
 nested `params` filter value must be complete, as recorded. `produced` is false
 when the step passed an input through, and `reused_from` names the run that
 first executed a reused result.

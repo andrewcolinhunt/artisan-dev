@@ -103,9 +103,11 @@ own parameters, `called_params` the fixed parameters of its composite or
 configured inner calls, and `other_settings` the rest of the recorded
 definition, such as versions, tools and grouping. All are JSON text recorded at
 the time. Compare all three, with `operation`, before calling two results'
-settings equal. A nested `params` filter value must be complete, as recorded;
-criteria written without their defaults match nothing. `produced` is false when the step passed an input through, and
-`reused_from` names the run that first executed a reused result.
+settings equal. They do not cover installed software: two runs that differ only
+in their environment look equal here. A nested `params` filter value must be
+complete, as recorded; criteria written without their defaults match nothing.
+`produced` is false when the step passed an input through, and `reused_from`
+names the run that first executed a reused result.
 
 To set the settings of every ancestor beside a result, join lineage IDs to the
 produced rows. Settings from any run in the store are found, and equal content
