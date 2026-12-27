@@ -182,6 +182,7 @@ src/artisan/                # Framework (domain-agnostic)
 │   ├── callback_router.py  # Parent-worker Unix-socket callback IPC (with callback_client.py, _isolated_callback_worker.py)
 │   ├── composition.py      # Execute compiled child calls and project retained outputs
 │   ├── external_access.py  # Prepared read-only external artifact access bindings
+│   ├── passthrough.py      # Run a curator that only selects among its admitted inputs
 │   ├── invocation.py       # One operation's preprocess/execute/postprocess lifecycle
 │   ├── executor.py         # Local definition execution and scratch ownership
 │   ├── exceptions.py       # Execution-phase exceptions

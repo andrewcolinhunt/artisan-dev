@@ -215,7 +215,8 @@ both local and networked filesystems.
 ### The sentinel file
 
 The creator's `retained-result.json` seal binds its delivery identity, output
-projection, Parquet inventories, and external file digests. Curators publish
+projection, Parquet inventories, and external file digests. `Merge` uses the same
+seal. Other curators publish
 their sealed `executions.parquet` record last. The controller checks the
 appropriate complete inventory; it never treats a missing output file as a
 successful execution with no outputs.

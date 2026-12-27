@@ -236,6 +236,11 @@ and a bound store view in a provider-placed worker. They do not use the creator'
 sandbox, materialization, or three-phase lifecycle. Process isolation lets the
 operating system reclaim their memory after execution.
 
+`Merge` runs differently. It only selects among its inputs, so its worker gets the
+artifact IDs and no store view. Its step has one unit that is admitted, accepted,
+recovered, and reused like a creator unit. The admission names the producer of each
+input instead of copying its content.
+
 File ingestion can return an `ArtifactStreamResult`. The worker converts,
 validates, finalizes, and stages one draft before requesting the next. It retains
 serialized rows within one shared byte budget, writes unpublished temporary
@@ -449,7 +454,7 @@ evidence separately from the step's lifecycle status:
 The submitting `PipelineManager` can call `pipeline.cancel_unit(attempt)` with
 an exact identity from `future.dispatched_attempts()`. This read-only tuple is
 a snapshot of the creator units dispatched so far. It is empty before launch
-and for cache-only and curator steps. Select a unit by its
+and for cache-only steps and curator steps other than `Merge`. Select a unit by its
 `attempt.assignment.unit_index` and check the cancellation acknowledgement
 because the unit may finish after the snapshot. Artisan records that
 the unit's result cannot be accepted, then asks the runner to stop that unit.

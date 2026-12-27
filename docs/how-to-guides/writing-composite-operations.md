@@ -275,9 +275,9 @@ scientific invocation behavior.
 
 Creator children must declare static input roles. Their grouping may be ZIP or
 CROSS_PRODUCT; NAME and LINEAGE grouping require pipeline-level selection and
-cannot run inside a composite. Store-bound curators such as `Filter` and `Merge`
-stay top-level pipeline steps;
-they cannot query uncommitted children inside a scientific composite.
+cannot run inside a composite. Curators such as `Filter` and `Merge` stay top-level
+pipeline steps; they work on committed artifacts, not on uncommitted children inside
+a scientific composite.
 
 A static `CompositeDefinition` can also serve as a `CalledOperation` target for
 a creator's configured `run_operation` calls: bind all required composite

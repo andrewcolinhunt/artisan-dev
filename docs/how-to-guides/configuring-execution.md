@@ -282,12 +282,12 @@ units.
 
 A step reused as a whole has no counts, because its `cache_hit` disposition
 says that everything was reused. A step that stopped before looking for earlier
-results has no counts either. Curator
-steps show their reason only in the run output, where `store reads changed`
-means that what the curator read from the store differs from last time. They
-do not report recomputed inputs. At the
-end of a run, one line says how many steps cannot be reused later because their
-runner does not record its software.
+results has no counts either. `Merge` reports its reasons like a creator step with
+one unit. Other curator steps show their reason only in the run output, where
+`store reads changed` means that what the curator read from the store differs from
+last time. They do not report recomputed inputs. At the end of a run, one line says
+how many steps cannot be reused later because their runner does not record its
+software.
 
 For `no_match` units, `explain_reuse` compares the step with the most recent
 earlier attempt of the same operation, preferring one with the same step name:
