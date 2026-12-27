@@ -10,7 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from fixtures.retained_acceptance import boundary_projection
+from fixtures.retained_acceptance import boundary_projection, verify_each_producer
 from fixtures.retained_inspection import (
     _case,
     commit_inspection_attempt,
@@ -99,7 +99,7 @@ def _seed_running_multi_unit_step(
         delta_root=committer.delta_root,
         files_root=committer.files_root,
         fs=committer.fs,
-        verify_producer=committer._verify_producer,
+        verify_producer=verify_each_producer(committer),
     ) as source_cap:
         recipe = source_cap.record.recipe
     boundary = boundary_projection(case)
@@ -141,7 +141,7 @@ def _seed_running_multi_unit_step(
             delta_root=committer.delta_root,
             files_root=committer.files_root,
             fs=committer.fs,
-            verify_producer=committer._verify_producer,
+            verify_producer=verify_each_producer(committer),
         )
         committer.journal.admit(attempt, admission_digest=ref.record_digest)
         references.append(ref)
@@ -354,7 +354,7 @@ def test_layer_a_watermark_performance_on_large_running_step(tmp_path: Path) -> 
         delta_root=committer.delta_root,
         files_root=committer.files_root,
         fs=committer.fs,
-        verify_producer=committer._verify_producer,
+        verify_producer=verify_each_producer(committer),
     )
     refs = []
     decision_rows = []

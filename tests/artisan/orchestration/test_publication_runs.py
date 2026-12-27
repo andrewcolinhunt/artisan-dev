@@ -14,6 +14,7 @@ from fixtures.candidate_outputs import external_case, prepare_scientific
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
 from fixtures.retained_acceptance import admit_case
 from fixtures.retained_curators import admit_curator
+from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 from fsspec.implementations.local import LocalFileSystem
 
@@ -139,7 +140,7 @@ def test_whole_partial_keeps_original_failed_delivery_and_moved_run_history(
     current, admitted, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=3
     )
-    hit = current.lookup(admitted.step_run_id, CachePolicy.STEP_COMPLETED)
+    hit = lookup_step_hit(current, admitted.step_run_id, CachePolicy.STEP_COMPLETED)
     assert hit is not None
     current.reuse(hit)
     expected_status = retained_run_status(committer, "synthetic-pipeline")
@@ -466,10 +467,12 @@ def test_export_rejects_structurally_valid_changed_selected_terminal(
     assert not (tmp_path / "bundle").exists()
 
 
+@pytest.mark.parametrize("cancelled", [False, True])
 def test_unresolved_claim_is_not_inferred_complete_from_worker_seal(
     committer: RetainedCommitter,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    cancelled: bool,
 ) -> None:
     _, receipt = admit_case(committer, tmp_path, kind="alias")
 
@@ -482,9 +485,21 @@ def test_unresolved_claim_is_not_inferred_complete_from_worker_seal(
         scope.setattr(committer, "_checkpoint", stop)
         with pytest.raises(RuntimeError, match="durable claim"):
             committer.accept(receipt)
+    if cancelled:
+        committer.journal.cancel(receipt.delivery.attempt)
     with pytest.raises(StoreIntegrityError, match="unresolved"):
         _export(committer, tmp_path / "bundle")
     assert not (tmp_path / "bundle").exists()
+
+
+def test_unit_without_a_result_blocks_export_only_until_it_is_fenced(
+    committer: RetainedCommitter, tmp_path: Path
+) -> None:
+    _, receipt = admit_case(committer, tmp_path, kind="alias")
+    with pytest.raises(StoreIntegrityError, match="unresolved"):
+        _export(committer, tmp_path / "bundle")
+    committer.journal.cancel(receipt.delivery.attempt)
+    _export(committer, tmp_path / "bundle")
 
 
 def test_run_publication_rejects_hidden_pending_attempt_and_cleans_mutated_copy(

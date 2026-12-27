@@ -12,6 +12,7 @@ import pytest
 from fixtures.candidate_outputs import external_case, prepare_scientific
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
 from fixtures.retained_curators import admit_curator
+from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 
 from artisan.errors import StoreIntegrityError
@@ -204,7 +205,7 @@ def test_cache_selection_never_adds_historical_worker_duration(
         committer, case, step_run_id="b" * 32, count=2 if whole else 1
     )
     if whole:
-        hit = current.lookup(admitted.step_run_id, CachePolicy.STEP_COMPLETED)
+        hit = lookup_step_hit(current, admitted.step_run_id, CachePolicy.STEP_COMPLETED)
         assert hit is not None
         current.reuse(hit)
     else:

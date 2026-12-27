@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from fsspec import AbstractFileSystem
 
+from artisan.orchestration.engine.retained_step_results import RetainedStepResults
 from artisan.schemas.composites.plan import ExecutionRecipe
+from artisan.schemas.enums import CachePolicy
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
@@ -13,11 +17,19 @@ from artisan.schemas.execution.assignment import (
     SealedDelivery,
     SuccessfulDelivery,
 )
+from artisan.schemas.execution.step_admission import StepAdmission
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.storage.io.admission import publish_admission
+from artisan.storage.cache.retained_lookup import (
+    RetainedCacheHit,
+    admitted_cache_keys,
+    lookup_units,
+)
+from artisan.storage.cache.retained_step_lookup import WholeStepCacheHit
+from artisan.storage.core.retained_reader import RetainedReader
+from artisan.storage.io.admission import publish_admission, read_admission_record
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_seal import stage_retained_result
-from fixtures.retained_acceptance import boundary_projection
+from fixtures.retained_acceptance import boundary_projection, verify_each_producer
 from fixtures.retained_results import RetainedCase
 
 type Backend = tuple[AbstractFileSystem, StorageConfig, str]
@@ -53,7 +65,7 @@ def admit_read_case(
         delta_root=committer.delta_root,
         files_root=committer.files_root,
         fs=committer.fs,
-        verify_producer=committer._verify_producer,
+        verify_producer=verify_each_producer(committer),
     )
     committer.journal.admit(attempt, admission_digest=reference.record_digest)
     receipt = stage_retained_result(
@@ -68,3 +80,38 @@ def admit_read_case(
         fs=committer.fs,
     )
     return reference, receipt
+
+
+def lookup_unit_hits(
+    admissions: Sequence[AdmissionReference],
+    *,
+    reader: RetainedReader,
+    recipe: ExecutionRecipe | None = None,
+) -> tuple[RetainedCacheHit, ...]:
+    """Look up the frozen units of one step in the order that a step does."""
+    committer = reader.committer
+    first = admissions[0]
+    admission = StepAdmission(
+        step_run_id=first.attempt.assignment.step_run_id,
+        step_number=0,
+        recipe=recipe
+        or read_admission_record(
+            first, delta_root=committer.delta_root, fs=committer.fs
+        ).recipe,
+        software_digest=first.attempt.software_digest,
+        assignments=tuple(admissions),
+    )
+    keys = admitted_cache_keys(admission, reader=reader, check_cancelled=lambda: None)
+    return lookup_units(admissions, keys, reader=reader, check_cancelled=lambda: None)
+
+
+def lookup_step_hit(
+    results: RetainedStepResults, step_run_id: str, policy: CachePolicy
+) -> WholeStepCacheHit | None:
+    """Look up a whole earlier step for one admitted step."""
+    keys = admitted_cache_keys(
+        results.tracker.read_admission(step_run_id),
+        reader=results.reader,
+        check_cancelled=lambda: None,
+    )
+    return results.lookup(step_run_id, policy, keys, check_cancelled=lambda: None)

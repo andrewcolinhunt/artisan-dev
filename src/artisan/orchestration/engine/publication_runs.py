@@ -180,7 +180,11 @@ def _capture_runs(
             if isinstance(plan, StepResultPlan)
             for reference in plan.decision_admissions
         }
-        if tuple(_assignment_items(assignments, plans, resolved)):
+        # A unit cancelled without a result is settled, because its step has ended.
+        if any(
+            item.classification != "ineligible"
+            for item in _assignment_items(assignments, plans, resolved)
+        ):
             msg = "Run publication has unresolved assignment ownership"
             raise StoreIntegrityError(msg)
         sources: dict[str, ExecutionSource] = {}

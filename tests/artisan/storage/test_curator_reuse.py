@@ -12,9 +12,9 @@ from pathlib import Path
 import polars as pl
 import pytest
 from fixtures.curator_cache import STAMPS, DynamicCurator, MeasureCSV, stage_observed
-from fixtures.retained_acceptance import open_committer
+from fixtures.retained_acceptance import open_committer, verify_each_producer
 from fixtures.retained_curators import admit_curator
-from fixtures.retained_readers import Backend, admit_read_case
+from fixtures.retained_readers import Backend, admit_read_case, lookup_unit_hits
 from fixtures.retained_results import RetainedCase, _derive
 
 from artisan.composites.base.compiler import compile_definition
@@ -50,7 +50,6 @@ from artisan.storage.cache.curator_dependencies import CuratorReadRecorder
 from artisan.storage.cache.curator_identity import curator_cache_key
 from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.cache.retained_identity import retained_cache_key
-from artisan.storage.cache.retained_lookup import lookup_assignment
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_view import CuratorView
 from artisan.storage.core.retained_reader import RetainedReader
@@ -308,14 +307,13 @@ def test_curator_reuse_preserves_downstream_creator_cache_key_and_hit(
         delta_root=committer.delta_root,
         files_root=committer.files_root,
         fs=committer.fs,
-        verify_producer=committer._verify_producer,
+        verify_producer=verify_each_producer(committer),
     )
     committer.journal.admit(attempt, admission_digest=current.record_digest)
     assert retained_cache_key(
         plan.recipe, admitted.attempt, first.boundary
     ) == retained_cache_key(plan.recipe, attempt, second.boundary)
-    downstream = lookup_assignment(current, reader=reader)
-    assert downstream is not None
+    (downstream,) = lookup_unit_hits([current], reader=reader)
     assert downstream.receipt == receipt
 
 

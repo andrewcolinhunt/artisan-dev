@@ -14,7 +14,7 @@ from fixtures.candidate_outputs import prepare_scientific
 from fixtures.retained_acceptance import admit_case, open_committer
 from fixtures.retained_curators import admit_curator, stage_curator
 from fixtures.retained_inspection import commit_inspection_attempt, inspection_store
-from fixtures.retained_readers import Backend, admit_read_case
+from fixtures.retained_readers import Backend, admit_read_case, lookup_step_hit
 from fixtures.retained_results import retained_case
 from fsspec import AbstractFileSystem
 from fsspec.implementations.local import LocalFileSystem
@@ -304,7 +304,7 @@ def test_out_of_band_tamper_rejected_after_twenty_commits(
     res_reuse, adm_reuse, _ = prepare_scientific(
         committer, sci_case, step_run_id="e" * 32, count=1
     )
-    hit = res_reuse.lookup(adm_reuse.step_run_id, CachePolicy.ALL_SUCCEEDED)
+    hit = lookup_step_hit(res_reuse, adm_reuse.step_run_id, CachePolicy.ALL_SUCCEEDED)
     assert hit is not None
     res_reuse.reuse(hit)
 

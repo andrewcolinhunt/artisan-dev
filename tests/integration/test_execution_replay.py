@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from fixtures.pipeline_store import pipeline_store
+from fixtures.retained_readers import lookup_unit_hits
 
 from artisan.composites.examples import GenerateAndScore, TransformAndScore
 from artisan.operations.curator import IngestCSV, Merge
@@ -16,7 +17,6 @@ from artisan.orchestration.engine.retained_execution_query import (
     read_retained_execution_membership,
 )
 from artisan.schemas.provenance.projection import BoundaryProjection
-from artisan.storage.cache.retained_lookup import lookup_assignment
 from artisan.storage.core.execution_source import (
     CuratorExecutionSource,
     ScientificExecutionSource,
@@ -103,7 +103,7 @@ def test_replay_preserves_duplicate_inputs_with_fresh_diagnostic_ownership(
         item.artifact.artifact_id
         for item in reader.read(replayed.plan.receipt).output("dataset")
     ] == [item.artifact.artifact_id for item in original.output("dataset")]
-    assert lookup_assignment(replayed.plan.admission, reader=reader) is None
+    assert lookup_unit_hits([replayed.plan.admission], reader=reader) == ()
     assert read_execution_source(pipeline_store(manager), source_id) == source
     assert reader.read(source.plan.receipt).projection == original.projection
 
@@ -141,7 +141,7 @@ def test_replay_composite_reexecutes_one_outer_boundary(tmp_path: Path) -> None:
             item.artifact.artifact_id
             for item in reader.read(source.plan.receipt).output(role)
         ]
-    assert lookup_assignment(diagnostic.plan.admission, reader=reader) is None
+    assert lookup_unit_hits([diagnostic.plan.admission], reader=reader) == ()
 
 
 @pytest.mark.parametrize("operation", [IngestCSV, Merge])

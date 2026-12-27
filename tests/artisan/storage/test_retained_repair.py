@@ -11,6 +11,7 @@ from fixtures.candidate_outputs import prepare_scientific
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
 from fixtures.retained_acceptance import admit_case
 from fixtures.retained_curators import admit_curator
+from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
@@ -210,7 +211,7 @@ def test_partial_and_whole_step_fences_are_resolved_by_exact_terminal_plans(
     current, selected, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=2
     )
-    hit = current.lookup(selected.step_run_id, CachePolicy.STEP_COMPLETED)
+    hit = lookup_step_hit(current, selected.step_run_id, CachePolicy.STEP_COMPLETED)
     assert hit is not None
     current.reuse(hit)
     report = _inspect(committer)

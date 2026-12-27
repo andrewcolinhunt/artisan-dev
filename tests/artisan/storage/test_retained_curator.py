@@ -13,7 +13,11 @@ from typing import Any, ClassVar
 
 import polars as pl
 import pytest
-from fixtures.retained_acceptance import admit_case, open_committer
+from fixtures.retained_acceptance import (
+    admit_case,
+    open_committer,
+    verify_each_producer,
+)
 from fixtures.retained_curators import admit_curator, stage_curator
 from fixtures.retained_readers import Backend, admit_read_case
 from fixtures.retained_results import RetainedCase, _derive, boundary_artifact
@@ -1188,7 +1192,7 @@ def test_curator_external_output_has_verified_managed_carrier_after_source_delet
     )
     assert plan.carrier_inventory is not None
     assert len(plan.carrier_inventory.carriers) == 1
-    committer._verify_producer(producer, occurrence)
+    verify_each_producer(committer)(producer, occurrence)
     selected = CuratorReader(committer).read(producer).output("file")[0]
     assert isinstance(selected.artifact, FileRefArtifact)
     assert selected.artifact.path.startswith(committer.files_root)
