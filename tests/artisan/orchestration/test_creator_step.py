@@ -2505,30 +2505,94 @@ def test_progress_shows_units_only_after_their_group_committed(
     assert observed == [(index, {0, 1, 2, 3}) for index in range(4)]
 
 
-@pytest.mark.parametrize("boundary", ["claimed", "planned", "table"])
-def test_cancel_during_a_group_commit_finds_its_units_accepted(
+def _boundaries(
+    monkeypatch: pytest.MonkeyPatch, execution: CreatorStep
+) -> list[tuple[str, int]]:
+    """Record each boundary that a group commit reaches, with the unit there."""
+    reached: list[tuple[str, int]] = []
+    checkpoint = execution.tracker.committer._checkpoint
+
+    def record(event: str, receipt: SealedDelivery, table: str | None) -> None:
+        reached.append((event, receipt.delivery.attempt.assignment.unit_index))
+        checkpoint(event, receipt, table)
+
+    monkeypatch.setattr(execution.tracker.committer, "_checkpoint", record)
+    return reached
+
+
+@pytest.mark.parametrize("boundary", ["claimed", "plan", "planned", "table"])
+def test_step_cancel_is_answered_before_a_group_commit_ends(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
 ) -> None:
     execution, _ = _wave_execution(tmp_path, {}, units=5, size=4)
-    reached, release = _pause_at(monkeypatch, execution, boundary)
+    arrived, release = _pause_at(monkeypatch, execution, boundary)
+    reached = _boundaries(monkeypatch, execution)
     with ThreadPoolExecutor() as pool:
         future = RunSteps().submit(execution, pool)
         try:
-            assert reached.wait(30)
-            attempt = execution.handles[1].attempt
-            unit = pool.submit(execution.cancel_unit, attempt)
-            step = pool.submit(execution.cancel)
-            time.sleep(0.2)
-            assert not unit.done()
-            assert not step.done()
+            assert arrived.wait(30)
+            answer = pool.submit(
+                lambda: (execution.cancel(), [event for event, _ in reached])
+            )
+            while not execution._user_cancelled:
+                time.sleep(0.01)
         finally:
             release.set()
-        assert unit.result(timeout=30).status == CancellationStatus.REJECTED
-        assert step.result(timeout=30).status == CancellationStatus.REQUESTED
+        acknowledgement, events = answer.result(timeout=30)
         final = future.result(timeout=30)
+    assert acknowledgement.status == CancellationStatus.REQUESTED
+    assert "complete" not in events
     assert final.status == StepStatus.CANCELLED
     assert final.cancellation_status == CancellationStatus.CONFIRMED
     assert _accepted_units(execution) == {0, 1, 2, 3}
+    assert [unit for event, unit in reached if event == "complete"] == [0, 1, 2, 3]
+
+
+def test_unit_cancel_is_answered_once_its_group_recorded_the_winners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execution, _ = _wave_execution(tmp_path, {}, units=4, size=4)
+    arrived, release = _pause_at(monkeypatch, execution, "claimed")
+    with ThreadPoolExecutor() as pool:
+        future = RunSteps().submit(execution, pool)
+        try:
+            assert arrived.wait(30)
+            attempt = execution.handles[1].attempt
+            answer = pool.submit(execution.cancel_unit, attempt).result(timeout=10)
+        finally:
+            release.set()
+        final = future.result(timeout=30)
+    assert answer.status == CancellationStatus.REJECTED
+    assert final.status == StepStatus.SUCCEEDED
+
+
+def test_unit_cancel_during_the_checks_of_its_group_waits_for_the_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execution, _ = _wave_execution(tmp_path, {}, units=4, size=4)
+    journal = execution.tracker.committer.journal
+    claim = journal.claim_many
+    checked, release = threading.Event(), threading.Event()
+
+    def claim_when_released(*args: Any) -> Any:
+        checked.set()
+        assert release.wait(20)
+        return claim(*args)
+
+    monkeypatch.setattr(journal, "claim_many", claim_when_released)
+    with ThreadPoolExecutor() as pool:
+        future = RunSteps().submit(execution, pool)
+        try:
+            assert checked.wait(30)
+            attempt = execution.handles[1].attempt
+            answer = pool.submit(execution.cancel_unit, attempt)
+            time.sleep(0.2)
+            assert not answer.done()
+        finally:
+            release.set()
+        assert answer.result(timeout=30).status == CancellationStatus.REJECTED
+        final = future.result(timeout=30)
+    assert final.succeeded_count == 4
 
 
 def test_step_cancel_does_not_wait_for_the_checks_of_a_whole_group(

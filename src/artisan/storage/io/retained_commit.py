@@ -192,6 +192,10 @@ class _CheckedDelivery:
     captured: CapturedRetainedDelivery
 
 
+def _never_cancelled() -> None:
+    """Let a group commit run to its end."""
+
+
 def acceptance_groups(
     receipts: Iterable[SealedDelivery], fs: AbstractFileSystem
 ) -> Iterator[tuple[SealedDelivery, ...]]:
@@ -355,21 +359,22 @@ class RetainedCommitter:
         Args:
             receipts: Deliveries of distinct units of one step.
             preserve_staging: Whether to keep the sealed files after completion.
-            check_cancelled: Called before each delivery is checked and before the
-                winners are recorded. It raises to accept none of them, so that a
-                cancellation does not have to wait for the whole group.
+            check_cancelled: Called between the parts of the work. It raises to
+                release the store, so that a cancellation does not have to wait for
+                the whole group. Winners recorded before then stay incomplete until
+                this call is repeated or ``recover`` finishes them.
 
         Returns:
             The plan or the reason for refusal of each delivery, in the given order.
         """
         outcomes: dict[SealedDelivery, RetainedCommitPlan | Exception] = {}
+        check_cancelled = check_cancelled or _never_cancelled
         with self._lock:
             with ExitStack() as captures:
                 read = captures.enter_context(self._read_snapshot())
                 checked: dict[SealedDelivery, _CheckedDelivery] = {}
                 for receipt in receipts:
-                    if check_cancelled is not None:
-                        check_cancelled()
+                    check_cancelled()
                     try:
                         found = self._check_delivery(receipt, read, captures)
                     except Exception as error:
@@ -379,9 +384,8 @@ class RetainedCommitter:
                         checked[receipt] = found
                     else:
                         outcomes[receipt] = found
-                if check_cancelled is not None:
-                    check_cancelled()
-                outcomes.update(self._commit_checked(checked))
+                check_cancelled()
+                outcomes.update(self._commit_checked(checked, check_cancelled))
             if not preserve_staging:
                 for outcome in outcomes.values():
                     if isinstance(outcome, RetainedCommitPlan):
@@ -431,7 +435,9 @@ class RetainedCommitter:
         return _CheckedDelivery(admission, captured)
 
     def _commit_checked(
-        self, checked: Mapping[SealedDelivery, _CheckedDelivery]
+        self,
+        checked: Mapping[SealedDelivery, _CheckedDelivery],
+        check_cancelled: Callable[[], None],
     ) -> dict[SealedDelivery, RetainedCommitPlan | Exception]:
         if not checked:
             return {}
@@ -450,6 +456,7 @@ class RetainedCommitter:
         with ExitStack() as evidence:
             tables = []
             for receipt in claimed:
+                check_cancelled()
                 plan = self._publish_plan(
                     checked[receipt], cast(WinningDelivery, winners[receipt])
                 )
@@ -459,7 +466,7 @@ class RetainedCommitter:
                 plans.append(plan)
                 tables.append(captured.tables)
             if plans:
-                self._apply(plans, tables)
+                self._apply(plans, tables, check_cancelled)
         outcomes.update(zip(claimed, plans, strict=True))
         return outcomes
 
@@ -593,8 +600,10 @@ class RetainedCommitter:
         self,
         plans: Sequence[RetainedCommitPlan],
         tables: Sequence[Mapping[str, DiskTable]],
+        check_cancelled: Callable[[], None],
     ) -> None:
         """Write the effects of claimed plans, then complete all in one update."""
+        check_cancelled()
         self.journal._verify_incremental((), tuple(plan.receipt for plan in plans))
         controls = self._record_planned(plans)
         for table_path in retained_table_paths():
@@ -604,6 +613,7 @@ class RetainedCommitter:
                 if (table := plan.table(table_path)) is not None
             ]
             if effects:
+                check_cancelled()
                 apply_group_effect(effects, controls, read_snapshot=self._snapshot)
             for plan, _, _ in effects:
                 self._checkpoint("table", plan.receipt, table_path)
@@ -615,6 +625,7 @@ class RetainedCommitter:
                     verify_snapshot_effect(plan, table_path, snapshot, controls)
         for plan in plans:
             self._verify_carriers(plan)
+        check_cancelled()
         complete_controls(
             plans,
             uri_join(self.delta_root, TablePath.LOGICAL_COMMITS.value),

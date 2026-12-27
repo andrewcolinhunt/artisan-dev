@@ -104,6 +104,9 @@ _LOGGER = logging.getLogger(__name__)
 LOCAL_PROGRESS_POLL_SECONDS = 2.0
 MAX_WORKER_CRASHES_IN_A_ROW = 3
 _UNIT_CANCELLED = "Unit cancelled before controller acceptance"
+_UNIT_DECIDED = CancellationAcknowledgement(
+    CancellationStatus.REJECTED, "Unit was superseded or already accepted"
+)
 
 
 @dataclass
@@ -316,6 +319,7 @@ class CreatorStep:
         self.future: Future[StepResult] | None = None
         self._cancel_deadline: float | None = None
         self._user_cancelled = False
+        self._cancel_answered = threading.Event()
         self._closure_unknown = False
         self._worker_crashes_in_a_row = 0
         self._observed_failures: dict[
@@ -1027,7 +1031,9 @@ class CreatorStep:
         """Commit the units that finished since the last pass, in bounded groups.
 
         A unit's decision stays locked until its group has committed, so cancelling
-        it either wins beforehand or finds it accepted.
+        it either wins beforehand or finds it accepted. Cancelling the step stops a
+        group so that the request can use the store. Its recorded winners are
+        finished once that request has been answered.
         """
         for group in acceptance_groups(finished, self.tracker.committer.fs):
             with ExitStack() as decisions:
@@ -1050,17 +1056,19 @@ class CreatorStep:
                 self._record_fenced(receipt, failures)
             else:
                 current.append(receipt)
-        try:
-            outcomes = committer.accept_group(
-                current,
-                preserve_staging=self.dispatch.preserve_staging,
-                check_cancelled=self._check_user_cancelled,
-            )
-        except CancelledError:
-            for receipt in current:
-                committer.journal.cancel(receipt.delivery.attempt)
-                self._record_fenced(receipt, failures)
+        if not current:
             return
+        accept = partial(
+            committer.accept_group, preserve_staging=self.dispatch.preserve_staging
+        )
+        try:
+            outcomes = accept(current, check_cancelled=self._check_user_cancelled)
+        except CancelledError:
+            current = self._fence_unclaimed(current, failures)
+            if not current:
+                return
+            self._cancel_answered.wait(CLEANUP_SECONDS)
+            outcomes = accept(current)
         refusals = []
         for receipt, outcome in zip(current, outcomes, strict=True):
             if isinstance(outcome, Exception):
@@ -1080,6 +1088,21 @@ class CreatorStep:
                 )
         if refusals:
             raise refusals[0]
+
+    def _fence_unclaimed(
+        self,
+        receipts: Sequence[SealedDelivery],
+        failures: dict[int, StepUnitFailure],
+    ) -> list[SealedDelivery]:
+        """Fence units of a stopped group; return those already recorded as winners."""
+        claimed = []
+        for receipt in receipts:
+            state = self.tracker.committer.journal.cancel(receipt.delivery.attempt)
+            if state.winner is None:
+                self._record_fenced(receipt, failures)
+            else:
+                claimed.append(receipt)
+        return claimed
 
     @staticmethod
     def _record_fenced(
@@ -1163,13 +1186,19 @@ class CreatorStep:
             self._cancel_deadline = self._cancel_deadline or (
                 time.monotonic() + CLEANUP_SECONDS
             )
+        try:
+            return self._request_cancellation(self._cancel_deadline)
+        finally:
+            self._cancel_answered.set()
+
+    def _request_cancellation(self, deadline: float) -> CancellationAcknowledgement:
         state = self._record_cancellation(CancellationStatus.REQUESTED)
         if state.status in TERMINAL_STEP_STATUSES:
             if state.cancellation_status == CancellationStatus.UNKNOWN or (
                 self._pack_ownership((*self.handles, *self.worker_owners))
                 != OwnershipState.CLOSED
             ):
-                self._request_worker_closure(self._cancel_deadline)
+                self._request_worker_closure(deadline)
                 return CancellationAcknowledgement(
                     CancellationStatus.UNKNOWN,
                     "Terminal step still retains unresolved worker cleanup",
@@ -1179,7 +1208,7 @@ class CreatorStep:
                 "Step has already selected its terminal result",
             )
         outcome = self._cancel_live()
-        if time.monotonic() >= self._cancel_deadline:
+        if time.monotonic() >= deadline:
             self._closure_unknown = True
             return CancellationAcknowledgement(
                 CancellationStatus.UNKNOWN,
@@ -1195,21 +1224,20 @@ class CreatorStep:
             return CancellationAcknowledgement(
                 CancellationStatus.REJECTED, "Unit was not dispatched by this step"
             )
-        with decision:
+        while not decision.acquire(timeout=0.05):
+            # Its group may still be committing, but a recorded winner is final.
+            if self._is_decided(attempt):
+                return _UNIT_DECIDED
+        try:
             prior = self._cancelled_units.get(attempt)
             if prior and prior.status in {
                 CancellationStatus.UNKNOWN,
                 CancellationStatus.CONFIRMED,
             }:
                 return prior
-            journal = self.tracker.committer.journal
-            state = journal.state(attempt.assignment)
-            if state is None or state.attempt != attempt or state.winner or state.reuse:
-                return CancellationAcknowledgement(
-                    CancellationStatus.REJECTED,
-                    "Unit was superseded or already accepted",
-                )
-            journal.cancel(attempt)
+            if self._is_decided(attempt):
+                return _UNIT_DECIDED
+            self.tracker.committer.journal.cancel(attempt)
             handle = next(
                 item for item in reversed(self.handles) if item.attempt == attempt
             )
@@ -1241,6 +1269,17 @@ class CreatorStep:
             if outcome.status == CancellationStatus.UNKNOWN:
                 self._closure_unknown = True
             return outcome
+        finally:
+            decision.release()
+
+    def _is_decided(self, attempt: AssignmentAttempt) -> bool:
+        state = self.tracker.committer.journal.state(attempt.assignment)
+        return (
+            state is None
+            or state.attempt != attempt
+            or state.winner is not None
+            or state.reuse is not None
+        )
 
     def _cancel_live(self) -> CancellationAcknowledgement:
         with self.lock:

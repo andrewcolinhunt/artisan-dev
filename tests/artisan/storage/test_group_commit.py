@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import itertools
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import polars as pl
@@ -255,23 +255,47 @@ def test_refused_delivery_records_no_winner_and_the_others_commit(
     _assert_accepted_once(committer, receipts[1:], cases[1:])
 
 
-@pytest.mark.parametrize("calls_before_cancel", [0, 2, 3])
-def test_cancelled_group_records_no_winner(
-    committer: RetainedCommitter, tmp_path: Path, calls_before_cancel: int
-) -> None:
-    receipts = _prepare(committer, _cases(tmp_path, equal=False))
-    calls = itertools.count()
+def _stop_after(calls: int) -> Callable[[], None]:
+    remaining = itertools.repeat(None, calls)
 
     def check_cancelled() -> None:
-        if next(calls) == calls_before_cancel:
-            raise InterruptedError
+        try:
+            next(remaining)
+        except StopIteration:
+            raise InterruptedError from None
 
-    with pytest.raises(InterruptedError):
-        committer.accept_group(receipts, check_cancelled=check_cancelled)
-    for receipt in receipts:
-        state = committer.journal.state(receipt.delivery.attempt.assignment)
-        assert state is not None
-        assert state.winner is None
+    return check_cancelled
+
+
+def test_group_stopped_before_its_winners_are_recorded_accepts_none(
+    committer: RetainedCommitter, tmp_path: Path
+) -> None:
+    receipts = _prepare(committer, _cases(tmp_path, equal=False))
+    for calls in range(len(receipts) + 1):
+        with pytest.raises(InterruptedError):
+            committer.accept_group(receipts, check_cancelled=_stop_after(calls))
+        for receipt in receipts:
+            state = committer.journal.state(receipt.delivery.attempt.assignment)
+            assert state is not None
+            assert state.winner is None
+
+
+@pytest.mark.parametrize("equal", [False, True])
+def test_group_stopped_anywhere_later_is_finished_by_repeating_it(
+    committer: RetainedCommitter, tmp_path: Path, equal: bool
+) -> None:
+    cases = _cases(tmp_path, equal=equal)
+    receipts = _prepare(committer, cases)
+    stops = 0
+    for calls in itertools.count(len(receipts) + 1):
+        try:
+            committer.accept_group(receipts, check_cancelled=_stop_after(calls))
+        except InterruptedError:
+            stops += 1
+        else:
+            break
+    assert stops > len(receipts) + len(_WRITTEN_TABLES)
+    _assert_accepted_once(committer, receipts, cases)
 
 
 def test_groups_follow_unit_order_and_both_limits(
