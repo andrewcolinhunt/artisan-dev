@@ -72,6 +72,12 @@ User-facing changes are recorded here using
 
 ### Changed
 
+- **Units that finish together are committed together.** A step with many small units
+  finishes sooner and writes far fewer files: 100 one-artifact units make 69 Delta
+  commits instead of 906. Each unit is still checked, selected, and recovered on its
+  own. Progress shows a unit as accepted when its group is complete, so the count can
+  rise by up to 16 at once. Stored results do not change. See
+  [commit ordering](docs/concepts/storage-and-delta-lake.md#commit-ordering).
 - **A store has one writing process at a time.** Two processes that wrote to one
   store could leave a duplicate row that `repair` cannot fix. Creating or resuming a
   pipeline, replay, `artisan store repair --apply`, and `abandon-step` now fail with

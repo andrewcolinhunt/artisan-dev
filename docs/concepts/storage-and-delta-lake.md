@@ -317,6 +317,14 @@ completion is part of the visibility proof: supported readers also require the
 selected admission, owner, and result membership to agree. A crash can leave
 physical table writes behind without making them accepted pipeline results.
 
+Units of a step that finish at about the same time go through this sequence
+together, so a step with many small units writes far fewer Delta versions and
+files. A group holds at most 16 units and 64 MiB of staged table data; a larger
+unit commits alone. A unit that finishes alone commits at once. Each unit still has
+its own checks, winning delivery, plan, and completion record. A unit that fails its
+checks is left out, and the others commit. Progress shows a unit as accepted when its
+group is complete. After a crash, recovery finishes each selected unit separately.
+
 Write order does not replace a multi-table transaction. Each Delta write is
 atomic independently; Artisan's completion checks coordinate visibility across
 them. Raw Delta readers bypass those checks and may expose unfinished effects.
@@ -329,7 +337,8 @@ See [Crash recovery](storage-and-delta-lake.md#storage-crash-recovery) for handl
 
 Content addressing enables automatic deduplication at commit time. The
 committer compares rows with the same artifact ID and reuses matching content
-from completed commits. Different content or semantic metadata under the same
+from completed commits. When units that commit together produce the same artifact,
+the first unit writes its row. Different content or semantic metadata under the same
 ID is an integrity error.
 
 Reproducing an identical artifact adds no content row; the new execution still
