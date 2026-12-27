@@ -22,7 +22,10 @@ from artisan.schemas.orchestration.step_lifecycle import (
     validate_step_transition,
 )
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.storage.core.committed_scan import StepTerminalRows
+from artisan.storage.core.committed_scan import (
+    StepTerminalRows,
+    _visibility_expression,
+)
 from artisan.storage.core.curator_result import (
     dynamic_output_roles,
     validate_dynamic_result,
@@ -143,6 +146,20 @@ def _read_physical_rows(
 
 def _read_physical_rows_and_owner(
     read: RetainedReadSnapshot, *, step_run_id: str | None = None
+) -> tuple[pl.DataFrame, pl.DataFrame | None]:
+    rows, owner_rows = _read_all_physical_rows(read, step_run_id=step_run_id)
+    if read.sequence is None:
+        return rows, owner_rows
+    in_view = _visibility_expression(
+        TablePath.STEPS.value, read.controls, read.sequence
+    )
+    return rows.filter(in_view), (
+        None if owner_rows is None else owner_rows.filter(in_view)
+    )
+
+
+def _read_all_physical_rows(
+    read: RetainedReadSnapshot, *, step_run_id: str | None
 ) -> tuple[pl.DataFrame, pl.DataFrame | None]:
     try:
         physical = read.snapshot(TablePath.STEPS.value)

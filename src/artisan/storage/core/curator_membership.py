@@ -60,7 +60,10 @@ class _FrozenMetadataRead(RetainedReadSnapshot):
             )
             for row in view.controls.iter_rows(named=True)
         }
-        super().__init__(view.committer, RetainedControlProof(view.controls, plans))
+        super().__init__(
+            view.committer,
+            RetainedControlProof(view.controls, plans, sequence=view.sequence),
+        )
 
     def snapshot(self, table_path: str, *, version: int | None = None) -> DeltaSnapshot:
         captured = self._view.snapshot.table(table_path)

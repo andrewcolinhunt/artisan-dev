@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.execution.assignment import AssignmentAttempt, ContentDigest
 from artisan.schemas.execution.retained_result import RetainedTableFile
+from artisan.schemas.execution.store_view import StoreView
 from artisan.schemas.provenance.projection import BoundaryProjection
 
 
@@ -49,7 +50,8 @@ class AdmissionRecord(_AdmissionModel):
 
     An admission holds a copy of all input content, unless ``inputs_by_reference``
     says that the content stays in the store. Creators cannot reach the store, so
-    they always get copies.
+    they always get copies. ``view`` lets a curator query the store as it was when
+    it was admitted.
     """
 
     domain: Literal["artisan.assignment-admission"] = "artisan.assignment-admission"
@@ -63,6 +65,7 @@ class AdmissionRecord(_AdmissionModel):
     access_digest: ContentDigest | None = None
     access_artifact_ids: tuple[ContentDigest, ...] = ()
     inputs_by_reference: bool = False
+    view: StoreView | None = None
 
     @model_validator(mode="after")
     def _validate_evidence(self) -> Self:
@@ -90,6 +93,9 @@ class AdmissionRecord(_AdmissionModel):
             or self.access_digest is not None
         ):
             msg = "Only a curator can admit inputs by reference, and without copies"
+            raise ValueError(msg)
+        if self.view is not None and not self.inputs_by_reference:
+            msg = "Only a curator that admits inputs by reference can view the store"
             raise ValueError(msg)
         filenames = [item.filename for item in self.tables]
         paths = [item.table_path for item in self.tables]

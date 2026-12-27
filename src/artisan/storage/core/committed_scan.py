@@ -30,7 +30,13 @@ from artisan.storage.io.delta_files import (
 from artisan.storage.io.plan_evidence import canonical_table_plan_key
 
 
-def _visibility_expression(table_path: str, controls: pl.DataFrame) -> pl.Expr:
+def _visibility_expression(
+    table_path: str, controls: pl.DataFrame, sequence: int | None = None
+) -> pl.Expr:
+    """Select rows of completed commits, and step rows that no commit owns.
+
+    ``controls`` already leaves out later commits if a view ends at ``sequence``.
+    """
     complete = _complete_ids(controls)
     if table_path == TablePath.CACHE_REUSE.value:
         return (pl.lit("step_result:") + pl.col("current_step_run_id")).is_in(complete)
@@ -39,6 +45,8 @@ def _visibility_expression(table_path: str, controls: pl.DataFrame) -> pl.Expr:
         lifecycle = owner.is_null() & pl.col("status").is_in(
             ["pending", "running", "failed", "cancelled", "skipped"]
         )
+        if sequence is not None:
+            lifecycle &= pl.col("store_sequence") <= sequence
         terminal = (
             owner == pl.lit("step_result:") + pl.col("step_run_id")
         ) & owner.is_in(complete)

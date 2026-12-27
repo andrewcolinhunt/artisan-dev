@@ -52,6 +52,7 @@ class RetainedControlProof:
         default_factory=lambda: MappingProxyType({})
     )
     use_watermark: bool = True
+    sequence: int | None = None
 
 
 class RetainedReadSnapshot:
@@ -72,6 +73,7 @@ class RetainedReadSnapshot:
         self.committer = committer
         self.check_cancelled = check_cancelled or (lambda: None)
         self.controls = proof.controls
+        self.sequence = proof.sequence
         self._plans = proof.plans
         self._fresh_plans = proof.fresh_plans
         self.curator_view_graph = proof.curator_view_graph

@@ -17,6 +17,7 @@ from artisan.schemas.execution.curator_admission import (
     CuratorTableVersion,
 )
 from artisan.schemas.execution.curator_cache import CuratorCacheExclusion
+from artisan.schemas.execution.store_view import StoreView
 from artisan.storage.core.committed_scan import _visibility_expression
 from artisan.storage.core.curator_lineage import AcceptedLineage, accepted_lineage
 from artisan.storage.core.curator_membership import (
@@ -44,6 +45,7 @@ from artisan.storage.io.input_registration_plan import REGISTRATION_TABLES
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_plan import retained_table_paths
 from artisan.storage.io.retained_read import RetainedReadSnapshot
+from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
 from artisan.utils.path import uri_join
 
 if TYPE_CHECKING:
@@ -51,13 +53,60 @@ if TYPE_CHECKING:
     from artisan.storage.cache.curator_dependencies import CuratorReadRecorder
 
 
-def capture_curator_view(
-    committer: RetainedCommitter, *, _read: RetainedReadSnapshot | None = None
-) -> CuratorReadSnapshot:
-    """Freeze complete owners and registered versions under the controller lock."""
+def capture_store_view(read: RetainedReadSnapshot) -> StoreView:
+    """Name everything that the store shows during this read."""
+    sequence = read.committer.last_sequence()
+    return StoreView(
+        sequence=sequence, commits_digest=_commits_digest(read.controls, sequence)
+    )
+
+
+def open_store_view(
+    committer: RetainedCommitter,
+    view: StoreView,
+    *,
+    _read: RetainedReadSnapshot | None = None,
+) -> CuratorView:
+    """Show the store as it was when the view was taken, from its current tables.
+
+    Raises:
+        StoreIntegrityError: If a commit that the view covers is missing or changed.
+    """
     if _read is None:
         with committer._read_snapshot() as read:
-            return capture_curator_view(committer, _read=read)
+            snapshot = open_store_view(committer, view, _read=read).snapshot
+        return CuratorView(committer, snapshot, sequence=view.sequence)
+    if _commits_digest(_read.controls, view.sequence) != view.commits_digest:
+        msg = (
+            "A commit that this step could see when it was admitted is missing from "
+            "the store or has changed"
+        )
+        raise StoreIntegrityError(msg)
+    snapshot = capture_curator_view(committer, sequence=view.sequence, _read=_read)
+    return CuratorView(committer, snapshot, sequence=view.sequence, _read=_read)
+
+
+def _commits_digest(controls: pl.DataFrame, sequence: int) -> str:
+    covered = controls.filter(pl.col("store_sequence") <= sequence)
+    rows = covered.sort("store_sequence").select(
+        "store_sequence", "logical_commit_id", "plan_digest"
+    )
+    return compute_content_digest(canonical_json_bytes(rows.rows()))
+
+
+def capture_curator_view(
+    committer: RetainedCommitter,
+    *,
+    sequence: int | None = None,
+    _read: RetainedReadSnapshot | None = None,
+) -> CuratorReadSnapshot:
+    """Freeze complete owners and registered versions under the controller lock.
+
+    Only the owners up to ``sequence`` are included, if it is given.
+    """
+    if _read is None:
+        with committer._read_snapshot() as read:
+            return capture_curator_view(committer, sequence=sequence, _read=read)
     _read.require_committer(committer)
     paths = set(retained_table_paths()) | {table.value for table in FRAMEWORK_SCHEMAS}
     return capture_curator_tables(
@@ -67,14 +116,20 @@ def capture_curator_view(
             for path in paths
             if table_exists(uri_join(committer.delta_root, path), fs=committer.fs)
         ),
+        sequence=sequence,
     )
 
 
 def capture_curator_tables(
-    read: RetainedReadSnapshot, table_paths: Iterable[str]
+    read: RetainedReadSnapshot,
+    table_paths: Iterable[str],
+    *,
+    sequence: int | None = None,
 ) -> CuratorReadSnapshot:
     """Capture the required table versions and their visible owners for this read."""
     controls = read.controls.filter(pl.col("state") == "complete")
+    if sequence is not None:
+        controls = controls.filter(pl.col("store_sequence") <= sequence)
     return CuratorReadSnapshot(
         tables=tuple(
             CuratorTableVersion(table_path=path, version=read.snapshot(path).version)
@@ -97,9 +152,11 @@ class CuratorView:
         committer: RetainedCommitter,
         snapshot: CuratorReadSnapshot,
         *,
+        sequence: int | None = None,
         _read: RetainedReadSnapshot | None = None,
     ) -> None:
         self.committer = committer
+        self.sequence = sequence
         self.snapshot = CuratorReadSnapshot.model_validate(snapshot)
         if _read is not None:
             _read.require_committer(committer)
@@ -138,7 +195,9 @@ class CuratorView:
 
     def _at(self, snapshot: CuratorReadSnapshot) -> CuratorView:
         """Validate another exact view within the same finite read, when present."""
-        return CuratorView(self.committer, snapshot, _read=self._read)
+        return CuratorView(
+            self.committer, snapshot, sequence=self.sequence, _read=self._read
+        )
 
     def bind_admission(self, admission: CuratorAdmission) -> None:
         """Bind query defaults to immutable invocation ownership before observation."""
@@ -347,9 +406,9 @@ class CuratorView:
         return tuple(owners)
 
     def committed(self, table_path: str) -> pl.LazyFrame:
-        """Read rows with their owners, ignoring copies from unfinished commits."""
+        """Read rows with their owners, ignoring those outside this view."""
         return self.physical(table_path).filter(
-            _visibility_expression(table_path, self.controls)
+            _visibility_expression(table_path, self.controls, self.sequence)
         )
 
     def physical(self, table_path: str) -> pl.LazyFrame:
