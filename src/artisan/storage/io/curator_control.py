@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from itertools import chain
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
@@ -12,10 +13,11 @@ import polars as pl
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.curator_admission import CuratorAdmission
+from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import (
     AcceptedCuratorOccurrence,
+    AcceptedOccurrence,
     AcceptedProducer,
-    BoundaryProjection,
     ProjectedOccurrence,
 )
 from artisan.storage.cache.curator_identity import (
@@ -24,8 +26,6 @@ from artisan.storage.cache.curator_identity import (
     reusable_curator_cache_key,
     reusable_curator_proof,
 )
-from artisan.storage.core.committed_scan import verify_plan_effect
-from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.io.curator_admission import (
     curator_admission_path,
     read_curator_admission,
@@ -34,7 +34,7 @@ from artisan.storage.io.curator_plan import CuratorCommitPlan, CuratorPlan
 from artisan.storage.io.curator_reuse_plan import CuratorReusePlan
 from artisan.storage.io.input_registration_plan import InputRegistrationPlan
 from artisan.storage.io.logical_control import control_for
-from artisan.storage.io.projection_encoding import decode_projection
+from artisan.storage.io.projection_reads import ProjectionReads
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 from artisan.storage.io.step_result_plan import StepResultPlan
 
@@ -46,6 +46,15 @@ if TYPE_CHECKING:
 type CandidatePlan = (
     RetainedCommitPlan | StepResultPlan | CuratorPlan | InputRegistrationPlan
 )
+
+
+@dataclass(frozen=True)
+class _NamedSource:
+    """One producer that curator evidence names, with the content it must have."""
+
+    producer: AcceptedProducer
+    artifact_id: str
+    artifact_type: str
 
 
 def verify_curator_inputs(
@@ -67,37 +76,25 @@ def verify_curator_inputs(
         owners = proof.plans
     controls_by_id = _index_controls(controls)
     _verify_view(admission, controls, controls_by_id=controls_by_id)
-    _verify_inputs(admission, owners, {}, committer, controls, _read=_read)
+    named = tuple(_input_sources(admission))
+    _SourceReads(owners.values(), named, committer, controls, _read=_read).verify(
+        admission, named
+    )
 
 
-def _verify_inputs(
-    admission: CuratorAdmission,
-    owners: Mapping[str, CandidatePlan],
-    projections: dict[tuple[str, str], BoundaryProjection],
-    committer: RetainedCommitter,
-    controls: pl.DataFrame,
-    *,
-    _read: RetainedReadSnapshot | None = None,
-    _snapshots: dict[tuple[str, int], DeltaSnapshot] | None = None,
-) -> None:
+def _input_sources(admission: CuratorAdmission) -> Iterator[_NamedSource]:
     for role in admission.inputs:
         for member in role.members:
             for source in member.producers:
-                _verify_source(
-                    source,
-                    ProjectedOccurrence(
-                        address=source.address,
-                        artifact_id=member.artifact_id,
-                        artifact_type=member.artifact_type,
-                    ),
-                    admission,
-                    owners,
-                    projections,
-                    committer,
-                    controls,
-                    _read=_read,
-                    _snapshots=_snapshots,
-                )
+                yield _NamedSource(source, member.artifact_id, member.artifact_type)
+
+
+def _output_sources(plan: CuratorCommitPlan) -> Iterator[_NamedSource]:
+    for item in plan.projection.occurrences:
+        for source in item.sources:
+            yield _NamedSource(
+                source, item.occurrence.artifact_id, item.occurrence.artifact_type
+            )
 
 
 @dataclass(frozen=True)
@@ -163,13 +160,24 @@ def _verify_curator_controls_incremental(
         else:
             merged_graph[cid] = view_graph[cid]
     _acyclic_graph(merged_graph)
-    projections: dict[tuple[str, str], BoundaryProjection] = {}
-    snapshots: dict[tuple[str, int], DeltaSnapshot] = {}
+    targets = [
+        plan
+        for plan in curator_plans
+        if target_ids is None or plan.logical_commit_id in target_ids
+    ]
+    named = {
+        plan.logical_commit_id: (
+            *(_output_sources(plan) if isinstance(plan, CuratorCommitPlan) else ()),
+            *_input_sources(admissions[plan.logical_commit_id]),
+        )
+        for plan in targets
+    }
+    reads = _SourceReads(
+        plans, chain.from_iterable(named.values()), committer, controls
+    )
     admission_paths: dict[str, tuple[str, ...]] = {}
-    for plan in curator_plans:
+    for plan in targets:
         cid = plan.logical_commit_id
-        if target_ids is not None and cid not in target_ids:
-            continue
         admission = admissions[cid]
         if (plan.step_number, plan.effects.operation_name) != (
             admission.record.step_number,
@@ -183,40 +191,12 @@ def _verify_curator_controls_incremental(
         ]
         if isinstance(plan, CuratorReusePlan):
             paths.append(_verify_reuse(plan, admission, owners, controls, committer))
-            _verify_inputs(
-                admission,
-                owners,
-                projections,
-                committer,
-                controls,
-                _snapshots=snapshots,
-            )
-        else:
-            for item in plan.projection.occurrences:
-                for source in item.sources:
-                    _verify_source(
-                        source,
-                        item.occurrence,
-                        admission,
-                        owners,
-                        projections,
-                        committer,
-                        controls,
-                        _snapshots=snapshots,
-                    )
-            _verify_inputs(
-                admission,
-                owners,
-                projections,
-                committer,
-                controls,
-                _snapshots=snapshots,
-            )
+        reads.verify(admission, named[cid])
         admission_paths[cid] = tuple(dict.fromkeys(paths))
     return _CuratorProofMetadata(
         view_graph=merged_graph,
         admission_paths=admission_paths,
-        pinned_snapshots=snapshots,
+        pinned_snapshots=reads.projections.pinned_snapshots,
     )
 
 
@@ -268,113 +248,78 @@ def _acyclic_graph(graph: Mapping[str, frozenset[str]]) -> None:
         visit(owner)
 
 
-def _verify_source(
-    source: AcceptedProducer,
-    expected: ProjectedOccurrence,
-    admission: CuratorAdmission,
-    owners: Mapping[str, CandidatePlan],
-    projections: dict[tuple[str, str], BoundaryProjection],
-    committer: RetainedCommitter,
-    controls: pl.DataFrame,
-    *,
-    _read: RetainedReadSnapshot | None = None,
-    _snapshots: dict[tuple[str, int], DeltaSnapshot] | None = None,
-) -> None:
-    captured = {item.logical_commit_id: item for item in admission.view.controls}
-    selected = None
-    if isinstance(source, AcceptedCuratorOccurrence):
-        plan = owners.get(f"step_result:{source.step_run_id}")
-        if (
-            isinstance(plan, CuratorCommitPlan)
-            and plan.plan_digest == source.plan_digest
-            and plan.logical_commit_id in captured
-        ):
-            selected = next(
-                (
-                    item.occurrence
-                    for item in plan.projection.occurrences
-                    if item.occurrence.address == source.address
-                ),
-                None,
-            )
-    else:
-        plan = next(
-            (
-                item
-                for item in owners.values()
-                if isinstance(item, RetainedCommitPlan)
-                and item.receipt.delivery.delivery_id == source.delivery_id
-            ),
-            None,
+class _SourceReads:
+    """Resolve the producers that one operation's curator evidence names."""
+
+    def __init__(
+        self,
+        plans: Iterable[CandidatePlan],
+        named: Iterable[_NamedSource],
+        committer: RetainedCommitter,
+        controls: pl.DataFrame,
+        *,
+        _read: RetainedReadSnapshot | None = None,
+    ) -> None:
+        deliveries = {
+            item.producer.delivery_id
+            for item in named
+            if isinstance(item.producer, AcceptedOccurrence)
+        }
+        self._creators: dict[str, RetainedCommitPlan] = {}
+        self._curators: dict[tuple[str, str], CuratorCommitPlan] = {}
+        for plan in plans:
+            if isinstance(plan, CuratorCommitPlan):
+                self._curators[plan.step_run_id, plan.plan_digest] = plan
+            elif isinstance(plan, RetainedCommitPlan):
+                delivery_id = plan.receipt.delivery.delivery_id
+                if delivery_id in deliveries:
+                    self._creators[delivery_id] = plan
+        self.projections = ProjectionReads(
+            self._creators.values(), committer, controls, _read=_read
         )
-        if (
-            isinstance(plan, RetainedCommitPlan)
-            and plan.receipt.seal_digest == source.seal_digest
-            and plan.logical_commit_id in captured
-        ):
-            key = admission.view.digest, source.delivery_id
-            if key not in projections:
-                projections[key] = _retained_projection(
-                    plan,
-                    admission,
-                    committer,
-                    controls,
-                    _read=_read,
-                    _snapshots=_snapshots,
-                )
-            selected = next(
-                (
-                    item
-                    for item in projections[key].occurrences
-                    if item.address == source.address
-                ),
-                None,
-            )
-    if selected is None or (selected.artifact_id, selected.artifact_type) != (
-        expected.artifact_id,
-        expected.artifact_type,
-    ):
-        msg = "Curator content source is absent from its admitted completed view"
-        raise StoreIntegrityError(msg)
 
-
-def _retained_projection(
-    plan: RetainedCommitPlan,
-    admission: CuratorAdmission,
-    committer: RetainedCommitter,
-    controls: pl.DataFrame,
-    *,
-    _read: RetainedReadSnapshot | None = None,
-    _snapshots: dict[tuple[str, int], DeltaSnapshot] | None = None,
-) -> BoundaryProjection:
-    tables = {}
-    for table in PROJECTION_TABLES:
-        version = admission.view.table(table.table_path)
-        if version is None:
-            msg = "Curator source has no captured projection version"
-            raise StoreIntegrityError(msg)
-        if _read is not None:
-            snapshot = _read.snapshot(table.table_path, version=version.version)
-        elif _snapshots is not None:
-            snap_key = (table.table_path, version.version)
-            cached = _snapshots.get(snap_key)
-            if cached is None:
-                cached = committer._table_snapshot(
-                    table.table_path, version=version.version
+    def verify(
+        self, admission: CuratorAdmission, named: Iterable[_NamedSource]
+    ) -> None:
+        """Require every named producer in the admitted view with its exact content."""
+        visible = {item.logical_commit_id for item in admission.view.controls}
+        occurrences: dict[str, dict[OccurrenceAddress, ProjectedOccurrence]] = {}
+        for item in named:
+            plan = self._plan(item.producer)
+            selected = None
+            if plan is not None and plan.logical_commit_id in visible:
+                owner = plan.logical_commit_id
+                if owner not in occurrences:
+                    occurrences[owner] = {
+                        occurrence.address: occurrence
+                        for occurrence in self._occurrences(plan, admission)
+                    }
+                selected = occurrences[owner].get(item.producer.address)
+            if selected is None or (selected.artifact_id, selected.artifact_type) != (
+                item.artifact_id,
+                item.artifact_type,
+            ):
+                msg = (
+                    "Curator content source is absent from its admitted completed view"
                 )
-                _snapshots[snap_key] = cached
-            snapshot = cached
-        else:
-            snapshot = committer._table_snapshot(
-                table.table_path, version=version.version
-            )
-        frames = list(snapshot.iter_frames())
-        physical = pl.concat(frames) if frames else pl.DataFrame(schema=snapshot.schema)
-        verify_plan_effect(plan, table.table_path, physical, controls)
-        tables[table.name] = physical.filter(
-            pl.col("logical_commit_id") == plan.logical_commit_id
-        ).drop("logical_commit_id")
-    return decode_projection(tables, delivery=plan.receipt.delivery)
+                raise StoreIntegrityError(msg)
+
+    def _plan(
+        self, producer: AcceptedProducer
+    ) -> RetainedCommitPlan | CuratorCommitPlan | None:
+        if isinstance(producer, AcceptedCuratorOccurrence):
+            return self._curators.get((producer.step_run_id, producer.plan_digest))
+        plan = self._creators.get(producer.delivery_id)
+        if plan is None or plan.receipt.seal_digest != producer.seal_digest:
+            return None
+        return plan
+
+    def _occurrences(
+        self, plan: RetainedCommitPlan | CuratorCommitPlan, admission: CuratorAdmission
+    ) -> Iterable[ProjectedOccurrence]:
+        if isinstance(plan, CuratorCommitPlan):
+            return (item.occurrence for item in plan.projection.occurrences)
+        return self.projections.projection(plan, admission.view).occurrences
 
 
 def _verify_reuse(

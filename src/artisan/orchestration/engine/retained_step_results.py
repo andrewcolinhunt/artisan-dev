@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import CancelledError
 from contextlib import ExitStack
 from typing import Any
@@ -28,6 +28,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
 )
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_state import StepState
+from artisan.storage.cache.retained_lookup import admitted_cache_keys
 from artisan.storage.cache.retained_step_lookup import (
     WholeStepCacheHit,
     canonical_step_source,
@@ -186,14 +187,25 @@ class RetainedStepResults:
             return self.tracker.record_cancellation(step_run_id, state.status, outcome)
 
     def lookup(
-        self, step_run_id: str, cache_policy: CachePolicy
+        self,
+        step_run_id: str,
+        cache_policy: CachePolicy,
+        *,
+        keys: Sequence[str | None] | None = None,
     ) -> WholeStepCacheHit | None:
-        """Prefer the newest eligible whole completion to independent unit hits."""
+        """Prefer the newest eligible whole completion to independent unit hits.
+
+        ``keys`` are the admission's cache keys when the caller already has them.
+        """
+        if keys is not None and not all(keys):
+            return None
         with self.committer._read_snapshot() as read:
             _, attempts = read_step_history(read)
             admission = read_step_admission_for(
                 self.committer, read_step_attempt(read, step_run_id).state
             )
+        if keys is None:
+            keys = admitted_cache_keys(admission, reader=self.reader)
         states = sorted(
             attempts,
             key=lambda state: state.timestamp,
@@ -213,6 +225,7 @@ class RetainedStepResults:
                 candidates.append(plan)
         return lookup_completed_step(
             admission,
+            keys,
             cache_policy,
             candidates,
             reader=self.reader,

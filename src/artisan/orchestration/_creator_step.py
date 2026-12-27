@@ -8,7 +8,7 @@ import os
 import threading
 import time
 from collections import deque
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Sequence
 from concurrent.futures import CancelledError, Future
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
@@ -83,12 +83,11 @@ from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.cache.retained_lookup import (
     RetainedCacheHit,
-    lookup_assignment,
-    lookup_step,
+    admitted_cache_keys,
+    lookup_units,
 )
 from artisan.storage.cache.retained_reuse import verify_cache_source
-from artisan.storage.core.retained_reader import RetainedReader
-from artisan.storage.io.admission import publish_admission
+from artisan.storage.io.admission import ProducerVerifier, publish_admission
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
 from artisan.storage.io.step_result_plan import StepUnitFailure
@@ -195,25 +194,29 @@ class CreatorStep:
         except Exception as error:
             return self.fail_before_admission(error)
         try:
-            self.tracker.admit(
-                self._step_admission(
-                    plan,
-                    software_digest=software.software_digest,
-                    assignments=admissions,
-                )
+            admission = self._step_admission(
+                plan,
+                software_digest=software.software_digest,
+                assignments=admissions,
             )
+            self.tracker.admit(admission)
             self.check_cancelled()
             if self.progress:
                 self.progress.total = len(admissions)
                 self.progress.activity = "running"
+            hits: tuple[RetainedCacheHit, ...] = ()
             if not self.skip_cache:
-                whole = self.results.lookup(self.record.step_run_id, self.cache_policy)
+                keys = admitted_cache_keys(admission, reader=self.reader)
+                whole = self.results.lookup(
+                    self.record.step_run_id, self.cache_policy, keys=keys
+                )
                 self.check_cancelled()
                 if whole is not None:
                     return self.results.reuse(
                         whole, duration_seconds=time.monotonic() - started
                     )
-            pending = self._record_reuse_and_select_misses(plan, admissions)
+                hits = lookup_units(admissions, keys, reader=self.reader)
+            pending = self._record_reuse_and_select_misses(plan, admissions, hits)
             observed, infrastructure_error = self._dispatch_and_collect(
                 pending, software
             )
@@ -359,20 +362,28 @@ class CreatorStep:
         prepared: Sequence[UnitInputs],
         software: AssignmentSoftware,
     ) -> tuple[AdmissionReference, ...]:
+        committer = self.tracker.committer
+        verify_producer = committer.producer_verifier(
+            item.producer
+            for unit in prepared
+            for item in unit.boundary.input_attribution
+            if item.producer is not None
+        )
         references = []
         for unit in prepared:
             self.check_cancelled()
-            reference = _publish_assignment(
-                unit,
-                plan,
-                self.record,
-                software,
-                self.tracker.committer,
+            references.append(
+                _publish_assignment(
+                    unit, plan, self.record, software, committer, verify_producer
+                )
             )
-            with self.lock:
-                self._admissions.append(reference)
-                self._admission_by_attempt[reference.attempt] = reference
-            references.append(reference)
+        self.check_cancelled()
+        committer.journal.admit_many(references)
+        with self.lock:
+            self._admissions.extend(references)
+            self._admission_by_attempt.update(
+                {reference.attempt: reference for reference in references}
+            )
         self.check_cancelled()
         return tuple(references)
 
@@ -392,23 +403,25 @@ class CreatorStep:
         )
 
     def _record_reuse_and_select_misses(
-        self, plan: CompiledPlan, admissions: tuple[AdmissionReference, ...]
+        self,
+        plan: CompiledPlan,
+        admissions: tuple[AdmissionReference, ...],
+        hits: Iterable[RetainedCacheHit],
     ) -> tuple[AdmittedAssignment, ...]:
         reused = set()
-        if not self.skip_cache and not self._stop.is_set():
-            for hit in _cache_hits(admissions, self.reader):
-                if self._stop.is_set():
-                    break
-                self.tracker.committer.journal.reuse(
-                    hit.admission,
-                    hit.receipt,
-                    verify_source=partial(verify_cache_source, reader=self.reader),
+        for hit in hits:
+            if self._stop.is_set():
+                break
+            self.tracker.committer.journal.reuse(
+                hit.admission,
+                hit.receipt,
+                verify_source=partial(verify_cache_source, reader=self.reader),
+            )
+            reused.add(hit.admission.attempt.assignment)
+            if self.progress:
+                self.progress.observe(
+                    hit.admission.attempt.assignment.unit_index, "reused"
                 )
-                reused.add(hit.admission.attempt.assignment)
-                if self.progress:
-                    self.progress.observe(
-                        hit.admission.attempt.assignment.unit_index, "reused"
-                    )
         return tuple(
             AdmittedAssignment(plan, reference)
             for reference in admissions
@@ -1341,6 +1354,7 @@ def _publish_assignment(
     record: StepStartRecord,
     software: AssignmentSoftware,
     committer: RetainedCommitter,
+    verify_producer: ProducerVerifier,
 ) -> AdmissionReference:
     attempt = AssignmentAttempt(
         assignment=prepared.assignment,
@@ -1352,7 +1366,7 @@ def _publish_assignment(
         input_context_digest=prepared.boundary.input_context_digest,
         replay_of_execution_run_id=record.replay_of_execution_run_id,
     )
-    reference = publish_admission(
+    return publish_admission(
         attempt,
         plan.recipe,
         prepared.boundary,
@@ -1362,13 +1376,11 @@ def _publish_assignment(
         files_root=committer.files_root,
         fs=committer.fs,
         artifact_fs=committer.fs,
-        verify_producer=committer._verify_producer,
+        verify_producer=verify_producer,
         external_access=capture_external_access(
             attempt, prepared.artifacts.values(), software
         ),
     )
-    committer.journal.admit(attempt, admission_digest=reference.record_digest)
-    return reference
 
 
 def _validate_partition_owners(
@@ -1381,16 +1393,3 @@ def _validate_partition_owners(
     ):
         msg = "Input resolver changed the pending step's ordered assignment owners"
         raise ValueError(msg)
-
-
-def _cache_hits(
-    admissions: Sequence[AdmissionReference], reader: RetainedReader
-) -> Iterator[RetainedCacheHit]:
-    complete = lookup_step(admissions, reader=reader)
-    if complete is not None:
-        yield from complete
-        return
-    for admission in admissions:
-        hit = lookup_assignment(admission, reader=reader)
-        if hit is not None:
-            yield hit

@@ -10,13 +10,13 @@ import polars as pl
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.provenance.projection import BoundaryProjection
-from artisan.storage.core.committed_scan import verify_plan_effect
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.core.table_schemas import (
     ARTIFACT_EDGES_SCHEMA,
     EXECUTION_EDGES_SCHEMA,
+    get_physical_schema_for_path,
 )
-from artisan.storage.io.projection_encoding import decode_projection
+from artisan.storage.io.projection_reads import decode_commit_projection
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 
 if TYPE_CHECKING:
@@ -44,20 +44,24 @@ def capture_retained_projections(view: CuratorView) -> RetainedProjections:
             plans.append(plan)
     if not plans:
         return {}
-    physical = {
-        table.name: view.physical(table.table_path).collect()
+    owners = [plan.logical_commit_id for plan in plans]
+    rows = {
+        table.table_path: view.physical(table.table_path)
+        .filter(pl.col("logical_commit_id").is_in(owners))
+        .collect()
+        .partition_by("logical_commit_id", as_dict=True)
         for table in PROJECTION_TABLES
     }
     projections = {}
     for plan in plans:
-        tables = {}
-        for table in PROJECTION_TABLES:
-            frame = physical[table.name]
-            verify_plan_effect(plan, table.table_path, frame, view.controls)
-            tables[table.name] = frame.filter(
-                pl.col("logical_commit_id") == plan.logical_commit_id
-            ).drop("logical_commit_id")
-        projection = decode_projection(tables, delivery=plan.receipt.delivery)
+        owned = {
+            path: parts.get(
+                (plan.logical_commit_id,),
+                pl.DataFrame(schema=get_physical_schema_for_path(path)),
+            )
+            for path, parts in rows.items()
+        }
+        projection = decode_commit_projection(plan, owned, view.controls)
         projections[plan.receipt.delivery.delivery_id] = plan.receipt, projection
     return projections
 

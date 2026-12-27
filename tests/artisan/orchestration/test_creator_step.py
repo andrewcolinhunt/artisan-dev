@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -83,8 +84,11 @@ from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.schemas.specs.input_models import PreprocessInput
+from artisan.storage.cache import retained_lookup
 from artisan.storage.cache.retained_lookup import RetainedCacheHit, lookup_assignment
 from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReader
+from artisan.storage.io.admission import ProducerVerifier
+from artisan.storage.io.delta_files import DeltaSnapshot
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 from artisan.storage.io.retained_store import create_retained_store
@@ -1343,7 +1347,10 @@ def test_partial_cache_failure_fences_unselected_units(
         )
 
         def broken_cache(
-            admissions: Sequence[AdmissionReference], reader: RetainedReader
+            admissions: Sequence[AdmissionReference],
+            keys: Sequence[str | None],
+            *,
+            reader: RetainedReader,
         ) -> Iterator[RetainedCacheHit]:
             hit = lookup_assignment(admissions[0], reader=reader)
             assert hit is not None
@@ -1351,7 +1358,7 @@ def test_partial_cache_failure_fences_unselected_units(
             message = "synthetic cache read failure"
             raise RuntimeError(message)
 
-        monkeypatch.setattr(_creator_step, "_cache_hits", broken_cache)
+        monkeypatch.setattr(_creator_step, "lookup_units", broken_cache)
         final = RunSteps().submit(execution, pool).result()
     assert final.status == StepStatus.FAILED
     assert (final.total_count, final.succeeded_count, final.failed_count) == (2, 1, 1)
@@ -1437,7 +1444,7 @@ def test_cancel_between_dispatch_completion_and_claim_wins(
     assert state.cancelled
 
 
-def test_partial_admission_failure_fences_already_published_owner(
+def test_partial_admission_failure_admits_no_unit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     execution = _execution(
@@ -1451,21 +1458,19 @@ def test_partial_admission_failure_fences_already_published_owner(
         record: StepStartRecord,
         software: AssignmentSoftware,
         committer: RetainedCommitter,
+        verify_producer: ProducerVerifier,
     ) -> AdmissionReference:
         if prepared.assignment.unit_index == 1:
             message = "synthetic input publication failure"
             raise RuntimeError(message)
-        return original(prepared, plan, record, software, committer)
+        return original(prepared, plan, record, software, committer, verify_producer)
 
     monkeypatch.setattr(_creator_step, "_publish_assignment", fail_second)
     with ThreadPoolExecutor() as pool:
         final = RunSteps().submit(execution, pool).result()
     assert final.status == StepStatus.FAILED
     assert final.total_count == 0
-    owner = AssignmentIdentity(step_run_id=execution.record.step_run_id, unit_index=0)
-    state = execution.tracker.committer.journal.state(owner)
-    assert state is not None
-    assert state.cancelled
+    assert not execution.tracker.committer.journal.all_states()
     assert not execution.handles
 
 
@@ -2243,3 +2248,146 @@ def test_continue_mixed_infrastructure_and_scientific_failure_retains_failed_del
     assert by_index[2].receipt is not None
     for thread in runner._threads:
         thread.join(timeout=5)
+
+
+def _count_calls(
+    monkeypatch: pytest.MonkeyPatch, owner: object, *names: str
+) -> Counter[str]:
+    """Count calls to existing methods without changing what they do."""
+    counts: Counter[str] = Counter()
+
+    def count(name: str) -> None:
+        original = getattr(owner, name)
+
+        def counted(*args: Any, **kwargs: Any) -> Any:
+            counts[name] += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, counted)
+
+    for name in names:
+        count(name)
+    return counts
+
+
+class _StopAfterAdmissionError(Exception):
+    """End a step once its admissions are durable, before cache lookup."""
+
+
+@pytest.mark.parametrize("per_unit", [1, 100])
+def test_step_admission_verifies_one_producer_once_and_writes_the_journal_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, per_unit: int
+) -> None:
+    first = _execution(
+        tmp_path,
+        Transform,
+        {"structure": [structure(index) for index in range(100)]},
+        batch=BatchStrategy(artifacts_per_unit=100),
+    )
+    assert isinstance(first.runner, NativeRunner)
+    with ThreadPoolExecutor() as pool:
+        produced = RunSteps().submit(first, pool).result()
+        assert produced.status == StepStatus.SUCCEEDED, produced.error
+        (outputs,) = first.results.outputs(first.record.step_run_id)
+        execution = _execution(
+            tmp_path,
+            Transform,
+            {"structure": outputs.occurrences},
+            step_number=1,
+            runner=first.runner,
+            batch=BatchStrategy(artifacts_per_unit=per_unit),
+        )
+        committer = execution.tracker.committer
+        counts = _count_calls(
+            monkeypatch, committer, "_control_proof", "_verify_complete_effects"
+        )
+        observed: dict[str, int] = {}
+        publish = execution._publish_unit_admissions
+
+        def observe(*args: Any) -> tuple[AdmissionReference, ...]:
+            counts.clear()
+            before = committer.journal._snapshot().version
+            admissions = publish(*args)
+            observed.update(
+                counts,
+                units=len(admissions),
+                journal_commits=committer.journal._snapshot().version - before,
+            )
+            raise _StopAfterAdmissionError
+
+        monkeypatch.setattr(execution, "_publish_unit_admissions", observe)
+        RunSteps().submit(execution, pool).result()
+    assert observed == {
+        "units": 100 // per_unit,
+        "_control_proof": 1,
+        "_verify_complete_effects": 1,
+        "journal_commits": 1,
+    }
+
+
+@pytest.mark.parametrize(("cacheable", "captures"), [(True, 3), (False, 0)])
+def test_cache_lookup_reads_each_unit_once_and_nothing_for_unreusable_software(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cacheable: bool,
+    captures: int,
+) -> None:
+    execution = _execution(
+        tmp_path,
+        Transform,
+        {"structure": [structure(index) for index in range(3)]},
+        batch=BatchStrategy(units_per_worker=3),
+    )
+    monkeypatch.setattr(
+        execution.runner,
+        "resolve",
+        lambda *args, **kwargs: NativeSoftware(software_cacheable=cacheable),
+    )
+    observed: Counter[str] = Counter()
+    capture = retained_lookup.capture_admission
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        observed["captures"] += 1
+        return capture(*args, **kwargs)
+
+    monkeypatch.setattr(retained_lookup, "capture_admission", counted)
+    with ThreadPoolExecutor() as pool:
+        result = RunSteps().submit(execution, pool).result()
+    assert result.status == StepStatus.SUCCEEDED, result.error
+    assert observed["captures"] == captures
+
+
+def test_step_file_reads_do_not_depend_on_its_number_of_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reads: Counter[str] = Counter()
+    file_frames = DeltaSnapshot._file_frames
+
+    def counted(self: DeltaSnapshot, *args: Any) -> Any:
+        reads["files"] += 1
+        return file_frames(self, *args)
+
+    monkeypatch.setattr(DeltaSnapshot, "_file_frames", counted)
+
+    def reads_for(count: int) -> int:
+        batch = BatchStrategy(artifacts_per_unit=count)
+        root = tmp_path / str(count)
+        inputs = {"structure": [structure(index) for index in range(count)]}
+        first = _execution(root, Transform, inputs, batch=batch)
+        assert isinstance(first.runner, NativeRunner)
+        with ThreadPoolExecutor() as pool:
+            assert RunSteps().submit(first, pool).result().succeeded_count == 1
+            (outputs,) = first.results.outputs(first.record.step_run_id)
+            second = _execution(
+                root,
+                Transform,
+                {"structure": outputs.occurrences},
+                step_number=1,
+                runner=first.runner,
+                batch=batch,
+            )
+            reads.clear()
+            assert RunSteps().submit(second, pool).result().succeeded_count == 1
+        return reads["files"]
+
+    assert reads_for(40) == reads_for(4)

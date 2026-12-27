@@ -316,7 +316,7 @@ def test_failed_source_dispatch_uses_frozen_carrier_and_new_diagnostic_owner(
         pytest.fail("Diagnostic execution attempted ordinary cache lookup")
 
     monkeypatch.setattr(execution.results, "lookup", forbidden)
-    monkeypatch.setattr("artisan.orchestration._creator_step._cache_hits", forbidden)
+    monkeypatch.setattr("artisan.orchestration._creator_step.lookup_units", forbidden)
     with ThreadPoolExecutor() as pool:
         result = RunSteps().submit(execution, pool).result()
     assert runner.resolutions == 1

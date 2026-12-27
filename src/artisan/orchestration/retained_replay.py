@@ -6,6 +6,7 @@ import json
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from types import MappingProxyType
 from uuid import uuid4
 
@@ -192,13 +193,16 @@ def _capture_source(
         with reader.capture_inputs(source.plan.receipt) as captured:
             yield captured
         return
-    with capture_admission(
-        source.unit.admission,
-        delta_root=committer.delta_root,
-        files_root=committer.files_root,
-        fs=committer.fs,
-        verify_producer=committer._verify_producer,
-    ) as captured:
+    with (
+        committer._read_snapshot() as read,
+        capture_admission(
+            source.unit.admission,
+            delta_root=committer.delta_root,
+            files_root=committer.files_root,
+            fs=committer.fs,
+            verify_producer=partial(committer._verify_producer, _read=read),
+        ) as captured,
+    ):
         yield captured
 
 

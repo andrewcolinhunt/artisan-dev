@@ -10,6 +10,7 @@ import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from types import MappingProxyType
 from typing import Any, cast
 
@@ -31,7 +32,6 @@ from artisan.schemas.execution.retained_result import (
 )
 from artisan.schemas.orchestration.output_reference import StoreIdentity
 from artisan.schemas.provenance.projection import (
-    AcceptedCuratorOccurrence,
     AcceptedProducer,
     BoundaryProjection,
     ProjectedOccurrence,
@@ -45,7 +45,11 @@ from artisan.storage.core.table_schemas import (
     get_physical_schema_for_path,
     is_content_table_path,
 )
-from artisan.storage.io.admission import admission_directory, capture_admission
+from artisan.storage.io.admission import (
+    ProducerVerifier,
+    admission_directory,
+    capture_admission,
+)
 from artisan.storage.io.assignment_journal import AssignmentJournal, WinningDelivery
 from artisan.storage.io.bounded_evidence import DiskTable
 from artisan.storage.io.curator_control import (
@@ -170,6 +174,17 @@ class _VerifiedStepsState:
     active_paths: set[str]
     rows_by_step_id: dict[str, list[pl.DataFrame]]
     rows_by_owner: dict[str, list[pl.DataFrame]]
+
+
+def _require_producer_content(
+    selected: ProjectedOccurrence | None, boundary: ProjectedOccurrence
+) -> None:
+    if selected is None or (selected.artifact_id, selected.artifact_type) != (
+        boundary.artifact_id,
+        boundary.artifact_type,
+    ):
+        msg = "Selected producer is absent or disagrees with admitted content"
+        raise StoreIntegrityError(msg)
 
 
 def _identity_root(root: str, fs: AbstractFileSystem) -> str:
@@ -306,12 +321,13 @@ class RetainedCommitter:
                     self._cleanup(plan)
                 return plan
         with (
+            self._read_snapshot() as read,
             capture_admission(
                 reference,
                 delta_root=self.delta_root,
                 files_root=self.files_root,
                 fs=self.fs,
-                verify_producer=self._verify_producer,
+                verify_producer=partial(self._verify_producer, _read=read),
             ) as admission,
             capture_retained_delivery(
                 receipt,
@@ -393,38 +409,26 @@ class RetainedCommitter:
                 self._verify_producer(producer, boundary, _read=read)
             return
         _read.require_committer(self)
-        if isinstance(producer, AcceptedCuratorOccurrence):
-            from artisan.storage.core.curator_reader import CuratorReader
+        _require_producer_content(_read.producer_occurrence(producer), boundary)
 
-            reader = CuratorReader(self)
-            result = reader._read(producer, _read)
-            artifact = result.artifacts.get(producer.address)
-            if artifact is None or (artifact.artifact_id, artifact.artifact_type) != (
-                boundary.artifact_id,
-                boundary.artifact_type,
-            ):
-                msg = "Curator producer disagrees with admitted content"
-                raise StoreIntegrityError(msg)
-            return
-        plan = _read.plan_for_delivery(producer.delivery_id)
-        if plan.receipt.seal_digest != producer.seal_digest:
-            msg = "Selected producer has another complete seal"
-            raise StoreIntegrityError(msg)
-        projection = _read.projection(plan.receipt)
-        selected = next(
-            (
-                item
-                for item in projection.occurrences
-                if item.address == producer.address
-            ),
-            None,
-        )
-        if selected is None or (selected.artifact_id, selected.artifact_type) != (
-            boundary.artifact_id,
-            boundary.artifact_type,
-        ):
-            msg = "Selected producer is absent or disagrees with admitted content"
-            raise StoreIntegrityError(msg)
+    def producer_verifier(
+        self, producers: Iterable[AcceptedProducer]
+    ) -> ProducerVerifier:
+        """Verify the named producers against one store state for one admission.
+
+        The returned check matches inputs to those exact occurrences without
+        holding the write lock, so slow input publication cannot delay cancellation.
+        """
+        with self._read_snapshot() as read:
+            verified = {
+                producer: read.producer_occurrence(producer)
+                for producer in dict.fromkeys(producers)
+            }
+
+        def verify(producer: AcceptedProducer, boundary: ProjectedOccurrence) -> None:
+            _require_producer_content(verified.get(producer), boundary)
+
+        return verify
 
     def _require_plan_owner(
         self,

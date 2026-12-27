@@ -32,8 +32,8 @@ from artisan.storage.core.curator_provenance import RetainedProjections
 from artisan.storage.core.curator_view import CuratorView
 from artisan.storage.core.table_schemas import get_schema
 from artisan.storage.io.bounded_evidence import DiskTable
-from artisan.storage.io.curator_control import _retained_projection
 from artisan.storage.io.curator_plan import CuratorCommitPlan
+from artisan.storage.io.projection_reads import ProjectionReads
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 
 
@@ -334,19 +334,19 @@ def _admitted_projections(
         for source in member.producers
         if isinstance(source, AcceptedOccurrence)
     }
-    plans = [
-        view.committer._control_plan(row) for row in view.controls.iter_rows(named=True)
+    missing = explicit - projections.keys()
+    diagnostics = [
+        plan
+        for row in view.controls.iter_rows(named=True)
+        if isinstance(plan := view.committer._control_plan(row), RetainedCommitPlan)
+        and plan.receipt.delivery.delivery_id in missing
     ]
-    for plan in plans:
-        if isinstance(plan, RetainedCommitPlan):
-            delivery = plan.receipt.delivery.delivery_id
-            if delivery in explicit and delivery not in projections:
-                projections[delivery] = (
-                    plan.receipt,
-                    _retained_projection(
-                        plan, admission, view.committer, view.controls
-                    ),
-                )
+    reads = ProjectionReads(diagnostics, view.committer, view.controls)
+    for plan in diagnostics:
+        projections[plan.receipt.delivery.delivery_id] = (
+            plan.receipt,
+            reads.projection(plan, admission.view),
+        )
     return projections
 
 

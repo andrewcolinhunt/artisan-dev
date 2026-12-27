@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import SealedDelivery
@@ -33,23 +35,26 @@ def verify_cache_source(
     ):
         msg = "Cache reuse requires the exact current journal-bound admission"
         raise StoreIntegrityError(msg)
-    with capture_admission(
-        admission,
-        delta_root=committer.delta_root,
-        files_root=committer.files_root,
-        fs=committer.fs,
-        verify_producer=committer._verify_producer,
-    ) as current:
-        key = retained_cache_key(
-            current.record.recipe, admission.attempt, current.record.boundary
-        )
-    if key is None:
-        msg = "Current assignment is ineligible for ordinary cache reuse"
-        raise StoreIntegrityError(msg)
-    with reader.capture_inputs(receipt) as source:
-        source_key = retained_cache_key(
-            source.record.recipe, source.record.attempt, source.record.boundary
-        )
-        if source_key != key:
-            msg = "Proposed cache source does not match admitted scientific identity"
+    with committer._read_snapshot() as read:
+        with capture_admission(
+            admission,
+            delta_root=committer.delta_root,
+            files_root=committer.files_root,
+            fs=committer.fs,
+            verify_producer=partial(committer._verify_producer, _read=read),
+        ) as current:
+            key = retained_cache_key(
+                current.record.recipe, admission.attempt, current.record.boundary
+            )
+        if key is None:
+            msg = "Current assignment is ineligible for ordinary cache reuse"
             raise StoreIntegrityError(msg)
+        with reader._capture_inputs(receipt, read) as source:
+            source_key = retained_cache_key(
+                source.record.recipe, source.record.attempt, source.record.boundary
+            )
+            if source_key != key:
+                msg = (
+                    "Proposed cache source does not match admitted scientific identity"
+                )
+                raise StoreIntegrityError(msg)

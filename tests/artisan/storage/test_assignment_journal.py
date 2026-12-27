@@ -12,6 +12,7 @@ from fixtures.retained_results import RetainedCase, retained_case
 from pydantic import ValidationError
 
 from artisan.errors import StoreIntegrityError
+from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     AssignmentIdentity,
@@ -337,3 +338,49 @@ def test_admission_record_digest_cannot_change_for_an_admitted_attempt(
     )
     with pytest.raises(StoreIntegrityError, match="admitted input record"):
         journal.state(attempt.assignment)
+
+
+def _admission(attempt: AssignmentAttempt, unit_index: int) -> AdmissionReference:
+    return AdmissionReference(
+        attempt=attempt.model_copy(
+            update={
+                "assignment": attempt.assignment.model_copy(
+                    update={"unit_index": unit_index}
+                )
+            }
+        ),
+        record_digest=f"{unit_index:032x}",
+    )
+
+
+def test_admit_many_writes_every_unit_in_one_commit_and_repeats_for_free(
+    backend_fs, tmp_path: Path
+) -> None:
+    attempt = retained_case(tmp_path, kind="empty").completion().delivery.attempt
+    journal = _journal(backend_fs)
+    admissions = [_admission(attempt, index) for index in range(100)]
+    before = journal._snapshot().version
+    states = journal.admit_many(admissions)
+    assert journal._snapshot().version == before + 1
+    assert [state.attempt for state in states] == [
+        admission.attempt for admission in admissions
+    ]
+    for admission in (admissions[0], admissions[-1]):
+        state = journal.state(admission.attempt.assignment)
+        assert state is not None
+        assert state.attempt == admission.attempt
+    assert journal.admit_many(admissions) == states
+    assert journal._snapshot().version == before + 1
+
+
+def test_admit_many_admits_no_unit_when_one_record_changed(
+    backend_fs, tmp_path: Path
+) -> None:
+    attempt = retained_case(tmp_path, kind="empty").completion().delivery.attempt
+    journal = _journal(backend_fs)
+    first, second = (_admission(attempt, index) for index in range(2))
+    journal.admit_many([second])
+    changed = second.model_copy(update={"record_digest": "e" * 32})
+    with pytest.raises(StoreIntegrityError, match="input record changed"):
+        journal.admit_many([first, changed])
+    assert journal.state(first.attempt.assignment) is None
