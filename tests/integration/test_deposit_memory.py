@@ -417,10 +417,9 @@ def test_delivery_larger_than_rss_ceiling_survives_crash_repair_retry_and_read(
         request.node.user_properties.append(
             (f"delivery_{phase}_json", json.dumps(measured, sort_keys=True))
         )
-    staged = sum(
-        path.stat().st_size for path in (root / "delta/staging").rglob("*.parquet")
-    )
-    assert staged > _RSS_LIMIT
+        if phase == "seal":
+            staged = (root / "delta/staging").rglob("*.parquet")
+            assert sum(path.stat().st_size for path in staged) > _RSS_LIMIT
 
 
 def test_small_delivery_survives_crash_repair_retry_and_read(tmp_path: Path) -> None:
