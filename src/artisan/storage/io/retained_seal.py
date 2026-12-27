@@ -146,22 +146,6 @@ def stage_retained_result(
     )
 
 
-def sealed_table_bytes(receipt: SealedDelivery, fs: AbstractFileSystem) -> int:
-    """Return the size of a delivery's staged table files, without checking them.
-
-    An unreadable delivery counts as empty. Its capture reports the reason.
-    """
-    try:
-        staged = fs.ls(posixpath.dirname(receipt.seal_uri), detail=True)
-    except OSError:
-        return 0
-    return sum(
-        int(item["size"] or 0)
-        for item in staged
-        if str(item["name"]).endswith(".parquet")
-    )
-
-
 @contextmanager
 def capture_retained_delivery(
     receipt: SealedDelivery,

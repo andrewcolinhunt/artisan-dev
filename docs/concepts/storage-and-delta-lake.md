@@ -319,11 +319,12 @@ physical table writes behind without making them accepted pipeline results.
 
 Units of a step that finish at about the same time go through this sequence
 together, so a step with many small units writes far fewer Delta versions and
-files. A group holds at most 16 units and 64 MiB of staged table data; a larger
-unit commits alone. A unit that finishes alone commits at once. Each unit still has
-its own checks, winning delivery, plan, and completion record. A unit that fails its
-checks is left out, and the others commit. Progress shows a unit as accepted when its
-group is complete. After a crash, recovery finishes each selected unit separately.
+files. A group holds at most 16 units and 16 MiB of staged files and admitted input
+tables; a larger unit commits alone. A unit that finishes alone commits at once. Each
+unit still has its own checks, winning delivery, plan, and completion record. A unit
+that fails its checks is left out, and the others commit. Progress shows a unit as
+accepted when its group is complete. After a crash, recovery finishes each selected
+unit separately.
 
 Write order does not replace a multi-table transaction. Each Delta write is
 atomic independently; Artisan's completion checks coordinate visibility across

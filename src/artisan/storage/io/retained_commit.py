@@ -8,9 +8,8 @@ import os
 import posixpath
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
-from functools import partial
 from types import MappingProxyType
 from typing import Any, cast
 
@@ -102,7 +101,6 @@ from artisan.storage.io.retained_read import RetainedControlProof, RetainedReadS
 from artisan.storage.io.retained_seal import (
     CapturedRetainedDelivery,
     capture_retained_delivery,
-    sealed_table_bytes,
 )
 from artisan.storage.io.step_result_plan import (
     StepResultPlan,
@@ -117,7 +115,7 @@ from artisan.utils.hashing import compute_content_digest, compute_stream_digest
 from artisan.utils.path import uri_join
 
 GROUP_UNITS = 16
-GROUP_BYTES = 64 * 1024 * 1024
+GROUP_BYTES = 16 * 1024 * 1024
 
 logger = logging.getLogger(__name__)
 
@@ -190,26 +188,45 @@ class _CheckedDelivery:
 
     admission: CapturedAdmission
     captured: CapturedRetainedDelivery
+    producers: Sequence[tuple[AcceptedProducer, ProjectedOccurrence]]
 
 
 def _never_cancelled() -> None:
     """Let a group commit run to its end."""
 
 
+def _delivery_bytes(
+    receipt: SealedDelivery, delta_root: str, fs: AbstractFileSystem
+) -> int:
+    """Return the size of a unit's staged files and admitted input tables.
+
+    An unreadable directory counts as empty. Checking the delivery reports why.
+    """
+    size = 0
+    for directory in (
+        posixpath.dirname(receipt.seal_uri),
+        admission_directory(delta_root, receipt.delivery.attempt),
+    ):
+        with suppress(OSError):
+            size += sum(int(item["size"] or 0) for item in fs.ls(directory, True))
+    return size
+
+
 def acceptance_groups(
-    receipts: Iterable[SealedDelivery], fs: AbstractFileSystem
+    receipts: Iterable[SealedDelivery], *, delta_root: str, fs: AbstractFileSystem
 ) -> Iterator[tuple[SealedDelivery, ...]]:
     """Split deliveries of one step, in unit order, into groups to commit together.
 
-    The store stays locked while a group commits. ``GROUP_UNITS`` and
-    ``GROUP_BYTES`` of sealed table data bound that time. A larger unit is alone.
+    The store stays locked and the files are copied to temporary storage while a
+    group commits. ``GROUP_UNITS`` and ``GROUP_BYTES`` of staged files and admitted
+    inputs bound both. A larger unit is alone.
     """
     group: list[SealedDelivery] = []
     group_bytes = 0
     for receipt in sorted(
         receipts, key=lambda item: item.delivery.attempt.assignment.unit_index
     ):
-        size = sealed_table_bytes(receipt, fs)
+        size = _delivery_bytes(receipt, delta_root, fs)
         if group and (len(group) == GROUP_UNITS or group_bytes + size > GROUP_BYTES):
             yield tuple(group)
             group, group_bytes = [], 0
@@ -371,12 +388,11 @@ class RetainedCommitter:
         check_cancelled = check_cancelled or _never_cancelled
         with self._lock:
             with ExitStack() as captures:
-                read = captures.enter_context(self._read_snapshot())
                 checked: dict[SealedDelivery, _CheckedDelivery] = {}
                 for receipt in receipts:
                     check_cancelled()
                     try:
-                        found = self._check_delivery(receipt, read, captures)
+                        found = self._check_delivery(receipt, captures)
                     except Exception as error:
                         outcomes[receipt] = error
                         continue
@@ -384,6 +400,10 @@ class RetainedCommitter:
                         checked[receipt] = found
                     else:
                         outcomes[receipt] = found
+                changed = self._changed_producers(checked, check_cancelled)
+                outcomes.update(changed)
+                for receipt in changed:
+                    del checked[receipt]
                 check_cancelled()
                 outcomes.update(self._commit_checked(checked, check_cancelled))
             if not preserve_staging:
@@ -395,10 +415,12 @@ class RetainedCommitter:
     def _check_delivery(
         self,
         receipt: SealedDelivery,
-        read: RetainedReadSnapshot,
         captures: ExitStack,
     ) -> _CheckedDelivery | RetainedCommitPlan:
-        """Check one delivery against its admission, or return its completed plan."""
+        """Check one delivery against its admission, or return its completed plan.
+
+        The producers of its inputs are only collected, for the group to check.
+        """
         assignment = receipt.delivery.attempt.assignment
         state = self.journal.state(assignment)
         if state is None or state.attempt != receipt.delivery.attempt:
@@ -415,13 +437,14 @@ class RetainedCommitter:
             if control is not None and control["state"] == "complete":
                 self._verify_complete(plan, controls)
                 return plan
+        producers: list[tuple[AcceptedProducer, ProjectedOccurrence]] = []
         admission = captures.enter_context(
             capture_admission(
                 reference,
                 delta_root=self.delta_root,
                 files_root=self.files_root,
                 fs=self.fs,
-                verify_producer=partial(self._verify_producer, _read=read),
+                verify_producer=lambda *selected: producers.append(selected),
             )
         )
         captured = captures.enter_context(
@@ -432,7 +455,24 @@ class RetainedCommitter:
                 fs=self.fs,
             )
         )
-        return _CheckedDelivery(admission, captured)
+        return _CheckedDelivery(admission, captured, producers)
+
+    def _changed_producers(
+        self,
+        checked: Mapping[SealedDelivery, _CheckedDelivery],
+        check_cancelled: Callable[[], None],
+    ) -> dict[SealedDelivery, Exception]:
+        """Return the reason for each delivery whose producers no longer match."""
+        changed: dict[SealedDelivery, Exception] = {}
+        with self._read_snapshot() as read:
+            for receipt, unit in checked.items():
+                check_cancelled()
+                try:
+                    for producer, boundary in unit.producers:
+                        self._verify_producer(producer, boundary, _read=read)
+                except Exception as error:
+                    changed[receipt] = error
+        return changed
 
     def _commit_checked(
         self,

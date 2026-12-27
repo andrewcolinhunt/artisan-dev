@@ -1086,7 +1086,10 @@ class CreatorStep:
         group so that the request can use the store. Its recorded winners are
         finished once that request has been answered.
         """
-        for group in acceptance_groups(finished, self.tracker.committer.fs):
+        committer = self.tracker.committer
+        for group in acceptance_groups(
+            finished, delta_root=committer.delta_root, fs=committer.fs
+        ):
             with ExitStack() as decisions:
                 for receipt in group:
                     decisions.enter_context(
