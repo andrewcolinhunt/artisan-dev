@@ -603,8 +603,10 @@ see how many artifacts would survive after each criterion.
 
 Union multiple artifact streams into one. The output keeps the order of the streams
 and of the artifacts in each stream, and an artifact that is supplied twice is in the
-output twice. The step routes IDs and reads no artifact content; it checks that each
-input is a recorded output of its producer.
+output twice. The operation routes IDs and loads no artifact. Before the result is
+accepted or reused, the controller checks that each input is a recorded output of its
+producer and that its stored row or file is unchanged. This reads the content of all
+inputs once, in bounded memory.
 
 ```python
 from artisan.operations.curator import Merge

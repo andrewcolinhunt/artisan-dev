@@ -82,8 +82,9 @@ User-facing changes are recorded here using
   artifact once, sorted by ID. An artifact that is in two merged streams is now in the
   output twice, so a later step processes it twice. `ZIP` pairs a merged stream by
   position when the order is right. A `Merge` step is recorded like a creator step with
-  one unit: `cancel_unit`, `metadata["cache_reuse"]`, and replay work as for creators,
-  and it no longer reads the content of its inputs. If a config refers to
+  one unit: `cancel_unit`, `metadata["cache_reuse"]`, and replay work as for creators.
+  Its worker no longer reads the content of its inputs. As before, the step fails if a
+  stored input was changed or removed. If a config refers to
   an artifact that the store cannot identify, the creator that takes the config fails.
   Before, `Merge` failed. See
   [merging branches](docs/how-to-guides/building-a-pipeline.md#merging-branches).

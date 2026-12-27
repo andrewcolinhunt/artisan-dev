@@ -199,10 +199,11 @@ class RetainedReadSnapshot:
         return self._producers[owner].get(producer.address)
 
     def require_stored(self, boundary: BoundaryProjection) -> None:
-        """Prove inputs by reference from recorded metadata, without reading content.
+        """Match inputs by reference to recorded metadata, without reading content.
 
         Every artifact must have a committed row of its type, and every entry that
-        names a producer must match that producer's accepted output.
+        names a producer must match that producer's accepted output. Only
+        ``require_stored_content`` detects content that has changed since.
         """
         types = {item.artifact_id: item.artifact_type for item in boundary.occurrences}
         if self.stored_types(types.keys()) != types:
@@ -220,6 +221,19 @@ class RetainedReadSnapshot:
             ):
                 msg = "Admitted input differs from its accepted producer output"
                 raise StoreIntegrityError(msg)
+
+    def require_stored_content(self, boundary: BoundaryProjection) -> None:
+        """Verify the content of inputs by reference, in bounded memory.
+
+        This reads all of it. It belongs where a result is accepted, completed
+        after an interruption, or selected for reuse.
+        """
+        from artisan.storage.core.stored_content import verify_stored_content
+
+        verify_stored_content(
+            {item.artifact_id: item.artifact_type for item in boundary.occurrences},
+            self,
+        )
 
     def stored_types(self, artifact_ids: Collection[str]) -> dict[str, str]:
         """Return the type of each committed artifact, or raise if one is missing."""

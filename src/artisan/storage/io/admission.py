@@ -58,7 +58,7 @@ from artisan.utils.path import uri_join
 
 type ProducerVerifier = Callable[[AcceptedProducer, ProjectedOccurrence], None]
 type StoredInputVerifier = Callable[[BoundaryProjection], None]
-"""Prove from metadata that inputs by reference are in the store as described."""
+"""Match inputs by reference to what the store recorded about them."""
 
 
 @dataclass(frozen=True)
@@ -167,7 +167,10 @@ def publish_reference_admission(
     fs: AbstractFileSystem,
     verify_stored: StoredInputVerifier,
 ) -> AdmissionReference:
-    """Publish inputs whose content stays in the store, without reading it."""
+    """Publish inputs whose content stays in the store, without reading it.
+
+    Acceptance verifies the content.
+    """
     assert_retained_store(delta_root, fs)
     record = AdmissionRecord(
         attempt=attempt,

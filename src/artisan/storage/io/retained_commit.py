@@ -465,17 +465,19 @@ class RetainedCommitter:
         checked: Mapping[SealedDelivery, _CheckedDelivery],
         check_cancelled: Callable[[], None],
     ) -> dict[SealedDelivery, Exception]:
-        """Return the reason for each delivery whose producers no longer match."""
+        """Return the reason for each delivery whose inputs no longer match."""
         changed: dict[SealedDelivery, Exception] = {}
-        with self._read_snapshot() as read:
+        with self._read_snapshot(check_cancelled=check_cancelled) as read:
             for receipt, unit in checked.items():
                 check_cancelled()
                 try:
                     for inputs in unit.stored:
                         read.require_stored(inputs)
+                        read.require_stored_content(inputs)
                     for producer, boundary in unit.producers:
                         self._verify_producer(producer, boundary, _read=read)
                 except Exception as error:
+                    check_cancelled()
                     changed[receipt] = error
         return changed
 

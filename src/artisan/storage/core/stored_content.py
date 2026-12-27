@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
+from functools import cache
 from typing import cast
 
 import polars as pl
@@ -11,6 +12,7 @@ from artisan.errors import StoreIntegrityError
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
+from artisan.storage.core.artifact_hydration import ordered_locations
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 from artisan.storage.io.curator_plan import CuratorCommitPlan
@@ -34,9 +36,7 @@ def read_stored_content(
     the ``verified`` commit.
     """
     committer = read.committer
-    view = CuratorView(
-        committer, capture_curator_view(committer, _read=read), _read=read
-    )
+    view = _content_view(read)
     _verify_content_owners(types, view, read, verified)
     store = ArtifactStore(
         committer.delta_root,
@@ -50,8 +50,67 @@ def read_stored_content(
     for kind in sorted(set(types.values()) & registered.keys()):
         ids = sorted(key for key, value in types.items() if value == kind)
         content.update(store.get_artifacts_by_type(ids, kind))
-    _verify_hydrated_carriers(content, view, read)
+    _verify_located_carriers(
+        {
+            artifact_id: cast(str, artifact._managed_location)
+            for artifact_id, artifact in content.items()
+            if artifact.EXTERNALLY_BACKED
+        },
+        view,
+        read,
+    )
     return content
+
+
+def verify_stored_content(types: Mapping[str, str], read: RetainedReadSnapshot) -> None:
+    """Verify the rows and files of the selected artifacts without loading them.
+
+    ``types`` gives the type of each selected artifact by ID. Rows are read in
+    batches and files in blocks, so memory does not grow with the content.
+    """
+    view = _content_view(read)
+    _verify_content_owners(types, view, read, None)
+    registered = ArtifactTypeDef.get_all()
+    backed = [
+        artifact_id
+        for artifact_id, kind in types.items()
+        if kind in registered
+        and cast(type[Artifact], ArtifactTypeDef.get_model(kind)).EXTERNALLY_BACKED
+    ]
+    if backed:
+        _verify_located_carriers(_readable_locations(backed, view, read), view, read)
+
+
+def _content_view(read: RetainedReadSnapshot) -> CuratorView:
+    committer = read.committer
+    return CuratorView(
+        committer, capture_curator_view(committer, _read=read), _read=read
+    )
+
+
+def _readable_locations(
+    artifact_ids: Collection[str], view: CuratorView, read: RetainedReadSnapshot
+) -> dict[str, str]:
+    """Choose the location that hydration would read for each external artifact."""
+    committer = read.committer
+    rows = (
+        view.committed(TablePath.ARTIFACT_LOCATIONS.value)
+        .filter(pl.col("artifact_id").is_in(artifact_ids))
+        .group_by("artifact_id")
+        .agg("uri")
+        .collect()
+    )
+    exists = cache(committer.fs.exists)
+    chosen: dict[str, str] = {}
+    for artifact_id, uris in rows.iter_rows():
+        location = next(
+            filter(exists, ordered_locations(uris, committer.files_root)), None
+        )
+        if location is None:
+            msg = f"The file of artifact {artifact_id} is missing"
+            raise StoreIntegrityError(msg)
+        chosen[artifact_id] = location
+    return chosen
 
 
 def _verify_content_owners(
@@ -89,21 +148,18 @@ def _verify_content_owners(
             msg = "Selected content has missing or duplicate physical rows"
             raise StoreIntegrityError(msg)
         for owner in rows["logical_commit_id"].unique():
+            read.check_cancelled()
             source = read.completed_control_plan(owner)
             if owner != verified:
                 read.verify_effect(source, path)
 
 
-def _verify_hydrated_carriers(
-    content: Mapping[str, Artifact], view: CuratorView, read: RetainedReadSnapshot
+def _verify_located_carriers(
+    locations: Mapping[str, str], view: CuratorView, read: RetainedReadSnapshot
 ) -> None:
-    """Bind only the readable URI selected by ordinary artifact hydration."""
+    """Verify the complete file at the one location selected for each artifact."""
     selected = pl.DataFrame(
-        [
-            (artifact_id, artifact._managed_location)
-            for artifact_id, artifact in content.items()
-            if artifact.EXTERNALLY_BACKED
-        ],
+        list(locations.items()),
         schema={"artifact_id": pl.String, "uri": pl.String},
         orient="row",
     )
@@ -141,6 +197,7 @@ def _verify_selected_carriers(
         for carrier in plan.carriers
     }
     for uri in uris:
+        read.check_cancelled()
         carrier = carriers.get(uri)
         if carrier is None:
             msg = "Selected location has no managed carrier identity"

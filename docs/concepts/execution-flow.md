@@ -239,7 +239,10 @@ operating system reclaim their memory after execution.
 `Merge` runs differently. It only selects among its inputs, so its worker gets the
 artifact IDs and no store view. Its step has one unit that is admitted, accepted,
 recovered, and reused like a creator unit. The admission names the producer of each
-input instead of copying its content.
+input instead of copying its content. The worker never reads that content. The
+controller verifies it, a batch at a time, before it accepts the result, before it
+completes an interrupted step, and before it reuses an earlier result. If a stored row
+or file was changed or removed, the step fails.
 
 File ingestion can return an `ArtifactStreamResult`. The worker converts,
 validates, finalizes, and stages one draft before requesting the next. It retains

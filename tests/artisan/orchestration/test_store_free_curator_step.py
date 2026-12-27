@@ -45,6 +45,7 @@ from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepSt
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.provenance.projection import AcceptedOccurrence, AcceptedProducer
 from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReader
+from artisan.storage.io import delta_files
 from artisan.storage.io.admission import read_admission_record
 from artisan.storage.io.delta_files import DeltaSnapshot
 
@@ -396,33 +397,44 @@ def test_merge_of_unchanged_content_is_reused_across_runs(tmp_path: Path) -> Non
     assert orders == [[3, 1, 2, 3]] * 2
 
 
-def test_merge_reads_no_content(
+def test_merge_content_is_read_only_by_the_controller_in_batches(
     pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = _source(pipeline, 1, 2)
     kept = pipeline.run(Filter, inputs={"passthrough": source}).output("passthrough")
     earlier = pipeline.run(Merge, inputs=[source]).output("merged")
     ids = [item.artifact.artifact_id for item in _members(pipeline, source)]
-    read_rows = DeltaSnapshot.iter_located
+    read_rows, run_worker = DeltaSnapshot.iter_located, NativePipelineRunner._invoke
+    events: list[str | int] = []
 
-    def refuse_content(
+    def watch_worker(*args: Any, **options: Any) -> Any:
+        result = run_worker(*args, **options)
+        events.append("worker finished")
+        return result
+
+    def watch_content(
         self: DeltaSnapshot, columns: list[str] | None = None, **options: Any
     ) -> Any:
         stored = {field.name for field in self.delta.schema().fields}
-        assert "content" not in (stored if columns is None else columns)
-        return read_rows(self, columns, **options)
+        for located in read_rows(self, columns, **options):
+            if "content" in (stored if columns is None else columns):
+                events.append(located[2].height)
+            yield located
 
     def refuse(*_args: Any, **_options: Any) -> None:
         msg = "Merge loaded an artifact"
         raise AssertionError(msg)
 
     with monkeypatch.context() as patched:
-        patched.setattr(DeltaSnapshot, "iter_located", refuse_content)
+        patched.setattr(NativePipelineRunner, "_invoke", watch_worker)
+        patched.setattr(DeltaSnapshot, "iter_located", watch_content)
+        patched.setattr(delta_files, "BATCH_BYTES", 1)
         patched.setattr(CSVArtifact, "from_row", refuse)
         merged = pipeline.run(
             Merge, inputs={"a": source, "b": kept, "c": earlier, "d": ids}
         )
         assert merged.status == StepStatus.SUCCEEDED, merged.error
+    assert events == ["worker finished", 1, 1]
     assert sorted(_values(pipeline, merged.output("merged"))) == [1] * 4 + [2] * 4
 
 

@@ -173,6 +173,19 @@ def _verify_terminal(
         raise StoreIntegrityError(msg)
 
 
+def _verify_input_content(source: StepResultPlan, read: RetainedReadSnapshot) -> None:
+    """Verify the content of inputs that the accepted units hold by reference."""
+    assert isinstance(source.selection, CurrentStepUnits)
+    for unit in source.selection.units:
+        if unit.receipt is None:
+            continue
+        record = read_admission_record(
+            unit.admission, delta_root=read.committer.delta_root, fs=read.committer.fs
+        )
+        if record.inputs_by_reference:
+            read.require_stored_content(record.boundary)
+
+
 class RetainedStepResults:
     """One controller publishes terminal membership after unit acceptance or reuse.
 
@@ -287,6 +300,7 @@ class RetainedStepResults:
                     self.reader,
                     _read=read,
                 )
+                _verify_input_content(source, read)
             journal_result = self.committer.journal._verify_incremental(
                 tuple(item.attempt.assignment for item in admission.assignments), ()
             )
@@ -347,7 +361,7 @@ class RetainedStepResults:
                 self.committer,
             )
             self._checkpoint("plan")
-            return self.recover(step_run_id)
+            return self._complete_published_plan(plan)
 
     def _verify_completed_source(self, plan: StepResultPlan) -> None:
         with self.committer._read_snapshot() as read:
@@ -480,7 +494,7 @@ class RetainedStepResults:
             self._checkpoint("plan")
             live_controls = self.committer._snapshot(TablePath.LOGICAL_COMMITS.value)
             if (live_controls.table_id, live_controls.version) != control_state:
-                return self.recover(step_run_id)
+                return self._complete_published_plan(plan)
             return self._complete_published_plan(
                 plan,
                 controls=controls,
@@ -495,7 +509,7 @@ class RetainedStepResults:
             if plan is None:
                 msg = "Step has no frozen terminal result plan"
                 raise StoreIntegrityError(msg)
-            return self._complete_published_plan(plan, verify_before_planned=True)
+            return self._complete_published_plan(plan, verify_input_content=True)
 
     def _complete_published_plan(
         self,
@@ -505,6 +519,7 @@ class RetainedStepResults:
         controls: object | None = None,
         controls_snapshot: DeltaSnapshot | None = None,
         verify_before_planned: bool = True,
+        verify_input_content: bool = False,
     ) -> StepResult:
         step_run_id = plan.step_run_id
         with ExitStack() as captured:
@@ -523,6 +538,8 @@ class RetainedStepResults:
                     if control is not None and control["state"] != "planned":
                         msg = "Step result plan is not eligible for recovery"
                         raise StoreIntegrityError(msg)
+                    if verify_input_content:
+                        _verify_input_content(source[1], read)
                     terminal = (
                         terminal_table
                         if terminal_table is not None

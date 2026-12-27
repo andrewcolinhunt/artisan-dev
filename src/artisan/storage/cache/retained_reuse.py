@@ -59,3 +59,5 @@ def verify_cache_source(
                     "Proposed cache source does not match admitted scientific identity"
                 )
                 raise StoreIntegrityError(msg)
+        if current.artifacts is None:
+            read.require_stored_content(current.record.boundary)
