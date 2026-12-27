@@ -3,29 +3,33 @@
 from __future__ import annotations
 
 from collections import Counter
+from pathlib import Path
+from typing import Any
 
 import polars as pl
 import pytest
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
-from fixtures.retained_acceptance import open_committer
-from fixtures.retained_curators import admit_curator
+from fixtures.retained_acceptance import admit_case, open_committer
+from fixtures.retained_curators import admit_curator, stage_curator
 from fixtures.retained_readers import Backend
 
 from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
+from artisan.operations.curator import Merge
 from artisan.orchestration.engine.curator_inputs import prepare_curator_inputs
 from artisan.orchestration.engine.retained_curator import CuratorResults
+from artisan.orchestration.engine.retained_run_status import list_retained_runs
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.provenance.projection import AcceptedCuratorOccurrence
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
-from artisan.storage.core.retained_reader import AcceptedArtifact
+from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReader
 from artisan.storage.io import retained_read
 from artisan.storage.io.curator_admission import publish_curator_admission
-from artisan.storage.io.curator_control import CandidatePlan
+from artisan.storage.io.curator_control import CandidatePlan, verify_curator_inputs
 from artisan.storage.io.curator_plan import CuratorPlan, read_curator_plan
 from artisan.storage.io.delta_files import DeltaSnapshot
 from artisan.storage.io.retained_commit import RetainedCommitter
@@ -53,7 +57,7 @@ def _completed(
             committer, operation, {}, step_run_id="b" * 32, **STAMPS
         )
         hit = lookup_curator(reference, reader=CuratorReader(committer))
-        assert hit is not None
+        assert isinstance(hit, CuratorCacheHit)
         coordinator.reuse(hit)
     plan = read_curator_plan(committer.delta_root, reference.step_run_id, fs)
     assert plan is not None
@@ -252,8 +256,6 @@ def test_prepare_and_publish_curator_admission_share_one_control_proof(
         ),
         artifact=artifact,
     )
-    from artisan.operations.curator import Merge
-
     operation = Merge()
     record = StepStartRecord(
         step_run_id="c" * 32,
@@ -329,3 +331,46 @@ def test_curator_admit_rejects_conflicting_pending_record_without_extra_create_a
     )
     with pytest.raises(PersistenceIntegrityError, match="Conflicting create_attempt"):
         coordinator.admit(admission)
+
+
+def test_curator_sources_read_each_projection_file_once(
+    raw_backend_fs: Backend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fs, storage, root = raw_backend_fs
+    committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
+    reader = RetainedReader(committer)
+    accepted: list[AcceptedArtifact] = []
+    admissions = []
+    for index in range(6):
+        _, receipt = admit_case(
+            committer, tmp_path / str(index), kind="alias", unit_index=index
+        )
+        committer.accept(receipt)
+        accepted.append(reader.read(receipt).output("data")[0])
+        if index % 3 == 2:
+            coordinator, admission, reference = admit_curator(
+                committer,
+                Merge(),
+                {"data": tuple(accepted)},
+                step_run_id=f"{index:032x}",
+            )
+            staged, terminal = stage_curator(coordinator, admission, Merge())
+            assert staged.execution_run_id is not None
+            coordinator.finish(reference, staged.execution_run_id, terminal)
+            admissions.append(admission)
+    reads: Counter[tuple[str, str]] = Counter()
+    file_frames = DeltaSnapshot._file_frames
+
+    def count(self: DeltaSnapshot, item: Any, *args: Any) -> Any:
+        if "/retained_" in self.path:
+            reads[self.path, item.path] += 1
+        return file_frames(self, item, *args)
+
+    monkeypatch.setattr(DeltaSnapshot, "_file_frames", count)
+    verify_curator_inputs(admissions[-1], committer)
+    assert reads
+    assert set(reads.values()) == {1}
+    reads.clear()
+    list_retained_runs(open_committer(committer.delta_root, fs, storage))
+    assert reads
+    assert set(reads.values()) == {1}

@@ -65,7 +65,10 @@ related results, revisit earlier inputs, and decide what to compute next. For
 example, you can compare protein designs from previous experiments, trace
 promising scores back to their original designs and settings, and select them
 for further evaluation. Cached results are reused automatically when qualified
-software, declared inputs, and settings match a previous computation.
+software, declared inputs, and settings match a previous computation. Reuse
+needs a
+[prepared environment](docs/how-to-guides/execute-environments.md); each step
+[says why it ran again](docs/how-to-guides/configuring-execution.md#see-why-a-step-ran-again).
 
 ### Build lasting abstractions with coding agents
 

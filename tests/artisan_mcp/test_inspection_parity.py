@@ -391,6 +391,7 @@ def test_changed_evidence_rejects_portable_cursor_everywhere(
     rows = [
         {
             "pipeline_run_id": run_id,
+            "run_name": None,
             "step_count": 1,
             "last_status": "running",
             "started_at": None,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 
 from pydantic import BaseModel, Field
@@ -45,6 +46,12 @@ class StepState(BaseModel):
     metadata: dict[str, object] = Field(default_factory=dict)
     output_roles: frozenset[str]
     output_types: dict[str, str | None]
+
+    @property
+    def run_name(self) -> str | None:
+        """Pipeline name recorded for the run. Diagnostic replays have none."""
+        name = json.loads(self.compute_options_json).get("pipeline_name")
+        return name if isinstance(name, str) else None
 
     def to_step_result(self) -> StepResult:
         """Reconstruct a StepResult from persisted state.

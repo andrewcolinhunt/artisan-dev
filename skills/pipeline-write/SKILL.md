@@ -170,7 +170,9 @@ Under `FailurePolicy.CONTINUE`, a closed unit infrastructure failure
 (`AssignmentInfrastructureError`) halts new pack dispatches and fails queued
 units, while letting already-active sibling packs drain and commit their
 accepted unit results for cache reuse on retry before failing the step
-(`StepStatus.FAILED`).
+(`StepStatus.FAILED`). A local worker that dies, or a unit that exceeds its
+`time_limit`, costs only the unit that was running. Three crashes in a row without a
+successful unit between them fail the step.
 
 Cancellation is a request: unresolved worker ownership must remain visible and
 must not be interpreted as accepted output or safe scratch removal.
@@ -184,6 +186,12 @@ selected recovery does not invent success or abandon unknown work. Supply a
 matching instance again if the original run used a configured default runner,
 including a configured local runner. Set cache and failure policy for new
 submissions when resuming.
+
+Use one process per store. An open pipeline holds its store until it is closed, so
+use a `with` block or call `finalize()`. A second writing process fails with
+`StoreInUseError`; do not delete `_artisan/writer.lock` to get past it. To run
+scripts side by side, give each its own store, or put their pipelines in one
+process.
 
 Pass trusted installed initializer modules through `application_modules` for
 application types. They are needed in fresh workers and relevant inspection,

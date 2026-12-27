@@ -23,7 +23,7 @@ from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.execution.curator_admission import CuratorAdmissionReference
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.execution_source import (
     CuratorExecutionSource,
@@ -184,7 +184,7 @@ def test_curator_reuse_does_not_create_another_source_execution(
         committer, operation, {}, step_run_id="c" * 32, step_number=9, **STAMPS
     )
     hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     results.reuse(hit)
     assert read_execution_source(committer, execution_id) == original
     assert read_execution_source(committer, current.step_run_id) is None

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -12,7 +12,13 @@ import polars as pl
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import SealedDelivery
-from artisan.schemas.provenance.projection import BoundaryProjection
+from artisan.schemas.provenance.occurrence import OccurrenceAddress
+from artisan.schemas.provenance.projection import (
+    AcceptedCuratorOccurrence,
+    AcceptedProducer,
+    BoundaryProjection,
+    ProjectedOccurrence,
+)
 from artisan.storage.core.committed_scan import (
     TableKeyIndex,
     scan_plan_keys,
@@ -54,9 +60,13 @@ class RetainedReadSnapshot:
     """
 
     def __init__(
-        self, committer: RetainedCommitter, proof: RetainedControlProof
+        self,
+        committer: RetainedCommitter,
+        proof: RetainedControlProof,
+        check_cancelled: Callable[[], None] | None = None,
     ) -> None:
         self.committer = committer
+        self.check_cancelled = check_cancelled or (lambda: None)
         self.controls = proof.controls
         self._plans = proof.plans
         self._fresh_plans = proof.fresh_plans
@@ -72,6 +82,9 @@ class RetainedReadSnapshot:
         self._effect_rows: dict[tuple[str, str, int], dict[str, Any]] = {}
         self._verified: set[SealedDelivery] = set()
         self._projections: dict[SealedDelivery, BoundaryProjection] = {}
+        self._producers: dict[
+            tuple[str, str], dict[OccurrenceAddress, ProjectedOccurrence]
+        ] = {}
 
     def require_committer(self, committer: RetainedCommitter) -> None:
         """Reject reuse of this private proof through another store binding."""
@@ -101,7 +114,10 @@ class RetainedReadSnapshot:
             if not self._use_watermark:
                 snapshot._key_index = None
             captured_key = table_path, snapshot.version
-            self._snapshots[key] = self._snapshots.setdefault(captured_key, snapshot)
+            opened = self._snapshots.setdefault(captured_key, snapshot)
+            if opened._key_index is None:
+                opened._key_index = snapshot._key_index
+            self._snapshots[key] = opened
         return self._snapshots[key]
 
     def verify_effect(
@@ -162,6 +178,39 @@ class RetainedReadSnapshot:
             )
             self._verified.add(receipt)
         return plan
+
+    def producer_occurrence(
+        self, producer: AcceptedProducer
+    ) -> ProjectedOccurrence | None:
+        """Find one exact occurrence, verifying its complete producer once per read."""
+        if isinstance(producer, AcceptedCuratorOccurrence):
+            owner = producer.step_run_id, producer.plan_digest
+        else:
+            owner = producer.delivery_id, producer.seal_digest
+        if owner not in self._producers:
+            self.check_cancelled()
+            self._producers[owner] = {
+                item.address: item for item in self._verified_occurrences(producer)
+            }
+        return self._producers[owner].get(producer.address)
+
+    def _verified_occurrences(
+        self, producer: AcceptedProducer
+    ) -> tuple[ProjectedOccurrence, ...]:
+        if isinstance(producer, AcceptedCuratorOccurrence):
+            from artisan.storage.core.curator_reader import CuratorReader
+
+            result = CuratorReader(self.committer)._read(producer, self)
+            return tuple(
+                item.occurrence
+                for item in result.projection.occurrences
+                if item.occurrence.address not in result.artifacts.unregistered
+            )
+        plan = self.plan_for_delivery(producer.delivery_id)
+        if plan.receipt.seal_digest != producer.seal_digest:
+            msg = "Selected producer has another complete seal"
+            raise StoreIntegrityError(msg)
+        return self.projection(plan.receipt).occurrences
 
     def plan_for_delivery(self, delivery_id: str) -> RetainedCommitPlan:
         """Resolve exact completed ownership without treating metadata as payload proof."""

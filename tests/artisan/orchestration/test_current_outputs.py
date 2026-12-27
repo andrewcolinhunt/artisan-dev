@@ -24,7 +24,7 @@ from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.retained_reader import RetainedReader
@@ -85,7 +85,7 @@ def test_curator_direct_and_reuse_keep_original_producer(
         committer, operation, {}, step_run_id="b" * 32, step_number=9, **STAMPS
     )
     hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     coordinator.reuse(hit)
     assert read_current_step_outputs(committer, current.step_run_id) == direct
     selected = read_source_run_outputs(

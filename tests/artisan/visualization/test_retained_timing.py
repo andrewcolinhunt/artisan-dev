@@ -12,6 +12,7 @@ import pytest
 from fixtures.candidate_outputs import external_case, prepare_scientific
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
 from fixtures.retained_curators import admit_curator
+from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 
 from artisan.errors import StoreIntegrityError
@@ -27,7 +28,7 @@ from artisan.schemas.execution.delivery_diagnostics import (
     InvocationDiagnostic,
 )
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.retained_reader import RetainedReader
@@ -204,7 +205,7 @@ def test_cache_selection_never_adds_historical_worker_duration(
         committer, case, step_run_id="b" * 32, count=2 if whole else 1
     )
     if whole:
-        hit = current.lookup(admitted.step_run_id, CachePolicy.STEP_COMPLETED)
+        hit = lookup_step_hit(current, admitted.step_run_id, CachePolicy.STEP_COMPLETED)
         assert hit is not None
         current.reuse(hit)
     else:
@@ -366,7 +367,7 @@ def test_curator_uses_original_execution_observations_and_reuse_has_no_worker_ti
         committer, operation, {}, step_run_id="b" * 32, step_number=9, **STAMPS
     )
     hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     coordinator.reuse(hit)
     timing = read_retained_timings(committer)
     assert timing.execution_timings(8).height == 1

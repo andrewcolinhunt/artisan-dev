@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import CancelledError
 from contextlib import ExitStack
 from typing import Any
@@ -19,6 +19,7 @@ from artisan.schemas.enums import CachePolicy, FailurePolicy, TablePath
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.step_admission import ADMISSION_DIGEST, StepAdmission
 from artisan.schemas.orchestration.step_lifecycle import (
+    TERMINAL_STEP_STATUSES,
     CancellationAcknowledgement,
     CancellationStatus,
     StepDisposition,
@@ -185,9 +186,20 @@ class RetainedStepResults:
             return self.tracker.record_cancellation(step_run_id, state.status, outcome)
 
     def lookup(
-        self, step_run_id: str, cache_policy: CachePolicy
+        self,
+        step_run_id: str,
+        cache_policy: CachePolicy,
+        keys: Sequence[str | None],
+        *,
+        check_cancelled: Callable[[], None],
     ) -> WholeStepCacheHit | None:
-        """Prefer the newest eligible whole completion to independent unit hits."""
+        """Prefer the newest eligible whole completion to independent unit hits.
+
+        ``keys`` are the ordered cache keys of the step's admission.
+        ``check_cancelled`` may raise to stop between inputs.
+        """
+        if not all(keys):
+            return None
         with self.committer._read_snapshot() as read:
             _, attempts = read_step_history(read)
             admission = read_step_admission_for(
@@ -212,10 +224,12 @@ class RetainedStepResults:
                 candidates.append(plan)
         return lookup_completed_step(
             admission,
+            keys,
             cache_policy,
             candidates,
             reader=self.reader,
             verify_source=self._verify_completed_source,
+            check_cancelled=check_cancelled,
         )
 
     def reuse(
@@ -243,9 +257,13 @@ class RetainedStepResults:
                 msg = "Whole-step reuse requires a distinct eligible original source"
                 raise StoreIntegrityError(msg)
             self._verify_completed_source(source)
-            verify_step_inputs(
-                admission.assignments, source.decision_admissions, self.reader
-            )
+            with self.committer._read_snapshot() as read:
+                verify_step_inputs(
+                    admission.assignments,
+                    source.decision_admissions,
+                    self.reader,
+                    _read=read,
+                )
             journal_result = self.committer.journal._verify_incremental(
                 tuple(item.attempt.assignment for item in admission.assignments), ()
             )
@@ -348,6 +366,8 @@ class RetainedStepResults:
             terminal = None
             with self.committer._read_snapshot() as read:
                 state = read_step_attempt(read, step_run_id).state
+                if state.status in TERMINAL_STEP_STATUSES:
+                    return state.to_step_result()
                 admission = read_step_admission_for(self.committer, state)
                 if not admission.assignments:
                     return state.to_step_result()

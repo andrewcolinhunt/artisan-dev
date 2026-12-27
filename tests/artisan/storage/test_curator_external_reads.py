@@ -41,7 +41,7 @@ from artisan.storage.cache.curator_dependencies import (
     observe_curator_reads,
     validate_curator_cache_proof,
 )
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_view import CuratorView
@@ -154,7 +154,7 @@ def test_ingest_csv_reuses_sealed_carrier_reads_with_original_paths(
     )
     reader = CuratorReader(committer)
     hit = lookup_curator(current, reader=reader)
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     accepted = hit.source.output("csv")[0].artifact
     assert isinstance(accepted, CSVArtifact)
     assert accepted.content == source.read_content(fs=committer.fs)
@@ -571,7 +571,7 @@ def test_id_only_curators_reuse_external_outputs_without_byte_read_witnesses(
         software_digest="e" * 64,
     )
     hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     output = hit.source.outputs[0].occurrences[0].artifact
     assert output.artifact_id == supplied[0].artifact.artifact_id
     assert isinstance(output, FileRefArtifact)

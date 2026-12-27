@@ -7,8 +7,6 @@ unobserved crashes are never promoted into invented scientific executions.
 
 from __future__ import annotations
 
-import os
-import signal
 import time
 from pathlib import Path
 
@@ -27,7 +25,6 @@ from artisan.schemas.enums import FailurePolicy
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.visualization.inspect import (
-    diagnose_run,
     inspect_failures,
     inspect_pipeline,
 )
@@ -229,7 +226,7 @@ def test_fail_fast_reports_the_failure_and_the_units_it_stopped(
     (stopped,) = [row for row in rows if row["scope"] != "execution"]
     assert failed
     assert stopped["scope"] == "unit"
-    assert stopped["error"] == "Assignment was not dispatched after execution stopped"
+    assert stopped["error"] == "not started: execution stopped"
     first, _, last = stopped["units"].partition("-")
     assert len(failed) + int(last or first) - int(first) + 1 == 5
     _assert_short_error(pipeline_env, 1)
@@ -255,32 +252,6 @@ def test_inputs_rejected_before_units_run_report_the_step(
 
 
 @pytest.mark.skipif(not Path("/proc").is_dir(), reason="finds the worker in /proc")
-def test_crashed_worker_reports_its_units(
-    pipeline_env: dict[str, str],
-) -> None:
-    with _worker_pipeline(pipeline_env) as pipeline:
-        gen = pipeline.run(DataGenerator, params={"count": 4, "seed": 1})
-        future = pipeline.submit(
-            DataTransformer,
-            inputs={"dataset": gen.output("datasets")},
-            batch_strategy={"max_workers": 1, "units_per_worker": 4},
-        )
-        os.kill(_wait_for_worker(pipeline_env), signal.SIGKILL)
-        assert future.result().status is StepStatus.FAILED
-
-    (row,) = inspect_failures(pipeline_env["delta_root"]).to_dicts()
-    assert (row["step"], row["scope"], row["units"]) == (1, "unit", "0-3")
-    assert row["error"] == "Packed local worker exited before completing its units"
-    assert row["execution_run_id"] is None
-    _assert_short_error(pipeline_env, 1)
-    diagnosis = diagnose_run(
-        pipeline_env["delta_root"], pipeline.config.pipeline_run_id
-    )
-    assert diagnosis.failed_steps == [row]
-    assert diagnosis.upstream_edges == []
-
-
-@pytest.mark.skipif(not Path("/proc").is_dir(), reason="finds the worker in /proc")
 def test_cancelled_steps_report_the_reasons_that_were_stored(
     pipeline_env: dict[str, str],
 ) -> None:
@@ -288,18 +259,23 @@ def test_cancelled_steps_report_the_reasons_that_were_stored(
         running = pipeline.submit(Wait, params={"duration": 60.0})
         _wait_for_worker(pipeline_env)
         curator = pipeline.submit(Merge, inputs={"a": running.output("output")})
+        creator = pipeline.submit(
+            DataTransformer, inputs={"dataset": curator.output("merged")}
+        )
         pipeline.cancel()
-        assert running.result().status is StepStatus.CANCELLED
-        assert curator.result().status is StepStatus.CANCELLED
+        for future in (running, curator, creator):
+            assert future.result().status is StepStatus.CANCELLED
 
     rows = inspect_failures(pipeline_env["delta_root"]).to_dicts()
     assert [(row["step"], row["scope"], row["units"]) for row in rows] == [
         (0, "unit", "0"),
         (1, "step", None),
+        (2, "step", None),
     ]
     assert all(row["error"] for row in rows)
-    _assert_short_error(pipeline_env, 0)
-    _assert_short_error(pipeline_env, 1)
+    assert rows[2]["error"] == "Step cancelled before its units were admitted"
+    for step in range(3):
+        _assert_short_error(pipeline_env, step)
 
 
 def test_unqualified_command_exit_does_not_claim_scientific_failure(

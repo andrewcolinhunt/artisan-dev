@@ -1140,13 +1140,17 @@ class ManagedCommand:
                 time.sleep(POLL_SECONDS)
 
     def communicate(
-        self, on_line: Callable[[str], None] | None = None
+        self,
+        on_line: Callable[[str], None] | None = None,
+        *,
+        decode_errors: Literal["strict", "replace"] = "strict",
     ) -> tuple[str, str]:
         selector = selectors.DefaultSelector()
         encoding = locale.getpreferredencoding(False)
         decoders = [
             io.IncrementalNewlineDecoder(
-                codecs.getincrementaldecoder(encoding)(errors="strict"), translate=True
+                codecs.getincrementaldecoder(encoding)(errors=decode_errors),
+                translate=True,
             )
             for _ in self.readers
         ]

@@ -7,6 +7,22 @@ User-facing changes are recorded here using
 
 ### Added
 
+- See why a step ran again. The run output gives each step's reason, creator
+  steps count reused and recomputed units in
+  `StepResult.metadata["cache_reuse"]`, and `artisan inspect run explain_reuse`
+  names the settings and inputs that differ from the previous attempt. Curator
+  operations can no longer set a `cache_reuse` metadata key. See
+  [why a step ran again](docs/how-to-guides/configuring-execution.md#see-why-a-step-ran-again).
+- Ask which run and settings produced a result. `read_history` in
+  `artisan.visualization` lists the accepted outputs of every run in a store,
+  with the `query_history` inspection and the `artisan_query_history` MCP tool
+  returning the same rows. See
+  [finding the settings behind a result](docs/how-to-guides/inspecting-provenance.md#find-the-settings-behind-a-result).
+- Run `project_lineage` from the command line with
+  `artisan inspect run project_lineage`.
+- `list_runs` returns each run's `run_name`.
+- MCP output schemas no longer carry generated titles, which makes the tool
+  definitions smaller.
 - Call a creator or composite in the current process with `run_operation`.
   Use `Executor` for a scoped scratch directory across calls. See
   [direct operation calls](docs/how-to-guides/writing-creator-operations.md#call-operation-directly).
@@ -62,6 +78,21 @@ User-facing changes are recorded here using
 
 ### Changed
 
+- **Units that finish together are committed together.** A step with many small units
+  finishes sooner and writes far fewer files: 100 one-artifact units make 69 Delta
+  commits instead of 906. Each unit is still checked, selected, and recovered on its
+  own. Progress shows a unit as accepted when its group is complete, so the count can
+  rise by up to 16 at once. Stored results do not change. See
+  [commit ordering](docs/concepts/storage-and-delta-lake.md#commit-ordering).
+- **A store has one writing process at a time.** Two processes that wrote to one
+  store could leave a duplicate row that `repair` cannot fix. Creating or resuming a
+  pipeline, replay, `artisan store repair --apply`, and `abandon-step` now fail with
+  `StoreInUseError` while another process writes, and name its run, process, host, and
+  start time. `finalize()`, `close()`, the end of a `with` block, or the end of the
+  process frees the store. Reading is unaffected, and pipelines in one process can
+  still share a store. `abandon-step --take-over` ignores the lock of a controller that
+  can never continue. See
+  [a store that another process is writing](docs/how-to-guides/configuring-execution.md#a-store-that-another-process-is-writing).
 - **A step with empty inputs no longer stops the rest of the run.** Only steps
   that need its outputs are skipped; other branches run. `ZIP` pairing with one
   empty input now skips the step instead of failing it. `StepResult.output(role)`
@@ -106,6 +137,18 @@ User-facing changes are recorded here using
   `execution_run_id`, so filter on `scope` before using it. `inspect_pipeline` has
   a short `error` column. See
   [failures](docs/how-to-guides/inspecting-provenance.md#diagnose-failures-and-timing).
+- When a local worker process dies, only the unit it was running fails. Finished units
+  keep their results, units that had not started run in a new worker, and the step ends
+  as `partial`. Three crashes in a row with no successful unit between them fail the
+  step. The unit's error gives the signal or exit code and the last lines of the
+  worker's error output. See
+  [when a local worker dies](docs/concepts/error-handling.md#when-a-local-worker-dies).
+- **Breaking: `time_limit` works for local runs and has no default.** `LocalRunner`
+  used to ignore it. It now fails a creator unit that runs longer than the limit its
+  operation or step declares. `RunnerResources().time_limit` is `None` instead of
+  `"01:00:00"`: local units then have no limit, and Modal still allows one hour. A
+  runner provider must accept `None`. See
+  [limiting how long a unit runs](docs/how-to-guides/configuring-execution.md#limit-how-long-a-unit-runs).
 - **Breaking: `Filter` fails instead of guessing.** The step fails when no metric
   has a criterion's field or belongs to an artifact being filtered, when a named
   step does not exist, when one artifact has different values for a field, and when
@@ -210,9 +253,17 @@ User-facing changes are recorded here using
   lineage, read other types and add results; only that type's artifacts, `resume`
   of a run that wrote them, and `repair` ask for its module. See
   [creating artifact types](docs/how-to-guides/creating-artifact-types.md#load-the-type-in-every-process).
+- Steps with many small artifacts, cached reruns, curators such as `Merge` after many
+  units, and `list_runs` finish much sooner. Artisan checks each producer and reads each
+  stored file once per operation instead of once per input. Accepted results pass the
+  same integrity checks as before.
+- The units of a step are admitted together. A step that fails while it is still
+  publishing unit inputs leaves no admitted units.
 
 ### Fixed
 
+- A creator step that is cancelled before its units are admitted now stores a reason, so
+  `inspect_failures` and `artisan failures` list it.
 - An environment variable such as `TOKENIZERS_PARALLELISM=false` or `MAX_TOKENS=8` no
   longer makes creator steps fail or removes text from logs. A variable is treated as a
   credential when its name looks like one and its value has at least eight characters and
@@ -226,6 +277,10 @@ User-facing changes are recorded here using
 - A run stopped while committing results can be repaired, abandoned, and resumed
   after another run has produced the same artifacts. Before a repair, curators and
   inspection helpers in the other run no longer fail on those artifacts.
+- A store can be exported after a step was cancelled, failed or abandoned while its
+  units were being admitted.
+- When the store records a step's units but reports an error, the failed step cancels
+  those units.
 - `Filter` selects only on metrics from its own run. A store that held the same
   artifacts from several runs could select on another run's scores without an error.
   Step names and numbers now refer to steps of the current run, also when a

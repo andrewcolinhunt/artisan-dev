@@ -164,6 +164,7 @@ class PreparedLocalBindings:
     cache_root: Path | None = None
     external_files: Mapping[str, PreparedExternalFiles] = field(default_factory=dict)
     called_operations: tuple[PreparedCalledOperation, ...] = ()
+    time_limit_seconds: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -994,6 +995,7 @@ def bind_local_software(
         cache_root,
         frozen_external,
         called,
+        effective_parent_resources.time_limit_seconds,
     )
     bindings.verify(plan)
     return bindings

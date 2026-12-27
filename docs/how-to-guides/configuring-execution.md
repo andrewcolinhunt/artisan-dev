@@ -115,6 +115,25 @@ step = pipeline.run(
 A tool's `environment` controls its command process. It does not select worker
 placement or remote hardware. See [Prepare Execute Environments](execute-environments.md).
 
+(limit-how-long-a-unit-runs)=
+### Limit how long a unit runs
+
+Set `time_limit` in `runner_resources`, as `HH:MM:SS`. `LocalRunner` times each unit
+from its own start, so units that share a worker each get the full limit. A unit
+that runs longer fails with `time_limit exceeded`, and Artisan ends its worker as
+described in [When a local worker dies](../concepts/error-handling.md#when-a-local-worker-dies).
+The limit also ends a worker that stays alive after its last unit, for example because
+an operation left a thread running. The finished units keep their results.
+
+Without a `time_limit`, local units can run for any length of time, and
+`ModalRunner` gives each call one hour. Other runners apply their own default.
+
+`LocalRunner` applies the limit to creators and composites only. A composite's limit
+covers all of its child calls, and the limit of an operation that a unit calls
+through `called_operations` is not applied separately. If a unit is running a
+container command when its limit passes, Artisan cannot confirm that the container
+stopped, so the whole step fails.
+
 ## Control batching
 
 `artifacts_per_unit` partitions the inputs. `units_per_worker` packs compatible
@@ -192,7 +211,8 @@ failure) occurs under `FailurePolicy.CONTINUE`, Artisan stops dispatching new
 packs, marks queued units failed without launching them, lets already-active
 sibling packs finish and commit their accepted unit results for cache reuse on
 retry, and terminates the step as `StepStatus.FAILED` (exposing no downstream
-outputs).
+outputs). A local worker that dies fails only the unit it was running, unless
+workers keep dying.
 
 `FailurePolicy.FAIL_FAST` stops further work after any observed failure. The
 failed step exposes no downstream outputs. The store keeps failure evidence and
@@ -243,6 +263,43 @@ composition determine eligibility; worker packing does not change scientific
 identity. Resume retains already accepted outcomes and uses the supplied policy
 for new submissions.
 
+### See why a step ran again
+
+The run output ends each step row with the reason its units were not reused.
+Creator steps also store the counts in `StepResult.metadata["cache_reuse"]`,
+and run status returns them as `cache_reuse`. The counts add up to the number of
+units.
+
+| Count | Meaning |
+| --- | --- |
+| `reused` | Units taken from an earlier result |
+| `disabled` | `skip_cache` was set for the step or the run |
+| `operation_not_cacheable` | The operation, or one inside the composite, sets `cacheable = False` |
+| `software_not_qualified` | The runner does not record its software |
+| `inputs_recomputed` | An earlier result has the same content, settings and software, but its inputs came from another execution; `recomputed_inputs` names the roles |
+| `no_match` | None of the above |
+| `stopped_before_reuse` | A reusable result was found, but the step stopped before recording the reuse |
+
+A step reused as a whole has no counts, because its `cache_hit` disposition
+says that everything was reused. A step that stopped before looking for earlier
+results has no counts either. Curator
+steps show their reason only in the run output, where `store reads changed`
+means that what the curator read from the store differs from last time. They
+do not report recomputed inputs. At the
+end of a run, one line says how many steps cannot be reused later because their
+runner does not record its software.
+
+For `no_match` units, `explain_reuse` compares the step with the most recent
+earlier attempt of the same operation, preferring one with the same step name:
+
+```bash
+echo '{"pipeline_run_id": "RUN_ID", "step_name": "STEP_NAME"}' |
+  artisan inspect run explain_reuse --delta-root runs/delta --request -
+```
+
+It names the settings and input roles that differ, without their values. For
+software it can only say that it changed.
+
 ## Submit work while keeping the caller available
 
 `pipeline.submit` freezes the call and records a pending step, then returns a
@@ -263,7 +320,7 @@ new run does not scan orphan staging and claim arbitrary old output. Recovery
 can finish a result whose acceptance claim was already recorded; it cannot
 turn an unclaimed late result into success after cancellation.
 
-With other writers stopped, inspect the store before applying repair:
+Inspect the store before applying repair:
 
 ```bash
 artisan store repair --delta-root runs/delta --staging-root runs/staging
@@ -304,3 +361,41 @@ still active (pass `--skip-remote-check` only when remote inspection is
 unavailable after independently confirming termination). Already-accepted unit
 winners remain committed and are automatically reused from cache when the
 resumed pipeline re-submits the step.
+
+### A store that another process is writing
+
+One process writes to a store at a time. A second one that creates or resumes a
+pipeline, replays an execution, applies repair, or abandons a step stops with
+`StoreInUseError`:
+
+```text
+This store is being written by run 'campaign_20260309_091402_5f0c1a2b' (process
+4121 on 'node-3', since 2026-03-09 09:14:05 UTC). Wait for it to finish, or stop
+it first.
+```
+
+- **The other run is still working:** wait, or use another store. You can inspect
+  the store meanwhile, because reading never waits for a writer.
+- **The other run is finished, but its process is still open,** for example in a
+  notebook: call `pipeline.finalize()` or `pipeline.close()` there, or stop that
+  process. A `with` block does this for you, also after an error or Ctrl-C.
+- **The other process no longer responds:** stop it. Its lock goes with it, even
+  after `kill -9`, so there is no lock file to delete. Then abandon its step as
+  above.
+- **You cannot reach it,** for example because its host is gone: confirm that the
+  controller and the step's workers have stopped and can never continue, then add
+  `--take-over` to `abandon-step`. That command ignores the lock. Never use it for
+  a process that is only paused and may continue. If the old controller continues
+  anyway, the step stays abandoned. Other writes to the store stay refused until
+  the lock is released.
+- **`abandon-step` asks for a repair:** the controller stopped while it was saving
+  results, and `--take-over` cannot skip that. Stop the old process first, because
+  `repair --apply` is refused while it holds the store. Then run
+  `artisan store repair --apply`, and abandon the step if it is still unfinished.
+
+Several pipelines in one process can use one store, one after another or at the
+same time.
+
+Some shared filesystems reject file locks. Artisan then warns once and continues
+without this protection. Others apply a lock only within one host, which Artisan
+cannot detect. In both cases, make sure yourself that only one process writes.

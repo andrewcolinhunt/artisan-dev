@@ -2,15 +2,11 @@
 
 from __future__ import annotations
 
-import os
-import shutil
-import subprocess
-import sys
 from collections.abc import Callable
 from pathlib import Path
-from textwrap import dedent
 
 import pytest
+from fixtures.installed_application import install_application
 from fixtures.variable_application import SECRET
 
 from artisan.operations.curator import Filter
@@ -107,30 +103,8 @@ def _run_application(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> Callable[..., str]:
     """Run programs in an environment that has the test operations installed."""
-    environment = tmp_path_factory.mktemp("application") / "environment"
-    venv = [sys.executable, "-m", "venv", "--without-pip", "--system-site-packages"]
-    subprocess.run([*venv, str(environment)], check=True)
-    (site,) = (environment / "lib").glob("python*/site-packages")
-    module = Path(__file__).parents[1] / "fixtures/variable_application.py"
-    shutil.copy(module, site)
-    metadata = site / "variable_application-1.0.dist-info"
-    metadata.mkdir()
-    (metadata / "METADATA").write_text("Name: variable_application\nVersion: 1.0\n")
-    (metadata / "RECORD").write_text("variable_application.py,,\n")
-
-    def run(program: str, root: Path, **variables: str) -> str:
-        completed = subprocess.run(
-            [str(environment / "bin/python"), "-c", dedent(program), str(root)],
-            check=False,
-            env={**os.environ, **variables},
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        assert completed.returncode == 0, completed.stderr
-        return completed.stdout
-
-    return run
+    root = tmp_path_factory.mktemp("application")
+    return install_application(root, "variable_application")
 
 
 _CREATE_PIPELINE = """

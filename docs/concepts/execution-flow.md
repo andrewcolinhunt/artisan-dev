@@ -403,6 +403,7 @@ An error's phase determines where Artisan records it:
 | Operational preparation after acceptance | Attempt becomes `failed` | Fresh attempt ID + error |
 | Creator execution or postprocessing | The worker reports the unit failure after confirming cleanup | Diagnostic for the failed call and any recorded phase or command evidence |
 | Dispatch or unit infrastructure | Caught in step executor (`AssignmentInfrastructureError` halts new dispatches; under `CONTINUE`, healthy active sibling packs drain and commit) | Failed step + `error` diagnostic + already-accepted or drained healthy sibling commits |
+| Local worker process dies or a unit exceeds its time limit | The running unit fails; units that had not started run in a new worker | Results of finished units and other workers, plus the [exit reason](error-handling.md#when-a-local-worker-dies) |
 | Commit (orchestrator) | Attempt becomes `failed` | Error plus any physical records already written |
 | Curator worker fails before sealing a result | Attempt becomes `failed` | Step-level diagnostic. Available worker logs or incomplete staging may remain. |
 
@@ -462,7 +463,8 @@ unresolved if the code runs past the cleanup deadline.
 A confirmed unit cancellation counts as a failed unit. Under `CONTINUE`, one
 cancelled unit and one successful sibling give a `partial` step with the sibling's
 outputs. If cleanup is `unknown`, the step fails and exposes no outputs. Each
-previously accepted sibling result keeps its acceptance record.
+previously accepted sibling result keeps its acceptance record. A cancelled unit
+stays cancelled when it was waiting for a new worker after its first one died.
 
 ### Cancel checkpoints
 

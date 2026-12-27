@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import TablePath
+from artisan.schemas.execution.cache_reuse import MissReason
 from artisan.schemas.execution.curator_admission import (
     CuratorAdmission,
     CuratorAdmissionReference,
@@ -36,16 +37,20 @@ def lookup_curator(
     admission: CuratorAdmissionReference,
     *,
     reader: CuratorReader,
-) -> CuratorCacheHit | None:
-    """Reuse only exact completed ordinary results with qualified observed reads."""
+) -> CuratorCacheHit | MissReason:
+    """Reuse only exact completed ordinary results with qualified observed reads.
+
+    Call this for a cache-eligible admission only; a miss says what differs.
+    """
     committer = reader.committer
     current = read_curator_admission(
         admission, delta_root=committer.delta_root, fs=committer.fs
     )
     key = reusable_curator_cache_key(current)
     if key is None:
-        return None
+        return MissReason.NO_MATCH
     view = CuratorView(committer, current.view)
+    miss = MissReason.NO_MATCH
     for row in committer._controls().sort("logical_commit_id").iter_rows(named=True):
         if row["state"] != "complete":
             continue
@@ -55,7 +60,12 @@ def lookup_curator(
         accepted = _matching_source(candidate, current, view, reader, cache_key=key)
         if accepted is not None:
             return CuratorCacheHit(admission, key, accepted)
-    return None
+        if candidate.step_run_id != current.record.step_run_id and (
+            reusable_curator_proof(candidate.cache_proof, key)
+        ):
+            # Only the reads it observed can still separate this candidate.
+            miss = MissReason.STORE_READS_CHANGED
+    return miss
 
 
 def validate_curator_reuse_source(

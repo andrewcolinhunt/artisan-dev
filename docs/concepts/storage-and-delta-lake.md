@@ -66,6 +66,7 @@ The store separates artifact content, provenance, and orchestration history:
 delta_root/
 ├── _artisan/
 │   ├── store.json              Store format and version manifest
+│   ├── writer.lock             Locked by the process that writes to the store
 │   ├── ownership-resolutions/  Immutable operator confirmations for unknown cancellation states
 │   ├── diagnostics/            Non-authoritative delivery, progress, dispatch, and abandonment diagnostics
 │   ├── ...                     Immutable admissions, seals, and commit plans
@@ -316,6 +317,15 @@ completion is part of the visibility proof: supported readers also require the
 selected admission, owner, and result membership to agree. A crash can leave
 physical table writes behind without making them accepted pipeline results.
 
+Units of a step that finish at about the same time go through this sequence
+together, so a step with many small units writes far fewer Delta versions and
+files. A group holds at most 16 units and 16 MiB of staged files and admitted input
+tables; a larger unit commits alone. A unit that finishes alone commits at once. Each
+unit still has its own checks, winning delivery, plan, and completion record. A unit
+that fails its checks is left out, and the others commit. Progress shows a unit as
+accepted when its group is complete. After a crash, recovery finishes each selected
+unit separately.
+
 Write order does not replace a multi-table transaction. Each Delta write is
 atomic independently; Artisan's completion checks coordinate visibility across
 them. Raw Delta readers bypass those checks and may expose unfinished effects.
@@ -328,7 +338,8 @@ See [Crash recovery](storage-and-delta-lake.md#storage-crash-recovery) for handl
 
 Content addressing enables automatic deduplication at commit time. The
 committer compares rows with the same artifact ID and reuses matching content
-from completed commits. Different content or semantic metadata under the same
+from completed commits. When units that commit together produce the same artifact,
+the first unit writes its row. Different content or semantic metadata under the same
 ID is an integrity error.
 
 Reproducing an identical artifact adds no content row; the new execution still
@@ -399,8 +410,16 @@ unfinished attempt.
 not make them acceptance authority. Diagnostic replay attempts cannot become
 ordinary cache entries or supply ordinary recovery results.
 
-Only one controller or offline repair process may mutate a store at a time.
-Confirm that the previous writer has stopped before recovery. Use
+Only one process writes to a store at a time. Creating or resuming a pipeline,
+replaying an execution, `artisan store repair --apply`, and `artisan store
+abandon-step` take a lock on `_artisan/writer.lock`. A second process is refused
+with `StoreInUseError`, which names the run, process, host, and start time of the
+first. Pipelines in one process share the lock and can run at the same time.
+Readers never take it. The operating system releases the lock when the process
+ends, however it ends, so the file never needs to be removed. See
+[a store that another process is writing](../how-to-guides/configuring-execution.md#a-store-that-another-process-is-writing).
+
+Use
 [explicit store repair](../how-to-guides/configuring-execution.md#recovering-from-crashes)
 to inspect evidence read-only, then apply eligible recovery deliberately. The
 supported repair path does not modify incompatible store manifests or fabricate missing decisions.

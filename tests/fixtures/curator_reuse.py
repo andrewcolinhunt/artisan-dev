@@ -10,7 +10,7 @@ from artisan.orchestration.engine.retained_curator import CuratorResults
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.execution.curator_admission import CuratorAdmissionReference
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.core.curator_reader import CuratorReader
 from fixtures.retained_acceptance import open_committer
 
@@ -33,7 +33,7 @@ def main() -> None:
         CuratorAdmissionReference.model_validate(request["reference"]),
         reader=CuratorReader(committer),
     )
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     coordinator.reuse(hit)
     msg = "Curator reuse did not reach the selected interruption"
     raise RuntimeError(msg)

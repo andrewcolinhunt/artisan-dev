@@ -14,7 +14,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 from fixtures.retained_acceptance import boundary_projection, open_committer
-from fixtures.retained_readers import Backend, admit_read_case
+from fixtures.retained_readers import Backend, admit_read_case, lookup_step_hit
 from fixtures.retained_results import retained_case
 
 from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
@@ -159,8 +159,11 @@ def test_whole_partial_step_reuse_preserves_failed_slots_and_original_outputs(
     current, selected, _ = _prepare(
         committer, tmp_path / "current", step_run_id="b" * 32, count=3
     )
-    assert current.lookup(selected.step_run_id, CachePolicy.ALL_SUCCEEDED) is None
-    hit = current.lookup(selected.step_run_id, CachePolicy.STEP_COMPLETED)
+    assert (
+        lookup_step_hit(current, selected.step_run_id, CachePolicy.ALL_SUCCEEDED)
+        is None
+    )
+    hit = lookup_step_hit(current, selected.step_run_id, CachePolicy.STEP_COMPLETED)
     assert hit is not None
     reused = current.reuse(hit, duration_seconds=0.5)
     assert reused.status == StepStatus.PARTIAL
@@ -206,7 +209,7 @@ def test_whole_step_rechecks_failed_input_and_successful_carrier_before_selectio
     current, admission, _ = _prepare(
         committer, tmp_path / "current", step_run_id="b" * 32, kind="file"
     )
-    hit = current.lookup(admission.step_run_id, CachePolicy.STEP_COMPLETED)
+    hit = lookup_step_hit(current, admission.step_run_id, CachePolicy.STEP_COMPLETED)
     assert hit is not None
     if changed == "failed_input":
         failed = original.assignments[1]
@@ -262,7 +265,10 @@ def test_whole_step_identity_excludes_unqualified_sources_and_current_work(
         replay_of="e" * 32 if ineligible == "diagnostic_current" else None,
         software_digest="d" * 64 if ineligible == "software" else "c" * 64,
     )
-    assert current.lookup(admission.step_run_id, CachePolicy.STEP_COMPLETED) is None
+    assert (
+        lookup_step_hit(current, admission.step_run_id, CachePolicy.STEP_COMPLETED)
+        is None
+    )
     assert (
         read_step_result_plan(committer.delta_root, admission.step_run_id, committer.fs)
         is None
@@ -433,15 +439,19 @@ def test_whole_step_chooses_newest_eligible_completion_and_flattens_reuse(
     current, admission, _ = _prepare(
         committer, tmp_path / "current", step_run_id="c" * 32
     )
-    successful = current.lookup(admission.step_run_id, CachePolicy.ALL_SUCCEEDED)
-    partial_hit = current.lookup(admission.step_run_id, CachePolicy.STEP_COMPLETED)
+    successful = lookup_step_hit(
+        current, admission.step_run_id, CachePolicy.ALL_SUCCEEDED
+    )
+    partial_hit = lookup_step_hit(
+        current, admission.step_run_id, CachePolicy.STEP_COMPLETED
+    )
     assert successful is not None
     assert partial_hit is not None
     assert successful.source.step_run_id == old_admission.step_run_id
     assert partial_hit.source.step_run_id == new_admission.step_run_id
     current.reuse(partial_hit)
     repeat, repeated, _ = _prepare(committer, tmp_path / "repeat", step_run_id="d" * 32)
-    hit = repeat.lookup(repeated.step_run_id, CachePolicy.STEP_COMPLETED)
+    hit = lookup_step_hit(repeat, repeated.step_run_id, CachePolicy.STEP_COMPLETED)
     assert hit is not None
     assert hit.source.step_run_id == new_admission.step_run_id
     repeat.reuse(hit)
@@ -479,6 +489,7 @@ def test_whole_step_process_death_preserves_only_published_selection(
     program = """
 import json, os, sys
 from fixtures.retained_acceptance import open_committer
+from fixtures.retained_readers import lookup_step_hit
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.enums import CachePolicy
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
@@ -490,7 +501,7 @@ def die(event):
     if event == r["boundary"]:
         os._exit(73)
 results = RetainedStepResults(RetainedStepTracker(committer, "synthetic-pipeline"), checkpoint=die)
-hit = results.lookup(r["step"], CachePolicy.STEP_COMPLETED)
+hit = lookup_step_hit(results, r["step"], CachePolicy.STEP_COMPLETED)
 assert hit is not None
 results.reuse(hit)
 """
@@ -515,7 +526,10 @@ results.reuse(hit)
         )
         with pytest.raises(StoreIntegrityError, match="no frozen"):
             current.recover(admission.step_run_id)
-        assert current.lookup(admission.step_run_id, CachePolicy.STEP_COMPLETED) is None
+        assert (
+            lookup_step_hit(current, admission.step_run_id, CachePolicy.STEP_COMPLETED)
+            is None
+        )
         return
     assert plan is not None
     recovered = current.recover(admission.step_run_id)
@@ -539,7 +553,7 @@ def test_whole_step_selection_serializes_with_cancellation(
     current, admission, _ = _prepare(
         committer, tmp_path / "current", step_run_id="b" * 32
     )
-    hit = current.lookup(admission.step_run_id, CachePolicy.STEP_COMPLETED)
+    hit = lookup_step_hit(current, admission.step_run_id, CachePolicy.STEP_COMPLETED)
     assert hit is not None
     request = CancellationAcknowledgement(CancellationStatus.REQUESTED)
     if cancel_first:
@@ -894,7 +908,7 @@ def test_failed_source_survives_whole_step_reuse_without_new_execution_identity(
     current, admitted, _ = _prepare(
         committer, tmp_path / "current", step_run_id="b" * 32
     )
-    hit = current.lookup(admitted.step_run_id, CachePolicy.STEP_COMPLETED)
+    hit = lookup_step_hit(current, admitted.step_run_id, CachePolicy.STEP_COMPLETED)
     assert hit is not None
     reused = current.reuse(hit)
     assert reused.disposition == StepDisposition.CACHE_HIT

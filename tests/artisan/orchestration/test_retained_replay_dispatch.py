@@ -12,7 +12,7 @@ from typing import Any, ClassVar, cast
 
 import pytest
 from fixtures.retained_execution import NativeHandle, NativeRunner, NativeSoftware
-from fixtures.retained_readers import Backend
+from fixtures.retained_readers import Backend, lookup_unit_hits
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.composites.base.compiled import CompiledPlan
@@ -72,7 +72,6 @@ from artisan.schemas.specs.input_models import (
     PostprocessInput,
     PreprocessInput,
 )
-from artisan.storage.cache.retained_lookup import lookup_assignment
 from artisan.storage.core.execution_source import (
     FailedScientificExecutionSource,
     read_execution_source,
@@ -316,7 +315,7 @@ def test_failed_source_dispatch_uses_frozen_carrier_and_new_diagnostic_owner(
         pytest.fail("Diagnostic execution attempted ordinary cache lookup")
 
     monkeypatch.setattr(execution.results, "lookup", forbidden)
-    monkeypatch.setattr("artisan.orchestration._creator_step._cache_hits", forbidden)
+    monkeypatch.setattr("artisan.orchestration._creator_step.lookup_units", forbidden)
     with ThreadPoolExecutor() as pool:
         result = RunSteps().submit(execution, pool).result()
     assert runner.resolutions == 1
@@ -334,7 +333,7 @@ def test_failed_source_dispatch_uses_frozen_carrier_and_new_diagnostic_owner(
     assert replay.identity != source.attempt.assignment
     admitted = first.tracker.read_admission(replay.identity.step_run_id).assignments[0]
     assert admitted.attempt.replay_of_execution_run_id == source.delivery_id
-    assert lookup_assignment(admitted, reader=execution.reader) is None
+    assert lookup_unit_hits([admitted], reader=execution.reader) == ()
     assert first.reader.completed_plans() == ()
     if succeeds:
         receipt = execution.handles[0].result()

@@ -43,7 +43,7 @@ from artisan.storage._retained_publication import (
     PublicationExport,
     export_retained_publication,
 )
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.retained_reader import RetainedReader
@@ -609,7 +609,7 @@ def test_curator_inspection_preserves_original_source_after_source_removal(
             **STAMPS,
         )
         hit = lookup_curator(reused, reader=CuratorReader(source.committer))
-        assert hit is not None
+        assert isinstance(hit, CuratorCacheHit)
         results.reuse(hit)
     publication = export_retained_publication(
         source, tmp_path / "publication", redact=[str(tmp_path / "source")]

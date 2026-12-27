@@ -213,6 +213,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip live Modal remote call verification before abandoning",
     )
+    abandon.add_argument(
+        "--take-over",
+        action="store_true",
+        help="Abandon the step even while another process holds the store. That "
+        "process must be stopped and never allowed to continue",
+    )
     abandon.set_defaults(func=_store_abandon_step)
 
     modal_parser = sub.add_parser(
@@ -532,7 +538,8 @@ def _emit_error(args: argparse.Namespace, exc: ArtisanError) -> int:
     if args.json:
         sys.stdout.write(json.dumps(exc.to_dict()) + "\n")
     else:
-        sys.stderr.write(f"{exc}\n")
+        hint = f"Hint: {exc.envelope.hint}\n" if exc.envelope.hint else ""
+        sys.stderr.write(f"{exc}\n{hint}")
     return 1
 
 
@@ -908,6 +915,7 @@ def _store_abandon_step(args: argparse.Namespace) -> int:
                 files_root=args.files_root,
                 storage=storage,
                 verify_remote=not args.skip_remote_check,
+                take_over=args.take_over,
             )
         except ValueError as exc:
             raise ArtisanError(

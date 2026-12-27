@@ -18,6 +18,9 @@ if TYPE_CHECKING:
     from artisan.schemas.execution.assignment import DeliveryIdentity
 
 
+WORKER_OUTPUT_HEADING = "Last worker error output:"
+
+
 class AssignmentExecutionError(RuntimeError):
     """A confirmed operation failure, distinct from assignment infrastructure.
 
@@ -49,6 +52,21 @@ class AssignmentInfrastructureError(RuntimeError):
     worker reply with an infrastructure error rather than a scientific failure,
     unresolved cleanup (``CommandOwnershipError``), or unsolicited cancellation.
     """
+
+
+class WorkerExitError(RuntimeError):
+    """A local worker process ended before it returned this unit's result.
+
+    ``started`` is false when the worker had not begun the unit. Such a unit can run
+    in another worker, but only once this worker's ownership is confirmed closed.
+    ``output`` is the end of the worker's error output, already redacted.
+    """
+
+    def __init__(self, cause: str, *, output: str = "", started: bool) -> None:
+        super().__init__(
+            f"{cause}\n{WORKER_OUTPUT_HEADING}\n{output}" if output else cause
+        )
+        self.started = started
 
 
 class ArtifactValidationError(ArtisanError):

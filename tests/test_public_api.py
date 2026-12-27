@@ -371,6 +371,7 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
         "inspect_step",
         "inspect_worker_log",
         "project_lineage",
+        "read_history",
         "read_metric_observations",
         "read_metric_schema",
         "render_macro_graph",

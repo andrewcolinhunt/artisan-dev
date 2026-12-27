@@ -19,8 +19,8 @@ from artisan.orchestration.engine.retained_execution_query import (
     _step_members,
 )
 from artisan.orchestration.engine.retained_run_status import (
-    _started_at_by_attempt,
     _summarize_runs,
+    started_at_by_attempt,
 )
 from artisan.orchestration.run_status import RunStatus, _iso, _step_status
 from artisan.schemas.enums import TablePath
@@ -180,7 +180,11 @@ def _capture_runs(
             if isinstance(plan, StepResultPlan)
             for reference in plan.decision_admissions
         }
-        if tuple(_assignment_items(assignments, plans, resolved)):
+        # A unit cancelled without a result is settled, because its step has ended.
+        if any(
+            item.classification != "ineligible"
+            for item in _assignment_items(assignments, plans, resolved)
+        ):
             msg = "Run publication has unresolved assignment ownership"
             raise StoreIntegrityError(msg)
         sources: dict[str, ExecutionSource] = {}
@@ -600,7 +604,7 @@ def publication_run_status(
     resolved_ids = {
         item.step_run_id for item in read.manifest.runs.ownership_resolutions
     }
-    started_at_map = _started_at_by_attempt(read.rows)
+    started_at_map = started_at_by_attempt(read.rows)
     step_statuses = []
     for state in states:
         total_units, accepted_units, reused_units, failed_units, running_units = (

@@ -41,7 +41,7 @@ weightless `AssignmentWorker` and `CallbackWorker` `Cls` definitions tagged
 with the image ID. Because runtime placement (`cpus`, `memory_gb`, `gpus`,
 `gpu_type`, `time_limit`), read-only `volumes`, and `max_containers` bind at
 call time via `Cls.with_options()`, changing operational placement does not
-deploy a new Modal app. `prepare()` still validates the `runner_resources`
+deploy a new Modal app. Without a `time_limit`, a call can run for one hour. `prepare()` still validates the `runner_resources`
 passed to it (merged over the operation's defaults), so when preparing an
 operation whose portable defaults request GPUs without a Modal `gpu_type`, pass
 minimal valid CPU resources (for example

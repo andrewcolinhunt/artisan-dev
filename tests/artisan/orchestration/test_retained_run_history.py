@@ -37,7 +37,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
     StepStatus,
 )
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_PATH
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
@@ -87,6 +87,7 @@ def test_empty_history_preserves_existing_columns_and_dtypes(
     assert history.is_empty()
     assert history.schema == {
         "pipeline_run_id": pl.String,
+        "run_name": pl.String,
         "step_count": pl.UInt32,
         "last_status": pl.String,
         "started_at": pl.Datetime("us", "UTC"),
@@ -325,7 +326,7 @@ def test_completed_history_reads_each_active_steps_file_once(
         committer, operation, {}, step_run_id="c" * 32, step_number=9, **STAMPS
     )
     hit = lookup_curator(reference, reader=CuratorReader(committer))
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     reused.reuse(hit)
 
     fs = committer.fs

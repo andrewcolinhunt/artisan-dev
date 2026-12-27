@@ -11,6 +11,7 @@ from datetime import datetime
 
 from artisan.execution.exceptions import PassthroughValidationError
 from artisan.schemas.artifact.base import Artifact
+from artisan.schemas.execution.cache_reuse import CACHE_REUSE_KEY
 from artisan.schemas.execution.curator_cache import CURATOR_CACHE_PROOF_KEY
 from artisan.schemas.execution.curator_carriers import CURATOR_CARRIER_INVENTORY_KEY
 from artisan.schemas.execution.curator_result import PassthroughResult
@@ -24,6 +25,7 @@ _RESERVED_METADATA = {
     "skipped",
     CURATOR_CACHE_PROOF_KEY,
     CURATOR_CARRIER_INVENTORY_KEY,
+    CACHE_REUSE_KEY,
 }
 
 

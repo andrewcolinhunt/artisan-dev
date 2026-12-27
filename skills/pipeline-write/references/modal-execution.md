@@ -46,7 +46,7 @@ When preparing GPU operations whose defaults omit `gpu_type`, pass either
 minimal valid CPU resources or explicit canonical GPU resources. At execution
 time, `cpus`, `memory_gb`, `gpus`/`gpu_type`, `time_limit`, read-only `volumes`,
 and `max_containers` bind per call via `Cls.with_options()`, so changing runtime
-placement does not deploy a new app. Custom `base_image` overrides must use an
+placement does not deploy a new app. `time_limit` defaults to one hour on Modal. Custom `base_image` overrides must use an
 immutable `@sha256:...` registry digest and include `git` whenever any locked
 worker or tool environment contains `git+` PyPI dependencies.
 

@@ -141,24 +141,25 @@ def _validate_references(
     retained = {
         address for group in projection.exports for address in group.occurrences
     } | set(projection.support)
-    for address in retained:
-        if address in boundary_artifacts:
-            resolved = graph.required_references(
-                address, frozen_context=projection.frozen_context
-            )
-        else:
-            direct = tuple(
-                edge.source
-                for edge in projection.associations
-                if edge.target == address
-            )
+    for address in retained & boundary_artifacts.keys():
+        resolved = graph.required_references(
+            address, frozen_context=projection.frozen_context
+        )
+        references.update((address, reference.address) for reference in resolved)
+    produced = retained - boundary_artifacts.keys()
+    if produced:
+        context = ReferenceContext(artifacts)
+        parents: dict[OccurrenceAddress, list[OccurrenceAddress]] = {}
+        for edge in projection.associations:
+            parents.setdefault(edge.target, []).append(edge.source)
+        for address in produced:
             artifact = artifacts[address]
             resolved = ArtifactTypeDef.get(
                 artifact.artifact_type
             ).resolve_required_references(
-                artifact, ReferenceContext(artifacts, direct_parents=direct)
+                artifact, context.with_direct_parents(parents.get(address, ()))
             )
-        references.update((address, reference.address) for reference in resolved)
+            references.update((address, reference.address) for reference in resolved)
     if references != {(edge.source, edge.target) for edge in projection.references}:
         msg = (
             "Sealed required-reference membership differs from artifact type contracts"

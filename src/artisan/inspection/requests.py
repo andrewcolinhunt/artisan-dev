@@ -17,6 +17,12 @@ from artisan.errors import ErrorCode
 from artisan.inspection._boundary import invalid_input
 from artisan.inspection._evidence import evidence_error
 from artisan.inspection._pagination import reject_cursor
+from artisan.provenance.projection import (
+    AncestorSpec,
+    AnchorSpec,
+    DescendantSpec,
+    _validate_projection_inputs,
+)
 from artisan.visualization.comparison import ComparisonSpec
 from artisan.visualization.outcomes import (
     ArtifactId,
@@ -107,6 +113,31 @@ class ListRunsRequest(PagedRequest):
     limit: PageLimit = 20
 
 
+class QueryHistoryRequest(PagedRequest):
+    """Select accepted outputs of every run by step, artifact and parameter."""
+
+    pipeline_run_id: str | None = None
+    run_name: str | None = None
+    operation: str | None = None
+    step_name: str | None = None
+    artifact_type: str | None = None
+    artifact_ids: list[str] | None = None
+    params: dict[str, JsonValue] | None = None
+
+
+class ProjectLineageRequest(PagedRequest):
+    """Select lineage anchors and the ancestors and descendants to set beside them."""
+
+    anchor: AnchorSpec
+    ancestors: dict[str, AncestorSpec] | None = None
+    descendants: dict[str, DescendantSpec] | None = None
+
+    @model_validator(mode="after")
+    def validate_aliases(self) -> Self:
+        _validate_projection_inputs(self.ancestors or {}, self.descendants or {}, "::")
+        return self
+
+
 class RunStatusRequest(PagedRequest):
     """Select one run's current status and steps."""
 
@@ -151,6 +182,20 @@ class StepResultRequest(QueryArtifactsRequest):
     step_number: StepNumber | None = None
     step_run_id: ArtifactId | None = None
     role: str | None = None
+
+    @model_validator(mode="after")
+    def validate_step_selector(self) -> Self:
+        _require_step_selector(self.step_name, self.step_number, self.step_run_id)
+        return self
+
+
+class ExplainReuseRequest(Request):
+    """Select one step attempt whose reuse to explain."""
+
+    pipeline_run_id: str
+    step_name: str | None = None
+    step_number: StepNumber | None = None
+    step_run_id: ArtifactId | None = None
 
     @model_validator(mode="after")
     def validate_step_selector(self) -> Self:

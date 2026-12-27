@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -94,6 +95,18 @@ def planned_control(plan: LogicalEffect) -> pl.DataFrame:
     )
 
 
+def completing_controls(
+    controls: pl.DataFrame, plans: Sequence[LogicalEffect]
+) -> pl.DataFrame:
+    """Return the controls as they will read once all the plans are complete."""
+    completing = [plan.logical_commit_id for plan in plans]
+    return controls.with_columns(
+        state=pl.when(pl.col("logical_commit_id").is_in(completing))
+        .then(pl.lit("complete"))
+        .otherwise(pl.col("state"))
+    )
+
+
 def complete_control(
     plan: LogicalEffect,
     path: str,
@@ -101,7 +114,32 @@ def complete_control(
     storage_options: dict[str, str],
 ) -> None:
     """Conditionally complete exactly one planned effect after table verification."""
+    complete_controls((plan,), path, storage_options=storage_options)
+
+
+def complete_controls(
+    plans: Sequence[LogicalEffect],
+    path: str,
+    *,
+    storage_options: dict[str, str],
+) -> None:
+    """Conditionally complete exactly these planned effects in one update."""
     table = DeltaTable(path, storage_options=storage_options)
+    completed_at = datetime.now(UTC).isoformat()
+    metrics = table.update(
+        predicate=" OR ".join(f"({_planned_row(plan)})" for plan in plans),
+        updates={
+            "state": "'complete'",
+            "completed_at": f"CAST('{completed_at}' AS TIMESTAMP)",
+        },
+    )
+    if metrics.get("num_updated_rows") != len(plans):
+        commits = ", ".join(plan.logical_commit_id for plan in plans)
+        msg = f"Control completion was not conditional for {commits}"
+        raise StoreIntegrityError(msg)
+
+
+def _planned_row(plan: LogicalEffect) -> str:
     ownership = {
         "logical_commit_id": plan.logical_commit_id,
         "commit_kind": plan.commit_kind,
@@ -116,14 +154,4 @@ def complete_control(
         else:
             escaped = value.replace("'", "''")
             clauses.append(f"{name} = '{escaped}'")
-    completed_at = datetime.now(UTC).isoformat()
-    metrics = table.update(
-        predicate=" AND ".join(clauses),
-        updates={
-            "state": "'complete'",
-            "completed_at": f"CAST('{completed_at}' AS TIMESTAMP)",
-        },
-    )
-    if metrics.get("num_updated_rows") != 1:
-        msg = f"Control completion was not conditional for {plan.logical_commit_id}"
-        raise StoreIntegrityError(msg)
+    return " AND ".join(clauses)

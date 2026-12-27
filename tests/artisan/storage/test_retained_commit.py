@@ -4,22 +4,33 @@ from __future__ import annotations
 
 import itertools
 import json
-import os
 import shutil
-import subprocess
-import sys
 from pathlib import Path
 
 import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from deltalake import DeltaTable
-from fixtures.retained_acceptance import admit_case, admit_prepared_case, open_committer
+from fixtures.retained_acceptance import (
+    admit_case,
+    admit_prepared_case,
+    boundary_projection,
+    open_committer,
+    stop_controller,
+    verify_each_producer,
+)
 from fixtures.retained_results import RetainedCase, _derive, boundary_artifact
 
 from artisan.errors import StoreIntegrityError
 from artisan.execution.lineage.graph import OccurrenceGraph
+from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
-from artisan.schemas.execution.assignment import DeliveryIdentity, SuccessfulDelivery
+from artisan.schemas.execution.assignment import (
+    AssignmentIdentity,
+    DeliveryIdentity,
+    SuccessfulDelivery,
+)
 from artisan.schemas.provenance.projection import (
     AcceptedOccurrence,
     BoundaryInputAttribution,
@@ -28,6 +39,7 @@ from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_PATH
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.io import retained_commit
+from artisan.storage.io.admission import publish_admission
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_effects import (
     read_retained_plan,
@@ -332,7 +344,7 @@ def test_retained_acceptance_preserves_order_and_exact_previous_equal_content_pr
     assert projected.input_attribution == attribution
     wrong = attribution[0].producer.model_copy(update={"seal_digest": "0" * 32})
     with pytest.raises(StoreIntegrityError, match="another complete seal"):
-        committer._verify_producer(wrong, projected.occurrences[0])
+        verify_each_producer(committer)(wrong, projected.occurrences[0])
 
 
 def test_selected_producer_uses_fresh_controls_with_stale_directory_listing(
@@ -365,7 +377,7 @@ def test_selected_producer_uses_fresh_controls_with_stale_directory_listing(
         monkeypatch.setattr(fs_type, "glob", stale_glob)
         with pytest.raises(StoreIntegrityError, match="no unique completed"):
             worker._verify_producer(producer, occurrence, _read=old_read)
-        worker._verify_producer(producer, occurrence)
+        verify_each_producer(worker)(producer, occurrence)
 
 
 @pytest.mark.parametrize("mutation", ["missing", "tampered"])
@@ -400,7 +412,7 @@ def test_selected_producer_rejects_changed_controller_plan(
         address=occurrence.address,
     )
     with pytest.raises((FileNotFoundError, StoreIntegrityError)):
-        committer._verify_producer(producer, occurrence)
+        verify_each_producer(committer)(producer, occurrence)
 
 
 _CRASHES = [
@@ -426,23 +438,7 @@ def test_controller_process_death_recovers_only_claimed_exact_effects(
     scratch = tmp_path / "worker"
     case, receipt = admit_case(committer, scratch)
     shutil.rmtree(scratch)
-    request = {
-        "root": committer.delta_root,
-        "storage": storage.model_dump(),
-        "receipt": receipt.model_dump(mode="json"),
-        "boundary": boundary,
-        "table_path": table_path,
-    }
-    process = subprocess.run(
-        [sys.executable, "-m", "fixtures.retained_acceptance"],
-        input=json.dumps(request),
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=45,
-        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2])},
-    )
-    assert process.returncode == 41, process.stderr
+    stop_controller(committer, [receipt], storage, boundary, table_path)
     if boundary == "claimed":
         assert (
             read_retained_plan(
@@ -558,3 +554,90 @@ def test_interrupted_commits_with_equal_content_recover_in_any_order(
     assert set(_duplicate_artifact_rows(controller).values()) == {0}
     for receipt in receipts:
         assert controller.accepted_projection(receipt) == case.projection
+
+
+@pytest.mark.parametrize("mutation", ["carrier", "table"])
+def test_producer_changed_between_two_admissions_is_refused(
+    raw_backend_fs, tmp_path: Path, mutation: str
+) -> None:
+    fs, storage, root = raw_backend_fs
+    committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
+    case, receipt = admit_case(committer, tmp_path / "worker")
+    plan = committer.accept(receipt)
+    address, produced = next(
+        (address, artifact)
+        for address, artifact in case.artifacts.items()
+        if artifact.artifact_type == "file_ref"
+    )
+    producer = AcceptedOccurrence(
+        delivery_id=receipt.delivery.delivery_id,
+        seal_digest=receipt.seal_digest,
+        address=address,
+    )
+
+    def admit(unit_index: int) -> None:
+        graph = OccurrenceGraph(boundary_invocation=f"consumer-{unit_index}")
+        source = graph.add_input("data", produced)
+        boundary = graph.project(
+            {"data": [source]},
+            {"data": OutputSpec()},
+            input_attribution=(
+                BoundaryInputAttribution(boundary=source, producer=producer),
+            ),
+        )
+        consumer = RetainedCase(boundary, {source: produced}, {})
+        publish_admission(
+            consumer.completion().delivery.attempt.model_copy(
+                update={
+                    "assignment": AssignmentIdentity(
+                        step_run_id="b" * 32, unit_index=unit_index
+                    )
+                }
+            ),
+            consumer.recipe,
+            boundary_projection(consumer),
+            consumer.boundary,
+            step_number=8,
+            delta_root=committer.delta_root,
+            files_root=committer.files_root,
+            fs=fs,
+            verify_producer=committer.producer_verifier([producer]),
+        )
+
+    admit(0)
+    if mutation == "carrier":
+        with fs.open(
+            f"{committer.files_root}/{plan.carriers[0].relative_path}", "wb"
+        ) as stream:
+            stream.write(b"changed")
+    else:
+        configs = ArtifactTypeDef.get("config").table_path
+        table = f"{committer.delta_root}/{configs}"
+        (data_file,) = fs.glob(f"{table}/**/*.parquet")
+        with fs.open(data_file, "rb") as stream:
+            stored = pq.read_table(stream)
+        index = stored.schema.get_field_index("content")
+        field = stored.schema.field(index)
+        changed = pa.array([b"{}"] * stored.num_rows, field.type)
+        with fs.open(data_file, "wb") as stream:
+            pq.write_table(stored.set_column(index, field, changed), stream)
+    with pytest.raises(StoreIntegrityError, match="carrier|conflicting"):
+        admit(1)
+
+
+def test_producer_verifier_refuses_a_producer_it_was_not_given(
+    raw_backend_fs, tmp_path: Path
+) -> None:
+    fs, storage, root = raw_backend_fs
+    committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
+    case, receipt = admit_case(committer, tmp_path / "worker", kind="alias")
+    committer.accept(receipt)
+    occurrence = case.projection.occurrences[0]
+    producer = AcceptedOccurrence(
+        delivery_id=receipt.delivery.delivery_id,
+        seal_digest=receipt.seal_digest,
+        address=occurrence.address,
+    )
+    committer.producer_verifier([producer])(producer, occurrence)
+    with pytest.raises(StoreIntegrityError, match="absent or disagrees"):
+        committer.producer_verifier([])(producer, occurrence)

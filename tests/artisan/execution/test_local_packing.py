@@ -7,6 +7,7 @@ import time
 
 import pytest
 
+from artisan.execution.local_packing import _exit_cause
 from artisan.utils.command_supervisor import (
     CommandOwnershipError,
     CommandSupervisor,
@@ -53,3 +54,18 @@ def test_closed_unit_attachment_rejects_before_body() -> None:
     assert owner.finish(time.monotonic() + 10).state == "closed"
     with pytest.raises(CommandOwnershipError), attached_worker_unit(owner.attachment):
         pytest.fail("Closed unit reached live payload loading")
+
+
+@pytest.mark.parametrize(
+    ("returncode", "cause"),
+    [
+        (0, "worker exited with code 0"),
+        (7, "worker exited with code 7"),
+        (-9, "worker killed by SIGKILL"),
+        (-99, "worker killed by signal 99"),
+        (139, "worker exited with code 139 (SIGSEGV)"),
+        (255, "worker exited with code 255"),
+    ],
+)
+def test_exit_cause_names_the_code_or_signal(returncode: int, cause: str) -> None:
+    assert _exit_cause(returncode) == cause

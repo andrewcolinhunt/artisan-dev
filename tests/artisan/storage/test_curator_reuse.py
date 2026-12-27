@@ -12,9 +12,9 @@ from pathlib import Path
 import polars as pl
 import pytest
 from fixtures.curator_cache import STAMPS, DynamicCurator, MeasureCSV, stage_observed
-from fixtures.retained_acceptance import open_committer
+from fixtures.retained_acceptance import open_committer, verify_each_producer
 from fixtures.retained_curators import admit_curator
-from fixtures.retained_readers import Backend, admit_read_case
+from fixtures.retained_readers import Backend, admit_read_case, lookup_unit_hits
 from fixtures.retained_results import RetainedCase, _derive
 
 from artisan.composites.base.compiler import compile_definition
@@ -37,6 +37,7 @@ from artisan.schemas import (
 )
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import AssignmentAttempt
+from artisan.schemas.execution.cache_reuse import MissReason
 from artisan.schemas.execution.replay import ReplaySnapshot
 from artisan.schemas.execution.worker_config import WorkerConfig
 from artisan.schemas.orchestration.step_lifecycle import (
@@ -48,9 +49,11 @@ from artisan.schemas.orchestration.step_lifecycle import (
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage.cache.curator_dependencies import CuratorReadRecorder
 from artisan.storage.cache.curator_identity import curator_cache_key
-from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
+from artisan.storage.cache.curator_lookup import (
+    CuratorCacheHit,
+    lookup_curator,
+)
 from artisan.storage.cache.retained_identity import retained_cache_key
-from artisan.storage.cache.retained_lookup import lookup_assignment
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_view import CuratorView
 from artisan.storage.core.retained_reader import RetainedReader
@@ -82,7 +85,7 @@ def _hit(
         committer, operation, {}, step_run_id="b" * 32, step_number=9, **STAMPS
     )
     hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     return committer, coordinator, hit
 
 
@@ -211,7 +214,7 @@ def test_reuse_cancellation_fence_and_plan_first_ordering(
         committer, DynamicCurator(), {}, step_run_id="c" * 32, step_number=10, **STAMPS
     )
     second = lookup_curator(reference, reader=CuratorReader(committer))
-    assert second is not None
+    assert isinstance(second, CuratorCacheHit)
 
     def interrupt(event: str) -> None:
         if event == "plan":
@@ -308,14 +311,13 @@ def test_curator_reuse_preserves_downstream_creator_cache_key_and_hit(
         delta_root=committer.delta_root,
         files_root=committer.files_root,
         fs=committer.fs,
-        verify_producer=committer._verify_producer,
+        verify_producer=verify_each_producer(committer),
     )
     committer.journal.admit(attempt, admission_digest=current.record_digest)
     assert retained_cache_key(
         plan.recipe, admitted.attempt, first.boundary
     ) == retained_cache_key(plan.recipe, attempt, second.boundary)
-    downstream = lookup_assignment(current, reader=reader)
-    assert downstream is not None
+    (downstream,) = lookup_unit_hits([current], reader=reader)
     assert downstream.receipt == receipt
 
 
@@ -349,7 +351,9 @@ def test_reuse_rejects_forced_ineligible_current_admission(
         updates.update(definition=None, software_digest=None)
     admission = current.model_copy(update=updates)
     reference = coordinator.admit(admission)
-    assert lookup_curator(reference, reader=CuratorReader(committer)) is None
+    assert isinstance(
+        lookup_curator(reference, reader=CuratorReader(committer)), MissReason
+    )
     forced = replace(
         hit, admission=reference, cache_key=curator_cache_key(admission) or "0" * 32
     )
@@ -438,7 +442,7 @@ def test_reuse_preserves_source_sets_frozen_queries_and_required_support(
         **STAMPS,
     )
     hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     assert hit.source.projection.references
     assert any(
         item.artifact_type == "metric" and item.members

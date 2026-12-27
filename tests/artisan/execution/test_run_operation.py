@@ -316,8 +316,8 @@ def test_run_operation_does_not_enter_storage_or_software_preparation(
 
     for target in (
         "artisan.storage.core.artifact_store.ArtifactStore.__init__",
-        "artisan.storage.cache.retained_lookup.lookup_assignment",
-        "artisan.storage.cache.retained_lookup.lookup_step",
+        "artisan.storage.cache.retained_lookup.admitted_cache_keys",
+        "artisan.storage.cache.retained_lookup.lookup_units",
         "artisan.orchestration.runners.local.LocalRunner.prepare",
         "artisan.execution.executor_runtime.ExecutorRuntime.__init__",
         "artisan.execution.local_execution.observe_current_worker",

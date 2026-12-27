@@ -7,8 +7,8 @@ import logging
 import os
 import posixpath
 import threading
-from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, cast
@@ -31,7 +31,6 @@ from artisan.schemas.execution.retained_result import (
 )
 from artisan.schemas.orchestration.output_reference import StoreIdentity
 from artisan.schemas.provenance.projection import (
-    AcceptedCuratorOccurrence,
     AcceptedProducer,
     BoundaryProjection,
     ProjectedOccurrence,
@@ -45,7 +44,12 @@ from artisan.storage.core.table_schemas import (
     get_physical_schema_for_path,
     is_content_table_path,
 )
-from artisan.storage.io.admission import admission_directory, capture_admission
+from artisan.storage.io.admission import (
+    CapturedAdmission,
+    ProducerVerifier,
+    admission_directory,
+    capture_admission,
+)
 from artisan.storage.io.assignment_journal import AssignmentJournal, WinningDelivery
 from artisan.storage.io.bounded_evidence import DiskTable
 from artisan.storage.io.curator_control import (
@@ -76,7 +80,7 @@ from artisan.storage.io.input_registration_plan import (
     registration_directory,
 )
 from artisan.storage.io.logical_control import (
-    complete_control,
+    complete_controls,
     control_for,
     planned_control,
     validate_control_rows,
@@ -94,17 +98,24 @@ from artisan.storage.io.retained_plan import (
     retained_table_paths,
 )
 from artisan.storage.io.retained_read import RetainedControlProof, RetainedReadSnapshot
-from artisan.storage.io.retained_seal import capture_retained_delivery
+from artisan.storage.io.retained_seal import (
+    CapturedRetainedDelivery,
+    capture_retained_delivery,
+)
 from artisan.storage.io.step_result_plan import (
     StepResultPlan,
     WholeStepReuse,
     step_result_directory,
     verify_step_decisions,
 )
-from artisan.storage.io.table_effect import apply_table_effect
+from artisan.storage.io.table_effect import apply_group_effect
 from artisan.storage.io.terminal_plan import read_terminal_plan
+from artisan.storage.io.writer_lock import StoreWriter
 from artisan.utils.hashing import compute_content_digest, compute_stream_digest
 from artisan.utils.path import uri_join
+
+GROUP_UNITS = 16
+GROUP_BYTES = 16 * 1024 * 1024
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +182,71 @@ class _VerifiedStepsState:
     rows_by_owner: dict[str, list[pl.DataFrame]]
 
 
+@dataclass(frozen=True)
+class _CheckedDelivery:
+    """One delivery that matches its admission and may be recorded as a winner."""
+
+    admission: CapturedAdmission
+    captured: CapturedRetainedDelivery
+    producers: Sequence[tuple[AcceptedProducer, ProjectedOccurrence]]
+
+
+def _never_cancelled() -> None:
+    """Let a group commit run to its end."""
+
+
+def _delivery_bytes(
+    receipt: SealedDelivery, delta_root: str, fs: AbstractFileSystem
+) -> int:
+    """Return the size of a unit's staged files and admitted input tables.
+
+    An unreadable directory counts as empty. Checking the delivery reports why.
+    """
+    size = 0
+    for directory in (
+        posixpath.dirname(receipt.seal_uri),
+        admission_directory(delta_root, receipt.delivery.attempt),
+    ):
+        with suppress(OSError):
+            size += sum(int(item["size"] or 0) for item in fs.ls(directory, True))
+    return size
+
+
+def acceptance_groups(
+    receipts: Iterable[SealedDelivery], *, delta_root: str, fs: AbstractFileSystem
+) -> Iterator[tuple[SealedDelivery, ...]]:
+    """Split deliveries of one step, in unit order, into groups to commit together.
+
+    The store stays locked and the files are copied to temporary storage while a
+    group commits. ``GROUP_UNITS`` and ``GROUP_BYTES`` of staged files and admitted
+    inputs bound both. A larger unit is alone.
+    """
+    group: list[SealedDelivery] = []
+    group_bytes = 0
+    for receipt in sorted(
+        receipts, key=lambda item: item.delivery.attempt.assignment.unit_index
+    ):
+        size = _delivery_bytes(receipt, delta_root, fs)
+        if group and (len(group) == GROUP_UNITS or group_bytes + size > GROUP_BYTES):
+            yield tuple(group)
+            group, group_bytes = [], 0
+        group.append(receipt)
+        group_bytes += size
+    if group:
+        yield tuple(group)
+
+
+def _require_producer_content(
+    selected: ProjectedOccurrence | None, boundary: ProjectedOccurrence
+) -> None:
+    if selected is None or (selected.artifact_id, selected.artifact_type) != (
+        boundary.artifact_id,
+        boundary.artifact_type,
+    ):
+        msg = "Selected producer is absent or disagrees with admitted content"
+        raise StoreIntegrityError(msg)
+
+
 def _identity_root(root: str, fs: AbstractFileSystem) -> str:
     """Resolve local aliases without rewriting remote object-key prefixes."""
     if isinstance(fs, LocalFileSystem):
@@ -184,6 +260,9 @@ class RetainedCommitter:
     The controller supplies its shared journal instance. Constructors are read-only;
     ``initialize`` creates only this private domain's tables. Orphan seals never
     acquire acceptance merely because recovery discovers their files.
+
+    Changing the store requires a ``writer``, which one process at a time can
+    have. ``close`` gives it up; a closed committer can still read.
     """
 
     def __init__(
@@ -194,6 +273,7 @@ class RetainedCommitter:
         *,
         fs: AbstractFileSystem,
         storage_options: dict[str, str] | None = None,
+        writer: StoreWriter | None = None,
     ) -> None:
         assert_retained_store(delta_root, fs)
         validate_persistable_uri(files_root)
@@ -202,11 +282,31 @@ class RetainedCommitter:
         self.journal = journal
         self.fs = fs
         self.storage_options = storage_options or {}
-        self._lock = threading.RLock()
+        self.writer = writer
+        self._lock = threading.RLock() if writer is None else writer.commit_lock
         self._store_identity: StoreIdentity | None = None
         self._verified_proof: _VerifiedControlState | None = None
         self._verified_steps: _VerifiedStepsState | None = None
         self._table_indices: dict[str, TableKeyIndex] = {}
+
+    def close(self) -> None:
+        """Let another process write to the store, once no write is in progress."""
+        if self.writer is not None:
+            self.writer.release()
+
+    @property
+    def closed(self) -> bool:
+        """Whether this committer had write access and gave it up."""
+        return self.writer is not None and self.writer.released
+
+    @contextmanager
+    def close_on_failure(self) -> Iterator[None]:
+        """Give up the store if the work that would own it fails to start."""
+        try:
+            yield
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def store_identity(self) -> StoreIdentity:
@@ -231,11 +331,12 @@ class RetainedCommitter:
             StoreIntegrityError: If the store already holds artifacts of a type
                 whose table is missing.
         """
-        for definition in ArtifactTypeDef.get_all().values():
-            path = uri_join(self.delta_root, definition.table_path)
-            if not table_exists(path, fs=self.fs):
-                self._absent_type_snapshot(definition.table_path)
-                self.create_table(definition.table_path)
+        with self._lock:
+            for definition in ArtifactTypeDef.get_all().values():
+                path = uri_join(self.delta_root, definition.table_path)
+                if not table_exists(path, fs=self.fs):
+                    self._absent_type_snapshot(definition.table_path)
+                    self.create_table(definition.table_path)
 
     def create_table(self, table_path: str) -> None:
         """Create one empty registered table unless it already exists."""
@@ -254,13 +355,72 @@ class RetainedCommitter:
         Filesystem errors during post-completion staging cleanup are logged and can
         be retried with the same receipt.
         """
-        with self._lock:
-            return self._accept(receipt, preserve_staging=preserve_staging)
+        (outcome,) = self.accept_group((receipt,), preserve_staging=preserve_staging)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
 
-    def _accept(
-        self, receipt: SealedDelivery, *, preserve_staging: bool
-    ) -> RetainedCommitPlan:
-        receipt = SealedDelivery.model_validate(receipt)
+    def accept_group(
+        self,
+        receipts: Sequence[SealedDelivery],
+        *,
+        preserve_staging: bool = False,
+        check_cancelled: Callable[[], None] | None = None,
+    ) -> tuple[RetainedCommitPlan | Exception, ...]:
+        """Commit deliveries of one step together, each with its own winner and plan.
+
+        A delivery that fails its checks is left out before any winner is recorded,
+        and the others commit. After an interruption, ``recover`` finishes each
+        winner separately and in any order.
+
+        Args:
+            receipts: Deliveries of distinct units of one step.
+            preserve_staging: Whether to keep the sealed files after completion.
+            check_cancelled: Called between the parts of the work. It raises to
+                release the store, so that a cancellation does not have to wait for
+                the whole group. Winners recorded before then stay incomplete until
+                this call is repeated or ``recover`` finishes them.
+
+        Returns:
+            The plan or the reason for refusal of each delivery, in the given order.
+        """
+        outcomes: dict[SealedDelivery, RetainedCommitPlan | Exception] = {}
+        check_cancelled = check_cancelled or _never_cancelled
+        with self._lock:
+            with ExitStack() as captures:
+                checked: dict[SealedDelivery, _CheckedDelivery] = {}
+                for receipt in receipts:
+                    check_cancelled()
+                    try:
+                        found = self._check_delivery(receipt, captures)
+                    except Exception as error:
+                        outcomes[receipt] = error
+                        continue
+                    if isinstance(found, _CheckedDelivery):
+                        checked[receipt] = found
+                    else:
+                        outcomes[receipt] = found
+                changed = self._changed_producers(checked, check_cancelled)
+                outcomes.update(changed)
+                for receipt in changed:
+                    del checked[receipt]
+                check_cancelled()
+                outcomes.update(self._commit_checked(checked, check_cancelled))
+            if not preserve_staging:
+                for outcome in outcomes.values():
+                    if isinstance(outcome, RetainedCommitPlan):
+                        self._cleanup(outcome)
+        return tuple(outcomes[receipt] for receipt in receipts)
+
+    def _check_delivery(
+        self,
+        receipt: SealedDelivery,
+        captures: ExitStack,
+    ) -> _CheckedDelivery | RetainedCommitPlan:
+        """Check one delivery against its admission, or return its completed plan.
+
+        The producers of its inputs are only collected, for the group to check.
+        """
         assignment = receipt.delivery.attempt.assignment
         state = self.journal.state(assignment)
         if state is None or state.attempt != receipt.delivery.attempt:
@@ -276,54 +436,107 @@ class RetainedCommitter:
             control = control_for(plan, controls)
             if control is not None and control["state"] == "complete":
                 self._verify_complete(plan, controls)
-                if not preserve_staging:
-                    self._cleanup(plan)
                 return plan
-        with (
+        producers: list[tuple[AcceptedProducer, ProjectedOccurrence]] = []
+        admission = captures.enter_context(
             capture_admission(
                 reference,
                 delta_root=self.delta_root,
                 files_root=self.files_root,
                 fs=self.fs,
-                verify_producer=self._verify_producer,
-            ) as admission,
+                verify_producer=lambda *selected: producers.append(selected),
+            )
+        )
+        captured = captures.enter_context(
             capture_retained_delivery(
                 receipt,
                 admission.artifacts,
                 expected_recipe=admission.record.recipe,
                 fs=self.fs,
-            ) as captured,
-        ):
-            winner = self.journal.claim(receipt, captured)
-            self._checkpoint("claimed", receipt, None)
-            plan = prepare_retained_plan(
-                captured,
-                admission,
-                winner,
-                delta_root=self.delta_root,
-                files_root=self.files_root,
-                fs=self.fs,
             )
-            self._require_plan_owner(plan, receipt, reference)
-            self._checkpoint("plan", receipt, None)
-            for carrier in captured.manifest.carriers:
-                managed = ManagedCarrier(
-                    digest=carrier.digest, size_bytes=carrier.size_bytes
+        )
+        return _CheckedDelivery(admission, captured, producers)
+
+    def _changed_producers(
+        self,
+        checked: Mapping[SealedDelivery, _CheckedDelivery],
+        check_cancelled: Callable[[], None],
+    ) -> dict[SealedDelivery, Exception]:
+        """Return the reason for each delivery whose producers no longer match."""
+        changed: dict[SealedDelivery, Exception] = {}
+        with self._read_snapshot() as read:
+            for receipt, unit in checked.items():
+                check_cancelled()
+                try:
+                    for producer, boundary in unit.producers:
+                        self._verify_producer(producer, boundary, _read=read)
+                except Exception as error:
+                    changed[receipt] = error
+        return changed
+
+    def _commit_checked(
+        self,
+        checked: Mapping[SealedDelivery, _CheckedDelivery],
+        check_cancelled: Callable[[], None],
+    ) -> dict[SealedDelivery, RetainedCommitPlan | Exception]:
+        if not checked:
+            return {}
+        winners = self.journal.claim_many(
+            {receipt: unit.captured for receipt, unit in checked.items()}
+        )
+        outcomes: dict[SealedDelivery, RetainedCommitPlan | Exception] = {
+            receipt: winner
+            for receipt, winner in winners.items()
+            if isinstance(winner, Exception)
+        }
+        claimed = [receipt for receipt in checked if receipt not in outcomes]
+        for receipt in claimed:
+            self._checkpoint("claimed", receipt, None)
+        plans = []
+        with ExitStack() as evidence:
+            tables = []
+            for receipt in claimed:
+                check_cancelled()
+                plan = self._publish_plan(
+                    checked[receipt], cast(WinningDelivery, winners[receipt])
                 )
-                publish_immutable_file(
-                    self.fs,
-                    uri_join(self.files_root, managed.relative_path),
-                    captured.carriers[carrier.filename],
-                    source_fs=LocalFileSystem(),
+                captured = evidence.enter_context(
+                    capture_retained_plan(plan, delta_root=self.delta_root, fs=self.fs)
                 )
-                self._checkpoint("carrier", receipt, carrier.filename)
-            self._verify_carriers(plan)
-            with capture_retained_plan(
-                plan, delta_root=self.delta_root, fs=self.fs
-            ) as evidence:
-                self._apply(plan, evidence.tables)
-        if not preserve_staging:
-            self._cleanup(plan)
+                plans.append(plan)
+                tables.append(captured.tables)
+            if plans:
+                self._apply(plans, tables, check_cancelled)
+        outcomes.update(zip(claimed, plans, strict=True))
+        return outcomes
+
+    def _publish_plan(
+        self, unit: _CheckedDelivery, winner: WinningDelivery
+    ) -> RetainedCommitPlan:
+        """Publish one winner's plan and the external files that it names."""
+        receipt = unit.captured.receipt
+        plan = prepare_retained_plan(
+            unit.captured,
+            unit.admission,
+            winner,
+            delta_root=self.delta_root,
+            files_root=self.files_root,
+            fs=self.fs,
+        )
+        self._require_plan_owner(plan, receipt, unit.admission.reference)
+        self._checkpoint("plan", receipt, None)
+        for carrier in unit.captured.manifest.carriers:
+            managed = ManagedCarrier(
+                digest=carrier.digest, size_bytes=carrier.size_bytes
+            )
+            publish_immutable_file(
+                self.fs,
+                uri_join(self.files_root, managed.relative_path),
+                unit.captured.carriers[carrier.filename],
+                source_fs=LocalFileSystem(),
+            )
+            self._checkpoint("carrier", receipt, carrier.filename)
+        self._verify_carriers(plan)
         return plan
 
     def recover(
@@ -343,62 +556,54 @@ class RetainedCommitter:
 
     @contextmanager
     def _read_snapshot(
-        self, *, use_watermark: bool = True
+        self,
+        *,
+        use_watermark: bool = True,
+        check_cancelled: Callable[[], None] | None = None,
     ) -> Iterator[RetainedReadSnapshot]:
-        """Keep a fresh proof private to one finite read under the write lock."""
+        """Keep a fresh proof private to one finite read under the write lock.
+
+        Cancelling a step needs the lock. A read that can take long on behalf of a
+        step passes ``check_cancelled``, which raises to release it.
+        """
         with self._lock:
             proof = (
                 self._control_proof()
                 if use_watermark
                 else self._control_proof(use_watermark=False)
             )
-            yield RetainedReadSnapshot(self, proof)
+            yield RetainedReadSnapshot(self, proof, check_cancelled)
 
     def _verify_producer(
         self,
         producer: AcceptedProducer,
         boundary: ProjectedOccurrence,
         *,
-        _read: RetainedReadSnapshot | None = None,
+        _read: RetainedReadSnapshot,
     ) -> None:
-        if _read is None:
-            # Remote directory listings can outlive another process's commits.
-            with self._read_snapshot() as read:
-                self._verify_producer(producer, boundary, _read=read)
-            return
         _read.require_committer(self)
-        if isinstance(producer, AcceptedCuratorOccurrence):
-            from artisan.storage.core.curator_reader import CuratorReader
+        _require_producer_content(_read.producer_occurrence(producer), boundary)
 
-            reader = CuratorReader(self)
-            result = reader._read(producer, _read)
-            artifact = result.artifacts.get(producer.address)
-            if artifact is None or (artifact.artifact_id, artifact.artifact_type) != (
-                boundary.artifact_id,
-                boundary.artifact_type,
-            ):
-                msg = "Curator producer disagrees with admitted content"
-                raise StoreIntegrityError(msg)
-            return
-        plan = _read.plan_for_delivery(producer.delivery_id)
-        if plan.receipt.seal_digest != producer.seal_digest:
-            msg = "Selected producer has another complete seal"
-            raise StoreIntegrityError(msg)
-        projection = _read.projection(plan.receipt)
-        selected = next(
-            (
-                item
-                for item in projection.occurrences
-                if item.address == producer.address
-            ),
-            None,
-        )
-        if selected is None or (selected.artifact_id, selected.artifact_type) != (
-            boundary.artifact_id,
-            boundary.artifact_type,
-        ):
-            msg = "Selected producer is absent or disagrees with admitted content"
-            raise StoreIntegrityError(msg)
+    def producer_verifier(
+        self,
+        producers: Iterable[AcceptedProducer],
+        *,
+        check_cancelled: Callable[[], None] | None = None,
+    ) -> ProducerVerifier:
+        """Verify the named producers against one store state for one admission.
+
+        The returned check matches inputs to those exact occurrences without
+        holding the write lock, so slow input publication cannot delay cancellation.
+        """
+        with self._read_snapshot(check_cancelled=check_cancelled) as read:
+            verified = {
+                producer: read.producer_occurrence(producer) for producer in producers
+            }
+
+        def verify(producer: AcceptedProducer, boundary: ProjectedOccurrence) -> None:
+            _require_producer_content(verified.get(producer), boundary)
+
+        return verify
 
     def _require_plan_owner(
         self,
@@ -431,47 +636,76 @@ class RetainedCommitter:
             msg = "Retained plan differs from the durable winner or admission"
             raise StoreIntegrityError(msg)
 
-    def _apply(self, plan: RetainedCommitPlan, tables: Mapping[str, DiskTable]) -> None:
-        self.journal._verify_incremental((), (plan.receipt,))
-        controls = self._controls()
-        control = control_for(plan, controls)
-        if control is not None and control["state"] != "planned":
-            msg = "Retained plan is not eligible for incomplete application"
-            raise StoreIntegrityError(msg)
-        if control is None:
-            append_table_files(
-                self._snapshot(TablePath.LOGICAL_COMMITS.value),
-                [planned_control(plan)],
-                step_number=plan.step_number,
-                statistics_columns=["logical_commit_id"],
-            )
-            controls = self._controls()
-            if control_for(plan, controls) is None:
-                msg = "Retained plan control was not durable"
-                raise StoreIntegrityError(msg)
-            self._checkpoint("planned", plan.receipt, None)
-        for table in plan.tables:
-            apply_table_effect(
-                plan,
-                table,
-                tables[table.table_path],
-                controls,
-                read_snapshot=self._snapshot,
-            )
-            self._checkpoint("table", plan.receipt, table.table_path)
+    def _apply(
+        self,
+        plans: Sequence[RetainedCommitPlan],
+        tables: Sequence[Mapping[str, DiskTable]],
+        check_cancelled: Callable[[], None],
+    ) -> None:
+        """Write the effects of claimed plans, then complete all in one update."""
+        check_cancelled()
+        self.journal._verify_incremental((), tuple(plan.receipt for plan in plans))
+        controls = self._record_planned(plans)
         for table_path in retained_table_paths():
-            if plan.table(table_path) is None:
-                verify_snapshot_effect(
-                    plan, table_path, self._snapshot(table_path), controls
-                )
-        self._verify_carriers(plan)
-        complete_control(
-            plan,
+            effects = [
+                (plan, table, rows[table_path])
+                for plan, rows in zip(plans, tables, strict=True)
+                if (table := plan.table(table_path)) is not None
+            ]
+            if effects:
+                check_cancelled()
+                apply_group_effect(effects, controls, read_snapshot=self._snapshot)
+            for plan, _, _ in effects:
+                self._checkpoint("table", plan.receipt, table_path)
+        for table_path in retained_table_paths():
+            absent = [plan for plan in plans if plan.table(table_path) is None]
+            if absent:
+                snapshot = self._snapshot(table_path)
+                for plan in absent:
+                    verify_snapshot_effect(plan, table_path, snapshot, controls)
+        for plan in plans:
+            self._verify_carriers(plan)
+        check_cancelled()
+        complete_controls(
+            plans,
             uri_join(self.delta_root, TablePath.LOGICAL_COMMITS.value),
             storage_options=self.storage_options,
         )
-        self._verify_complete(plan, self._controls())
-        self._checkpoint("complete", plan.receipt, None)
+        controls = self._controls()
+        for plan in plans:
+            self._verify_complete(plan, controls)
+        for plan in plans:
+            self._checkpoint("complete", plan.receipt, None)
+
+    def _record_planned(self, plans: Sequence[RetainedCommitPlan]) -> pl.DataFrame:
+        """Record the plans that no earlier application recorded; return the controls."""
+        controls = self._controls()
+        unrecorded = []
+        for plan in plans:
+            control = control_for(plan, controls)
+            if control is None:
+                unrecorded.append(plan)
+            elif control["state"] != "planned":
+                msg = "Retained plan is not eligible for incomplete application"
+                raise StoreIntegrityError(msg)
+        if not unrecorded:
+            return controls
+        # deltalake 1.4 cannot update a file's rows one after another, as recovery
+        # does, so each row gets its own file.
+        append_table_files(
+            self._snapshot(TablePath.LOGICAL_COMMITS.value),
+            [planned_control(plan) for plan in unrecorded],
+            step_number=unrecorded[0].step_number,
+            statistics_columns=["logical_commit_id"],
+            target_bytes=1,
+        )
+        controls = self._controls()
+        if any(control_for(plan, controls) is None for plan in unrecorded):
+            msg = "Retained plan control was not durable"
+            raise StoreIntegrityError(msg)
+        for plan in unrecorded:
+            self._checkpoint("planned", plan.receipt, None)
+        return controls
 
     def _controls(self, *, use_watermark: bool = True) -> pl.DataFrame:
         proof = (

@@ -57,7 +57,7 @@ def publish_table_effect(
         table_plan_key=table.canonical_key(logical_id),
         files=(file,),
         row_origins=(
-            tuple(table.get_row(key)["origin_step_number"] for key in table.keys)
+            tuple(table.origin(key) for key in table.keys)
             if "origin_step_number" in table.schema
             else ()
         ),
@@ -112,8 +112,7 @@ def capture_table_effects(
                 or evidence.canonical_key(plan.logical_commit_id)
                 != table.table_plan_key
                 or any(
-                    evidence.get_row(key)["origin_step_number"]
-                    != plan.expected_origin(table.table_path, key)
+                    evidence.origin(key) != plan.expected_origin(table.table_path, key)
                     for key in table.row_keys
                     if "origin_step_number" in evidence.schema
                 )

@@ -140,7 +140,12 @@ def _derive(
     )["output"][0]
 
 
-def retained_case(scratch: Path, *, kind: str = "file") -> RetainedCase:
+def retained_case(
+    scratch: Path,
+    *,
+    kind: str = "file",
+    content: bytes = b"selected structure bytes\n",
+) -> RetainedCase:
     graph = OccurrenceGraph()
     if kind == "empty":
         return RetainedCase(
@@ -170,7 +175,7 @@ def retained_case(scratch: Path, *, kind: str = "file") -> RetainedCase:
             for name, record in zip(("first", "second"), records, strict=True)
         ]
     else:
-        outputs = _file_outputs(scratch)
+        outputs = _file_outputs(scratch, content)
     files = [
         _derive(graph, name, artifact, [source])
         for name, artifact in zip(("first", "second"), outputs, strict=True)
@@ -199,8 +204,7 @@ def retained_case(scratch: Path, *, kind: str = "file") -> RetainedCase:
     )
 
 
-def _file_outputs(scratch: Path) -> list[Artifact]:
-    content = b"selected structure bytes\n"
+def _file_outputs(scratch: Path, content: bytes) -> list[Artifact]:
     path = scratch / "structure.bin"
     path.write_bytes(content)
     return [

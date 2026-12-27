@@ -10,6 +10,7 @@ import pytest
 from fixtures.candidate_outputs import external_case, prepare_scientific
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
 from fixtures.retained_curators import admit_curator
+from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 
 from artisan.errors import StoreIntegrityError
@@ -29,7 +30,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
 )
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.retained_reader import RetainedReader
@@ -194,7 +195,9 @@ def test_scientific_reuse_counts_unique_current_exports_and_formats_duration(
             )
             current.publish_step_result(selected.step_run_id, duration_seconds=2.34)
         else:
-            hit = current.lookup(selected.step_run_id, CachePolicy.STEP_COMPLETED)
+            hit = lookup_step_hit(
+                current, selected.step_run_id, CachePolicy.STEP_COMPLETED
+            )
             assert hit is not None
             current.reuse(hit, duration_seconds=2.34)
     status = retained_run_status(committer, "synthetic-pipeline")
@@ -223,7 +226,7 @@ def test_curator_reuse_counts_current_steps_without_payload_hydration(
         committer, operation, {}, step_run_id="b" * 32, step_number=9, **STAMPS
     )
     hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     results.reuse(hit)
     committer.fs.rm(
         uri_join(committer.delta_root, ArtifactTypeDef.get_table_path("csv")),

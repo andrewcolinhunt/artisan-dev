@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal, cast
 from unittest.mock import Mock
@@ -15,6 +15,7 @@ from artisan.execution.assignment import Assignment
 from artisan.execution.local_assignment import PreparedLocalBindings
 from artisan.execution.local_packing import (
     LocalPackStartupError,
+    _LocalPack,
     launch_local_assignments,
 )
 from artisan.execution.local_profile import LocalWorkerProfile
@@ -208,3 +209,47 @@ def test_failed_unit_thread_start_retains_its_distinct_cleanup_authority(
     assert retained.worker_owner in error.worker_owners
     assert any(outcome.state == "unknown" for outcome in error.transport_outcomes)
     unit_owner.request_close.assert_called()
+
+
+@pytest.mark.parametrize(
+    ("replied", "started", "timer_of", "closes", "timed_out"),
+    [
+        ((), 1, 0, True, True),
+        ((0,), 1, 0, False, False),
+        ((0,), 2, 0, False, False),
+        ((0, 1), 2, 1, True, False),
+    ],
+    ids=["over-the-limit", "between-units", "next-unit-running", "all-replied"],
+)
+def test_time_out_closes_only_an_overdue_or_finished_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replied: tuple[int, ...],
+    started: int,
+    timer_of: int,
+    closes: bool,
+    timed_out: bool,
+) -> None:
+    owner = _owner(tmp_path)
+    monkeypatch.setattr(CommandSupervisor, "start", lambda: owner)
+    pack: _LocalPack[int] = _LocalPack(Mock(), (), tmp_path, {}, 600)
+    assert pack._finished.wait(5)
+    owner.request_close.reset_mock()
+    pack.handles = [Mock(), Mock()]
+    pack.ready = {handle: (tmp_path, Future()) for handle in pack.handles}
+    for index in replied:
+        pack.ready[pack.handles[index]][1].set_result(index)
+    for handle in pack.handles[:started]:
+        pack.start_unit(handle.gate)
+    first_timer = pack.unit_timer
+    try:
+        pack.time_out(pack.handles[timer_of])
+        assert owner.request_close.called == closes
+        assert pack.timed_out == timed_out
+        checks_again = pack.unit_timer is not first_timer
+        assert checks_again == (replied == (0,) and started == 1)
+        assert [
+            reply.result() for _path, reply in pack.ready.values() if reply.done()
+        ] == list(replied)
+    finally:
+        pack.stop_timer()

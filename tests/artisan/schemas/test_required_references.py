@@ -219,3 +219,16 @@ def test_policy_cannot_mutate_protected_source_identity(policy_type: type) -> No
     policy_type.required_references = staticmethod(mutate)
     with pytest.raises(ArtifactIntegrityError):
         policy_type.resolve_required_references(artifact, ReferenceContext({}))
+
+
+def test_reference_context_with_other_parents_keeps_the_verified_artifacts() -> None:
+    artifacts = {address(0): metric(1), address(1): metric(2)}
+    context = ReferenceContext(artifacts, direct_parents=(address(0),))
+    other = context.with_direct_parents((address(1),))
+    assert other.artifacts == context.artifacts
+    assert (context.direct_parents, other.direct_parents) == (
+        (address(0),),
+        (address(1),),
+    )
+    with pytest.raises(ValueError, match="Direct parents"):
+        context.with_direct_parents((address(2),))

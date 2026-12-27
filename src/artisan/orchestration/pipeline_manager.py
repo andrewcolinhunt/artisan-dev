@@ -471,6 +471,8 @@ class PipelineManager:
         ):
             msg = "Worker dispatch and controller must use the same store roots"
             raise ValueError(msg)
+        if committer.writer is not None:
+            committer.writer.rename(_writer_name(pipeline_run_id))
         self._committer = committer
         self._dispatch = dispatch
         self._tracker = RetainedStepTracker(committer, pipeline_run_id)
@@ -571,6 +573,12 @@ class PipelineManager:
     ) -> PipelineManager:
         """Create a run without preparing software or recovering unrelated work.
 
+        The run holds the store until ``close()``, ``finalize()`` or the end of a
+        ``with`` block. Another process that writes to it is refused with
+        ``StoreInUseError``; other pipelines in this process can use it too. A
+        pipeline that is never closed holds the store until it and its step
+        handles are garbage collected or the process ends.
+
         Set ``display=False`` to disable automatic run progress in the terminal
         and notebooks. Diagnostic logging follows the configured handlers.
 
@@ -607,8 +615,10 @@ class PipelineManager:
             dispatch.files_root,
             fs=config.storage.filesystem(),
             storage_options=config.storage.delta_storage_options(),
+            writer=_writer_name(run_id),
         )
-        return cls._open_run(committer, dispatch, config, runner, display=display)
+        with committer.close_on_failure():
+            return cls._open_run(committer, dispatch, config, runner, display=display)
 
     @classmethod
     def resume(
@@ -632,6 +642,9 @@ class PipelineManager:
         display: bool = True,
     ) -> PipelineManager:
         """Restore exact run defaults and optionally finish already selected results.
+
+        Resuming holds the store against other processes in the same way as
+        :meth:`create`.
 
         Caller-authorized application modules are registered before schema checks;
         recorded names never grant import authority. Every historical attempt is
@@ -665,37 +678,41 @@ class PipelineManager:
             dispatch.files_root,
             fs=config.storage.filesystem(),
             storage_options=config.storage.delta_storage_options(),
+            writer=_writer_name(pipeline_run_id)
+            if pipeline_run_id
+            else "a run that is being resumed",
         )
-        committer.create_type_tables()
-        with committer._read_snapshot() as read:
-            _, attempts = read_step_history(read)
-        current = select_current_steps(attempts, pipeline_run_id)
-        if not current:
-            msg = "No step attempts found for the selected pipeline run"
-            raise ValueError(msg)
-        run_id = current[0].pipeline_run_id
-        defaults = _recorded_defaults(
-            [state for state in attempts if state.pipeline_run_id == run_id],
-            config.application_modules,
-        )
-        runner = _restore_runner(defaults, default_step_runner)
-        config = config.model_copy(
-            update={
-                "name": name if name is not None else defaults.name,
-                "pipeline_run_id": run_id,
-                "default_step_runner": runner.name,
-            }
-        )
-        if recover_staging:
-            recover_pipeline_results(
-                committer,
-                pipeline_run_id=run_id,
-                staging_root=staging_root,
-                preserve_staging=preserve_staging,
+        with committer.close_on_failure():
+            committer.create_type_tables()
+            with committer._read_snapshot() as read:
+                _, attempts = read_step_history(read)
+            current = select_current_steps(attempts, pipeline_run_id)
+            if not current:
+                msg = "No step attempts found for the selected pipeline run"
+                raise ValueError(msg)
+            run_id = current[0].pipeline_run_id
+            defaults = _recorded_defaults(
+                [state for state in attempts if state.pipeline_run_id == run_id],
+                config.application_modules,
             )
-        return cls._open_run(
-            committer, dispatch, config, runner, defaults, display=display
-        )
+            runner = _restore_runner(defaults, default_step_runner)
+            config = config.model_copy(
+                update={
+                    "name": name if name is not None else defaults.name,
+                    "pipeline_run_id": run_id,
+                    "default_step_runner": runner.name,
+                }
+            )
+            if recover_staging:
+                recover_pipeline_results(
+                    committer,
+                    pipeline_run_id=run_id,
+                    staging_root=staging_root,
+                    preserve_staging=preserve_staging,
+                )
+            return cls._open_run(
+                committer, dispatch, config, runner, defaults, display=display
+            )
 
     @property
     def config(self) -> PipelineConfig:
@@ -880,6 +897,10 @@ class PipelineManager:
 
     def cancel_unit(self, attempt: AssignmentAttempt) -> CancellationAcknowledgement:
         """Cancel one dispatched creator unit by its exact admitted identity."""
+        if self._committer.closed:
+            return CancellationAcknowledgement(
+                CancellationStatus.REJECTED, "This pipeline is closed"
+            )
         with self._steps.lock:
             execution = self._steps.attempts.get(attempt.assignment.step_run_id)
         if not isinstance(execution, CreatorStep):
@@ -927,7 +948,11 @@ class PipelineManager:
         )
 
     def close(self) -> None:
-        """Wait for controllers and surface unresolved ownership without discarding it."""
+        """Wait for controllers, then let another process write to the store.
+
+        Unresolved ownership raises, and the pipeline then keeps the store until
+        a later close succeeds or this process ends.
+        """
         try:
             with self._log_context():
                 self._close_workers()
@@ -951,15 +976,22 @@ class PipelineManager:
         if self.ownership_state() != OwnershipState.CLOSED:
             msg = "Pipeline worker cleanup is unresolved; ownership remains retained"
             raise CommandOwnershipError(msg)
-        if self._signals is not None:
-            self._signals.release()
-        reconcile_pipeline_signals()
+        try:
+            if self._signals is not None:
+                self._signals.release()
+            reconcile_pipeline_signals()
+        finally:
+            if self.ownership_state() == OwnershipState.CLOSED:
+                self._committer.close()
         if self.ownership_state() != OwnershipState.CLOSED:
             msg = "Pipeline worker cleanup changed during signal dispatch"
             raise CommandOwnershipError(msg)
 
     def finalize(self) -> _PipelineSummary:
         """Close owned work and summarize only a fully terminal current run.
+
+        Closing releases the store as in :meth:`close`, including when the run
+        turns out to have unfinished attempts.
 
         Successful finalization is idempotent. Unfinished durable attempts and
         unresolved workers remain errors; finalization never recovers a selection
@@ -1008,6 +1040,11 @@ class PipelineManager:
                         success=summary["overall_success"],
                         elapsed=time.monotonic() - self._started,
                         prior=self._prior_steps,
+                        unrecorded_runners=(
+                            attempt.progress.unrecorded_runner
+                            for attempt in self._steps.attempts.values()
+                            if attempt.progress
+                        ),
                     )
                     logger.info("%s", footer, extra={"run_summary": True})
                     if self._output:
@@ -1049,6 +1086,10 @@ class PipelineManager:
             raise BaseExceptionGroup(
                 msg, errors if exc_value is None else [exc_value, *errors]
             )
+
+
+def _writer_name(pipeline_run_id: str) -> str:
+    return f"run {pipeline_run_id!r}"
 
 
 def _bare_local(runner: StepRunner) -> bool:

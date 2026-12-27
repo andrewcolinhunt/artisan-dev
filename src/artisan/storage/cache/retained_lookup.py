@@ -1,22 +1,25 @@
-"""Assignment and all-units cache lookup over the same accepted-result evidence."""
+"""Unit cache lookup over the same accepted-result evidence."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import SealedDelivery
-from artisan.storage.cache.retained_identity import retained_cache_key
+from artisan.schemas.execution.step_admission import StepAdmission
+from artisan.storage.cache.retained_identity import (
+    UnitKey,
+    cache_eligible,
+    retained_unit_key,
+)
 from artisan.storage.core.retained_reader import (
     ResultSelection,
     RetainedReader,
-    _validate_unit_order,
 )
 from artisan.storage.io.admission import capture_admission, read_admission_record
-from artisan.storage.io.retained_plan import RetainedCommitPlan
 from artisan.storage.io.retained_read import RetainedReadSnapshot
 
 
@@ -33,57 +36,96 @@ class RetainedCacheHit:
         return ResultSelection(self.admission.attempt.assignment, self.receipt)
 
 
-def lookup_assignment(
-    admission: AdmissionReference, *, reader: RetainedReader
-) -> RetainedCacheHit | None:
-    """Return a matching complete winner after verifying both frozen input snapshots."""
-    with reader.committer._read_snapshot() as snapshot:
-        key = _admitted_key(admission, reader, _read=snapshot)
-        if key is None:
-            return None
-        return _lookup(
-            admission, key, reader._completed_plans(snapshot), reader, snapshot
+@dataclass(frozen=True)
+class UnitLookup:
+    """Hits in unit order, and why other units were recomputed.
+
+    ``recomputed_inputs`` maps the position of each missed unit that an earlier
+    result matches in all but the origin of its inputs to the roles concerned.
+    """
+
+    hits: tuple[RetainedCacheHit, ...]
+    recomputed_inputs: Mapping[int, tuple[str, ...]]
+
+
+def admitted_cache_keys(
+    admission: StepAdmission,
+    *,
+    reader: RetainedReader,
+    check_cancelled: Callable[[], None],
+) -> tuple[UnitKey | None, ...]:
+    """Verify each unit's frozen inputs once and return the ordered cache keys.
+
+    A key only finds candidates. Recording reuse verifies the inputs and the
+    source again. Work that can never be reused has no key, and its inputs are
+    not read. ``check_cancelled`` may raise to stop between inputs.
+    """
+    if not any(
+        cache_eligible(admission.recipe, item.attempt) for item in admission.assignments
+    ):
+        return (None,) * len(admission.assignments)
+    with reader.committer._read_snapshot(check_cancelled=check_cancelled) as snapshot:
+        return tuple(
+            _admitted_key(item, reader, snapshot) for item in admission.assignments
         )
 
 
-def lookup_step(
-    admissions: Sequence[AdmissionReference], *, reader: RetainedReader
-) -> tuple[RetainedCacheHit, ...] | None:
-    """Return all current ordered units only when every unit has an eligible hit.
+def lookup_units(
+    admissions: Sequence[AdmissionReference],
+    keys: Sequence[UnitKey | None],
+    *,
+    reader: RetainedReader,
+    check_cancelled: Callable[[], None],
+) -> UnitLookup:
+    """Return a verified hit, in unit order, for every unit that has one.
 
     Sources may come from different historical steps, including successful units
-    of a partially successful step. This neither asserts historical step completion
-    nor copies historical counts or metadata. The controller must durably publish
-    the current finite unit selection before making it visible.
+    of a partially successful step. The controller must durably record each
+    selection before making it visible. ``check_cancelled`` may raise to stop
+    between candidates.
     """
-    if not admissions:
-        return None
-    _validate_unit_order(tuple(item.attempt.assignment for item in admissions))
-    with reader.committer._read_snapshot() as snapshot:
-        keys = [_admitted_key(item, reader, _read=snapshot) for item in admissions]
-        if any(key is None for key in keys):
-            return None
-        candidates = reader._completed_plans(snapshot)
-        hits = []
-        for admission, key in zip(admissions, keys, strict=True):
-            assert key is not None
-            hit = _lookup(admission, key, candidates, reader, snapshot)
-            if hit is None:
-                return None
-            hits.append(hit)
-        return tuple(hits)
+    wanted = {unit.key for unit in keys if unit is not None}
+    if not wanted:
+        return UnitLookup((), {})
+    contents = {unit.content_key for unit in keys if unit is not None}
+    same_content: dict[str, UnitKey] = {}
+    committer = reader.committer
+    sources: dict[str, SealedDelivery] = {}
+    with committer._read_snapshot(check_cancelled=check_cancelled) as snapshot:
+        for candidate in reader._completed_plans(snapshot):
+            if len(sources) == len(wanted):
+                break
+            snapshot.check_cancelled()
+            metadata = read_admission_record(
+                candidate.admission, delta_root=committer.delta_root, fs=committer.fs
+            )
+            earlier = retained_unit_key(
+                metadata.recipe, metadata.attempt, metadata.boundary
+            )
+            if earlier is None:
+                continue
+            if earlier.content_key in contents:
+                same_content.setdefault(earlier.content_key, earlier)
+            if earlier.key in wanted and earlier.key not in sources:
+                with reader._capture_inputs(candidate.receipt, snapshot):
+                    sources[earlier.key] = candidate.receipt
+    hits: list[RetainedCacheHit] = []
+    recomputed: dict[int, tuple[str, ...]] = {}
+    for position, (admission, unit) in enumerate(zip(admissions, keys, strict=True)):
+        if unit is None:
+            continue
+        if unit.key in sources:
+            hits.append(RetainedCacheHit(admission, unit.key, sources[unit.key]))
+        elif unit.content_key in same_content:
+            recomputed[position] = unit.recomputed_roles(same_content[unit.content_key])
+    return UnitLookup(tuple(hits), recomputed)
 
 
 def _admitted_key(
-    admission: AdmissionReference,
-    reader: RetainedReader,
-    *,
-    _read: RetainedReadSnapshot | None = None,
-) -> str | None:
-    admission = AdmissionReference.model_validate(admission)
+    admission: AdmissionReference, reader: RetainedReader, read: RetainedReadSnapshot
+) -> UnitKey | None:
+    read.check_cancelled()
     committer = reader.committer
-    if _read is not None:
-        _read.require_committer(committer)
     state = committer.journal.state(admission.attempt.assignment)
     if state is None or (state.attempt, state.admission_digest) != (
         admission.attempt,
@@ -98,30 +140,8 @@ def _admitted_key(
         delta_root=committer.delta_root,
         files_root=committer.files_root,
         fs=committer.fs,
-        verify_producer=partial(committer._verify_producer, _read=_read),
+        verify_producer=partial(committer._verify_producer, _read=read),
     ) as captured:
-        return retained_cache_key(
+        return retained_unit_key(
             captured.record.recipe, admission.attempt, captured.record.boundary
         )
-
-
-def _lookup(
-    admission: AdmissionReference,
-    key: str,
-    candidates: Sequence[RetainedCommitPlan],
-    reader: RetainedReader,
-    snapshot: RetainedReadSnapshot,
-) -> RetainedCacheHit | None:
-    committer = reader.committer
-    for candidate in candidates:
-        metadata = read_admission_record(
-            candidate.admission, delta_root=committer.delta_root, fs=committer.fs
-        )
-        if (
-            retained_cache_key(metadata.recipe, metadata.attempt, metadata.boundary)
-            != key
-        ):
-            continue
-        with reader._capture_inputs(candidate.receipt, snapshot):
-            return RetainedCacheHit(admission, key, candidate.receipt)
-    return None

@@ -70,7 +70,10 @@ from live schemas rather than treating this table as a signature catalogue.
 | Check configured application discovery | `capabilities` | Discovery counts/errors are separate from store availability. |
 | Find an operation | `list_operations`, then `describe_operation` | A contract does not prove tools, credentials or compute work. |
 | Find a run | `list_runs` | Retain the selected ID for subsequent reads. |
+| Find which settings produced a result | `query_history` | One row per accepted output of every run; see below. |
+| Set ancestors beside results | `project_lineage` | Command line and Python only; join its IDs to the history rows for settings. |
 | Inspect progress | `get_run_status` | `last_status` is the most recently updated step/attempt, not whole-run success. |
+| See why units ran again | `get_run_status`, then `explain_reuse` | `cache_reuse` counts units per reason; `explain_reuse` names changed settings and inputs. Command line and Python only; curator reasons are not stored. |
 | Diagnose a failure | `diagnose_run` | Suggested actions are hypotheses to verify against logs and provenance. |
 | Inspect accepted outputs | `query_artifacts`, `get_step_result` | `get_step_result` preserves each output `role` and lists `available_roles`; membership references are not quality verdicts. |
 | Discover metric schema & values | `inspect_metrics` | `view="schema"` discovers exact nested paths and unrounded min/max before `assess_outcomes`; `view="values"` reads exact unrounded JSON (`role` auto-selects if unique). |
@@ -92,6 +95,47 @@ Display readers such as
 exact thresholds or complete population coverage. Always provide the run ID to
 readers that otherwise include origin-wide results. Do not construct or resume
 `PipelineManager` to read an existing store.
+
+## Trace settings behind a result
+
+`query_history` (Python: `artisan.visualization.read_history`) reads every run
+in one store, so no table needs to be read directly. `params` holds the step's
+own parameters, `called_params` the fixed parameters of its composite or
+configured inner calls, and `other_settings` the rest of the recorded
+definition, such as versions, tools and grouping. All are JSON text recorded at
+the time. Compare all three, with `operation`, before calling two results'
+settings equal. They do not cover installed software: two runs that differ only
+in their environment look equal here. A nested `params` filter value must be
+complete, as recorded; criteria written without their defaults match nothing.
+`produced` is false when the step passed an input through, and `reused_from`
+names the run that first executed a reused result.
+
+To set the settings of every ancestor beside a result, join lineage IDs to the
+produced rows. Settings from any run in the store are found, and equal content
+made with different settings appears once per setting:
+
+```python
+import polars as pl
+
+from artisan.provenance import AncestorSpec, AnchorSpec, project_lineage
+from artisan.storage import ArtifactStore
+from artisan.visualization import read_history
+
+top = project_lineage(
+    ArtifactStore(delta_root),
+    anchor=AnchorSpec(pipeline_run_id=run_id, step_name="score"),
+    ancestors={"design": AncestorSpec(step_name="design")},
+)
+made = (
+    read_history(delta_root)
+    .filter(pl.col("produced"))
+    .select("artifact_id", "operation", "params", "called_params", "other_settings")
+    .unique()
+)
+settings = top.join(
+    made, left_on="design::artifact_id", right_on="artifact_id", how="left"
+)
+```
 
 ## Preserve evidence limits
 

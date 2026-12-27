@@ -453,8 +453,8 @@ See [Provenance System](../concepts/provenance-system.md).
 
 Hardware requirements for a step runner, including CPUs, memory, GPUs, and time
 limit. A scheduler runner translates them into an allocation. The local runner
-uses GPU requests to assign devices and constrain concurrency; it does not
-reserve CPU or memory.
+uses GPU requests to assign devices and constrain concurrency, and applies the
+time limit to each creator unit; it does not reserve CPU or memory.
 See [resource placement](../how-to-guides/configuring-execution.md#allocate-resources-at-the-right-layer).
 
 ---

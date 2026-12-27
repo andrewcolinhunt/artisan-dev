@@ -10,6 +10,7 @@ import pytest
 from fixtures.candidate_outputs import prepare_scientific
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
 from fixtures.retained_curators import admit_curator, stage_curator
+from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 from polars.testing import assert_frame_equal
 
@@ -25,7 +26,7 @@ from artisan.storage.cache.curator_dependencies import (
     observe_curator_reads,
     validate_curator_cache_proof,
 )
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_membership import ACCEPTED_STEP_VIEW
@@ -257,7 +258,7 @@ def test_frozen_membership_reads_scientific_reuse_exports(
         )
         current.publish_step_result(admitted.step_run_id)
     else:
-        hit = current.lookup(admitted.step_run_id, CachePolicy.STEP_COMPLETED)
+        hit = lookup_step_hit(current, admitted.step_run_id, CachePolicy.STEP_COMPLETED)
         assert hit is not None
         current.reuse(hit)
     view, _ = _view(committer, "c", "synthetic-pipeline")
@@ -332,7 +333,7 @@ def test_frozen_membership_reads_curator_reuse_without_hydration(
         **STAMPS,
     )
     hit = lookup_curator(reference, reader=CuratorReader(committer))
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     results.reuse(hit)
     view, _ = _view(committer, "c", "synthetic-pipeline")
     monkeypatch.setattr(

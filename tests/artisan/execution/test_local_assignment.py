@@ -523,6 +523,13 @@ def test_targets_with_their_own_code_can_share_one_prefix(
     assert verified == [bindings.worker, other]
 
 
+def test_time_limit_does_not_change_the_software_identity(
+    bindings: PreparedLocalBindings,
+) -> None:
+    limited = replace(bindings, time_limit_seconds=5)
+    assert limited.software_digest == bindings.software_digest
+
+
 @pytest.mark.parametrize("shares_worker", [False, True])
 def test_shared_commands_resolve_one_target_and_keep_distinct_bindings(
     tmp_path: Path,

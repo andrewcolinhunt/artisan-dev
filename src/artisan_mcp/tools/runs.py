@@ -6,11 +6,13 @@ from typing import Literal
 
 from fastmcp import Context, FastMCP
 from fastmcp.tools import ToolResult
+from pydantic import JsonValue
 
 from artisan.inspection.models import (
     DiagnosisResult,
+    HistoryRow,
+    ListedRun,
     PageResponse,
-    RunRow,
     RunTimingsResult,
     StatusResponse,
     output_schema,
@@ -29,7 +31,9 @@ from artisan_mcp._common import READ_ONLY
 def register(mcp: FastMCP) -> None:
     """Register individual read-only tools using the core request definitions."""
 
-    @mcp.tool(annotations=READ_ONLY, output_schema=output_schema(PageResponse[RunRow]))
+    @mcp.tool(
+        annotations=READ_ONLY, output_schema=output_schema(PageResponse[ListedRun])
+    )
     def artisan_list_runs(
         ctx: Context, limit: PageLimit = 20, cursor: str | None = None
     ) -> ToolResult:
@@ -41,6 +45,51 @@ def register(mcp: FastMCP) -> None:
         invalidates the cursor; restart rather than combining different views.
         """
         return inspection_tool("list_runs", {"limit": limit, "cursor": cursor}, ctx=ctx)
+
+    @mcp.tool(
+        annotations=READ_ONLY, output_schema=output_schema(PageResponse[HistoryRow])
+    )
+    def artisan_query_history(
+        ctx: Context,
+        pipeline_run_id: str | None = None,
+        run_name: str | None = None,
+        operation: str | None = None,
+        step_name: str | None = None,
+        artifact_type: str | None = None,
+        artifact_ids: list[str] | None = None,
+        params: dict[str, JsonValue] | None = None,
+        limit: PageLimit = 50,
+        cursor: str | None = None,
+    ) -> ToolResult:
+        """Find which run and settings produced each accepted output of the store.
+
+        One row per run, step, role and artifact, across every run. Filters
+        combine with AND; operation takes a class name or import path, and
+        params matches top-level parameters of the step itself, and a nested
+        value must be complete as recorded. params, called_params (fixed
+        parameters of composite and configured inner calls) and other_settings
+        (versions, tools, grouping and the rest of the recorded definition) are
+        JSON text; compare all three before calling two settings equal.
+        produced is false for an input passed through, so select
+        produced rows to find the settings that made an artifact; reused_from
+        names the run that first executed it. Unfinished and failed steps add
+        no rows.
+        """
+        return inspection_tool(
+            "query_history",
+            {
+                "pipeline_run_id": pipeline_run_id,
+                "run_name": run_name,
+                "operation": operation,
+                "step_name": step_name,
+                "artifact_type": artifact_type,
+                "artifact_ids": artifact_ids,
+                "params": params,
+                "limit": limit,
+                "cursor": cursor,
+            },
+            ctx=ctx,
+        )
 
     @mcp.tool(annotations=READ_ONLY, output_schema=output_schema(StatusResponse))
     def artisan_get_run_status(

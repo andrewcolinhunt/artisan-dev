@@ -21,7 +21,7 @@ from artisan.orchestration.engine.retained_execution_query import (
     ExecutionMembership,
     _execution_membership,
 )
-from artisan.orchestration.engine.retained_run_status import _started_at_by_attempt
+from artisan.orchestration.engine.retained_run_status import started_at_by_attempt
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.command_record import CommandRecording
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
@@ -139,7 +139,7 @@ def _failure_rows(
         _execution_membership(snapshot, states),
         original_origins=original_origins,
     )
-    started_at = _started_at_by_attempt(lifecycle)
+    started_at = started_at_by_attempt(lifecycle)
     for state in states:
         rows.extend(
             _failures_without_execution(

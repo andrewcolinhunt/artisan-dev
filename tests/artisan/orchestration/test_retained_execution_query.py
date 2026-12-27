@@ -10,7 +10,7 @@ import pytest
 from fixtures.candidate_outputs import external_case, prepare_scientific
 from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
 from fixtures.retained_curators import admit_curator
-from fixtures.retained_readers import Backend
+from fixtures.retained_readers import Backend, lookup_step_hit
 from fixtures.retained_results import retained_case
 from fsspec.implementations.local import LocalFileSystem
 
@@ -27,7 +27,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
 )
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_reader import CuratorReader
@@ -155,7 +155,7 @@ def test_whole_partial_reuse_keeps_original_failure_and_omits_infrastructure_slo
     current, admitted, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=3
     )
-    hit = current.lookup(admitted.step_run_id, CachePolicy.STEP_COMPLETED)
+    hit = lookup_step_hit(current, admitted.step_run_id, CachePolicy.STEP_COMPLETED)
     assert hit is not None
     current.reuse(hit)
     reused = _query(committer)
@@ -187,7 +187,7 @@ def test_curator_reuse_keeps_original_execution_even_without_exports(
         committer, operation, {}, step_run_id="b" * 32, step_number=9, **STAMPS
     )
     hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert hit is not None
+    assert isinstance(hit, CuratorCacheHit)
     results.reuse(hit)
     members = _query(committer)
     assert [member.state.step_number for member in members] == [8, 9]

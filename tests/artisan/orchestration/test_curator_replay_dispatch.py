@@ -47,6 +47,7 @@ from artisan.schemas import (
     OutputSpec,
     RunnerResources,
 )
+from artisan.schemas.execution.cache_reuse import MissReason
 from artisan.schemas.execution.replay import ReplaySnapshot
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_ownership import OwnershipState
@@ -329,9 +330,9 @@ def test_replay_freezes_explicit_inputs_but_uses_current_store_and_new_ownership
     assert "replacement-label-private" not in json.dumps(
         dict(selected.execution_record), default=str
     )
-    assert (
-        lookup_curator(selected.plan.admission, reader=CuratorReader(case.committer))
-        is None
+    assert isinstance(
+        lookup_curator(selected.plan.admission, reader=CuratorReader(case.committer)),
+        MissReason,
     )
 
 

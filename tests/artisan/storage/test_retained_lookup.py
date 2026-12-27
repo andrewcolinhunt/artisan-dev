@@ -6,14 +6,13 @@ from pathlib import Path
 
 import pytest
 from fixtures.retained_acceptance import open_committer
-from fixtures.retained_readers import Backend, admit_read_case
+from fixtures.retained_readers import Backend, admit_read_case, lookup_unit_hits
 from fixtures.retained_results import RetainedCase, _derive, retained_case
 
 from artisan.errors import StoreIntegrityError
 from artisan.execution.lineage.graph import OccurrenceGraph
 from artisan.schemas.artifact.csv import CSVArtifact
 from artisan.schemas.specs.output_spec import OutputSpec
-from artisan.storage.cache.retained_lookup import lookup_assignment, lookup_step
 from artisan.storage.core.retained_reader import RetainedReader
 
 
@@ -51,10 +50,9 @@ def test_both_retained_caches_preserve_current_order_without_claiming_reuse(
         )[0]
         for index, value in enumerate((2, 1))
     ]
-    hits = lookup_step(current, reader=reader)
-    assert hits is not None
+    hits = lookup_unit_hits(current, reader=reader)
     assert tuple(hit.receipt for hit in hits) == (second, first)
-    assert lookup_assignment(current[0], reader=reader) == hits[0]
+    assert lookup_unit_hits(current[:1], reader=reader) == hits[:1]
     outputs = reader.step_outputs([hit.selection for hit in hits])
     assert len(outputs) == 1
     assert len(outputs[0].occurrences) == 6
@@ -67,15 +65,13 @@ def test_both_retained_caches_preserve_current_order_without_claiming_reuse(
         committer.journal.state(item.attempt.assignment).winner is None
         for item in current
     )
-    with pytest.raises(ValueError, match="complete order"):
-        lookup_step(list(reversed(current)), reader=reader)
-    assert lookup_step([], reader=reader) is None
+    with pytest.raises(ValueError, match="complete ordered units"):
+        lookup_unit_hits(list(reversed(current)), reader=reader)
 
     missing = admit_read_case(committer, _case(3), step_run_id="c" * 32, unit_index=2)[
         0
     ]
-    assert lookup_step([*current, missing], reader=reader) is None
-    assert lookup_assignment(current[0], reader=reader) is not None
+    assert lookup_unit_hits([*current, missing], reader=reader) == hits
 
 
 @pytest.mark.parametrize(
@@ -105,8 +101,7 @@ def test_both_retained_caches_reject_changed_or_ineligible_current_work(
     )
     if change == "cancelled":
         committer.journal.cancel(current.attempt)
-    assert lookup_assignment(current, reader=reader) is None
-    assert lookup_step([current], reader=reader) is None
+    assert lookup_unit_hits([current], reader=reader) == ()
 
 
 @pytest.mark.parametrize("source_kind", ["unclaimed", "diagnostic", "noncacheable"])
@@ -133,8 +128,7 @@ def test_both_retained_caches_exclude_non_success_sources(
         with reader.capture_inputs(source) as captured:
             assert captured.reference.attempt.replay_of_execution_run_id == "e" * 32
     current, _ = admit_read_case(committer, case, step_run_id="b" * 32)
-    assert lookup_assignment(current, reader=reader) is None
-    assert lookup_step([current], reader=reader) is None
+    assert lookup_unit_hits([current], reader=reader) == ()
 
 
 def test_retained_cache_requires_current_journal_bound_snapshot(
@@ -145,7 +139,9 @@ def test_retained_cache_requires_current_journal_bound_snapshot(
     current, _ = admit_read_case(committer, _case(), step_run_id="a" * 32)
     changed = current.model_copy(update={"record_digest": "0" * 32})
     with pytest.raises(StoreIntegrityError, match="journal-bound"):
-        lookup_assignment(changed, reader=RetainedReader(committer))
+        lookup_unit_hits(
+            [changed], reader=RetainedReader(committer), recipe=_case().recipe
+        )
 
 
 def test_both_retained_caches_recheck_accepted_managed_carriers(
@@ -158,12 +154,10 @@ def test_both_retained_caches_recheck_accepted_managed_carriers(
     _, receipt = admit_read_case(committer, case, step_run_id="a" * 32)
     plan = committer.accept(receipt)
     current, _ = admit_read_case(committer, case, step_run_id="b" * 32)
-    assert lookup_assignment(current, reader=reader) is not None
+    assert lookup_unit_hits([current], reader=reader)
     with fs.open(
         f"{committer.files_root}/{plan.carriers[0].relative_path}", "wb"
     ) as stream:
         stream.write(b"changed")
     with pytest.raises(StoreIntegrityError, match="carrier"):
-        lookup_assignment(current, reader=reader)
-    with pytest.raises(StoreIntegrityError, match="carrier"):
-        lookup_step([current], reader=reader)
+        lookup_unit_hits([current], reader=reader)

@@ -30,7 +30,7 @@ from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepSt
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.specs.input_models import CuratorInput
 from artisan.storage.cache.curator_dependencies import CuratorReadRecorder
-from artisan.storage.cache.curator_lookup import lookup_curator
+from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_view import CuratorView
@@ -202,7 +202,7 @@ def test_preloaded_metrics_change_cache_identity_without_authored_queries(
             associations=(association.model_copy(update={"artifact_ids": ids}),),
         )
         hit = lookup_curator(current_ref, reader=CuratorReader(committer))
-        assert (hit is not None) == (ids == association.artifact_ids)
+        assert isinstance(hit, CuratorCacheHit) == (ids == association.artifact_ids)
 
 
 def test_associated_content_must_exist_in_admitted_view(

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 from fsspec import AbstractFileSystem
@@ -16,9 +18,13 @@ from artisan.schemas.execution.assignment import (
     SuccessfulDelivery,
 )
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.schemas.provenance.projection import BoundaryProjection
+from artisan.schemas.provenance.projection import (
+    AcceptedProducer,
+    BoundaryProjection,
+    ProjectedOccurrence,
+)
 from artisan.storage.core.store_format import initialize_retained_store
-from artisan.storage.io.admission import publish_admission
+from artisan.storage.io.admission import ProducerVerifier, publish_admission
 from artisan.storage.io.assignment_journal import AssignmentJournal
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_seal import stage_retained_result
@@ -51,6 +57,15 @@ def open_committer(
         committer.initialize()
         initialize_framework_tables(committer)
     return committer
+
+
+def verify_each_producer(committer: RetainedCommitter) -> ProducerVerifier:
+    """Check every producer against a store state read for that producer alone."""
+
+    def verify(producer: AcceptedProducer, boundary: ProjectedOccurrence) -> None:
+        committer.producer_verifier([producer])(producer, boundary)
+
+    return verify
 
 
 def boundary_projection(case: RetainedCase) -> BoundaryProjection:
@@ -103,7 +118,7 @@ def admit_prepared_case(
         delta_root=committer.delta_root,
         files_root=committer.files_root,
         fs=committer.fs,
-        verify_producer=committer._verify_producer,
+        verify_producer=verify_each_producer(committer),
     )
     committer.journal.admit(attempt, admission_digest=reference.record_digest)
     return stage_retained_result(
@@ -119,22 +134,55 @@ def admit_prepared_case(
     )
 
 
+def stop_controller(
+    committer: RetainedCommitter,
+    receipts: Sequence[SealedDelivery],
+    storage: StorageConfig,
+    boundary: str,
+    table_path: str | None = None,
+    *,
+    unit_index: int = 0,
+) -> None:
+    """Kill a separate controller as one unit of its group reaches a boundary."""
+    process = subprocess.run(
+        [sys.executable, "-m", "fixtures.retained_acceptance"],
+        input=json.dumps(
+            {
+                "root": committer.delta_root,
+                "storage": storage.model_dump(),
+                "receipts": [receipt.model_dump(mode="json") for receipt in receipts],
+                "boundary": boundary,
+                "table_path": table_path,
+                "unit_index": unit_index,
+            }
+        ),
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=45,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+    )
+    assert process.returncode == 41, process.stderr
+
+
 def main() -> None:
     request = json.load(sys.stdin)
     storage = StorageConfig.model_validate(request["storage"])
     committer = open_committer(request["root"], storage.filesystem(), storage)
-    receipt = SealedDelivery.model_validate(request["receipt"])
+    stop = (request["boundary"], request["table_path"], request["unit_index"])
 
     def checkpoint(
-        boundary: str, _receipt: SealedDelivery, table_path: str | None
+        boundary: str, receipt: SealedDelivery, table_path: str | None
     ) -> None:
-        if boundary == request["boundary"] and (
-            request.get("table_path") is None or request["table_path"] == table_path
-        ):
+        reached = table_path if boundary == "table" else None
+        unit_index = receipt.delivery.attempt.assignment.unit_index
+        if (boundary, reached, unit_index) == stop:
             os._exit(41)
 
     committer._checkpoint = checkpoint
-    committer.accept(receipt)
+    committer.accept_group(
+        [SealedDelivery.model_validate(receipt) for receipt in request["receipts"]]
+    )
     msg = "Requested controller crash boundary was not reached"
     raise RuntimeError(msg)
 

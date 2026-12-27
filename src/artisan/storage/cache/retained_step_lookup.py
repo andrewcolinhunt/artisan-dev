@@ -12,11 +12,11 @@ import polars as pl
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import CachePolicy
 from artisan.schemas.execution.admission import AdmissionReference
+from artisan.schemas.execution.cache_reuse import CACHE_REUSE_KEY
 from artisan.schemas.execution.step_admission import StepAdmission
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage.cache.retained_identity import retained_cache_key
-from artisan.storage.cache.retained_lookup import _admitted_key
 from artisan.storage.io.admission import capture_admission, read_admission_record
 from artisan.storage.io.logical_control import control_for
 from artisan.storage.io.step_result_plan import (
@@ -43,18 +43,21 @@ class WholeStepCacheHit:
 
 def lookup_completed_step(
     admission: StepAdmission,
+    keys: Sequence[str | None],
     cache_policy: CachePolicy,
     candidates: Sequence[StepResultPlan],
     *,
     reader: RetainedReader,
     verify_source: Callable[[StepResultPlan], None],
+    check_cancelled: Callable[[], None],
 ) -> WholeStepCacheHit | None:
     """Check newest-first complete candidates before independent unit reuse.
 
-    The controller supplies authoritative terminal order and the existing exact
-    completion verifier. No candidate acquires authority from metadata matching.
+    The controller supplies the admission's cache keys, authoritative terminal
+    order and the existing exact completion verifier. No candidate acquires
+    authority from metadata matching. ``check_cancelled`` may raise to
+    stop between inputs.
     """
-    keys = tuple(_admitted_key(item, reader) for item in admission.assignments)
     if not keys or None in keys:
         return None
     for candidate in candidates:
@@ -64,11 +67,16 @@ def lookup_completed_step(
             or not eligible_step_status(candidate.result.status, cache_policy)
         ):
             continue
-        if metadata_step_keys(candidate.decision_admissions, reader.committer) != keys:
+        if metadata_step_keys(candidate.decision_admissions, reader.committer) != tuple(
+            keys
+        ):
             continue
         verify_source(candidate)
         source = canonical_step_source(candidate, reader.committer)
-        verify_step_inputs(admission.assignments, source.decision_admissions, reader)
+        with reader.committer._read_snapshot(check_cancelled=check_cancelled) as read:
+            verify_step_inputs(
+                admission.assignments, source.decision_admissions, reader, _read=read
+            )
         return WholeStepCacheHit(admission, cache_policy, source)
     return None
 
@@ -152,7 +160,7 @@ def reused_step_result(
     metadata = {
         key: value
         for key, value in source.result.metadata.items()
-        if key not in {"timings", "assignment_admission_digest"}
+        if key not in {"timings", "assignment_admission_digest", CACHE_REUSE_KEY}
     }
     metadata["assignment_admission_digest"] = admission.digest
     return StepResult.model_validate(
@@ -192,16 +200,16 @@ def verify_step_inputs(
     source: Sequence[AdmissionReference],
     reader: RetainedReader,
     *,
-    _read: RetainedReadSnapshot | None = None,
+    _read: RetainedReadSnapshot,
 ) -> None:
     """Recheck every current and historical input, including source failed slots."""
     if len(current) != len(source):
         msg = "Whole-step reuse changed finite assignment membership"
         raise StoreIntegrityError(msg)
     committer = reader.committer
-    if _read is not None:
-        _read.require_committer(committer)
+    _read.require_committer(committer)
     for expected, previous in zip(current, source, strict=True):
+        _read.check_cancelled()
         keys = []
         for reference in (expected, previous):
             with capture_admission(

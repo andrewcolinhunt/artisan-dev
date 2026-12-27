@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
 
+from artisan.schemas.execution.cache_reuse import CACHE_REUSE_KEY, CacheReuse
 from artisan.schemas.execution.progress import ActiveUnitProgress
 from artisan.schemas.orchestration.step_lifecycle import (
     TERMINAL_STEP_STATUSES,
@@ -58,6 +59,10 @@ class RunStepStatus(BaseModel):
             provider dispatch receipts.
         active_progress: Bounded diagnostic heartbeats for active units (max 5).
         active_progress_omitted: Count of active-unit heartbeats omitted by cap.
+        cache_reuse: Units reused, and units run for each reason. Null while a
+            step runs, for curator steps, for a whole-step reuse (disposition
+            ``cache_hit`` says everything was reused) and when no lookup was
+            reached.
     """
 
     step_number: int
@@ -78,6 +83,7 @@ class RunStepStatus(BaseModel):
     dispatched_units: int | None = None
     active_progress: list[ActiveUnitProgress] = Field(default_factory=list)
     active_progress_omitted: int = 0
+    cache_reuse: CacheReuse | None = None
 
 
 class RunStatus(BaseModel):
@@ -119,6 +125,7 @@ def _step_status(
     active_progress_omitted: int = 0,
 ) -> RunStepStatus:
     """Format authoritative lifecycle, timing, and progress counts for inspection."""
+    reuse = state.metadata.get(CACHE_REUSE_KEY)
     produced = "-"
     if state.status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL} and counts:
         produced = ", ".join(
@@ -152,6 +159,7 @@ def _step_status(
         dispatched_units=dispatched_units,
         active_progress=list(active_progress) if active_progress else [],
         active_progress_omitted=active_progress_omitted,
+        cache_reuse=None if reuse is None else CacheReuse.model_validate(reuse),
     )
 
 

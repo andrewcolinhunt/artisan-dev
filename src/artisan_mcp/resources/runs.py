@@ -7,7 +7,7 @@ import asyncio
 from fastmcp import Context, FastMCP
 
 from artisan.inspection._evidence import encode_json
-from artisan.inspection.models import PageResponse, RunRow, StatusResponse
+from artisan.inspection.models import ListedRun, PageResponse, StatusResponse
 from artisan.inspection.runs import runs_payload, status_payload
 from artisan_mcp._boundary import evidence_payload, require_store_roots
 
@@ -26,7 +26,7 @@ def register(mcp: FastMCP) -> None:
         payload = await asyncio.to_thread(
             evidence_payload,
             _fetch,
-            PageResponse[RunRow],
+            PageResponse[ListedRun],
         )
         return encode_json(payload).decode("utf-8")
 
