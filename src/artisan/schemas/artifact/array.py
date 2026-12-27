@@ -747,24 +747,11 @@ def resolve_array_references(
         axis.subject_id for axis in artifact.axes if axis.subject_id is not None
     )
     for subject_id in subject_ids:
-        matches = [
-            (address, candidate)
-            for address, candidate in context.artifacts.items()
-            if candidate.artifact_id == subject_id
-        ]
-        direct = [item for item in matches if item[0] in context.direct_parents]
-        selected = direct or matches
-        if len(selected) != 1:
+        reference = context.referent(subject_id)
+        if reference is None:
             msg = "Array referent is missing or ambiguous"
             raise ValueError(msg)
-        address, candidate = selected[0]
-        references.append(
-            RequiredReference(
-                address=address,
-                artifact_id=subject_id,
-                artifact_type=candidate.artifact_type,
-            )
-        )
+        references.append(reference)
     return tuple(references)
 
 

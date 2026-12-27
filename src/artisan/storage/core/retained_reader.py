@@ -16,7 +16,7 @@ from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef, unregistered_type_error
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import AssignmentIdentity, SealedDelivery
-from artisan.schemas.provenance.occurrence import ArtifactOccurrence, OccurrenceAddress
+from artisan.schemas.provenance.occurrence import OccurrenceAddress, OccurrenceArtifacts
 from artisan.schemas.provenance.projection import (
     AcceptedCuratorOccurrence,
     AcceptedOccurrence,
@@ -30,6 +30,8 @@ from artisan.storage.io.admission import (
     capture_admission,
     read_admission_record,
 )
+from artisan.storage.io.bounded_artifacts import BoundedArtifacts
+from artisan.storage.io.bounded_io import value_size
 from artisan.storage.io.curator_admission import read_curator_admission
 from artisan.storage.io.curator_plan import CuratorCommitPlan
 from artisan.storage.io.retained_commit import RetainedCommitter
@@ -37,6 +39,7 @@ from artisan.storage.io.retained_plan import RetainedCommitPlan
 
 if TYPE_CHECKING:
     from artisan.storage.core.curator_reader import AcceptedCuratorResult, CuratorReader
+    from artisan.storage.io.delta_files import DeltaSnapshot
     from artisan.storage.io.retained_read import RetainedReadSnapshot
 
 
@@ -79,6 +82,34 @@ class RecordedArtifact(AcceptedArtifact):
         raise StoreIntegrityError(msg)
 
 
+class StoredArtifact(AcceptedArtifact):
+    """An accepted occurrence whose content is looked up when it is used."""
+
+    def __init__(
+        self,
+        reference: AcceptedProducer,
+        content: Mapping[OccurrenceAddress, Artifact],
+        address: OccurrenceAddress,
+    ) -> None:
+        object.__setattr__(self, "reference", reference)
+        object.__setattr__(self, "_content", content)
+        object.__setattr__(self, "_address", address)
+
+    @property
+    def artifact(self) -> Artifact:
+        """Return the content, reading it again if the result is too large to hold."""
+        content = cast(Mapping[OccurrenceAddress, Artifact], self.__dict__["_content"])
+        return content[self.__dict__["_address"]]
+
+    def __eq__(self, other: object) -> bool:
+        """Compare by source and content, whichever way the content is held."""
+        if not isinstance(other, AcceptedArtifact):
+            return NotImplemented
+        return self.reference == other.reference and self.artifact == other.artifact
+
+    __hash__ = AcceptedArtifact.__hash__
+
+
 class AcceptedContent(Mapping[OccurrenceAddress, Artifact]):
     """One result's artifacts, where an unregistered type fails only its own lookup."""
 
@@ -88,7 +119,7 @@ class AcceptedContent(Mapping[OccurrenceAddress, Artifact]):
         unregistered: Mapping[OccurrenceAddress, str],
     ) -> None:
         self.unregistered = MappingProxyType(dict(unregistered))
-        self._loaded = dict(loaded)
+        self._loaded = loaded
 
     def __getitem__(self, address: OccurrenceAddress) -> Artifact:
         if address in self.unregistered:
@@ -110,7 +141,7 @@ class AcceptedContent(Mapping[OccurrenceAddress, Artifact]):
         """Bind one occurrence to its source without reading an unregistered type."""
         if address in self.unregistered:
             return UnregisteredArtifact(reference, self.unregistered[address])
-        return AcceptedArtifact(reference, self._loaded[address])
+        return StoredArtifact(reference, self._loaded, address)
 
 
 @dataclass(frozen=True)
@@ -200,7 +231,6 @@ class RetainedReader:
         referenced = self._referenced_content(
             plan, projection, content.keys(), snapshot
         )
-        content |= referenced
         registered = ArtifactTypeDef.get_all()
         loaded = {}
         unregistered = {}
@@ -208,13 +238,21 @@ class RetainedReader:
             if item.artifact_type not in registered:
                 unregistered[item.address] = item.artifact_type
                 continue
-            artifact = content[item.artifact_id]
-            ArtifactOccurrence(item.address, artifact)
-            if artifact.artifact_type != item.artifact_type:
+            artifact_type = (
+                referenced[item.artifact_id].artifact_type
+                if item.artifact_id in referenced
+                else content.artifact_type(item.artifact_id)
+            )
+            if artifact_type != item.artifact_type:
                 msg = "Accepted occurrence disagrees with its registered content type"
                 raise StoreIntegrityError(msg)
-            loaded[item.address] = artifact
-        artifacts = AcceptedContent(loaded, unregistered)
+            loaded[item.address] = (item.artifact_id, item.artifact_type)
+
+        def read(address: OccurrenceAddress) -> Artifact:
+            artifact_id, _ = loaded[address]
+            return (referenced if artifact_id in referenced else content)[artifact_id]
+
+        artifacts = AcceptedContent(OccurrenceArtifacts(loaded, read), unregistered)
         accepted = {
             address: artifacts.accepted(_reference(receipt, address), address)
             for address in artifacts
@@ -436,7 +474,8 @@ class RetainedReader:
 
     def _content(
         self, plan: RetainedCommitPlan, proof: RetainedReadSnapshot
-    ) -> dict[str, Artifact]:
+    ) -> BoundedArtifacts:
+        """Verify every planned artifact, holding no more than one batch of content."""
         locations = plan.table(TablePath.ARTIFACT_LOCATIONS.value)
         uris: dict[str, str] = {}
         if locations is not None:
@@ -448,24 +487,43 @@ class RetainedReader:
         if locations is not None and len(uris) != locations.row_count:
             msg = "Accepted plan gives one artifact multiple carrier locations"
             raise StoreIntegrityError(msg)
-        content: dict[str, Artifact] = {}
-        for definition in ArtifactTypeDef.get_all().values():
-            table = plan.table(definition.table_path)
-            if table is None:
-                continue
-            snapshot = proof.snapshot(definition.table_path)
-            selected = scan_plan_keys(plan, table, snapshot, proof.controls)
-            for frame in snapshot.iter_frames(rows_by_file=selected.eligible):
-                for row in frame.drop("logical_commit_id").iter_rows(named=True):
-                    artifact = cast(type[Artifact], definition.model).from_row(row)
-                    assert artifact.artifact_id is not None
+        snapshots: dict[str, DeltaSnapshot] = {}
+
+        def rows(
+            kind: str, selected: dict[str, set[int]]
+        ) -> Iterator[tuple[Artifact, int, tuple[str, int]]]:
+            model = cast(type[Artifact], ArtifactTypeDef.get(kind).model)
+            for path, ordinals, frame in snapshots[kind].iter_located(
+                rows_by_file=selected
+            ):
+                content = frame.drop("logical_commit_id").iter_rows(named=True)
+                for ordinal, row in zip(ordinals, content, strict=True):
+                    artifact = model.from_row(row)
                     if artifact.EXTERNALLY_BACKED:
+                        assert artifact.artifact_id is not None
                         if artifact.artifact_id not in uris:
                             msg = "Accepted external artifact has no planned managed carrier"
                             raise StoreIntegrityError(msg)
                         artifact._bind_managed_location(uris[artifact.artifact_id])
                         artifact.verify_external_content(fs=self.committer.fs)
-                    content[artifact.artifact_id] = artifact
+                    yield artifact, value_size(row), (path, ordinal)
+
+        def read(kind: str, positions: Sequence[tuple[str, int]]) -> Iterator[Artifact]:
+            selected: dict[str, set[int]] = {}
+            for path, ordinal in positions:
+                selected.setdefault(path, set()).add(ordinal)
+            return (artifact for artifact, _, _ in rows(kind, selected))
+
+        content = BoundedArtifacts(read)
+        for definition in ArtifactTypeDef.get_all().values():
+            table = plan.table(definition.table_path)
+            if table is None:
+                continue
+            snapshot = proof.snapshot(definition.table_path)
+            snapshots[definition.key] = snapshot
+            selected = scan_plan_keys(plan, table, snapshot, proof.controls)
+            for item in rows(definition.key, selected.eligible):
+                content.add(*item)
         return content
 
 
