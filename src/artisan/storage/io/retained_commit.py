@@ -52,6 +52,7 @@ from artisan.storage.io.admission import (
 )
 from artisan.storage.io.assignment_journal import AssignmentJournal, WinningDelivery
 from artisan.storage.io.bounded_evidence import DiskTable
+from artisan.storage.io.commit_contract import LogicalEffect
 from artisan.storage.io.curator_control import (
     CandidatePlan,
     _CuratorProofMetadata,
@@ -289,6 +290,10 @@ class RetainedCommitter:
         self._verified_proof: _VerifiedControlState | None = None
         self._verified_steps: _VerifiedStepsState | None = None
         self._table_indices: dict[str, TableKeyIndex] = {}
+        self._sequences: dict[str, dict[str, int]] = {
+            TablePath.LOGICAL_COMMITS.value: {},
+            TablePath.STEPS.value: {},
+        }
 
     def close(self) -> None:
         """Let another process write to the store, once no write is in progress."""
@@ -673,16 +678,46 @@ class RetainedCommitter:
         for plan in plans:
             self._verify_carriers(plan)
         check_cancelled()
-        complete_controls(
-            plans,
-            uri_join(self.delta_root, TablePath.LOGICAL_COMMITS.value),
-            storage_options=self.storage_options,
-        )
+        self.complete_plans(plans)
         controls = self._controls()
         for plan in plans:
             self._verify_complete(plan, controls)
         for plan in plans:
             self._checkpoint("complete", plan.receipt, None)
+
+    def complete_plans(self, plans: Sequence[LogicalEffect]) -> None:
+        """Complete verified plans in one update; the caller holds the commit lock.
+
+        Each plan gets the next number in the store, so a commit is numbered when
+        its rows become visible and not when it was planned.
+        """
+        complete_controls(
+            plans,
+            uri_join(self.delta_root, TablePath.LOGICAL_COMMITS.value),
+            first_sequence=self.last_sequence() + 1,
+            storage_options=self.storage_options,
+        )
+
+    def last_sequence(self) -> int:
+        """Return the highest number that a completed commit or a step row has.
+
+        The caller holds the commit lock until it has used or stored the answer.
+        """
+        for table_path, known in self._sequences.items():
+            snapshot = self._snapshot(table_path)
+            active = {item.path for item in snapshot.files}
+            for path in known.keys() - active:
+                del known[path]
+            for path, _, frame in snapshot.iter_files(
+                active - known.keys(), columns=["store_sequence"]
+            ):
+                known[path] = max(
+                    known.get(path, 0), *frame["store_sequence"].drop_nulls(), 0
+                )
+        return max(
+            (number for known in self._sequences.values() for number in known.values()),
+            default=0,
+        )
 
     def _record_planned(self, plans: Sequence[RetainedCommitPlan]) -> pl.DataFrame:
         """Record the plans that no earlier application recorded; return the controls."""
@@ -1714,6 +1749,7 @@ def _valid_control_transition(old_row: dict[str, Any], new_row: dict[str, Any]) 
     if new_state == "complete":
         return (
             new_row.get("completed_at") is not None
+            and new_row.get("store_sequence") is not None
             and new_row.get("abandon_reason") is None
         )
     if new_state == "abandoned":

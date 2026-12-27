@@ -387,7 +387,8 @@ def test_history_checks_terminal_membership_across_all_physical_rows(
             )
         elif changed == "unowned":
             terminal = terminal.with_columns(
-                pl.lit(None, dtype=pl.String).alias("logical_commit_id")
+                pl.lit(None, dtype=pl.String).alias("logical_commit_id"),
+                pl.lit(99, dtype=pl.Int64).alias("store_sequence"),
             )
         append_table_files(
             snapshot, [terminal], step_number=0, statistics_columns=["step_run_id"]

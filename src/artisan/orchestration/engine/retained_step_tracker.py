@@ -536,10 +536,14 @@ class RetainedStepTracker:
         """Append one row, unless the table changed since it was read as ``steps``.
 
         A controller that decided on the row before another process abandoned its
-        step is refused here.
+        step is refused here. The caller holds the commit lock, so the row gets a
+        number that no other row or commit has.
         """
         frame = pl.DataFrame([row], schema=STEPS_SCHEMA).with_columns(
-            pl.lit(None).cast(pl.String).alias("logical_commit_id")
+            pl.lit(self.committer.last_sequence() + 1, pl.Int64).alias(
+                "store_sequence"
+            ),
+            pl.lit(None).cast(pl.String).alias("logical_commit_id"),
         )
         append_table_files(
             steps,

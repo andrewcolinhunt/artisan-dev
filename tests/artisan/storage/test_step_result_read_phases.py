@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 import polars as pl
@@ -10,7 +11,6 @@ from fixtures.retained_acceptance import open_committer
 from fixtures.retained_readers import Backend
 
 from artisan.errors import StoreIntegrityError
-from artisan.orchestration.engine import retained_step_results
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import AssignmentIdentity
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
@@ -144,14 +144,14 @@ def test_complete_control_requires_a_fresh_terminal_read(
     committer = _committer(raw_backend_fs)
     results, admission, receipts = _prepare(committer, tmp_path, count=1)
     committer.accept(receipts[0])
-    complete = retained_step_results.complete_control
+    complete = committer.complete_plans
+    storage_options = committer.storage_options
     steps_path = uri_join(committer.delta_root, TablePath.STEPS.value)
     saved = []
 
-    def change_after_complete(
-        plan: LogicalEffect, path: str, *, storage_options: dict[str, str]
-    ) -> None:
-        complete(plan, path, storage_options=storage_options)
+    def change_after_complete(plans: Sequence[LogicalEffect]) -> None:
+        (plan,) = plans
+        complete(plans)
         rows = pl.read_delta(steps_path, storage_options=storage_options)
         saved.append(rows)
         rows.with_columns(
@@ -162,7 +162,7 @@ def test_complete_control_requires_a_fresh_terminal_read(
         ).write_delta(steps_path, mode="overwrite", storage_options=storage_options)
 
     with monkeypatch.context() as scope:
-        scope.setattr(retained_step_results, "complete_control", change_after_complete)
+        scope.setattr(committer, "complete_plans", change_after_complete)
         with pytest.raises(StoreIntegrityError):
             results.publish_step_result(admission.step_run_id)
     assert len(saved) == 1

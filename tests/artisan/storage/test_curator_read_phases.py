@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -15,7 +16,6 @@ from fixtures.retained_readers import Backend
 from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
 from artisan.execution.recording.parquet_writer import StagingResult
 from artisan.operations.curator.merge import Merge
-from artisan.orchestration.engine import retained_curator
 from artisan.orchestration.engine.retained_curator import CuratorResults
 from artisan.schemas.artifact.appendable import AppendableArtifact
 from artisan.schemas.enums import TablePath
@@ -188,14 +188,14 @@ def test_completion_reopens_terminal_table_after_control_write(
 ) -> None:
     results, admission, staged, terminal = _prepare(raw_backend_fs, tmp_path)
     committer = results.committer
-    complete = retained_curator.complete_control
+    complete = committer.complete_plans
+    storage_options = committer.storage_options
     path = uri_join(committer.delta_root, TablePath.STEPS.value)
     saved = []
 
-    def change_after_complete(
-        plan: LogicalEffect, control_path: str, *, storage_options: dict[str, str]
-    ) -> None:
-        complete(plan, control_path, storage_options=storage_options)
+    def change_after_complete(plans: Sequence[LogicalEffect]) -> None:
+        (plan,) = plans
+        complete(plans)
         rows = pl.read_delta(path, storage_options=storage_options)
         saved.append(rows)
         rows.with_columns(
@@ -206,7 +206,7 @@ def test_completion_reopens_terminal_table_after_control_write(
         ).write_delta(path, mode="overwrite", storage_options=storage_options)
 
     with monkeypatch.context() as scope:
-        scope.setattr(retained_curator, "complete_control", change_after_complete)
+        scope.setattr(committer, "complete_plans", change_after_complete)
         with pytest.raises(StoreIntegrityError):
             _finish(results, admission, staged, terminal)
     saved[0].write_delta(

@@ -28,7 +28,7 @@ from artisan.storage.io.delta_files import (
     DeltaSnapshot,
     _arrow_schema,
 )
-from artisan.storage.io.logical_control import complete_control, planned_control
+from artisan.storage.io.logical_control import complete_controls, planned_control
 from artisan.storage.io.table_effect import apply_table_effect
 
 
@@ -174,11 +174,12 @@ def test_logical_completion_requires_every_immutable_owner_field(
         configuration=TABLE_CONFIGURATION,
     )
     with pytest.raises(StoreIntegrityError, match="not conditional"):
-        complete_control(replace(plan, **changes), path, storage_options=options)
+        complete_controls(
+            [replace(plan, **changes)], path, first_sequence=7, storage_options=options
+        )
     assert pl.read_delta(path, storage_options=options)["state"].to_list() == [
         "planned"
     ]
-    complete_control(plan, path, storage_options=options)
-    assert pl.read_delta(path, storage_options=options)["state"].to_list() == [
-        "complete"
-    ]
+    complete_controls([plan], path, first_sequence=7, storage_options=options)
+    (row,) = pl.read_delta(path, storage_options=options).iter_rows(named=True)
+    assert (row["state"], row["store_sequence"]) == ("complete", 7)

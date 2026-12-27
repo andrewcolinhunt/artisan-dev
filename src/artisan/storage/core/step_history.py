@@ -343,6 +343,11 @@ def _validate_physical_rows(rows: pl.DataFrame) -> None:
     if "state_sequence" not in rows.columns or rows["state_sequence"].null_count():
         msg = "Steps table contains lifecycle rows without state_sequence"
         raise PersistenceIntegrityError(msg)
+    if (
+        rows["logical_commit_id"].is_null() != rows["store_sequence"].is_not_null()
+    ).any():
+        msg = "A steps row must have either a commit or its own store sequence number"
+        raise PersistenceIntegrityError(msg)
     statuses = set(rows["status"].to_list())
     if "completed" in statuses:
         msg = "Steps table contains unsupported legacy status 'completed'"

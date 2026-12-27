@@ -52,7 +52,6 @@ from artisan.storage.io.admission import read_admission_record
 from artisan.storage.io.bounded_evidence import DiskTable
 from artisan.storage.io.delta_files import DeltaSnapshot, append_table_files
 from artisan.storage.io.logical_control import (
-    complete_control,
     control_for,
     planned_control,
 )
@@ -72,7 +71,6 @@ from artisan.storage.io.step_result_plan import (
 )
 from artisan.storage.io.table_effect import apply_table_effect
 from artisan.storage.io.terminal_plan import selected_terminal_plan
-from artisan.utils.path import uri_join
 
 
 def read_scientific_outputs(
@@ -603,11 +601,7 @@ class RetainedStepResults:
         with self.committer._read_snapshot() as read:
             state = read_step_attempt(read, step_run_id).state
             source = self._verify_sources(plan, read, state)
-        complete_control(
-            plan,
-            uri_join(self.committer.delta_root, TablePath.LOGICAL_COMMITS.value),
-            storage_options=self.committer.storage_options,
-        )
+        self.committer.complete_plans((plan,))
         with self.committer._read_snapshot() as read:
             state = read_step_attempt(read, step_run_id).state
             _verify_terminal(plan, read, state)

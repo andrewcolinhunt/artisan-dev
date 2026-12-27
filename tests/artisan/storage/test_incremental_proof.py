@@ -196,7 +196,11 @@ def test_logical_commits_watermark_rejects_terminal_row_update_and_recreation(
     # mismatch on update-rewritten Parquet files; predicate on completed_at instead.
     metrics = table.update(
         predicate="completed_at IS NOT NULL",
-        updates={"state": "'planned'", "completed_at": "CAST(NULL AS TIMESTAMP)"},
+        updates={
+            "state": "'planned'",
+            "completed_at": "CAST(NULL AS TIMESTAMP)",
+            "store_sequence": "NULL",
+        },
     )
     assert metrics["num_updated_rows"] == controls_before.height
     cold_calls = 0

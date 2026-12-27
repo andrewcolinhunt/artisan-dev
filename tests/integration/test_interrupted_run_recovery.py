@@ -13,6 +13,7 @@ from fixtures.interrupted_pipeline import (
     submit_source,
 )
 from fixtures.pipeline_store import pipeline_store
+from fixtures.store_sequence import assert_sequence_extends, read_store_sequence
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.inspection.artifact_detail import inspect_artifact_payload
@@ -119,14 +120,18 @@ def test_run_killed_during_commit_recovers_after_a_rerun(
 ) -> None:
     run_id, step_run_id = interrupt_pipeline(tmp_path, operation, module, location)
     delta_root, staging_root = str(tmp_path / "delta"), str(tmp_path / "staging")
+    interrupted = read_store_sequence(delta_root)
 
     with open_pipeline(tmp_path, "rerun") as pipeline:
         _run_with_merge(pipeline, operation, tmp_path)
         rerun_id = pipeline.config.pipeline_run_id
     if operation != "ingest":
         _read_generated_outputs(delta_root, rerun_id)
+    rerun = read_store_sequence(delta_root)
+    assert_sequence_extends(interrupted, rerun)
 
     assert not _corrupt_items(_repair(tmp_path))
+    assert_sequence_extends(rerun, read_store_sequence(delta_root))
     for table in ("artifacts/csvs", "artifacts/index"):
         ids = pl.read_delta(f"{delta_root}/{table}")["artifact_id"]
         assert ids.is_unique().all()

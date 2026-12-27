@@ -324,6 +324,11 @@ completion is part of the visibility proof: supported readers also require the
 selected admission, owner, and result membership to agree. A crash can leave
 physical table writes behind without making them accepted pipeline results.
 
+Completion also gives the commit the next number in one sequence for the whole store.
+A row in `steps` that no commit owns, such as "running", gets a number from the same
+sequence. So one number describes everything that the store showed at some moment:
+what completes later always has a higher number, even if its rows were written before.
+
 Units of a step that finish at about the same time go through this sequence
 together, so a step with many small units writes far fewer Delta versions and
 files. A group holds at most 16 units and 16 MiB of staged files and admitted input

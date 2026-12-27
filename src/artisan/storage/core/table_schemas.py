@@ -97,6 +97,7 @@ STEPS_SCHEMA: dict[str, DataType | DataTypeClass] = {
     "step_name": pl.String,
     "status": pl.String,
     "state_sequence": pl.UInt32,
+    "store_sequence": pl.Int64,
     "disposition": pl.String,
     "cancellation_status": pl.String,
     "operation_class": pl.String,
@@ -124,6 +125,7 @@ LOGICAL_COMMITS_SCHEMA: dict[str, DataType | DataTypeClass] = {
     "plan_digest": pl.String,
     "created_at": pl.Datetime("us", "UTC"),
     "completed_at": pl.Datetime("us", "UTC"),
+    "store_sequence": pl.Int64,
     "abandon_reason": pl.String,
 }
 

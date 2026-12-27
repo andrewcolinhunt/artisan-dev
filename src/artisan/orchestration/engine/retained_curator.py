@@ -72,7 +72,6 @@ from artisan.storage.io.curator_reuse_plan import CuratorReusePlan
 from artisan.storage.io.curator_terminal import prepare_curator_terminal
 from artisan.storage.io.delta_files import append_table_files
 from artisan.storage.io.logical_control import (
-    complete_control,
     control_for,
     planned_control,
 )
@@ -623,11 +622,7 @@ class CuratorResults:
             self._checkpoint(f"table:{table.table_path}")
         for path in curator_table_paths():
             verify_snapshot_effect(plan, path, self.committer._snapshot(path), controls)
-        complete_control(
-            plan,
-            uri_join(self.committer.delta_root, TablePath.LOGICAL_COMMITS.value),
-            storage_options=self.committer.storage_options,
-        )
+        self.committer.complete_plans((plan,))
         with self.committer._read_snapshot() as read:
             completed = self._completed_result(plan, read)
         self._checkpoint("complete")

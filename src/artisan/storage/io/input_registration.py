@@ -43,7 +43,6 @@ from artisan.storage.io.input_registration_sources import (
     resolve_raw_inputs,
 )
 from artisan.storage.io.logical_control import (
-    complete_control,
     control_for,
     planned_control,
 )
@@ -184,11 +183,7 @@ def recover_input_registration(
                 notify(f"table:{table.table_path}")
             _verify_effects(committer, plan, controls)
             _verify_content(committer, plan, tables)
-            complete_control(
-                plan,
-                uri_join(committer.delta_root, TablePath.LOGICAL_COMMITS.value),
-                storage_options=committer.storage_options,
-            )
+            committer.complete_plans((plan,))
             _verify_effects(committer, plan, committer._controls())
             notify("complete")
             return plan
