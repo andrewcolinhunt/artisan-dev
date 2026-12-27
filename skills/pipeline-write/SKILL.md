@@ -185,6 +185,12 @@ matching instance again if the original run used a configured default runner,
 including a configured local runner. Set cache and failure policy for new
 submissions when resuming.
 
+Use one process per store. An open pipeline holds its store until it is closed, so
+use a `with` block or call `finalize()`. A second writing process fails with
+`StoreInUseError`; do not delete `_artisan/writer.lock` to get past it. To run
+scripts side by side, give each its own store, or put their pipelines in one
+process.
+
 Pass trusted installed initializer modules through `application_modules` for
 application types. They are needed in fresh workers and relevant inspection,
 repair, and replay entry points, not only in the driver's imports.
