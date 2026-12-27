@@ -110,9 +110,9 @@ def _exit_after_table(module_name: str, table_path: str) -> None:
     module.apply_table_effect = apply_then_exit
 
 
-def _exit_at_boundary(boundary: str) -> None:
-    def checkpoint(reached: str, _receipt: Any, _table_path: str | None) -> None:
-        if reached == boundary:
+def _exit_at_boundary(location: str) -> None:
+    def checkpoint(reached: str, _receipt: Any, table_path: str | None) -> None:
+        if location in (reached, table_path):
             os._exit(INTERRUPTED)
 
     RetainedCommitter._checkpoint = staticmethod(checkpoint)

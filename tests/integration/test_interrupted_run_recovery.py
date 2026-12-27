@@ -31,7 +31,6 @@ from artisan.visualization import (
 
 pytestmark = pytest.mark.integration
 
-_CREATOR = "artisan.storage.io.retained_commit"
 _CURATOR = "artisan.orchestration.engine.retained_curator"
 _REGISTRATION = "artisan.storage.io.input_registration"
 
@@ -75,9 +74,9 @@ def _read_generated_outputs(delta_root: str, run_id: str) -> None:
     ("operation", "module", "location"),
     [
         ("generate", None, "planned"),
-        ("generate", _CREATOR, "artifacts/csvs"),
-        ("generate", _CREATOR, "artifacts/index"),
-        ("generate", _CREATOR, "provenance/retained_relations"),
+        ("generate", None, "artifacts/csvs"),
+        ("generate", None, "artifacts/index"),
+        ("generate", None, "provenance/retained_relations"),
         ("generate", None, "complete"),
         ("ingest", _CURATOR, "artifacts/csvs"),
         ("ingest", _CURATOR, "artifacts/index"),
