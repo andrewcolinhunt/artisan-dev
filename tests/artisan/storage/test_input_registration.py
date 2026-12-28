@@ -22,6 +22,7 @@ from artisan.execution.lineage.graph import OccurrenceGraph
 from artisan.operations.curator.ingest_csv import IngestCSV
 from artisan.operations.curator.merge import Merge
 from artisan.schemas.artifact.file_ref import FileRefArtifact
+from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
 from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.core.artifact_store import ArtifactStore
@@ -554,41 +555,32 @@ def test_failed_source_copy_does_not_publish_partial_registration(
     assert len(_register(committer, backend_fs, [str(one), str(two)]).inputs) == 2
 
 
-def test_registration_cannot_own_scientific_edges_in_current_or_frozen_views(
+def test_registration_cannot_own_other_rows_in_current_or_frozen_views(
     backend_fs: Backend, tmp_path: Path
 ) -> None:
     committer = _open(backend_fs)
     plan = _register(committer, backend_fs, [str(_source(tmp_path))])
     initialize_framework_tables(committer)
-    path = uri_join(committer.delta_root, TablePath.ARTIFACT_EDGES.value)
-    schema = get_physical_schema_for_path(TablePath.ARTIFACT_EDGES)
-    row = {
-        "execution_run_id": "f" * 32,
-        "source_artifact_id": plan.inputs[0].artifact_id,
-        "target_artifact_id": "e" * 32,
-        "source_artifact_type": "file_ref",
-        "target_artifact_type": "file_ref",
-        "source_role": "file",
-        "target_role": "derived",
-        "group_id": None,
-        "step_boundary": True,
-        "logical_commit_id": plan.logical_commit_id,
-    }
+    table = ArtifactTypeDef.get_table_path("metric")
+    committer.create_table(table)
+    path = uri_join(committer.delta_root, table)
+    schema = get_physical_schema_for_path(table)
+    row = {"artifact_id": "e" * 32, "logical_commit_id": plan.logical_commit_id}
     pl.DataFrame([row], schema=schema).write_delta(
         path, mode="append", storage_options=committer.storage_options
     )
     frozen = _view(committer)
     with pytest.raises(StoreIntegrityError, match="undeclared"):
-        frozen.artifact_edges(direct=True).collect()
+        frozen.scan(table).collect()
     with pytest.raises(StoreIntegrityError, match="unplanned"):
         recover_input_registration(committer, OWNER)
     pl.DataFrame(schema=schema).write_delta(
         path, mode="overwrite", storage_options=committer.storage_options
     )
     assert recover_input_registration(committer, OWNER) == plan
-    assert _view(committer).artifact_edges(direct=True).collect().is_empty()
+    assert _view(committer).scan(table).collect().is_empty()
     with pytest.raises(StoreIntegrityError, match="undeclared"):
-        frozen.artifact_edges(direct=True).collect()
+        frozen.scan(table).collect()
 
 
 def test_cancellation_interrupts_source_capture_between_bounded_reads(

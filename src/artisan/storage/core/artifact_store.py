@@ -21,7 +21,7 @@ from artisan.storage.core.provenance_store import ProvenanceStore
 from artisan.storage.core.store_read_scope import (
     active_query_view,
     bind_store_reads,
-    scan_query_view,
+    require_query_view,
     with_read_scope,
 )
 from artisan.storage.core.unit_filesystem import UnitFileSystem
@@ -85,13 +85,12 @@ class ArtifactStore:
     def _view(self) -> QueryView | None:
         return active_query_view(self._fixed_view, self._read_scope)
 
-    def _scan(
-        self,
-        table: str | TablePath,
-        *,
-        direct: bool = False,
-    ) -> pl.LazyFrame:
-        return scan_query_view(self._view, table, direct=direct)
+    def _scan(self, table: str | TablePath) -> pl.LazyFrame:
+        return require_query_view(self._fixed_view, self._read_scope).scan(table)
+
+    def _artifact_edges(self, *, direct: bool) -> pl.LazyFrame:
+        view = require_query_view(self._fixed_view, self._read_scope)
+        return view.artifact_edges(direct=direct)
 
     def _note_wider_read(self) -> None:
         if isinstance(self._fixed_view, CuratorView):
@@ -415,7 +414,7 @@ class ArtifactStore:
         if not pairs:
             return {}
         edges = (
-            self._scan(TablePath.ARTIFACT_EDGES, direct=True)
+            self._artifact_edges(direct=True)
             .filter(
                 pl.col("source_artifact_id").is_in(sorted(requests)),
                 pl.col("target_artifact_type").is_in(

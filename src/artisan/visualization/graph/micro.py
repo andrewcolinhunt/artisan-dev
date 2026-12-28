@@ -193,7 +193,7 @@ def _read_graph_data(
         artifact_index = registered_rows(
             snapshot, TablePath.ARTIFACT_INDEX.value, selected_ids
         )
-        exec_edges = view.scan(TablePath.EXECUTION_EDGES).collect()
+        exec_edges = view.execution_edges().collect()
         artifact_edges = view.artifact_edges(direct=False).collect()
         actual_ids = set(participation["actual_execution_run_id"])
         exec_edges = (

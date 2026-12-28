@@ -53,6 +53,7 @@ from artisan.utils.path import uri_join
 
 if TYPE_CHECKING:
     from artisan.schemas.orchestration.step_state import StepState
+    from artisan.schemas.provenance.projection import BoundaryProjection
     from artisan.storage.core.artifact_store import ArtifactStore
     from artisan.storage.core.provenance_store import ProvenanceStore
 
@@ -381,20 +382,6 @@ class CuratorView:
             return accepted_step_frame(self).lazy()
         if table_path == TablePath.LOGICAL_COMMITS.value:
             return self.controls.lazy()
-        if table_path == TablePath.ARTIFACT_EDGES.value:
-            return self.artifact_edges(direct=False)
-        if table_path == TablePath.EXECUTION_EDGES.value:
-            return pl.concat(
-                [
-                    self._visible(table_path),
-                    execution_edges(
-                        {
-                            key: projection
-                            for key, (_, projection) in self.projections().items()
-                        }
-                    ).lazy(),
-                ]
-            ).unique()
         return self._visible(table_path)
 
     def projections(self) -> RetainedProjections:
@@ -406,18 +393,15 @@ class CuratorView:
     def artifact_edges(self, *, direct: bool) -> pl.LazyFrame:
         """Keep original direct links distinct from collapsed ancestry shortcuts."""
         self.note_wider_read()
-        return pl.concat(
-            [
-                self._visible(TablePath.ARTIFACT_EDGES.value),
-                artifact_edges(
-                    {
-                        key: projection
-                        for key, (_, projection) in self.projections().items()
-                    },
-                    direct=direct,
-                ).lazy(),
-            ]
-        ).unique()
+        return artifact_edges(self._boundaries(), direct=direct).lazy()
+
+    def execution_edges(self) -> pl.LazyFrame:
+        """Read what each accepted execution consumed and produced."""
+        self.note_wider_read()
+        return execution_edges(self._boundaries()).lazy()
+
+    def _boundaries(self) -> dict[str, BoundaryProjection]:
+        return {key: projection for key, (_, projection) in self.projections().items()}
 
     def _visible(self, table_path: str) -> pl.LazyFrame:
         physical = self.physical(table_path)
@@ -436,7 +420,7 @@ class CuratorView:
                 .collect()
                 .item()
             ):
-                msg = "Raw registration owns an undeclared curator table effect"
+                msg = "An input registration owns undeclared rows in another table"
                 raise StoreIntegrityError(msg)
         visible = self.committed(table_path)
         return (

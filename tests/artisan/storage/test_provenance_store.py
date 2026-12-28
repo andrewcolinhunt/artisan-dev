@@ -7,7 +7,6 @@ import pytest
 from fixtures.retained_inspection import commit_inspection_attempt
 
 from artisan.schemas import CSVArtifact, MetricArtifact
-from artisan.schemas.enums import TablePath
 from artisan.storage.core.curator_membership import ACCEPTED_MEMBERSHIP_SCHEMA
 from artisan.storage.core.provenance_store import ProvenanceStore
 from artisan.storage.io.retained_commit import RetainedCommitter
@@ -412,17 +411,16 @@ def test_trace_ancestors_and_descendants_df_semantics_and_single_scan(
     with pytest.raises(ValueError, match="non-negative"):
         store.trace_ancestors_df([design.artifact_id], max_depth=-1)
 
-    # Single scan of ARTIFACT_EDGES across many seed IDs
+    # The edges are read once for many seed IDs
     edge_scans = 0
-    original_scan = ProvenanceStore._scan
+    original_scan = ProvenanceStore._artifact_edges
 
-    def counting_scan(self, table, *, direct=False):
+    def counting_scan(self, *, direct):
         nonlocal edge_scans
-        if table == TablePath.ARTIFACT_EDGES:
-            edge_scans += 1
-        return original_scan(self, table, direct=direct)
+        edge_scans += 1
+        return original_scan(self, direct=direct)
 
-    monkeypatch.setattr(ProvenanceStore, "_scan", counting_scan)
+    monkeypatch.setattr(ProvenanceStore, "_artifact_edges", counting_scan)
     store.trace_ancestors_df(
         [
             join_metric.artifact_id,

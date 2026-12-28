@@ -26,7 +26,6 @@ from pydantic import BaseModel
 from artisan.schemas.artifact.array import ArrayArtifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.artifact.types import ArtifactTypes
-from artisan.schemas.enums import TablePath
 from artisan.utils.dicts import flatten_dict
 from artisan.utils.log_paths import worker_log_path
 
@@ -503,7 +502,7 @@ def _failure_upstream_edges(
     if not execution_ids:
         return [], DiagnosisUpstreamScope()
     output_ids = (
-        view.scan(TablePath.EXECUTION_EDGES)
+        view.execution_edges()
         .filter(
             pl.col("execution_run_id").is_in(execution_ids)
             & (pl.col("direction") == "output")

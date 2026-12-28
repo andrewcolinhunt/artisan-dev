@@ -17,7 +17,7 @@ from artisan.storage.core.curator_view import CuratorView, about_artifacts
 from artisan.storage.core.store_read_scope import (
     active_query_view,
     bind_store_reads,
-    scan_query_view,
+    require_query_view,
     with_read_scope,
 )
 
@@ -76,8 +76,12 @@ class ProvenanceStore:
     def _view(self) -> QueryView | None:
         return active_query_view(self._fixed_view, self._read_scope)
 
-    def _scan(self, table: str | TablePath, *, direct: bool = False) -> pl.LazyFrame:
-        return scan_query_view(self._view, table, direct=direct)
+    def _scan(self, table: str | TablePath) -> pl.LazyFrame:
+        return require_query_view(self._fixed_view, self._read_scope).scan(table)
+
+    def _artifact_edges(self, *, direct: bool) -> pl.LazyFrame:
+        view = require_query_view(self._fixed_view, self._read_scope)
+        return view.artifact_edges(direct=direct)
 
     def _build_adjacency(
         self, key_index: int, value_index: int
@@ -92,7 +96,7 @@ class ProvenanceStore:
             Adjacency mapping. Empty dict when no visible edges exist.
         """
         result = (
-            self._scan(TablePath.ARTIFACT_EDGES)
+            self._artifact_edges(direct=False)
             .select(["source_artifact_id", "target_artifact_id"])
             .unique()
             .collect()
@@ -218,7 +222,7 @@ class ProvenanceStore:
             columns.extend(["source_role", "target_role", "group_id"])
         if not target_artifact_ids or (execution_ids is not None and not execution_ids):
             return pl.DataFrame(schema=dict.fromkeys(columns, pl.String))
-        edges = self._scan(TablePath.ARTIFACT_EDGES, direct=True).filter(
+        edges = self._artifact_edges(direct=True).filter(
             pl.col("target_artifact_id").is_in(target_artifact_ids)
         )
         if execution_ids is not None:
@@ -239,7 +243,7 @@ class ProvenanceStore:
             Source artifact IDs. Empty if no direct ancestors exist.
         """
         result = (
-            self._scan(TablePath.ARTIFACT_EDGES, direct=True)
+            self._artifact_edges(direct=True)
             .filter(pl.col("target_artifact_id") == artifact_id)
             .select("source_artifact_id")
             .unique()
@@ -275,7 +279,7 @@ class ProvenanceStore:
         if not source_artifact_ids:
             return {}
 
-        query = self._scan(TablePath.ARTIFACT_EDGES, direct=True).filter(
+        query = self._artifact_edges(direct=True).filter(
             pl.col("source_artifact_id").is_in(list(source_artifact_ids))
         )
 
@@ -538,7 +542,7 @@ class ProvenanceStore:
         output_cols = [*base_cols, *extra_cols]
         empty = pl.DataFrame(schema=dict.fromkeys(output_cols, pl.String))
 
-        edges = self._scan(TablePath.ARTIFACT_EDGES)
+        edges = self._artifact_edges(direct=False)
         if execution_ids is not None:
             edges = edges.filter(pl.col("execution_run_id").is_in(execution_ids))
         edges = edges.select(output_cols).unique()
@@ -600,7 +604,7 @@ class ProvenanceStore:
         if type_col is not None:
             select_cols.append(type_col)
 
-        edges = self._scan(TablePath.ARTIFACT_EDGES).select(select_cols).collect()
+        edges = self._artifact_edges(direct=False).select(select_cols).collect()
         if edges.is_empty():
             return []
 
@@ -736,7 +740,7 @@ class ProvenanceStore:
             execution_ids is None or bool(execution_ids)
         )
         if should_walk:
-            edges_query = self._scan(TablePath.ARTIFACT_EDGES)
+            edges_query = self._artifact_edges(direct=False)
             if execution_ids is not None:
                 edges_query = edges_query.filter(
                     pl.col("execution_run_id").is_in(list(execution_ids))

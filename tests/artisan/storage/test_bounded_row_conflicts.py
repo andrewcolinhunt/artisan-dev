@@ -15,9 +15,9 @@ import pytest
 
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import TablePath
+from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.core.table_schemas import (
     ARTIFACT_INDEX_SCHEMA,
-    EXECUTION_EDGES_SCHEMA,
     get_physical_schema_for_path,
 )
 from artisan.storage.io.bounded_evidence import DiskTable
@@ -285,16 +285,8 @@ def test_effect_rejects_foreign_non_global_owner(
     backend_fs, tmp_path: Path, state: str
 ) -> None:
     fs, storage, root = backend_fs
-    table_path = TablePath.EXECUTION_EDGES.value
-    rows = pl.DataFrame(
-        {
-            "execution_run_id": ["f" * 32],
-            "direction": ["output"],
-            "role": ["metric"],
-            "artifact_id": ["a" * 32],
-        },
-        schema=EXECUTION_EDGES_SCHEMA,
-    )
+    table_path = PROJECTION_TABLES[0].table_path
+    rows = pl.DataFrame([{"delivery_id": "f" * 32}], schema=PROJECTION_TABLES[0].schema)
     plan, expected = _effect(tmp_path, table_path, rows)
     owner = "retained_result:" + "1" * 32
     foreign = planned_control(plan).with_columns(

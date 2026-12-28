@@ -68,10 +68,5 @@ class TablePath(str, Enum):
     ARTIFACT_INDEX = "artifacts/index"
     ARTIFACT_LOCATIONS = "artifacts/locations"
 
-    ARTIFACT_EDGES = "provenance/artifact_edges"
-    EXECUTION_EDGES = "provenance/execution_edges"
-
-    EXECUTIONS = "orchestration/executions"
-    CACHE_REUSE = "orchestration/cache_reuse"
     LOGICAL_COMMITS = "orchestration/logical_commits"
     STEPS = "orchestration/steps"

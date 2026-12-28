@@ -24,10 +24,6 @@ from artisan.storage.io.table_effect_encoding import (
 _FRAMEWORK_EFFECT_PATHS = (
     TablePath.ARTIFACT_INDEX.value,
     TablePath.ARTIFACT_LOCATIONS.value,
-    TablePath.EXECUTIONS.value,
-    TablePath.EXECUTION_EDGES.value,
-    TablePath.ARTIFACT_EDGES.value,
-    TablePath.CACHE_REUSE.value,
     TablePath.STEPS.value,
 )
 

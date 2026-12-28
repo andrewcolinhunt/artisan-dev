@@ -417,7 +417,7 @@ def test_configured_import_rejects_incompatible_or_incomplete_store_without_writ
         create_retained_store(
             str(root), str(tmp_path / "files"), fs=StorageConfig().filesystem()
         )
-        shutil.rmtree(root / TablePath.EXECUTIONS.value)
+        shutil.rmtree(root / TablePath.STEPS.value)
     else:
         root.mkdir()
         if kind == "legacy":

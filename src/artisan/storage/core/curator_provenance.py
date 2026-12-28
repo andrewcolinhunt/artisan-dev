@@ -11,17 +11,32 @@ from artisan.errors import StoreIntegrityError
 from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.provenance.projection import BoundaryProjection
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
-from artisan.storage.core.table_schemas import (
-    ARTIFACT_EDGES_SCHEMA,
-    EXECUTION_EDGES_SCHEMA,
-    get_physical_schema_for_path,
-)
+from artisan.storage.core.table_schemas import get_physical_schema_for_path
 from artisan.storage.io.projection_reads import decode_commit_projection
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 
 if TYPE_CHECKING:
     from artisan.storage.core.curator_view import CuratorView
 
+
+EXECUTION_EDGES_SCHEMA = {
+    "execution_run_id": pl.String,
+    "direction": pl.String,
+    "role": pl.String,
+    "artifact_id": pl.String,
+}
+
+ARTIFACT_EDGES_SCHEMA = {
+    "execution_run_id": pl.String,
+    "source_artifact_id": pl.String,
+    "target_artifact_id": pl.String,
+    "source_artifact_type": pl.String,
+    "target_artifact_type": pl.String,
+    "source_role": pl.String,
+    "target_role": pl.String,
+    "group_id": pl.String,
+    "step_boundary": pl.Boolean,
+}
 
 type RetainedProjections = Mapping[str, tuple[SealedDelivery, BoundaryProjection]]
 

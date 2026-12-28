@@ -14,9 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field
 class ArtifactProvenanceEdge(BaseModel):
     """Directed source-to-target artifact derivation edge.
 
-    Stored in the artifact_edges Delta Lake table. Enables provenance
-    queries such as "what are the sources of artifact X?" and "what
-    metrics derive from artifact Y?".
+    Answers provenance queries such as "what are the sources of artifact X?"
+    and "what metrics derive from artifact Y?".
 
     Edges sharing the same ``group_id`` and ``target_artifact_id`` belong
     to one explicitly declared parent set. The group hashes unique typed

@@ -27,7 +27,7 @@ from artisan.operations.curator.merge import Merge
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.artifact.execution_config import ExecutionConfigArtifact
 from artisan.schemas.artifact.file_ref import FileRefArtifact
-from artisan.schemas.enums import TablePath
+from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.execution.admission import ManagedCarrier
 from artisan.schemas.execution.curator_result import ArtifactResult
 from artisan.schemas.execution.storage_config import StorageConfig
@@ -265,7 +265,7 @@ def test_inspection_never_adopts_incomplete_registrations(
 
 @pytest.mark.parametrize(
     "corruption",
-    ["carrier", "spool", "content", "missing_table", "index", "location", "edge"],
+    ["carrier", "spool", "content", "missing_table", "index", "location", "other_rows"],
 )
 def test_registration_inspection_rejects_changed_evidence(
     source: RetainedReader, tmp_path: Path, corruption: str
@@ -286,24 +286,13 @@ def test_registration_inspection_rejects_changed_evidence(
         committer.fs.rm(
             uri_join(committer.delta_root, REGISTRATION_TABLES[0]), recursive=True
         )
-    elif corruption == "edge":
-        initialize_framework_tables(committer)
-        path = uri_join(committer.delta_root, TablePath.ARTIFACT_EDGES.value)
-        row = {
-            "execution_run_id": "f" * 32,
-            "source_artifact_id": plan.inputs[0].artifact_id,
-            "target_artifact_id": "e" * 32,
-            "source_artifact_type": "file_ref",
-            "target_artifact_type": "file_ref",
-            "source_role": "input",
-            "target_role": "output",
-            "group_id": None,
-            "step_boundary": True,
-            "logical_commit_id": plan.logical_commit_id,
-        }
-        pl.DataFrame(
-            [row], schema=get_physical_schema_for_path(TablePath.ARTIFACT_EDGES)
-        ).write_delta(path, mode="append")
+    elif corruption == "other_rows":
+        table = ArtifactTypeDef.get_table_path("metric")
+        committer.create_table(table)
+        row = {"artifact_id": "e" * 32, "logical_commit_id": plan.logical_commit_id}
+        pl.DataFrame([row], schema=get_physical_schema_for_path(table)).write_delta(
+            uri_join(committer.delta_root, table), mode="append"
+        )
     else:
         table = REGISTRATION_TABLES[
             {"content": 0, "index": 1, "location": 2}[corruption]

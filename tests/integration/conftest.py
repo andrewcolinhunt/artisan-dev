@@ -41,7 +41,7 @@ from artisan.orchestration.engine.retained_artifact_query import _step_exports
 from artisan.orchestration.engine.retained_execution_query import _execution_membership
 from artisan.schemas import ArtifactResult
 from artisan.schemas.artifact.csv import CSVArtifact
-from artisan.schemas.enums import FailurePolicy, TablePath
+from artisan.schemas.enums import FailurePolicy
 from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.execution.batch_strategy import BatchStrategy
 from artisan.schemas.execution.storage_config import StorageConfig
@@ -244,7 +244,7 @@ def load_artifact_edges(
         view = CuratorView(
             committer, capture_curator_view(committer, _read=read), _read=read
         )
-        edges = view.scan(TablePath.ARTIFACT_EDGES)
+        edges = view.artifact_edges(direct=False)
         if target_ids is not None:
             edges = edges.filter(pl.col("target_artifact_id").is_in(list(target_ids)))
         return edges.collect()
@@ -342,7 +342,7 @@ def get_artifact_edges(
             committer, capture_curator_view(committer, _read=read), _read=read
         )
         return (
-            view.scan(TablePath.ARTIFACT_EDGES)
+            view.artifact_edges(direct=False)
             .filter(pl.col("source_artifact_id") == source_id)
             .select("target_artifact_id")
             .collect()["target_artifact_id"]

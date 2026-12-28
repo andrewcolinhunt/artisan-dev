@@ -8,11 +8,9 @@ from contextvars import ContextVar
 from functools import wraps
 from typing import Concatenate, Literal, Protocol
 
-import polars as pl
 from fsspec import AbstractFileSystem
 
 from artisan.errors import ArtifactIntegrityError, StoreIntegrityError
-from artisan.schemas.enums import TablePath
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 from artisan.storage.core.query_view import QueryScope, QueryView
 from artisan.storage.core.step_history import read_step_history, select_current_steps
@@ -135,16 +133,15 @@ def active_query_view(
     return fixed_view if scope is None else scope.view
 
 
-def scan_query_view(
-    view: QueryView | None, table: str | TablePath, *, direct: bool
-) -> pl.LazyFrame:
-    """Route table and direct provenance reads through active visibility."""
+def require_query_view(
+    fixed_view: QueryView | None, scope: QueryScope | None
+) -> QueryView:
+    """Resolve this caller's view, which a table or edge read cannot do without."""
+    view = active_query_view(fixed_view, scope)
     if view is None:
         msg = "Table reads require an active query scope"
         raise RuntimeError(msg)
-    if direct and table == TablePath.ARTIFACT_EDGES:
-        return view.artifact_edges(direct=True)
-    return view.scan(table)
+    return view
 
 
 class _ScopedStore(Protocol):

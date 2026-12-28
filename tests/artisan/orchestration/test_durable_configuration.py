@@ -136,9 +136,6 @@ def test_initial_pending_row_and_every_terminal_copy_are_safe(
         assert len(set(observed)) == 1
         for secret in (raw, resource_secret, "durable-storage-secret"):
             assert secret not in str(rows.to_dicts())
-            assert secret not in str(_rows(manager, TablePath.EXECUTIONS).to_dicts())
-        for evidence in Path(manager.config.staging_root).rglob("executions.parquet"):
-            assert raw not in str(pl.read_parquet(evidence).to_dicts())
         if outcome == "success":
             assert result.metadata["alias"] == "<redacted>"
             assert result.metadata["public"] == "public value"

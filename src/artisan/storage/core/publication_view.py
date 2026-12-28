@@ -230,10 +230,6 @@ class _PublicationView:
         path = table.value if isinstance(table, TablePath) else table
         if path == TablePath.ARTIFACT_INDEX:
             return self._artifact_index().lazy()
-        if path == TablePath.ARTIFACT_EDGES:
-            return self.artifact_edges(direct=False)
-        if path == TablePath.EXECUTION_EDGES:
-            return execution_edges(self._scientific_projections()).lazy()
         if path == TablePath.ARTIFACT_LOCATIONS:
             return self._locations().lazy()
         if path == TablePath.STEPS:
@@ -249,6 +245,9 @@ class _PublicationView:
 
     def artifact_edges(self, *, direct: bool) -> pl.LazyFrame:
         return artifact_edges(self._scientific_projections(), direct=direct).lazy()
+
+    def execution_edges(self) -> pl.LazyFrame:
+        return execution_edges(self._scientific_projections()).lazy()
 
     def _locations(self) -> pl.DataFrame:
         carriers = {item.digest: item for item in self.manifest.carriers}

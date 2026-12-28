@@ -9,7 +9,6 @@ from typing import Any
 import polars as pl
 
 from artisan.errors import StoreIntegrityError
-from artisan.schemas.enums import TablePath
 from artisan.storage.core.committed_scan import (
     EffectKeys,
     scan_plan_keys,
@@ -136,16 +135,10 @@ def _owned_frames(
     schema: pl.Schema,
 ) -> Iterator[pl.DataFrame]:
     for frame in expected.iter_frames(keys=keys):
-        yield _inject_owner(frame, expected.table_path, plan.logical_commit_id).cast(
-            schema
-        )
+        yield _inject_owner(frame, plan.logical_commit_id).cast(schema)
 
 
-def _inject_owner(
-    frame: pl.DataFrame, table_path: str, logical_commit_id: str
-) -> pl.DataFrame:
-    if table_path == TablePath.CACHE_REUSE.value:
-        return frame
+def _inject_owner(frame: pl.DataFrame, logical_commit_id: str) -> pl.DataFrame:
     return frame.with_columns(
         pl.lit(logical_commit_id).cast(pl.String).alias("logical_commit_id")
     )

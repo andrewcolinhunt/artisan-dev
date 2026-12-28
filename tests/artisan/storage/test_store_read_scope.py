@@ -227,15 +227,13 @@ def test_same_store_concurrent_queries_have_distinct_views(
 
     def scan(
         table: str | TablePath,
-        *,
-        direct: bool = False,
     ) -> pl.LazyFrame:
         assert store._view is not None
         views.append(store._view)
         if len(views) == 1:
             entered.set()
             assert release.wait(10)
-        return original(table, direct=direct)
+        return original(table)
 
     def second_query() -> str | None:
         assert store._view is None

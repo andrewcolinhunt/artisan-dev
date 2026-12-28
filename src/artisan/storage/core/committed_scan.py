@@ -38,8 +38,6 @@ def _visibility_expression(
     ``controls`` already leaves out later commits if a view ends at ``sequence``.
     """
     complete = _complete_ids(controls)
-    if table_path == TablePath.CACHE_REUSE.value:
-        return (pl.lit("step_result:") + pl.col("current_step_run_id")).is_in(complete)
     owner = pl.col("logical_commit_id")
     if table_path == TablePath.STEPS.value:
         lifecycle = owner.is_null() & pl.col("status").is_in(
@@ -70,17 +68,6 @@ def audit_table_owners(
 ) -> None:
     """Audit physical owner/lifecycle metadata, including tables without plans."""
     if physical.is_empty():
-        return
-    if table_path == TablePath.CACHE_REUSE.value:
-        owners = physical.select(
-            (pl.lit("step_result:") + pl.col("current_step_run_id")).alias(
-                "logical_commit_id"
-            )
-        )
-        if owners["logical_commit_id"].null_count():
-            msg = f"Table {table_path!r} contains unowned rows"
-            raise StoreIntegrityError(msg)
-        _require_known_owners(owners, controls, table_path)
         return
     if "logical_commit_id" not in physical:
         msg = f"Table {table_path!r} lacks commit ownership"
@@ -119,7 +106,7 @@ def verify_plan_effect(
     undeclared table detects unexpected rows during explicit store audits.
     """
     table = plan.table(table_path)
-    owned = _owned_rows(plan, table_path, physical)
+    owned = physical.filter(pl.col("logical_commit_id") == plan.logical_commit_id)
     if table is None:
         if not owned.is_empty():
             msg = f"Complete commit {plan.logical_commit_id} has unplanned {table_path} rows"
@@ -172,16 +159,6 @@ def verify_plan_effect(
     ):
         msg = f"Complete commit {plan.logical_commit_id} has conflicting {table_path} rows"
         raise StoreIntegrityError(msg)
-
-
-def _owned_rows(
-    plan: LogicalEffect, table_path: str, physical: pl.DataFrame
-) -> pl.DataFrame:
-    if table_path == TablePath.CACHE_REUSE.value:
-        if plan.commit_kind != "step_result":
-            return physical.head(0)
-        return physical.filter(pl.col("current_step_run_id") == plan.step_run_id)
-    return physical.filter(pl.col("logical_commit_id") == plan.logical_commit_id)
 
 
 class StepTerminalRows:
@@ -313,7 +290,6 @@ class TableKeyIndex:
         self._lock = threading.RLock()
         self._table_id: str | None = None
         self._natural_key: tuple[str, ...] = ()
-        self._owner_column: str = ""
         self._has_origin: bool = False
         self._files: dict[str, _IndexedTableFile] = {}
         self._by_owner: dict[
@@ -346,7 +322,6 @@ class TableKeyIndex:
         self,
         snapshot: DeltaSnapshot,
         natural_key: tuple[str, ...],
-        owner_column: str,
     ) -> bool:
         anchors = snapshot._local_anchors
         if anchors is None:
@@ -355,13 +330,11 @@ class TableKeyIndex:
         if (
             self._table_id != snapshot.table_id
             or self._natural_key != natural_key
-            or self._owner_column != owner_column
             or self._has_origin != has_origin
         ):
             self._reset()
             self._table_id = snapshot.table_id
             self._natural_key = natural_key
-            self._owner_column = owner_column
             self._has_origin = has_origin
 
         if not snapshot.files:
@@ -395,7 +368,7 @@ class TableKeyIndex:
             item.path for item in snapshot.files if item.path not in self._files
         ]
         if missing_paths:
-            columns = list(dict.fromkeys([*natural_key, owner_column]))
+            columns = list(dict.fromkeys([*natural_key, "logical_commit_id"]))
             if has_origin:
                 columns.append("origin_step_number")
             staged_owner: dict[
@@ -413,7 +386,7 @@ class TableKeyIndex:
                     positions, frame.iter_rows(named=True), strict=True
                 ):
                     key = tuple(row[col] for col in natural_key)
-                    owner = row[owner_column]
+                    owner = row["logical_commit_id"]
                     origin = row["origin_step_number"] if has_origin else None
                     if owner is not None:
                         p_owner[owner].append((position, key, origin))
@@ -439,12 +412,8 @@ class TableKeyIndex:
     def owner_positions(
         self, snapshot: DeltaSnapshot, table_path: str, owner: str
     ) -> dict[str, set[int]] | None:
-        if table_path == TablePath.CACHE_REUSE.value:
-            return None
         with self._lock:
-            if not self._sync_unlocked(
-                snapshot, get_natural_key(table_path), "logical_commit_id"
-            ):
+            if not self._sync_unlocked(snapshot, get_natural_key(table_path)):
                 return None
             locs: dict[str, set[int]] = {}
             for path, pos, _, _ in self._by_owner.get(owner, ()):
@@ -454,20 +423,10 @@ class TableKeyIndex:
     def owns_any(
         self, snapshot: DeltaSnapshot, plan: LogicalEffect, table_path: str
     ) -> bool | None:
-        if (
-            table_path == TablePath.CACHE_REUSE.value
-            and plan.commit_kind != "step_result"
-        ):
-            return False
-        cache = table_path == TablePath.CACHE_REUSE.value
-        owner_column = "current_step_run_id" if cache else "logical_commit_id"
-        plan_owner = plan.step_run_id if cache else plan.logical_commit_id
         with self._lock:
-            if not self._sync_unlocked(
-                snapshot, get_natural_key(table_path), owner_column
-            ):
+            if not self._sync_unlocked(snapshot, get_natural_key(table_path)):
                 return None
-            return bool(self._by_owner.get(plan_owner))
+            return bool(self._by_owner.get(plan.logical_commit_id))
 
     def scan(
         self,
@@ -476,16 +435,13 @@ class TableKeyIndex:
         table: TableEffect,
         controls: pl.DataFrame,
     ) -> EffectKeys | None:
-        cache = table.table_path == TablePath.CACHE_REUSE.value
-        owner_column = "current_step_run_id" if cache else "logical_commit_id"
-        plan_owner = plan.step_run_id if cache else plan.logical_commit_id
         wanted = set(table.row_keys)
         complete = set(_complete_ids(controls))
         global_artifacts = is_global_artifact_table(table.table_path)
         with self._lock:
-            if not self._sync_unlocked(snapshot, table.natural_key, owner_column):
+            if not self._sync_unlocked(snapshot, table.natural_key):
                 return None
-            for _, _, key, origin in self._by_owner.get(plan_owner, ()):
+            for _, _, key, origin in self._by_owner.get(plan.logical_commit_id, ()):
                 if key not in wanted:
                     msg = f"Commit {plan.logical_commit_id} owns unplanned {table.table_path} rows"
                     raise StoreIntegrityError(msg)
@@ -497,7 +453,7 @@ class TableKeyIndex:
             result = EffectKeys()
             for key in wanted:
                 for path, position, owner in self._by_key.get(key, ()):
-                    owned = owner == plan_owner
+                    owned = owner == plan.logical_commit_id
                     _require_key_owner(
                         owner,
                         table.table_path,
@@ -552,9 +508,7 @@ def _scan_all_keys(
 ) -> EffectKeys:
     wanted = set(table.row_keys)
     complete = set(_complete_ids(controls))
-    cache = table.table_path == TablePath.CACHE_REUSE.value
-    owner_column = "current_step_run_id" if cache else "logical_commit_id"
-    columns = list(dict.fromkeys([*table.natural_key, owner_column]))
+    columns = list(dict.fromkeys([*table.natural_key, "logical_commit_id"]))
     if "origin_step_number" in snapshot.schema:
         columns.append("origin_step_number")
     result = EffectKeys()
@@ -562,8 +516,8 @@ def _scan_all_keys(
     for path, positions, frame in snapshot.iter_located(columns):
         for position, row in zip(positions, frame.iter_rows(named=True), strict=True):
             key = tuple(row[column] for column in table.natural_key)
-            owner = row[owner_column]
-            owned = owner == (plan.step_run_id if cache else plan.logical_commit_id)
+            owner = row["logical_commit_id"]
+            owned = owner == plan.logical_commit_id
             if owned:
                 if key not in wanted:
                     msg = f"Commit {plan.logical_commit_id} owns unplanned {table.table_path} rows"
@@ -644,13 +598,8 @@ def verify_snapshot_effect(
                     msg = f"Complete commit {plan.logical_commit_id} has unplanned {table_path} rows"
                     raise StoreIntegrityError(msg)
                 return
-        owner = (
-            "current_step_run_id"
-            if table_path == TablePath.CACHE_REUSE.value
-            else "logical_commit_id"
-        )
-        for frame in snapshot.iter_frames([owner]):
-            if not _owned_rows(plan, table_path, frame).is_empty():
+        for frame in snapshot.iter_frames(["logical_commit_id"]):
+            if plan.logical_commit_id in frame["logical_commit_id"]:
                 msg = f"Complete commit {plan.logical_commit_id} has unplanned {table_path} rows"
                 raise StoreIntegrityError(msg)
         return
