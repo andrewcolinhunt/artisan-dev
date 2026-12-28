@@ -45,6 +45,7 @@ from artisan.schemas import (
     MetricArtifact,
     OutputSpec,
 )
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.execution.curator_result import PassthroughResult
 from artisan.schemas.orchestration.output_reference import OutputReference
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
@@ -302,10 +303,25 @@ def test_each_output_role_counts_uses_on_its_own(
             "reserved framework keys",
         ),
         (lambda ids: list(ids["a"]), "or an ArtifactStreamResult, not list"),
-        (lambda _: PassthroughResult(success=False, error="no match"), "no match"),
+        (
+            lambda _: PassthroughResult(success=False, error="no match"),
+            r"^Call <root> \[execute\]: no match$",
+        ),
+        (
+            lambda _: ArtifactResult(success=False, error="no match"),
+            r"^Call <root> \[execute\]: no match$",
+        ),
         (lambda _: 1 / 0, "division by zero"),
     ],
-    ids=["unknown_id", "role", "reserved", "type", "reported", "raised"],
+    ids=[
+        "unknown_id",
+        "role",
+        "reserved",
+        "type",
+        "reported_selection",
+        "reported_drafts",
+        "raised",
+    ],
 )
 def test_a_failure_in_the_curator_is_a_failed_unit(
     pipeline: PipelineManager,

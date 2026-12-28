@@ -9,7 +9,10 @@ from contextvars import ContextVar
 from typing import Any
 
 from artisan.errors import ArtisanError
-from artisan.execution.exceptions import AssignmentExecutionError
+from artisan.execution.exceptions import (
+    AssignmentExecutionError,
+    ReportedCuratorFailure,
+)
 from artisan.execution.recording.commands import (
     CommandRecorder,
     current_recorder,
@@ -46,8 +49,10 @@ def scientific_phase(phase: str, *, call_path: tuple[str, ...] = ()) -> Iterator
         sensitive_values = _assignment_science.get()
         if sensitive_values is None:
             raise
+        reported = isinstance(error, ReportedCuratorFailure)
+        text = str(error) if reported else format_error(error)
         raise AssignmentExecutionError(
-            redact_values(sanitize_diagnostic(format_error(error)), sensitive_values),
+            redact_values(sanitize_diagnostic(text), sensitive_values),
             phase=phase,
             call_path=call_path,
             error_envelope=_error_envelope(error, sensitive_values),
