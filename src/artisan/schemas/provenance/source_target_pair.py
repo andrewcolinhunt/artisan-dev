@@ -1,7 +1,6 @@
 """Lightweight source-target pair resolved from explicit lineage declarations.
 
-Created by the lineage builder during execution, later enriched with
-execution context and artifact types to produce full
+Enriched with execution context and artifact types to produce full
 ``ArtifactProvenanceEdge`` records.
 """
 

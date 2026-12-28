@@ -136,7 +136,7 @@ retains ownership and the available evidence. A returned diagnostic result and
 its coverage describe the replay after finalization. See
 [managed command ownership](configuring-execution.md#keep-managed-commands-in-the-foreground).
 
-Curators can read current accepted store state. Their arbitrary queries, external
+A curator reads the store as it is when the replay starts. Its queries, external
 files, network reads, and randomness are not historical snapshots. Replay verifies
 captured framework context; it cannot promise identical output when external
 state changes.
@@ -205,7 +205,7 @@ artisan status --delta-root runs/delta --run "$RUN_ID" --json
 
 In Python, call `run_status(delta_root, run_id)` from `artisan.orchestration`
 or `inspect_pipeline(delta_root, pipeline_run_id=run_id)` from
-`artisan.visualization`. For `running` creator steps, Artisan computes
+`artisan.visualization`. For `running` steps, Artisan computes
 `total_units`, `accepted_units`, `reused_units`, `failed_units`, and
 `running_units` directly from persisted admissions and assignment decisions
 without hydrating artifact payloads. `dispatched_units` reports how many

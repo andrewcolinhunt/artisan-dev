@@ -325,11 +325,11 @@ See [Provenance System](provenance-system.md) for the declaration contract.
 
 ## Staging: the contract between workers and orchestrator
 
-Workers never write to shared Delta tables. A creator worker stages selected
+Workers never write to shared Delta tables. A worker stages selected
 output content, occurrence membership, lineage, and required external files,
 then writes the `StagedResultManifest` to `retained-result.json` as its final
 write. The receipt identifies the delivery and gives the manifest location and
-digest. A curator worker does the same for its one unit. The controller verifies the
+digest. The controller verifies the
 admitted owner and file inventory before acceptance.
 
 This [staging-commit pattern](storage-and-delta-lake.md#the-staging-commit-pattern)

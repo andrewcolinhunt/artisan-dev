@@ -481,7 +481,7 @@ work may also leave directories behind; see
 ## Staging
 
 The area where workers write result files and seal an inventory for the
-controller to verify. The controller commits each accepted creator unit and,
+controller to verify. The controller commits each accepted unit and,
 once the unit outcomes are known, publishes the step's output selection. See
 [logical commit](#glossary-logical-commit).
 

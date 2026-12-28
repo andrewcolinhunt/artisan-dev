@@ -180,15 +180,13 @@ has no generic manifest or filename-to-parent discovery step.
 ```text
 Operation declarations -> validate roles and exact references
                        -> finalize drafts in their original order
-                       -> resolve indices to artifact IDs
-                       -> label declared parent sets and attach types
+                       -> resolve references and indices to exact occurrences
                        -> stage provenance records
 ```
 
-Resolution uses input IDs and exact output indices. Type enrichment uses the
-already-loaded creator inputs or a bulk curator type lookup; unknown types fail.
-Neither phase reads names or source content to discover parents. The existing
-artifact edge table stores resolved IDs, types, roles, and execution context.
+Resolution uses exact input occurrences and output indices. It does not read names
+or source content to discover parents. The accepted result stores each occurrence
+with its artifact ID, type, and role, and the relations between occurrences.
 
 ## Lineage validation
 

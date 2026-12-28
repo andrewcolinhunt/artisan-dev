@@ -133,7 +133,7 @@ Scheduling, filesystem access, credentials, and evidence of cancellation
 depend on the provider. Verify the application and its required tools in each
 target environment.
 
-The controller can cancel a pipeline or target one dispatched creator unit
+The controller can cancel a pipeline or target one dispatched unit
 while its siblings continue. Confirmed cancellation requires evidence that
 the target never started or that its work stopped. See
 [Error Handling](error-handling.md#cancellation-and-uncertain-cleanup).
@@ -142,7 +142,7 @@ the target never started or that its work stopped. See
 
 ## How a step executes
 
-For a creator step, the controller dispatches work, workers execute it, and the
+The controller dispatches work, workers execute it, and the
 controller verifies and commits each accepted unit. It publishes the step's
 output selection once the unit outcomes are known.
 
