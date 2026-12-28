@@ -60,7 +60,7 @@ User-facing changes are recorded here using
   targeting explicit Modal environments.
 - `test-large-deposit`, `test-modal`, and `test-modal-seq` Pixi tasks, plus the
   `scripts/check_repo_hygiene.py` pre-commit hook.
-- Cancel one dispatched creator unit by its exact attempt with
+- Cancel one dispatched unit by its exact attempt with
   `PipelineManager.cancel_unit()`. Other units can finish and publish their
   results. See [targeted cancellation](docs/concepts/execution-flow.md#cancel-one-dispatched-unit).
 - Define fixed finalized artifacts in `InputSpec.default`. Omitted roles use
@@ -208,7 +208,8 @@ User-facing changes are recorded here using
 - **Breaking: consistent execution names.** Pipeline `run` and `submit` use
   `definition=` for either an operation or composite; positional calls remain
   valid. `artisan.execution.Executor` replaces `ExecutionSession`, and
-  `RuntimeEnvironment` is removed. Retired names have no aliases. Execution behavior and the Artisan store format are unchanged.
+  `RuntimeEnvironment` is removed. Retired names have no aliases. Execution
+  behavior and the Artisan store format are unchanged.
 - Prepared environments are reusable across operations and pipelines. Each
   submission resolves shared environments once; repeated preparation reuses
   completed installations and compatible Modal deployments. Normal execution
