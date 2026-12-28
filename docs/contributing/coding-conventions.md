@@ -110,9 +110,10 @@ Core supplies `LocalRunner`. Provider packages implement the contracts exported
 by `artisan.orchestration.runner_api`. Users pass configured runner instances;
 core does not reconstruct external providers from recorded names.
 
-A provider implements `resolve` and `launch` for ordered scientific units, and
-`resolve_curator` and `launch_curator` for store-bound curators. Resolution selects
-already prepared software. The worker invokes the shared core execution kernel;
+A provider implements `resolve` and `launch` for ordered units. A curator's unit goes
+through them like any other, but only on a runner that subclasses `CuratorRunner` and
+sets `supports_curators = True`. The dispatch of that unit has a `store_root`, which the
+worker must be able to read. Resolution selects already prepared software. The worker invokes the shared core execution kernel;
 providers do not implement their own lineage, cache acceptance, or persistence.
 
 Each unit has a result handle, while a `WorkerOwner` retains the actual transport
@@ -126,17 +127,13 @@ Inspect the installed interfaces:
 ```python
 from artisan.orchestration.runner_api import (
     AssignmentHandle,
-    CuratorHandle,
     LocalRunner,
     WorkerOwner,
 )
 
 help(LocalRunner.resolve)
 help(LocalRunner.launch)
-help(LocalRunner.resolve_curator)
-help(LocalRunner.launch_curator)
 help(AssignmentHandle)
-help(CuratorHandle)
 help(WorkerOwner)
 ```
 

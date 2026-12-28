@@ -16,7 +16,6 @@ from artisan.schemas.execution.assignment import (
 )
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import (
-    AcceptedCuratorOccurrence,
     AcceptedOccurrence,
     BoundaryInputAttribution,
     BoundaryProjection,
@@ -79,7 +78,10 @@ def _projection(*, empty: bool = False) -> BoundaryProjection:
             BoundaryInputAttribution(
                 boundary=source,
                 producer=AcceptedOccurrence(
-                    delivery_id="1" * 32, seal_digest="2" * 32, address=first
+                    delivery_id="1" * 32,
+                    seal_digest="2" * 32,
+                    accepted_by=AssignmentIdentity(step_run_id="9" * 32, unit_index=0),
+                    address=first,
                 ),
             ),
             BoundaryInputAttribution(boundary=config, producer=None),
@@ -126,31 +128,12 @@ def _delivery(projection: BoundaryProjection) -> DeliveryIdentity:
     )
 
 
-@pytest.mark.parametrize("owner", ["retained", "curator", "empty"])
+@pytest.mark.parametrize("empty", [False, True])
 def test_projection_roundtrips_registered_parquet_and_delta(
-    backend_fs: Backend, owner: str
+    backend_fs: Backend, empty: bool
 ) -> None:
     fs, storage, root = backend_fs
-    projection = _projection(empty=owner == "empty")
-    if owner == "curator":
-        projection = projection.model_copy(
-            update={
-                "input_attribution": tuple(
-                    item.model_copy(
-                        update={
-                            "producer": AcceptedCuratorOccurrence(
-                                step_run_id="1" * 32,
-                                plan_digest="2" * 32,
-                                address=item.producer.address,
-                            )
-                        }
-                    )
-                    if item.producer is not None
-                    else item
-                    for item in projection.input_attribution
-                )
-            }
-        )
+    projection = _projection(empty=empty)
     delivery = _delivery(projection)
     encoded = encode_projection(projection, delivery=delivery)
     parquet, delta = {}, {}
@@ -200,7 +183,6 @@ def test_projection_roundtrips_registered_parquet_and_delta(
         "extra-role",
         "lost-empty-capture",
         "partial-producer",
-        "unknown-producer-kind",
         "unknown-column",
         "null-list",
         "null-position",
@@ -247,14 +229,7 @@ def test_projection_rejects_changed_or_discarded_evidence(change: str) -> None:
         )
     elif change == "partial-producer":
         tables["occurrences"] = tables["occurrences"].with_columns(
-            pl.lit(None, dtype=pl.String).alias("producer_owner_digest")
-        )
-    elif change == "unknown-producer-kind":
-        tables["occurrences"] = tables["occurrences"].with_columns(
-            pl.when(pl.col("producer_kind").is_not_null())
-            .then(pl.lit("unknown"))
-            .otherwise(pl.col("producer_kind"))
-            .alias("producer_kind")
+            pl.lit(None, dtype=pl.String).alias("producer_seal_digest")
         )
     elif change == "null-list":
         tables["context"] = tables["context"].with_columns(

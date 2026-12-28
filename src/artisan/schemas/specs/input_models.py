@@ -377,6 +377,8 @@ class PostprocessInput(_InputArtifactsMixin):
 
     Attributes:
         step_number: Current pipeline step number, or None for a standalone call.
+            Pass it to ``draft`` as a label. It must not affect names or content,
+            because a result is reused at any step.
         postprocess_dir: Directory for postprocess files, or None for a fileless
             direct call. Most postprocessing can use in-memory results.
         file_outputs: Files collected from each execute directory in call

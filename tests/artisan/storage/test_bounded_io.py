@@ -14,8 +14,6 @@ import pytest
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.errors import StoreIntegrityError
-from artisan.schemas.enums import TablePath
-from artisan.storage.core.table_schemas import ARTIFACT_INDEX_SCHEMA
 from artisan.storage.io import bounded_io
 from artisan.storage.io.bounded_io import (
     capture_parquet,
@@ -24,8 +22,6 @@ from artisan.storage.io.bounded_io import (
     value_size,
     write_parquet_rows,
 )
-from artisan.storage.io.curator_effects import prepare_curator_effects
-from artisan.storage.io.staging import StagingManager
 from artisan.utils.hashing import (
     STREAM_CHUNK_BYTES,
     compute_content_digest,
@@ -166,44 +162,6 @@ def test_capture_disk_full_preserves_original_and_reports_scratch_failure(
     assert caught.value.__cause__.errno == errno.ENOSPC
     assert source.read_bytes() == original
     assert attempted[0].read_bytes() == original[:16]
-
-
-def test_preparation_disk_full_removes_private_scratch_and_preserves_staging(
-    backend_fs, monkeypatch
-):
-    fs, _storage, root = backend_fs
-    staging_root = f"{root}/staging"
-    staging = StagingManager(staging_root, fs)
-    source = staging.stage_orchestrator_dataframe(
-        pl.DataFrame(
-            {
-                "artifact_id": ["a" * 32],
-                "artifact_type": ["csv"],
-                "origin_step_number": [0],
-                "metadata": ["{}"],
-            },
-            schema=ARTIFACT_INDEX_SCHEMA,
-        ),
-        TablePath.ARTIFACT_INDEX.value,
-        step_run_id="b" * 32,
-        step_number=0,
-        operation_name="disk_full",
-        commit_kind="step_result",
-    )
-    original = fs.cat_file(source)
-    attempted = _exhaust_scratch(monkeypatch)
-    with pytest.raises(StoreIntegrityError, match="failed scratch capture") as caught:
-        prepare_curator_effects(
-            staging_root=staging_root,
-            fs=fs,
-            step_run_id="b" * 32,
-            step_number=0,
-            operation_name="disk_full",
-        )
-    assert caught.value.__cause__.errno == errno.ENOSPC
-    assert attempted
-    assert all(not path.parent.exists() for path in attempted)
-    assert fs.cat_file(source) == original
 
 
 def test_write_parquet_rows_empty_file_retains_schema(tmp_path):

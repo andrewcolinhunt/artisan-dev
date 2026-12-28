@@ -14,6 +14,7 @@ from artisan.execution.inputs.occurrence_grouping import (
 )
 from artisan.schemas.composites.plan import InvocationPolicy
 from artisan.schemas.enums import GroupByStrategy
+from artisan.schemas.execution.assignment import AssignmentIdentity
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import AcceptedOccurrence
 
@@ -30,6 +31,7 @@ def _accepted(
     producer = AcceptedOccurrence(
         delivery_id=delivery_id,
         seal_digest=delivery_id,
+        accepted_by=AssignmentIdentity(step_run_id="9" * 32, unit_index=0),
         address=OccurrenceAddress(invocation_id=delivery_id, role=role, index=index),
     )
     artifact = metric(value) if name is None else named_metric(name, value)

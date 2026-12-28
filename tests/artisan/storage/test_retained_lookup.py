@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from fixtures.output_references import reused_by
 from fixtures.retained_acceptance import open_committer
 from fixtures.retained_readers import Backend, admit_read_case, lookup_unit_hits
 from fixtures.retained_results import RetainedCase, _derive, retained_case
@@ -13,6 +14,7 @@ from artisan.errors import StoreIntegrityError
 from artisan.execution.lineage.graph import OccurrenceGraph
 from artisan.schemas.artifact.csv import CSVArtifact
 from artisan.schemas.specs.output_spec import OutputSpec
+from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.retained_reader import RetainedReader
 
 
@@ -58,7 +60,8 @@ def test_both_retained_caches_preserve_current_order_without_claiming_reuse(
     assert len(outputs[0].occurrences) == 6
     for index, source in enumerate((second, first)):
         expected = reader.read(source).output("data")
-        assert outputs[0].occurrences[index * 3 : (index + 1) * 3] == expected
+        (named,) = reused_by("c" * 32, reader.read(source).outputs, unit_index=index)
+        assert outputs[0].occurrences[index * 3 : (index + 1) * 3] == named.occurrences
         assert expected[0].reference == expected[2].reference
         assert expected[0].reference != expected[1].reference
     assert all(
@@ -129,6 +132,27 @@ def test_both_retained_caches_exclude_non_success_sources(
             assert captured.reference.attempt.replay_of_execution_run_id == "e" * 32
     current, _ = admit_read_case(committer, case, step_run_id="b" * 32)
     assert lookup_unit_hits([current], reader=reader) == ()
+
+
+def test_a_result_that_depends_on_the_rest_of_the_store_is_not_reused(
+    raw_backend_fs: Backend,
+) -> None:
+    fs, storage, root = raw_backend_fs
+    committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
+    reader = RetainedReader(committer)
+    case = _case()
+    _, source = admit_read_case(
+        committer, case, step_run_id="a" * 32, read_beyond_inputs=True
+    )
+    assert committer.accept(source).read_beyond_inputs
+    current, _ = admit_read_case(committer, case, step_run_id="b" * 32)
+    assert lookup_unit_hits([current], reader=reader) == ()
+    with pytest.raises(StoreIntegrityError, match="rest of the store"):
+        verify_cache_source(current, source, reader=reader)
+    _, narrow = admit_read_case(committer, case, step_run_id="c" * 32)
+    committer.accept(narrow)
+    (hit,) = lookup_unit_hits([current], reader=reader)
+    assert hit.receipt == narrow
 
 
 def test_retained_cache_requires_current_journal_bound_snapshot(

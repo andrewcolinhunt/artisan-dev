@@ -156,8 +156,7 @@ from pathlib import Path
 from artisan.registry import bootstrap_applications
 from artisan.composites.base.compiler import compile_definition
 from artisan.execution.admitted_worker import execute_staged_assignment
-from artisan.execution.assignment_transport import AdmittedAssignment, CuratorDispatch, WorkerExecutionContext
-from artisan.execution.curator_worker import AdmittedCurator, execute_admitted_curator
+from artisan.execution.assignment_transport import AdmittedAssignment, AssignmentDispatch, WorkerExecutionContext
 from artisan.execution.environments.observed_sources import observed_editable_sources
 from artisan.execution.lineage.graph import OccurrenceGraph
 from artisan.execution.runtime_compatibility import capture_runtime_compatibility
@@ -166,15 +165,11 @@ from artisan.execution.worker_requirements import collect_worker_packages
 from artisan.schemas.execution.assignment import AssignmentAttempt, AssignmentIdentity
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.storage.io.admission import publish_admission
-from artisan.storage.core.retained_reader import RetainedReader
-from artisan.operations.curator import Merge
 from fixtures.retained_acceptance import open_committer
-from fixtures.retained_curators import admit_curator
 from fsspec.implementations.local import LocalFileSystem
 bootstrap_applications(("bootstrap_application",))
 from bootstrap_models import CopyNote, Note, Software
 root = Path(sys.argv[3])
-kind = sys.argv[4]
 plan = compile_definition(CopyNote)
 sources = observed_editable_sources(("dexterity-artisan",))
 names = collect_worker_packages(plan, (Software,), editable_sources=sources, application_modules=("bootstrap_application",))
@@ -188,22 +183,10 @@ boundary = graph.project({}, {})
 attempt = AssignmentAttempt(assignment=AssignmentIdentity(step_run_id="a" * 32, unit_index=0), attempt=0, generation=0, recipe_digest=plan.recipe.digest, software_digest=software.software_digest, software_cacheable=False, input_context_digest=boundary.input_context_digest)
 reference = publish_admission(attempt, plan.recipe, boundary, {address: graph.nodes[address].artifact for address in boundary.boundary_addresses()}, step_number=0, delta_root=committer.delta_root, files_root=committer.files_root, fs=committer.fs)
 committer.journal.admit(attempt, admission_digest=reference.record_digest)
-dispatch = CuratorDispatch(committer.delta_root, committer.files_root, str(root / "staging"), StorageConfig(), root / "worker", application_modules=("bootstrap_application",))
+dispatch = AssignmentDispatch(Path(committer.delta_root) / "_artisan/admissions", Path(committer.files_root), root / "staging", root / "worker", application_modules=("bootstrap_application",))
 admitted = AdmittedAssignment(plan, reference)
-context = WorkerExecutionContext.from_dispatch(admitted, dispatch.for_assignments())
-function = execute_staged_assignment
-call_arg = context
-if kind == "curator":
-    receipt = execute_staged_assignment(admitted, software, context, working_root=dispatch.working_root)
-    committer.accept(receipt)
-    result = RetainedReader(committer).read(receipt)
-    coordinator, admission, reference = admit_curator(committer, Merge(), {"notes": result.output("notes")}, step_run_id="b" * 32, software_digest=software.software_digest, software_cacheable=False)
-    from dataclasses import replace
-    dispatch = replace(dispatch, staging_root=coordinator.staging.staging_dir)
-    admitted = AdmittedCurator(Merge(), reference)
-    function = execute_admitted_curator
-    call_arg = dispatch
-call = serialize_worker_call(function, compatibility=compatibility, args=(admitted, software, call_arg), kwargs={"working_root": dispatch.working_root}, application_modules=dispatch.application_modules)
+context = WorkerExecutionContext.from_dispatch(admitted, dispatch)
+call = serialize_worker_call(execute_staged_assignment, compatibility=compatibility, args=(admitted, software, context), kwargs={"working_root": dispatch.working_root}, application_modules=dispatch.application_modules)
 (root / "header.json").write_text(call.header.model_dump_json())
 (root / "payload.bin").write_bytes(call.payload)
 """
@@ -222,23 +205,19 @@ os.environ["APPLICATION_IMPORT_MARKER"] = str(root / "imported")
 os.environ["OPERATION_ENTRY_MARKER"] = str(root / "science")
 header = WorkerTransportHeader.model_validate_json((root / "header.json").read_text())
 call = PreparedProcessCall(header, (root / "payload.bin").read_bytes())
-result = execute_worker_call(call)
+execute_worker_call(call)
 assert ArtifactTypeDef.get("bootstrap_note").key == "bootstrap_note"
 assert "ambient_untrusted_application" not in sys.modules
 assert (root / "imported").read_text() == "imported"
-if hasattr(result, "success"):
-    assert result.success, result.error
-else:
-    assert (root / "science").read_text() == "entered"
+assert (root / "science").read_text() == "entered"
 print("qualified bootstrap and custom row succeeded")
 """
 
 
-@pytest.mark.parametrize("kind", ["creator", "curator"])
 def test_fresh_worker_registers_separate_initializer_before_custom_rows(
-    tmp_path: Path, site: Path, kind: str
+    tmp_path: Path, site: Path
 ) -> None:
-    prepared = _run(PREPARE, site, tmp_path, kind)
+    prepared = _run(PREPARE, site, tmp_path)
     assert prepared.returncode == 0, prepared.stdout + prepared.stderr
     completed = _run(EXECUTE, site, tmp_path)
     assert completed.returncode == 0, completed.stdout + completed.stderr
@@ -270,7 +249,7 @@ def test_fresh_worker_bootstraps_literal_editables_with_normalized_owners(
         "from artisan.execution.worker_requirements import observed_controller_sources\n"
         'names, sources = observed_controller_sources(plan, (Software,), application_modules=("bootstrap_application",))',
     )
-    prepared = _run(activate + preparation, site, tmp_path, "creator")
+    prepared = _run(activate + preparation, site, tmp_path)
     assert prepared.returncode == 0, prepared.stdout + prepared.stderr
     completed = _run(activate + EXECUTE, site, tmp_path)
     assert completed.returncode == 0, completed.stdout + completed.stderr
@@ -280,7 +259,7 @@ def test_fresh_worker_bootstraps_literal_editables_with_normalized_owners(
 def test_changed_initializer_version_rejects_before_unpickle_or_import(
     tmp_path: Path, site: Path
 ) -> None:
-    prepared = _run(PREPARE, site, tmp_path, "creator")
+    prepared = _run(PREPARE, site, tmp_path)
     assert prepared.returncode == 0, prepared.stdout + prepared.stderr
     path = site / "bootstrap_application-1.0.dist-info/METADATA"
     path.write_text("Name: bootstrap_application\nVersion: 2.0\n")
@@ -333,7 +312,7 @@ def test_fresh_worker_rejects_unqualified_or_inconsistent_application(
             'os.environ["ARTISAN_LOAD_MODULES"] = "bootstrap_application"\nassert "bootstrap_application" not in sys.modules',
         )
         expected = "bootstrap_note"
-    prepared = _run(preparation, site, tmp_path, "creator")
+    prepared = _run(preparation, site, tmp_path)
     assert prepared.returncode == 0, prepared.stdout + prepared.stderr
     if change == "unqualified":
         path = tmp_path / "header.json"
@@ -403,18 +382,17 @@ def test_custom_role_types_are_registered_before_operation_module_unpickling(
         "from bootstrap_models import CopyNote, Note, Software",
         "from bootstrap_models import Note, Software\nfrom bootstrap_models.operation import CopyNote",
     )
-    prepared = _run(preparation, site, tmp_path, "creator")
+    prepared = _run(preparation, site, tmp_path)
     assert prepared.returncode == 0, prepared.stdout + prepared.stderr
     completed = _run(EXECUTE, site, tmp_path)
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "custom row succeeded" in completed.stdout
 
 
-@pytest.mark.parametrize("kind", ["creator", "curator"])
 def test_worker_reuses_verified_bootstrap_without_packages_distributions(
-    tmp_path: Path, site: Path, kind: str
+    tmp_path: Path, site: Path
 ) -> None:
-    prepared = _run(PREPARE, site, tmp_path, kind)
+    prepared = _run(PREPARE, site, tmp_path)
     assert prepared.returncode == 0, prepared.stdout + prepared.stderr
     instrumented = (
         """

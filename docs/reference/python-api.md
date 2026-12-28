@@ -62,7 +62,7 @@ Construct a manager with `PipelineManager.create()` or `PipelineManager.resume()
 Use a step's `StepFuture` or `StepResult` to inspect its status, `get_step()` to
 look up a saved result in the same run, and `ArtifactStore`,
 `artisan.visualization`, or `artisan.inspection` to read stored data. To cancel
-a dispatched creator unit, read its attempt identity from
+a dispatched unit, read its attempt identity from
 `future.dispatched_attempts()` and pass it to that manager's `cancel_unit()`.
 
 ## Inspect the installed version

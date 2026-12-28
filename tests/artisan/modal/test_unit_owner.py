@@ -233,6 +233,7 @@ def _write_remote_delivery(
                 delivery=delivery,
                 computation_complete=True,
                 cleanup_complete=True,
+                read_beyond_inputs=False,
             ),
             "projection_digest": "b" * 32,
             "tables": (

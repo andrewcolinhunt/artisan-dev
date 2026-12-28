@@ -30,10 +30,13 @@ type Instance = OperationDefinition | CompositeDefinition
 def definition_snapshot(instance: Instance) -> DefinitionContract:
     """Freeze scientific defaults without code, transport or environment objects."""
     definition = type(instance)
-    composite = isinstance(instance, CompositeDefinition)
     return DefinitionContract(
         definition=DefinitionIdentity(
-            kind="composite" if composite else "creator",
+            kind=(
+                "composite"
+                if isinstance(instance, CompositeDefinition)
+                else instance._kind()
+            ),
             name=definition.name,
             version=definition.version,
             module=definition.__module__,
@@ -45,6 +48,23 @@ def definition_snapshot(instance: Instance) -> DefinitionContract:
         policy=invocation_policy(instance),
         execution=execution_contract(instance),
         cacheable=definition.cacheable,
+        runtime_defined_inputs=(
+            isinstance(instance, OperationDefinition)
+            and instance.runtime_defined_inputs
+        ),
+        runtime_defined_outputs=runtime_defined_outputs(definition),
+    )
+
+
+def runtime_defined_outputs(definition: Definition) -> bool:
+    """Say whether a result names its own output roles.
+
+    A curator without declared outputs does. A creator without them has none.
+    """
+    return (
+        issubclass(definition, OperationDefinition)
+        and definition._kind() == "curator"
+        and not definition.outputs
     )
 
 

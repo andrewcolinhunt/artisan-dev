@@ -34,8 +34,8 @@ queries. They use different lifecycles and input delivery:
 | Lifecycle | `preprocess` → `execute_function` / `execute_command` → `postprocess` | `execute_curator` |
 | Sandboxing | Isolated directories per phase | Isolated process without creator phase directories |
 | Input delivery | Artifact models, optionally hydrated and materialized | DataFrames of artifact IDs |
-| Where it runs | Direct Python (`run_operation`/`Executor`), composites/`CalledOperation`, or pipeline workers | Top-level pipeline workers (store-bound) |
-| Worker dispatch | Built-in `LocalRunner`, optional `ModalRunner`, or external `AssignmentRunner` provider | Built-in `LocalRunner` or external `CuratorRunner` provider |
+| Where it runs | Direct Python (`run_operation`/`Executor`), composites/`CalledOperation`, or pipeline workers | Top-level pipeline workers, with a read-only view of the store |
+| Worker dispatch | Built-in `LocalRunner`, optional `ModalRunner`, or external `AssignmentRunner` provider | Built-in `LocalRunner` or an external provider whose workers can read the store |
 | Return type | `ArtifactResult` (from postprocess) | `ArtifactResult`, `ArtifactStreamResult`, or `PassthroughResult` |
 
 The framework detects the type from its methods. If your class overrides
@@ -145,9 +145,9 @@ Curators return new artifacts as a
 collection (`ArtifactResult`) or stream (`ArtifactStreamResult`), or route
 existing artifact IDs (`PassthroughResult`).
 
-They run in a provider-placed worker with an admitted store view, without the
+They run in a provider-placed worker with a read-only view of the store, without the
 creator's sandbox phases or input materialization. They remain top-level
-pipeline operations; creator composites do not invoke store-bound curators.
+pipeline operations; creator composites do not invoke curators.
 
 ### Three result shapes
 
@@ -163,7 +163,12 @@ staging fails. Streams support static roles and explicit input parents; see
 [streamed curator results](../how-to-guides/writing-curator-operations.md#artifactstreamresult-emit-one-draft-at-a-time).
 
 **`PassthroughResult`** forwards existing artifact IDs without creating artifacts.
-Filter and Merge use this pattern to select which artifacts continue.
+Filter and Merge use this pattern to select which artifacts continue. The output keeps
+the order and the repeats of the returned IDs.
+
+A curator that reads only its inputs is reused like a creator. One that searches the
+store always runs, as Filter does. See
+[when a curator is reused](../how-to-guides/writing-curator-operations.md#when-a-curator-is-reused).
 
 ### Explicit lineage in ArtifactResult
 
@@ -388,7 +393,7 @@ artifact separately.
 step fails when two items of different pairs are more closely related to each
 other than each is to its own partner: they share every ancestor that the partner
 shares, and at least one more. This finds streams that a curator such as `Filter`
-or `Merge` reordered, and streams that lost different items. Ties and unrelated
+reordered, and streams that lost different items. Ties and unrelated
 streams keep the given order, and so do inputs passed as registered artifact IDs.
 In a refinement loop, items made from the same round's design can be paired in
 order across all rounds, although each round descends from the one before. The

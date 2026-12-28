@@ -205,8 +205,6 @@ def test_mixed_input_and_output_lineage_persists_joint_parents(
             (structure.artifact_id, "structures"),
         }
         assert set(parents["target_role"]) == {"metrics"}
-        assert parents["group_id"].null_count() == 0
-        assert parents["group_id"].n_unique() == 1
 
 
 class TwoInputParity(OperationDefinition):
@@ -337,7 +335,7 @@ def _run_parity_pipeline(
     return str(delta_root)
 
 
-def test_manual_and_helper_persist_identical_edges_and_groups(tmp_path: Path) -> None:
+def test_manual_and_helper_persist_identical_edges(tmp_path: Path) -> None:
     """Both authoring forms persist exact parents despite duplicate output names."""
     manual_root = _run_parity_pipeline(tmp_path / "manual", use_helper=False)
     helper_root = _run_parity_pipeline(tmp_path / "helper", use_helper=True)
@@ -353,7 +351,6 @@ def test_manual_and_helper_persist_identical_edges_and_groups(tmp_path: Path) ->
         "target_artifact_id",
         "source_role",
         "target_role",
-        "group_id",
     ]
     manual = load_artifact_edges(manual_root, targets)
     helper = load_artifact_edges(helper_root, targets)
@@ -361,7 +358,6 @@ def test_manual_and_helper_persist_identical_edges_and_groups(tmp_path: Path) ->
         helper.select(columns).iter_rows()
     )
     assert manual.height == 4
-    assert manual["group_id"].null_count() == manual.height
     for target in targets:
         rows = manual.filter(pl.col("target_artifact_id") == target)
         assert set(rows["source_role"]) == {"primary", "secondary"}
@@ -432,7 +428,6 @@ def test_config_parents_are_operation_declared_once(pipeline_env, declare_all) -
     assert sorted(edges["source_artifact_id"]) == expected
     assert set(edges["source_role"]) == {"referenced"}
     assert set(edges["target_role"]) == {"config"}
-    assert edges["group_id"].null_count() == (0 if declare_all else 1)
 
 
 class DeclarationCreator(OperationDefinition):
@@ -524,7 +519,6 @@ def test_missing_declaration_never_falls_back_to_names(
         read_retained_execution_membership,
     )
     from artisan.storage.core.execution_source import (
-        CuratorExecutionSource,
         FailedScientificExecutionSource,
     )
 
@@ -537,7 +531,4 @@ def test_missing_declaration_never_falls_back_to_names(
     ]
     assert len(members) == 1
     source = members[0].source
-    if isinstance(source, CuratorExecutionSource):
-        assert source.execution_record["success"] is (not omit)
-    else:
-        assert isinstance(source, FailedScientificExecutionSource) is omit
+    assert isinstance(source, FailedScientificExecutionSource) is omit

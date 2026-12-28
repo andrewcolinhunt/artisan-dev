@@ -23,18 +23,6 @@ class TestSourceTargetPair:
         assert pair.target == "def456" + "0" * 26
         assert pair.source_role == "data"
         assert pair.target_role == "processed_data"
-        assert pair.group_id is None
-
-    def test_valid_pair_with_group_id(self):
-        """Test creating a source-target pair with group_id set."""
-        pair = SourceTargetPair(
-            source="abc123" + "0" * 26,
-            target="def456" + "0" * 26,
-            source_role="data",
-            target_role="processed_data",
-            group_id="g" * 32,
-        )
-        assert pair.group_id == "g" * 32
 
     def test_frozen_dataclass(self):
         """Test that SourceTargetPair is immutable (frozen=True)."""
@@ -48,7 +36,7 @@ class TestSourceTargetPair:
             pair.source = "new_value"
 
     def test_hashable(self):
-        """Test that SourceTargetPair is hashable (5 fields)."""
+        """Test that SourceTargetPair is hashable."""
         pair1 = SourceTargetPair(
             source="abc",
             target="def",
@@ -67,26 +55,6 @@ class TestSourceTargetPair:
 
         pair_set = {pair1, pair2}
         assert len(pair_set) == 1
-
-    def test_different_group_id_produces_different_pair(self):
-        """Test that different group_id values produce different pairs."""
-        pair1 = SourceTargetPair(
-            source="abc",
-            target="def",
-            source_role="input",
-            target_role="output",
-            group_id="g" * 32,
-        )
-        pair2 = SourceTargetPair(
-            source="abc",
-            target="def",
-            source_role="input",
-            target_role="output",
-            group_id="h" * 32,
-        )
-
-        assert pair1 != pair2
-        assert hash(pair1) != hash(pair2)
 
     def test_different_roles_produce_different_pairs(self):
         """Test that different roles produce different pairs."""
@@ -177,24 +145,23 @@ class TestSourceTargetPair:
 class TestTwoDataclassPattern:
     """Tests verifying the two-dataclass pattern for provenance."""
 
-    def test_source_target_pair_has_5_fields(self):
-        """Test that SourceTargetPair has exactly 5 fields."""
+    def test_source_target_pair_has_4_fields(self):
+        """Test that SourceTargetPair has exactly 4 fields."""
         from dataclasses import fields
 
         field_names = [f.name for f in fields(SourceTargetPair)]
-        assert len(field_names) == 5
+        assert len(field_names) == 4
         assert set(field_names) == {
             "source",
             "target",
             "source_role",
             "target_role",
-            "group_id",
         }
 
-    def test_artifact_edge_has_9_fields(self):
-        """Test that ArtifactProvenanceEdge has exactly 9 fields."""
+    def test_artifact_edge_has_8_fields(self):
+        """Test that ArtifactProvenanceEdge has exactly 8 fields."""
         field_names = list(ArtifactProvenanceEdge.model_fields.keys())
-        assert len(field_names) == 9
+        assert len(field_names) == 8
         assert set(field_names) == {
             "execution_run_id",
             "source_artifact_id",
@@ -203,7 +170,6 @@ class TestTwoDataclassPattern:
             "target_artifact_type",
             "source_role",
             "target_role",
-            "group_id",
             "step_boundary",
         }
 

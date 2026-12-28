@@ -13,16 +13,16 @@ import polars as pl
 from fsspec import AbstractFileSystem
 
 from artisan.schemas.enums import TablePath
-from artisan.storage.core.curator_view import CuratorView
+from artisan.storage.core.fixed_store_view import FixedStoreView, about_artifacts
 from artisan.storage.core.store_read_scope import (
     active_query_view,
     bind_store_reads,
-    scan_query_view,
+    require_query_view,
     with_read_scope,
 )
 
 if TYPE_CHECKING:
-    from artisan.storage.core.curator_lineage import AcceptedLineage
+    from artisan.storage.core.accepted_lineage import AcceptedLineage
     from artisan.storage.core.query_view import QueryScope, QueryView
 
 
@@ -32,9 +32,8 @@ class ProvenanceStore:
     Provides all provenance graph queries and artifact-metadata lookups
     (step numbers, types, IDs-by-type) without access to artifact content
     tables. Use ``ArtifactStore.provenance`` for the standard access path.
-
-    Attributes:
-        base_path: Root URI/path for Delta Lake tables.
+    For a curator's unit, every query counts as a wider read than its inputs,
+    except the types of the artifacts that it names.
     """
 
     def __init__(
@@ -56,10 +55,10 @@ class ProvenanceStore:
             files_root: Managed carrier root. Local stores default to the sibling
                 ``files`` directory; nonlocal stores require an explicit root.
         """
-        self.base_path = base_path
+        self._base_path = base_path
         self._fs = fs
         self._storage_options = storage_options or {}
-        self._read_scope, self.files_root = bind_store_reads(
+        self._read_scope, self._files_root = bind_store_reads(
             base_path,
             fs,
             self._storage_options,
@@ -74,8 +73,28 @@ class ProvenanceStore:
     def _view(self) -> QueryView | None:
         return active_query_view(self._fixed_view, self._read_scope)
 
-    def _scan(self, table: str | TablePath, *, direct: bool = False) -> pl.LazyFrame:
-        return scan_query_view(self._view, table, direct=direct)
+    def _note_wider_read(self) -> None:
+        if isinstance(self._fixed_view, FixedStoreView):
+            self._fixed_view.note_wider_read()
+
+    @property
+    def base_path(self) -> str:
+        """Root URI/path for Delta Lake tables."""
+        self._note_wider_read()
+        return self._base_path
+
+    @property
+    def files_root(self) -> str | None:
+        """Root URI/path for Artisan-managed external files."""
+        self._note_wider_read()
+        return self._files_root
+
+    def _scan(self, table: str | TablePath) -> pl.LazyFrame:
+        return require_query_view(self._fixed_view, self._read_scope).scan(table)
+
+    def _artifact_edges(self, *, direct: bool) -> pl.LazyFrame:
+        view = require_query_view(self._fixed_view, self._read_scope)
+        return view.artifact_edges(direct=direct)
 
     def _build_adjacency(
         self, key_index: int, value_index: int
@@ -90,7 +109,7 @@ class ProvenanceStore:
             Adjacency mapping. Empty dict when no visible edges exist.
         """
         result = (
-            self._scan(TablePath.ARTIFACT_EDGES)
+            self._artifact_edges(direct=False)
             .select(["source_artifact_id", "target_artifact_id"])
             .unique()
             .collect()
@@ -156,6 +175,7 @@ class ProvenanceStore:
             )
         )
 
+    @about_artifacts
     @with_read_scope
     def load_type_map(self, artifact_ids: list[str] | None = None) -> dict[str, str]:
         """Bulk-load artifact type strings from the index.
@@ -199,7 +219,7 @@ class ProvenanceStore:
         Args:
             target_artifact_ids: Target content IDs. Repeated IDs do not repeat
                 rows; an empty selection returns an empty frame.
-            include_roles: Include source_role, target_role, and group_id.
+            include_roles: Include source_role and target_role.
             execution_ids: Restrict to these executions when supplied. Obtain
                 current-run IDs from authoritative membership; None includes
                 all visible ordinary executions, and an empty set matches none.
@@ -212,10 +232,10 @@ class ProvenanceStore:
         """
         columns = ["source_artifact_id", "target_artifact_id"]
         if include_roles:
-            columns.extend(["source_role", "target_role", "group_id"])
+            columns.extend(["source_role", "target_role"])
         if not target_artifact_ids or (execution_ids is not None and not execution_ids):
             return pl.DataFrame(schema=dict.fromkeys(columns, pl.String))
-        edges = self._scan(TablePath.ARTIFACT_EDGES, direct=True).filter(
+        edges = self._artifact_edges(direct=True).filter(
             pl.col("target_artifact_id").is_in(target_artifact_ids)
         )
         if execution_ids is not None:
@@ -236,7 +256,7 @@ class ProvenanceStore:
             Source artifact IDs. Empty if no direct ancestors exist.
         """
         result = (
-            self._scan(TablePath.ARTIFACT_EDGES, direct=True)
+            self._artifact_edges(direct=True)
             .filter(pl.col("target_artifact_id") == artifact_id)
             .select("source_artifact_id")
             .unique()
@@ -272,7 +292,7 @@ class ProvenanceStore:
         if not source_artifact_ids:
             return {}
 
-        query = self._scan(TablePath.ARTIFACT_EDGES, direct=True).filter(
+        query = self._artifact_edges(direct=True).filter(
             pl.col("source_artifact_id").is_in(list(source_artifact_ids))
         )
 
@@ -469,7 +489,7 @@ class ProvenanceStore:
             stores select the latest run and have no curator inputs.
         """
         view = self._view
-        if not isinstance(view, CuratorView):
+        if not isinstance(view, FixedStoreView):
             msg = "Accepted lineage requires an active query of a live store"
             raise RuntimeError(msg)
         return view.accepted_lineage(before_step=before_step)
@@ -513,8 +533,8 @@ class ProvenanceStore:
             step_max: Maximum origin step number (inclusive).
             include_target_type: When True, include ``target_artifact_type``
                 column in the output.
-            include_roles: When True, include ``source_role``,
-                ``target_role``, and ``group_id`` columns.
+            include_roles: When True, include ``source_role``
+                and ``target_role`` columns.
             execution_ids: When provided, restrict edges to executions in an
                 authoritative current-run membership projection.
 
@@ -522,7 +542,7 @@ class ProvenanceStore:
             DataFrame with columns ``[source_artifact_id,
             target_artifact_id]`` (plus ``target_artifact_type`` when
             ``include_target_type`` is True; plus ``source_role``,
-            ``target_role``, ``group_id`` when ``include_roles`` is True).
+            ``target_role`` when ``include_roles`` is True).
             An edge that several executions recorded appears once. Empty with
             correct schema when no edges match.
         """
@@ -531,11 +551,11 @@ class ProvenanceStore:
         if include_target_type:
             extra_cols.append("target_artifact_type")
         if include_roles:
-            extra_cols.extend(["source_role", "target_role", "group_id"])
+            extra_cols.extend(["source_role", "target_role"])
         output_cols = [*base_cols, *extra_cols]
         empty = pl.DataFrame(schema=dict.fromkeys(output_cols, pl.String))
 
-        edges = self._scan(TablePath.ARTIFACT_EDGES)
+        edges = self._artifact_edges(direct=False)
         if execution_ids is not None:
             edges = edges.filter(pl.col("execution_run_id").is_in(execution_ids))
         edges = edges.select(output_cols).unique()
@@ -597,7 +617,7 @@ class ProvenanceStore:
         if type_col is not None:
             select_cols.append(type_col)
 
-        edges = self._scan(TablePath.ARTIFACT_EDGES).select(select_cols).collect()
+        edges = self._artifact_edges(direct=False).select(select_cols).collect()
         if edges.is_empty():
             return []
 
@@ -733,7 +753,7 @@ class ProvenanceStore:
             execution_ids is None or bool(execution_ids)
         )
         if should_walk:
-            edges_query = self._scan(TablePath.ARTIFACT_EDGES)
+            edges_query = self._artifact_edges(direct=False)
             if execution_ids is not None:
                 edges_query = edges_query.filter(
                     pl.col("execution_run_id").is_in(list(execution_ids))

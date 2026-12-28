@@ -31,7 +31,7 @@ from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.curator_view import CuratorView, capture_curator_view
+from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
 from artisan.storage.core.provenance_store import ProvenanceStore
 from artisan.storage.core.store_read_scope import RetainedStoreReadScope
 from artisan.storage.io.retained_commit import RetainedCommitter
@@ -124,7 +124,7 @@ def test_queries_refresh_while_curator_keeps_admitted_view(
         files_root=committer.files_root,
         fs=committer.fs,
         storage_options=committer.storage_options,
-        _view=CuratorView(committer, capture_curator_view(committer)),
+        _view=FixedStoreView(committer, capture_store_snapshot(committer)),
     )
     second = _measurement("second")
     _accept(committer, second, "b")
@@ -145,9 +145,6 @@ def test_queries_refresh_while_curator_keeps_admitted_view(
         == expected
     )
     assert len(frozen.get_associated({primary}, "metric")[primary]) == 1
-    assert store.capture_associated({primary: ("metric",)}) == {
-        (primary, "metric"): tuple(expected)
-    }
     assert store._read_scope is not None
     assert store._read_scope.view is None
 
@@ -222,20 +219,18 @@ def test_same_store_concurrent_queries_have_distinct_views(
     entered = threading.Event()
     release = threading.Event()
     second_entered = threading.Event()
-    views: list[CuratorView] = []
+    views: list[FixedStoreView] = []
     original = store._scan
 
     def scan(
         table: str | TablePath,
-        *,
-        direct: bool = False,
     ) -> pl.LazyFrame:
         assert store._view is not None
         views.append(store._view)
         if len(views) == 1:
             entered.set()
             assert release.wait(10)
-        return original(table, direct=direct)
+        return original(table)
 
     def second_query() -> str | None:
         assert store._view is None
@@ -307,7 +302,7 @@ def test_read_scope_rejects_conflicting_store_binding(
             committer.delta_root,
             fs=committer.fs,
             _read_scope=scope,
-            _view=CuratorView(committer, capture_curator_view(committer)),
+            _view=FixedStoreView(committer, capture_store_snapshot(committer)),
         )
 
 

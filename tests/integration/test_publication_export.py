@@ -11,7 +11,7 @@ import pytest
 
 from artisan.composites.examples import TransformAndScore
 from artisan.errors import IncompatibleStoreError
-from artisan.operations.curator import IngestCSV
+from artisan.operations.curator import IngestCSV, Merge
 from artisan.orchestration import PipelineManager, StepStatus
 from artisan.storage import ArtifactStore, PublicationExport, export_publication
 
@@ -129,6 +129,31 @@ def test_export_reopens_after_original_store_and_external_file_removal(
             artifact.verify_external_content(fs=reopened.filesystem)
     with pytest.raises(IncompatibleStoreError, match="Inspection stores are read-only"):
         ArtifactStore(str(moved))
+
+
+def test_export_contains_external_files_and_content_that_a_merge_passed_on(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "input.csv"
+    path.write_text("id,x\n0,7\n")
+    with PipelineManager.create(
+        "merged",
+        str(tmp_path / "delta"),
+        str(tmp_path / "staging"),
+        working_root=str(tmp_path / "work"),
+    ) as manager:
+        ingested = manager.run(IngestCSV, inputs=[str(path)])
+        source = ArtifactStore(str(tmp_path / "delta"))
+        types = source.provenance.load_type_map()
+        files = [key for key, value in types.items() if value == "file_ref"]
+        assert len(files) == 1
+        for inputs in ({"files": files}, {"content": ingested.output("csv")}):
+            merged = manager.run(Merge, inputs=inputs)
+            assert merged.status is StepStatus.SUCCEEDED, merged.error
+
+    publication = export_publication(source, tmp_path / "bundle", redact=())
+
+    _assert_content_and_lineage(source, publication.open_store())
 
 
 @pytest.mark.parametrize("location", ["delta", "files"])

@@ -43,7 +43,7 @@ class AnchorSpec(BaseModel):
 
     When ``pipeline_run_id``, ``step_name``, ``step_number``, or ``role`` is
     provided, anchors are selected from run-scoped accepted step membership
-    (defaulting ``pipeline_run_id=None`` to the bound curator run or latest
+    (defaulting ``pipeline_run_id=None`` to the run of a fixed view or latest
     authoritative run). Otherwise anchors are selected directly from the
     store's artifact index.
     """
@@ -261,7 +261,7 @@ def project_lineage(
     both live stores and ``PublicationExport.open_store()`` bundles.
 
     Args:
-        store: Open ``ArtifactStore`` (live store, fixed curator store, or
+        store: Open ``ArtifactStore`` (live store, one a curator receives, or
             portable ``PublicationExport.open_store()``).
         anchor: Selection specification for the base anchor rows.
         ancestors: Optional mapping of projection alias to ``AncestorSpec``.

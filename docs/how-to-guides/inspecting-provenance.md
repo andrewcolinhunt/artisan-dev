@@ -445,13 +445,14 @@ from artisan.visualization import PipelineTimings
 timings = PipelineTimings.from_delta(delta_root, pipeline_run_id=run_id)
 timings.step_timings()
 timings.execution_timings(step_number=1)
-timings.plot_steps()
+timings.execution_stats(step_number=1)
+timings.plot_execution_stats()
 ```
 
 Run-scoped execution timing includes work actually performed for that run.
 Cached outputs remain visible in results and provenance, but their historical
-execution duration is excluded. Creator execution rows report outer unit
-durations and any recorded phase durations under `invocations`.
+execution duration is excluded. Execution rows report outer unit durations and
+the seconds spent in each phase, summed over the unit's `invocations`.
 
 ## Check unexpected results
 

@@ -8,9 +8,9 @@ from pathlib import Path
 import polars as pl
 import pytest
 from fixtures.candidate_outputs import prepare_scientific
-from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
+from fixtures.curator_steps import DynamicCurator, run_curator
+from fixtures.output_references import reused_by
 from fixtures.retained_acceptance import open_committer
-from fixtures.retained_curators import admit_curator
 from fixtures.retained_results import retained_case
 
 from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
@@ -22,11 +22,9 @@ from artisan.orchestration.engine.current_outputs import (
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.schemas.orchestration.step_lifecycle import StepStatus
+from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.cache.retained_reuse import verify_cache_source
-from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_read import RetainedReadSnapshot
@@ -65,29 +63,21 @@ def test_scientific_direct_and_reuse_preserve_order_and_duplicate_occurrences(
     )
     assert len(selected) == 1
     assert selected[0].state.step_run_id == current.step_run_id
-    assert selected[0].outputs[0].occurrences == direct[0].occurrences[:2]
+    (expected,) = reused_by(current.step_run_id, direct)
+    assert selected[0].outputs[0].occurrences == expected.occurrences[:2]
 
 
 @pytest.mark.parametrize("empty", [False, True])
 def test_curator_direct_and_reuse_keep_original_producer(
     committer: RetainedCommitter, empty: bool
 ) -> None:
-    operation = DynamicCurator()
-    operation.params.empty = empty
-    coordinator, admission, reference = admit_curator(
-        committer, operation, {}, step_run_id="a" * 32, **STAMPS
+    params = {"empty": empty}
+    direct = run_curator(committer, DynamicCurator, params=params)
+    reused = run_curator(
+        committer, DynamicCurator, params=params, step_number=9, skip_cache=False
     )
-    staged, terminal, _ = stage_observed(coordinator, admission, operation)
-    assert staged.success, staged.error
-    coordinator.finish(reference, staged.execution_run_id, terminal)
-    direct = read_current_step_outputs(committer, reference.step_run_id)
-    _, _, current = admit_curator(
-        committer, operation, {}, step_run_id="b" * 32, step_number=9, **STAMPS
-    )
-    hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert isinstance(hit, CuratorCacheHit)
-    coordinator.reuse(hit)
-    assert read_current_step_outputs(committer, current.step_run_id) == direct
+    assert reused.result.disposition == StepDisposition.CACHE_HIT
+    assert reused.execution_run_id == direct.execution_run_id
     selected = read_source_run_outputs(
         committer,
         pipeline_run_id="synthetic-pipeline",
@@ -95,7 +85,15 @@ def test_curator_direct_and_reuse_keep_original_producer(
         include_prior_steps=True,
     )
     assert [item.state.step_number for item in selected] == [8, 9]
-    assert [item.outputs for item in selected] == [direct, direct]
+    first, second = (
+        [item for role in attempt.outputs for item in role.occurrences]
+        for attempt in selected
+    )
+    assert len(first) == (0 if empty else 1)
+    assert [item.artifact for item in second] == [item.artifact for item in first]
+    assert [item.reference.delivery_id for item in (*first, *second)] == [
+        direct.execution_run_id
+    ] * (2 * len(first))
 
 
 @pytest.mark.parametrize("latest", ["failed", "skipped", "pending", "running"])

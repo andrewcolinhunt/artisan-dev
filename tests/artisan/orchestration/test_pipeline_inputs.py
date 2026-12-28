@@ -8,9 +8,8 @@ from pathlib import Path
 
 import pytest
 from fixtures.candidate_outputs import external_case, prepare_scientific
-from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
+from fixtures.curator_steps import DynamicCurator, run_curator
 from fixtures.output_references import SYNTHETIC_STORE, output_reference
-from fixtures.retained_curators import admit_curator
 from fixtures.retained_results import retained_case
 
 from artisan.errors import (
@@ -21,9 +20,10 @@ from artisan.errors import (
 from artisan.execution.recording.commands import CommandRecorder
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.engine.pipeline_inputs import (
+    StoredInput,
     normalize_pipeline_inputs,
-    resolve_creator_inputs,
-    resolve_curator_inputs,
+    resolve_step_inputs,
+    resolve_stored_inputs,
 )
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.artifact.base import Artifact
@@ -174,7 +174,7 @@ def test_exact_reference_expansion_preserves_duplicates_after_later_retry(
     newer.publish_step_result(
         new_admission.step_run_id, failures={0: StepUnitFailure(error="failed retry")}
     )
-    resolved = resolve_creator_inputs(
+    resolved = resolve_step_inputs(
         frozen,
         record=_pending(committer),
         committer=committer,
@@ -202,7 +202,7 @@ def test_failed_selected_attempt_does_not_fall_back_to_old_success(
         [output_reference(admission.step_run_id, store=committer.store_identity)],
         store_identity=committer.store_identity,
     )
-    resolved = resolve_curator_inputs(
+    resolved = resolve_stored_inputs(
         frozen,
         record=_pending(committer),
         committer=committer,
@@ -229,7 +229,7 @@ def test_exact_reference_rejects_wrong_role_or_type(
         store_identity=committer.store_identity,
     )
     with pytest.raises((ValueError, StoreIntegrityError)):
-        resolve_creator_inputs(
+        resolve_step_inputs(
             frozen,
             record=_pending(committer),
             committer=committer,
@@ -250,7 +250,7 @@ def test_registered_ids_remain_unscoped_while_typed_accepted_inputs_keep_produce
         store_identity=committer.store_identity,
     )
     record = _pending(committer)
-    scientific = resolve_creator_inputs(
+    scientific = resolve_step_inputs(
         frozen,
         record=record,
         committer=committer,
@@ -261,15 +261,15 @@ def test_registered_ids_remain_unscoped_while_typed_accepted_inputs_keep_produce
     assert isinstance(scientific[1], AcceptedArtifact)
     assert isinstance(scientific[2], Artifact)
     assert scientific[1].reference == accepted.reference
-    curator = resolve_curator_inputs(
+    curator = resolve_stored_inputs(
         frozen,
         record=record,
         committer=committer,
         storage=StorageConfig(),
         check_cancelled=_check,
     )["data"]
-    assert curator[0] == curator[2] == artifact_id
-    assert isinstance(curator[1], AcceptedArtifact)
+    assert [item.artifact_id for item in curator] == [artifact_id] * 3
+    assert [item.producer for item in curator] == [None, accepted.reference, None]
 
 
 def test_curator_bare_artifacts_require_matching_existing_registration(
@@ -281,18 +281,22 @@ def test_curator_bare_artifacts_require_matching_existing_registration(
     frozen = normalize_pipeline_inputs(
         {"data": [accepted.artifact]}, store_identity=committer.store_identity
     )
-    assert resolve_curator_inputs(
+    assert resolve_stored_inputs(
         frozen,
         record=record,
         committer=committer,
         storage=StorageConfig(),
         check_cancelled=_check,
-    ) == {"data": (accepted.artifact.artifact_id,)}
+    ) == {
+        "data": (
+            StoredInput(accepted.artifact.artifact_id, accepted.artifact.artifact_type),
+        )
+    }
     changed = type(accepted.artifact).from_row(
         {**accepted.artifact.to_row(), "origin_step_number": 99}
     )
     with pytest.raises(StoreIntegrityError, match="registered content"):
-        resolve_curator_inputs(
+        resolve_stored_inputs(
             normalize_pipeline_inputs(
                 {"data": [changed]}, store_identity=committer.store_identity
             ),
@@ -306,7 +310,7 @@ def test_curator_bare_artifacts_require_matching_existing_registration(
         {"data": [absent]}, store_identity=committer.store_identity
     )
     with pytest.raises(StoreIntegrityError, match="registered content"):
-        resolve_curator_inputs(
+        resolve_stored_inputs(
             snapshot,
             record=record,
             committer=committer,
@@ -314,7 +318,7 @@ def test_curator_bare_artifacts_require_matching_existing_registration(
             check_cancelled=_check,
         )
     assert isinstance(
-        resolve_creator_inputs(
+        resolve_step_inputs(
             snapshot,
             record=record,
             committer=committer,
@@ -345,7 +349,7 @@ def test_raw_paths_register_once_preserve_repeats_and_survive_source_deletion(
         ):
             path.unlink(missing_ok=True)
 
-    resolved = resolve_creator_inputs(
+    resolved = resolve_step_inputs(
         frozen,
         record=record,
         committer=committer,
@@ -382,7 +386,7 @@ def test_post_registration_cancellation_stops_before_input_admission(
             raise CancelledError()
 
     with pytest.raises(CancelledError):
-        resolve_curator_inputs(
+        resolve_stored_inputs(
             frozen,
             record=record,
             committer=committer,
@@ -410,7 +414,7 @@ def test_resolution_requires_durable_pending_before_raw_file_access(
         "artisan.orchestration.engine.pipeline_inputs.register_raw_inputs", forbidden
     )
     with pytest.raises(PersistenceIntegrityError, match="Unknown step"):
-        resolve_creator_inputs(
+        resolve_step_inputs(
             normalize_pipeline_inputs(
                 ["missing.csv"], store_identity=committer.store_identity
             ),
@@ -441,15 +445,15 @@ def test_registered_external_creator_input_checks_the_entire_selected_carrier(
         {"data": [artifact_id]}, store_identity=committer.store_identity
     )
     record = _pending(committer)
-    assert resolve_curator_inputs(
+    assert resolve_stored_inputs(
         frozen,
         record=record,
         committer=committer,
         storage=StorageConfig(),
         check_cancelled=_check,
-    ) == {"data": (artifact_id,)}
+    ) == {"data": (StoredInput(artifact_id, accepted.artifact.artifact_type),)}
     with pytest.raises(ArtifactIntegrityError):
-        resolve_creator_inputs(
+        resolve_step_inputs(
             frozen,
             record=record,
             committer=committer,
@@ -461,23 +465,19 @@ def test_registered_external_creator_input_checks_the_entire_selected_carrier(
 def test_successful_dynamic_empty_source_does_not_invent_a_missing_role(
     committer: RetainedCommitter,
 ) -> None:
-    operation = DynamicCurator()
-    operation.params.empty = True
-    coordinator, admission, reference = admit_curator(
-        committer, operation, {}, step_run_id="a" * 32, step_number=7, **STAMPS
+    source = run_curator(
+        committer, DynamicCurator, params={"empty": True}, step_number=7
     )
-    staged, terminal, _ = stage_observed(coordinator, admission, operation)
-    coordinator.finish(reference, staged.execution_run_id, terminal)
     frozen = normalize_pipeline_inputs(
         {
             "data": output_reference(
-                reference.step_run_id, role="invented", store=committer.store_identity
+                source.step_run_id, role="invented", store=committer.store_identity
             )
         },
         store_identity=committer.store_identity,
     )
     with pytest.raises(ValueError, match="no output role"):
-        resolve_curator_inputs(
+        resolve_stored_inputs(
             frozen,
             record=_pending(committer),
             committer=committer,
@@ -503,7 +503,7 @@ def test_repeated_attempt_references_each_check_their_declared_type(
         store_identity=committer.store_identity,
     )
     with pytest.raises(StoreIntegrityError, match="type"):
-        resolve_creator_inputs(
+        resolve_step_inputs(
             frozen,
             record=_pending(committer),
             committer=committer,

@@ -10,7 +10,7 @@ from typing import Any
 import polars as pl
 import pytest
 from fixtures.composition_operations import Transform, structure
-from fixtures.curator_cache import DynamicCurator
+from fixtures.curator_steps import DynamicCurator
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 

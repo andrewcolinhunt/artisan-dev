@@ -10,13 +10,16 @@ from dataclasses import dataclass, field
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.composites.base.compiled import CompiledPlan
+from artisan.execution.admitted_worker import open_view
 from artisan.execution.assignment_transport import (
     AdmittedAssignment,
     AssignmentDispatch,
     WorkerExecutionContext,
 )
-from artisan.execution.composition import execute_compiled_plan
+from artisan.execution.composition import PlanExecution, execute_compiled_plan
 from artisan.execution.compute.local import LocalExecuteRouter
+from artisan.execution.curator_unit import execute_curator_unit
+from artisan.execution.exceptions import AssignmentExecutionError
 from artisan.execution.executor import Executor
 from artisan.execution.scientific_failure import assignment_science
 from artisan.execution.worker_reply import capture_delivery_diagnostics_slot
@@ -36,9 +39,11 @@ from artisan.schemas.orchestration.step_lifecycle import (
     CancellationAcknowledgement,
     CancellationStatus,
 )
-from artisan.storage.io.admission import load_staged_admission
+from artisan.storage.core.artifact_store import ArtifactStore
+from artisan.storage.io.admission import CapturedAdmission, load_staged_admission
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_seal import stage_retained_result
+from artisan.storage.io.streamed_seal import StreamedResult, stage_streamed_result
 from artisan.utils.command_supervisor import close_command_scope
 
 
@@ -147,6 +152,23 @@ class NativeRunner:
         self, assignment: AdmittedAssignment, dispatch: AssignmentDispatch
     ) -> SealedDelivery:
         delivery = DeliveryIdentity.new(assignment.admission.attempt)
+        try:
+            return self._deliver(assignment, dispatch, delivery)
+        except AssignmentExecutionError as error:
+            raise AssignmentExecutionError(
+                str(error),
+                phase=error.phase,
+                call_path=error.call_path,
+                delivery=delivery,
+                error_envelope=error.error_envelope,
+            ) from None
+
+    def _deliver(
+        self,
+        assignment: AdmittedAssignment,
+        dispatch: AssignmentDispatch,
+        delivery: DeliveryIdentity,
+    ) -> SealedDelivery:
         context = WorkerExecutionContext.from_dispatch(assignment, dispatch)
         fs = LocalFileSystem()
         with (
@@ -158,39 +180,69 @@ class NativeRunner:
             Executor(working_root=context.working_root) as executor,
             assignment_science(),
         ):
-            boundary = captured.record.boundary
-            roots = {
-                address
-                for values in boundary.input_roles().values()
-                for address in values
-            }
-            result = execute_compiled_plan(
-                assignment.plan,
-                {
-                    role: [captured.artifacts[address] for address in values]
-                    for role, values in boundary.input_roles().items()
-                },
-                executor,
-                invocation_id=delivery.attempt.assignment.assignment_id,
-                execute_adapter=lambda _operation, _path: LocalExecuteRouter(),
-                context_artifacts={
-                    address: artifact
-                    for address, artifact in captured.artifacts.items()
-                    if address not in roots
-                },
-                frozen_context=boundary.frozen_context,
-                input_attribution=boundary.input_attribution,
-                expected_input_context_digest=delivery.attempt.input_context_digest,
-                step_number=captured.record.step_number,
-                fs=fs,
+            store = open_view(captured.record, context)
+            result = self._run_plan(
+                assignment.plan, captured, delivery, executor, store
             )
             assert close_command_scope()
+            staging_root = str(context.output_staging_root)
+            successful = SuccessfulDelivery(
+                delivery=delivery,
+                computation_complete=True,
+                cleanup_complete=True,
+                read_beyond_inputs=store is not None and store.read_beyond_inputs,
+            )
+            if isinstance(result, StreamedResult):
+                return stage_streamed_result(staging_root, successful, result, fs=fs)
             return stage_retained_result(
-                str(context.output_staging_root),
-                SuccessfulDelivery(
-                    delivery=delivery, computation_complete=True, cleanup_complete=True
-                ),
+                staging_root,
+                successful,
                 result.projection,
                 result.retained_artifacts,
                 fs=fs,
+                metadata=result.metadata,
             )
+
+    @staticmethod
+    def _run_plan(
+        plan: CompiledPlan,
+        captured: CapturedAdmission,
+        delivery: DeliveryIdentity,
+        executor: Executor,
+        artifact_store: ArtifactStore | None,
+    ) -> PlanExecution | StreamedResult:
+        boundary = captured.record.boundary
+        artifacts = captured.artifacts
+        if artifacts is None:
+            assert artifact_store is not None
+            return execute_curator_unit(
+                plan,
+                boundary,
+                executor,
+                invocation_id=delivery.attempt.assignment.assignment_id,
+                step_number=captured.record.step_number,
+                artifact_store=artifact_store,
+            )
+        roots = {
+            address for values in boundary.input_roles().values() for address in values
+        }
+        return execute_compiled_plan(
+            plan,
+            {
+                role: [artifacts[address] for address in values]
+                for role, values in boundary.input_roles().items()
+            },
+            executor,
+            invocation_id=delivery.attempt.assignment.assignment_id,
+            execute_adapter=lambda _operation, _path: LocalExecuteRouter(),
+            context_artifacts={
+                address: artifact
+                for address, artifact in artifacts.items()
+                if address not in roots
+            },
+            frozen_context=boundary.frozen_context,
+            input_attribution=boundary.input_attribution,
+            expected_input_context_digest=delivery.attempt.input_context_digest,
+            step_number=captured.record.step_number,
+            fs=LocalFileSystem(),
+        )

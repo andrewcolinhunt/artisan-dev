@@ -9,6 +9,7 @@ from typing import Any, ClassVar
 
 import polars as pl
 import pytest
+from fixtures.output_references import reused_by
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 from fixtures.run_outputs import commit_outputs
@@ -19,22 +20,17 @@ from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.operations.curator.ingest_pipeline_step import IngestPipelineStep
 from artisan.operations.curator.merge import Merge
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
-from artisan.orchestration.engine.retained_curator import CuratorResults
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.pipeline_manager import PipelineManager
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.csv import CSVArtifact
 from artisan.schemas.artifact.metric import MetricArtifact
 from artisan.schemas.artifact.types import ArtifactTypes
-from artisan.schemas.enums import TablePath
-from artisan.schemas.execution.curator_admission import CuratorAdmissionReference
-from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.io.curator_plan import CuratorCommitPlan, read_curator_plan
-from artisan.storage.io.curator_reuse_plan import CuratorReusePlan
 
 
 class DynamicCurator(OperationDefinition):
@@ -172,12 +168,6 @@ def test_dynamic_cache_preserves_metadata_and_exact_source(
 ) -> None:
     with _create(tmp_path) as pipeline:
         original = _run(pipeline, params={"empty": empty})
-        source = read_curator_plan(
-            pipeline_store(pipeline).delta_root,
-            original.step_run_id,
-            pipeline_store(pipeline).fs,
-        )
-        assert isinstance(source, CuratorCommitPlan)
     with _create(tmp_path) as pipeline:
         runner = NativePipelineRunner(pipeline_store(pipeline))
         reused = pipeline.run(
@@ -185,24 +175,14 @@ def test_dynamic_cache_preserves_metadata_and_exact_source(
         )
         assert reused.status == StepStatus.SUCCEEDED, reused.error
         assert reused.disposition == StepDisposition.CACHE_HIT
-        assert runner.curator_launches == 0
+        assert runner.packs == []
         assert reused.output_types == original.output_types
         assert reused.metadata.get("authored") == original.metadata["authored"]
         assert reused.step_run_id != original.step_run_id
-        plan = read_curator_plan(
-            pipeline_store(pipeline).delta_root,
-            reused.step_run_id,
-            pipeline_store(pipeline).fs,
+        store = pipeline_store(pipeline)
+        assert read_current_step_outputs(store, reused.step_run_id) == reused_by(
+            reused.step_run_id, read_current_step_outputs(store, original.step_run_id)
         )
-        assert isinstance(plan, CuratorReusePlan)
-        assert plan.source.step_run_id == original.step_run_id
-        assert plan.source.plan_digest == source.plan_digest
-        execution = source.table(TablePath.EXECUTIONS.value)
-        assert execution is not None
-        assert plan.source.execution_run_id == execution.row_keys[0][0]
-        assert read_current_step_outputs(
-            pipeline_store(pipeline), reused.step_run_id
-        ) == read_current_step_outputs(pipeline_store(pipeline), original.step_run_id)
         persisted = (
             pipeline_tracker(pipeline)
             .current_state(reused.step_run_id)
@@ -237,17 +217,7 @@ def test_metadata_collisions_fail_before_worker_timings(
             read_current_step_outputs(pipeline_store(pipeline), result.step_run_id)
             == ()
         )
-        plan = read_curator_plan(
-            pipeline_store(pipeline).delta_root,
-            result.step_run_id,
-            pipeline_store(pipeline).fs,
-        )
-        assert isinstance(plan, CuratorCommitPlan)
-        with pipeline_store(pipeline)._read_snapshot() as read:
-            read.verify_effect(plan, TablePath.EXECUTIONS.value)
-            execution = read.effect_row(plan, TablePath.EXECUTIONS.value)
-        assert execution["success"] is False
-        assert "collision" not in (execution["metadata"] or "")
+        assert "collision" not in json.dumps(result.metadata)
 
 
 def test_ingest_public_result_preserves_exact_source_metadata(tmp_path: Path) -> None:
@@ -316,46 +286,6 @@ def test_reopen_rejects_dynamic_payload_not_matching_committed_evidence(
         _resume(pipeline)
 
 
-@pytest.mark.parametrize("change", ["role", "type", "metadata"])
-def test_dynamic_summary_must_match_seal_before_publication(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
-) -> None:
-    original = CuratorResults.finish
-
-    def forged(
-        self: CuratorResults,
-        reference: CuratorAdmissionReference,
-        execution_run_id: str,
-        result: StepResult,
-        **kwargs: Any,
-    ) -> StepResult:
-        updates = {
-            "role": {
-                "output_roles": frozenset({"invented"}),
-                "output_types": {"invented": "csv"},
-            },
-            "type": {"output_types": {"found": "metric"}},
-            "metadata": {"metadata": {"authored": "forged"}},
-        }[change]
-        return original(
-            self,
-            reference,
-            execution_run_id,
-            result.model_copy(update=updates),
-            **kwargs,
-        )
-
-    monkeypatch.setattr(CuratorResults, "finish", forged)
-    with _create(tmp_path) as pipeline:
-        result = _run(pipeline)
-        assert result.status == StepStatus.FAILED
-        assert not result.output_roles
-        assert (
-            read_current_step_outputs(pipeline_store(pipeline), result.step_run_id)
-            == ()
-        )
-
-
 def test_completed_dynamic_output_feeds_downstream_before_and_after_resume(
     tmp_path: Path,
 ) -> None:
@@ -373,7 +303,7 @@ def test_completed_dynamic_output_feeds_downstream_before_and_after_resume(
 
 
 @pytest.mark.parametrize("operation", [DynamicCurator, StaticCurator])
-def test_candidate_cannot_change_dynamic_marker_before_publication(
+def test_a_step_row_with_a_changed_dynamic_marker_is_refused(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     operation: type[OperationDefinition],
@@ -398,19 +328,8 @@ def test_candidate_cannot_change_dynamic_marker_before_publication(
         )
         with pytest.raises(PersistenceIntegrityError, match="changed owner metadata"):
             future.result()
-        (state,) = pipeline_tracker(pipeline).load_current_states(
-            pipeline.config.pipeline_run_id
-        )
-        step_run_id = state.step_run_id
-        assert (
-            read_curator_plan(
-                pipeline_store(pipeline).delta_root,
-                step_run_id,
-                pipeline_store(pipeline).fs,
-            )
-            is None
-        )
-        with pytest.raises(StoreIntegrityError, match="not terminal"):
+        step_run_id = future.dispatched_attempts()[0].assignment.step_run_id
+        with pytest.raises(PersistenceIntegrityError, match="changed owner metadata"):
             read_current_step_outputs(pipeline_store(pipeline), step_run_id)
     finally:
         pipeline.close()

@@ -56,8 +56,6 @@ def test_modal_runner_implements_assignment_runner_only(tmp_path: Path) -> None:
     selected = ModalRunner(Environment.from_pixi(tmp_path / "pixi.toml"), "sample")
     assert isinstance(selected, AssignmentRunner)
     assert not isinstance(selected, CuratorRunner)
-    for removed in ("prepare_curator", "resolve_curator", "launch_curator"):
-        assert not hasattr(selected, removed)
 
 
 def test_cache_root_follows_artisan_setting(

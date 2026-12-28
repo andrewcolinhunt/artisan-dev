@@ -33,7 +33,7 @@ from artisan.execution.utils import finalize_artifacts
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.operations.base.per_artifact import PerArtifact
 from artisan.schemas.artifact.base import Artifact
-from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.specs.input_models import (
     ExecuteInput,
     FrozenInputContext,

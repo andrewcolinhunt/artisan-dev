@@ -8,11 +8,9 @@ from dataclasses import dataclass
 import polars as pl
 
 from artisan.errors import StoreIntegrityError
-from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.core.execution_source import (
-    CuratorExecutionSource,
     ExecutionSource,
     FailedScientificExecutionSource,
     ScientificExecutionSource,
@@ -22,13 +20,8 @@ from artisan.storage.core.step_history import (
     read_step_history,
     select_current_steps,
 )
-from artisan.storage.io.curator_plan import CuratorCommitPlan
-from artisan.storage.io.curator_reuse_plan import CuratorReusePlan
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_metadata import (
-    read_curator_source_metadata,
-    read_terminal_metadata,
-)
+from artisan.storage.io.retained_metadata import read_terminal_metadata
 from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.storage.io.step_result_plan import (
     CurrentStepUnits,
@@ -102,28 +95,13 @@ def _step_members(
         msg = "Successful step has no completed execution selection"
         raise StoreIntegrityError(msg)
     plan = snapshot.completed_control_plan(owner)
-    if not isinstance(plan, (StepResultPlan, CuratorCommitPlan, CuratorReusePlan)):
+    if not isinstance(plan, StepResultPlan):
         msg = "Current step has an incompatible execution selection"
         raise StoreIntegrityError(msg)
-    terminal = read_terminal_metadata(snapshot, plan)
-    if terminal != state.to_step_result():
+    if read_terminal_metadata(snapshot, plan) != state.to_step_result():
         msg = "Current step differs from its completed execution selection"
         raise StoreIntegrityError(msg)
-    if isinstance(plan, StepResultPlan):
-        yield from _scientific_members(snapshot, state, plan, resolve)
-        return
-    if (
-        isinstance(plan, CuratorCommitPlan)
-        and plan.table(TablePath.EXECUTIONS.value) is None
-        and terminal.status in {StepStatus.FAILED, StepStatus.CANCELLED}
-    ):
-        return
-    selected, row = read_curator_source_metadata(snapshot, plan, terminal)
-    source = resolve(row["execution_run_id"])
-    if not isinstance(source, CuratorExecutionSource) or source.plan != selected:
-        msg = "Selected curator execution differs from its original source"
-        raise StoreIntegrityError(msg)
-    yield ExecutionMembership(state, None, source, isinstance(plan, CuratorReusePlan))
+    yield from _scientific_members(snapshot, state, plan, resolve)
 
 
 def _scientific_members(

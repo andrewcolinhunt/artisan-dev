@@ -16,7 +16,6 @@ from artisan.utils.hashing import (
     compute_execution_spec_id,
     compute_step_spec_id,
     compute_stream_digest,
-    serialize_params,
 )
 
 
@@ -637,7 +636,7 @@ def test_public_env_named_parameter_remains_cache_affecting():
 
     one = AnnotationParameter()
     two = AnnotationParameter(params={"public_env": "second"})
-    assert serialize_params(one)["public_env"] == "first"
+    assert one.params.model_dump(mode="json")["public_env"] == "first"
     assert compute_execution_spec_id(
-        one.name, {}, serialize_params(one)
-    ) != compute_execution_spec_id(two.name, {}, serialize_params(two))
+        one.name, {}, one.params.model_dump(mode="json")
+    ) != compute_execution_spec_id(two.name, {}, two.params.model_dump(mode="json"))

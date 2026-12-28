@@ -37,7 +37,7 @@ from artisan.execution.assignment_reply import AssignmentReply, AssignmentReplyC
 from artisan.execution.assignment_transport import (
     AdmittedAssignment,
     AssignmentDispatch,
-    CuratorDispatch,
+    PipelineDispatch,
     WorkerExecutionContext,
 )
 from artisan.execution.exceptions import AssignmentExecutionError
@@ -49,12 +49,11 @@ from artisan.execution.recording.delivery_diagnostics import (
 )
 from artisan.execution.recording.retained_replay import read_replay_configuration
 from artisan.execution.worker_bootstrap import serialize_worker_call
-from artisan.operations.base import OperationDefinition
 from artisan.operations.curator import Filter, Merge
 from artisan.operations.examples import DataGenerator
 from artisan.orchestration import PipelineManager, replay_execution
-from artisan.orchestration._creator_step import CreatorStep
 from artisan.orchestration._step_queue import RunSteps
+from artisan.orchestration._unit_step import UnitStep
 from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
 from artisan.orchestration.engine.pipeline_submission import freeze_submission
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
@@ -63,7 +62,7 @@ from artisan.orchestration.runners.assignment import (
     AssignmentRunner,
     AssignmentSoftware,
 )
-from artisan.orchestration.runners.curator import CuratorHandle, CuratorRunner
+from artisan.orchestration.runners.curator import CuratorRunner
 from artisan.orchestration.runners.local import LocalRunner
 from artisan.schemas.artifact.external_descriptor import (
     ExternalFile,
@@ -71,7 +70,6 @@ from artisan.schemas.artifact.external_descriptor import (
     PreparedExternalFiles,
     expected_receipt_digest,
 )
-from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
@@ -109,7 +107,6 @@ from artisan.storage.io.admission import (
     load_staged_admission,
     publish_admission,
 )
-from artisan.storage.io.curator_plan import CuratorCommitPlan, read_curator_plan
 from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
 from artisan.storage.io.retained_store import create_retained_store
 from artisan.utils.command_supervisor import (
@@ -622,7 +619,7 @@ def test_creator_step_rejects_seal_uri_outside_staging_root(
         output_roles_json='["structure"]',
         output_types_json='{"structure":"csv"}',
     )
-    step = CreatorStep(
+    step = UnitStep(
         record,
         source=freeze_submission(
             Transform,
@@ -795,7 +792,7 @@ def test_creator_step_publishes_inline_diagnostics_before_progress_failure_for_a
         output_roles_json='["metrics","structure"]',
         output_types_json='{"metrics":"metric","structure":"csv"}',
     )
-    step = CreatorStep(
+    step = UnitStep(
         record,
         source=freeze_submission(
             PredictMeasure,
@@ -849,7 +846,7 @@ def test_creator_step_publishes_inline_diagnostics_before_progress_failure_for_a
         assert "synthetic-secret" not in replay_cfg.model_dump_json()
 
 
-def test_curator_and_creator_runner_confinement(tmp_path: Path) -> None:
+def test_only_a_curator_runner_accepts_curators(tmp_path: Path) -> None:
     class _AssignmentOnlyRunner:
         name = "assignment-only"
 
@@ -876,40 +873,9 @@ def test_curator_and_creator_runner_confinement(tmp_path: Path) -> None:
             self.calls += 1
             return ()
 
-    class _CuratorOnlyRunner:
-        name = "curator-only"
-
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def resolve_curator(
-            self,
-            operation: OperationDefinition,
-            runner_resources: RunnerResources,
-            *,
-            application_modules: tuple[str, ...] = (),
-        ) -> AssignmentSoftware:
-            self.calls += 1
-            return NativeSoftware()
-
-        def launch_curator(
-            self,
-            curator: Any,
-            *,
-            software: AssignmentSoftware,
-            dispatch: CuratorDispatch,
-        ) -> CuratorHandle:
-            self.calls += 1
-            msg = "should not launch"
-            raise AssertionError(msg)
-
     assignment_only = _AssignmentOnlyRunner()
-    curator_only = _CuratorOnlyRunner()
     assert isinstance(assignment_only, AssignmentRunner)
     assert not isinstance(assignment_only, CuratorRunner)
-    assert isinstance(curator_only, CuratorRunner)
-    assert not isinstance(curator_only, AssignmentRunner)
-    assert isinstance(LocalRunner(), AssignmentRunner)
     assert isinstance(LocalRunner(), CuratorRunner)
 
     with PipelineManager.create(
@@ -927,6 +893,12 @@ def test_curator_and_creator_runner_confinement(tmp_path: Path) -> None:
             Merge, inputs=[generated.output("structure")], step_runner=native
         )
         assert merged.status == StepStatus.SUCCEEDED
+        filtered = pipeline.run(
+            Filter,
+            inputs={"passthrough": generated.output("structure")},
+            step_runner=native,
+        )
+        assert filtered.status == StepStatus.SUCCEEDED, filtered.error
 
         before_steps = len(pipeline)
         for curator_op, inputs in (
@@ -940,49 +912,27 @@ def test_curator_and_creator_runner_confinement(tmp_path: Path) -> None:
         assert assignment_only.calls == 0
         assert len(pipeline) == before_steps
 
-        with pytest.raises(TypeError, match="AssignmentRunner"):
-            pipeline.submit(
-                Transform,
-                inputs={"structure": generated.output("structure")},
-                step_runner=curator_only,
+        merge_exec_id, filter_exec_id = (
+            pipeline._steps.attempts[step.step_run_id]
+            .handles[0]
+            .result()
+            .delivery.delivery_id
+            for step in (merged, filtered)
+        )
+
+    for curator_op, exec_id in ((Filter, filter_exec_id), (Merge, merge_exec_id)):
+        with pytest.raises(TypeError, match="CuratorRunner"):
+            replay_execution(
+                exec_id,
+                delta_root=str(tmp_path / "delta"),
+                operation=curator_op,
+                step_runner=assignment_only,
+                working_root=tmp_path / "replay-work-curator",
+                staging_root=str(tmp_path / "replay-staging-curator"),
             )
-        assert curator_only.calls == 0
-        assert len(pipeline) == before_steps
-
-        committer = pipeline_store(pipeline)
-        plan = read_curator_plan(committer.delta_root, merged.step_run_id, committer.fs)
-        assert isinstance(plan, CuratorCommitPlan)
-        execution_table = plan.effects.table(TablePath.EXECUTIONS.value)
-        assert execution_table is not None
-        ((curator_exec_id,),) = execution_table.row_keys
-        creator_receipt = (
-            pipeline._steps.attempts[generated.step_run_id].handles[0].result()
-        )
-        creator_exec_id = creator_receipt.delivery.delivery_id
-
-    with pytest.raises(TypeError, match="CuratorRunner"):
-        replay_execution(
-            curator_exec_id,
-            delta_root=str(tmp_path / "delta"),
-            operation=Merge,
-            step_runner=assignment_only,
-            working_root=tmp_path / "replay-work-curator",
-            staging_root=str(tmp_path / "replay-staging-curator"),
-        )
     assert assignment_only.calls == 0
 
-    with pytest.raises(TypeError, match="AssignmentRunner"):
-        replay_execution(
-            creator_exec_id,
-            delta_root=str(tmp_path / "delta"),
-            operation=Transform,
-            step_runner=curator_only,
-            working_root=tmp_path / "replay-work-creator",
-            staging_root=str(tmp_path / "replay-staging-creator"),
-        )
-    assert curator_only.calls == 0
-
-    with pytest.raises(TypeError, match="AssignmentRunner or CuratorRunner"):
+    with pytest.raises(TypeError, match="implement AssignmentRunner"):
         PipelineManager.create(
             "bad-runner",
             str(tmp_path / "bad-delta"),
@@ -1138,7 +1088,7 @@ def test_dispatch_and_context_carry_public_names_and_refuse_credentials(
     tmp_path: Path,
 ) -> None:
     root = str(tmp_path)
-    curator = CuratorDispatch(
+    pipeline = PipelineDispatch(
         root,
         root,
         root,
@@ -1147,7 +1097,7 @@ def test_dispatch_and_context_carry_public_names_and_refuse_credentials(
         runtime_env=RUNTIME_ENV,
         public_runtime_env=PUBLIC_RUNTIME_ENV,
     )
-    dispatch = curator.for_assignments()
+    dispatch = pipeline.for_assignments()
     unit = AdmittedAssignment(
         compile_definition(Transform),
         AdmissionReference(
@@ -1155,7 +1105,7 @@ def test_dispatch_and_context_carry_public_names_and_refuse_credentials(
         ),
     )
     context = WorkerExecutionContext.from_dispatch(unit, dispatch)
-    for carrier in (curator, dispatch, context):
+    for carrier in (pipeline, dispatch, context):
         assert carrier.public_runtime_env == PUBLIC_RUNTIME_ENV
         with pytest.raises(ValueError, match="recognized credential") as error:
             replace(carrier, public_runtime_env=("API_KEY",))
@@ -1172,7 +1122,7 @@ def test_dispatch_context_and_staged_admission_reject_parent_traversal(
     with pytest.raises(ValueError, match="normalized absolute path"):
         WorkerExecutionContext(valid, traversal, valid, valid)
     with pytest.raises(ValueError, match="normalized absolute path"):
-        CuratorDispatch(str(valid), str(valid), str(valid), StorageConfig(), traversal)
+        PipelineDispatch(str(valid), str(valid), str(valid), StorageConfig(), traversal)
     ref = AdmissionReference(
         attempt=_attempt(compile_definition(Transform)), record_digest="d" * 32
     )

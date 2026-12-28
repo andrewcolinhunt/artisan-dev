@@ -94,7 +94,7 @@ pipeline.run(
 | **Purpose** | Heavy computation, file I/O | Route, filter, merge, or ingest artifacts |
 | **Execution** | Three phases (`preprocess` / `execute_function` / `postprocess`) | Single `execute_curator` method |
 | **Resources** | Lifecycle scratch and declared input materialization | Scratch for one invocation and a fixed store view |
-| **Dispatch** | Any `AssignmentRunner` (local, Modal, or external provider) | Any `CuratorRunner` (local or external provider; `ModalRunner` implements `AssignmentRunner` only and rejects curators) |
+| **Dispatch** | Any `AssignmentRunner` (local, Modal, or external provider) | A runner that supports curators (local or external provider; `ModalRunner` refuses them) |
 | **Returns** | `ArtifactResult` containing any new artifacts | `ArtifactResult`, `ArtifactStreamResult`, or `PassthroughResult` |
 
 ---
@@ -118,6 +118,9 @@ return PassthroughResult(
 ```
 
 The `passthrough` dict maps output role names to lists of artifact ID strings.
+
+Return only IDs of inputs; any other ID fails the step. An output role keeps the order
+and the repeats of the returned list.
 
 ### `ArtifactResult` — create new artifacts
 
@@ -287,12 +290,54 @@ for artifact_id in inputs["dataset"]["artifact_id"]:
     metrics = inputs.associated_artifacts(artifact_id, "metric")
 ```
 
-The framework captures all declared memberships before cache lookup. Types and
-exact IDs, including empty memberships, participate in both cache keys and are
-saved for diagnostic replay. The accessor loads that captured membership without
-discovering newer associations. Undeclared primary/type pairs raise `ValueError`.
-Use it instead of live association discovery when those artifacts affect the
-result.
+These are the artifacts that a step derived directly from the output you supply, the
+same ones that a creator is given. An equal artifact from another step or an earlier
+run does not add its own. If two inputs of the step have the same ID, that ID has the
+artifacts of both. An input given by ID alone has everything that any step derived
+from that ID.
+
+The framework finds the associated artifacts before it looks for an earlier result.
+They count as inputs: a step is reused only when they are the same, and replay uses
+the same ones. Undeclared primary/type pairs raise `ValueError`. Use this instead of
+searching the store when those artifacts affect the result.
+
+(when-a-curator-is-reused)=
+### When a curator is reused
+
+A curator runs as one unit. Its result is reused when the settings, the software, and
+the content, names, roles and order of its inputs match, and when the curator read
+nothing else from the store. A curator that read more runs again every time, because
+its result can change when the store does. The run output then says
+`curator searches the store`.
+
+| Reading only the inputs | Reading more of the store |
+| --- | --- |
+| `get_artifact`, `get_artifacts_by_type`, `load_metrics_df`, `load_type_map` and `load_original_names` with IDs of inputs or their associated artifacts | The same methods with any other ID |
+| `artifact_store.filesystem.open` for reading the file of an input, as `read_content(fs=...)` does | Any other use of `artifact_store.filesystem` outside `files_root` |
+| Files in `artifact_store.files_root` | Queries such as `artifact_store.provenance`, `load_artifact_ids_by_type` and lineage |
+
+Artifacts, metrics and names that these methods return are checked against the artifact
+ID. If the stored content is damaged or missing, the method raises
+`ArtifactIntegrityError`.
+
+A curator that reads other files, a network service, or another store through its own
+code must set `cacheable = False`, as a creator must.
+
+### Read and write files
+
+Read the file of an input through `artifact_store.filesystem`. The bytes must match the
+digest that was recorded for that input. If the file changed, the step fails, even when
+the curator catches the error.
+
+To write files, use `artifact_store.files_root`. It is an empty directory for one run of
+the step. Return an artifact that names the file, and Artisan checks the file and keeps
+it with the result. Other files in the directory are not kept, and a failed or stopped
+step leaves nothing that a later step can see. A curator cannot write to the store.
+
+### Credentials
+
+Artisan refuses a curator whose parameters contain a credential, as it does for creators.
+See [Supply credentials safely](debugging-executions.md#supply-credentials-safely).
 
 ---
 
@@ -598,8 +643,12 @@ see how many artifacts would survive after each criterion.
 
 ### Merge
 
-Union multiple artifact streams into one. The curator routes IDs without
-consuming artifact content. Pipeline preparation still verifies input integrity.
+Union multiple artifact streams into one. The output keeps the order of the streams
+and of the artifacts in each stream, and an artifact that is supplied twice is in the
+output twice. The operation routes IDs and loads no artifact. Before the result is
+accepted or reused, the controller checks that each input is a recorded output of its
+producer and that its stored row or file is unchanged. This reads the content of all
+inputs once, in bounded memory.
 
 ```python
 from artisan.operations.curator import Merge

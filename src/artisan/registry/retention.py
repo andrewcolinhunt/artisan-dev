@@ -472,6 +472,7 @@ def _extract_callbacks(recipe: ExecutionRecipe) -> list[EphemeralCallbackRetenti
                 )
                 for item in cb_analysis.ephemeral_outputs
             ]
+        assert cb.definition.kind != "curator"
         callbacks.append(
             EphemeralCallbackRetention(
                 key=cb.key,
@@ -552,6 +553,7 @@ def _analyze_composite_recipe(recipe: ExecutionRecipe) -> _RecipeAnalysis:
             call_path = (*prefix, call.name)
             input_labels = {b.role: resolve_labels(b) for b in call.inputs}
             input_producers = {b.role: resolve_producers(b) for b in call.inputs}
+            assert call.recipe.definition.kind != "curator"
             calls.append(
                 CompositeCallMetadata(
                     call_path=list(call_path),

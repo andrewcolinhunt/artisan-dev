@@ -26,7 +26,7 @@ and `Executor`), see [Operations Model](operations-model.md) and
 ```
 
 The diagram follows a creator. A curator worker calls `execute_curator`
-with the admitted input roles and store view. A creator unit can be accepted
+with the admitted input roles and a view of the store. A creator unit can be accepted
 while its siblings are still running. The step’s published result determines
 which outputs downstream steps can use. See
 [Architecture Overview](architecture-overview.md#the-orchestrator-worker-split).
@@ -59,7 +59,7 @@ the generator’s future selects the same attempt and waits for that selection.
 | Start at | What to look for |
 | --- | --- |
 | `PipelineManager.submit` | The manager captures the caller's choices and upstream references in one `CapturedStepRequest`. The queue records a pending attempt before compiling the creator. |
-| `CreatorStep.execute` | Each `UnitInputs` contains the ordered input occurrences and their artifacts. The coordinator authorizes the units, checks for reuse and reserves worker launches. |
+| `UnitStep.execute` | Each `UnitInputs` contains the ordered input occurrences and their artifacts. The coordinator authorizes the units, checks for reuse and reserves worker launches. |
 | `invoke_operation` in `execution/invocation.py` | Follow preprocess, routing and postprocess. The router calls `execute_function` in the worker or runs a managed command. Postprocess receives collected execute files and return values alongside the original input occurrences. |
 | `RetainedCommitter.accept` | The store verifies the worker's receipt and staged files before committing a unit. |
 | `RetainedStepResults.publish_step_result` and `outputs` | The store records the selected outcomes for this step attempt. A downstream reference reads the selected members of its role after publication completes. |
@@ -113,12 +113,18 @@ It never reuses the source step-run ID.
 **Execution-level cache** checks each admitted scientific unit. Its identity
 includes the compiled recipe and parameters, exact input semantics, and resolved
 software. A hit selects an accepted source delivery while other units may
-execute. Whole-step and per-unit reuse retain the source's ordered outputs and
-producer attribution.
+execute. Whole-step and per-unit reuse retain the source's ordered outputs.
 
-Input identity includes role, order, type, content ID, selected producer, and
-frozen associations and references. Fresh consuming IDs are normalized; changing
-the selected producer or dependency context changes the identity.
+A reused output names two things: the delivery that computed it, and the unit of
+the current run that accepted it. Lineage pairing and associated artifacts follow
+the inputs of the accepting unit, so they give the same answers as a run without
+reuse. The records still say which step attempt computed the result.
+
+Input identity includes role, order, type, content ID, and frozen associations
+and references. It leaves out which step or run produced an input, so an input
+computed again with equal content still matches. The content ID covers an
+artifact's name and metadata as well as its bytes. Each admitted unit stores the
+key made from this identity, and a lookup compares stored keys.
 
 ```
 prev = pipeline.run(definition=PrevOp, ...)
@@ -232,9 +238,21 @@ an operation error. Set `preserve_working=True` to keep them for diagnosis.
 ### Curator operations: the lightweight path
 
 [Curators](operations-model.md#the-curator-lifecycle) receive input DataFrames
-and a bound store view in a provider-placed worker. They do not use the creator's
+and a read-only view of the store in a provider-placed worker. They do not use the creator's
 sandbox, materialization, or three-phase lifecycle. Process isolation lets the
 operating system reclaim their memory after execution.
+
+A curator step has one unit that is admitted, accepted, recovered, and reused like a
+creator unit. The admission names the producer of each input instead of copying its
+content, and says which commits the worker can see. Later commits do not change what a
+running curator reads. The controller verifies the content of the inputs, a batch at a
+time, before it accepts the result, before it completes an interrupted step, and before
+it reuses an earlier result. If a stored row or file was changed or removed, the step
+fails.
+
+The result also says whether the curator read more of the store than its inputs. Such a
+result is never reused. See
+[when a curator is reused](../how-to-guides/writing-curator-operations.md#when-a-curator-is-reused).
 
 File ingestion can return an `ArtifactStreamResult`. The worker converts,
 validates, finalizes, and stages one draft before requesting the next. It retains
@@ -307,12 +325,12 @@ See [Provenance System](provenance-system.md) for the declaration contract.
 
 ## Staging: the contract between workers and orchestrator
 
-Workers never write to shared Delta tables. A creator worker stages selected
+Workers never write to shared Delta tables. A worker stages selected
 output content, occurrence membership, lineage, and required external files,
 then writes the `StagedResultManifest` to `retained-result.json` as its final
 write. The receipt identifies the delivery and gives the manifest location and
-digest. A curator stages a sealed execution record. For both kinds of worker,
-the controller verifies the admitted owner and file inventory before acceptance.
+digest. The controller verifies the
+admitted owner and file inventory before acceptance.
 
 This [staging-commit pattern](storage-and-delta-lake.md#the-staging-commit-pattern)
 isolates worker writes and preserves evidence for verification and recovery.
@@ -405,7 +423,6 @@ An error's phase determines where Artisan records it:
 | Dispatch or unit infrastructure | Caught in step executor (`AssignmentInfrastructureError` halts new dispatches; under `CONTINUE`, healthy active sibling packs drain and commit) | Failed step + `error` diagnostic + already-accepted or drained healthy sibling commits |
 | Local worker process dies or a unit exceeds its time limit | The running unit fails; units that had not started run in a new worker | Results of finished units and other workers, plus the [exit reason](error-handling.md#when-a-local-worker-dies) |
 | Commit (orchestrator) | Attempt becomes `failed` | Error plus any physical records already written |
-| Curator worker fails before sealing a result | Attempt becomes `failed` | Step-level diagnostic. Available worker logs or incomplete staging may remain. |
 
 **Recording failures.** Before an execution is sealed, failure-recording errors
 are combined with the original error in the returned diagnostic. An error after
@@ -416,9 +433,7 @@ failed execution under
 `logs/failures/YYYYMMDD/YYYYMMDDTHHMMSSffffffZ_executionID.log` alongside the
 local Delta root, named by the source execution's UTC start time. Creator
 scientific failure logs record `Run ID`, `Started`, `Phase`, `Error`, each
-`Invocation` call path, and available `Tool Output`. Curator failure logs
-record `Run ID`, `Operation`, `Step`, `Backend`, `Time`, `Error`, and the last
-100 lines of available `Tool Output`.
+`Invocation` call path, and available `Tool Output`.
 
 The default `continue` policy makes a mix of scientific successes and failures
 `partial`; `fail_fast` makes an observed failure fail the step. On a closed
@@ -448,8 +463,8 @@ evidence separately from the step's lifecycle status:
 
 The submitting `PipelineManager` can call `pipeline.cancel_unit(attempt)` with
 an exact identity from `future.dispatched_attempts()`. This read-only tuple is
-a snapshot of the creator units dispatched so far. It is empty before launch
-and for cache-only and curator steps. Select a unit by its
+a snapshot of the units dispatched so far. It is empty before launch
+and for cache-only steps. A curator step has one unit. Select a unit by its
 `attempt.assignment.unit_index` and check the cancellation acknowledgement
 because the unit may finish after the snapshot. Artisan records that
 the unit's result cannot be accepted, then asks the runner to stop that unit.

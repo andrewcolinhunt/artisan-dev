@@ -17,14 +17,13 @@ from artisan.schemas.artifact.metric import MetricArtifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.artifact.types import ArtifactTypes
 from artisan.schemas.enums import CachePolicy, FailurePolicy, GroupByStrategy, TablePath
-from artisan.schemas.execution.batch_strategy import BatchStrategy
-from artisan.schemas.execution.curator_result import (
+from artisan.schemas.execution.artifact_result import (
     ArtifactEmission,
     ArtifactResult,
     ArtifactStreamResult,
-    CuratorResult,
-    PassthroughResult,
 )
+from artisan.schemas.execution.batch_strategy import BatchStrategy
+from artisan.schemas.execution.curator_result import CuratorResult, PassthroughResult
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.operation_config.environment import Environment
 from artisan.schemas.operation_config.runner_resources import RunnerResources

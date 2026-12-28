@@ -62,8 +62,8 @@ Because Execution does not require Orchestration or Storage to run a creator or
 composite, `run_operation` and `Executor` call the Execution layer directly in
 Python and return finalized outputs in memory. `PipelineManager` in
 Orchestration adds admission, caching, batching, remote dispatch, result
-staging, and durable Delta Lake commits. Curators receive an `ArtifactStore`
-for collection queries and run as top-level pipeline steps.
+staging, and durable Delta Lake commits. Curators receive a read-only view of the
+store for collection queries and run as top-level pipeline steps.
 
 (layers-depend-downward-only)=
 Application packages supply their own artifact types and operations through
@@ -98,8 +98,8 @@ selects additional creator or static `CompositeDefinition` calls through
 `CalledOperation`, admission also captures those choices, their fixed
 parameters, and any `runner_resources` overrides for isolated or remote
 callees (nested callbacks beyond depth 1 are rejected). Dispatch configuration
-supplies storage and working locations. A curator has its own admitted
-store-bound request. Both use the same controller acceptance rules.
+supplies storage and working locations. A curator step is one unit that is admitted
+and accepted like a creator unit. Its worker also gets a read-only view of the store.
 
 Incomplete worker output is not accepted as a successful result. Recovery can
 finish verified output only after the controller has recorded its acceptance claim. The orchestrator writes the
@@ -111,8 +111,8 @@ its rows only after completion. See
 
 A runner places a worker and retains ownership of its transport and processes.
 Artisan supplies `LocalRunner` (creators, composites, and curators) and an
-optional `ModalRunner` (creators and composites only: it implements
-`AssignmentRunner`, not `CuratorRunner`). External providers use the contracts
+optional `ModalRunner` (creators and composites only, because a curator reads
+the store). External providers use the contracts
 exported by `artisan.orchestration.runner_api`.
 
 | Runner | Worker placement |
@@ -133,7 +133,7 @@ Scheduling, filesystem access, credentials, and evidence of cancellation
 depend on the provider. Verify the application and its required tools in each
 target environment.
 
-The controller can cancel a pipeline or target one dispatched creator unit
+The controller can cancel a pipeline or target one dispatched unit
 while its siblings continue. Confirmed cancellation requires evidence that
 the target never started or that its work stopped. See
 [Error Handling](error-handling.md#cancellation-and-uncertain-cleanup).
@@ -142,7 +142,7 @@ the target never started or that its work stopped. See
 
 ## How a step executes
 
-For a creator step, the controller dispatches work, workers execute it, and the
+The controller dispatches work, workers execute it, and the
 controller verifies and commits each accepted unit. It publishes the step's
 output selection once the unit outcomes are known.
 

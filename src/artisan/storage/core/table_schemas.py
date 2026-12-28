@@ -24,51 +24,6 @@ from artisan.errors import ApplicationRegistrationError, StoreIntegrityError
 from artisan.schemas.enums import TablePath
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES_BY_PATH
 
-EXECUTIONS_SCHEMA = {
-    "execution_run_id": pl.String,
-    "execution_spec_id": pl.String,
-    "step_run_id": pl.String,
-    "origin_step_number": pl.Int32,
-    "operation_name": pl.String,
-    "params": pl.String,
-    "user_overrides": pl.String,
-    "timestamp_start": pl.Datetime("us", "UTC"),
-    "timestamp_end": pl.Datetime("us", "UTC"),
-    "source_worker": pl.Int32,
-    "compute_backend": pl.String,
-    "success": pl.Boolean,
-    "error": pl.String,
-    "error_envelope": pl.String,
-    "tool_output": pl.String,
-    "worker_log": pl.String,
-    "command_recording": pl.String,
-    "replay_snapshot": pl.String,
-    "replay_of_execution_run_id": pl.String,
-    "metadata": pl.String,
-}
-
-
-EXECUTION_EDGES_SCHEMA = {
-    "execution_run_id": pl.String,
-    "direction": pl.String,
-    "role": pl.String,
-    "artifact_id": pl.String,
-}
-
-
-ARTIFACT_EDGES_SCHEMA = {
-    "execution_run_id": pl.String,
-    "source_artifact_id": pl.String,
-    "target_artifact_id": pl.String,
-    "source_artifact_type": pl.String,
-    "target_artifact_type": pl.String,
-    "source_role": pl.String,
-    "target_role": pl.String,
-    "group_id": pl.String,
-    "step_boundary": pl.Boolean,
-}
-
-
 ARTIFACT_INDEX_SCHEMA = {
     "artifact_id": pl.String,
     "artifact_type": pl.String,
@@ -82,12 +37,6 @@ ARTIFACT_LOCATIONS_SCHEMA = {
 }
 
 
-CACHE_REUSE_SCHEMA = {
-    "current_step_run_id": pl.String,
-    "cached_execution_run_id": pl.String,
-}
-
-
 STEPS_SCHEMA: dict[str, DataType | DataTypeClass] = {
     "step_run_id": pl.String,
     "step_spec_id": pl.String,
@@ -97,6 +46,7 @@ STEPS_SCHEMA: dict[str, DataType | DataTypeClass] = {
     "step_name": pl.String,
     "status": pl.String,
     "state_sequence": pl.UInt32,
+    "store_sequence": pl.Int64,
     "disposition": pl.String,
     "cancellation_status": pl.String,
     "operation_class": pl.String,
@@ -124,17 +74,14 @@ LOGICAL_COMMITS_SCHEMA: dict[str, DataType | DataTypeClass] = {
     "plan_digest": pl.String,
     "created_at": pl.Datetime("us", "UTC"),
     "completed_at": pl.Datetime("us", "UTC"),
+    "store_sequence": pl.Int64,
     "abandon_reason": pl.String,
 }
 
 
 FRAMEWORK_SCHEMAS: dict[TablePath, dict[str, Any]] = {
-    TablePath.EXECUTIONS: EXECUTIONS_SCHEMA,
-    TablePath.EXECUTION_EDGES: EXECUTION_EDGES_SCHEMA,
-    TablePath.ARTIFACT_EDGES: ARTIFACT_EDGES_SCHEMA,
     TablePath.ARTIFACT_INDEX: ARTIFACT_INDEX_SCHEMA,
     TablePath.ARTIFACT_LOCATIONS: ARTIFACT_LOCATIONS_SCHEMA,
-    TablePath.CACHE_REUSE: CACHE_REUSE_SCHEMA,
     TablePath.LOGICAL_COMMITS: LOGICAL_COMMITS_SCHEMA,
     TablePath.STEPS: STEPS_SCHEMA,
 }
@@ -143,9 +90,6 @@ COMMIT_OWNED_TABLES: frozenset[TablePath] = frozenset(
     {
         TablePath.ARTIFACT_INDEX,
         TablePath.ARTIFACT_LOCATIONS,
-        TablePath.EXECUTIONS,
-        TablePath.EXECUTION_EDGES,
-        TablePath.ARTIFACT_EDGES,
         TablePath.STEPS,
     }
 )
@@ -153,18 +97,6 @@ COMMIT_OWNED_TABLES: frozenset[TablePath] = frozenset(
 NATURAL_KEYS: dict[TablePath, tuple[str, ...]] = {
     TablePath.ARTIFACT_INDEX: ("artifact_id",),
     TablePath.ARTIFACT_LOCATIONS: ("artifact_id", "uri"),
-    TablePath.EXECUTIONS: ("execution_run_id",),
-    TablePath.EXECUTION_EDGES: (
-        "execution_run_id",
-        "direction",
-        "role",
-        "artifact_id",
-    ),
-    TablePath.ARTIFACT_EDGES: tuple(ARTIFACT_EDGES_SCHEMA),
-    TablePath.CACHE_REUSE: (
-        "current_step_run_id",
-        "cached_execution_run_id",
-    ),
     TablePath.STEPS: ("step_run_id", "state_sequence"),
     TablePath.LOGICAL_COMMITS: ("logical_commit_id",),
 }
@@ -173,9 +105,6 @@ NON_PARTITIONED_TABLES: frozenset[TablePath] = frozenset(
     {
         TablePath.ARTIFACT_INDEX,
         TablePath.ARTIFACT_LOCATIONS,
-        TablePath.ARTIFACT_EDGES,
-        TablePath.EXECUTION_EDGES,
-        TablePath.CACHE_REUSE,
         TablePath.LOGICAL_COMMITS,
         TablePath.STEPS,
     }

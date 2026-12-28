@@ -19,8 +19,8 @@ Configure one `ModalRunner` per distinct tool-environment family:
 - **`environment_name`:** 2–64 portable characters starting with an alphanumeric
   character (or `None` to use Modal's active environment). Set it explicitly to
   isolate development or branch deployments from shared environments.
-- **`AssignmentRunner` only:** `ModalRunner` does not implement `CuratorRunner`
-  and raises `TypeError` if selected for a curator. Keep `default_step_runner`
+- **No curators:** `ModalRunner` raises `TypeError` if selected for a curator,
+  because a curator reads the store. Keep `default_step_runner`
   local (use a prepared `LocalRunner(environment=...)` so upstream steps remain
   cacheable) and pass each family's `ModalRunner` via `step_runner=...`.
 - **Read-only volumes and external files:** Attach read-only datasets or model
@@ -262,10 +262,9 @@ def prepare_families(
   Changing these reuses cached results while recording the actual placement of
   newly executed units in `ExecutionResourcesObservation` under
   `_artisan/diagnostics/` (omitted from `PublicationExport`).
-- **Prevent upstream cache cascades:** Do not run upstream local creators or
-  curators on bare `LocalRunner()`; uncacheable upstream steps generate fresh
-  producer attribution on every run and cause cache misses on all downstream
-  Modal steps. Use a prepared `LocalRunner(environment=...)`.
+- **Upstream local steps:** Creators and curators on bare `LocalRunner()` run every
+  time. Modal steps after them are reused when they receive the same content in the same
+  order. Use a prepared `LocalRunner(environment=...)` to reuse the upstream steps too.
 - **Diagnostic replay:** When replaying a recorded execution after modifying
   code or resolved software, pass `allow_code_change=True` to
   `replay_execution` (from `artisan.orchestration`) or `--allow-code-change` to

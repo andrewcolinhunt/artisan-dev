@@ -31,7 +31,7 @@ from artisan.schemas.execution.retained_result import (
 )
 from artisan.schemas.orchestration.output_reference import StoreIdentity
 from artisan.schemas.provenance.projection import (
-    AcceptedProducer,
+    AcceptedOccurrence,
     BoundaryProjection,
     ProjectedOccurrence,
 )
@@ -52,17 +52,7 @@ from artisan.storage.io.admission import (
 )
 from artisan.storage.io.assignment_journal import AssignmentJournal, WinningDelivery
 from artisan.storage.io.bounded_evidence import DiskTable
-from artisan.storage.io.curator_control import (
-    CandidatePlan,
-    _CuratorProofMetadata,
-    _verify_curator_controls_incremental,
-)
-from artisan.storage.io.curator_plan import (
-    CuratorCommitPlan,
-    CuratorPlan,
-    curator_plan_path,
-)
-from artisan.storage.io.curator_reuse_plan import CuratorReusePlan
+from artisan.storage.io.commit_contract import LogicalEffect
 from artisan.storage.io.delta_files import (
     AbsentTableSnapshot,
     DeltaSnapshot,
@@ -97,7 +87,11 @@ from artisan.storage.io.retained_plan import (
     RetainedCommitPlan,
     retained_table_paths,
 )
-from artisan.storage.io.retained_read import RetainedControlProof, RetainedReadSnapshot
+from artisan.storage.io.retained_read import (
+    CandidatePlan,
+    RetainedControlProof,
+    RetainedReadSnapshot,
+)
 from artisan.storage.io.retained_seal import (
     CapturedRetainedDelivery,
     capture_retained_delivery,
@@ -105,11 +99,11 @@ from artisan.storage.io.retained_seal import (
 from artisan.storage.io.step_result_plan import (
     StepResultPlan,
     WholeStepReuse,
+    read_step_result_plan,
     step_result_directory,
     verify_step_decisions,
 )
 from artisan.storage.io.table_effect import apply_group_effect
-from artisan.storage.io.terminal_plan import read_terminal_plan
 from artisan.storage.io.writer_lock import StoreWriter
 from artisan.utils.hashing import compute_content_digest, compute_stream_digest
 from artisan.utils.path import uri_join
@@ -137,17 +131,6 @@ class _ControlFile:
     file_stat: StatStamp
 
 
-@dataclass(frozen=True)
-class _PinnedProjection:
-    table_real: str
-    table_id: str
-    v0_stat: StatStamp
-    version_log_stat: StatStamp
-    last_checkpoint_stat: StatStamp | None
-    checkpoint_stats: tuple[tuple[str, StatStamp], ...]
-    active_file_stats: tuple[tuple[str, StatStamp], ...]
-
-
 @dataclass
 class _VerifiedControlState:
     bound_roots: tuple[str, str]
@@ -160,10 +143,8 @@ class _VerifiedControlState:
     active_files: dict[str, _ControlFile]
     controls_df: pl.DataFrame
     plans: dict[str, CandidatePlan]
-    plan_stats: dict[str, tuple[str, StatStamp, str | None]]
+    plan_stats: dict[str, tuple[str, StatStamp]]
     admission_stats: dict[str, tuple[tuple[str, StatStamp], ...]]
-    curator_view_graph: dict[str, frozenset[str]]
-    projection_versions: dict[tuple[str, int], _PinnedProjection]
     assignment_to_commits: dict[str, set[str]]
     delivery_to_commits: dict[str, set[str]]
 
@@ -188,7 +169,8 @@ class _CheckedDelivery:
 
     admission: CapturedAdmission
     captured: CapturedRetainedDelivery
-    producers: Sequence[tuple[AcceptedProducer, ProjectedOccurrence]]
+    producers: Sequence[tuple[AcceptedOccurrence, ProjectedOccurrence]]
+    stored: Sequence[BoundaryProjection]
 
 
 def _never_cancelled() -> None:
@@ -288,6 +270,10 @@ class RetainedCommitter:
         self._verified_proof: _VerifiedControlState | None = None
         self._verified_steps: _VerifiedStepsState | None = None
         self._table_indices: dict[str, TableKeyIndex] = {}
+        self._sequences: dict[str, dict[str, int]] = {
+            TablePath.LOGICAL_COMMITS.value: {},
+            TablePath.STEPS.value: {},
+        }
 
     def close(self) -> None:
         """Let another process write to the store, once no write is in progress."""
@@ -437,7 +423,8 @@ class RetainedCommitter:
             if control is not None and control["state"] == "complete":
                 self._verify_complete(plan, controls)
                 return plan
-        producers: list[tuple[AcceptedProducer, ProjectedOccurrence]] = []
+        producers: list[tuple[AcceptedOccurrence, ProjectedOccurrence]] = []
+        stored: list[BoundaryProjection] = []
         admission = captures.enter_context(
             capture_admission(
                 reference,
@@ -445,6 +432,7 @@ class RetainedCommitter:
                 files_root=self.files_root,
                 fs=self.fs,
                 verify_producer=lambda *selected: producers.append(selected),
+                verify_stored=stored.append,
             )
         )
         captured = captures.enter_context(
@@ -455,22 +443,26 @@ class RetainedCommitter:
                 fs=self.fs,
             )
         )
-        return _CheckedDelivery(admission, captured, producers)
+        return _CheckedDelivery(admission, captured, producers, stored)
 
     def _changed_producers(
         self,
         checked: Mapping[SealedDelivery, _CheckedDelivery],
         check_cancelled: Callable[[], None],
     ) -> dict[SealedDelivery, Exception]:
-        """Return the reason for each delivery whose producers no longer match."""
+        """Return the reason for each delivery whose inputs no longer match."""
         changed: dict[SealedDelivery, Exception] = {}
-        with self._read_snapshot() as read:
+        with self._read_snapshot(check_cancelled=check_cancelled) as read:
             for receipt, unit in checked.items():
                 check_cancelled()
                 try:
+                    for inputs in unit.stored:
+                        read.require_stored(inputs)
+                        read.require_stored_content(inputs)
                     for producer, boundary in unit.producers:
                         self._verify_producer(producer, boundary, _read=read)
                 except Exception as error:
+                    check_cancelled()
                     changed[receipt] = error
         return changed
 
@@ -576,7 +568,7 @@ class RetainedCommitter:
 
     def _verify_producer(
         self,
-        producer: AcceptedProducer,
+        producer: AcceptedOccurrence,
         boundary: ProjectedOccurrence,
         *,
         _read: RetainedReadSnapshot,
@@ -586,7 +578,7 @@ class RetainedCommitter:
 
     def producer_verifier(
         self,
-        producers: Iterable[AcceptedProducer],
+        producers: Iterable[AcceptedOccurrence],
         *,
         check_cancelled: Callable[[], None] | None = None,
     ) -> ProducerVerifier:
@@ -600,7 +592,7 @@ class RetainedCommitter:
                 producer: read.producer_occurrence(producer) for producer in producers
             }
 
-        def verify(producer: AcceptedProducer, boundary: ProjectedOccurrence) -> None:
+        def verify(producer: AcceptedOccurrence, boundary: ProjectedOccurrence) -> None:
             _require_producer_content(verified.get(producer), boundary)
 
         return verify
@@ -666,16 +658,46 @@ class RetainedCommitter:
         for plan in plans:
             self._verify_carriers(plan)
         check_cancelled()
-        complete_controls(
-            plans,
-            uri_join(self.delta_root, TablePath.LOGICAL_COMMITS.value),
-            storage_options=self.storage_options,
-        )
+        self.complete_plans(plans)
         controls = self._controls()
         for plan in plans:
             self._verify_complete(plan, controls)
         for plan in plans:
             self._checkpoint("complete", plan.receipt, None)
+
+    def complete_plans(self, plans: Sequence[LogicalEffect]) -> None:
+        """Complete verified plans in one update; the caller holds the commit lock.
+
+        Each plan gets the next number in the store, so a commit is numbered when
+        its rows become visible and not when it was planned.
+        """
+        complete_controls(
+            plans,
+            uri_join(self.delta_root, TablePath.LOGICAL_COMMITS.value),
+            first_sequence=self.last_sequence() + 1,
+            storage_options=self.storage_options,
+        )
+
+    def last_sequence(self) -> int:
+        """Return the highest number that a completed commit or a step row has.
+
+        The caller holds the commit lock until it has used or stored the answer.
+        """
+        for table_path, known in self._sequences.items():
+            snapshot = self._snapshot(table_path)
+            active = {item.path for item in snapshot.files}
+            for path in known.keys() - active:
+                del known[path]
+            for path, _, frame in snapshot.iter_files(
+                active - known.keys(), columns=["store_sequence"]
+            ):
+                known[path] = max(
+                    known.get(path, 0), *frame["store_sequence"].drop_nulls(), 0
+                )
+        return max(
+            (number for known in self._sequences.values() for number in known.values()),
+            default=0,
+        )
 
     def _record_planned(self, plans: Sequence[RetainedCommitPlan]) -> pl.DataFrame:
         """Record the plans that no earlier application recorded; return the controls."""
@@ -885,10 +907,6 @@ class RetainedCommitter:
                 ):
                     return None
 
-        for (table_path, version), pinned in cached.projection_versions.items():
-            if not self._pinned_projection_unchanged(table_path, version, pinned):
-                return None
-
         if all_added_rows_by_id:
             prior_ids = cached.controls_df["logical_commit_id"].to_list()
             keep_indices = [
@@ -920,10 +938,8 @@ class RetainedCommitter:
         fresh_plans: set[str] = set()
         dirty_from_log: set[str] = set()
 
-        for lid, (plan_path, expected_stat, sibling_path) in cached.plan_stats.items():
-            current_stat = _stat_regular_file(plan_path)
-            sibling_exists = sibling_path is not None and os.path.lexists(sibling_path)
-            if current_stat != expected_stat or sibling_exists:
+        for lid, (plan_path, expected_stat) in cached.plan_stats.items():
+            if _stat_regular_file(plan_path) != expected_stat:
                 if rows_by_commit is None:
                     rows_by_commit = {
                         cid: row
@@ -1060,39 +1076,6 @@ class RetainedCommitter:
                 (*step.decision_admissions, *source.decision_admissions)
             )
 
-        dirty_curators = {
-            cid
-            for cid in (all_dirty | dirty_admissions)
-            if isinstance(working_plans[cid], (CuratorCommitPlan, CuratorReusePlan))
-        }
-        for cid, deps in cached.curator_view_graph.items():
-            if deps & all_dirty:
-                dirty_curators.add(cid)
-            else:
-                existing_plan = working_plans.get(cid)
-                if (
-                    isinstance(existing_plan, CuratorReusePlan)
-                    and f"step_result:{existing_plan.source.step_run_id}" in all_dirty
-                ):
-                    dirty_curators.add(cid)
-
-        working_projection_versions = dict(cached.projection_versions)
-        if dirty_curators:
-            curator_meta = _verify_curator_controls_incremental(
-                self,
-                controls_df,
-                list(working_plans.values()),
-                target_ids=dirty_curators,
-                view_graph=cached.curator_view_graph,
-            )
-            working_curator_view_graph = curator_meta.view_graph
-            for cid, paths in curator_meta.admission_paths.items():
-                working_admission_stats[cid] = self._stat_paths(paths)
-            for key, snap in curator_meta.pinned_snapshots.items():
-                working_projection_versions[key] = _pin_projection(snap)
-        else:
-            working_curator_view_graph = cached.curator_view_graph
-
         self._verified_proof = _VerifiedControlState(
             bound_roots=(self.delta_root, self.files_root),
             table_id=snapshot.table_id,
@@ -1106,8 +1089,6 @@ class RetainedCommitter:
             plans=working_plans,
             plan_stats=working_plan_stats,
             admission_stats=working_admission_stats,
-            curator_view_graph=working_curator_view_graph,
-            projection_versions=working_projection_versions,
             assignment_to_commits=working_assignment_to_commits,
             delivery_to_commits=working_delivery_to_commits,
         )
@@ -1116,7 +1097,6 @@ class RetainedCommitter:
             plans=MappingProxyType(working_plans),
             control_snapshot=snapshot,
             fresh_plans=frozenset(fresh_plans),
-            curator_view_graph=MappingProxyType(working_curator_view_graph),
         )
 
     def _cold_control_proof(self, *, use_watermark: bool) -> RetainedControlProof:
@@ -1198,9 +1178,7 @@ class RetainedCommitter:
             if isinstance(plan, StepResultPlan):
                 verify_step_decisions(plan, states, winners)
                 continue
-            if isinstance(
-                plan, (CuratorCommitPlan, CuratorReusePlan, InputRegistrationPlan)
-            ):
+            if isinstance(plan, InputRegistrationPlan):
                 continue
             state = states[plan.receipt.delivery.attempt.assignment]
             if state is None:
@@ -1229,19 +1207,9 @@ class RetainedCommitter:
                             (*step.decision_admissions, *source.decision_admissions)
                         )
                     )
-        curator_meta: _CuratorProofMetadata = _verify_curator_controls_incremental(
-            self, controls, plans
-        )
-
         if is_local and anchors is not None:
             plan_stats = {
                 plan.logical_commit_id: self._plan_stat_entry(plan) for plan in plans
-            }
-            for cid, paths in curator_meta.admission_paths.items():
-                admission_stats[cid] = self._stat_paths(paths)
-            projection_versions = {
-                key: _pin_projection(snap)
-                for key, snap in curator_meta.pinned_snapshots.items()
             }
             assignment_to_commits: dict[str, set[str]] = {}
             delivery_to_commits: dict[str, set[str]] = {}
@@ -1264,8 +1232,6 @@ class RetainedCommitter:
                 plans=plans_by_id,
                 plan_stats=plan_stats,
                 admission_stats=admission_stats,
-                curator_view_graph=curator_meta.view_graph,
-                projection_versions=projection_versions,
                 assignment_to_commits=assignment_to_commits,
                 delivery_to_commits=delivery_to_commits,
             )
@@ -1275,7 +1241,6 @@ class RetainedCommitter:
             plans=MappingProxyType(plans_by_id),
             control_snapshot=snapshot,
             fresh_plans=frozenset(plans_by_id),
-            curator_view_graph=MappingProxyType(curator_meta.view_graph),
             use_watermark=use_watermark,
         )
 
@@ -1356,46 +1321,13 @@ class RetainedCommitter:
             )
             return by_step, by_owner
 
-    def _pinned_projection_unchanged(
-        self, table_path: str, version: int, pinned: _PinnedProjection
-    ) -> bool:
-        snapshot = self._table_snapshot(table_path, version=version)
-        anchors = snapshot._local_anchors
-        if (
-            anchors is None
-            or snapshot.table_id != pinned.table_id
-            or snapshot.version != version
-            or anchors.v0_stat != pinned.v0_stat
-            or anchors.version_log_stat != pinned.version_log_stat
-            or anchors.last_checkpoint_stat != pinned.last_checkpoint_stat
-            or anchors.checkpoint_stats != pinned.checkpoint_stats
-            or len(snapshot.files) != len(pinned.active_file_stats)
-        ):
-            return False
-        for rel_path, expected_stat in pinned.active_file_stats:
-            actual_stat = _stat_regular_file(
-                os.path.join(pinned.table_real, *_relative_path(rel_path).split("/"))
-            )
-            if actual_stat != expected_stat:
-                return False
-        return True
-
-    def _plan_stat_entry(
-        self, plan: CandidatePlan
-    ) -> tuple[str, StatStamp, str | None]:
+    def _plan_stat_entry(self, plan: CandidatePlan) -> tuple[str, StatStamp]:
         if isinstance(plan, InputRegistrationPlan):
             path = uri_join(
                 registration_directory(self.delta_root, plan.step_run_id), "plan.json"
             )
-            sibling = None
         elif isinstance(plan, StepResultPlan):
             path = uri_join(
-                step_result_directory(self.delta_root, plan.step_run_id), "plan.json"
-            )
-            sibling = curator_plan_path(self.delta_root, plan.step_run_id)
-        elif isinstance(plan, (CuratorCommitPlan, CuratorReusePlan)):
-            path = curator_plan_path(self.delta_root, plan.step_run_id)
-            sibling = uri_join(
                 step_result_directory(self.delta_root, plan.step_run_id), "plan.json"
             )
         else:
@@ -1405,16 +1337,12 @@ class RetainedCommitter:
                 ),
                 "plan.json",
             )
-            sibling = None
         local_path = cast(str, self.fs._strip_protocol(path))
         st = _stat_regular_file(local_path)
         if st is None:
             msg = "Control plan file disappeared during verification"
             raise StoreIntegrityError(msg)
-        local_sibling = (
-            cast(str, self.fs._strip_protocol(sibling)) if sibling is not None else None
-        )
-        return (local_path, st, local_sibling)
+        return local_path, st
 
     def _unit_admission_stats(
         self, references: Iterable[AdmissionReference]
@@ -1439,9 +1367,7 @@ class RetainedCommitter:
             entries.append((local_path, st))
         return tuple(entries)
 
-    def _control_plan(
-        self, row: dict[str, Any]
-    ) -> RetainedCommitPlan | StepResultPlan | CuratorPlan | InputRegistrationPlan:
+    def _control_plan(self, row: dict[str, Any]) -> CandidatePlan:
         if row["commit_kind"] == "input_registration":
             registration = read_input_registration(
                 self.delta_root, row["step_run_id"], self.fs
@@ -1454,7 +1380,9 @@ class RetainedCommitter:
                 raise StoreIntegrityError(msg)
             return registration
         if row["commit_kind"] == "step_result":
-            terminal = read_terminal_plan(self.delta_root, row["step_run_id"], self.fs)
+            terminal = read_step_result_plan(
+                self.delta_root, row["step_run_id"], self.fs
+            )
             if (
                 terminal is None
                 or row["logical_commit_id"] != terminal.logical_commit_id
@@ -1707,6 +1635,7 @@ def _valid_control_transition(old_row: dict[str, Any], new_row: dict[str, Any]) 
     if new_state == "complete":
         return (
             new_row.get("completed_at") is not None
+            and new_row.get("store_sequence") is not None
             and new_row.get("abandon_reason") is None
         )
     if new_state == "abandoned":
@@ -1760,30 +1689,6 @@ def _update_journal_commit_indices(
                 delivery_to_commits.setdefault(receipt.delivery.delivery_id, set()).add(
                     cid
                 )
-
-
-def _pin_projection(snapshot: DeltaSnapshot) -> _PinnedProjection:
-    anchors = snapshot._local_anchors
-    if anchors is None:
-        msg = "Pinned projection requires local Delta anchors"
-        raise StoreIntegrityError(msg)
-    active_stats: list[tuple[str, StatStamp]] = []
-    for item in snapshot.files:
-        rel = _relative_path(item.path)
-        st = _stat_regular_file(os.path.join(anchors.table_real, *rel.split("/")))
-        if st is None:
-            msg = "Pinned projection file disappeared during verification"
-            raise StoreIntegrityError(msg)
-        active_stats.append((item.path, st))
-    return _PinnedProjection(
-        table_real=anchors.table_real,
-        table_id=snapshot.table_id,
-        v0_stat=anchors.v0_stat,
-        version_log_stat=anchors.version_log_stat,
-        last_checkpoint_stat=anchors.last_checkpoint_stat,
-        checkpoint_stats=anchors.checkpoint_stats,
-        active_file_stats=tuple(active_stats),
-    )
 
 
 def _group_steps_frame(

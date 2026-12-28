@@ -8,8 +8,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 from fixtures.candidate_outputs import external_case, prepare_scientific
-from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
-from fixtures.retained_curators import admit_curator
+from fixtures.curator_steps import DynamicCurator, run_curator
 from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 
@@ -30,9 +29,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
 )
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
-from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.cache.retained_reuse import verify_cache_source
-from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.delta_files import DeltaSnapshot
 from artisan.storage.io.retained_commit import RetainedCommitter
@@ -215,19 +212,11 @@ def test_scientific_reuse_counts_unique_current_exports_and_formats_duration(
 def test_curator_reuse_counts_current_steps_without_payload_hydration(
     committer: RetainedCommitter, empty: bool
 ) -> None:
-    operation = DynamicCurator()
-    operation.params.empty = empty
-    results, admission, reference = admit_curator(
-        committer, operation, {}, step_run_id="a" * 32, **STAMPS
+    params = {"empty": empty}
+    run_curator(committer, DynamicCurator, params=params)
+    run_curator(
+        committer, DynamicCurator, params=params, step_number=9, skip_cache=False
     )
-    staged, terminal, _ = stage_observed(results, admission, operation)
-    results.finish(reference, staged.execution_run_id, terminal)
-    _, _, current = admit_curator(
-        committer, operation, {}, step_run_id="b" * 32, step_number=9, **STAMPS
-    )
-    hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert isinstance(hit, CuratorCacheHit)
-    results.reuse(hit)
     committer.fs.rm(
         uri_join(committer.delta_root, ArtifactTypeDef.get_table_path("csv")),
         recursive=True,

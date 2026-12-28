@@ -180,15 +180,13 @@ has no generic manifest or filename-to-parent discovery step.
 ```text
 Operation declarations -> validate roles and exact references
                        -> finalize drafts in their original order
-                       -> resolve indices to artifact IDs
-                       -> label declared parent sets and attach types
+                       -> resolve references and indices to exact occurrences
                        -> stage provenance records
 ```
 
-Resolution uses input IDs and exact output indices. Type enrichment uses the
-already-loaded creator inputs or a bulk curator type lookup; unknown types fail.
-Neither phase reads names or source content to discover parents. The existing
-artifact edge table stores resolved IDs, types, roles, and execution context.
+Resolution uses exact input occurrences and output indices. It does not read names
+or source content to discover parents. The accepted result stores each occurrence
+with its artifact ID, type, and role, and the relations between occurrences.
 
 ## Lineage validation
 
@@ -210,10 +208,9 @@ correct parents. That responsibility belongs to the operation and its tests.
 
 ## Edge types
 
-Artifact provenance has directed parent-to-derived relations. Retained creator
+Artifact provenance has directed parent-to-derived relations. Retained
 results address exact occurrences; public content-level graph views can project
-those relations onto artifact IDs. Curator evidence also uses
-`ArtifactProvenanceEdge` records.
+those relations onto artifact IDs.
 
 Four edge patterns appear in practice:
 
@@ -221,7 +218,7 @@ Four edge patterns appear in practice:
 |---------|-------------|---------|
 | Input -> Output | Standard derivation | `sample_001.csv` -> `sample_001_transformed.csv` |
 | Output -> Output | Same-execution derivation | `data_001.dat` -> `data_001_metrics.json` |
-| Co-input -> Output | Joint derivation (shared `group_id`) | `{dataset_a, dataset_b}` -> `comparison_report` |
+| Co-input -> Output | Joint derivation | `{dataset_a, dataset_b}` -> `comparison_report` |
 | Config reference | Configuration referencing an artifact | `referenced_artifact` -> `execution_config` |
 
 All parents declared for one output occurrence form one joint derivation.
@@ -235,10 +232,10 @@ config parents. Config edges support “what configs used this artifact?” quer
 Co-input edges record jointly necessary parents. A comparison of two datasets,
 for example, depends on both datasets.
 
-The author declares the complete parent set for each output occurrence. Artisan
-labels every set of several unique parents as one joint derivation. Independent
-derivations need separate output occurrences and declarations, even if they
-finalize to the same artifact ID. Authors do not supply a grouping hash.
+The author declares the complete parent set for each output occurrence. A set of
+several unique parents is one joint derivation. Independent derivations need
+separate output occurrences and declarations, even if they finalize to the same
+artifact ID.
 
 | Scenario | Subset test | Edge pattern |
 |----------|-------------|--------------|
@@ -249,17 +246,15 @@ finalize to the same artifact ID. Authors do not supply a grouping hash.
 | Join(left_table, right_table) | Requires both tables | Co-input |
 
 All exact parents of an output occurrence belong to that derivation. Equal
-content from separate producers does not erase producer attribution. Content-level
-edge views may assign a `group_id` to joint parents for graph display; that
-display label is not the identity of the original occurrences.
+content from separate producers does not erase producer attribution.
 
 ### How multi-input pairing works
 
 Operations declare how inputs across roles should be
 [paired](operations-model.md#pairing-strategies) via the `group_by` field. The
 orchestrator pairs inputs before dispatch. Its group identifiers
-serve batching and cache identity; artifact edge groups are calculated separately
-from the operation’s declared parent sets. For example, `S+A -> P` and `S+B -> P`
+serve batching and cache identity; joint derivations come from the operation’s
+declared parent sets. For example, `S+A -> P` and `S+B -> P`
 retain distinct derivations even when P has the same semantic artifact ID.
 
 ---
@@ -288,16 +283,14 @@ Provenance and result ownership span several evidence tables:
 
 | Table | Path | Contents |
 |-------|------|----------|
-| Artifact edges | `provenance/artifact_edges` | Artifact-to-artifact derivation edges (`ArtifactProvenanceEdge` records) |
-| Execution edges | `provenance/execution_edges` | Artifact-to-execution consumption/production edges (`ExecutionEdge` records) |
-| Executions | `orchestration/executions` | Execution records with dual identity, timing, parameters, and status |
 | Retained occurrences and relations | `provenance/retained_*` | Ordered role membership, exact producer attribution, direct relations, collapsed ancestry, and frozen context |
 | Assignment decisions | `provenance/assignment_decisions` | Admission, winning delivery, cancellation, and selected cache sources |
 
 All provenance data is written through the
 [staging-commit pattern](storage-and-delta-lake.md#the-staging-commit-pattern):
 workers stage Parquet files, and the orchestrator includes them in a logical
-commit with its artifacts. Supported readers validate selected ownership,
+commit with its artifacts. Edges between artifact IDs are not stored. Readers compute
+them from the accepted relations. Supported readers validate selected ownership,
 membership, and completion. Auditing unrelated historical evidence requires an
 explicit store audit.
 Raw Delta reads bypass that boundary and can show incomplete physical writes.

@@ -62,6 +62,7 @@ from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.external_descriptor import PreparedExternalFiles
 from artisan.schemas.composites.plan import CalledOperationContract, DefinitionIdentity
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.execution.callback_wire import (
     CallbackError,
     CallbackRequest,
@@ -75,7 +76,6 @@ from artisan.schemas.execution.called_operations import (
     PreparedCalledOperation,
 )
 from artisan.schemas.execution.command_witness import PreparedCommandWitness
-from artisan.schemas.execution.curator_result import ArtifactResult
 from artisan.schemas.execution.gpu import NativeGPUAllocation
 from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
 from artisan.schemas.specs.input_models import FrozenInputContext

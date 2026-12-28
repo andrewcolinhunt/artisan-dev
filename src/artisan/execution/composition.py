@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Protocol
 
 from fsspec import AbstractFileSystem
+from pydantic import JsonValue
 
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.execution.compute.base import ExecuteRouter
@@ -34,7 +35,7 @@ from artisan.schemas.composites.plan import (
     RoleBinding,
 )
 from artisan.schemas.enums import GroupByStrategy
-from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.execution.result_support import ArtifactResultSupport
 from artisan.schemas.provenance.occurrence import ArtifactOccurrence, OccurrenceAddress
 from artisan.schemas.provenance.projection import (
@@ -77,6 +78,7 @@ class PlanExecution:
     result: ArtifactResult
     projection: BoundaryProjection
     retained_artifacts: Mapping[OccurrenceAddress, Artifact]
+    metadata: Mapping[str, JsonValue] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

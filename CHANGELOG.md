@@ -7,8 +7,8 @@ User-facing changes are recorded here using
 
 ### Added
 
-- See why a step ran again. The run output gives each step's reason, creator
-  steps count reused and recomputed units in
+- See why a step ran again. The run output gives each step's reason, each step
+  counts reused and recomputed units in
   `StepResult.metadata["cache_reuse"]`, and `artisan inspect run explain_reuse`
   names the settings and inputs that differ from the previous attempt. Curator
   operations can no longer set a `cache_reuse` metadata key. See
@@ -60,7 +60,7 @@ User-facing changes are recorded here using
   targeting explicit Modal environments.
 - `test-large-deposit`, `test-modal`, and `test-modal-seq` Pixi tasks, plus the
   `scripts/check_repo_hygiene.py` pre-commit hook.
-- Cancel one dispatched creator unit by its exact attempt with
+- Cancel one dispatched unit by its exact attempt with
   `PipelineManager.cancel_unit()`. Other units can finish and publish their
   results. See [targeted cancellation](docs/concepts/execution-flow.md#cancel-one-dispatched-unit).
 - Define fixed finalized artifacts in `InputSpec.default`. Omitted roles use
@@ -78,6 +78,45 @@ User-facing changes are recorded here using
 
 ### Changed
 
+- **A step is reused when it receives equal content, whichever step produced it.**
+  Before, a step ran again whenever an earlier step had run again, even with the same
+  output. The settings, the software, and the content, names, roles and order of the
+  inputs must still match. Input artifacts no longer have an `origin_step_number`
+  inside an operation, and names and content must not depend on
+  `PostprocessInput.step_number`. See
+  [bypass caching and resume](docs/how-to-guides/configuring-execution.md#bypass-caching-and-resume).
+- **Lineage and associated artifacts follow the current run through reused steps.**
+  `LINEAGE` pairing, the `ZIP` check, and `with_associated` give the same answers as
+  with `skip_cache=True`. In creators and curators, `with_associated` no longer finds
+  an artifact that only an earlier run derived from the same reused input. The current
+  run must run the step that derives it, which reuses its result.
+- **Every curator runs as one unit, recorded like a creator's.** `cancel_unit`,
+  `metadata["cache_reuse"]`, failure reports, timings, command records, and replay work
+  the same for both. A curator that reads only its inputs, such as `Merge`, is reused
+  when it receives equal content. One that reads more of the store, such as `Filter`,
+  runs every time, and `searched_store` counts it in `cache_reuse`. A step after it is
+  reused when the same artifacts pass. A step fails when a file of one of its inputs
+  changed, and is refused when its parameters contain a credential. A
+  `PassthroughResult` may name only inputs of the step. The `FileRefArtifact` that
+  `convert_file` receives has no `origin_step_number`. `Filter` after a step with many
+  units is much faster. See
+  [when a curator is reused](docs/how-to-guides/writing-curator-operations.md#when-a-curator-is-reused).
+- **Curator outputs keep the order and the repeats of what the curator returns.** Before,
+  each artifact was in an output once, sorted by ID. An artifact that is in two merged
+  streams is now in the output of `Merge` twice, so a later step processes it twice.
+  `ZIP` pairs merged and filtered streams by position when the order is right, and
+  `LINEAGE` pairs filtered items also with results that other steps derived from the
+  same items. If a config refers to an artifact that the store cannot identify, the
+  creator that takes the config fails, not `Merge`. See
+  [merging branches](docs/how-to-guides/building-a-pipeline.md#merging-branches).
+- **`with_associated` finds the children that `DeclareLineage` declared** wherever the
+  same parents are used. Before, it found them only for parents that a curator had
+  passed on.
+- **A curator writes files into a directory of its own.** `artifact_store.files_root`
+  is an empty directory for one run of the step, and Artisan keeps the files that the
+  result names. Two runs that wrote the same path used to replace each other's file.
+  `ConsolidateAppendables` now also writes each record once when the store already
+  knows it in several files.
 - **Units that finish together are committed together.** A step with many small units
   finishes sooner and writes far fewer files: 100 one-artifact units make 69 Delta
   commits instead of 906. Each unit is still checked, selected, and recovered on its
@@ -93,6 +132,12 @@ User-facing changes are recorded here using
   still share a store. `abandon-step --take-over` ignores the lock of a controller that
   can never continue. See
   [a store that another process is writing](docs/how-to-guides/configuring-execution.md#a-store-that-another-process-is-writing).
+- **Accepting and reading a result takes less memory.** The orchestrator checks,
+  commits, and reads back one artifact at a time, so memory depends on the largest
+  artifact and the number of artifacts, not on the size of the result. Every check
+  still runs. Custom reference policies can find an artifact with
+  `ReferenceContext.referent`. See
+  [memory and local scratch space](docs/concepts/storage-and-delta-lake.md#memory-and-local-scratch-space).
 - **A step with empty inputs no longer stops the rest of the run.** Only steps
   that need its outputs are skipped; other branches run. `ZIP` pairing with one
   empty input now skips the step instead of failing it. `StepResult.output(role)`
@@ -101,8 +146,8 @@ User-facing changes are recorded here using
   gone. See [empty inputs](docs/concepts/error-handling.md#empty-inputs-skip-a-step).
 - **`ZIP` fails instead of pairing the wrong items.** A step or `DeclareLineage`
   that pairs by position now fails when recorded ancestry shows that two items of
-  different pairs belong together, for example after `Filter` or `Merge` reordered
-  one input. The error names the items and says how to pair them. An intended order
+  different pairs belong together, for example after two merges listed their streams in
+  a different order. The error names the items and says how to pair them. An intended order
   that it refuses, such as a negative control, can be passed as registered artifact
   IDs. See
   [misplaced pairs](docs/how-to-guides/building-a-pipeline.md#fix-misplaced-pairs).
@@ -162,9 +207,9 @@ User-facing changes are recorded here using
   in interfaces that accept those selectors.
 - **Breaking: consistent execution names.** Pipeline `run` and `submit` use
   `definition=` for either an operation or composite; positional calls remain
-  valid. `artisan.execution.Executor` replaces `ExecutionSession`, and the
-  internal `WorkerConfig` replaces `RuntimeEnvironment`. Retired names have no
-  aliases. Execution behavior and the Artisan store format are unchanged.
+  valid. `artisan.execution.Executor` replaces `ExecutionSession`, and
+  `RuntimeEnvironment` is removed. Retired names have no aliases. Execution
+  behavior and the Artisan store format are unchanged.
 - Prepared environments are reusable across operations and pipelines. Each
   submission resolves shared environments once; repeated preparation reuses
   completed installations and compatible Modal deployments. Normal execution
@@ -187,13 +232,17 @@ User-facing changes are recorded here using
   persistence. Output occurrences preserve order, repetition, and exact producer
   attribution even when content deduplicates. See
   [composition](docs/concepts/composites-and-composition.md).
-- **Breaking: Artisan store format v2.** Stores use
-  `{"format":"artisan.store","version":2}`. Acceptance and recovery require the
-  recorded owner and complete verified result. Version 2 tables keep their complete
+- **Breaking: Artisan store format v3.** Stores use
+  `{"format":"artisan.store","version":3}`. Acceptance and recovery require the
+  recorded owner and complete verified result. Version 3 tables keep their complete
   transaction log. Stores from earlier development versions, which could stop
   opening 30 days after a curator step, are rejected. Incompatible or unlabeled store
   roots reject with `IncompatibleStoreError` without mutation; use fresh Delta
-  and staging roots instead of editing `_artisan/store.json`. Publication exports
+  and staging roots instead of editing `_artisan/store.json`. The tables
+  `orchestration/executions`, `orchestration/cache_reuse`, `provenance/artifact_edges`,
+  and `provenance/execution_edges` are gone. Use `artisan inspect`,
+  `artisan.visualization`, or `ArtifactStore.provenance` for what they held.
+  Publication exports
   are portable read-only inspection bundles without writer or replay authority.
 - Persistent cache reuse requires explicitly prepared, qualified worker software.
   The default `LocalRunner()` can execute in the current Python installation but
@@ -281,6 +330,14 @@ User-facing changes are recorded here using
   units were being admitted.
 - When the store records a step's units but reports an error, the failed step cancels
   those units.
+- A curator that reads damaged content from the store fails instead of using it.
+  `ArtifactStore.load_metrics_df` checks each metric against its ID, and
+  `load_original_names` checks the names that a curator reads beyond its inputs. An
+  artifact that the store lists but whose content is missing is now an error in
+  `get_artifact`, `get_artifacts_by_type`, `get_associated` and both of these.
+- A step that accepts a very large result no longer fails with
+  `Assignment cleanup could not be confirmed` when the pipeline process is too busy to
+  notice in time that its workers have ended.
 - `Filter` selects only on metrics from its own run. A store that held the same
   artifacts from several runs could select on another run's scores without an error.
   Step names and numbers now refer to steps of the current run, also when a
@@ -329,6 +386,10 @@ User-facing changes are recorded here using
 - Native Pixi preparation honors an explicitly supplied `PIXI_OFFLINE` setting.
 - Prepared worker runtime checks respect Python metadata search order and
   verify wheel-installed scripts against their canonical interpreter paths.
+- `PipelineTimings.execution_timings()`, `execution_stats()`, and
+  `plot_execution_stats()` show the phases of every step. Before, they had none for
+  creator steps, which `artisan inspect` could already show. A step that lacks a phase
+  of another step, as a curator does, still gets its bar in the plot.
 
 ### Removed
 
@@ -337,6 +398,21 @@ User-facing changes are recorded here using
   S3/MinIO test suites and documentation.
 - Removed pre-release version counters, compatibility shims, and versioned
   prepared-environment cache directories.
+- **Breaking for runner providers:** removed `prepare_curator`, `resolve_curator`, and
+  `launch_curator`, and the types that `artisan.orchestration.runner_api` exported for
+  them: `AdmittedCurator`, `CuratorAdmissionReference`, `CuratorHandle`,
+  `CuratorLaunchError`, `CuratorReply`, `CuratorReplyContext`,
+  `PreparedCuratorSoftware`, `StagingResult`, `capture_curator_definition`, and
+  `execute_admitted_curator`. `resolve` and `launch` get a curator's unit like any other.
+  A runner whose workers can read the store declares `supports_curators = True`.
+  `PipelineDispatch` replaces `CuratorDispatch`.
+- Removed the `configuration_replacements` argument of `replay_execution` and
+  `artisan execution replay --supply`, because no parameter can hold a credential.
+- Removed the top-level `recording` field of command records. Each command is under the
+  entry in `invocations` that ran it. Publication exports made by earlier development
+  versions cannot be opened.
+- Removed `group_id` from `ArtifactProvenanceEdge`, `load_edges_df`, and
+  `load_direct_edges_df`. It was always empty for the results of creators.
 - Removed the `ArtifactStore` methods `prepare_artifact_index_entry`,
   `prepare_artifact_location_entry`, and `validate_staged_artifacts`.
   The staging and acceptance paths construct and validate these records.

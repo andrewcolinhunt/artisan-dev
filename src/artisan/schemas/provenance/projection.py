@@ -9,6 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from artisan.schemas.execution.assignment import AssignmentIdentity
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
 
@@ -40,34 +41,23 @@ class AcceptedOccurrence(_ProjectionModel):
     These fields are provenance claims, not proof of a winner decision. The
     controller checks the complete seal and exact artifact membership before
     allowing the reference to enter a new assignment.
+
+    ``accepted_by`` is the unit whose output this is. It may have reused the
+    delivery that another unit computed. The inputs behind the output are then those
+    of the accepting unit, which hold equal content but may have other producers.
     """
 
     delivery_id: str = Field(pattern=r"^[0-9a-f]{32}$", strict=True)
     seal_digest: str = Field(pattern=r"^[0-9a-f]{32}$", strict=True)
+    accepted_by: AssignmentIdentity
     address: OccurrenceAddress
-
-
-class AcceptedCuratorOccurrence(_ProjectionModel):
-    """One curator's accepted content membership, not an assignment delivery.
-
-    The completed curator plan proves membership and its captured query context.
-    Selecting existing content does not claim that the curator created new bytes
-    or selected one particular upstream producer among equal-content inputs.
-    """
-
-    step_run_id: str = Field(pattern=r"^[0-9a-f]{32}$", strict=True)
-    plan_digest: str = Field(pattern=r"^[0-9a-f]{32}$", strict=True)
-    address: OccurrenceAddress
-
-
-type AcceptedProducer = AcceptedOccurrence | AcceptedCuratorOccurrence
 
 
 class BoundaryInputAttribution(_ProjectionModel):
     """Bind one fresh input slot to an exact producer, or explicitly no producer."""
 
     boundary: OccurrenceAddress
-    producer: AcceptedProducer | None
+    producer: AcceptedOccurrence | None
 
 
 class OccurrenceRelation(_ProjectionModel):

@@ -3,23 +3,32 @@
 from __future__ import annotations
 
 import posixpath
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
+from typing import Any
 
 import polars as pl
 from fsspec import AbstractFileSystem
+from pydantic import JsonValue
 
 from artisan.errors import StoreIntegrityError
-from artisan.execution.lineage.validation import validate_artifacts_match_specs
+from artisan.execution.lineage.validation import validate_types_match_specs
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.composites.plan import ExecutionRecipe
-from artisan.schemas.execution.assignment import SealedDelivery, SuccessfulDelivery
+from artisan.schemas.execution.assignment import (
+    DeliveryIdentity,
+    SealedDelivery,
+    SuccessfulDelivery,
+)
 from artisan.schemas.execution.retained_result import (
+    ExternalBinding,
+    ExternalCarrier,
+    RetainedTableFile,
     StagedResultManifest,
 )
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
@@ -41,9 +50,9 @@ from artisan.storage.io.publication import (
     publish_immutable_bytes,
 )
 from artisan.storage.io.retained_artifacts import (
-    hydrate_artifact_content,
     retained_content,
     validate_retained_membership,
+    verified_artifact_content,
 )
 from artisan.storage.io.table_payload import capture_table_payload, stage_table_payload
 from artisan.utils.hashing import (
@@ -57,11 +66,17 @@ RETAINED_SEAL_FILENAME = "retained-result.json"
 
 @dataclass(frozen=True)
 class CapturedRetainedDelivery:
-    """Verified private files and artifacts, valid only within the capture scope."""
+    """Verified private files and artifacts, valid only within the capture scope.
+
+    ``content`` names the artifacts this delivery staged by ID, in stored order.
+    ``artifacts`` names every occurrence, including trusted inputs. Both read an
+    artifact when it is looked up if the delivery is too large to hold.
+    """
 
     manifest: StagedResultManifest
     receipt: SealedDelivery
     projection: BoundaryProjection
+    content: Mapping[str, Artifact]
     artifacts: Mapping[OccurrenceAddress, Artifact]
     tables: Mapping[str, CapturedParquet]
     carriers: Mapping[str, str]
@@ -75,6 +90,7 @@ def stage_retained_result(
     *,
     fs: AbstractFileSystem,
     artifact_fs: AbstractFileSystem | None = None,
+    metadata: Mapping[str, JsonValue] | None = None,
 ) -> SealedDelivery:
     """Publish complete delivery-owned files first and the immutable seal last.
 
@@ -83,64 +99,111 @@ def stage_retained_result(
     """
     completion = SuccessfulDelivery.model_validate(completion)
     projection = BoundaryProjection.model_validate(projection)
-    delivery = completion.delivery
-    directory = uri_join(staging_root, delivery.delivery_id)
-    seal_uri = uri_join(directory, RETAINED_SEAL_FILENAME)
-    if fs.exists(seal_uri):
-        msg = "Retained delivery is already sealed"
-        raise StoreIntegrityError(msg)
-    frames = encode_projection(projection, delivery=delivery)
+    directory = unsealed_directory(staging_root, completion.delivery, fs)
     content = retained_content(projection, artifacts)
-    with TemporaryDirectory(prefix="artisan-retained-stage-") as scratch:
+    kinds: dict[str, list[Artifact]] = {}
+    for artifact in content.values():
+        kinds.setdefault(artifact.artifact_type, []).append(artifact)
+    with TemporaryDirectory(prefix="artisan-retained-stage-") as temporary:
+        scratch = Path(temporary)
         carriers, bindings = stage_external_carriers(
-            sorted(content.items()), directory, Path(scratch), fs, artifact_fs
+            content.items(), directory, scratch, fs, artifact_fs
         )
         tables = [
-            stage_table_payload(
-                table.table_path,
-                table.filename,
-                frames[table.name].iter_rows(named=True),
-                dict(table.schema),
-                directory,
-                Path(scratch),
-                fs,
+            stage_artifact_table(
+                kind, (item.to_row() for item in kinds[kind]), directory, scratch, fs
             )
-            for table in PROJECTION_TABLES
+            for kind in kinds
         ]
-        for kind in sorted({artifact.artifact_type for artifact in content.values()}):
-            definition = ArtifactTypeDef.get(kind)
-            filename = definition.parquet_filename()
-            if filename in {item.filename for item in tables}:
-                msg = (
-                    "Artifact staging filename conflicts with a retained metadata table"
-                )
-                raise StoreIntegrityError(msg)
-            tables.append(
-                stage_table_payload(
-                    definition.table_path,
-                    filename,
-                    (
-                        artifact.to_row()
-                        for _, artifact in sorted(content.items())
-                        if artifact.artifact_type == kind
-                    ),
-                    definition.polars_schema(),
-                    directory,
-                    Path(scratch),
-                    fs,
-                )
-            )
-        manifest = StagedResultManifest(
-            completion=completion,
-            projection_digest=_projection_digest(projection),
-            tables=tuple(sorted(tables, key=lambda item: item.filename)),
-            carriers=carriers,
-            external_bindings=bindings,
+        return seal_delivery(
+            completion,
+            projection,
+            tables,
+            carriers,
+            bindings,
+            directory,
+            scratch,
+            fs,
+            metadata=metadata or {},
         )
-        encoded = canonical_json_bytes(manifest.model_dump(mode="json"))
-        publish_immutable_bytes(fs, seal_uri, encoded)
+
+
+def unsealed_directory(
+    staging_root: str, delivery: DeliveryIdentity, fs: AbstractFileSystem
+) -> str:
+    """Return the delivery's staging directory, refusing one already sealed."""
+    directory = uri_join(staging_root, delivery.delivery_id)
+    if fs.exists(uri_join(directory, RETAINED_SEAL_FILENAME)):
+        msg = "Retained delivery is already sealed"
+        raise StoreIntegrityError(msg)
+    return directory
+
+
+def stage_artifact_table(
+    kind: str,
+    rows: Iterator[dict[str, Any]],
+    directory: str,
+    scratch: Path,
+    fs: AbstractFileSystem,
+) -> RetainedTableFile:
+    """Publish the complete table of one artifact type, leaving its scratch copy."""
+    definition = ArtifactTypeDef.get(kind)
+    filename = definition.parquet_filename()
+    if filename in {table.filename for table in PROJECTION_TABLES}:
+        msg = "Artifact staging filename conflicts with a retained metadata table"
+        raise StoreIntegrityError(msg)
+    return stage_table_payload(
+        definition.table_path,
+        filename,
+        rows,
+        definition.polars_schema(),
+        directory,
+        scratch,
+        fs,
+    )
+
+
+def seal_delivery(
+    completion: SuccessfulDelivery,
+    projection: BoundaryProjection,
+    artifact_tables: Iterable[RetainedTableFile],
+    carriers: tuple[ExternalCarrier, ...],
+    bindings: tuple[ExternalBinding, ...],
+    directory: str,
+    scratch: Path,
+    fs: AbstractFileSystem,
+    *,
+    metadata: Mapping[str, JsonValue],
+) -> SealedDelivery:
+    """Publish the projection tables, then the seal that names every staged file."""
+    frames = encode_projection(projection, delivery=completion.delivery)
+    tables = [
+        stage_table_payload(
+            table.table_path,
+            table.filename,
+            frames[table.name].iter_rows(named=True),
+            dict(table.schema),
+            directory,
+            scratch,
+            fs,
+        )
+        for table in PROJECTION_TABLES
+    ]
+    manifest = StagedResultManifest(
+        completion=completion,
+        projection_digest=_projection_digest(projection),
+        tables=tuple(
+            sorted((*tables, *artifact_tables), key=lambda item: item.filename)
+        ),
+        carriers=carriers,
+        external_bindings=bindings,
+        metadata=dict(metadata),
+    )
+    encoded = canonical_json_bytes(manifest.model_dump(mode="json"))
+    seal_uri = uri_join(directory, RETAINED_SEAL_FILENAME)
+    publish_immutable_bytes(fs, seal_uri, encoded)
     return SealedDelivery(
-        delivery=delivery,
+        delivery=completion.delivery,
         seal_uri=seal_uri,
         seal_digest=compute_content_digest(encoded),
     )
@@ -149,13 +212,16 @@ def stage_retained_result(
 @contextmanager
 def capture_retained_delivery(
     receipt: SealedDelivery,
-    boundary_artifacts: Mapping[OccurrenceAddress, Artifact],
+    boundary_artifacts: Mapping[OccurrenceAddress, Artifact] | None,
     *,
     expected_recipe: ExecutionRecipe,
     fs: AbstractFileSystem,
     artifact_fs: AbstractFileSystem | None = None,
 ) -> Iterator[CapturedRetainedDelivery]:
-    """Capture and verify a sealed delivery without publication or acceptance."""
+    """Capture and verify a sealed delivery without publication or acceptance.
+
+    ``boundary_artifacts`` is None if the admitted inputs are by reference.
+    """
     receipt = SealedDelivery.model_validate(receipt)
     if expected_recipe.digest != receipt.delivery.attempt.recipe_digest:
         msg = "Retained delivery does not match the admitted recipe"
@@ -193,20 +259,21 @@ def capture_retained_delivery(
         if _projection_digest(projection) != manifest.projection_digest:
             msg = "Retained projection digest changed"
             raise StoreIntegrityError(msg)
-        content = hydrate_artifact_content(
-            tables,
+        content = verified_artifact_content(
+            {path: captured.path for path, captured in tables.items()},
             carriers,
             {item.artifact_id: item.filename for item in manifest.external_bindings},
         )
         artifacts = validate_retained_membership(
             projection, content, boundary_artifacts, artifact_fs=artifact_fs or fs
         )
-        _validate_outputs(expected_recipe, projection, artifacts)
+        _validate_outputs(expected_recipe, projection)
         yield CapturedRetainedDelivery(
             manifest,
             receipt,
             projection,
-            MappingProxyType(artifacts),
+            content,
+            artifacts,
             MappingProxyType(tables),
             MappingProxyType(carriers),
         )
@@ -288,17 +355,16 @@ def _projection_digest(projection: BoundaryProjection) -> str:
     )
 
 
-def _validate_outputs(
-    recipe: ExecutionRecipe,
-    projection: BoundaryProjection,
-    artifacts: Mapping[OccurrenceAddress, Artifact],
-) -> None:
+def _validate_outputs(recipe: ExecutionRecipe, projection: BoundaryProjection) -> None:
     specs = {
         item.role: OutputSpec(artifact_type=item.artifact_type, required=item.required)
         for item in recipe.outputs
     }
+    types = {item.address: item.artifact_type for item in projection.occurrences}
     outputs = {
-        group.role: [artifacts[address] for address in group.occurrences]
+        group.role: [types[address] for address in group.occurrences]
         for group in projection.exports
     }
-    validate_artifacts_match_specs(outputs, specs)
+    validate_types_match_specs(
+        outputs, specs, allow_dynamic_outputs=recipe.runtime_defined_outputs
+    )

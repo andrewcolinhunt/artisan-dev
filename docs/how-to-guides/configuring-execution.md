@@ -223,11 +223,9 @@ for the outcome. See [failure policies](../concepts/error-handling.md#you-contro
 
 Persistent cache reuse requires a prepared worker environment. The default bare
 `LocalRunner()` observes the current interpreter and disables
-`software_cacheable`, minting fresh producer attribution on every run. Any
-upstream creator or curator run on bare `LocalRunner()` therefore cascades cache
-misses into every downstream step, including cacheable Modal steps. Use a
-prepared `LocalRunner(environment=...)` for upstream local and curator steps
-whenever downstream reuse is expected; see
+`software_cacheable`, so its steps run every time. A later step with a prepared
+runner is still reused when those steps produce the same content again. Use a
+prepared `LocalRunner(environment=...)` to reuse the local steps too; see
 [environment preparation](execute-environments.md).
 
 Whole-step reuse and individual successful-unit reuse are separate:
@@ -258,17 +256,19 @@ unit again. Neither policy treats a failed unit as successful.
 
 Use `skip_cache=True` to force execution. A definition with `cacheable=False`
 disables reuse for its submitted boundary, including an outer composite containing
-it. Software identity, scientific parameters, input occurrences, and the compiled
-composition determine eligibility; worker packing does not change scientific
-identity. Resume retains already accepted outcomes and uses the supplied policy
+it. Software identity, scientific parameters, the content, roles and order of the
+inputs, and the compiled composition determine eligibility. Which earlier step or
+run produced an input does not, and neither does worker packing. A step after one
+that ran again is therefore reused when it receives the same content in the same
+order. Resume retains already accepted outcomes and uses the supplied policy
 for new submissions.
 
 ### See why a step ran again
 
 The run output ends each step row with the reason its units were not reused.
-Creator steps also store the counts in `StepResult.metadata["cache_reuse"]`,
-and run status returns them as `cache_reuse`. The counts add up to the number of
-units.
+A step also stores the counts in `StepResult.metadata["cache_reuse"]`, and run
+status returns them as `cache_reuse`. The counts add up to the number of units. A
+curator step has one unit.
 
 | Count | Meaning |
 | --- | --- |
@@ -276,18 +276,17 @@ units.
 | `disabled` | `skip_cache` was set for the step or the run |
 | `operation_not_cacheable` | The operation, or one inside the composite, sets `cacheable = False` |
 | `software_not_qualified` | The runner does not record its software |
-| `inputs_recomputed` | An earlier result has the same content, settings and software, but its inputs came from another execution; `recomputed_inputs` names the roles |
+| `searched_store` | The curator read more of the store than its inputs, so its result can change when the store does |
 | `no_match` | None of the above |
 | `stopped_before_reuse` | A reusable result was found, but the step stopped before recording the reuse |
 
 A step reused as a whole has no counts, because its `cache_hit` disposition
 says that everything was reused. A step that stopped before looking for earlier
-results has no counts either. Curator
-steps show their reason only in the run output, where `store reads changed`
-means that what the curator read from the store differs from last time. They
-do not report recomputed inputs. At the
-end of a run, one line says how many steps cannot be reused later because their
-runner does not record its software.
+results has no counts either. `Filter` always runs, because it searches the store for
+metrics. See
+[when a curator is reused](writing-curator-operations.md#when-a-curator-is-reused).
+At the end of a run, one line says how many steps cannot be reused later because
+their runner does not record its software.
 
 For `no_match` units, `explain_reuse` compares the step with the most recent
 earlier attempt of the same operation, preferring one with the same step name:

@@ -423,6 +423,11 @@ never derives parents from it. Include a lineage declaration for every emitted
 role, and exact parents for every derived draft. The `add_artifact` helper in
 `ScaleData` constructs those records; equivalent manual mappings are also valid.
 
+Choose names and content from the inputs, parameters and files alone. A result is
+reused for equal inputs wherever they came from, so `inputs.step_number` and the
+location of an input file are labels that must not affect what you write. In a
+pipeline, input artifacts have no `origin_step_number`.
+
 The framework finalizes and validates the returned drafts. Read the
 [public model docstrings](../reference/python-api.md) for additional
 `PostprocessInput` and `ArtifactResult` fields.
@@ -445,7 +450,7 @@ def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
     values = {k: v[0] for k, v in inputs.memory_outputs.items()}
     metric = MetricArtifact.draft(
         content=values,
-        original_name=f"metrics_{inputs.step_number}",
+        original_name="metrics",
         step_number=inputs.step_number,
     )
     return ArtifactResult(artifacts={"metrics": [metric]}, lineage={"metrics": []})

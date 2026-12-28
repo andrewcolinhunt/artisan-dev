@@ -18,7 +18,6 @@ from artisan.orchestration.engine.retained_execution_query import (
 )
 from artisan.schemas.provenance.projection import BoundaryProjection
 from artisan.storage.core.execution_source import (
-    CuratorExecutionSource,
     ScientificExecutionSource,
     read_execution_source,
 )
@@ -168,8 +167,8 @@ def test_replay_curator_uses_captured_inputs_after_original_file_removal(
         ]
         assert len(selected) == 1
         source = selected[0]
-        assert isinstance(source, CuratorExecutionSource)
-        source_id = source.execution_record["execution_run_id"]
+        assert isinstance(source, ScientificExecutionSource)
+        source_id = source.plan.receipt.delivery.delivery_id
     path.unlink()
     result = replay_execution(
         source_id,
@@ -184,5 +183,5 @@ def test_replay_curator_uses_captured_inputs_after_original_file_removal(
     assert result.diagnostic_status == "complete", result.diagnostic_errors
     assert read_execution_source(pipeline_store(manager), source_id) == source
     diagnostic = read_execution_source(pipeline_store(manager), result.execution_run_id)
-    assert isinstance(diagnostic, CuratorExecutionSource)
-    assert diagnostic.execution_record["replay_of_execution_run_id"] == source_id
+    assert isinstance(diagnostic, ScientificExecutionSource)
+    assert diagnostic.admission.attempt.replay_of_execution_run_id == source_id

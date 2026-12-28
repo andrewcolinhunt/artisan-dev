@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 from pydantic_core import PydanticUndefined
 
 from artisan.execution.recording.commands import CommandRecorder, current_recorder
-from artisan.schemas.execution.replay import ReplaySnapshot
+from artisan.execution.utils import validate_curator_metadata
+from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.utils.json import artisan_json_default
 
 
 def configuration_recorder(
@@ -53,25 +57,23 @@ def sanitize_metadata(recorder: CommandRecorder, metadata: Any) -> dict[str, Any
     }
 
 
-def sanitize_replay_snapshot(
-    recorder: CommandRecorder, snapshot: ReplaySnapshot
-) -> ReplaySnapshot:
-    """Refuse earlier public evidence containing sensitivity discovered at seal."""
-    user_data: list[object] = [
-        snapshot.operation.configuration if snapshot.operation is not None else None,
-        snapshot.source.roots if snapshot.source is not None else None,
-    ]
-    if snapshot.diagnostic is not None:
-        user_data.extend(
-            [
-                snapshot.diagnostic.roots,
-                snapshot.diagnostic.errors,
-                snapshot.diagnostic.reproducibility_notes,
-            ]
-        )
-    if recorder.sanitize_json(user_data) != user_data:
-        return ReplaySnapshot.unavailable("sensitive_evidence_discovered_at_seal")
-    return snapshot
+def record_curator_metadata(
+    operation: OperationDefinition,
+    metadata: Mapping[str, object],
+    sensitive_values: tuple[str, ...],
+) -> dict[str, JsonValue]:
+    """Copy a curator's result metadata as JSON values without its credentials.
+
+    Infinite and missing numbers are kept.
+
+    Raises:
+        ValueError: If a key belongs to the framework.
+    """
+    validate_curator_metadata(metadata)
+    copied = json.loads(json.dumps(metadata, default=artisan_json_default))
+    recorder = configuration_recorder(operation)
+    recorder.add_sensitive_data(sensitive_values)
+    return sanitize_metadata(recorder, copied)
 
 
 def sanitize_error_envelope(

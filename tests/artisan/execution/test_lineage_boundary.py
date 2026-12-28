@@ -27,7 +27,6 @@ def test_artifact_edges_only_constructed_from_explicit_pairs() -> None:
     constructors = {
         "ArtifactProvenanceEdge": {"execution/lineage/enrich.py"},
         "SourceTargetPair": {
-            "execution/lineage/builder.py",
             "operations/curator/declare_lineage.py",
         },
     }

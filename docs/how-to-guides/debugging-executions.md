@@ -84,30 +84,12 @@ sandbox.
 
 ## Supply omitted configuration explicitly
 
-Replay evidence omits private configuration. Restore reported runtime slots with
-`--runtime KEY=ENVIRONMENT_VARIABLE`. For a curator configuration slot, use
-`--supply /params/token=SERVICE_TOKEN`. The CLI reads the named environment variable;
-configuration replacements decode JSON when valid and otherwise remain strings.
-JSON-quote text such as `"null"` when it must remain a string.
+Replay evidence omits the values of private environment variables. Restore reported
+runtime slots with `--runtime KEY=ENVIRONMENT_VARIABLE`, or with `runtime_replacements`
+in the Python API, which accepts the actual values.
 
-The Python API accepts actual values through `runtime_replacements` and, for
-curators, `configuration_replacements`. Reuse the resolved `delta_root` above.
-This example assumes the curator's evidence reports the corresponding omitted
-slot.
-
-```python
-import os
-
-result = replay_execution(
-    execution_run_id,
-    delta_root=delta_root,
-    operation=MyCurator,
-    configuration_replacements={"/params/token": os.environ["SERVICE_TOKEN"]},
-)
-```
-
-Only recorded omitted slots accept replacements. Creator and composite
-parameters cannot contain credentials; see
+Only recorded omitted slots accept replacements. Parameters cannot contain
+credentials; see
 [Supply credentials safely](#supply-credentials-safely). Replacement
 sensitivity carries into new framework diagnostic records. Raw tool output and
 operation-produced files can contain whatever the operation writes and are
@@ -154,7 +136,7 @@ retains ownership and the available evidence. A returned diagnostic result and
 its coverage describe the replay after finalization. See
 [managed command ownership](configuring-execution.md#keep-managed-commands-in-the-foreground).
 
-Curators can read current accepted store state. Their arbitrary queries, external
+A curator reads the store as it is when the replay starts. Its queries, external
 files, network reads, and randomness are not historical snapshots. Replay verifies
 captured framework context; it cannot promise identical output when external
 state changes.
@@ -171,8 +153,7 @@ print(inspect_worker_log(delta_root, execution_run_id))
 ```
 
 Logs are stored under `_artisan/worker_logs/<execution_run_id>.log` in the Delta
-root and can also be read for uncommitted or failed executions. The reader falls
-back to a committed curator's embedded worker log when available. Use persisted
+root and can also be read for uncommitted or failed executions. Use persisted
 lifecycle and execution records to determine the outcome. Log delivery is best
 effort and does not change recovery eligibility.
 
@@ -224,7 +205,7 @@ artisan status --delta-root runs/delta --run "$RUN_ID" --json
 
 In Python, call `run_status(delta_root, run_id)` from `artisan.orchestration`
 or `inspect_pipeline(delta_root, pipeline_run_id=run_id)` from
-`artisan.visualization`. For `running` creator steps, Artisan computes
+`artisan.visualization`. For `running` steps, Artisan computes
 `total_units`, `accepted_units`, `reused_units`, `failed_units`, and
 `running_units` directly from persisted admissions and assignment decisions
 without hydrating artifact payloads. `dispatched_units` reports how many
@@ -286,8 +267,6 @@ groups = [
     (invocation["call_path"], invocation["recording"])
     for invocation in evidence["invocations"]
 ]
-if evidence["recording"] is not None:
-    groups.append(([], evidence["recording"]))  # A curator's direct recording.
 for call_path, recording in groups:
     for command in recording["commands"]:
         print(call_path, command["sequence"], command["argv"], command["outcome"])
@@ -298,8 +277,8 @@ Local, Pixi, Docker, or Apptainer wrapper. Each record includes the worker's
 working directory, declared tool, environment identity, outcome, and exit code.
 An observed Python-only invocation has a complete, empty command list.
 
-Scientific executions group commands by invocation and composite call path;
-curators have a direct `recording`. Read command `invocation` and `sequence`
+Executions group commands by invocation and composite call path; a curator has one
+invocation. Read command `invocation` and `sequence`
 within their recording, not as indices shared across groups. Commands in separate
 execution units can overlap; their positions do not represent a shared clock or
 completion order. Recording covers `run_command`
@@ -324,7 +303,7 @@ execution's evidence; it never reconstructs missing commands from logs.
 (supply-credentials-safely)=
 ### Supply credentials safely
 
-Step settings are stored permanently, so Artisan refuses a creator or composite
+Step settings are stored permanently, so Artisan refuses a
 step whose parameters or tool fields contain a credential. The check covers
 configured calls too, including the defaults, examples and allowed values of
 their parameters. The error names each setting and any

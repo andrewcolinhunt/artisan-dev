@@ -20,6 +20,7 @@ from artisan.schemas import (
     OutputSpec,
 )
 from artisan.schemas.artifact.registry import ArtifactTypeDef
+from artisan.schemas.execution.assignment import AssignmentIdentity
 from artisan.schemas.provenance.occurrence import (
     InputReference,
     OccurrenceAddress,
@@ -662,6 +663,7 @@ def test_equal_content_inputs_keep_selected_accepted_producers() -> None:
             producer=AcceptedOccurrence(
                 delivery_id="a" * 32,
                 seal_digest="b" * 32,
+                accepted_by=AssignmentIdentity(step_run_id="9" * 32, unit_index=0),
                 address=address("previous", index=index),
             ),
         )

@@ -7,13 +7,14 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from fixtures.curator_steps import run_curator
 from fixtures.retained_acceptance import admit_case
-from fixtures.retained_curators import admit_curator, stage_curator
 from fixtures.retained_readers import Backend
 from fsspec import AbstractFileSystem
 
 from artisan.errors import IncompatibleStoreError, StoreIntegrityError
 from artisan.operations.curator.merge import Merge
+from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.artifact.csv import CSVArtifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
@@ -23,14 +24,12 @@ from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_PATH
-from artisan.storage.core.curator_reader import CuratorReader
-from artisan.storage.core.curator_view import capture_curator_view
+from artisan.storage.core.fixed_store_view import capture_store_snapshot
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.core.store_format import initialize_retained_store
 from artisan.storage.core.table_schemas import FRAMEWORK_SCHEMAS, get_physical_schema
 from artisan.storage.io.assignment_journal import AssignmentJournal
-from artisan.storage.io.curator_plan import read_curator_plan
 from artisan.storage.io.retained_store import (
     create_retained_store,
     open_configured_store,
@@ -312,7 +311,7 @@ def test_log_folder_without_a_commit_counts_as_a_missing_table(
     if table == ArtifactTypeDef.get("csv").table_path:
         committer = open_retained_store(root, files, fs=fs)
         assert table not in {
-            item.table_path for item in capture_curator_view(committer).tables
+            item.table_path for item in capture_store_snapshot(committer).tables
         }
     else:
         with pytest.raises(StoreIntegrityError, match="missing required table"):
@@ -433,19 +432,7 @@ def test_reopened_custom_files_root_preserves_scientific_and_curator_outputs(
     _, receipt = admit_case(committer, tmp_path / "alias", kind="alias", unit_index=1)
     committer.accept(receipt)
     original = RetainedReader(committer).read(receipt).output("data")[0]
-    operation = Merge()
-    coordinator, admission, reference = admit_curator(
-        committer,
-        operation,
-        {"first": (original,), "second": (original,)},
-        step_run_id="b" * 32,
-    )
-    staged, terminal = stage_curator(coordinator, admission, operation)
-    assert staged.success, staged.error
-    assert staged.execution_run_id is not None
-    coordinator.finish(reference, staged.execution_run_id, terminal)
-    plan = read_curator_plan(root, reference.step_run_id, fs)
-    assert plan is not None
+    step = run_curator(committer, Merge, {"first": (original,), "second": (original,)})
     before = _objects(fs, root), _objects(fs, files)
     reopened = open_retained_store(
         root, files, fs=fs, storage_options=storage.delta_storage_options()
@@ -453,8 +440,8 @@ def test_reopened_custom_files_root_preserves_scientific_and_curator_outputs(
     assert (_objects(fs, root), _objects(fs, files)) == before
     assert RetainedReader(reopened).read(external).support
     assert RetainedReader(reopened).read(receipt).output("data")[0] == original
-    outputs = CuratorReader(reopened).read_result(plan.step_run_id, plan.plan_digest)
-    assert outputs.projection.occurrences[0].sources == (original.reference,)
+    (outputs,) = read_current_step_outputs(reopened, step.step_run_id)
+    assert outputs.occurrences == step.outputs["merged"]
     assert fs.exists(files)
     assert not fs.exists(f"{root}/files")
 

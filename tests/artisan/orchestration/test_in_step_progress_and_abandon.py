@@ -131,6 +131,7 @@ def _seed_running_multi_unit_step(
             recipe_digest=recipe.digest,
             software_digest=source_plan.admission.attempt.software_digest,
             input_context_digest=source_plan.admission.attempt.input_context_digest,
+            match_key=source_plan.admission.attempt.match_key,
         )
         ref = publish_admission(
             attempt,
@@ -165,6 +166,7 @@ def _seed_running_multi_unit_step(
                 delivery=DeliveryIdentity.new(references[index].attempt),
                 computation_complete=True,
                 cleanup_complete=True,
+                read_beyond_inputs=False,
             ),
             unit_case.projection,
             unit_case.artifacts,
@@ -592,6 +594,7 @@ def test_abandon_refuses_existing_terminal_plan_or_unrecovered_winner(
             delivery=DeliveryIdentity.new(admission.assignments[0].attempt),
             computation_complete=True,
             cleanup_complete=True,
+            read_beyond_inputs=False,
         ),
         unit_case.projection,
         unit_case.artifacts,

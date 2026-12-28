@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from typing import Annotated
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 from artisan.schemas.orchestration.step_lifecycle import (
     CancellationStatus,
@@ -13,6 +14,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
     StepStatus,
 )
 from artisan.schemas.orchestration.step_result import StepResult
+from artisan.utils.dicts import share_nan
 
 
 class StepState(BaseModel):
@@ -43,7 +45,9 @@ class StepState(BaseModel):
     timestamp: datetime
     duration_seconds: float | None
     error: str | None = None
-    metadata: dict[str, object] = Field(default_factory=dict)
+    metadata: Annotated[dict[str, object], AfterValidator(share_nan)] = Field(
+        default_factory=dict
+    )
     output_roles: frozenset[str]
     output_types: dict[str, str | None]
 

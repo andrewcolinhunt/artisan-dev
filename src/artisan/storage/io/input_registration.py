@@ -1,4 +1,4 @@
-"""Register and recover complete raw imports before curator admission."""
+"""Register and recover complete raw imports before step admission."""
 
 from __future__ import annotations
 
@@ -43,7 +43,6 @@ from artisan.storage.io.input_registration_sources import (
     resolve_raw_inputs,
 )
 from artisan.storage.io.logical_control import (
-    complete_control,
     control_for,
     planned_control,
 )
@@ -74,11 +73,11 @@ def register_raw_inputs(
     check_cancelled: Callable[[], None] | None = None,
     checkpoint: Callable[[str], None] | None = None,
 ) -> InputRegistrationPlan:
-    """Capture inputs and complete exact registration before any curator runs.
+    """Capture inputs and complete exact registration before the step runs.
 
     Cancellation may raise before plan publication. Once published, the plan
-    remains recoverable independently of the curator's cancellation decision.
-    The caller must check cancellation again before curator admission.
+    remains recoverable independently of the step's cancellation decision.
+    The caller must check cancellation again before step admission.
     """
     directory = registration_directory(committer.delta_root, step_run_id)
     if type(step_number) is not int or step_number < 0 or not operation_name:
@@ -184,11 +183,7 @@ def recover_input_registration(
                 notify(f"table:{table.table_path}")
             _verify_effects(committer, plan, controls)
             _verify_content(committer, plan, tables)
-            complete_control(
-                plan,
-                uri_join(committer.delta_root, TablePath.LOGICAL_COMMITS.value),
-                storage_options=committer.storage_options,
-            )
+            committer.complete_plans((plan,))
             _verify_effects(committer, plan, committer._controls())
             notify("complete")
             return plan

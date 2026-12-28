@@ -81,8 +81,8 @@ fallback.
 For Modal pipelines, configure one `ModalRunner` per distinct tool-environment
 family with an explicit `environment_name` and fixed `app_name`. Keep
 `default_step_runner` local (preferably a prepared `LocalRunner(environment=...)`)
-or pass a local `CuratorRunner` to curator steps: `ModalRunner` implements only
-`AssignmentRunner` and raises `TypeError` if selected for a curator. See the
+or pass a local runner to curator steps: `ModalRunner` raises `TypeError` if
+selected for a curator, because a curator reads the store. See the
 [Modal execution reference](references/modal-execution.md) for weightless `Cls`
 preparation, canonical GPU selection, remote callbacks, and parallel multi-family
 deployment.
@@ -153,13 +153,10 @@ Docker, and Apptainer are runner launch choices over the same canonical source.
 Use `skip_cache=True` for an intentional recomputation. Observed software and
 ineligible operations still execute even when a cache policy permits reuse:
 
-- **Upstream bare `LocalRunner()` cascade:** Running any upstream creator or
-  curator on bare `LocalRunner()` disables `software_cacheable`, minting fresh
-  producer attribution (`AcceptedOccurrence` or `AcceptedCuratorOccurrence`) in
-  input semantics on every run. That fresh producer identity cascades cache
-  misses into every downstream step, including cacheable Modal steps. Use a
-  prepared `LocalRunner(environment=...)` for upstream local and curator steps
-  whenever downstream reuse is expected.
+- **Bare `LocalRunner()`:** It does not record its software, so its creators and
+  curators run every time. A later step with a prepared runner is still reused when
+  they produce the same content in the same order. Use a prepared
+  `LocalRunner(environment=...)` to reuse the upstream steps too.
 - **Modal operational vs. scientific cache keys:** Changing operational placement
   knobs (`cpus`, `memory_gb`, `time_limit`, `volumes`, `app_name`, `image_id`,
   `max_containers`) preserves `ModalSoftware.software_digest` and reuses cached

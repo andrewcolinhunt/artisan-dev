@@ -48,7 +48,7 @@ def build_artifact_edges_from_types(
     execution_run_id: str,
     artifact_types: dict[str, str],
 ) -> list[ArtifactProvenanceEdge]:
-    """Enrich declared pairs using an ID-to-type map, preserving roles and groups.
+    """Enrich declared pairs using an ID-to-type map, preserving roles.
 
     Args:
         source_target_pairs: Explicit artifact relationships after resolution.
@@ -67,7 +67,6 @@ def build_artifact_edges_from_types(
             target_artifact_type=require_artifact_type(pair.target, artifact_types),
             source_role=pair.source_role,
             target_role=pair.target_role,
-            group_id=pair.group_id,
         )
         for pair in source_target_pairs
     ]

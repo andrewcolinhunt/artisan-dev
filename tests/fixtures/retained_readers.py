@@ -19,9 +19,10 @@ from artisan.schemas.execution.assignment import (
 )
 from artisan.schemas.execution.step_admission import StepAdmission
 from artisan.schemas.execution.storage_config import StorageConfig
+from artisan.storage.cache.retained_identity import with_match_key
 from artisan.storage.cache.retained_lookup import (
     RetainedCacheHit,
-    admitted_cache_keys,
+    admitted_match_keys,
     lookup_units,
 )
 from artisan.storage.cache.retained_step_lookup import WholeStepCacheHit
@@ -45,6 +46,7 @@ def admit_read_case(
     recipe: ExecutionRecipe | None = None,
     software_digest: str = "c" * 64,
     replay_of: str | None = None,
+    read_beyond_inputs: bool = False,
 ) -> tuple[AdmissionReference, SealedDelivery]:
     recipe = recipe or case.recipe
     attempt = AssignmentAttempt(
@@ -56,6 +58,7 @@ def admit_read_case(
         input_context_digest=case.projection.input_context_digest,
         replay_of_execution_run_id=replay_of,
     )
+    attempt = with_match_key(attempt, recipe, case.projection)
     reference = publish_admission(
         attempt,
         recipe,
@@ -74,6 +77,7 @@ def admit_read_case(
             delivery=DeliveryIdentity.new(attempt),
             computation_complete=True,
             cleanup_complete=True,
+            read_beyond_inputs=read_beyond_inputs,
         ),
         case.projection,
         case.artifacts,
@@ -91,7 +95,7 @@ def lookup_unit_hits(
     """Look up the frozen units of one step in the order that a step does."""
     committer = reader.committer
     first = admissions[0]
-    admission = StepAdmission(
+    StepAdmission(
         step_run_id=first.attempt.assignment.step_run_id,
         step_number=0,
         recipe=recipe
@@ -101,9 +105,11 @@ def lookup_unit_hits(
         software_digest=first.attempt.software_digest,
         assignments=tuple(admissions),
     )
-    keys = admitted_cache_keys(admission, reader=reader, check_cancelled=lambda: None)
     return lookup_units(
-        admissions, keys, reader=reader, check_cancelled=lambda: None
+        admissions,
+        admitted_match_keys(admissions, committer.journal),
+        reader=reader,
+        check_cancelled=lambda: None,
     ).hits
 
 
@@ -111,14 +117,10 @@ def lookup_step_hit(
     results: RetainedStepResults, step_run_id: str, policy: CachePolicy
 ) -> WholeStepCacheHit | None:
     """Look up a whole earlier step for one admitted step."""
-    keys = admitted_cache_keys(
-        results.tracker.read_admission(step_run_id),
-        reader=results.reader,
-        check_cancelled=lambda: None,
-    )
+    admission = results.tracker.read_admission(step_run_id)
     return results.lookup(
         step_run_id,
         policy,
-        tuple(None if unit is None else unit.key for unit in keys),
+        admitted_match_keys(admission.assignments, results.committer.journal),
         check_cancelled=lambda: None,
     )

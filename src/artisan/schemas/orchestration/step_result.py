@@ -4,9 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel, Field, PrivateAttr, field_serializer, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    Field,
+    PrivateAttr,
+    field_serializer,
+    model_validator,
+)
 
 from artisan.schemas.artifact.types import ArtifactTypes
 from artisan.schemas.orchestration.output_reference import OutputReference, StepSource
@@ -17,6 +24,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
     StepStatus,
 )
 from artisan.utils.configuration_secrets import safe_text
+from artisan.utils.dicts import share_nan
 
 
 class StepResult(BaseModel):
@@ -49,7 +57,7 @@ class StepResult(BaseModel):
         default=None,
         description="Wall-clock duration in seconds.",
     )
-    metadata: dict[str, Any] = Field(
+    metadata: Annotated[dict[str, Any], AfterValidator(share_nan)] = Field(
         default_factory=dict,
         description="Step metadata (timings, diagnostics, etc.).",
     )

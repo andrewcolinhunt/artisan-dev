@@ -1,4 +1,4 @@
-"""Pipeline coordination over admitted scientific and curator execution."""
+"""Pipeline coordination over admitted execution."""
 
 from __future__ import annotations
 
@@ -24,16 +24,16 @@ from fsspec.utils import get_protocol
 
 from artisan.composites.base.called_operations import CalledOperation
 from artisan.composites.base.compiler import Definition, Parameters
+from artisan.composites.base.snapshots import runtime_defined_outputs
 from artisan.errors import PersistenceIntegrityError
 from artisan.execution.assignment_transport import (
     AssignmentDispatch,
-    CuratorDispatch,
+    PipelineDispatch,
 )
-from artisan.orchestration._creator_step import CreatorStep
-from artisan.orchestration._curator_step import CuratorStep
 from artisan.orchestration._run_display import StepProgress, run_footer
 from artisan.orchestration._run_output import RunOutput
 from artisan.orchestration._step_queue import RunSteps
+from artisan.orchestration._unit_step import UnitStep
 from artisan.orchestration.engine.pipeline_inputs import (
     FrozenPipelineInputs,
     PipelineInputs,
@@ -81,9 +81,9 @@ from artisan.schemas.orchestration.step_lifecycle import (
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.storage.core.curator_result import dynamic_output_roles
 from artisan.storage.core.step_history import (
     decode_step_state,
+    dynamic_output_roles,
     latest_steps_by_position,
     read_step_history,
     select_current_steps,
@@ -108,7 +108,6 @@ from artisan.utils.configuration_secrets import safe_text, sensitive_environment
 from artisan.utils.logging import RunLogSession, bind_run_log, configure_default_logging
 from artisan.utils.path import uri_join, uri_parent
 
-type _StepAttempt = CreatorStep | CuratorStep
 logger = logging.getLogger(__name__)
 
 
@@ -149,9 +148,6 @@ def _close_run_log(session: RunLogSession) -> None:
         session.close()
 
 
-type StepRunner = AssignmentRunner | CuratorRunner
-
-
 @dataclass(frozen=True)
 class _PipelineDefaults:
     name: str
@@ -182,7 +178,7 @@ class PipelineManager:
         inputs: PipelineInputs = None,
         params: Parameters = None,
         called_operations: Mapping[str, CalledOperation] | None = None,
-        step_runner: StepRunner | None = None,
+        step_runner: AssignmentRunner | None = None,
         runner_resources: RunnerResources | Mapping[str, object] | None = None,
         batch_strategy: BatchStrategy | Mapping[str, object] | None = None,
         group_by: GroupByStrategy | None = None,
@@ -234,7 +230,7 @@ class PipelineManager:
         inputs: PipelineInputs = None,
         params: Parameters = None,
         called_operations: Mapping[str, CalledOperation] | None = None,
-        step_runner: StepRunner | None = None,
+        step_runner: AssignmentRunner | None = None,
         runner_resources: RunnerResources | Mapping[str, object] | None = None,
         batch_strategy: BatchStrategy | Mapping[str, object] | None = None,
         group_by: GroupByStrategy | None = None,
@@ -314,16 +310,9 @@ class PipelineManager:
                 ),
             )
             self._validate_external_sources(request.inputs)
-            if request.is_curator:
-                if not isinstance(runner, CuratorRunner):
-                    msg = (
-                        "Curator operations require a CuratorRunner; "
-                        f"got {type(runner).__name__}"
-                    )
-                    raise TypeError(msg)
-            elif not isinstance(runner, AssignmentRunner):
+            if request.is_curator and not isinstance(runner, CuratorRunner):
                 msg = (
-                    "Creator operations require an AssignmentRunner; "
+                    "Curator operations require a CuratorRunner; "
                     f"got {type(runner).__name__}"
                 )
                 raise TypeError(msg)
@@ -335,46 +324,29 @@ class PipelineManager:
                 self._dispatch.application_modules,
                 name,
             )
-            step: _StepAttempt
-            if request.is_curator:
-                assert isinstance(runner, CuratorRunner)
-                step = CuratorStep(
-                    record,
-                    source=request,
-                    tracker=self._tracker,
-                    runner=runner,
-                    dispatch=self._dispatch,
-                )
-            else:
-                assert isinstance(runner, AssignmentRunner)
-                step = CreatorStep(
-                    record,
-                    source=request,
-                    tracker=self._tracker,
-                    runner=runner,
-                    dispatch=self._creator_dispatch(),
-                    storage=self._dispatch.storage,
-                )
+            step = UnitStep(
+                record,
+                source=request,
+                tracker=self._tracker,
+                runner=runner,
+                dispatch=self._unit_dispatch(),
+                storage=self._dispatch.storage,
+            )
             return self._queue_step(step)
 
-    def _creator_dispatch(self) -> AssignmentDispatch:
+    def _unit_dispatch(self) -> AssignmentDispatch:
         return self._dispatch.for_assignments()
 
-    def _queue_step(self, execution: _StepAttempt) -> StepFuture:
+    def _queue_step(self, execution: UnitStep) -> StepFuture:
         """Retain one controller under this manager's run and cleanup ownership."""
         with self._log_context(), self._steps.lock:
             if self._closed:
                 msg = "Pipeline coordinator is closed"
                 raise RuntimeError(msg)
-            expected_dispatch: CuratorDispatch | AssignmentDispatch = (
-                self._dispatch
-                if isinstance(execution, CuratorStep)
-                else self._creator_dispatch()
-            )
             if (
                 execution.tracker.committer is not self._committer
                 or execution.tracker._pipeline_run_id != self.config.pipeline_run_id
-                or execution.dispatch != expected_dispatch
+                or execution.dispatch != self._unit_dispatch()
             ):
                 msg = "Execution controller belongs to another pipeline owner"
                 raise ValueError(msg)
@@ -391,8 +363,7 @@ class PipelineManager:
             execution.progress = StepProgress(
                 record, self._output, self.config.pipeline_run_id
             )
-            if isinstance(execution, CreatorStep):
-                execution.results.capture_selection = self._output is not None
+            execution.results.capture_selection = self._output is not None
             future = self._steps.submit(execution, self._pool)
             self._step_run_ids[record.step_number] = record.step_run_id
             self._next_step = max(self._next_step, record.step_number + 1)
@@ -438,9 +409,9 @@ class PipelineManager:
     def _open_run(
         cls,
         committer: RetainedCommitter,
-        dispatch: CuratorDispatch,
+        dispatch: PipelineDispatch,
         config: PipelineConfig,
-        runner: StepRunner,
+        runner: AssignmentRunner,
         defaults: _PipelineDefaults | None = None,
         *,
         display: bool = True,
@@ -454,9 +425,9 @@ class PipelineManager:
     def _initialize_run(
         self,
         committer: RetainedCommitter,
-        dispatch: CuratorDispatch,
+        dispatch: PipelineDispatch,
         config: PipelineConfig,
-        runner: StepRunner,
+        runner: AssignmentRunner,
         defaults: _PipelineDefaults | None,
         *,
         display: bool,
@@ -560,7 +531,7 @@ class PipelineManager:
         *,
         working_root: str | None = None,
         files_root: str | None = None,
-        default_step_runner: StepRunner | Literal["local"] = "local",
+        default_step_runner: AssignmentRunner | Literal["local"] = "local",
         storage: StorageConfig | None = None,
         failure_policy: FailurePolicy = FailurePolicy.CONTINUE,
         cache_policy: CachePolicy = CachePolicy.ALL_SUCCEEDED,
@@ -630,7 +601,7 @@ class PipelineManager:
         name: str | None = None,
         working_root: str | None = None,
         files_root: str | None = None,
-        default_step_runner: StepRunner | Literal["local"] | None = None,
+        default_step_runner: AssignmentRunner | Literal["local"] | None = None,
         storage: StorageConfig | None = None,
         failure_policy: FailurePolicy = FailurePolicy.CONTINUE,
         cache_policy: CachePolicy = CachePolicy.ALL_SUCCEEDED,
@@ -707,7 +678,6 @@ class PipelineManager:
                 recover_pipeline_results(
                     committer,
                     pipeline_run_id=run_id,
-                    staging_root=staging_root,
                     preserve_staging=preserve_staging,
                 )
             return cls._open_run(
@@ -896,14 +866,14 @@ class PipelineManager:
         )
 
     def cancel_unit(self, attempt: AssignmentAttempt) -> CancellationAcknowledgement:
-        """Cancel one dispatched creator unit by its exact admitted identity."""
+        """Cancel one dispatched unit by its exact admitted identity."""
         if self._committer.closed:
             return CancellationAcknowledgement(
                 CancellationStatus.REJECTED, "This pipeline is closed"
             )
         with self._steps.lock:
             execution = self._steps.attempts.get(attempt.assignment.step_run_id)
-        if not isinstance(execution, CreatorStep):
+        if not isinstance(execution, UnitStep):
             return CancellationAcknowledgement(
                 CancellationStatus.REJECTED,
                 "This pipeline does not own the selected unit",
@@ -1092,20 +1062,20 @@ def _writer_name(pipeline_run_id: str) -> str:
     return f"run {pipeline_run_id!r}"
 
 
-def _bare_local(runner: StepRunner) -> bool:
+def _bare_local(runner: AssignmentRunner) -> bool:
     return type(runner) is LocalRunner and runner == LocalRunner()
 
 
-def _resolve_runner(runner: StepRunner | Literal["local"]) -> StepRunner:
+def _resolve_runner(runner: AssignmentRunner | Literal["local"]) -> AssignmentRunner:
     selected: object = runner
     if isinstance(selected, str):
         if selected != "local":
             msg = "External runners require an explicit runtime instance"
             raise ValueError(msg)
         return LocalRunner()
-    if not isinstance(selected, (AssignmentRunner, CuratorRunner)):
+    if not isinstance(selected, AssignmentRunner):
         msg = (
-            "Pipeline runners must implement AssignmentRunner or CuratorRunner; "
+            "Pipeline runners must implement AssignmentRunner; "
             f"got {type(selected).__name__}"
         )
         raise TypeError(msg)
@@ -1116,7 +1086,7 @@ def _resolve_runner(runner: StepRunner | Literal["local"]) -> StepRunner:
     return selected
 
 
-def _factory_dispatch(config: PipelineConfig) -> CuratorDispatch:
+def _factory_dispatch(config: PipelineConfig) -> PipelineDispatch:
     if not config.name.strip():
         msg = "Pipeline name must be nonempty"
         raise ValueError(msg)
@@ -1141,7 +1111,7 @@ def _factory_dispatch(config: PipelineConfig) -> CuratorDispatch:
             msg = "Pipeline root protocol differs from the configured storage backend"
             raise ValueError(msg)
     assert config.files_root is not None
-    return CuratorDispatch(
+    return PipelineDispatch(
         config.delta_root,
         config.files_root,
         config.staging_root,
@@ -1189,8 +1159,8 @@ def _recorded_defaults(
 
 def _restore_runner(
     defaults: _PipelineDefaults,
-    supplied: StepRunner | Literal["local"] | None,
-) -> StepRunner:
+    supplied: AssignmentRunner | Literal["local"] | None,
+) -> AssignmentRunner:
     if defaults.requires_instance and (supplied is None or isinstance(supplied, str)):
         msg = "Resume requires an explicit matching configured runner instance"
         raise ValueError(msg)
@@ -1218,27 +1188,22 @@ def _start_record(
     recorder._learn_json(diagnostics)
     recorder._learn_json(request.resources)
     recorder._learn_json(request.batch_strategy)
-    if not request.is_curator:
-        refuse_credentials(
-            [parameter_settings(definition.name, request.params_json)], recorder
-        )
+    refuse_credentials(
+        [parameter_settings(definition.name, request.params_json)], recorder
+    )
     return StepStartRecord(
         step_run_id=uuid4().hex,
         step_number=step_number,
         step_name=definition.name if name is None else name,
         operation_class=f"{definition.__module__}.{definition.__qualname__}",
-        params_json=(
-            json.dumps(recorder.sanitize_json(json.loads(request.params_json)))
-            if request.is_curator
-            else request.params_json
-        ),
+        params_json=request.params_json,
         input_refs_json=json.dumps(recorder.sanitize_json(diagnostics)),
         compute_backend=runner_name,
         compute_options_json=json.dumps(
             {
                 **defaults.options(),
                 "application_modules": application_modules,
-                "dynamic_output_roles": request.is_curator and not definition.outputs,
+                "dynamic_output_roles": runtime_defined_outputs(definition),
                 "cache_policy": request.cache_policy.value,
                 "resources": recorder.sanitize_json(request.resources),
                 "execution": recorder.sanitize_json(request.batch_strategy),

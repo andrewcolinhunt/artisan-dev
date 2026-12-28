@@ -15,8 +15,7 @@ from fsspec.implementations.local import LocalFileSystem
 
 from artisan.errors import StoreIntegrityError
 from artisan.orchestration.engine.retained_execution_query import (
-    ExecutionMembership,
-    _step_members,
+    _execution_membership,
 )
 from artisan.orchestration.engine.retained_run_status import (
     _summarize_runs,
@@ -36,7 +35,6 @@ from artisan.schemas.provenance.projection import ProjectedOccurrence
 from artisan.storage._publication_filesystem import _PublicationFileSystem
 from artisan.storage._publication_policy import PublicationPolicy
 from artisan.storage._publication_runs import (
-    InspectedCuratorSelection,
     InspectedCurrentUnits,
     InspectedFailedResult,
     InspectedOwnershipResolution,
@@ -56,13 +54,10 @@ from artisan.storage._retained_publication import (
     _write_inspection,
 )
 from artisan.storage.core.artifact_query import ArtifactRef, _parse_metadata
-from artisan.storage.core.curator_view import capture_curator_view
 from artisan.storage.core.execution_source import (
-    CuratorExecutionSource,
-    ExecutionSource,
     FailedScientificExecutionSource,
-    _read_execution_source,
 )
+from artisan.storage.core.fixed_store_view import capture_store_snapshot
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.core.step_history import (
     decode_step_history,
@@ -70,15 +65,13 @@ from artisan.storage.core.step_history import (
     select_current_steps,
 )
 from artisan.storage.core.table_schemas import STEPS_SCHEMA
-from artisan.storage.io.curator_control import CandidatePlan
-from artisan.storage.io.curator_plan import CuratorCommitPlan
-from artisan.storage.io.curator_reuse_plan import CuratorReusePlan
 from artisan.storage.io.ownership_resolution import (
     is_valid_ownership_resolution,
     read_all_ownership_resolutions,
 )
 from artisan.storage.io.repair_report import RepairItem
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_read import CandidatePlan
 from artisan.storage.io.retained_repair import _assignment_items, _plans
 from artisan.storage.io.step_result_plan import (
     CurrentStepUnits,
@@ -187,37 +180,29 @@ def _capture_runs(
         ):
             msg = "Run publication has unresolved assignment ownership"
             raise StoreIntegrityError(msg)
-        sources: dict[str, ExecutionSource] = {}
-
-        def resolve(identity: str) -> ExecutionSource:
-            if identity not in sources:
-                source = _read_execution_source(read, identity)
-                if source is None:
-                    msg = "Inspection selection has no original execution"
-                    raise StoreIntegrityError(msg)
-                sources[identity] = source
-            return sources[identity]
-
-        selections = []
-        redactions: list[InspectedRedaction] = []
         owners = set(read.controls["logical_commit_id"])
-        for state in sorted(attempts, key=lambda item: item.step_run_id):
-            owner = f"step_result:{state.step_run_id}"
-            if owner not in owners:
-                continue
-            plan = read.completed_control_plan(owner)
-            if (
-                isinstance(plan, CuratorCommitPlan)
-                and plan.table(TablePath.EXECUTIONS.value) is None
-            ):
-                continue
-            members = tuple(_step_members(read, state, resolve))
-            selections.append(_selection(plan, state, members, policy, redactions))
-        failed = tuple(
-            _failed_source(source)
-            for _, source in sorted(sources.items())
-            if isinstance(source, FailedScientificExecutionSource)
-        )
+        published = [
+            state
+            for state in sorted(attempts, key=lambda item: item.step_run_id)
+            if f"step_result:{state.step_run_id}" in owners
+        ]
+        failures = {
+            source.unit.failed_delivery.delivery_id: source
+            for member in _execution_membership(read, published)
+            if isinstance(source := member.source, FailedScientificExecutionSource)
+            and source.unit.failed_delivery is not None
+        }
+        failed = tuple(_failed_source(failures[key]) for key in sorted(failures))
+        redactions: list[InspectedRedaction] = []
+        selections = [
+            _selection(
+                read.completed_control_plan(f"step_result:{state.step_run_id}"),
+                state,
+                policy,
+                redactions,
+            )
+            for state in published
+        ]
         rows = (
             rows.select(list(STEPS_SCHEMA))
             .unique()
@@ -250,7 +235,7 @@ def _capture_runs(
                 "ownership resolution assertions",
             )
             ownership_resolutions.append(inspected_res)
-        view = capture_curator_view(committer, _read=read)
+        view = capture_store_snapshot(committer, _read=read)
         fingerprint = compute_content_digest(
             canonical_json_bytes(
                 {
@@ -291,9 +276,9 @@ def _capture_runs(
                         )
                     )
             sanitized.append(copied)
-        for source in failed:
+        for failure in failed:
             policy.protected(
-                source.model_dump(mode="json"), "failed execution assertions"
+                failure.model_dump(mode="json"), "failed execution assertions"
             )
         return _CapturedRuns(
             pl.DataFrame(sanitized, schema=STEPS_SCHEMA),
@@ -352,7 +337,6 @@ def _diagnostic(
 def _selection(
     plan: CandidatePlan,
     state: StepState,
-    members: tuple[ExecutionMembership, ...],
     policy: PublicationPolicy,
     redactions: list[InspectedRedaction],
 ) -> InspectedStep:
@@ -402,20 +386,8 @@ def _selection(
                 ),
             )
     else:
-        if not isinstance(plan, (CuratorCommitPlan, CuratorReusePlan)):
-            msg = "Run selection has an incompatible source plan"
-            raise StoreIntegrityError(msg)
-        if len(members) != 1 or not isinstance(
-            members[0].source, CuratorExecutionSource
-        ):
-            msg = "Curator inspection lacks one original execution"
-            raise StoreIntegrityError(msg)
-        source = members[0].source
-        selection = InspectedCuratorSelection(
-            source_step_run_id=source.plan.step_run_id,
-            source_plan_digest=source.plan.plan_digest,
-            execution_run_id=str(source.execution_record["execution_run_id"]),
-        )
+        msg = "Run selection has an incompatible source plan"
+        raise StoreIntegrityError(msg)
     selected = InspectedStep(
         step_run_id=state.step_run_id,
         plan_digest=plan.plan_digest,
@@ -680,21 +652,6 @@ def _role_exports(
     selected = steps[state.step_run_id].selection
     if isinstance(selected, InspectedWholeReuse):
         selected = steps[selected.source_step_run_id].selection
-    if isinstance(selected, InspectedCuratorSelection):
-        source = next(
-            item
-            for item in manifest.curator_sources
-            if item.execution_run_id == selected.execution_run_id
-        )
-        inventory = {
-            item.occurrence.address: item.occurrence
-            for item in source.projection.occurrences
-        }
-        return tuple(
-            (group.role, inventory[address])
-            for group in source.projection.outputs
-            for address in group.occurrences
-        )
     assert isinstance(selected, InspectedCurrentUnits)
     sources = {item.delivery.delivery_id: item for item in manifest.sources}
     exported: list[tuple[str, ProjectedOccurrence]] = []

@@ -14,7 +14,7 @@ from artisan.errors import StoreIntegrityError
 from artisan.operations.curator.ingest_pipeline_step import IngestPipelineStep
 from artisan.schemas.artifact.csv import CSVArtifact
 from artisan.schemas.artifact.metric import MetricArtifact
-from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
 
 
 def _operation(root: Path, **params: object) -> IngestPipelineStep:

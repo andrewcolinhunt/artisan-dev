@@ -30,6 +30,9 @@ def validate_control_rows(controls: pl.DataFrame) -> None:
     """Reject malformed journal state; each store domain validates owner identity."""
     if controls.is_empty():
         return
+    if controls["store_sequence"].drop_nulls().is_duplicated().any():
+        msg = "Two completed commits have the same store sequence number"
+        raise StoreIntegrityError(msg)
     seen_ids: set[str] = set()
     for row in controls.iter_rows(named=True):
         state = row["state"]
@@ -48,6 +51,7 @@ def validate_control_rows(controls: pl.DataFrame) -> None:
         if (
             (state == "complete" and completed_at is None)
             or (state != "complete" and completed_at is not None)
+            or (state == "complete") != (row["store_sequence"] is not None)
             or (state == "abandoned" and abandon_reason is None)
             or (state != "abandoned" and abandon_reason is not None)
         ):
@@ -88,6 +92,7 @@ def planned_control(plan: LogicalEffect) -> pl.DataFrame:
                 "plan_digest": plan.plan_digest,
                 "created_at": datetime.now(UTC),
                 "completed_at": None,
+                "store_sequence": None,
                 "abandon_reason": None,
             }
         ],
@@ -107,30 +112,29 @@ def completing_controls(
     )
 
 
-def complete_control(
-    plan: LogicalEffect,
-    path: str,
-    *,
-    storage_options: dict[str, str],
-) -> None:
-    """Conditionally complete exactly one planned effect after table verification."""
-    complete_controls((plan,), path, storage_options=storage_options)
-
-
 def complete_controls(
     plans: Sequence[LogicalEffect],
     path: str,
     *,
+    first_sequence: int,
     storage_options: dict[str, str],
 ) -> None:
-    """Conditionally complete exactly these planned effects in one update."""
+    """Conditionally complete exactly these planned effects in one update.
+
+    The plans get ``first_sequence`` and the numbers after it, in their order.
+    """
     table = DeltaTable(path, storage_options=storage_options)
     completed_at = datetime.now(UTC).isoformat()
+    numbers = " ".join(
+        f"WHEN logical_commit_id = {_sql_text(plan.logical_commit_id)} THEN {number}"
+        for number, plan in enumerate(plans, start=first_sequence)
+    )
     metrics = table.update(
         predicate=" OR ".join(f"({_planned_row(plan)})" for plan in plans),
         updates={
             "state": "'complete'",
             "completed_at": f"CAST('{completed_at}' AS TIMESTAMP)",
+            "store_sequence": f"CASE {numbers} END",
         },
     )
     if metrics.get("num_updated_rows") != len(plans):
@@ -152,6 +156,9 @@ def _planned_row(plan: LogicalEffect) -> str:
         if value is None:
             clauses.append(f"{name} IS NULL")
         else:
-            escaped = value.replace("'", "''")
-            clauses.append(f"{name} = '{escaped}'")
+            clauses.append(f"{name} = {_sql_text(value)}")
     return " AND ".join(clauses)
+
+
+def _sql_text(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"

@@ -64,6 +64,9 @@ class Filter(OperationDefinition):
 
     The step fails rather than choosing between different values for one
     artifact, or when a criterion names an unknown field or step.
+
+    The step always runs, because steps outside its inputs can add metrics. A step
+    after it is reused if it receives the same artifacts in the same order.
     """
 
     name = "filter"
@@ -102,6 +105,7 @@ class Filter(OperationDefinition):
 
     hydrate_inputs: ClassVar[bool] = False
     independent_input_streams: ClassVar[bool] = True
+    cacheable: ClassVar[bool] = False
 
     class Params(BaseModel):
         """Filter operation parameters.

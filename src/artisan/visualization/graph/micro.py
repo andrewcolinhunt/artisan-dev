@@ -23,7 +23,6 @@ from artisan.orchestration.engine.retained_execution_query import _execution_mem
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
 from artisan.storage.core.execution_source import (
-    CuratorExecutionSource,
     FailedScientificExecutionSource,
 )
 from artisan.storage.core.step_history import (
@@ -53,28 +52,21 @@ def _execution_rows(
     rows = []
     for member in _execution_membership(snapshot, states):
         source = member.source
-        if isinstance(source, CuratorExecutionSource):
-            execution_id = str(source.execution_record["execution_run_id"])
-            operation = source.admission.operation_name
-            origin = source.admission.record.step_number
+        if isinstance(source, FailedScientificExecutionSource):
+            assert source.unit.failed_delivery is not None
+            execution_id = source.unit.failed_delivery.delivery_id
         else:
-            if isinstance(source, FailedScientificExecutionSource):
-                assert source.unit.failed_delivery is not None
-                execution_id = source.unit.failed_delivery.delivery_id
-            else:
-                execution_id = source.plan.receipt.delivery.delivery_id
-            operation = source.admission.recipe.definition.name
-            origin = source.admission.step_number
+            execution_id = source.plan.receipt.delivery.delivery_id
         rows.append(
             {
                 "actual_execution_run_id": execution_id,
                 "execution_run_id": f"{member.state.step_run_id}_{execution_id}"
                 if pipeline_run_id is not None
                 else execution_id,
-                "operation_name": operation,
+                "operation_name": source.admission.recipe.definition.name,
                 "origin_step_number": member.state.step_number
                 if pipeline_run_id is not None
-                else origin,
+                else source.admission.step_number,
             }
         )
     return pl.DataFrame(
@@ -201,7 +193,7 @@ def _read_graph_data(
         artifact_index = registered_rows(
             snapshot, TablePath.ARTIFACT_INDEX.value, selected_ids
         )
-        exec_edges = view.scan(TablePath.EXECUTION_EDGES).collect()
+        exec_edges = view.execution_edges().collect()
         artifact_edges = view.artifact_edges(direct=False).collect()
         actual_ids = set(participation["actual_execution_run_id"])
         exec_edges = (

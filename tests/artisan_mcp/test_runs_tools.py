@@ -58,7 +58,7 @@ class TestDiagnoseRun:
             "artisan_diagnose_run",
             {"pipeline_run_id": seeded_run.run_id, "view": "failures"},
         )
-        assert [s["operation"] for s in failures["items"]] == ["observed_dynamic"]
+        assert [s["operation"] for s in failures["items"]] == ["transform"]
         assert failures["items"][0]["code"] == "op_execute_failed"
         assert failures["items"][0]["scope"] == "execution"
         assert diag["suggested_actions"]

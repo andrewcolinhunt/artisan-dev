@@ -20,9 +20,11 @@ from fixtures.composition_operations import (
     coordinate,
     structure,
 )
-from fixtures.curator_cache import DynamicCurator, MeasureCSV
+from fixtures.curator_steps import DynamicCurator, MeasureCSV
+from fixtures.output_references import reused_by
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker, recorded_step
-from fixtures.retained_pipeline import NativeCuratorSoftware, NativePipelineRunner
+from fixtures.retained_pipeline import NativePipelineRunner
+from fixtures.store_search import ReadLinks
 from pydantic import Field
 
 from artisan.composites import CompositeContext
@@ -35,8 +37,7 @@ from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.operations.curator.ingest_csv import IngestCSV
 from artisan.operations.curator.merge import Merge
 from artisan.operations.examples.wait_tool import WaitTool
-from artisan.orchestration import _creator_step as creator_module
-from artisan.orchestration import _curator_step as curator_module
+from artisan.orchestration import _unit_step as creator_module
 from artisan.orchestration.engine.current_outputs import (
     StepAttemptOutputs,
     read_current_step_outputs,
@@ -53,14 +54,12 @@ from artisan.orchestration.runners.assignment import (
     AssignmentLaunchError,
     AssignmentSoftware,
 )
-from artisan.orchestration.runners.curator import CuratorLaunchError
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.metric import MetricArtifact
 from artisan.schemas.enums import CachePolicy, GroupByStrategy
-from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_ownership import OwnershipState
-from artisan.schemas.operation_config.runner_resources import RunnerResources
 from artisan.schemas.orchestration.output_reference import OutputReference
 from artisan.schemas.orchestration.step_lifecycle import (
     CancellationAcknowledgement,
@@ -95,7 +94,7 @@ def _pipeline(
 def test_creator_composite_curator_chain_and_cache_keep_exact_sources(
     tmp_path: Path,
 ) -> None:
-    pipeline, runner = _pipeline(tmp_path)
+    pipeline, _ = _pipeline(tmp_path)
     with pipeline:
         first = pipeline.run(PredictMeasure, inputs={"structure": [structure(0)]})
         cached = pipeline.run(PredictMeasure, inputs={"structure": [structure(0)]})
@@ -105,19 +104,21 @@ def test_creator_composite_curator_chain_and_cache_keep_exact_sources(
             Merge, inputs=[first.output("structure"), cached.output("structure")]
         )
         measured = pipeline.run(
-            MeasureCSV, inputs={"source": selected.output("merged")}
+            MeasureCSV,
+            inputs={"source": selected.output("merged")},
+            batch_strategy={"units_per_worker": 2},
         )
         assert selected.status == measured.status == StepStatus.SUCCEEDED
         original = read_current_step_outputs(
             pipeline_store(pipeline), first.step_run_id
         )
         reused = read_current_step_outputs(pipeline_store(pipeline), cached.step_run_id)
-        assert original == reused
+        assert reused == reused_by(cached.step_run_id, original)
         merged = read_current_step_outputs(
             pipeline_store(pipeline), selected.step_run_id
         )
-        assert len(merged[0].occurrences) == 1
-        assert runner.curator_launches == 1
+        assert merged[0].occurrences[0] != merged[0].occurrences[1]
+        assert len(merged[0].occurrences) == 2
     assert pipeline.ownership_state() == OwnershipState.CLOSED
 
 
@@ -159,7 +160,7 @@ def test_raw_file_ingestion_and_dynamic_curator_share_pipeline_entry(
         assert read_current_step_outputs(pipeline_store(pipeline), ingested.step_run_id)
         future = pipeline.submit(DynamicCurator)
         dynamic = future.result()
-        assert future.dispatched_attempts() == ()
+        assert len(future.dispatched_attempts()) == 1
         measured = pipeline.run(MeasureCSV, inputs={"source": dynamic.output("found")})
         assert dynamic.status == measured.status == StepStatus.SUCCEEDED
 
@@ -183,8 +184,7 @@ def test_cancel_settles_queued_pending_without_cancelling_controller_future(
         runner.release.set()
         assert first.result().status == pending.result().status == StepStatus.CANCELLED
         assert not pending.cancelled_before_start
-        assert runner.curator_launches == 0
-        assert runner.curator_resolutions == 0
+        assert not runner.packs
 
 
 def test_submission_patches_keep_explicit_null_and_exact_field_intent() -> None:
@@ -201,9 +201,14 @@ def test_submission_patches_keep_explicit_null_and_exact_field_intent() -> None:
 
 
 @pytest.mark.parametrize("empty", [False, True])
-@pytest.mark.parametrize("phase", ["launch", "resolve", "resolve_curator"])
+@pytest.mark.parametrize("curator", [False, True])
+@pytest.mark.parametrize("phase", ["launch", "resolve"])
 def test_unknown_startup_owner_is_retained_after_future_and_close(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty: bool, phase: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    empty: bool,
+    curator: bool,
+    phase: str,
 ) -> None:
     pipeline, runner = _pipeline(tmp_path)
 
@@ -234,11 +239,8 @@ def test_unknown_startup_owner_is_retained_after_future_and_close(
         )
 
     def fail_resolution(*args: object, **kwargs: object) -> AssignmentSoftware:
-        error = (
-            CuratorLaunchError if phase == "resolve_curator" else AssignmentLaunchError
-        )
         message = "software measurement cannot establish closure"
-        raise error(
+        raise AssignmentLaunchError(
             message,
             handles=(),
             worker_owners=(owner,),
@@ -250,7 +252,7 @@ def test_unknown_startup_owner_is_retained_after_future_and_close(
     )
     first = (
         pipeline.run(DynamicCurator)
-        if phase == "resolve_curator"
+        if curator
         else pipeline.run(Transform, inputs={"structure": [structure(0)]})
     )
     assert first.status == StepStatus.FAILED
@@ -260,8 +262,7 @@ def test_unknown_startup_owner_is_retained_after_future_and_close(
     assert pipeline.ownership_state() == OwnershipState.UNKNOWN
     later = pipeline.run(Merge, inputs=[]) if empty else pipeline.run(DynamicCurator)
     assert later.status == StepStatus.FAILED
-    assert runner.curator_launches == 0
-    assert runner.curator_resolutions == 0
+    assert not runner.packs
     with pytest.raises(CommandOwnershipError, match="ownership remains retained"):
         pipeline.close()
     assert pipeline.ownership_state() == OwnershipState.UNKNOWN
@@ -377,16 +378,11 @@ def test_pre_worker_errors_use_the_submission_credential_recorder(
         tmp_path, storage=StorageConfig(options={"token": token})
     )
 
-    def fail_lookup(
-        operation: OperationDefinition,
-        runner_resources: RunnerResources,
-        *,
-        application_modules: tuple[str, ...] = (),
-    ) -> NativeCuratorSoftware:
+    def fail_lookup(*args: object, **kwargs: object) -> AssignmentSoftware:
         msg = f"provider lookup failed with {token}"
         raise RuntimeError(msg)
 
-    monkeypatch.setattr(runner, "resolve_curator", fail_lookup)
+    monkeypatch.setattr(runner, "resolve", fail_lookup)
     with pipeline:
         result = pipeline.run(DynamicCurator)
         assert result.status == StepStatus.FAILED
@@ -417,9 +413,8 @@ def test_supplied_empty_inputs_skip_before_software_and_later_work_runs(
         assert not read_current_step_outputs(
             pipeline_store(pipeline), result.step_run_id
         )
-        assert runner.resolutions == runner.curator_resolutions == 0
+        assert runner.resolutions == 0
         assert not runner.packs
-        assert runner.curator_launches == 0
         assert pipeline.run(DynamicCurator).status == StepStatus.SUCCEEDED
 
 
@@ -491,7 +486,10 @@ def test_pipeline_whole_step_policy_run_submit_override_and_resume_audit(
         assert len(runner.packs) == pack_count
         assert read_current_step_outputs(
             pipeline_store(reused), hit.step_run_id
-        ) == read_current_step_outputs(pipeline_store(pipeline), original.step_run_id)
+        ) == reused_by(
+            hit.step_run_id,
+            read_current_step_outputs(pipeline_store(pipeline), original.step_run_id),
+        )
     reused_display = capsys.readouterr().err
     assert "1 succeeded, 1 failed · reused from cache" in reused_display
     assert "synthetic partial failure" in reused_display
@@ -578,9 +576,11 @@ def test_optional_empty_output_does_not_stop_until_exact_consumer_resolution(
         assert pipeline.run(DynamicCurator).status == StepStatus.SUCCEEDED
         calls = []
 
-        def resolve(read: RetainedReadSnapshot, step_run_id: str) -> StepAttemptOutputs:
+        def resolve(
+            read: RetainedReadSnapshot, step_run_id: str, *, recorded: bool
+        ) -> StepAttemptOutputs:
             calls.append(step_run_id)
-            return read_exact_step_outputs(read, step_run_id)
+            return read_exact_step_outputs(read, step_run_id, recorded=recorded)
 
         monkeypatch.setattr(
             "artisan.orchestration.engine.pipeline_inputs.read_exact_step_outputs",
@@ -591,7 +591,7 @@ def test_optional_empty_output_does_not_stop_until_exact_consumer_resolution(
         )
         assert result.status == StepStatus.SKIPPED
         assert calls == [source.step_run_id]
-        assert runner.curator_resolutions == runner.curator_launches == 1
+        assert runner.resolutions == len(runner.packs) == 2
 
 
 @pytest.mark.parametrize("declared", ["metric", "any"])
@@ -702,7 +702,7 @@ def test_empty_curator_source_reference_type_is_verified_before_skip(
         )
         assert result.status == StepStatus.FAILED
         assert "reference type differs" in (result.error or "")
-        assert runner.curator_resolutions == 0
+        assert runner.resolutions == 1
         assert pipeline.run(DynamicCurator).status == StepStatus.SUCCEEDED
 
 
@@ -713,8 +713,8 @@ def test_curator_without_supplied_boundary_still_executes_empty_contract(
     with pipeline:
         result = pipeline.run(Merge)
         assert result.status == StepStatus.FAILED
-        assert result.error is not None
-        assert runner.curator_resolutions == runner.curator_launches == 1
+        assert "Empty artifact ID list" in (result.error or "")
+        assert runner.packs == [(0,)]
         assert pipeline.run(DynamicCurator).status == StepStatus.SUCCEEDED
 
 
@@ -733,7 +733,7 @@ def test_empty_consumer_leaves_queued_independent_work_running(tmp_path: Path) -
         assert source.result().status == StepStatus.SUCCEEDED
         assert consumer.result().metadata["skip_reason"] == "empty_inputs"
         assert later.result().status == StepStatus.SUCCEEDED
-        assert runner.resolutions == 1
+        assert runner.resolutions == 2
 
 
 @pytest.mark.parametrize("wiring", ["result", "future", "pipeline", "saved"])
@@ -798,7 +798,7 @@ def test_cancel_after_input_resolution_skips_partitioning(
     pipeline, runner = _pipeline(tmp_path)
     resolved = threading.Event()
     release = threading.Event()
-    resolve_inputs = creator_module.resolve_creator_inputs
+    resolve_inputs = creator_module.resolve_step_inputs
 
     def pause_after_resolution(
         inputs: FrozenPipelineInputs, **kwargs: Any
@@ -811,9 +811,7 @@ def test_cancel_after_input_resolution_skips_partitioning(
     def unexpected_partition(*args: object, **kwargs: object) -> None:
         pytest.fail("Cancelled step started partitioning inputs")
 
-    monkeypatch.setattr(
-        creator_module, "resolve_creator_inputs", pause_after_resolution
-    )
+    monkeypatch.setattr(creator_module, "resolve_step_inputs", pause_after_resolution)
     monkeypatch.setattr(creator_module, "prepare_step_inputs", unexpected_partition)
     with pipeline:
         future = pipeline.submit(Transform, inputs={"structure": [structure(0)]})
@@ -832,8 +830,8 @@ def test_pipeline_cancel_before_empty_skip_wins_before_step_cancel_arrives(
     pipeline, _ = _pipeline(tmp_path)
     resolved, release_resolution = threading.Event(), threading.Event()
     cancelling, release_cancel = threading.Event(), threading.Event()
-    original_resolve = curator_module.resolve_curator_inputs
-    original_cancel = curator_module.CuratorStep.cancel
+    original_resolve = creator_module.resolve_stored_inputs
+    original_cancel = creator_module.UnitStep.cancel
     cancellation_thread: threading.Thread | None = None
 
     def request_cancellation() -> tuple[CancellationAcknowledgement, ...]:
@@ -853,16 +851,18 @@ def test_pipeline_cancel_before_empty_skip_wins_before_step_cancel_arrives(
         source = pipeline.run(_EmptyStructure, inputs={"structure": [structure(0)]})
 
         def pause_cancel(
-            self: curator_module.CuratorStep,
+            self: creator_module.UnitStep,
         ) -> CancellationAcknowledgement:
             if threading.current_thread() is cancellation_thread:
                 cancelling.set()
                 assert release_cancel.wait(10)
             return original_cancel(self)
 
-        monkeypatch.setattr(curator_module.CuratorStep, "cancel", pause_cancel)
-        monkeypatch.setattr(curator_module, "resolve_curator_inputs", pause_resolved)
-        consumer = pipeline.submit(Merge, inputs=[source.output("structure")])
+        monkeypatch.setattr(creator_module.UnitStep, "cancel", pause_cancel)
+        monkeypatch.setattr(creator_module, "resolve_stored_inputs", pause_resolved)
+        consumer = pipeline.submit(
+            ReadLinks, inputs={"items": source.output("structure")}
+        )
         assert resolved.wait(5)
         with ThreadPoolExecutor() as pool:
             cancellation = pool.submit(request_cancellation)

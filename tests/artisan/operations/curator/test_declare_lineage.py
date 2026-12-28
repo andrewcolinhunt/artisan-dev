@@ -95,7 +95,6 @@ class TestDeclareLineageZIP:
         assert edge.target_role == "children"
         assert edge.source_artifact_type == "structure"
         assert edge.target_artifact_type == "msa"
-        assert edge.group_id is None
         assert edge.step_boundary is True
 
     def test_should_raise_on_length_mismatch(self):

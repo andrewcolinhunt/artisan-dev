@@ -88,15 +88,8 @@ class InspectedWholeReuse(_Record):
     cache_policy: CachePolicy
 
 
-class InspectedCuratorSelection(_Record):
-    kind: Literal["curator"] = "curator"
-    source_step_run_id: ContentDigest
-    source_plan_digest: ContentDigest
-    execution_run_id: ContentDigest
-
-
 type InspectedSelection = Annotated[
-    InspectedCurrentUnits | InspectedWholeReuse | InspectedCuratorSelection,
+    InspectedCurrentUnits | InspectedWholeReuse,
     Field(discriminator="kind"),
 ]
 
@@ -188,10 +181,7 @@ class InspectedRuns(_Record):
         """Cross-check original source links without reconstructing control records."""
         successful = {item.delivery.delivery_id: item for item in manifest.sources}
         failed = {item.delivery.delivery_id: item for item in self.failed_sources}
-        curators = {item.execution_run_id: item for item in manifest.curator_sources}
-        if set(successful) & set(failed) or (set(successful) | set(failed)) & set(
-            curators
-        ):
+        if set(successful) & set(failed):
             msg = "Inspection execution IDs have conflicting source kinds"
             raise ValueError(msg)
         steps = {item.step_run_id: item for item in self.selections}
@@ -200,48 +190,6 @@ class InspectedRuns(_Record):
             selection = step.selection
             if isinstance(selection, InspectedWholeReuse):
                 _validate_whole(step, steps)
-            elif isinstance(selection, InspectedCuratorSelection):
-                source = curators.get(selection.execution_run_id)
-                if source is None or (source.step_run_id, source.plan_digest) != (
-                    selection.source_step_run_id,
-                    selection.source_plan_digest,
-                ):
-                    msg = "Inspection curator selection has no exact source"
-                    raise ValueError(msg)
-                if source.success != (
-                    step.result.status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
-                ):
-                    msg = "Inspection curator selection changed its outcome"
-                    raise ValueError(msg)
-                reused = source.step_run_id != step.step_run_id
-                if source.success and step.result.disposition != (
-                    StepDisposition.CACHE_HIT if reused else StepDisposition.EXECUTED
-                ):
-                    msg = "Inspection curator selection changed reuse status"
-                    raise ValueError(msg)
-                if not reused and step.plan_digest != source.plan_digest:
-                    msg = "Executed curator selection changed its original plan"
-                    raise ValueError(msg)
-                original = steps.get(source.step_run_id)
-                if reused and (
-                    not source.success
-                    or original is None
-                    or original.plan_digest != source.plan_digest
-                    or original.selection != selection
-                    or any(
-                        getattr(original.result, field) != getattr(step.result, field)
-                        for field in (
-                            "status",
-                            "total_count",
-                            "succeeded_count",
-                            "failed_count",
-                            "output_roles",
-                            "output_types",
-                        )
-                    )
-                ):
-                    msg = "Curator reuse changed its original selection or result"
-                    raise ValueError(msg)
             else:
                 for unit in selection.units:
                     identity = unit.execution_run_id

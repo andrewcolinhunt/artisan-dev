@@ -9,12 +9,10 @@ from typing import Any
 import polars as pl
 
 from artisan.errors import StoreIntegrityError
-from artisan.schemas.execution.assignment import DeliveryIdentity
+from artisan.schemas.execution.assignment import AssignmentIdentity, DeliveryIdentity
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import (
-    AcceptedCuratorOccurrence,
     AcceptedOccurrence,
-    AcceptedProducer,
     BoundaryInputAttribution,
     BoundaryProjection,
     FrozenAssociation,
@@ -26,6 +24,16 @@ from artisan.schemas.provenance.projection import (
     RoleOccurrences,
 )
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
+
+_PRODUCER_COLUMNS = frozenset(
+    {
+        "producer_delivery_id",
+        "producer_seal_digest",
+        "producer_step_run_id",
+        "producer_unit_index",
+        "producer_occurrence_key",
+    }
+)
 
 
 def encode_projection(
@@ -112,17 +120,13 @@ def encode_projection(
     }
 
 
-def _encode_producer(producer: AcceptedProducer | None) -> dict[str, str | None]:
-    if isinstance(producer, AcceptedOccurrence):
-        kind, owner, digest = "retained", producer.delivery_id, producer.seal_digest
-    elif isinstance(producer, AcceptedCuratorOccurrence):
-        kind, owner, digest = "curator", producer.step_run_id, producer.plan_digest
-    else:
-        kind, owner, digest = None, None, None
+def _encode_producer(producer: AcceptedOccurrence | None) -> dict[str, Any]:
+    unit = producer.accepted_by if producer else None
     return {
-        "producer_kind": kind,
-        "producer_owner_id": owner,
-        "producer_owner_digest": digest,
+        "producer_delivery_id": producer.delivery_id if producer else None,
+        "producer_seal_digest": producer.seal_digest if producer else None,
+        "producer_step_run_id": unit.step_run_id if unit else None,
+        "producer_unit_index": unit.unit_index if unit else None,
         "producer_occurrence_key": producer.address.key if producer else None,
     }
 
@@ -235,13 +239,7 @@ def _validate_tables(
             msg = f"Retained projection table {table.name!r} has the wrong schema"
             raise StoreIntegrityError(msg)
         nullable = (
-            {
-                "input_position",
-                "producer_kind",
-                "producer_owner_id",
-                "producer_owner_digest",
-                "producer_occurrence_key",
-            }
+            {"input_position", *_PRODUCER_COLUMNS}
             if table.name == "occurrences"
             else set()
         )
@@ -301,33 +299,22 @@ def _decode_attribution(
     )
 
 
-def _decode_producer(row: dict[str, Any]) -> AcceptedProducer | None:
-    fields = (
-        "producer_kind",
-        "producer_owner_id",
-        "producer_owner_digest",
-        "producer_occurrence_key",
-    )
-    if all(row[name] is None for name in fields):
+def _decode_producer(row: dict[str, Any]) -> AcceptedOccurrence | None:
+    producer = {name: value for name, value in row.items() if name in _PRODUCER_COLUMNS}
+    if all(value is None for value in producer.values()):
         return None
-    if any(row[name] is None for name in fields):
+    if None in producer.values():
         msg = "Accepted producer ownership must be complete"
         raise StoreIntegrityError(msg)
-    address = _address(row["producer_occurrence_key"])
-    if row["producer_kind"] == "retained":
-        return AcceptedOccurrence(
-            delivery_id=row["producer_owner_id"],
-            seal_digest=row["producer_owner_digest"],
-            address=address,
-        )
-    if row["producer_kind"] == "curator":
-        return AcceptedCuratorOccurrence(
-            step_run_id=row["producer_owner_id"],
-            plan_digest=row["producer_owner_digest"],
-            address=address,
-        )
-    msg = "Unknown accepted producer ownership domain"
-    raise StoreIntegrityError(msg)
+    return AcceptedOccurrence(
+        delivery_id=row["producer_delivery_id"],
+        seal_digest=row["producer_seal_digest"],
+        accepted_by=AssignmentIdentity(
+            step_run_id=row["producer_step_run_id"],
+            unit_index=row["producer_unit_index"],
+        ),
+        address=_address(row["producer_occurrence_key"]),
+    )
 
 
 def _decode_relations(

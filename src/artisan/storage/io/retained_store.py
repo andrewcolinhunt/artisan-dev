@@ -257,7 +257,7 @@ def _validate_required_tables(committer: RetainedCommitter) -> None:
 
 
 def initialize_framework_tables(committer: RetainedCommitter) -> None:
-    """Explicitly initialize the shared curator and lifecycle physical tables."""
+    """Explicitly initialize the framework tables."""
     for table in FRAMEWORK_SCHEMAS:
         committer.create_table(table.value)
         committer._snapshot(table.value)

@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from artisan.execution.lineage.graph import OccurrenceGraph
+from artisan.execution.recording.delivery_diagnostics import (
+    publish_delivery_diagnostics,
+)
 from artisan.orchestration.engine.retained_step_results import RetainedStepResults
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas import Artifact, ArtifactResult, InputReference, OutputSpec
@@ -19,6 +24,7 @@ from artisan.schemas.execution.assignment import (
     SealedDelivery,
     SuccessfulDelivery,
 )
+from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.step_admission import StepAdmission
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_lifecycle import (
@@ -26,7 +32,13 @@ from artisan.schemas.orchestration.step_lifecycle import (
     CancellationStatus,
 )
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
+from artisan.storage.cache.retained_identity import with_match_key
 from artisan.storage.cache.retained_reuse import verify_cache_source
+from artisan.storage.core.execution_source import (
+    FailedScientificExecutionSource,
+    ScientificExecutionSource,
+    read_execution_source,
+)
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.admission import capture_admission, publish_admission
 from artisan.storage.io.retained_commit import RetainedCommitter
@@ -163,6 +175,7 @@ def commit_inspection_attempt(
             input_context_digest=boundary.input_context_digest,
             replay_of_execution_run_id=replay_of,
         )
+        attempt = with_match_key(attempt, recipe, boundary)
         reference = publish_admission(
             attempt,
             recipe,
@@ -206,6 +219,7 @@ def commit_inspection_attempt(
                     delivery=DeliveryIdentity.new(references[0].attempt),
                     computation_complete=True,
                     cleanup_complete=True,
+                    read_beyond_inputs=False,
                 ),
                 case.projection,
                 case.artifacts,
@@ -241,6 +255,58 @@ def commit_inspection_attempt(
         if failures and failures[0].failed_delivery is not None
         else None
     )
+
+
+def commit_observed_execution(
+    root: str | Path,
+    *,
+    run_id: str = "run1",
+    number: int = 0,
+    name: str | None = None,
+    success: bool = False,
+    error: str = "fixture failure",
+    envelope: dict[str, Any] | None = None,
+    timestamp: datetime | None = None,
+) -> str:
+    """Commit one execution together with what its worker observed."""
+    committer = inspection_store(root)
+    name = name or "observed"
+    _, execution_run_id = commit_inspection_attempt(
+        root,
+        run_id=run_id,
+        number=number,
+        name=name,
+        status="succeeded" if success else "failed",
+        error=error,
+        committer=committer,
+    )
+    assert execution_run_id is not None
+    source = read_execution_source(committer, execution_run_id)
+    if isinstance(source, ScientificExecutionSource):
+        delivery, seal = source.plan.receipt.delivery, source.plan.receipt.seal_digest
+    else:
+        assert isinstance(source, FailedScientificExecutionSource)
+        assert source.unit.failed_delivery is not None
+        delivery, seal = source.unit.failed_delivery, None
+    publish_delivery_diagnostics(
+        DeliveryDiagnostics(
+            delivery=delivery,
+            timestamp_start=timestamp or datetime.now(UTC),
+            seal_digest=seal,
+            outcome="success" if success else "science",
+            cleanup="closed",
+            duration_seconds=1.0,
+            invocations=(),
+            omitted_invocations=0,
+            phase=None if success else "execute",
+            call_path=(),
+            error=None if success else error,
+            error_envelope=envelope,
+        ),
+        delta_root=committer.delta_root,
+        fs=committer.fs,
+    )
+    return execution_run_id
 
 
 def _case(

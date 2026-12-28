@@ -8,14 +8,12 @@ from pathlib import Path
 import polars as pl
 import pytest
 from fixtures.candidate_outputs import external_case, prepare_scientific
-from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
-from fixtures.retained_curators import admit_curator
+from fixtures.curator_steps import DynamicCurator, run_curator
 from fixtures.retained_readers import Backend, lookup_step_hit
 from fixtures.retained_results import retained_case
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.errors import StoreIntegrityError
-from artisan.operations.curator.merge import Merge
 from artisan.orchestration.engine import retained_execution_query as query
 from artisan.schemas.enums import CachePolicy, FailurePolicy, TablePath
 from artisan.schemas.execution.assignment import DeliveryIdentity
@@ -27,12 +25,9 @@ from artisan.schemas.orchestration.step_lifecycle import (
 )
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
-from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.execution_source import (
-    CuratorExecutionSource,
     ExecutionSource,
     FailedScientificExecutionSource,
     ScientificExecutionSource,
@@ -67,24 +62,6 @@ def _query(committer: RetainedCommitter) -> tuple[query.ExecutionMembership, ...
     return query.read_retained_execution_membership(
         committer, pipeline_run_id="synthetic-pipeline"
     )
-
-
-@pytest.mark.parametrize(
-    "acknowledgement", [None, CancellationStatus.CONFIRMED, CancellationStatus.UNKNOWN]
-)
-def test_curator_without_execution_has_no_execution_membership(
-    committer: RetainedCommitter, acknowledgement: CancellationStatus | None
-) -> None:
-    curator, _, reference = admit_curator(committer, Merge(), {}, step_run_id="a" * 32)
-    if acknowledgement is not None:
-        for status in (CancellationStatus.REQUESTED, acknowledgement):
-            curator.record_cancellation(
-                reference.step_run_id, CancellationAcknowledgement(status)
-            )
-    curator.finish_without_execution(
-        reference, error="worker ended before producing a result"
-    )
-    assert _query(committer) == ()
 
 
 def test_ordered_repeated_unit_reuse_resolves_each_original_once_per_call(
@@ -173,52 +150,31 @@ def test_whole_partial_reuse_keeps_original_failure_and_omits_infrastructure_slo
 
 @pytest.mark.parametrize("empty", [False, True])
 def test_curator_reuse_keeps_original_execution_even_without_exports(
-    committer: RetainedCommitter, backend_fs: Backend, empty: bool
+    committer: RetainedCommitter, empty: bool
 ) -> None:
-    operation = DynamicCurator(params=DynamicCurator.Params(empty=empty))
-    results, admission, reference = admit_curator(
-        committer, operation, {}, step_run_id="a" * 32, **STAMPS
+    params = {"empty": empty}
+    original = run_curator(committer, DynamicCurator, params=params)
+    run_curator(
+        committer, DynamicCurator, params=params, step_number=9, skip_cache=False
     )
-    staged, terminal, _ = stage_observed(
-        results, admission, operation, storage=backend_fs[1]
-    )
-    results.finish(reference, staged.execution_run_id, terminal)
-    _, _, current = admit_curator(
-        committer, operation, {}, step_run_id="b" * 32, step_number=9, **STAMPS
-    )
-    hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert isinstance(hit, CuratorCacheHit)
-    results.reuse(hit)
     members = _query(committer)
     assert [member.state.step_number for member in members] == [8, 9]
     assert [member.cache_hit for member in members] == [False, True]
-    assert all(member.unit_index is None for member in members)
     assert members[0].source is members[1].source
     source = members[1].source
-    assert isinstance(source, CuratorExecutionSource)
-    assert source.plan.step_run_id == reference.step_run_id
-    assert source.execution_record["execution_run_id"] == staged.execution_run_id
+    assert isinstance(source, ScientificExecutionSource)
+    delivery = source.plan.receipt.delivery
+    assert delivery.attempt.assignment.step_run_id == original.step_run_id
 
 
-def test_failed_curator_remains_an_execution_without_fabricating_scientific_units(
-    committer: RetainedCommitter,
-    backend_fs: Backend,
-) -> None:
-    operation = DynamicCurator(params=DynamicCurator.Params(fail=True))
-    results, admission, reference = admit_curator(
-        committer, operation, {}, step_run_id="a" * 32, **STAMPS
-    )
-    staged, terminal, _ = stage_observed(
-        results, admission, operation, storage=backend_fs[1]
-    )
-    results.finish(reference, staged.execution_run_id, terminal)
+def test_failed_curator_remains_an_execution(committer: RetainedCommitter) -> None:
+    failed = run_curator(committer, DynamicCurator, params={"fail": True})
     (member,) = _query(committer)
     assert member.state.status == StepStatus.FAILED
-    assert member.unit_index is None
     assert not member.cache_hit
-    assert isinstance(member.source, CuratorExecutionSource)
-    assert member.source.execution_record["success"] is False
-    assert not committer.journal.all_states()
+    assert isinstance(member.source, FailedScientificExecutionSource)
+    assert member.source.unit.failed_delivery is not None
+    assert member.source.unit.failed_delivery.delivery_id == failed.execution_run_id
 
 
 @pytest.mark.parametrize(
@@ -429,29 +385,16 @@ def test_run_scope_and_one_captured_latest_attempt_selection(
     assert _query(committer) == ()
 
 
-@pytest.mark.parametrize("kind", ["scientific", "dynamic_curator"])
 def test_lifecycle_and_sources_share_one_fresh_global_proof(
     committer: RetainedCommitter,
-    backend_fs: Backend,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    kind: str,
 ) -> None:
-    if kind == "scientific":
-        results, admission, receipts = prepare_scientific(
-            committer, retained_case(tmp_path, kind="alias")
-        )
-        committer.accept(receipts[0])
-        results.publish_step_result(admission.step_run_id)
-    else:
-        operation = DynamicCurator()
-        curator, admitted, reference = admit_curator(
-            committer, operation, {}, step_run_id="a" * 32, **STAMPS
-        )
-        staged, terminal, _ = stage_observed(
-            curator, admitted, operation, storage=backend_fs[1]
-        )
-        curator.finish(reference, staged.execution_run_id, terminal)
+    results, admission, receipts = prepare_scientific(
+        committer, retained_case(tmp_path, kind="alias")
+    )
+    committer.accept(receipts[0])
+    results.publish_step_result(admission.step_run_id)
     calls = 0
     prove = committer._control_proof
 

@@ -12,15 +12,10 @@ from artisan.schemas.artifact.array import ArrayAxis
 from artisan.schemas.artifact.external_descriptor import ExternalFilesDescriptor
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.execution.admission import AdmissionRecord
-from artisan.schemas.execution.command_record import CommandRecording
-from artisan.schemas.execution.curator_admission import CuratorAdmission
-from artisan.schemas.execution.curator_cache import CuratorCacheProof
-from artisan.schemas.execution.curator_carriers import CuratorCarrierInventory
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.dispatch_receipt import DispatchReceipt
 from artisan.schemas.execution.external_access import ExternalAccessRecord
 from artisan.schemas.execution.progress import UnitProgress
-from artisan.schemas.execution.replay import ReplaySnapshot
 from artisan.schemas.execution.retained_replay import (
     RetainedReplayConfiguration,
     RetainedReplayDiagnosticRecord,
@@ -37,12 +32,9 @@ from artisan.storage.io.assignment_journal import (
     ASSIGNMENT_DECISIONS_PATH,
     ASSIGNMENT_DECISIONS_SCHEMA,
 )
-from artisan.storage.io.curator_plan import CuratorCommitPlan
-from artisan.storage.io.curator_reuse_plan import CuratorReusePlan
 from artisan.storage.io.input_registration_plan import InputRegistrationPlan
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 from artisan.storage.io.step_result_plan import StepResultPlan
-from artisan.storage.io.worker_seal import _StagingInventory
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
 
 # Every model read back from saved JSON, in its own file or in a table column. Add
@@ -52,19 +44,12 @@ STORED_MODELS: tuple[type[BaseModel], ...] = (
     AdmissionRecord,
     ArrayAxis,
     ArtisanErrorEnvelope,
-    CommandRecording,
-    CuratorAdmission,
-    CuratorCacheProof,
-    CuratorCarrierInventory,
-    CuratorCommitPlan,
-    CuratorReusePlan,
     DeliveryDiagnostics,
     DispatchReceipt,
     ExternalAccessRecord,
     ExternalFilesDescriptor,
     InputRegistrationPlan,
     OwnershipResolution,
-    ReplaySnapshot,
     RetainedCommitPlan,
     RetainedReplayConfiguration,
     RetainedReplayDiagnosticRecord,
@@ -72,7 +57,6 @@ STORED_MODELS: tuple[type[BaseModel], ...] = (
     StepAdmission,
     StepResultPlan,
     UnitProgress,
-    _StagingInventory,
 )
 BUILT_IN_TYPES = ("appendable", "array", "config", "csv", "file_ref", "metric")
 

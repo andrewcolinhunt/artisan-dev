@@ -10,8 +10,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 from fixtures.candidate_outputs import prepare_scientific
-from fixtures.curator_cache import STAMPS
-from fixtures.retained_curators import admit_curator
+from fixtures.curator_steps import run_curator
 from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import (
     RetainedCase,
@@ -26,9 +25,7 @@ from artisan.errors import (
     PersistenceIntegrityError,
     StoreIntegrityError,
 )
-from artisan.execution.executors.curator import run_curator_flow
 from artisan.execution.lineage.graph import OccurrenceGraph
-from artisan.execution.models.execution_unit import ExecutionUnit
 from artisan.operations.curator.merge import Merge
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas import (
@@ -38,24 +35,18 @@ from artisan.schemas import (
     OutputSpec,
 )
 from artisan.schemas.enums import CachePolicy, TablePath
-from artisan.schemas.execution.replay import ReplaySnapshot
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.schemas.execution.worker_config import WorkerConfig
 from artisan.schemas.orchestration.step_lifecycle import (
     CancellationAcknowledgement,
     CancellationStatus,
+    StepDisposition,
     StepStatus,
 )
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.schemas.provenance.projection import ProjectedOccurrence
-from artisan.storage.cache.curator_dependencies import CuratorReadRecorder
-from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.cache.retained_reuse import verify_cache_source
-from artisan.storage.core.curator_reader import CuratorReader
-from artisan.storage.core.curator_staging import read_staged_curator_result
-from artisan.storage.core.curator_view import CuratorView
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.retained_commit import RetainedCommitter
@@ -469,37 +460,7 @@ def test_curator_metric_reuse_keeps_current_membership_and_original_origin(
         .read(receipts[0])
         .output("metrics" if metric else "data")
     }
-    operation = Merge()
-    curator, admitted, reference = admit_curator(
-        committer, operation, inputs, step_run_id="b" * 32, **STAMPS
-    )
-    view = CuratorView(committer, admitted.view)
-    staged = run_curator_flow(
-        ExecutionUnit(
-            operation=operation,
-            inputs={
-                "selected": [item.artifact.artifact_id for item in inputs["selected"]]
-            },
-            step_number=8,
-            step_run_id=reference.step_run_id,
-            execution_spec_id=admitted.digest,
-        ),
-        WorkerConfig(
-            delta_root=committer.delta_root,
-            files_root=committer.files_root,
-            staging_root=curator.staging.staging_dir,
-        ),
-        replay_snapshot=ReplaySnapshot.unavailable("fixture"),
-        curator_view=view,
-        read_recorder=CuratorReadRecorder(view, admitted),
-    )
-    terminal = read_staged_curator_result(
-        admitted,
-        staged.execution_run_id,
-        staging_root=curator.staging.staging_dir,
-        committer=committer,
-    )
-    curator.finish(reference, staged.execution_run_id, terminal)
+    merged = run_curator(committer, Merge, inputs)
     if not metric:
         with pytest.raises(OutcomeSelectionError, match="Every artifact"):
             read_retained_metric_observations(
@@ -508,19 +469,15 @@ def test_curator_metric_reuse_keeps_current_membership_and_original_origin(
         return
     first = read_retained_metric_observations(
         committer,
-        _selection(name="merge", role="merged", step_run_id="b" * 32),
+        _selection(name="merge", role="merged", step_run_id=merged.step_run_id),
         [["score"]],
     )
     assert first.observation_count == 1
-    _, _, current = admit_curator(
-        committer, operation, inputs, step_run_id="c" * 32, step_number=9, **STAMPS
-    )
-    hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert isinstance(hit, CuratorCacheHit)
-    curator.reuse(hit)
+    reused = run_curator(committer, Merge, inputs, step_number=9, skip_cache=False)
+    assert reused.result.disposition == StepDisposition.CACHE_HIT
     observed = read_retained_metric_observations(
         committer,
-        _selection(name="merge", role="merged", step_run_id="c" * 32),
+        _selection(name="merge", role="merged", step_run_id=reused.step_run_id),
         [["score"]],
     )
     assert observed.observations[0].step_number == 9

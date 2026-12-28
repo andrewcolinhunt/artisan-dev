@@ -155,13 +155,12 @@ environments, or remote callback definitions) invalidates the cache key.
 Pass each family's configured `ModalRunner` to
 `pipeline.run(..., step_runner=runner)`. Do not set `ModalRunner` as
 `default_step_runner` in pipelines that include curator steps: `ModalRunner`
-implements `AssignmentRunner` (creators and composites) only, not
-`CuratorRunner`, so running a curator on `ModalRunner` raises `TypeError`.
-Keep `default_step_runner` set to a local `CuratorRunner` — use a prepared
-`LocalRunner(environment=...)` rather than bare `LocalRunner()`. Running any
-upstream creator or curator on bare `LocalRunner()` disables software caching
-for that step, produces fresh producer identity on every run, and cascades
-cache misses into every downstream step, including cacheable Modal steps.
+executes creators and composites only, because a curator reads the store, so
+running a curator on `ModalRunner` raises `TypeError`.
+Keep `default_step_runner` set to a local runner. Use a prepared
+`LocalRunner(environment=...)` rather than bare `LocalRunner()`, which runs its
+steps every time. A Modal step after them is still reused when they produce the
+same content again.
 Operations and composites use the same `step_runner` submission interface. No
 Modal fields belong on the operation and no execute-only HTTP endpoint is
 required.
@@ -187,7 +186,7 @@ the local driver holds storage and cloud credentials or writes to Delta tables.
 | Execution context | Code that runs here | Filesystem and mounts visible | Credentials and environment | Permitted side effects |
 | --- | --- | --- | --- | --- |
 | **1. Authenticated Local Driver** | User script, `PipelineManager`, runner `prepare()`, `ArtifactStore` reads, external exports and uploads | Full local filesystem; local Artisan store (`delta`, `files`, `staging`, `working`); sole Delta writer | Full user shell environment and real `$HOME` (`~/.modal.toml`, `MODAL_TOKEN_*`, cloud/storage credentials) | Pipeline submission, software preparation, post-commit exports and cloud uploads |
-| **2. Local Curator Worker** (`LocalCuratorHandle` -> `python -I`) | `execute_curator()` (`Ingest*`, `Filter`, `Merge`, domain curators) | Read-only `CuratorView` of local store; writes only to `staging_root` and unit `scratch` (`HOME=scratch/home`) | Isolated `python -I`; `$HOME` replaced with `scratch/home` (hides `~/.modal.toml`); prepared `LocalRunner(environment=...)` strips ambient env vars | Pure store-snapshot curation staged for controller commit |
+| **2. Local Curator Worker** (`python -I`) | `execute_curator()` (`Ingest*`, `Filter`, `Merge`, domain curators) | Read-only view of the local store as it was when the step was admitted; writes only to unit `scratch` (`HOME=scratch/home`) | Isolated `python -I`; `$HOME` replaced with `scratch/home` (hides `~/.modal.toml`); prepared `LocalRunner(environment=...)` strips ambient env vars | Pure store-snapshot curation staged for controller commit |
 | **3. Isolated Local Creator Worker and Tool Subprocess** (`LocalAssignmentHandle` -> `python -I`) | Creator `preprocess()`, `execute_function()`, `postprocess()`; local tool `execute_command()` | Store-blind. Staged unit inputs, read-only `external_files`, and unit `scratch` (`HOME=scratch/home`, `TMPDIR=scratch/tmp`) | Same strict isolation; `PreparedCommandEnvironment` strips all ambient and credential env vars (keeps GPU passthrough and explicit `runtime_env` only) | Pure artifact computation returning `ArtifactResult` |
 | **4. Remote Modal Parent / Callback Container and Tool Subprocess** (`AssignmentWorker` / `CallbackWorker`) | Worker layer (`/opt/artisan/worker`): `preprocess()`, `execute_function()`, `postprocess()`, composite orchestration. Tool subprocess (`/opt/artisan/environments/<digest>`): `execute_command()` | Store-blind. Ephemeral transfer volume (framework-managed); read-only `volumes` at logical mount paths (do not call `.resolve()` or `os.path.realpath()`); container `/tmp` scratch | Worker entrypoint preserves container `MODAL_*` tokens strictly for Artisan transport and `CallbackWorker` dispatch; `PreparedCommandEnvironment` strips all `MODAL_*` and ambient env vars from tool subprocesses | Pure artifact computation; callbacks talk to parent only through Artisan Callback IPC |
 

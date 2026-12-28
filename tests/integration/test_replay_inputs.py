@@ -10,12 +10,8 @@ from fixtures.pipeline_store import pipeline_store
 from artisan.operations.curator import Merge
 from artisan.operations.examples import CsvPair, DataGenerator
 from artisan.orchestration import StepStatus, replay_execution
-from artisan.orchestration.engine.retained_execution_query import (
-    read_retained_execution_membership,
-)
 from artisan.schemas import GroupByStrategy
 from artisan.storage.core.execution_source import (
-    CuratorExecutionSource,
     ScientificExecutionSource,
     read_execution_source,
 )
@@ -39,30 +35,24 @@ def test_replay_keeps_unequal_independent_curator_streams(tmp_path: Path) -> Non
         inputs = {"left": [ids[2], ids[0], ids[2]], "right": [ids[1]]}
         step = manager.run(Merge, inputs=inputs)
         assert step.status is StepStatus.SUCCEEDED, step.error
-        sources = [
-            item.source
-            for item in read_retained_execution_membership(
-                pipeline_store(manager), pipeline_run_id=manager.config.pipeline_run_id
-            )
-            if item.state.step_run_id == step.step_run_id
-        ]
-        assert len(sources) == 1
-        source = sources[0]
-        assert isinstance(source, CuratorExecutionSource)
+        source = _scientific_source(manager, step.step_run_id)
     result = replay_execution(
-        source.execution_record["execution_run_id"],
+        source.plan.receipt.delivery.delivery_id,
         delta_root=manager.config.delta_root,
         operation=Merge,
         working_root=tmp_path / "debug",
     )
     assert result.step_result.status is StepStatus.SUCCEEDED, result.step_result.error
     diagnostic = read_execution_source(pipeline_store(manager), result.execution_run_id)
-    assert isinstance(diagnostic, CuratorExecutionSource)
-    assert diagnostic.admission.inputs == source.admission.inputs
-    assert {
-        role.role: [item.artifact_id for item in role.members]
-        for role in diagnostic.admission.inputs
-    } == inputs
+    assert isinstance(diagnostic, ScientificExecutionSource)
+    for replayed in (source, diagnostic):
+        assert {
+            role: _input_ids(replayed.admission.boundary, role) for role in inputs
+        } == inputs
+    assert [
+        item.artifact.artifact_id
+        for item in reader.read(diagnostic.plan.receipt).output("merged")
+    ] == [*inputs["left"], *inputs["right"]]
 
 
 def test_replay_keeps_paired_inputs_in_one_scientific_unit(tmp_path: Path) -> None:

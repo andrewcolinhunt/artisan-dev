@@ -11,15 +11,13 @@ from typing import Any
 import polars as pl
 import pytest
 from fixtures.candidate_outputs import external_case, prepare_scientific
-from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
+from fixtures.curator_steps import DynamicCurator, run_curator
 from fixtures.retained_acceptance import admit_case
-from fixtures.retained_curators import admit_curator
 from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.errors import StoreIntegrityError
-from artisan.operations.curator.merge import Merge
 from artisan.orchestration.engine import publication_runs as inspection
 from artisan.orchestration.engine.retained_artifact_query import (
     query_retained_artifacts,
@@ -33,8 +31,6 @@ from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import CachePolicy, TablePath
 from artisan.schemas.execution.assignment import DeliveryIdentity, SealedDelivery
 from artisan.schemas.orchestration.step_lifecycle import (
-    CancellationAcknowledgement,
-    CancellationStatus,
     StepStatus,
 )
 from artisan.schemas.orchestration.step_result import StepResult
@@ -46,10 +42,8 @@ from artisan.storage._retained_publication import (
     RetainedInspectionManifest,
     _inspection_digest,
 )
-from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import create_retained_store
@@ -235,22 +229,15 @@ def test_curator_reuse_keeps_one_original_execution_and_terminal_roles(
     tmp_path: Path,
     empty: bool,
 ) -> None:
-    operation = DynamicCurator(params=DynamicCurator.Params(empty=empty))
-    results, admission, reference = admit_curator(
-        committer, operation, {}, step_run_id="a" * 32, **STAMPS
+    params = {"empty": empty}
+    run_curator(committer, DynamicCurator, params=params)
+    run_curator(
+        committer, DynamicCurator, params=params, step_number=9, skip_cache=False
     )
-    staged, terminal, _ = stage_observed(results, admission, operation)
-    results.finish(reference, staged.execution_run_id, terminal)
-    _, _, current = admit_curator(
-        committer, operation, {}, step_run_id="b" * 32, step_number=9, **STAMPS
-    )
-    hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert isinstance(hit, CuratorCacheHit)
-    results.reuse(hit)
     expected = retained_run_status(committer, "synthetic-pipeline")
     publication = _export(committer, tmp_path / "bundle")
     manifest = publication.metadata()
-    assert len(manifest.curator_sources) == 1
+    assert len(manifest.sources) == 1
     assert manifest.runs is not None
     assert len(manifest.runs.selections) == 2
     assert (
@@ -370,61 +357,20 @@ def test_empty_quiescent_store_has_portable_empty_metadata(
     )
 
 
-@pytest.mark.parametrize(
-    "acknowledgement", [None, CancellationStatus.CONFIRMED, CancellationStatus.UNKNOWN]
-)
-def test_curator_without_execution_exports_only_closed_terminal_lifecycle(
-    committer: RetainedCommitter,
-    tmp_path: Path,
-    acknowledgement: CancellationStatus | None,
-) -> None:
-    results, _, reference = admit_curator(committer, Merge(), {}, step_run_id="a" * 32)
-    if acknowledgement is not None:
-        for status in (CancellationStatus.REQUESTED, acknowledgement):
-            results.record_cancellation(
-                reference.step_run_id, CancellationAcknowledgement(status)
-            )
-    terminal = results.finish_without_execution(
-        reference, error="worker closed without a result"
-    )
-    target = tmp_path / "bundle"
-    if acknowledgement == CancellationStatus.UNKNOWN:
-        with pytest.raises(StoreIntegrityError, match="quiescent"):
-            _export(committer, target)
-        assert not target.exists()
-        return
-    publication = _export(committer, target)
-    manifest = publication.metadata()
-    assert not manifest.curator_sources
-    assert manifest.runs is not None
-    assert not manifest.runs.selections
-    assert inspection.list_publication_runs(publication)["last_status"].to_list() == [
-        terminal.status.value
-    ]
-    assert (
-        inspection.query_publication_artifacts(
-            publication, pipeline_run_id="synthetic-pipeline"
-        )
-        == []
-    )
-
-
 def test_failed_curator_keeps_original_execution_and_no_exports(
     committer: RetainedCommitter,
     tmp_path: Path,
 ) -> None:
-    operation = DynamicCurator(params=DynamicCurator.Params(fail=True))
-    results, admission, reference = admit_curator(
-        committer, operation, {}, step_run_id="a" * 32, **STAMPS
-    )
-    staged, terminal, _ = stage_observed(results, admission, operation)
-    results.finish(reference, staged.execution_run_id, terminal)
+    failed = run_curator(committer, DynamicCurator, params={"fail": True})
+    assert failed.execution_run_id is not None
     publication = _export(committer, tmp_path / "bundle")
     manifest = publication.metadata()
-    assert manifest.curator_sources[0].execution_run_id == staged.execution_run_id
-    assert not manifest.curator_sources[0].success
+    assert not manifest.sources
     assert manifest.runs is not None
-    assert len(manifest.runs.selections) == 1
+    (selection,) = manifest.runs.selections
+    assert isinstance(selection.selection, InspectedCurrentUnits)
+    (unit,) = selection.selection.units
+    assert unit.execution_run_id == failed.execution_run_id
     assert (
         inspection.query_publication_artifacts(
             publication, pipeline_run_id="synthetic-pipeline"

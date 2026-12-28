@@ -27,6 +27,8 @@ class Merge(OperationDefinition):
 
     Accepts any number of named input streams via ``runtime_defined_inputs``
     and concatenates their artifact IDs into a single ``merged`` output.
+    The output keeps the order of the streams and of the artifacts in each
+    stream, and keeps an artifact as often as it was given.
     No new artifacts are created (passthrough semantics).
     """
 

@@ -130,7 +130,6 @@ def _resume(committer: RetainedCommitter) -> None:
     recover_pipeline_results(
         committer,
         pipeline_run_id="synthetic-pipeline",
-        staging_root=f"{committer.delta_root}/staging",
     )
 
 
@@ -283,6 +282,7 @@ def _consumer(
         producer=AcceptedOccurrence(
             delivery_id=receipt.delivery.delivery_id,
             seal_digest=receipt.seal_digest,
+            accepted_by=receipt.delivery.attempt.assignment,
             address=address,
         ),
     )

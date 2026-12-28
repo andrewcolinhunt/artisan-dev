@@ -45,7 +45,6 @@ from artisan.orchestration import (
 from artisan.orchestration.runners import LocalRunner
 from artisan.schemas.composites.plan import CalledOperationContract, ExecutionRecipe
 from artisan.schemas.enums import GroupByStrategy
-from artisan.schemas.execution.curator_definition import CuratorDefinitionContract
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage import ArtifactStore
 from artisan.storage.io.retained_store import open_configured_store
@@ -98,7 +97,7 @@ def campaign(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         alpha.run(
             TaggedPassthrough,
             inputs={"dataset": gen.output("datasets")},
-            params={"api_token": "sk-test-0123456789abcdefghij"},
+            params={"label": "first"},
             name="tagged",
         )
         alpha.run(
@@ -224,14 +223,6 @@ def test_read_history_describes_composite_calls(campaign: dict[str, Any]) -> Non
     assert by_path["generate"]["operation"].endswith(".DataGenerator")
     assert "transform_and_score" in by_path
     assert any(path.startswith("transform_and_score/") for path in by_path)
-
-
-def test_read_history_keeps_redacted_values_redacted(
-    campaign: dict[str, Any],
-) -> None:
-    history = read_history(campaign["root"], step_name="tagged")
-    assert history.height == 2
-    assert "0123456789abcdefghij" not in history["params"][0]
 
 
 def test_read_history_applies_filters(campaign: dict[str, Any]) -> None:
@@ -468,9 +459,10 @@ def test_read_history_shows_settings_that_parameters_leave_out(
                 group_by=strategy,
                 name="pair",
             )
-            pipeline.run(
-                Merge, inputs=[gen.output("datasets")], group_by=None, name="merge"
-            )
+        pipeline.run(Merge, inputs=[gen.output("datasets")], name="merge")
+        pipeline.run(
+            Filter, inputs={"passthrough": gen.output("datasets")}, name="filter"
+        )
         assert all(step.status == StepStatus.SUCCEEDED for step in pipeline), [
             step.error for step in pipeline
         ]
@@ -481,10 +473,10 @@ def test_read_history_shows_settings_that_parameters_leave_out(
         step = history.filter(pl.col("step_name") == name)
         assert step["params"].n_unique() == 1
         assert step["other_settings"].n_unique() == 2
-    merged = history.filter(pl.col("step_name") == "merge")
-    assert set(json.loads(merged["other_settings"][0])) == set(
-        CuratorDefinitionContract.model_fields
-    ) - {"params_digest"}
+    for name in ("merge", "filter"):
+        step = history.filter(pl.col("step_name") == name)
+        settings = json.loads(step["other_settings"][0])
+        assert set(settings) == set(ExecutionRecipe.model_fields) - {"params_json"}
 
 
 def test_read_history_converts_wanted_values_to_their_recorded_form(

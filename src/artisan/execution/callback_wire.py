@@ -13,6 +13,7 @@ from fsspec.implementations.local import LocalFileSystem
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.file_ref import FileRefArtifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.execution.callback_wire import (
     ArtifactWireItem,
     AssociationWireItem,
@@ -25,7 +26,6 @@ from artisan.schemas.execution.callback_wire import (
     ParentRefItem,
     TypedArtifactItem,
 )
-from artisan.schemas.execution.curator_result import ArtifactResult
 from artisan.schemas.execution.result_support import ArtifactResultSupport
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 

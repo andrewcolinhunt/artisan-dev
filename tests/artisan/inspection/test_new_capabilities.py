@@ -7,9 +7,11 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from fixtures.inspection_curator import commit_curator_record
 from fixtures.outcome_store import append_metric_attempt
-from fixtures.retained_inspection import commit_inspection_attempt
+from fixtures.retained_inspection import (
+    commit_inspection_attempt,
+    commit_observed_execution,
+)
 
 from artisan.errors import ArtisanError, ErrorCode, OutcomeSelectionError
 from artisan.execution.recording.delivery_diagnostics import (
@@ -468,7 +470,7 @@ def test_step_result_roles_and_step_attempt_targeting(tmp_path: Path) -> None:
     # get_step_logs targets explicit step_number for repeated step names.
     for number, label in ((2, "earlier-failure"), (4, "later-failure")):
         ts = datetime(2025, 1, number, tzinfo=UTC)
-        exec_id = commit_curator_record(
+        exec_id = commit_observed_execution(
             root, run_id="run-logs", number=number, name="check", timestamp=ts
         )
         log = tmp_path / "logs" / "failures" / failure_log_relative_path(exec_id, ts)

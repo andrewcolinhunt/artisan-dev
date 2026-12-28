@@ -23,11 +23,9 @@ import polars as pl
 from fsspec import AbstractFileSystem
 from pydantic import BaseModel
 
-from artisan.errors import StoreIntegrityError
 from artisan.schemas.artifact.array import ArrayArtifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.artifact.types import ArtifactTypes
-from artisan.schemas.enums import TablePath
 from artisan.utils.dicts import flatten_dict
 from artisan.utils.log_paths import worker_log_path
 
@@ -36,7 +34,7 @@ if TYPE_CHECKING:
 
     from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
     from artisan.schemas.execution.storage_config import StorageConfig
-    from artisan.storage.core.curator_view import CuratorView
+    from artisan.storage.core.fixed_store_view import FixedStoreView
     from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import open_configured_store
 from artisan.visualization._read import artifact_membership, read_view, registered_rows
@@ -62,11 +60,6 @@ def inspect_worker_log(
         files_root: Managed carrier root; required for nonlocal/custom storage.
         storage_options: Delta-rs options for reading embedded diagnostics.
     """
-    from artisan.storage.core.execution_source import (
-        CuratorExecutionSource,
-        read_execution_source,
-    )
-
     path = worker_log_path(delta_root, execution_run_id)
     committer = open_configured_store(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
@@ -74,14 +67,7 @@ def inspect_worker_log(
     if committer.fs.exists(path):
         with committer.fs.open(path, "rb") as stream:
             return bytes(stream.read()).decode("utf-8")
-    source = read_execution_source(committer, execution_run_id)
-    if not isinstance(source, CuratorExecutionSource):
-        return None
-    value = source.execution_record["worker_log"]
-    if value is not None and not isinstance(value, str):
-        msg = "Worker log evidence is malformed"
-        raise StoreIntegrityError(msg)
-    return value
+    return None
 
 
 def inspect_commands(
@@ -139,7 +125,7 @@ def inspect_delivery_diagnostics(
         Validated ``DeliveryDiagnostics`` (including ``gpu_host``,
         ``execution_resources``, ``duration_seconds``, and per-invocation
         ``tool_output`` / timings / commands), or ``None`` when optional
-        diagnostics are absent or the execution is a curator.
+        diagnostics are absent.
 
     Raises:
         FileNotFoundError: No completed execution has this ID.
@@ -502,7 +488,7 @@ def _diagnosis(
 
 def _failure_upstream_edges(
     committer: RetainedCommitter,
-    view: CuratorView,
+    view: FixedStoreView,
     failed_steps: list[dict[str, Any]],
 ) -> tuple[list[dict[str, str]], DiagnosisUpstreamScope]:
     """Read failed-output membership and provenance from the same captured view."""
@@ -516,7 +502,7 @@ def _failure_upstream_edges(
     if not execution_ids:
         return [], DiagnosisUpstreamScope()
     output_ids = (
-        view.scan(TablePath.EXECUTION_EDGES)
+        view.execution_edges()
         .filter(
             pl.col("execution_run_id").is_in(execution_ids)
             & (pl.col("direction") == "output")

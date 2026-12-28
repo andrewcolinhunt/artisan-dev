@@ -27,7 +27,7 @@ from artisan.storage.core.artifact_store import ArtifactStore
 
 
 class TaggedPassthrough(OperationDefinition):
-    """Pass datasets through under parameters that include a credential."""
+    """Pass datasets through under a label."""
 
     name = "history_tagged_passthrough"
     description = "Pass datasets through"
@@ -46,7 +46,7 @@ class TaggedPassthrough(OperationDefinition):
     }
 
     class Params(BaseModel):
-        api_token: str = Field(default="", description="Credential to redact")
+        label: str = Field(default="", description="Free text")
 
     params: Params = Params()
 

@@ -2,17 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any
 
-from artisan.errors import StoreIntegrityError
 from artisan.orchestration.engine.retained_execution_query import (
     ExecutionMembership,
     _execution_membership,
 )
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.storage.core.execution_source import (
-    CuratorExecutionSource,
     FailedScientificExecutionSource,
 )
 from artisan.storage.core.step_history import (
@@ -24,7 +21,11 @@ from artisan.visualization.retained_inspect import (
     _execution_commands,
     _scientific_diagnostics,
 )
-from artisan.visualization.timing import PipelineTimings, _parse_timings, _timing_values
+from artisan.visualization.timing import (
+    PipelineTimings,
+    _aggregate_invocation_timings,
+    _timing_values,
+)
 
 
 def read_retained_timings(
@@ -34,7 +35,8 @@ def read_retained_timings(
 
     Reused executions contribute no historical worker time to the current run.
     Missing optional diagnostics leave the outer membership intact and its
-    measurements unavailable. Internal invocations remain nested observations.
+    measurements unavailable. The phases of an execution are the sums over its
+    invocations, which remain nested observations.
     """
     with committer._read_snapshot() as snapshot:
         _, attempts = read_step_history(snapshot)
@@ -50,11 +52,6 @@ def read_retained_timings(
         for member in _execution_membership(snapshot, states):
             source = member.source
             if member.cache_hit or isinstance(source, FailedScientificExecutionSource):
-                continue
-            if (
-                isinstance(source, CuratorExecutionSource)
-                and not source.execution_record["success"]
-            ):
                 continue
             executions.setdefault(member.state.step_run_id, []).append(
                 _observations(committer, member)
@@ -83,34 +80,6 @@ def _observations(
 ) -> dict[str, Any]:
     source = member.source
     assert not isinstance(source, FailedScientificExecutionSource)
-    if isinstance(source, CuratorExecutionSource):
-        row = source.execution_record
-        execution_id = str(row["execution_run_id"])
-        timings = _parse_timings(row["metadata"])
-        start, end = row["timestamp_start"], row["timestamp_end"]
-        duration = (
-            (end - start).total_seconds()
-            if isinstance(start, datetime) and isinstance(end, datetime)
-            else None
-        )
-        if duration is not None and duration < 0:
-            msg = "Curator timing observations have a negative elapsed duration"
-            raise StoreIntegrityError(msg)
-        return {
-            "execution_run_id": execution_id,
-            "operation_name": source.admission.operation_name,
-            "unit_index": member.unit_index,
-            "duration_seconds": duration,
-            "diagnostics_status": "complete"
-            if duration is not None or timings
-            else "unavailable",
-            "omitted_invocations": 0,
-            "invocations": [],
-            "timings": timings,
-            "commands": _execution_commands(execution_id, source, None).model_dump(
-                mode="json"
-            ),
-        }
     diagnostic = _scientific_diagnostics(committer, source)
     execution_id = source.plan.receipt.delivery.delivery_id
     return {
@@ -146,8 +115,8 @@ def _observations(
         ]
         if diagnostic is not None
         else [],
-        "timings": {},
-        "commands": _execution_commands(execution_id, source, diagnostic).model_dump(
+        "timings": _aggregate_invocation_timings(diagnostic),
+        "commands": _execution_commands(execution_id, diagnostic).model_dump(
             mode="json"
         ),
     }

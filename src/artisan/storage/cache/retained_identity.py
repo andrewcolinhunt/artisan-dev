@@ -2,39 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable
 from typing import Any
 
+from artisan.errors import StoreIntegrityError
 from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.execution.assignment import AssignmentAttempt
 from artisan.schemas.execution.cache_reuse import MissReason
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import BoundaryProjection
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
-
-
-@dataclass(frozen=True)
-class UnitKey:
-    """One unit's cache key, and what explains a miss on it.
-
-    ``content_key`` is the key without the executions that produced the inputs.
-    ``producers`` lists those executions per input role.
-    """
-
-    key: str
-    content_key: str
-    producers: Mapping[str, tuple[Any, ...]]
-
-    def recomputed_roles(self, earlier: UnitKey) -> tuple[str, ...]:
-        """Name the roles whose equal inputs came from other executions."""
-        return tuple(
-            sorted(
-                role
-                for role, producers in self.producers.items()
-                if producers != earlier.producers[role]
-            )
-        )
 
 
 def ineligible_reason(
@@ -59,17 +36,17 @@ def cache_eligible(recipe: ExecutionRecipe, attempt: AssignmentAttempt) -> bool:
     )
 
 
-def retained_unit_key(
+def retained_match_key(
     recipe: ExecutionRecipe,
     attempt: AssignmentAttempt,
     inputs: BoundaryProjection,
-) -> UnitKey | None:
-    """Bind admitted science/software/input semantics, or disable ordinary reuse.
+) -> str | None:
+    """Digest what decides a unit's result, or return None if it can never be reused.
 
-    Input admission must precede cache lookup. Fresh consuming addresses are
-    normalized, while selected accepted producers remain exact. This computes
-    identity only: a matching result still requires the durable winner and
-    completed logical commit before either cache may return it.
+    The key covers the recipe, the software and the content of the inputs with their
+    roles, order and links. It leaves out which executions produced the inputs. The
+    attempt stores it, so nothing recomputes the key of a recorded unit. A matching
+    result still requires its durable winner and completed commit before reuse.
     """
     attempt = AssignmentAttempt.model_validate(attempt)
     inputs = BoundaryProjection.model_validate(inputs)
@@ -77,30 +54,37 @@ def retained_unit_key(
         recipe.digest != attempt.recipe_digest
         or inputs.input_context_digest != attempt.input_context_digest
     ):
-        msg = "Cache identity requires the exact admitted recipe and input context"
+        msg = "A match key requires the exact admitted recipe and input context"
         raise ValueError(msg)
     if not cache_eligible(recipe, attempt):
         return None
-    semantics = _input_semantics(inputs)
-    content = [
-        {key: value for key, value in item.items() if key != "producer"}
-        for item in semantics["content"]
-    ]
-    return UnitKey(
-        key=_digest(recipe, attempt, semantics),
-        content_key=_digest(recipe, attempt, semantics | {"content": content}),
-        producers=_role_values(semantics, "producer"),
-    )
+    semantics, _ = _input_semantics(inputs)
+    return _digest(recipe, attempt, semantics)
 
 
-def retained_cache_key(
-    recipe: ExecutionRecipe,
-    attempt: AssignmentAttempt,
-    inputs: BoundaryProjection,
-) -> str | None:
-    """Return only the key of ``retained_unit_key``."""
-    unit = retained_unit_key(recipe, attempt, inputs)
-    return None if unit is None else unit.key
+def with_match_key(
+    attempt: AssignmentAttempt, recipe: ExecutionRecipe, inputs: BoundaryProjection
+) -> AssignmentAttempt:
+    """Return an attempt that stores its match key, before it is admitted."""
+    key = retained_match_key(recipe, attempt, inputs)
+    return attempt.model_copy(update={"match_key": key})
+
+
+def match_inputs(
+    original: BoundaryProjection, current: BoundaryProjection
+) -> dict[OccurrenceAddress, OccurrenceAddress]:
+    """Map each input of an earlier unit to the one in its place in a unit that reuses it.
+
+    Units with equal match keys number their inputs in the same order.
+
+    Raises:
+        StoreIntegrityError: If the units do not hold equal content at every position.
+    """
+    (_, earlier), (_, later) = _input_semantics(original), _input_semantics(current)
+    if _content(original, earlier) != _content(current, later):
+        msg = "A reused unit holds other input content than the unit that ran"
+        raise StoreIntegrityError(msg)
+    return dict(zip(earlier, later, strict=True))
 
 
 def _digest(
@@ -120,11 +104,7 @@ def _digest(
 
 def input_artifact_ids(inputs: BoundaryProjection) -> dict[str, tuple[str, ...]]:
     """List the content of each input role, linked artifacts included."""
-    return _role_values(_input_semantics(inputs), "artifact_id")
-
-
-def _role_values(semantics: dict[str, Any], field: str) -> dict[str, tuple[Any, ...]]:
-    """Collect one content field of each role's inputs, linked artifacts included."""
+    semantics, _ = _input_semantics(inputs)
     links = [
         (item["primary"], item["members"]) for item in semantics["associations"]
     ] + [
@@ -139,12 +119,17 @@ def _role_values(semantics: dict[str, Any], field: str) -> dict[str, tuple[Any, 
                 members.update(linked)
         roles.setdefault(group["role"], set()).update(members)
     return {
-        role: tuple(semantics["content"][slot][field] for slot in sorted(members))
+        role: tuple(
+            semantics["content"][slot]["artifact_id"] for slot in sorted(members)
+        )
         for role, members in roles.items()
     }
 
 
-def _input_semantics(inputs: BoundaryProjection) -> dict[str, Any]:
+def _input_semantics(
+    inputs: BoundaryProjection,
+) -> tuple[dict[str, Any], tuple[OccurrenceAddress, ...]]:
+    """Describe a unit's inputs by position, and list the inputs in that order."""
     slots: dict[OccurrenceAddress, int] = {}
 
     def slot(address: OccurrenceAddress) -> int:
@@ -181,27 +166,25 @@ def _input_semantics(inputs: BoundaryProjection) -> dict[str, Any]:
         }
         for capture in inputs.frozen_context.constants
     ]
-    occurrences = {item.address: item for item in inputs.occurrences}
-    attribution = {
-        item.boundary: item.producer.model_dump(mode="json")
-        if item.producer is not None
-        else None
-        for item in inputs.input_attribution
-    }
-    content = [
-        {
-            "artifact_id": occurrences[address].artifact_id,
-            "artifact_type": occurrences[address].artifact_type,
-            "producer": attribution[address],
-        }
-        for address in slots
-    ]
     descriptor = {
         "roles": roles,
-        "content": content,
+        "content": _content(inputs, slots),
         "associations": associations,
         "references": references,
     }
     if constants:
         descriptor["constants"] = constants
-    return descriptor
+    return descriptor, tuple(slots)
+
+
+def _content(
+    inputs: BoundaryProjection, addresses: Iterable[OccurrenceAddress]
+) -> list[dict[str, str]]:
+    occurrences = {item.address: item for item in inputs.occurrences}
+    return [
+        {
+            "artifact_id": occurrences[address].artifact_id,
+            "artifact_type": occurrences[address].artifact_type,
+        }
+        for address in addresses
+    ]

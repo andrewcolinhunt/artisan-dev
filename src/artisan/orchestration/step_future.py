@@ -46,7 +46,7 @@ class StepFuture:
             output_types: Mapping of role name to artifact type (or None).
             future: Underlying concurrent future driving execution.
             status_reader: Manager-owned reader updated after durable snapshots.
-            attempts_reader: Snapshot of creator units launched by the runner.
+            attempts_reader: Snapshot of units launched by the runner.
             source: Exact pending attempt and its authoritative store.
         """
         self.step_number = step_number
@@ -109,10 +109,9 @@ class StepFuture:
         return self._status_reader()
 
     def dispatched_attempts(self) -> tuple[AssignmentAttempt, ...]:
-        """Return the identities of creator units dispatched so far, in launch order.
+        """Return the identities of units dispatched so far, in launch order.
 
-        Before launch, on a whole-step cache hit, or for a curator, the tuple is
-        empty. Pass an identity to the submitting manager's cancel_unit method.
+        Before launch or on a whole-step cache hit, the tuple is empty. Pass an identity to the submitting manager's cancel_unit method.
         A unit may finish between taking this snapshot and requesting cancellation.
         """
         return self._attempts_reader()

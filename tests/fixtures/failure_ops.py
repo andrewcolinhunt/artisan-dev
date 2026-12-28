@@ -21,10 +21,10 @@ from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas import ArtifactResult
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.csv import CSVArtifact
-from artisan.schemas.execution.batch_strategy import BatchStrategy
-from artisan.schemas.execution.curator_result import (
+from artisan.schemas.execution.artifact_result import (
     ArtifactResult as CuratorArtifactResult,
 )
+from artisan.schemas.execution.batch_strategy import BatchStrategy
 from artisan.schemas.operation_config.runner_resources import RunnerResources
 from artisan.schemas.operation_config.tool_spec import ToolSpec
 from artisan.schemas.specs.input_models import (

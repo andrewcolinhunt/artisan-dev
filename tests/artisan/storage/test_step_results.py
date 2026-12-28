@@ -13,6 +13,8 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from deltalake import DeltaTable
+from fixtures.output_references import reused_by
 from fixtures.retained_acceptance import boundary_projection, open_committer
 from fixtures.retained_readers import Backend, admit_read_case, lookup_step_hit
 from fixtures.retained_results import retained_case
@@ -174,7 +176,7 @@ def test_whole_partial_step_reuse_preserves_failed_slots_and_original_outputs(
         1,
     )
     assert reused.error == original.error
-    expected = source.outputs(admission.step_run_id)
+    expected = reused_by(selected.step_run_id, source.outputs(admission.step_run_id))
     control_proof = committer._control_proof
     proofs = 0
 
@@ -343,6 +345,43 @@ def test_completed_step_preserves_unit_and_duplicate_output_order(
         for item in reader.read(receipt).outputs[0].occurrences
     ]
     assert len(actual[0].occurrences) == 4
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("row_changed", "conflicting artifacts/configs rows"),
+        ("row_deleted", "missing artifacts/configs rows"),
+        ("file_replaced", "Managed retained carrier changed"),
+    ],
+)
+def test_step_does_not_finish_with_content_changed_after_acceptance(
+    raw_backend_fs: Backend, tmp_path: Path, change: str, message: str
+) -> None:
+    committer = _committer(raw_backend_fs)
+    results, admission, receipts = _prepare(committer, tmp_path, kind="file")
+    accepted = [committer.accept(receipt) for receipt in receipts]
+    if change == "file_replaced":
+        path = f"{committer.files_root}/{accepted[0].carriers[0].relative_path}"
+        with committer.fs.open(path, "wb") as stream:
+            stream.write(b"replaced")
+    else:
+        table = DeltaTable(
+            f"{committer.delta_root}/artifacts/configs",
+            storage_options=committer.storage_options,
+        )
+        if change == "row_changed":
+            table.update(updates={"original_name": "'renamed'"})
+        else:
+            table.delete()
+
+    with pytest.raises(StoreIntegrityError, match=message):
+        results.publish_step_result(admission.step_run_id)
+
+    assert (
+        read_step_result_plan(committer.delta_root, admission.step_run_id, committer.fs)
+        is None
+    )
 
 
 @pytest.mark.parametrize("success", [False, True])
@@ -535,8 +574,8 @@ results.reuse(hit)
     recovered = current.recover(admission.step_run_id)
     assert recovered.status == StepStatus.PARTIAL
     assert recovered.disposition == StepDisposition.CACHE_HIT
-    assert current.outputs(admission.step_run_id) == source.outputs(
-        original.step_run_id
+    assert current.outputs(admission.step_run_id) == reused_by(
+        admission.step_run_id, source.outputs(original.step_run_id)
     )
 
 
@@ -760,6 +799,7 @@ def test_step_records_retry_attempt_without_changing_initial_finite_work(
             delivery=DeliveryIdentity.new(retry),
             computation_complete=True,
             cleanup_complete=True,
+            read_beyond_inputs=False,
         ),
         case.projection,
         case.artifacts,

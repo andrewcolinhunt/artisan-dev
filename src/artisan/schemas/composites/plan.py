@@ -20,7 +20,7 @@ class _RecipeModel(BaseModel):
 class DefinitionIdentity(_RecipeModel):
     """Describe required registered code; these names never authorize imports."""
 
-    kind: Literal["creator", "composite"]
+    kind: Literal["creator", "curator", "composite"]
     name: str = Field(min_length=1)
     version: str = Field(min_length=1)
     module: str = Field(min_length=1)
@@ -176,6 +176,8 @@ class DefinitionContract(_RecipeModel):
     policy: InvocationPolicy
     execution: ExecutionContract
     cacheable: bool
+    runtime_defined_inputs: bool = False
+    runtime_defined_outputs: bool = False
 
     @model_validator(mode="after")
     def _validate_parameter_snapshot(self) -> DefinitionContract:
@@ -264,9 +266,12 @@ class ExecutionRecipe(DefinitionContract):
         ):
             msg = "A parent cannot cache a noncacheable configured call"
             raise ValueError(msg)
-        if self.definition.kind == "creator":
+        if self.definition.kind != "composite":
             if self.calls or self.exports:
-                msg = "A creator recipe cannot contain composition wiring"
+                msg = "Only a composite recipe can contain composition wiring"
+                raise ValueError(msg)
+            if self.definition.kind == "curator" and self.called_operations:
+                msg = "Curators do not support configured calls"
                 raise ValueError(msg)
             return self
         if any(

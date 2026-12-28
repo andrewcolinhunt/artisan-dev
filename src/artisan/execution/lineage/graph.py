@@ -16,7 +16,7 @@ from artisan.execution.lineage.validation import (
 )
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
-from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.provenance.lineage_mapping import LineageMapping
 from artisan.schemas.provenance.occurrence import (
     ArtifactOccurrence,

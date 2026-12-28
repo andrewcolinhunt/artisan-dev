@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from fixtures.output_references import reused_by
 from fixtures.retained_inspection import commit_inspection_attempt, inspection_store
 from fixtures.run_outputs import commit_outputs
 from fsspec.implementations.memory import MemoryFileSystem
@@ -38,7 +39,9 @@ def test_fixture_preserves_duplicate_outputs_and_original_reused_producer(
         reused_execution_id=delivery,
     )
     assert reused_delivery == delivery
-    assert read_current_step_outputs(committer, reused_step) == roles
+    assert read_current_step_outputs(committer, reused_step) == reused_by(
+        reused_step, roles
+    )
 
 
 def test_fixture_failed_and_pending_attempts_never_publish_outputs(

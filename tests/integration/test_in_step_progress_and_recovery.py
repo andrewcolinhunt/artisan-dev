@@ -28,9 +28,8 @@ from artisan.orchestration import (
     abandon_unfinished_step,
     run_status,
 )
-from artisan.orchestration import _creator_step as creator_step_mod
+from artisan.orchestration import _unit_step as creator_step_mod
 from artisan.orchestration.engine.publication_runs import publication_run_status
-from artisan.orchestration.engine.retained_curator import CuratorResults
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas import (
     ArtifactResult,
@@ -50,14 +49,10 @@ from artisan.schemas.execution.assignment import (
     DeliveryIdentity,
     SuccessfulDelivery,
 )
-from artisan.schemas.execution.curator_admission import (
-    CuratorAdmission,
-)
 from artisan.schemas.execution.step_admission import StepAdmission
 from artisan.schemas.orchestration.step_lifecycle import CancellationAcknowledgement
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.storage import ArtifactStore, export_publication
-from artisan.storage.core.curator_view import capture_curator_view
 from artisan.storage.io.admission import publish_admission
 from artisan.storage.io.repair import repair_store
 from artisan.storage.io.retained_seal import stage_retained_result
@@ -319,10 +314,10 @@ def test_local_python_and_command_ops_mirror_progress_without_affecting_outputs(
         assert "top-secret-xyz" not in prog_b.read_text()
 
 
-def test_abandon_all_four_blocking_cases_unblock_resume_and_publication(
+def test_abandon_every_blocking_case_unblock_resume_and_publication(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """End-to-end simulation of all 4 interruption cases + late seal fencing + cache reuse."""
+    """End-to-end simulation of each interruption case + late seal fencing + cache reuse."""
     # --- Case 1: PENDING step ---
     delta1, staging1 = tmp_path / "c1_delta", tmp_path / "c1_staging"
     with PipelineManager.create(
@@ -449,6 +444,7 @@ def test_abandon_all_four_blocking_cases_unblock_resume_and_publication(
                 software_digest=old_ref.attempt.software_digest,
                 software_cacheable=old_ref.attempt.software_cacheable,
                 input_context_digest=old_ref.attempt.input_context_digest,
+                match_key=old_ref.attempt.match_key,
             )
             ref = publish_admission(
                 att,
@@ -542,6 +538,7 @@ def test_abandon_all_four_blocking_cases_unblock_resume_and_publication(
             delivery=DeliveryIdentity.new(new_refs[2].attempt),
             computation_complete=True,
             cleanup_complete=True,
+            read_beyond_inputs=False,
         ),
         orig_proj_2,
         non_boundary_2,
@@ -581,75 +578,18 @@ def test_abandon_all_four_blocking_cases_unblock_resume_and_publication(
 
     export_publication(ArtifactStore(str(delta2)), tmp_path / "pub2", redact=())
 
-    # --- Case 3: RUNNING curator step ---
+    # --- Case 3: Terminal FAILED step with CancellationStatus.UNKNOWN ---
     delta3, staging3 = tmp_path / "c3_delta", tmp_path / "c3_staging"
     with PipelineManager.create(
         name="c3", delta_root=str(delta3), staging_root=str(staging3), display=False
     ) as pipe3:
         run3 = pipe3.config.pipeline_run_id
-        gen3 = pipe3.run(DataGenerator, params={"count": 1, "seed": 3})
+        gen3 = pipe3.run(DataGenerator, params={"count": 1, "seed": 5})
     comm3 = open_configured_store(str(delta3))
     tracker3 = RetainedStepTracker(comm3, run3)
     opts3 = tracker3.current_state(gen3.step_run_id).compute_options_json
-    curator_step_id = uuid4().hex
-    curator_record = StepStartRecord(
-        step_run_id=curator_step_id,
-        step_number=1,
-        step_name="filter",
-        operation_class="artisan.operations.curator.filter.Filter",
-        params_json="{}",
-        input_refs_json="{}",
-        compute_backend="local",
-        compute_options_json=opts3,
-        output_roles_json='["passthrough"]',
-        output_types_json='{"passthrough": "any"}',
-    )
-    view3 = capture_curator_view(comm3)
-    curator_admission = CuratorAdmission(
-        record=curator_record,
-        operation_name="filter",
-        operation_version="1.0",
-        inputs=(),
-        associations=(),
-        view=view3,
-    )
-    CuratorResults(tracker3, str(staging3)).admit(curator_admission)
-    with pytest.raises(PersistenceIntegrityError):
-        PipelineManager.resume(
-            str(delta3), str(staging3), pipeline_run_id=run3, display=False
-        )
-    ab3 = abandon_unfinished_step(
-        str(delta3),
-        step_run_id=curator_step_id,
-        staging_root=str(staging3),
-        confirmed_terminated=True,
-        reason="Driver crashed during curator",
-        verify_remote=False,
-    )
-    assert ab3.new_status == StepStatus.FAILED
-    rep3 = repair_store(
-        delta_root=str(delta3), staging_root=str(staging3), fs=LocalFileSystem()
-    )
-    assert not rep3.blocking
-    assert not rep3.unresolved
-    with PipelineManager.resume(
-        str(delta3), str(staging3), pipeline_run_id=run3, display=False
-    ) as resumed3:
-        assert resumed3.current_step == 2
-    export_publication(ArtifactStore(str(delta3)), tmp_path / "pub3", redact=())
-
-    # --- Case 4: Terminal FAILED step with CancellationStatus.UNKNOWN ---
-    delta4, staging4 = tmp_path / "c4_delta", tmp_path / "c4_staging"
-    with PipelineManager.create(
-        name="c4", delta_root=str(delta4), staging_root=str(staging4), display=False
-    ) as pipe4:
-        run4 = pipe4.config.pipeline_run_id
-        gen4 = pipe4.run(DataGenerator, params={"count": 1, "seed": 5})
-    comm4 = open_configured_store(str(delta4))
-    tracker4 = RetainedStepTracker(comm4, run4)
-    opts4 = tracker4.current_state(gen4.step_run_id).compute_options_json
     unk_step_id = uuid4().hex
-    tracker4.create_attempt(
+    tracker3.create_attempt(
         StepStartRecord(
             step_run_id=unk_step_id,
             step_number=1,
@@ -658,25 +598,25 @@ def test_abandon_all_four_blocking_cases_unblock_resume_and_publication(
             params_json="{}",
             input_refs_json="{}",
             compute_backend="local",
-            compute_options_json=opts4,
+            compute_options_json=opts3,
             output_roles_json='["datasets"]',
             output_types_json='{"datasets": "csv"}',
         )
     )
-    tracker4.transition(unk_step_id, StepStatus.PENDING, StepStatus.RUNNING)
-    tracker4.record_cancellation(
+    tracker3.transition(unk_step_id, StepStatus.PENDING, StepStatus.RUNNING)
+    tracker3.record_cancellation(
         unk_step_id,
         StepStatus.RUNNING,
         CancellationAcknowledgement(CancellationStatus.REQUESTED),
     )
-    tracker4.record_cancellation(
+    tracker3.record_cancellation(
         unk_step_id,
         StepStatus.RUNNING,
         CancellationAcknowledgement(CancellationStatus.UNKNOWN, "cleanup timed out"),
     )
     from artisan.schemas.orchestration.step_result import StepResult
 
-    tracker4.transition(
+    tracker3.transition(
         unk_step_id,
         StepStatus.RUNNING,
         StepStatus.FAILED,
@@ -693,54 +633,54 @@ def test_abandon_all_four_blocking_cases_unblock_resume_and_publication(
     # Resume AND export_publication MUST fail before resolution.
     with pytest.raises(PersistenceIntegrityError):
         PipelineManager.resume(
-            str(delta4), str(staging4), pipeline_run_id=run4, display=False
+            str(delta3), str(staging3), pipeline_run_id=run3, display=False
         )
     with pytest.raises(StoreIntegrityError):
-        export_publication(ArtifactStore(str(delta4)), tmp_path / "pub4_bad", redact=())
+        export_publication(ArtifactStore(str(delta3)), tmp_path / "pub3_bad", redact=())
 
-    ab4 = abandon_unfinished_step(
-        str(delta4),
+    ab3 = abandon_unfinished_step(
+        str(delta3),
         step_run_id=unk_step_id,
-        staging_root=str(staging4),
+        staging_root=str(staging3),
         confirmed_terminated=True,
         reason="Verified fc-secret123456 terminated on Modal",
         verify_remote=False,
     )
-    assert ab4.ownership_resolution_written is True
-    assert ab4.new_status == StepStatus.FAILED
+    assert ab3.ownership_resolution_written is True
+    assert ab3.new_status == StepStatus.FAILED
     assert (
-        ab4.cancellation_status == CancellationStatus.UNKNOWN
+        ab3.cancellation_status == CancellationStatus.UNKNOWN
     )  # Never fabricated CONFIRMED!
 
     # Repair inspection classifies as abandoned (not unknown_owner, unresolved == False).
-    rep4 = repair_store(
-        delta_root=str(delta4), staging_root=str(staging4), fs=LocalFileSystem()
+    rep3 = repair_store(
+        delta_root=str(delta3), staging_root=str(staging3), fs=LocalFileSystem()
     )
-    assert not rep4.blocking
-    assert not rep4.unresolved
+    assert not rep3.blocking
+    assert not rep3.unresolved
     assert any(
         item.evidence_id == f"step:{unk_step_id}" and item.classification == "abandoned"
-        for item in rep4.items
+        for item in rep3.items
     )
 
     # Resume now succeeds!
     with PipelineManager.resume(
-        str(delta4), str(staging4), pipeline_run_id=run4, display=False
-    ) as resumed4:
-        assert resumed4.current_step == 2
+        str(delta3), str(staging3), pipeline_run_id=run3, display=False
+    ) as resumed3:
+        assert resumed3.current_step == 2
 
     # run_status shows historical cancellation_status=UNKNOWN + ownership_resolved=True
-    st4 = run_status(str(delta4), run4)
-    assert st4.steps[1].cancellation_status == CancellationStatus.UNKNOWN
-    assert st4.steps[1].ownership_resolved is True
+    st3 = run_status(str(delta3), run3)
+    assert st3.steps[1].cancellation_status == CancellationStatus.UNKNOWN
+    assert st3.steps[1].ownership_resolved is True
 
     # PublicationExport succeeds, preserves cancellation_status="unknown", exports sanitized resolution, zero cloud IDs!
-    pub4 = export_publication(ArtifactStore(str(delta4)), tmp_path / "pub4", redact=())
-    pub_manifest = pub4.metadata()
+    pub3 = export_publication(ArtifactStore(str(delta3)), tmp_path / "pub3", redact=())
+    pub_manifest = pub3.metadata()
     assert pub_manifest.runs is not None
     assert len(pub_manifest.runs.ownership_resolutions) == 1
     assert pub_manifest.runs.ownership_resolutions[0].step_run_id == unk_step_id
     assert "fc-secret123456" not in pub_manifest.model_dump_json()
-    pub_st4 = publication_run_status(pub4, run4)
-    assert pub_st4.steps[1].cancellation_status == CancellationStatus.UNKNOWN
-    assert pub_st4.steps[1].ownership_resolved is True
+    pub_st3 = publication_run_status(pub3, run3)
+    assert pub_st3.steps[1].cancellation_status == CancellationStatus.UNKNOWN
+    assert pub_st3.steps[1].ownership_resolved is True

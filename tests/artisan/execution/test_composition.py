@@ -41,6 +41,7 @@ from artisan.schemas import ArtifactResult, InputSpec, OutputSpec
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.metric import MetricArtifact
 from artisan.schemas.enums import GroupByStrategy
+from artisan.schemas.execution.assignment import AssignmentIdentity
 from artisan.schemas.execution.batch_strategy import BatchStrategy
 from artisan.schemas.specs.input_models import (
     ExecuteInput,
@@ -146,22 +147,16 @@ def test_equal_content_branches_and_alias_export_order_remain_distinct(
     assert output.result.lineage["metrics"][0].source_output_index == 0
 
 
-def test_interpreter_never_queries_or_records_to_a_store(
+def test_interpreter_never_queries_a_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     artifact = _structure(0)
 
     def forbidden(*args: object, **kwargs: object) -> None:
-        pytest.fail("Composition accessed store or publication")
+        pytest.fail("Composition accessed store")
 
     monkeypatch.setattr(ArtifactStore, "get_artifact", forbidden)
     monkeypatch.setattr(ArtifactStore, "get_artifacts_by_type", forbidden)
-    monkeypatch.setattr(
-        "artisan.execution.recording.recorder.record_execution_success", forbidden
-    )
-    monkeypatch.setattr(
-        "artisan.execution.recording.recorder.record_execution_failure", forbidden
-    )
     output = _run(_Iterate, {"structure": [artifact]}, tmp_path)
     assert output.result.success
 
@@ -1014,6 +1009,7 @@ def test_equal_content_boundary_slots_keep_distinct_accepted_producers_and_conte
             producer=AcceptedOccurrence(
                 delivery_id=f"{index + 1:032x}",
                 seal_digest=f"{index + 10:032x}",
+                accepted_by=AssignmentIdentity(step_run_id="9" * 32, unit_index=0),
                 address=OccurrenceAddress(
                     invocation_id=f"producer-{index}", role=slot.role, index=0
                 ),

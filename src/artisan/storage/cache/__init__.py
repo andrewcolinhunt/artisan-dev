@@ -1,1 +1,1 @@
-"""Accepted scientific and curator result reuse (internal)."""
+"""Accepted result reuse (internal)."""

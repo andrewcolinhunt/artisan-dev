@@ -14,14 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field
 class ArtifactProvenanceEdge(BaseModel):
     """Directed source-to-target artifact derivation edge.
 
-    Stored in the artifact_edges Delta Lake table. Enables provenance
-    queries such as "what are the sources of artifact X?" and "what
-    metrics derive from artifact Y?".
-
-    Edges sharing the same ``group_id`` and ``target_artifact_id`` belong
-    to one explicitly declared parent set. The group hashes unique typed
-    parents and their roles; it never adds dispatch inputs. A single unique
-    parent has ``group_id=None``.
+    Answers provenance queries such as "what are the sources of artifact X?"
+    and "what metrics derive from artifact Y?".
 
     Attributes:
         execution_run_id: Execution that established this edge.
@@ -31,7 +25,6 @@ class ArtifactProvenanceEdge(BaseModel):
         target_artifact_type: Type key of the target (denormalized).
         source_role: Role name of the source artifact.
         target_role: Role name of the target artifact.
-        group_id: Hash of declared typed parents and roles. None for one unique parent.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -72,12 +65,6 @@ class ArtifactProvenanceEdge(BaseModel):
         ...,
         description="Role name of target artifact",
     )
-    group_id: str | None = Field(
-        default=None,
-        description="Deterministic hash of explicitly declared, jointly necessary parents. "
-        "Edges sharing the same group_id and target_artifact_id were co-inputs "
-        "to a single derivation. None for a single unique parent.",
-    )
     step_boundary: bool = Field(
         default=True,
         description="Whether this edge crosses a step boundary. "
@@ -96,7 +83,6 @@ class ArtifactProvenanceEdge(BaseModel):
                 self.target_artifact_type,
                 self.source_role,
                 self.target_role,
-                self.group_id,
                 self.step_boundary,
             )
         )

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from bisect import bisect_left
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -113,6 +114,33 @@ def iter_parquet_frames(
     except (OSError, pa.ArrowException) as exc:
         msg = f"Unreadable Parquet object {sanitized_uri(path)}"
         raise StoreIntegrityError(msg) from exc
+
+
+def iter_parquet_rows(path: str, positions: Sequence[int]) -> Iterator[dict[str, Any]]:
+    """Read the rows at ascending positions, decoding only their row groups."""
+    try:
+        with pq.ParquetFile(path, pre_buffer=False) as parquet:
+            counts = [
+                parquet.metadata.row_group(index).num_rows
+                for index in range(parquet.num_row_groups)
+            ]
+    except (OSError, pa.ArrowException) as exc:
+        msg = f"Unreadable Parquet object {sanitized_uri(path)}"
+        raise StoreIntegrityError(msg) from exc
+    end = 0
+    for group, count in enumerate(counts):
+        start, end = end, end + count
+        if bisect_left(positions, start) == bisect_left(positions, end):
+            continue
+        for frame in iter_parquet_frames(path, row_groups=[group]):
+            chosen = positions[
+                bisect_left(positions, start) : bisect_left(
+                    positions, start + frame.height
+                )
+            ]
+            for position in chosen:
+                yield frame.row(position - start, named=True)
+            start += frame.height
 
 
 def _batch_size(

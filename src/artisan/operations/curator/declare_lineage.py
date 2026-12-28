@@ -45,7 +45,7 @@ class DeclareLineage(OperationDefinition):
     strategy, computes ``(parent_id, child_id)`` pairs, and emits one
     provenance edge per pair. Both sides are already finalized; the
     children flow through unchanged (passthrough semantics) and the
-    op's only effect is new rows in ``provenance/artifact_edges``.
+    op's only effect is that later steps see the declared parents.
 
     Pairings via ``Params.pairing``:
 
@@ -164,7 +164,6 @@ class DeclareLineage(OperationDefinition):
                 target=child_id,
                 source_role=_SOURCE_ROLE,
                 target_role=_TARGET_ROLE,
-                group_id=None,
             )
             for parent_id, child_id in pairs
         ]

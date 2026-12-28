@@ -334,18 +334,20 @@ class InertWorkerCall:
     reply_context: bytes
 
     def __post_init__(self) -> None:
-        from artisan.execution.worker_reply import parse_reply_context
+        from artisan.execution.assignment_reply import AssignmentReplyContext
 
-        parse_reply_context(self.reply_context).verify(self.header)
+        AssignmentReplyContext.model_validate_json(self.reply_context).verify(
+            self.header
+        )
         if hashlib.sha256(self.payload).hexdigest() != self.header.payload_sha256:
             msg = "Inert call payload differs from its exact header"
             raise ValueError(msg)
 
     def write(self, directory: Path, *, sensitive_values: tuple[str, ...] = ()) -> None:
         """Add local ownership redaction without changing the submitted call bytes."""
-        from artisan.execution.worker_reply import parse_reply_context
+        from artisan.execution.assignment_reply import AssignmentReplyContext
 
-        context = parse_reply_context(self.reply_context)
+        context = AssignmentReplyContext.model_validate_json(self.reply_context)
         context = context.model_copy(
             update={"sensitive_values": (*context.sensitive_values, *sensitive_values)}
         )
@@ -405,19 +407,12 @@ class InertLocalCallHandle(LocalCallHandle[bytes]):
             AssignmentReply,
             AssignmentReplyContext,
         )
-        from artisan.execution.curator_reply import CuratorReply
-        from artisan.execution.worker_reply import parse_reply_context
 
-        context = parse_reply_context(self._call.reply_context)
-        if isinstance(context, AssignmentReplyContext):
-            reply = AssignmentReply.model_validate_json(encoded)
-            if reply.attempt == context.attempt:
-                self._diagnostics = reply.diagnostics
-            reply.result(context.attempt, sensitive_values=self.sensitive_values)
-        else:
-            CuratorReply.model_validate_json(encoded).result(
-                context.admission, sensitive_values=self.sensitive_values
-            )
+        context = AssignmentReplyContext.model_validate_json(self._call.reply_context)
+        reply = AssignmentReply.model_validate_json(encoded)
+        if reply.attempt == context.attempt:
+            self._diagnostics = reply.diagnostics
+        reply.result(context.attempt, sensitive_values=self.sensitive_values)
         return encoded
 
 

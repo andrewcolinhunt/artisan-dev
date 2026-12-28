@@ -143,7 +143,10 @@ class StepResultPlan(BaseModel):
     """One current terminal effect with exact current or historical selection."""
 
     model_config = ConfigDict(
-        extra="forbid", frozen=True, revalidate_instances="always"
+        extra="forbid",
+        frozen=True,
+        revalidate_instances="always",
+        ser_json_inf_nan="constants",
     )
     domain: Literal["artisan.retained-step-result"] = "artisan.retained-step-result"
     admission: StepAdmission
@@ -433,7 +436,8 @@ def publish_step_result_plan(
             "domain": "artisan.retained-step-result",
             "admission": admission.model_dump(mode="json"),
             "selection": selection.model_dump(mode="json"),
-            "result": result.model_dump(mode="json"),
+            # A dump would drop the infinite and missing numbers of the metadata.
+            "result": {**result.model_dump(mode="json"), "metadata": result.metadata},
             "terminal": table.model_dump(mode="json"),
         }
         plan = StepResultPlan.model_validate(

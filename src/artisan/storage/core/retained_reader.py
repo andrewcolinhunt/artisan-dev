@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
-from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
 import polars as pl
@@ -16,27 +15,29 @@ from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef, unregistered_type_error
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import AssignmentIdentity, SealedDelivery
-from artisan.schemas.provenance.occurrence import ArtifactOccurrence, OccurrenceAddress
+from artisan.schemas.provenance.occurrence import OccurrenceAddress, OccurrenceArtifacts
 from artisan.schemas.provenance.projection import (
-    AcceptedCuratorOccurrence,
     AcceptedOccurrence,
-    AcceptedProducer,
     BoundaryProjection,
     ProjectedOccurrence,
+    RoleOccurrences,
 )
 from artisan.storage.core.committed_scan import scan_plan_keys
+from artisan.storage.io.accepted_unit import ResultSelection
 from artisan.storage.io.admission import (
     CapturedAdmission,
     capture_admission,
     read_admission_record,
 )
-from artisan.storage.io.curator_admission import read_curator_admission
-from artisan.storage.io.curator_plan import CuratorCommitPlan
+from artisan.storage.io.bounded_artifacts import BoundedArtifacts
+from artisan.storage.io.bounded_io import value_size
+from artisan.storage.io.retained_artifacts import verified_artifact
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 
 if TYPE_CHECKING:
-    from artisan.storage.core.curator_reader import AcceptedCuratorResult, CuratorReader
+    from artisan.storage.core.fixed_store_view import FixedStoreView
+    from artisan.storage.io.delta_files import DeltaSnapshot
     from artisan.storage.io.retained_read import RetainedReadSnapshot
 
 
@@ -44,55 +45,44 @@ if TYPE_CHECKING:
 class AcceptedArtifact:
     """Hydrated content with its exact accepted-result occurrence authority."""
 
-    reference: AcceptedProducer
+    reference: AcceptedOccurrence
     artifact: Artifact
 
 
-class UnregisteredArtifact(AcceptedArtifact):
-    """An accepted occurrence whose artifact type this process has not registered."""
+class StoredArtifact(AcceptedArtifact):
+    """An accepted occurrence whose content is looked up when it is used.
 
-    def __init__(self, reference: AcceptedProducer, artifact_type: str) -> None:
+    The lookup may read the content again. It fails if this process has not
+    registered the type, or if only the records of the result were read.
+    """
+
+    def __init__(
+        self, reference: AcceptedOccurrence, artifacts: OccurrenceArtifacts
+    ) -> None:
         object.__setattr__(self, "reference", reference)
-        object.__setattr__(self, "artifact_type", artifact_type)
+        object.__setattr__(self, "_artifacts", artifacts)
 
     @property
     def artifact(self) -> Artifact:
-        """Fail on access, so other artifacts in the same result stay readable."""
-        raise unregistered_type_error(self.__dict__["artifact_type"])
+        """Return the content."""
+        return self._result_artifacts[self.reference.address]
 
+    @property
+    def identity(self) -> tuple[str, str]:
+        """Return the artifact's ID and type without its content."""
+        return self._result_artifacts.identity(self.reference.address)
 
-class AcceptedContent(Mapping[OccurrenceAddress, Artifact]):
-    """One result's artifacts, where an unregistered type fails only its own lookup."""
+    @property
+    def _result_artifacts(self) -> OccurrenceArtifacts:
+        return cast(OccurrenceArtifacts, self.__dict__["_artifacts"])
 
-    def __init__(
-        self,
-        loaded: Mapping[OccurrenceAddress, Artifact],
-        unregistered: Mapping[OccurrenceAddress, str],
-    ) -> None:
-        self.unregistered = MappingProxyType(dict(unregistered))
-        self._loaded = dict(loaded)
+    def __eq__(self, other: object) -> bool:
+        """Compare by source and content, whichever way the content is held."""
+        if not isinstance(other, AcceptedArtifact):
+            return NotImplemented
+        return self.reference == other.reference and self.artifact == other.artifact
 
-    def __getitem__(self, address: OccurrenceAddress) -> Artifact:
-        if address in self.unregistered:
-            raise unregistered_type_error(self.unregistered[address])
-        return self._loaded[address]
-
-    def __contains__(self, address: object) -> bool:
-        return address in self._loaded or address in self.unregistered
-
-    def __iter__(self) -> Iterator[OccurrenceAddress]:
-        return iter((*self._loaded, *self.unregistered))
-
-    def __len__(self) -> int:
-        return len(self._loaded) + len(self.unregistered)
-
-    def accepted(
-        self, reference: AcceptedProducer, address: OccurrenceAddress
-    ) -> AcceptedArtifact:
-        """Bind one occurrence to its source without reading an unregistered type."""
-        if address in self.unregistered:
-            return UnregisteredArtifact(reference, self.unregistered[address])
-        return AcceptedArtifact(reference, self._loaded[address])
+    __hash__ = AcceptedArtifact.__hash__
 
 
 @dataclass(frozen=True)
@@ -101,15 +91,76 @@ class AcceptedRole:
     occurrences: tuple[AcceptedArtifact, ...]
 
 
+def accepted_roles(
+    groups: Iterable[RoleOccurrences],
+    artifacts: OccurrenceArtifacts,
+    reference: Callable[[OccurrenceAddress], AcceptedOccurrence],
+) -> tuple[AcceptedRole, ...]:
+    """Bind each output occurrence to its accepted result."""
+    return tuple(
+        AcceptedRole(
+            group.role,
+            tuple(
+                StoredArtifact(reference(address), artifacts)
+                for address in group.occurrences
+            ),
+        )
+        for group in groups
+    )
+
+
+def recorded_artifacts(
+    occurrences: Iterable[ProjectedOccurrence],
+) -> OccurrenceArtifacts:
+    """Identify artifacts from their records and leave their content in the store."""
+    identities = {
+        item.address: (item.artifact_id, item.artifact_type) for item in occurrences
+    }
+
+    def refuse(address: OccurrenceAddress) -> Artifact:
+        msg = f"The content of artifact {identities[address][0]} was not read"
+        raise StoreIntegrityError(msg)
+
+    return OccurrenceArtifacts(identities, refuse)
+
+
+def _result_ids(projection: BoundaryProjection) -> set[str]:
+    """Return the artifacts that a result consists of, without its other inputs."""
+    members = {
+        *projection.support,
+        *(address for group in projection.exports for address in group.occurrences),
+    }
+    return {
+        item.artifact_id for item in projection.occurrences if item.address in members
+    }
+
+
+def _read_referenced(
+    types: Mapping[str, str],
+    artifact_ids: Collection[str],
+    snapshot: RetainedReadSnapshot,
+) -> dict[str, Artifact]:
+    from artisan.storage.core.stored_content import read_stored_content
+
+    selected = {key: types[key] for key in artifact_ids if key in types}
+    return read_stored_content(selected, snapshot) if selected else {}
+
+
 @dataclass(frozen=True)
 class AcceptedResult:
-    """Ordered public membership is distinct from retained semantic support."""
+    """Ordered public membership is distinct from retained semantic support.
+
+    With ``inputs_by_reference`` the result only names its inputs, which others
+    stored. It did not record how those inputs relate to other artifacts. An input
+    that is not also an output is read from the store when it is first looked up.
+    """
 
     receipt: SealedDelivery
     projection: BoundaryProjection
-    artifacts: AcceptedContent
+    artifacts: OccurrenceArtifacts
     outputs: tuple[AcceptedRole, ...]
     support: tuple[AcceptedArtifact, ...]
+    inputs_by_reference: bool = False
 
     def output(self, role: str) -> tuple[AcceptedArtifact, ...]:
         for group in self.outputs:
@@ -120,26 +171,31 @@ class AcceptedResult:
 
 
 @dataclass(frozen=True)
-class ResultSelection:
-    """Current unit order and selected source; visibility is checked independently."""
+class AssociationQuery:
+    """Ask what was derived directly from an output, or from an artifact ID.
 
-    assignment: AssignmentIdentity
-    receipt: SealedDelivery
+    An ID does not say which producer is meant, so everything that was derived from
+    its content counts.
+    """
+
+    primary: AcceptedOccurrence | str
+    artifact_type: str
 
 
 @dataclass(frozen=True)
-class AssociationQuery:
-    primary: AcceptedProducer
-    artifact_type: str
+class AssociatedArtifact:
+    """One associated artifact, without an output if it was found by ID."""
+
+    artifact_id: str
+    reference: AcceptedOccurrence | None = None
 
 
 class RetainedReader:
     """Read through winner/completion evidence without importing recorded code.
 
     ``associated_many`` builds one exact direct-relation view for a batch of
-    boundary inputs. Curator memberships retain their original query seed and
-    acquire only later edges attributed to that exact owner. Frozen creator input
-    captures never become additional derivation or association edges.
+    boundary inputs. Frozen input captures never become additional derivation or
+    association edges.
     """
 
     def __init__(self, committer: RetainedCommitter) -> None:
@@ -161,12 +217,21 @@ class RetainedReader:
     def _read_many(
         self, receipts: Sequence[SealedDelivery], snapshot: RetainedReadSnapshot
     ) -> tuple[AcceptedResult, ...]:
+        return self._read_units(
+            [_own_unit(receipt) for receipt in receipts],
+            snapshot,
+        )
+
+    def _read_units(
+        self, units: Sequence[ResultSelection], snapshot: RetainedReadSnapshot
+    ) -> tuple[AcceptedResult, ...]:
+        """Read each delivery once, however many units accepted it."""
         snapshot.require_committer(self.committer)
         results = {
             receipt: self._read(receipt, snapshot)
-            for receipt in dict.fromkeys(receipts)
+            for receipt in dict.fromkeys(unit.receipt for unit in units)
         }
-        return tuple(results[receipt] for receipt in receipts)
+        return tuple(_accept(results[unit.receipt], unit) for unit in units)
 
     def _read(
         self, receipt: SealedDelivery, snapshot: RetainedReadSnapshot
@@ -174,37 +239,81 @@ class RetainedReader:
         plan = snapshot.verified_plan(receipt)
         projection = snapshot.projection_metadata(receipt)
         content = self._content(plan, snapshot)
+        referenced = self._referenced_types(plan, projection, content.keys())
         registered = ArtifactTypeDef.get_all()
-        loaded = {}
-        unregistered = {}
-        for item in projection.occurrences:
-            if item.artifact_type not in registered:
-                unregistered[item.address] = item.artifact_type
-                continue
-            artifact = content[item.artifact_id]
-            ArtifactOccurrence(item.address, artifact)
-            if artifact.artifact_type != item.artifact_type:
+        identities = {
+            item.address: (item.artifact_id, item.artifact_type)
+            for item in projection.occurrences
+        }
+        for artifact_id, artifact_type in identities.values():
+            if artifact_type in registered and artifact_type != (
+                referenced[artifact_id]
+                if artifact_id in referenced
+                else content.artifact_type(artifact_id)
+            ):
                 msg = "Accepted occurrence disagrees with its registered content type"
                 raise StoreIntegrityError(msg)
-            loaded[item.address] = artifact
-        artifacts = AcceptedContent(loaded, unregistered)
-        accepted = {
-            address: artifacts.accepted(_reference(receipt, address), address)
-            for address in artifacts
-        }
-        return AcceptedResult(
+
+        supplied = _read_referenced(referenced, _result_ids(projection), snapshot)
+
+        def read(address: OccurrenceAddress) -> Artifact:
+            artifact_id, artifact_type = identities[address]
+            if artifact_type not in registered:
+                raise unregistered_type_error(artifact_type)
+            if artifact_id not in referenced:
+                return content[artifact_id]
+            if artifact_id not in supplied:
+                with self.committer._read_snapshot() as later:
+                    supplied.update(
+                        _read_referenced(
+                            referenced, referenced.keys() - supplied.keys(), later
+                        )
+                    )
+            return supplied[artifact_id]
+
+        result = AcceptedResult(
             receipt,
             projection,
-            artifacts,
-            tuple(
-                AcceptedRole(
-                    group.role,
-                    tuple(accepted[address] for address in group.occurrences),
-                )
-                for group in projection.exports
-            ),
-            tuple(accepted[address] for address in projection.support),
+            OccurrenceArtifacts(identities, read),
+            outputs=(),
+            support=(),
+            inputs_by_reference=bool(referenced),
         )
+        return _accept(result, _own_unit(receipt))
+
+    def _recorded_outputs(
+        self, unit: ResultSelection, snapshot: RetainedReadSnapshot
+    ) -> tuple[AcceptedRole, ...]:
+        """Read output membership without the content that it names."""
+        projection = snapshot.projection_metadata(unit.receipt)
+        return accepted_roles(
+            projection.exports,
+            recorded_artifacts(projection.occurrences),
+            unit.reference,
+        )
+
+    def _referenced_types(
+        self,
+        plan: RetainedCommitPlan,
+        projection: BoundaryProjection,
+        stored_here: Collection[str],
+    ) -> dict[str, str]:
+        """Return the type of each input by reference, which other commits stored."""
+        registered = ArtifactTypeDef.get_all()
+        absent = {
+            item.artifact_id: item.artifact_type
+            for item in projection.occurrences
+            if item.artifact_type in registered and item.artifact_id not in stored_here
+        }
+        if not absent:
+            return {}
+        committer = self.committer
+        if not read_admission_record(
+            plan.admission, delta_root=committer.delta_root, fs=committer.fs
+        ).inputs_by_reference:
+            msg = "Accepted result lacks content that its commit should have stored"
+            raise StoreIntegrityError(msg)
+        return absent
 
     @contextmanager
     def capture_inputs(self, receipt: SealedDelivery) -> Iterator[CapturedAdmission]:
@@ -228,6 +337,7 @@ class RetainedReader:
             files_root=self.committer.files_root,
             fs=self.committer.fs,
             verify_producer=partial(self.committer._verify_producer, _read=snapshot),
+            verify_stored=snapshot.require_stored,
         ) as captured:
             yield captured
 
@@ -243,7 +353,7 @@ class RetainedReader:
             return ()
         _validate_unit_order(tuple(item.assignment for item in selections))
         with self.committer._read_snapshot() as snapshot:
-            results = [self._read(item.receipt, snapshot) for item in selections]
+            results = self._read_units(selections, snapshot)
             contracts = [
                 read_admission_record(
                     snapshot.verified_plan(item.receipt).admission,
@@ -298,14 +408,18 @@ class RetainedReader:
         return tuple(plans)
 
     def associated(
-        self, primary: AcceptedProducer, artifact_type: str
-    ) -> tuple[AcceptedArtifact, ...]:
+        self, primary: AcceptedOccurrence, artifact_type: str
+    ) -> tuple[AssociatedArtifact, ...]:
         return self.associated_many((AssociationQuery(primary, artifact_type),))[0]
 
     def associated_many(
         self, queries: Sequence[AssociationQuery]
-    ) -> tuple[tuple[AcceptedArtifact, ...], ...]:
-        """Combine exact direct edges with curator seeds and verified input aliases."""
+    ) -> tuple[tuple[AssociatedArtifact, ...], ...]:
+        """Find the direct relations of each artifact without reading any content.
+
+        An input that a step passed on counts as the output that supplied it. If it
+        was given to a curator by ID alone, it is looked up by its ID.
+        """
         if not queries:
             return ()
         with self.committer._read_snapshot() as read:
@@ -313,13 +427,15 @@ class RetainedReader:
 
     def _associated_many(
         self, queries: Sequence[AssociationQuery], read: RetainedReadSnapshot
-    ) -> tuple[tuple[AcceptedArtifact, ...], ...]:
-        from artisan.storage.core.curator_reader import CuratorReader
-        from artisan.storage.core.curator_view import CuratorView, capture_curator_view
+    ) -> tuple[tuple[AssociatedArtifact, ...], ...]:
+        from artisan.storage.core.fixed_store_view import (
+            FixedStoreView,
+            capture_store_snapshot,
+        )
 
-        view = CuratorView(
+        view = FixedStoreView(
             self.committer,
-            capture_curator_view(self.committer, _read=read),
+            capture_store_snapshot(self.committer, _read=read),
             _read=read,
         )
         projections = view.projections()
@@ -328,43 +444,25 @@ class RetainedReader:
             for plan in self._completed_plans(read, ordinary=False)
             if plan.receipt.delivery.attempt.replay_of_execution_run_id is not None
         )
-        index = _Associations(
-            projections, CuratorReader(self.committer), diagnostics, read
+        index = _Associations(projections, diagnostics, read)
+        primaries = {query: index.primary(query) for query in queries}
+        index.connect(
+            {item for item in primaries.values() if not isinstance(item, str)}
         )
-        selected = [index.lookup(query) for query in queries]
-        results: dict[str, AcceptedResult] = {}
-        curators: dict[tuple[str, str], AcceptedCuratorResult] = {}
-        output = []
-        for references in selected:
-            artifacts = []
-            for reference in references:
-                if isinstance(reference, AcceptedCuratorOccurrence):
-                    owner = (reference.step_run_id, reference.plan_digest)
-                    if owner not in curators:
-                        curators[owner] = index.curator_reader._read_result(
-                            *owner, read
-                        )
-                    curator = curators[owner]
-                    artifacts.append(
-                        AcceptedArtifact(
-                            reference, curator.artifacts[reference.address]
-                        )
-                    )
-                    continue
-                if reference.delivery_id not in results:
-                    results[reference.delivery_id] = self._read(
-                        projections[reference.delivery_id][0], read
-                    )
-                result = results[reference.delivery_id]
-                artifacts.append(
-                    AcceptedArtifact(reference, result.artifacts[reference.address])
-                )
-            output.append(tuple(artifacts))
-        return tuple(output)
+        by_id = _related_by_id(
+            view, {item for item in primaries.values() if isinstance(item, str)}
+        )
+        return tuple(
+            by_id.get((primary, query.artifact_type), ())
+            if isinstance(primary := primaries[query], str)
+            else index.lookup(primary, query.artifact_type)
+            for query in queries
+        )
 
     def _content(
         self, plan: RetainedCommitPlan, proof: RetainedReadSnapshot
-    ) -> dict[str, Artifact]:
+    ) -> BoundedArtifacts:
+        """Verify every planned artifact, holding no more than one batch of content."""
         locations = plan.table(TablePath.ARTIFACT_LOCATIONS.value)
         uris: dict[str, str] = {}
         if locations is not None:
@@ -376,24 +474,36 @@ class RetainedReader:
         if locations is not None and len(uris) != locations.row_count:
             msg = "Accepted plan gives one artifact multiple carrier locations"
             raise StoreIntegrityError(msg)
-        content: dict[str, Artifact] = {}
+        snapshots: dict[str, DeltaSnapshot] = {}
+
+        def rows(
+            kind: str, selected: dict[str, set[int]]
+        ) -> Iterator[tuple[Artifact, int, tuple[str, int]]]:
+            model = cast(type[Artifact], ArtifactTypeDef.get(kind).model)
+            for path, ordinals, frame in snapshots[kind].iter_located(
+                rows_by_file=selected
+            ):
+                content = frame.drop("logical_commit_id").iter_rows(named=True)
+                for ordinal, row in zip(ordinals, content, strict=True):
+                    artifact = verified_artifact(model, row, uris, self.committer.fs)
+                    yield artifact, value_size(row), (path, ordinal)
+
+        def read(kind: str, positions: Sequence[tuple[str, int]]) -> Iterator[Artifact]:
+            selected: dict[str, set[int]] = {}
+            for path, ordinal in positions:
+                selected.setdefault(path, set()).add(ordinal)
+            return (artifact for artifact, _, _ in rows(kind, selected))
+
+        content = BoundedArtifacts(read)
         for definition in ArtifactTypeDef.get_all().values():
             table = plan.table(definition.table_path)
             if table is None:
                 continue
             snapshot = proof.snapshot(definition.table_path)
+            snapshots[definition.key] = snapshot
             selected = scan_plan_keys(plan, table, snapshot, proof.controls)
-            for frame in snapshot.iter_frames(rows_by_file=selected.eligible):
-                for row in frame.drop("logical_commit_id").iter_rows(named=True):
-                    artifact = cast(type[Artifact], definition.model).from_row(row)
-                    assert artifact.artifact_id is not None
-                    if artifact.EXTERNALLY_BACKED:
-                        if artifact.artifact_id not in uris:
-                            msg = "Accepted external artifact has no planned managed carrier"
-                            raise StoreIntegrityError(msg)
-                        artifact._bind_managed_location(uris[artifact.artifact_id])
-                        artifact.verify_external_content(fs=self.committer.fs)
-                    content[artifact.artifact_id] = artifact
+            for item in rows(definition.key, selected.eligible):
+                content.add(*item)
         return content
 
 
@@ -403,67 +513,72 @@ class _Associations:
     def __init__(
         self,
         projections: Mapping[str, tuple[SealedDelivery, BoundaryProjection]],
-        curator_reader: CuratorReader,
         diagnostic_deliveries: frozenset[str],
         read: RetainedReadSnapshot,
     ) -> None:
         self._read = read
         self.projections = projections
-        self.curator_reader = curator_reader
-        self.curators: dict[tuple[str, str], CuratorCommitPlan] = {}
         self.diagnostic_deliveries = diagnostic_deliveries
-        self.diagnostic_curators: set[tuple[str, str]] = set()
-        self.canonical: dict[AcceptedProducer, AcceptedProducer | None] = {}
-        self.edges: dict[AcceptedProducer, list[AcceptedProducer]] = {}
-        for receipt, projection in projections.values():
+        self.canonical: dict[AcceptedOccurrence, AcceptedOccurrence | None] = {}
+        self.edges: dict[AcceptedOccurrence, list[AcceptedOccurrence]] = {}
+        self._occurrences: dict[str, dict[OccurrenceAddress, ProjectedOccurrence]] = {}
+        self._inputs: dict[str, frozenset[OccurrenceAddress]] = {}
+        self._by_reference: dict[str, bool] = {}
+
+    def primary(self, query: AssociationQuery) -> AcceptedOccurrence | str:
+        """Return the output that a query is about, or its ID if that is all we know."""
+        if isinstance(query.primary, str):
+            return query.primary
+        source = self.resolve(query.primary)
+        if source is None:
+            msg = (
+                "Diagnostic producers are excluded from ordinary association discovery"
+            )
+            raise StoreIntegrityError(msg)
+        return self.occurrence(source).artifact_id if self._by_id(source) else source
+
+    def _by_id(self, source: AcceptedOccurrence) -> bool:
+        """Return whether a canonical source is an input that a curator got by ID."""
+        delivery = source.delivery_id
+        if delivery not in self._inputs:
+            _, projection = self.projections[delivery]
+            self._inputs[delivery] = projection.boundary_addresses()
+        if source.address not in self._inputs[delivery]:
+            return False
+        if delivery not in self._by_reference:
+            committer = self._read.committer
+            self._by_reference[delivery] = read_admission_record(
+                self._read.accepted_unit(source).admission,
+                delta_root=committer.delta_root,
+                fs=committer.fs,
+            ).inputs_by_reference
+        return self._by_reference[delivery]
+
+    def connect(self, primaries: Collection[AcceptedOccurrence]) -> None:
+        """Find what every unit derived from the content of these outputs."""
+        wanted = {self.occurrence(item).artifact_id for item in primaries}
+        for unit in self._read.ordinary_units():
+            _, projection = self.projections[unit.receipt.delivery.delivery_id]
+            if not projection.associations:
+                continue
+            content = {
+                item.address: item.artifact_id for item in projection.occurrences
+            }
             for relation in projection.associations:
-                source = self.resolve(_reference(receipt, relation.source))
-                target = self.resolve(_reference(receipt, relation.target))
+                if content[relation.source] not in wanted:
+                    continue
+                source = self.resolve(unit.reference(relation.source))
+                target = self.resolve(unit.reference(relation.target))
                 if source is None or target is None:
                     continue
                 members = self.edges.setdefault(source, [])
                 if target not in members:
                     members.append(target)
 
-    def curator_plan(self, reference: AcceptedCuratorOccurrence) -> CuratorCommitPlan:
-        owner = (reference.step_run_id, reference.plan_digest)
-        if owner not in self.curators:
-            plan = self.curator_reader._metadata(*owner, self._read)
-            if not isinstance(plan, CuratorCommitPlan):
-                msg = "Curator cache membership is not an artifact producer"
-                raise StoreIntegrityError(msg)
-            committer = self.curator_reader.committer
-            admission = read_curator_admission(
-                plan.admission, delta_root=committer.delta_root, fs=committer.fs
-            )
-            if admission.record.replay_of_execution_run_id is not None:
-                self.diagnostic_curators.add(owner)
-            self.curators[owner] = plan
-        plan = self.curators[owner]
-        if not any(
-            item.occurrence.address == reference.address
-            for item in plan.projection.occurrences
-        ):
-            msg = "Association refers to an absent curator content occurrence"
-            raise StoreIntegrityError(msg)
-        return plan
-
-    def diagnostic(self, reference: AcceptedProducer) -> bool:
-        if isinstance(reference, AcceptedCuratorOccurrence):
-            self.curator_plan(reference)
-            return (
-                reference.step_run_id,
-                reference.plan_digest,
-            ) in self.diagnostic_curators
+    def diagnostic(self, reference: AcceptedOccurrence) -> bool:
         return reference.delivery_id in self.diagnostic_deliveries
 
-    def occurrence(self, reference: AcceptedProducer) -> ProjectedOccurrence:
-        if isinstance(reference, AcceptedCuratorOccurrence):
-            return next(
-                item.occurrence
-                for item in self.curator_plan(reference).projection.occurrences
-                if item.occurrence.address == reference.address
-            )
+    def occurrence(self, reference: AcceptedOccurrence) -> ProjectedOccurrence:
         receipt, projection = self.projections.get(reference.delivery_id, (None, None))
         if (
             receipt is None
@@ -472,21 +587,18 @@ class _Associations:
         ):
             msg = "Association refers to an unavailable or diagnostic accepted producer"
             raise StoreIntegrityError(msg)
-        occurrence = next(
-            (
-                item
-                for item in projection.occurrences
-                if item.address == reference.address
-            ),
-            None,
-        )
+        if reference.delivery_id not in self._occurrences:
+            self._occurrences[reference.delivery_id] = {
+                item.address: item for item in projection.occurrences
+            }
+        occurrence = self._occurrences[reference.delivery_id].get(reference.address)
         if occurrence is None:
             msg = "Association refers to an absent accepted occurrence"
             raise StoreIntegrityError(msg)
         return occurrence
 
-    def resolve(self, reference: AcceptedProducer) -> AcceptedProducer | None:
-        chain: list[AcceptedProducer] = []
+    def resolve(self, reference: AcceptedOccurrence) -> AcceptedOccurrence | None:
+        chain: list[AcceptedOccurrence] = []
         current = reference
         while current not in self.canonical:
             if current in chain:
@@ -497,18 +609,8 @@ class _Associations:
                 self.canonical[current] = None
                 break
             occurrence = self.occurrence(current)
-            if isinstance(current, AcceptedCuratorOccurrence):
-                self.canonical[current] = current
-                break
-            projection = self.projections[current.delivery_id][1]
-            producer = next(
-                (
-                    item.producer
-                    for item in projection.input_attribution
-                    if item.boundary == current.address
-                ),
-                None,
-            )
+            unit = self._read.accepted_unit(current)
+            producer = self._read.input_producers(unit).get(current.address)
             if producer is None:
                 self.canonical[current] = current
                 break
@@ -528,78 +630,59 @@ class _Associations:
         self.canonical.update(dict.fromkeys(chain, target))
         return target
 
-    def _require_no_members(
-        self,
-        plan: CuratorCommitPlan,
-        source: AcceptedCuratorOccurrence,
-        artifact_type: str,
-    ) -> None:
-        """Accept a type the curator had not registered if it saw no such artifacts."""
-        from artisan.storage.core.curator_view import CuratorView
-
-        committer = self.curator_reader.committer
-        admission = read_curator_admission(
-            plan.admission, delta_root=committer.delta_root, fs=committer.fs
-        )
-        seen = CuratorView(committer, admission.view, _read=self._read).artifact_edges(
-            direct=True
-        )
-        if (
-            seen.filter(
-                (pl.col("source_artifact_id") == self.occurrence(source).artifact_id)
-                & (pl.col("target_artifact_type") == artifact_type)
-            )
-            .collect()
-            .height
-        ):
-            msg = (
-                f"Curator step ran without the module that registers {artifact_type!r}, "
-                "so its associations were not captured; "
-                "run the step again with skip_cache=True"
-            )
-            raise StoreIntegrityError(msg)
-
-    def lookup(self, query: AssociationQuery) -> tuple[AcceptedProducer, ...]:
-        source = self.resolve(query.primary)
-        if source is None:
-            msg = (
-                "Diagnostic producers are excluded from ordinary association discovery"
-            )
-            raise StoreIntegrityError(msg)
-        references: list[AcceptedProducer] = []
-        if isinstance(source, AcceptedCuratorOccurrence):
-            plan = self.curator_plan(source)
-            capture = next(
-                (
-                    item
-                    for item in plan.projection.queries
-                    if (item.primary, item.artifact_type)
-                    == (source.address, query.artifact_type)
-                ),
-                None,
-            )
-            if capture is None:
-                self._require_no_members(plan, source, query.artifact_type)
-            else:
-                references.extend(
-                    source.model_copy(update={"address": address})
-                    for address in capture.members
-                )
-        references.extend(self.edges.get(source, ()))
+    def lookup(
+        self, source: AcceptedOccurrence, artifact_type: str
+    ) -> tuple[AssociatedArtifact, ...]:
+        members = [
+            (reference, self.occurrence(reference))
+            for reference in dict.fromkeys(self.edges.get(source, ()))
+        ]
         return tuple(
-            reference
-            for reference in dict.fromkeys(references)
-            if self.occurrence(reference).artifact_type == query.artifact_type
+            AssociatedArtifact(item.artifact_id, reference)
+            for reference, item in members
+            if item.artifact_type == artifact_type
         )
 
 
-def _reference(
-    receipt: SealedDelivery, address: OccurrenceAddress
-) -> AcceptedOccurrence:
-    return AcceptedOccurrence(
-        delivery_id=receipt.delivery.delivery_id,
-        seal_digest=receipt.seal_digest,
-        address=address,
+def _related_by_id(
+    view: FixedStoreView, artifact_ids: Collection[str]
+) -> dict[tuple[str, str], tuple[AssociatedArtifact, ...]]:
+    """List what any step derived directly from each ID, by ID and type."""
+    if not artifact_ids:
+        return {}
+    edges = (
+        view.artifact_edges(direct=True)
+        .filter(pl.col("source_artifact_id").is_in(sorted(artifact_ids)))
+        .select("source_artifact_id", "target_artifact_type", "target_artifact_id")
+        .unique()
+        .sort("target_artifact_id")
+        .collect()
+    )
+    found: dict[tuple[str, str], tuple[AssociatedArtifact, ...]] = {}
+    for source, kind, target in edges.iter_rows():
+        found[source, kind] = (
+            *found.get((source, kind), ()),
+            AssociatedArtifact(target),
+        )
+    return found
+
+
+def _own_unit(receipt: SealedDelivery) -> ResultSelection:
+    """Select a result for the unit that computed it."""
+    return ResultSelection(receipt.delivery.attempt.assignment, receipt)
+
+
+def _accept(result: AcceptedResult, unit: ResultSelection) -> AcceptedResult:
+    """Name the members of a result as those of the unit that accepted it."""
+    return replace(
+        result,
+        outputs=accepted_roles(
+            result.projection.exports, result.artifacts, unit.reference
+        ),
+        support=tuple(
+            StoredArtifact(unit.reference(address), result.artifacts)
+            for address in result.projection.support
+        ),
     )
 
 

@@ -253,7 +253,10 @@ Add an `ArtifactTypeDef` subclass in your application package, beside the
 model or in a package registration module. Set `required_references = None`
 for self-contained types such as `DataRecordArtifact`. If the artifact's content
 requires other artifacts to remain usable, provide a resolver that returns their
-exact occurrences. Artisan requires this policy when it admits artifacts for
+exact occurrences. Find each one by ID with `context.referent(artifact_id)`,
+which prefers a direct parent and returns `None` if the ID is missing or
+ambiguous. Going through `context.artifacts` reads the content of every artifact
+in the result. Artisan requires this policy when it admits artifacts for
 execution. See [semantic references](../concepts/provenance-system.md) for how
 these dependencies relate to lineage.
 

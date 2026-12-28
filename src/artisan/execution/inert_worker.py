@@ -14,11 +14,10 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.execution.assignment_reply import AssignmentReply, AssignmentReplyContext
-from artisan.execution.curator_reply import CuratorReply
 from artisan.execution.local_call import InertWorkerCall
 from artisan.execution.unit_command_gate import UnitCommandGate
 from artisan.execution.worker_directory import worker_directory_scope
-from artisan.execution.worker_reply import execute_call_directory, parse_reply_context
+from artisan.execution.worker_reply import execute_call_directory
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.utils._command_supervisor import CLEANUP_SECONDS
@@ -290,17 +289,11 @@ def _remove_transport(directory: Path, *, preserve_working: bool) -> None:
 def _reply_unknown(
     reply: bytes, encoded_context: bytes
 ) -> tuple[bool, DeliveryDiagnostics | None]:
-    context = parse_reply_context(encoded_context)
-    if isinstance(context, AssignmentReplyContext):
-        assignment = AssignmentReply.model_validate_json(reply)
-        if assignment.attempt != context.attempt:
-            message = "Worker reply belongs to a different admitted assignment"
-            raise ValueError(message)
-        if assignment.kind == "ownership":
-            return True, assignment.diagnostics
-        return False, None
-    curator = CuratorReply.model_validate_json(reply)
-    if curator.admission != context.admission:
-        message = "Worker reply belongs to a different admitted curator"
+    context = AssignmentReplyContext.model_validate_json(encoded_context)
+    assignment = AssignmentReply.model_validate_json(reply)
+    if assignment.attempt != context.attempt:
+        message = "Worker reply belongs to a different admitted assignment"
         raise ValueError(message)
-    return curator.kind == "ownership", None
+    if assignment.kind == "ownership":
+        return True, assignment.diagnostics
+    return False, None

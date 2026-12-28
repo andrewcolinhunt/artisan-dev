@@ -1,7 +1,8 @@
-"""Nested dict flattening with configurable key separators."""
+"""Flatten nested dicts, and make equal ones with missing numbers compare equal."""
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 
@@ -39,3 +40,17 @@ def flatten_dict(
         else:
             result[full_key] = val
     return result
+
+
+def share_nan(value: Any) -> Any:
+    """Use one object for every NaN in JSON data, which is never equal to another one.
+
+    Containers compare their items by identity first, so data read twice is equal.
+    """
+    if isinstance(value, float) and math.isnan(value):
+        return math.nan
+    if isinstance(value, dict):
+        return {key: share_nan(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [share_nan(item) for item in value]
+    return value

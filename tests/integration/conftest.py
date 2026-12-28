@@ -20,7 +20,7 @@ import polars as pl
 import pytest
 from fixtures.csv import make_csv
 from fixtures.retained_execution import NativeSoftware
-from fixtures.retained_pipeline import NativeCuratorSoftware, NativePipelineRunner
+from fixtures.retained_pipeline import NativePipelineRunner
 from fsspec import AbstractFileSystem
 from pydantic import BaseModel, Field
 
@@ -41,7 +41,7 @@ from artisan.orchestration.engine.retained_artifact_query import _step_exports
 from artisan.orchestration.engine.retained_execution_query import _execution_membership
 from artisan.schemas import ArtifactResult
 from artisan.schemas.artifact.csv import CSVArtifact
-from artisan.schemas.enums import FailurePolicy, TablePath
+from artisan.schemas.enums import FailurePolicy
 from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.execution.batch_strategy import BatchStrategy
 from artisan.schemas.execution.storage_config import StorageConfig
@@ -58,8 +58,7 @@ from artisan.schemas.specs.input_models import (
 )
 from artisan.schemas.specs.input_spec import InputSpec
 from artisan.schemas.specs.output_spec import OutputSpec
-from artisan.storage.core.curator_view import CuratorView, capture_curator_view
-from artisan.storage.core.execution_source import CuratorExecutionSource
+from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
 from artisan.storage.core.step_history import read_step_history, select_current_steps
 from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.storage.io.retained_store import open_configured_store
@@ -242,10 +241,10 @@ def load_artifact_edges(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
     )
     with committer._read_snapshot() as read:
-        view = CuratorView(
-            committer, capture_curator_view(committer, _read=read), _read=read
+        view = FixedStoreView(
+            committer, capture_store_snapshot(committer, _read=read), _read=read
         )
-        edges = view.scan(TablePath.ARTIFACT_EDGES)
+        edges = view.artifact_edges(direct=False)
         if target_ids is not None:
             edges = edges.filter(pl.col("target_artifact_id").is_in(list(target_ids)))
         return edges.collect()
@@ -294,14 +293,6 @@ def get_execution_inputs(
     ) as (read, states):
         ids = []
         for member in _execution_membership(read, states):
-            if isinstance(member.source, CuratorExecutionSource):
-                ids.extend(
-                    item.artifact_id
-                    for group in member.source.admission.inputs
-                    if group.role == role
-                    for item in group.members
-                )
-                continue
             boundary = member.source.admission.boundary
             inventory = {item.address: item for item in boundary.occurrences}
             ids.extend(
@@ -347,11 +338,11 @@ def get_artifact_edges(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
     )
     with committer._read_snapshot() as read:
-        view = CuratorView(
-            committer, capture_curator_view(committer, _read=read), _read=read
+        view = FixedStoreView(
+            committer, capture_store_snapshot(committer, _read=read), _read=read
         )
         return (
-            view.scan(TablePath.ARTIFACT_EDGES)
+            view.artifact_edges(direct=False)
             .filter(pl.col("source_artifact_id") == source_id)
             .select("target_artifact_id")
             .collect()["target_artifact_id"]
@@ -633,12 +624,6 @@ class _DirectNativeSoftware(NativeSoftware):
         return lambda _operation, _path: command_router()
 
 
-class _DirectNativeCuratorSoftware(NativeCuratorSoftware):
-    @property
-    def compatibility(self) -> RuntimeCompatibility:
-        return _application_compatibility(self.application_modules)
-
-
 class _SerialNativePipelineRunner(NativePipelineRunner):
     """Keep the test process's command environment isolated across worker packs."""
 
@@ -654,19 +639,6 @@ class _SerialNativePipelineRunner(NativePipelineRunner):
         software = super().resolve(plan, runner_resources)
         return replace(
             software,
-            software_digest=_native_software_digest(application_modules),
-            application_modules=application_modules,
-        )
-
-    def resolve_curator(
-        self,
-        operation: OperationDefinition,
-        runner_resources: RunnerResources,
-        *,
-        application_modules: tuple[str, ...] = (),
-    ) -> NativeCuratorSoftware:
-        super().resolve_curator(operation, runner_resources)
-        return _DirectNativeCuratorSoftware(
             software_digest=_native_software_digest(application_modules),
             application_modules=application_modules,
         )

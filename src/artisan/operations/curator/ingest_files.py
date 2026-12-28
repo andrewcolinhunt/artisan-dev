@@ -14,19 +14,19 @@ from typing import TYPE_CHECKING, ClassVar, cast
 
 import polars as pl
 
-from artisan.execution.recording.curator_read_filesystem import CuratorReadFileSystem
+from artisan.execution.recording.captured_read_filesystem import CapturedReadFileSystem
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.file_ref import FileRefArtifact
 from artisan.schemas.artifact.types import ArtifactTypes
-from artisan.schemas.execution.curator_result import (
+from artisan.schemas.execution.artifact_result import (
     ArtifactEmission,
     ArtifactResult,
     ArtifactStreamResult,
 )
 from artisan.schemas.specs.input_spec import InputSpec
-from artisan.storage.core.curator_view import CuratorView
-from artisan.storage.io.curator_external_reads import capture_curator_file
+from artisan.storage.core.fixed_store_view import FixedStoreView
+from artisan.storage.io.carrier_reads import capture_managed_file
 
 if TYPE_CHECKING:
     from fsspec import AbstractFileSystem
@@ -97,7 +97,7 @@ class IngestFiles(OperationDefinition):
 
         file_ref_ids = file_df["artifact_id"].to_list()
         view = getattr(artifact_store, "_view", None)
-        if not isinstance(view, CuratorView):
+        if not isinstance(view, FixedStoreView):
             view = None
         file_refs_by_id = (
             artifact_store._ingest_file_descriptors(file_ref_ids)
@@ -131,7 +131,7 @@ class IngestFiles(OperationDefinition):
         step_number: int,
         fs: AbstractFileSystem,
         *,
-        view: CuratorView | None = None,
+        view: FixedStoreView | None = None,
     ) -> Iterator[ArtifactEmission]:
         """Preserve ordered occurrences without retaining previous emissions."""
         output_role = next(iter(self.outputs))
@@ -148,37 +148,37 @@ class IngestFiles(OperationDefinition):
     def _convert_occurrence(
         self, file_ref: FileRefArtifact, step_number: int, fs: AbstractFileSystem
     ) -> Artifact:
-        """Confine read_content's cache to this conversion's disposable descriptor."""
-        disposable = file_ref.model_copy()
+        """Confine read_content's cache to this conversion's disposable descriptor.
+
+        It has no origin step, because reuse ignores which step made an input.
+        """
+        disposable = file_ref.model_copy(update={"origin_step_number": None})
         disposable._cached_content = None
         return self.convert_file(disposable, step_number, fs=fs)
 
 
 @contextmanager
 def _conversion_input(
-    artifact: FileRefArtifact, fs: AbstractFileSystem, view: CuratorView | None
+    artifact: FileRefArtifact, fs: AbstractFileSystem, view: FixedStoreView | None
 ) -> Iterator[tuple[FileRefArtifact, AbstractFileSystem]]:
     """Observe supported reads through staging without changing original paths.
 
     Direct Python I/O outside the adapter is not intercepted. A bypass-only
-    conversion has no observed read and retains the external-input exclusion.
+    conversion has no observed read, which counts as a wider read.
     """
     if view is None:
         yield artifact, fs
         return
-    recorder = view._read_recorder
-    if recorder is not None:
-        recorder.begin_carrier_read()
-    with capture_curator_file(view, artifact) as captured:
-        adapter = CuratorReadFileSystem(
+    with capture_managed_file(view, artifact) as captured:
+        adapter = CapturedReadFileSystem(
             fs,
             captured.witness.uri,
             captured.path,
-            exclude=lambda: view.exclude_cache("untracked_filesystem_access"),
+            exclude=view.note_wider_read,
         )
         try:
             yield captured.artifact, cast("AbstractFileSystem", adapter)
         finally:
             adapter.close()
-    if recorder is not None and adapter.read_observed:
-        recorder.record_carrier_read(captured.witness)
+    if not adapter.read_observed:
+        view.note_wider_read()

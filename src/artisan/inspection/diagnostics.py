@@ -2,19 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any
 
 from pydantic import StrictInt
 
-from artisan.errors import StoreIntegrityError
 from artisan.inspection._boundary import invalid_input, validate_int_range
 from artisan.inspection._evidence import ensure_fits
 from artisan.inspection._pagination import paginate, reject_cursor
 from artisan.inspection.logs import MAX_TAIL_LINES, tail_text_string
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.storage.core.execution_source import (
-    CuratorExecutionSource,
     read_execution_source,
 )
 from artisan.storage.io.retained_store import open_configured_store
@@ -56,12 +53,6 @@ def execution_diagnostics_payload(
         if has_external_worker_log:
             with committer.fs.open(log_path, "rb") as stream:
                 worker_text = bytes(stream.read()).decode("utf-8", errors="replace")
-        elif isinstance(source, CuratorExecutionSource):
-            raw_log = source.execution_record["worker_log"]
-            if raw_log is not None and not isinstance(raw_log, str):
-                msg = "Worker log evidence is malformed"
-                raise StoreIntegrityError(msg)
-            worker_text = raw_log
         elif source is None:
             invalid_input(
                 "execution_run_id",
@@ -86,103 +77,71 @@ def execution_diagnostics_payload(
             "Completed execution not found; discover IDs via get_run_timings(view='executions') or diagnose_run(view='failures').",
         )
 
-    diagnostic = (
-        None
-        if isinstance(source, CuratorExecutionSource)
-        else _scientific_diagnostics(committer, source)
-    )
+    diagnostic = _scientific_diagnostics(committer, source)
 
     if view == "summary":
         reject_cursor(cursor)
-        if isinstance(source, CuratorExecutionSource):
-            record = source.execution_record
-            start, end = record["timestamp_start"], record["timestamp_end"]
-            duration = (
-                (end - start).total_seconds()
-                if isinstance(start, datetime) and isinstance(end, datetime)
-                else None
+        diag_status = (
+            "unavailable"
+            if diagnostic is None
+            else "partial"
+            if diagnostic.omitted_invocations
+            else "complete"
+        )
+        invocations = (
+            [
+                {
+                    "invocation_id": inv.invocation_id,
+                    "call_path": list(inv.call_path),
+                    "operation_name": inv.operation_name,
+                    "operation_version": inv.operation_version,
+                    "succeeded": inv.succeeded,
+                    "cleanup": inv.cleanup,
+                    "duration_seconds": inv.duration_seconds,
+                    "timings": dict(inv.timings),
+                    "command_status": inv.command_recording.status,
+                    "command_count": len(inv.command_recording.commands),
+                    "has_tool_output": inv.tool_output is not None,
+                    "phase": inv.phase,
+                    "error": inv.error,
+                }
+                for inv in diagnostic.invocations
+            ]
+            if diagnostic is not None
+            else []
+        )
+        payload = {
+            "projection_version": "1",
+            "follow_up": None,
+            "view": "summary",
+            "execution_run_id": execution_run_id,
+            "execution_kind": "curator"
+            if source.admission.recipe.definition.kind == "curator"
+            else "scientific",
+            "operation_name": source.admission.recipe.definition.name,
+            "diagnostics_status": diag_status,
+            "outcome": diagnostic.outcome if diagnostic is not None else None,
+            "cleanup": diagnostic.cleanup if diagnostic is not None else None,
+            "timestamp_start": diagnostic.timestamp_start
+            if diagnostic is not None
+            else None,
+            "duration_seconds": diagnostic.duration_seconds
+            if diagnostic is not None
+            else None,
+            "gpu_host": diagnostic.gpu_host.model_dump(mode="json")
+            if diagnostic is not None and diagnostic.gpu_host is not None
+            else None,
+            "execution_resources": diagnostic.execution_resources.model_dump(
+                mode="json"
             )
-            payload: dict[str, Any] = {
-                "projection_version": "1",
-                "follow_up": None,
-                "view": "summary",
-                "execution_run_id": execution_run_id,
-                "execution_kind": "curator",
-                "operation_name": source.admission.operation_name,
-                "diagnostics_status": "complete"
-                if duration is not None or record["command_recording"] is not None
-                else "unavailable",
-                "outcome": "success" if record["success"] else "failed",
-                "cleanup": "closed",
-                "timestamp_start": start,
-                "duration_seconds": duration,
-                "gpu_host": None,
-                "execution_resources": None,
-                "omitted_invocations": 0,
-                "invocations": [],
-                "worker_log_available": has_external_worker_log
-                or record["worker_log"] is not None,
-            }
-        else:
-            diag_status = (
-                "unavailable"
-                if diagnostic is None
-                else "partial"
-                if diagnostic.omitted_invocations
-                else "complete"
-            )
-            invocations = (
-                [
-                    {
-                        "invocation_id": inv.invocation_id,
-                        "call_path": list(inv.call_path),
-                        "operation_name": inv.operation_name,
-                        "operation_version": inv.operation_version,
-                        "succeeded": inv.succeeded,
-                        "cleanup": inv.cleanup,
-                        "duration_seconds": inv.duration_seconds,
-                        "timings": dict(inv.timings),
-                        "command_status": inv.command_recording.status,
-                        "command_count": len(inv.command_recording.commands),
-                        "has_tool_output": inv.tool_output is not None,
-                        "phase": inv.phase,
-                        "error": inv.error,
-                    }
-                    for inv in diagnostic.invocations
-                ]
-                if diagnostic is not None
-                else []
-            )
-            payload = {
-                "projection_version": "1",
-                "follow_up": None,
-                "view": "summary",
-                "execution_run_id": execution_run_id,
-                "execution_kind": "scientific",
-                "operation_name": source.admission.recipe.definition.name,
-                "diagnostics_status": diag_status,
-                "outcome": diagnostic.outcome if diagnostic is not None else None,
-                "cleanup": diagnostic.cleanup if diagnostic is not None else None,
-                "timestamp_start": diagnostic.timestamp_start
-                if diagnostic is not None
-                else None,
-                "duration_seconds": diagnostic.duration_seconds
-                if diagnostic is not None
-                else None,
-                "gpu_host": diagnostic.gpu_host.model_dump(mode="json")
-                if diagnostic is not None and diagnostic.gpu_host is not None
-                else None,
-                "execution_resources": diagnostic.execution_resources.model_dump(
-                    mode="json"
-                )
-                if diagnostic is not None and diagnostic.execution_resources is not None
-                else None,
-                "omitted_invocations": diagnostic.omitted_invocations
-                if diagnostic is not None
-                else None,
-                "invocations": invocations,
-                "worker_log_available": has_external_worker_log,
-            }
+            if diagnostic is not None and diagnostic.execution_resources is not None
+            else None,
+            "omitted_invocations": diagnostic.omitted_invocations
+            if diagnostic is not None
+            else None,
+            "invocations": invocations,
+            "worker_log_available": has_external_worker_log,
+        }
         return ensure_fits(
             payload,
             hint="Inspect DeliveryDiagnostics directly with Python inspect_delivery_diagnostics().",
@@ -190,7 +149,7 @@ def execution_diagnostics_payload(
 
     if view == "commands":
         validate_int_range(limit, field="limit", minimum=1, maximum=100)
-        commands = _execution_commands(execution_run_id, source, diagnostic)
+        commands = _execution_commands(execution_run_id, diagnostic)
         inv_items = [item.model_dump(mode="json") for item in commands.invocations]
         if invocation_id is not None:
             inv_items = [
@@ -205,9 +164,6 @@ def execution_diagnostics_payload(
             "view": "commands",
             "execution_run_id": execution_run_id,
             "status": commands.status,
-            "recording": commands.recording.model_dump(mode="json")
-            if commands.recording is not None
-            else None,
             "omitted_invocations": commands.omitted_invocations,
         }
         return paginate(

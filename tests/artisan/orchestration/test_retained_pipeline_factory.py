@@ -11,7 +11,7 @@ from uuid import uuid4
 import polars as pl
 import pytest
 from fixtures.composition_operations import PredictMeasure, Transform, structure
-from fixtures.curator_cache import MeasureCSV
+from fixtures.curator_steps import MeasureCSV
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker, recorded_step
 from fixtures.retained_pipeline import NativePipelineRunner
 
@@ -102,7 +102,7 @@ def test_create_resume_science_curator_and_downstream_refs_use_existing_controll
             Merge, inputs=[source.output("structure")], step_runner=runner
         ).result()
         assert source.status == selected.status == StepStatus.SUCCEEDED
-        assert runner.curator_launches == 1
+        assert len(runner.packs) == 2
         assert pipeline.config.preserve_working
         assert pipeline.config.preserve_staging
         original = read_current_step_outputs(
@@ -174,7 +174,7 @@ def test_bare_local_reconstruction_never_prepares_or_resolves_software(
     def forbidden(*args: object, **kwargs: object) -> None:
         pytest.fail("Factory or empty-input handling attempted software resolution")
 
-    for method in ("prepare", "prepare_curator", "resolve", "resolve_curator"):
+    for method in ("prepare", "resolve"):
         monkeypatch.setattr(LocalRunner, method, forbidden)
     monkeypatch.setattr(module, "recover_pipeline_results", forbidden)
     with _create(tmp_path) as pipeline:

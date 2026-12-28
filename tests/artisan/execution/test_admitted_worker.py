@@ -349,7 +349,8 @@ def test_registered_extension_carrier_preserves_identity_through_localization(
         (localized,) = assignment.inputs["items"]
         assert isinstance(localized, extension_artifact)
         assert localized.artifact_id == bound.artifact_id == destination_id
-        assert localized.to_row() == bound.to_row() == destination_row
+        assert bound.to_row() == destination_row
+        assert localized.to_row() == {**destination_row, "origin_step_number": None}
         assert localized.payload_uri is not None
         assert Path(localized.payload_uri).is_relative_to(worker_dir)
         assert Path(localized.payload_uri).read_bytes() == content
@@ -410,7 +411,8 @@ def test_localized_carriers_preserve_protected_rows_and_full_shared_bytes(
         assert len(paths) == 1
         assert paths.pop().read_bytes() == content
         assert [artifact.to_row() for artifact in assignment.inputs["items"]] == [
-            rows[address] for address in captured.record.boundary.input_roles()["items"]
+            {**rows[address], "origin_step_number": None}
+            for address in captured.record.boundary.input_roles()["items"]
         ]
         assert locators == {
             address: str(_path(artifact))

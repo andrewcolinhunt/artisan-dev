@@ -7,14 +7,12 @@ import time
 from collections import Counter
 from collections.abc import Iterable
 from contextlib import suppress
-from datetime import datetime
 from threading import Lock
 
 from artisan.orchestration._display_failures import (
     FailureSummary,
     failure_cause,
     summarize_failures,
-    verified_log_path,
 )
 from artisan.orchestration._run_output import RunOutput, StepRow
 from artisan.schemas.execution.assignment import DeliveryIdentity
@@ -52,7 +50,6 @@ class StepProgress:
         self.activity = "preparing"
         self.first_message = ""
         self.first_delivery: DeliveryIdentity | None = None
-        self.curator_log: tuple[str, datetime] | None = None
         self.cancelling = False
         self.reuse: CacheReuse | None = None
         # Runner whose unrecorded software rules out reusing this step later.
@@ -152,13 +149,6 @@ class StepProgress:
             cause = (
                 failure_cause(result.error or "") if result.failed_count <= 1 else None
             )
-            if self.output and self.curator_log:
-                execution_id, started = self.curator_log
-                pointer += f" · execution {execution_id}"
-                with suppress(Exception):
-                    path = verified_log_path(committer, execution_id, started)
-                    if path:
-                        pointer = f"First failure log: {path}"
             failures = FailureSummary(
                 step_error=cause.label() if cause else "Failure details unavailable",
                 pointer=pointer,

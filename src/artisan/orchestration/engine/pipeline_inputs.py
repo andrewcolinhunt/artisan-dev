@@ -14,6 +14,7 @@ from artisan.orchestration.engine.current_outputs import (
 )
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.types import ArtifactTypes
+from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.output_reference import (
     OutputReference,
@@ -22,16 +23,22 @@ from artisan.schemas.orchestration.output_reference import (
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
+from artisan.schemas.provenance.projection import AcceptedOccurrence
 from artisan.schemas.specs.input_defaults import capture_input_defaults
 from artisan.schemas.specs.input_spec import InputSpec
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.curator_view import CuratorView, capture_curator_view
+from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
 from artisan.storage.core.registered_content import RegisteredContent
-from artisan.storage.core.retained_reader import AcceptedArtifact
+from artisan.storage.core.retained_reader import (
+    AcceptedArtifact,
+    AssociationQuery,
+    RetainedReader,
+    StoredArtifact,
+)
 from artisan.storage.core.step_history import current_step_state, read_step_attempt
-from artisan.storage.io.curator_external_reads import (
-    curator_carrier_read,
-    verify_curator_carrier_read,
+from artisan.storage.io.carrier_reads import (
+    managed_carrier_read,
+    verify_carrier_read,
 )
 from artisan.storage.io.input_registration import register_raw_inputs
 from artisan.storage.io.retained_commit import RetainedCommitter
@@ -48,6 +55,19 @@ type PipelineInputs = (
 
 type FrozenMember = OutputReference | str | Artifact | AcceptedArtifact
 type ResolvedMember = str | Artifact | AcceptedArtifact
+
+
+@dataclass(frozen=True)
+class StoredInput:
+    """One input whose content stays in the store, with its producer if known."""
+
+    artifact_id: str
+    artifact_type: str
+    producer: AcceptedOccurrence | None = None
+
+    def association(self, artifact_type: str) -> AssociationQuery:
+        """Ask for artifacts of one type that were derived directly from this input."""
+        return AssociationQuery(self.producer or self.artifact_id, artifact_type)
 
 
 @dataclass(frozen=True)
@@ -183,7 +203,7 @@ def complete_pipeline_inputs(
     return FrozenPipelineInputs(tuple(roles), inputs.raw_paths)
 
 
-def resolve_creator_inputs(
+def resolve_step_inputs(
     inputs: FrozenPipelineInputs,
     *,
     record: StepStartRecord,
@@ -214,7 +234,7 @@ def resolve_creator_inputs(
     return result
 
 
-def resolve_curator_inputs(
+def resolve_stored_inputs(
     inputs: FrozenPipelineInputs,
     *,
     record: StepStartRecord,
@@ -222,21 +242,76 @@ def resolve_curator_inputs(
     storage: StorageConfig,
     check_cancelled: Callable[[], None],
     input_specs: Mapping[str, InputSpec] | None = None,
-) -> dict[str, tuple[AcceptedArtifact | str, ...]]:
-    """Require existing registration for bare artifacts without reading carriers."""
-    roles = _resolve(inputs, record, committer, storage, check_cancelled, input_specs)
-    ids = {_artifact_id(value) for values in roles.values() for value in values}
-    if ids:
-        with committer._read_snapshot() as read:
+) -> dict[str, tuple[StoredInput, ...]]:
+    """Resolve inputs from store records and leave their content in the store.
+
+    Only an artifact object that the caller supplied is compared with its stored
+    content.
+    """
+    roles = _resolve(
+        inputs,
+        record,
+        committer,
+        storage,
+        check_cancelled,
+        input_specs,
+        recorded=True,
+    )
+    members = [value for values in roles.values() for value in values]
+    supplied = [
+        value for value in members if not isinstance(value, str | StoredArtifact)
+    ]
+    with committer._read_snapshot() as read:
+        types = read.stored_types(
+            {value for value in members if isinstance(value, str)}
+        )
+        if supplied:
+            ids = {_artifact_id(value) for value in supplied}
             content = _registered(committer, ids, _read=read)
-        result = {
-            role: tuple(_curator_member(value, content) for value in values)
-            for role, values in roles.items()
-        }
-    else:
-        result = dict.fromkeys(roles, ())
+            for value in supplied:
+                _require_registered(value, content)
     check_cancelled()
-    return result
+    return {
+        role: tuple(_stored_input(value, types) for value in values)
+        for role, values in roles.items()
+    }
+
+
+def capture_stored_associations(
+    inputs: Mapping[str, Sequence[StoredInput]],
+    recipe: ExecutionRecipe,
+    committer: RetainedCommitter,
+) -> dict[AssociationQuery, tuple[str, ...]]:
+    """Name each artifact that is associated with an input, once and sorted by ID."""
+    queries = tuple(
+        dict.fromkeys(
+            value.association(kind)
+            for spec in recipe.inputs
+            for kind in spec.with_associated
+            for value in inputs.get(spec.role, ())
+        )
+    )
+    found = RetainedReader(committer).associated_many(queries)
+    return {
+        query: tuple(sorted({item.artifact_id for item in members}))
+        for query, members in zip(queries, found, strict=True)
+    }
+
+
+def _stored_input(value: ResolvedMember, types: Mapping[str, str]) -> StoredInput:
+    if isinstance(value, str):
+        return StoredInput(value, types[value])
+    producer = value.reference if isinstance(value, AcceptedArtifact) else None
+    if isinstance(value, StoredArtifact):
+        return StoredInput(*value.identity, producer)
+    artifact = value.artifact if isinstance(value, AcceptedArtifact) else value
+    return StoredInput(_artifact_id(value), artifact.artifact_type, producer)
+
+
+def _artifact_type(value: AcceptedArtifact) -> str:
+    if isinstance(value, StoredArtifact):
+        return value.identity[1]
+    return value.artifact.artifact_type
 
 
 def _freeze(value: object, store_identity: StoreIdentity) -> FrozenMember:
@@ -272,6 +347,8 @@ def _resolve(
     storage: StorageConfig,
     check_cancelled: Callable[[], None],
     input_specs: Mapping[str, InputSpec] | None,
+    *,
+    recorded: bool = False,
 ) -> dict[str, tuple[ResolvedMember, ...]]:
     check_cancelled()
     roles: dict[str, tuple[ResolvedMember, ...]] = {}
@@ -294,7 +371,7 @@ def _resolve(
             return roles
     with committer._read_snapshot() as read:
         _require_pending(read_step_attempt(read, record.step_run_id).state, record)
-        roles.update(_resolve_roles(inputs.roles, read, input_specs))
+        roles.update(_resolve_roles(inputs.roles, read, input_specs, recorded=recorded))
     return roles
 
 
@@ -311,6 +388,8 @@ def _resolve_roles(
     groups: tuple[FrozenInputRole, ...],
     read: RetainedReadSnapshot,
     input_specs: Mapping[str, InputSpec] | None,
+    *,
+    recorded: bool,
 ) -> dict[str, tuple[ResolvedMember, ...]]:
     roles: dict[str, tuple[ResolvedMember, ...]] = {}
     outputs: dict[str, StepAttemptOutputs] = {}
@@ -320,7 +399,9 @@ def _resolve_roles(
             if isinstance(member, OutputReference):
                 attempt = member.source.step_run_id
                 if attempt not in outputs:
-                    outputs[attempt] = read_exact_step_outputs(read, attempt)
+                    outputs[attempt] = read_exact_step_outputs(
+                        read, attempt, recorded=recorded
+                    )
                 members.extend(
                     _output_members(
                         member,
@@ -358,9 +439,7 @@ def _output_members(
                 msg = "Selected output role has an incompatible artifact type"
                 raise ValueError(msg)
             if any(
-                not ArtifactTypes.matches(
-                    reference.artifact_type, item.artifact.artifact_type
-                )
+                not ArtifactTypes.matches(reference.artifact_type, _artifact_type(item))
                 for item in group.occurrences
             ):
                 msg = "Output reference type differs from its accepted membership"
@@ -379,9 +458,9 @@ def _registered(
     _read: RetainedReadSnapshot | None = None,
 ) -> RegisteredContent:
     content = RegisteredContent(
-        CuratorView(
+        FixedStoreView(
             committer,
-            capture_curator_view(committer, _read=_read),
+            capture_store_snapshot(committer, _read=_read),
             _read=_read,
         )
     )
@@ -407,18 +486,14 @@ def _artifact_id(value: ResolvedMember) -> str:
     return artifact.artifact_id
 
 
-def _curator_member(
-    value: ResolvedMember, content: RegisteredContent
-) -> AcceptedArtifact | str:
+def _require_registered(
+    value: Artifact | AcceptedArtifact, content: RegisteredContent
+) -> None:
     artifact_id = _artifact_id(value)
     artifact = value.artifact if isinstance(value, AcceptedArtifact) else value
-    if (
-        isinstance(artifact, Artifact)
-        and artifact.to_row() != content.artifacts[artifact_id].to_row()
-    ):
-        msg = "Curator artifact input differs from its registered content"
+    if artifact.to_row() != content.artifacts[artifact_id].to_row():
+        msg = "Input artifact differs from its registered content"
         raise StoreIntegrityError(msg)
-    return value if isinstance(value, AcceptedArtifact) else artifact_id
 
 
 def _hydrate_external(content: RegisteredContent, ids: set[str]) -> None:
@@ -445,9 +520,7 @@ def _hydrate_external(content: RegisteredContent, ids: set[str]) -> None:
                 msg = "Hydrated input differs from its captured registered content"
                 raise StoreIntegrityError(msg)
             uri = cast(str, artifact._managed_location)
-            verify_curator_carrier_read(
-                view, curator_carrier_read(view, artifact_id, uri)
-            )
+            verify_carrier_read(view, managed_carrier_read(view, artifact_id, uri))
             content.artifacts[artifact_id] = artifact
 
 

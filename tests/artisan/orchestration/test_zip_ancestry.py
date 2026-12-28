@@ -34,6 +34,7 @@ from artisan.schemas import (
     MetricArtifact,
     OutputSpec,
 )
+from artisan.schemas.execution.curator_result import PassthroughResult
 from artisan.schemas.orchestration.output_reference import OutputReference
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
@@ -458,6 +459,29 @@ class _Predict(Transform):
         return result
 
 
+class _Reverse(OperationDefinition):
+    """Pass the inputs on in reverse order."""
+
+    name = "zip_ancestry_reverse"
+
+    class InputRole(StrEnum):
+        items = "items"
+
+    class OutputRole(StrEnum):
+        items = "items"
+
+    inputs: ClassVar = {"items": InputSpec(artifact_type="any")}
+    outputs: ClassVar = {"items": OutputSpec(artifact_type="any")}
+    hydrate_inputs: ClassVar[bool] = False
+    independent_input_streams: ClassVar[bool] = True
+
+    def execute_curator(
+        self, inputs: Any, step_number: int, artifact_store: Any
+    ) -> PassthroughResult:
+        items = inputs["items"]["artifact_id"].to_list()
+        return PassthroughResult(passthrough={"items": items[::-1]})
+
+
 class _Store:
     """One pipeline with designs 1 to 6, at coordinates 100 to 600."""
 
@@ -485,6 +509,9 @@ class _Store:
         return self.run(
             Filter, {"passthrough": source}, params={"criteria": criteria}
         ).output("passthrough")
+
+    def reorder(self, source: OutputReference) -> OutputReference:
+        return self.run(_Reverse, {"items": source}).output("items")
 
     def lose(self, source: OutputReference, *lost: int, add: int) -> OutputReference:
         result = self.run(
@@ -552,44 +579,57 @@ def test_reordered_curator_output_is_refused_and_lineage_pairs_it(
     store: _Store,
 ) -> None:
     child = store.derive(store.designs, add=1)
-    for definition, inputs, role in (
-        (Merge, [store.designs], "merged"),
-        (Filter, {"passthrough": store.designs}, "passthrough"),
-    ):
-        reordered = store.run(definition, inputs).output(role)
-        numbers = [coordinate(item) // 100 for item in store.members(reordered)]
-        assert numbers != sorted(numbers)
-        result = store.run(_Pair, {"left": child, "right": reordered})
+    reordered = store.reorder(store.designs)
+    for right in (reordered, store.drop(reordered)):
+        streams = {"left": child, "right": right}
+        result = store.run(_Pair, streams)
         assert result.status == StepStatus.FAILED
         assert "pairs are misplaced" in (result.error or "")
-        # Both descend from the designs and neither from the other.
-        assert "GroupByStrategy.LINEAGE" not in (result.error or "")
-        assert "LINEAGE would not give every item exactly one" in (result.error or "")
-
-        followed = store.derive(reordered, add=1)
-        assert store.pairs(
-            store.run(_Pair, {"left": followed, "right": reordered})
-        ) == _own(*range(1, 7))
-        result = store.run(_Pair, {"left": store.designs, "right": reordered})
         assert "group_by=GroupByStrategy.LINEAGE" in (result.error or "")
-        assert store.pairs(
-            store.run(
-                _Pair,
-                {"left": store.designs, "right": reordered},
-                group_by=GroupByStrategy.LINEAGE,
-            )
-        ) == _own(*range(1, 7))
+        paired = store.run(_Pair, streams, group_by=GroupByStrategy.LINEAGE)
+        assert store.pairs(paired) == _own(*range(1, 7))
+
+    followed = store.derive(reordered, add=1)
+    assert store.pairs(
+        store.run(_Pair, {"left": followed, "right": reordered})
+    ) == _own(*range(1, 7))
+    streams = {"left": store.designs, "right": reordered}
+    result = store.run(_Pair, streams)
+    assert "group_by=GroupByStrategy.LINEAGE" in (result.error or "")
+    paired = store.run(_Pair, streams, group_by=GroupByStrategy.LINEAGE)
+    assert store.pairs(paired) == _own(*range(1, 7))
+
+
+def test_merged_streams_pair_by_position(store: _Store) -> None:
+    child = store.derive(store.designs, add=1)
+    more = store.derive([structure(i) for i in range(11, 17)], multiply=100)
+    designs = store.run(Merge, [store.designs, more, store.designs]).output("merged")
+    more_children = store.derive(more, add=1)
+    children = store.run(Merge, [child, more_children, child]).output("merged")
+    order = [*range(1, 7), *range(11, 17), *range(1, 7)]
+    assert [coordinate(item) // 100 for item in store.members(designs)] == order
+    result = store.run(_Pair, {"left": designs, "right": children})
+    assert store.pairs(result) == _own(*order)
+
+    ordered = store.run(Merge, [store.designs, more]).output("merged")
+    swapped = store.run(Merge, [more_children, child]).output("merged")
+    result = store.run(_Pair, {"left": ordered, "right": swapped})
+    assert result.status == StepStatus.FAILED
+    assert "12 of 12 pairs are misplaced" in (result.error or "")
 
 
 def test_filters_that_drop_different_items_are_refused(store: _Store) -> None:
     store.run(
         Measure, {"structure": store.designs}, batch_strategy={"artifacts_per_unit": 6}
     )
-    left = store.derive(store.drop(store.designs, 1), add=1)
-    right = store.derive(store.drop(store.designs, 6), add=2)
-    result = store.run(_Pair, {"left": left, "right": right})
-    assert result.status == StepStatus.FAILED
-    assert "of 5 pairs are misplaced" in (result.error or "")
+    first, last = store.drop(store.designs, 1), store.drop(store.designs, 6)
+    for left, right in (
+        (first, last),
+        (store.derive(first, add=1), store.derive(last, add=2)),
+    ):
+        result = store.run(_Pair, {"left": left, "right": right})
+        assert result.status == StepStatus.FAILED
+        assert "of 5 pairs are misplaced" in (result.error or "")
 
 
 def test_creators_that_lose_different_units_are_refused_and_names_pair_them(
@@ -691,26 +731,30 @@ def test_a_rerun_records_the_declared_parents_again(tmp_path: Path) -> None:
                 {"parents": parents, "children": children},
                 params=zipped,
             )
-            declared = result.output("children")
-            order = [coordinate(item) // 1000 for item in store.members(declared)]
-            assert order != sorted(order)
+            declared = store.reorder(result.output("children"))
             streams = {"left": parents, "right": declared}
             result = store.run(_Pair, streams)
             assert result.status == StepStatus.FAILED
             assert "group_by=GroupByStrategy.LINEAGE" in (result.error or "")
-            result = store.run(_Pair, streams, group_by=GroupByStrategy.LINEAGE)
-            assert result.status == StepStatus.SUCCEEDED, result.error
-            assert sorted(
-                metric.values["pair"]
-                for metric in store.members(result.output("metrics"))
-            ) == [[i * 100, i * 1000] for i in range(1, count + 1)]
+            merged = store.run(Merge, [declared]).output("merged")
+            for right in (declared, merged):
+                result = store.run(
+                    _Pair,
+                    {"left": parents, "right": right},
+                    group_by=GroupByStrategy.LINEAGE,
+                )
+                assert result.status == StepStatus.SUCCEEDED, result.error
+                assert sorted(
+                    metric.values["pair"]
+                    for metric in store.members(result.output("metrics"))
+                ) == [[i * 100, i * 1000] for i in range(1, count + 1)]
 
 
 def test_composite_inputs_are_checked(store: _Store) -> None:
     child = store.derive(store.designs, add=1)
     result = store.run(_PairComposite, {"left": store.designs, "right": child})
     assert store.pairs(result) == _own(*range(1, 7))
-    reordered = store.run(Merge, [store.designs]).output("merged")
+    reordered = store.reorder(store.designs)
     result = store.run(_PairComposite, {"left": reordered, "right": child})
     assert result.status == StepStatus.FAILED
     assert "pairs are misplaced" in (result.error or "")
@@ -718,29 +762,29 @@ def test_composite_inputs_are_checked(store: _Store) -> None:
 
 def test_three_streams_are_checked_without_suggesting_lineage(store: _Store) -> None:
     child = store.derive(store.designs, add=1)
-    merged = store.run(Merge, [store.designs]).output("merged")
+    reordered = store.reorder(store.designs)
     streams = {"left": store.designs, "middle": child, "right": child}
     result = store.run(_Triple, streams)
     assert store.pairs(result) == {(i, i, i) for i in range(1, 7)}
-    result = store.run(_Triple, {**streams, "right": merged})
+    result = store.run(_Triple, {**streams, "right": reordered})
     assert result.status == StepStatus.FAILED
     assert "GroupByStrategy.LINEAGE" not in (result.error or "")
 
 
 def test_declared_lineage_refuses_misplaced_parents(store: _Store) -> None:
     child = store.derive(store.designs, add=1)
-    merged = store.run(Merge, [store.designs]).output("merged")
+    reordered = store.reorder(store.designs)
     zipped = {"pairing": GroupByStrategy.ZIP}
     result = store.run(
-        DeclareLineage, {"parents": merged, "children": child}, params=zipped
+        DeclareLineage, {"parents": reordered, "children": child}, params=zipped
     )
     assert result.status == StepStatus.FAILED
     assert "pairs are misplaced" in (result.error or "")
     assert "GroupByStrategy.LINEAGE" not in (result.error or "")
 
     unrelated = store.derive([structure(i) for i in range(11, 17)], multiply=100)
-    mixed = store.run(Merge, [unrelated]).output("merged")
-    for parents, children in ((store.designs, child), (merged, mixed)):
+    mixed = store.reorder(unrelated)
+    for parents, children in ((store.designs, child), (reordered, mixed)):
         result = store.run(
             DeclareLineage, {"parents": parents, "children": children}, params=zipped
         )

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import polars as pl
 import pytest
-from fixtures.inspection_curator import commit_curator_record
+from fixtures.retained_inspection import commit_observed_execution
 
 from artisan.orchestration import list_runs
 from artisan.schemas.execution.storage_config import StorageConfig
@@ -32,7 +32,7 @@ class TestListRuns:
 
     def test_list_runs_single_run(self, pipeline_env: dict[str, str]) -> None:
         """One pipeline produces one row."""
-        commit_curator_record(
+        commit_observed_execution(
             Path(pipeline_env["delta"]), run_id="single-run", success=True
         )
 
@@ -55,7 +55,7 @@ class TestListRuns:
     def test_list_runs_multiple_runs(self, pipeline_env: dict[str, str]) -> None:
         """Three runs produce three rows with documented columns and ordering."""
         for i in range(3):
-            commit_curator_record(
+            commit_observed_execution(
                 Path(pipeline_env["delta"]), run_id=f"run-{i}", success=True
             )
 

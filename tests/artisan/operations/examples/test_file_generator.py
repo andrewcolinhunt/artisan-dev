@@ -12,7 +12,7 @@ from fixtures.retained_pipeline import NativePipelineRunner
 from artisan.operations.examples.file_generator import FileGenerator
 from artisan.orchestration import PipelineManager
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
-from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.specs.input_models import ExecuteInput, PostprocessInput
 from artisan.utils.hashing import compute_content_digest

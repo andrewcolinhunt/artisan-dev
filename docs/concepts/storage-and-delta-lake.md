@@ -11,7 +11,7 @@ records when the complete result is safe to read.
 Every Artisan store contains `_artisan/store.json` with the exact manifest:
 
 ```json
-{"format":"artisan.store","version":2}
+{"format":"artisan.store","version":3}
 ```
 
 The Artisan store records output occurrences, their lineage and associations,
@@ -83,12 +83,8 @@ delta_root/
 │   └── [custom_type]/      Domain types registered at runtime
 ├── provenance/             Derivation and execution relationships
 │   ├── assignment_decisions/ Admission, winner, cancellation, and reuse decisions
-│   ├── retained_*/         Ordered occurrences, roles, relations, and frozen context
-│   ├── artifact_edges/     Source → target derivation edges
-│   └── execution_edges/    Input/output edges per execution
+│   └── retained_*/         Ordered occurrences, roles, relations, and frozen context
 └── orchestration/          Execution history and step state
-    ├── executions/         Operation execution log
-    ├── cache_reuse/        Current step → reused execution links
     ├── steps/              Step-level state transitions
     └── logical_commits/    Exact plans and verified completion
 ```
@@ -100,11 +96,10 @@ delta_root/
 
 **Provenance tables** store ordered occurrences, exact producer attribution,
 direct relations, collapsed ancestry, and frozen dependency context. Content
-deduplication does not collapse these occurrences. The curator path also records
-its artifact and execution edges.
+deduplication does not collapse these occurrences.
 
-**Orchestration tables** record executions, run membership, cache reuse, step
-state, and logical commit completion. Shared content and result membership have
+**Orchestration tables** record run membership, step state, and logical commit
+completion. Shared content and result membership have
 different keys because the same bytes can appear in several accepted results.
 
 The orchestrator writes pending and running step snapshots directly. A terminal
@@ -206,7 +201,7 @@ permission to become a pipeline result.
 
 ### Why staging directories are sharded
 
-Curator staging and operation scratch paths use a two-level hash shard: the first
+Operation scratch paths use a two-level hash shard: the first
 two and next two characters of the execution run ID become directory levels
 (`{run_id[0:2]}/{run_id[2:4]}/`). This prevents creating a single directory
 with thousands of subdirectories, which would degrade filesystem performance on
@@ -214,11 +209,10 @@ both local and networked filesystems.
 
 ### The sentinel file
 
-The creator's `retained-result.json` seal binds its delivery identity, output
-projection, Parquet inventories, and external file digests. Curators publish
-their sealed `executions.parquet` record last. The controller checks the
-appropriate complete inventory; it never treats a missing output file as a
-successful execution with no outputs.
+A unit's `retained-result.json` seal binds its delivery identity, output
+projection, Parquet inventories, and external file digests. Creators and curators use
+the same seal. The controller checks the complete inventory; it never treats a missing
+output file as a successful execution with no outputs.
 
 Once sealed, the shard is immutable. Provider logs that arrive later are stored
 separately under `_artisan/worker_logs/` in the Delta root; use
@@ -237,7 +231,7 @@ be persisted according to the step's failure policy.
 
 **Consistency checks.** Before selecting a curator result for acceptance, the
 controller checks that every artifact the result references was visible to the
-curator at admission or staged by that same execution. It validates the artifact
+curator at admission or staged by that same unit. It validates the artifact
 types and content and verifies external bytes against the recorded identity.
 
 ---
@@ -272,6 +266,12 @@ to the canonical comparison spool, so scratch can exceed the compressed staging
 size substantially. Exhausting scratch fails the operation and retains durable
 staging for inspection or retry. Artisan does not fall back to collecting the
 payload in memory.
+
+The orchestrator checks a creator result one artifact at a time and commits its
+content from the captured files. Reading an accepted result also checks every
+artifact, then keeps the first 16 MiB in memory. Larger artifacts beyond that are
+read and checked again each time you use one, so go through them once rather than
+in repeated random order.
 
 Memory still includes planned keys, file metadata, lineage, the largest
 individual artifact or metadata row, and the Parquet decoder's page and
@@ -316,6 +316,11 @@ The writer verifies the planned effects before recording completion. That
 completion is part of the visibility proof: supported readers also require the
 selected admission, owner, and result membership to agree. A crash can leave
 physical table writes behind without making them accepted pipeline results.
+
+Completion also gives the commit the next number in one sequence for the whole store.
+A row in `steps` that no commit owns, such as "running", gets a number from the same
+sequence. So one number describes everything that the store showed at some moment:
+what completes later always has a higher number, even if its rows were written before.
 
 Units of a step that finish at about the same time go through this sequence
 together, so a step with many small units writes far fewer Delta versions and
@@ -449,8 +454,8 @@ open more files.
 
 **Compaction** merges small files into larger ones. It can optionally apply
 Z-ORDER clustering, which co-locates rows with similar values in key columns
-(e.g., `artifact_id` for content tables, `execution_spec_id` for the
-executions table). Z-ORDER improves predicate pushdown performance for queries
+(e.g., `artifact_id` for content tables, `step_run_id` for the
+steps table). Z-ORDER improves predicate pushdown performance for queries
 that filter on those columns.
 
 **Vacuum** removes stale data files that are no longer referenced by the Delta

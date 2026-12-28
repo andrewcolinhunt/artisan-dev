@@ -5,8 +5,10 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from operator import itemgetter
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 from fsspec import AbstractFileSystem
 
@@ -107,10 +109,11 @@ def prepare_retained_plan(
     assignment = captured.receipt.delivery.attempt.assignment
     directory = retained_plan_directory(delta_root, assignment)
     logical_id = f"retained_result:{assignment.assignment_id}"
-    content = _content(captured)
     bindings = _carrier_bindings(captured, admission)
     with TemporaryDirectory(prefix="artisan-retained-plan-") as scratch:
-        sources = _table_sources(captured, content, bindings, files_root, Path(scratch))
+        sources = _table_sources(
+            captured, admission, bindings, files_root, Path(scratch)
+        )
         tables = tuple(
             publish_table_effect(
                 logical_id, path, sources[path], directory, scratch, fs
@@ -127,6 +130,8 @@ def prepare_retained_plan(
         "step_number": admission.record.step_number,
         "tables": [table.model_dump(mode="json") for table in tables],
         "carriers": [carriers[key].model_dump(mode="json") for key in sorted(carriers)],
+        "metadata": captured.manifest.metadata,
+        "read_beyond_inputs": captured.manifest.completion.read_beyond_inputs,
     }
     plan = RetainedCommitPlan.model_validate(
         {**payload, "plan_digest": retained_plan_digest(payload)}
@@ -139,15 +144,15 @@ def prepare_retained_plan(
     return plan
 
 
-def _content(captured: CapturedRetainedDelivery) -> dict[str, Artifact]:
-    boundary = captured.projection.boundary_addresses()
-    ordered = sorted(
-        captured.artifacts,
-        key=lambda address: (address not in boundary, address.key),
-    )
+def _boundary_content(admission: CapturedAdmission) -> dict[str, Artifact]:
+    """Select one artifact per trusted input ID; no staged artifact shares these IDs.
+
+    Inputs by reference have no content here.
+    """
     content: dict[str, Artifact] = {}
-    for address in ordered:
-        artifact = captured.artifacts[address]
+    artifacts = admission.artifacts or {}
+    for address in sorted(artifacts, key=lambda address: address.key):
+        artifact = artifacts[address]
         assert artifact.artifact_id is not None
         previous = content.setdefault(artifact.artifact_id, artifact)
         if {
@@ -181,7 +186,7 @@ def _carrier_bindings(
 
 def _table_sources(
     captured: CapturedRetainedDelivery,
-    content: Mapping[str, Artifact],
+    admission: CapturedAdmission,
     bindings: Mapping[str, ManagedCarrier],
     files_root: str,
     scratch: Path,
@@ -190,32 +195,40 @@ def _table_sources(
         table.table_path: captured.tables[table.table_path].path
         for table in PROJECTION_TABLES
     }
-    for kind in sorted({artifact.artifact_type for artifact in content.values()}):
+    sections = (_boundary_content(admission), captured.content)
+    kinds = {
+        item.artifact_id: item.artifact_type
+        for item in captured.projection.occurrences
+        if any(item.artifact_id in content for content in sections)
+    }
+    index: list[dict[str, Any]] = []
+
+    def rows(kind: str) -> Iterator[dict[str, Any]]:
+        for content in sections:
+            for artifact_id in content:
+                if kinds[artifact_id] != kind:
+                    continue
+                row = content[artifact_id].to_row()
+                index.append(
+                    {
+                        "artifact_id": artifact_id,
+                        "artifact_type": kind,
+                        "origin_step_number": row["origin_step_number"],
+                        "metadata": row["metadata"],
+                    }
+                )
+                yield row
+
+    for kind in sorted(set(kinds.values())):
         definition = ArtifactTypeDef.get(kind)
         path = scratch / f"content-{compute_content_digest(kind.encode())}.parquet"
-        write_parquet_rows(
-            str(path),
-            (
-                artifact.to_row()
-                for artifact in content.values()
-                if artifact.artifact_type == kind
-            ),
-            definition.polars_schema(),
-        )
+        write_parquet_rows(str(path), rows(kind), definition.polars_schema())
         sources[definition.table_path] = str(path)
-    if content:
+    if index:
         path = scratch / "index.parquet"
         write_parquet_rows(
             str(path),
-            (
-                {
-                    "artifact_id": artifact_id,
-                    "artifact_type": artifact.artifact_type,
-                    "origin_step_number": artifact.origin_step_number,
-                    "metadata": artifact.to_row()["metadata"],
-                }
-                for artifact_id, artifact in content.items()
-            ),
+            sorted(index, key=itemgetter("artifact_id")),
             ARTIFACT_INDEX_SCHEMA,
         )
         sources[TablePath.ARTIFACT_INDEX.value] = str(path)

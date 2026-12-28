@@ -131,6 +131,17 @@ Curators implement only `execute_curator(self, inputs: CuratorInput, step_number
   bounded-memory ingestion; requires static output roles and input-parent or
   root (`sources={}`) lineage. Do not mutate or retain a yielded draft.
 
+An output role keeps the order and the repeats of the returned IDs or drafts.
+
+A curator is reused when it read only its inputs: store methods called with the IDs of
+inputs or their `with_associated` artifacts, and input files opened for reading through
+`artifact_store.filesystem`. Any other read of the store makes it run every time. Set
+`cacheable = False` when it reads anything outside the store.
+
+Write files only under `artifact_store.files_root`, an empty directory for one run of the
+step, and return an artifact that names each file to keep. Never write to another path in
+the store. Curator parameters cannot contain credentials.
+
 ```python
 from enum import StrEnum, auto
 from typing import ClassVar

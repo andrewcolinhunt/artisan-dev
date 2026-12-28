@@ -85,6 +85,45 @@ def test_partial_response_obeys_one_absolute_deadline(
         _stop_peer(peer, stop, responder)
 
 
+class _StallsAfterSending:
+    """A socket whose process stops running just after it has sent a request."""
+
+    def __init__(self, connection: socket.socket, seconds: float) -> None:
+        self._connection = connection
+        self._seconds = seconds
+
+    def send(self, payload: bytes) -> int:
+        count = self._connection.send(payload)
+        time.sleep(self._seconds)
+        return count
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._connection, name)
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_an_answer_that_arrived_during_a_stall_is_read(
+    connection_pair: tuple[client._Connection, socket.socket], answers: bool
+) -> None:
+    connection, peer = connection_pair
+    connection.socket = _StallsAfterSending(connection.socket, 0.3)
+
+    def respond() -> None:
+        receive(peer)
+        if answers:
+            send(peer, {"state": "closed"})
+
+    responder = threading.Thread(target=respond)
+    responder.start()
+    expires_at = time.monotonic() + 0.2
+    if answers:
+        assert connection.request("check", expires_at=expires_at) == {"state": "closed"}
+    else:
+        with pytest.raises(client.CommandOwnershipError):
+            connection.request("check", expires_at=expires_at)
+    responder.join(timeout=2)
+
+
 def test_scope_close_uses_remaining_deadline_and_preserves_primary_error(
     connection_pair: tuple[client._Connection, socket.socket],
     monkeypatch: pytest.MonkeyPatch,
@@ -310,12 +349,20 @@ def test_late_cancel_uses_buffered_owner_evidence_after_peer_exit(
         owner.request_finish(deadline)
         assert receive(peer)["type"] == "shutdown"
         if scenario == "prior-unknown":
-            send(peer, {"state": "unknown", "external": False})
+            send(
+                peer,
+                {
+                    "state": "unknown",
+                    "external": False,
+                    "observed_at": time.monotonic(),
+                },
+            )
             assert owner.poll().state == "unknown"
         frame = encode(
             {
                 "state": "unknown" if scenario == "reported-unknown" else "closed",
                 "external": scenario == "external",
+                "observed_at": time.monotonic(),
             }
         )
         if scenario == "missing-report":
@@ -323,11 +370,41 @@ def test_late_cancel_uses_buffered_owner_evidence_after_peer_exit(
         elif scenario == "partial-report":
             frame = frame[:6]
         if scenario == "buffered-unknown":
-            frame = encode({"state": "unknown", "external": False}) + frame
+            unknown = {
+                "state": "unknown",
+                "external": False,
+                "observed_at": time.monotonic(),
+            }
+            frame = encode(unknown) + frame
         peer.sendall(frame)
         peer.close()
 
         owner.request_close(deadline)
+        assert owner.finish(deadline).state == expected
+    finally:
+        local.close()
+        peer.close()
+
+
+@pytest.mark.parametrize(
+    ("closed_in_time", "expected"), [(True, "closed"), (False, "unknown")]
+)
+def test_a_report_counts_from_when_the_owner_made_it(
+    tmp_path: Path, closed_in_time: bool, expected: str
+) -> None:
+    local, peer = socket.socketpair()
+    owner = client.CommandSupervisor(
+        Mock(spec=subprocess.Popen, returncode=0),
+        local,
+        str(tmp_path / "owner"),
+        "test-capability",
+    )
+    deadline = time.monotonic() + 0.1
+    try:
+        owner.request_finish(deadline)
+        time.sleep(0.2)
+        observed_at = deadline + (-0.05 if closed_in_time else 0.05)
+        send(peer, {"state": "closed", "external": False, "observed_at": observed_at})
         assert owner.finish(deadline).state == expected
     finally:
         local.close()
@@ -710,6 +787,86 @@ def test_missing_collection_on_generic_eof_is_unknown_at_existing_deadline() -> 
     finally:
         if command is not None:
             command.dispose()
+        owner.finish(time.monotonic() + 2)
+
+
+def test_late_collection_of_a_closed_command_succeeds() -> None:
+    owner = client.CommandSupervisor.start()
+    command = None
+    try:
+        command = _closed_uncollected_command(owner)
+        command.deadline = time.monotonic() - 1
+        assert command.communicate() == ("buffered\n", "")
+        command.dispose()
+        assert owner.finish(time.monotonic() + 2).state == "closed"
+    finally:
+        if command is not None:
+            command.dispose()
+        owner.finish(time.monotonic() + 2)
+
+
+def test_only_a_closing_or_lost_client_can_be_late_to_collect() -> None:
+    command = owner_runtime.Command("waiting-client", 0, state="closed", deadline=1.0)
+    assert command.settlement(5.0).acknowledgement_pending
+    command.collection_deadline = 6.0
+    assert command.settlement(5.0).acknowledgement_pending
+    assert command.settlement(6.0).uncertain
+
+
+def test_a_command_still_alive_after_its_deadline_is_reported() -> None:
+    owner = client.CommandSupervisor.start()
+    command = None
+    try:
+        command = client.ManagedCommand(
+            owner.attachment,
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            dict(os.environ),
+            None,
+            merged=False,
+            external=False,
+        )
+        command.wait_for_launch()
+        command.deadline = time.monotonic() - 1
+        started = time.monotonic()
+        with pytest.raises(client.CommandOwnershipError):
+            command.communicate()
+        assert time.monotonic() - started < 2
+        assert owner.finish(time.monotonic() + 5).state == "unknown"
+    finally:
+        if command is not None:
+            command.dispose()
+        owner.finish(time.monotonic() + 5)
+
+
+def test_endless_output_from_an_unowned_writer_is_bounded() -> None:
+    owner = client.CommandSupervisor.start()
+    command = None
+    retained_read, retained_write = os.pipe()
+    stop = threading.Event()
+
+    def write() -> None:
+        with contextlib.suppress(OSError):
+            while not stop.is_set():
+                os.write(retained_write, b"x" * 4096)
+
+    writer = threading.Thread(target=write)
+    try:
+        command = _closed_uncollected_command(owner)
+        command.readers.append(retained_read)
+        command.deadline = time.monotonic() + 0.3
+        writer.start()
+        started = time.monotonic()
+        with pytest.raises(client.CommandOwnershipError):
+            command.communicate()
+        assert time.monotonic() - started < 2
+    finally:
+        stop.set()
+        if command is not None:
+            command.dispose()
+        else:
+            os.close(retained_read)
+        writer.join(timeout=2)
+        os.close(retained_write)
         owner.finish(time.monotonic() + 2)
 
 

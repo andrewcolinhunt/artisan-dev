@@ -8,7 +8,6 @@ from artisan.errors import StoreIntegrityError
 from artisan.orchestration.engine.retained_step_results import read_scientific_outputs
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.retained_reader import AcceptedRole
 from artisan.storage.core.step_history import (
     read_step_attempt,
@@ -17,7 +16,6 @@ from artisan.storage.core.step_history import (
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_read import RetainedReadSnapshot
-from artisan.storage.io.step_result_plan import StepResultPlan
 from artisan.storage.io.terminal_plan import selected_terminal_plan
 
 
@@ -41,29 +39,25 @@ def read_current_step_outputs(
 
 
 def read_exact_step_outputs(
-    read: RetainedReadSnapshot, step_run_id: str
+    read: RetainedReadSnapshot, step_run_id: str, *, recorded: bool = False
 ) -> StepAttemptOutputs:
-    """Read the exact producer and its ordered membership under the caller's proof."""
+    """Read the exact producer and its ordered membership under the caller's proof.
+
+    ``recorded`` leaves the content of the artifacts in the store.
+    """
     state = read_step_attempt(read, step_run_id).state
-    return StepAttemptOutputs(state, _read_terminal_outputs(read, state))
+    return StepAttemptOutputs(
+        state, _read_terminal_outputs(read, state, recorded=recorded)
+    )
 
 
 def _read_terminal_outputs(
-    read: RetainedReadSnapshot, state: StepState
+    read: RetainedReadSnapshot, state: StepState, *, recorded: bool = False
 ) -> tuple[AcceptedRole, ...]:
     plan = selected_terminal_plan(read, state.step_run_id)
     _require_terminal(state)
-    if isinstance(plan, StepResultPlan):
-        return read_scientific_outputs(plan, read, state)
     if plan is not None:
-        result = CuratorReader(read.committer)._read_result(
-            state.step_run_id, plan.plan_digest, read
-        )
-        return (
-            result.outputs
-            if result.result.status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
-            else ()
-        )
+        return read_scientific_outputs(plan, read, state, recorded=recorded)
     if state.status in {StepStatus.FAILED, StepStatus.CANCELLED, StepStatus.SKIPPED}:
         return ()
     msg = "Successful step has no completed result membership"

@@ -10,8 +10,7 @@ from typing import Any
 import polars as pl
 import pytest
 from fixtures.candidate_outputs import external_case, prepare_scientific
-from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
-from fixtures.retained_curators import admit_curator
+from fixtures.pipeline_store import pipeline_store
 from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 
@@ -20,6 +19,10 @@ from artisan.execution.recording.delivery_diagnostics import (
     _path,
     publish_delivery_diagnostics,
 )
+from artisan.inspection.timings import run_timings_payload
+from artisan.operations.curator import Merge
+from artisan.operations.examples import DataGenerator, DataTransformer
+from artisan.orchestration import PipelineManager
 from artisan.schemas.enums import CachePolicy, FailurePolicy, TablePath
 from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.execution.command_record import CommandRecording
@@ -28,9 +31,7 @@ from artisan.schemas.execution.delivery_diagnostics import (
     InvocationDiagnostic,
 )
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.cache.retained_reuse import verify_cache_source
-from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_read import RetainedControlProof
@@ -40,6 +41,9 @@ from artisan.utils.hashing import canonical_json_bytes
 from artisan.utils.path import uri_join
 from artisan.visualization import retained_timing
 from artisan.visualization.retained_timing import read_retained_timings
+from artisan.visualization.timing import PipelineTimings
+
+_STATS = ("phase", "mean", "std", "min", "max", "observed_count", "total_count")
 
 
 @pytest.fixture
@@ -154,7 +158,92 @@ def test_absent_and_observed_empty_timings_keep_outer_identity_and_nullable_valu
     assert present.data["steps"][0]["executions"][0]["invocations"] == []
 
 
-def test_nested_timings_and_commands_keep_original_groups_and_no_phase_sums(
+def _inspected_stats(
+    committer: RetainedCommitter, timings: PipelineTimings
+) -> list[dict[str, Any]]:
+    """Read the same phases through the inspection view."""
+    payload = run_timings_payload(
+        committer.delta_root,
+        pipeline_run_id=timings.data["pipeline_run_id"],
+        view="execution_stats",
+        files_root=committer.files_root,
+    )
+    return [
+        {name: row[name] for name in ("step_number", *_STATS)}
+        for row in payload["items"]
+    ]
+
+
+def _stats(timings: PipelineTimings) -> list[dict[str, Any]]:
+    return [
+        {"step_number": step["step_number"], **row}
+        for step in timings.data["steps"]
+        if step["executions"]
+        for row in timings.execution_stats(step["step_number"])
+        .select(_STATS)
+        .sort("phase")
+        .to_dicts()
+    ]
+
+
+def test_a_stored_creator_and_curator_have_phases_stats_and_bars(
+    tmp_path: Path,
+) -> None:
+    with PipelineManager.create(
+        "timed",
+        str(tmp_path / "store"),
+        str(tmp_path / "staging"),
+        working_root=str(tmp_path / "work"),
+    ) as pipeline:
+        source = pipeline.run(DataGenerator, params={"count": 2, "seed": 1})
+        rescaled = pipeline.run(
+            DataTransformer,
+            inputs={"dataset": source.output("datasets")},
+            batch_strategy={"artifacts_per_unit": 1},
+        )
+        pipeline.run(
+            Merge, inputs=[source.output("datasets"), rescaled.output("dataset")]
+        )
+        store = pipeline_store(pipeline)
+
+    timings = PipelineTimings.from_delta(store.delta_root)
+    creator, curator = timings.execution_timings(1), timings.execution_timings(2)
+    assert creator.height == 2
+    assert curator.height == 1
+    phases = {"setup", "preprocess", "execute", "postprocess"}
+    assert phases <= set(creator.columns)
+    assert phases & set(curator.columns) == {"execute"}
+    assert _stats(timings) == _inspected_stats(store, timings)
+    assert {row["step_number"] for row in _stats(timings)} == {0, 1, 2}
+    assert timings.command_timings(2)["entry_type"].to_list() == ["empty_recording"]
+
+    axes = timings.plot_execution_stats().axes[0]
+    assert not axes.texts
+    ends = [0.0] * 3
+    for bars in axes.containers:
+        ends = [end + bar.get_width() for end, bar in zip(ends, bars, strict=True)]
+    assert all(end > 0 for end in ends)
+
+
+def test_plot_marks_a_step_whose_executions_miss_a_phase(
+    committer: RetainedCommitter, tmp_path: Path
+) -> None:
+    results, admission, receipts = prepare_scientific(
+        committer, retained_case(tmp_path, kind="alias"), count=2
+    )
+    for receipt in receipts:
+        committer.accept(receipt)
+    results.publish_step_result(admission.step_run_id)
+    _publish(committer, _diagnostic(receipts[0], groups=(_invocation("only"),)))
+    timings = read_retained_timings(committer)
+    (row,) = _stats(timings)
+    assert (row["observed_count"], row["total_count"]) == (1, 2)
+    assert [row] == _inspected_stats(committer, timings)
+    axes = timings.plot_execution_stats().axes[0]
+    assert [text.get_text() for text in axes.texts] == ["Timing unavailable"]
+
+
+def test_phases_sum_nested_invocations_that_keep_their_groups_and_commands(
     committer: RetainedCommitter, tmp_path: Path
 ) -> None:
     receipt = _accepted(committer, tmp_path)
@@ -165,13 +254,13 @@ def test_nested_timings_and_commands_keep_original_groups_and_no_phase_sums(
         ),
     )
     with committer._read_snapshot() as read:
-        plan = read.plan_for_delivery(receipt.delivery.delivery_id)
+        plan = read.verified_plan(receipt)
     committer.fs.rm(uri_join(committer.files_root, plan.carriers[0].relative_path))
     result = read_retained_timings(committer)
     frame = result.execution_timings(7)
     assert frame.height == 1
-    assert "execute" not in frame.columns
-    assert result.execution_stats(7).is_empty()
+    assert frame["execute"].to_list() == [0.4]
+    assert result.execution_stats(7)["mean"].to_list() == [0.4]
     invocations = result.data["steps"][0]["executions"][0]["invocations"]
     assert [item["invocation_id"] for item in invocations] == ["second", "first"]
     assert [item["timings"] for item in invocations] == [{"execute": 0.2}] * 2
@@ -199,8 +288,10 @@ def test_cache_selection_never_adds_historical_worker_duration(
     results.publish_step_result(
         admission.step_run_id, failures={1: StepUnitFailure(error="failed sibling")}
     )
-    _publish(committer, _diagnostic(receipts[0]))
-    assert read_retained_timings(committer).execution_timings(7).height == 1
+    _publish(committer, _diagnostic(receipts[0], groups=(_invocation("only"),)))
+    first = read_retained_timings(committer)
+    assert first.execution_timings(7)["execute"].to_list() == [0.2]
+    assert _stats(first) == _inspected_stats(committer, first)
     current, admitted, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=2 if whole else 1
     )
@@ -220,6 +311,7 @@ def test_cache_selection_never_adds_historical_worker_duration(
     timing = read_retained_timings(committer)
     assert timing.execution_timings(7).is_empty()
     assert timing.command_timings(7).is_empty()
+    assert _stats(timing) == _inspected_stats(committer, timing) == []
 
 
 def test_pending_retry_masks_timing_without_reading_older_diagnostics(
@@ -338,39 +430,3 @@ def test_accepted_source_keeps_postseal_infrastructure_timing(
     _publish(committer, observed)
     timing = read_retained_timings(committer)
     assert timing.execution_timings(7)["duration_seconds"].to_list() == [0.75]
-
-
-def test_curator_uses_original_execution_observations_and_reuse_has_no_worker_time(
-    committer: RetainedCommitter,
-) -> None:
-    operation = DynamicCurator()
-    coordinator, admission, reference = admit_curator(
-        committer, operation, {}, step_run_id="a" * 32, **STAMPS
-    )
-    staged, terminal, _ = stage_observed(coordinator, admission, operation)
-    terminal = terminal.model_copy(
-        update={
-            "metadata": {**terminal.metadata, "timings": {"execute": 1.25}},
-            "duration_seconds": 2.0,
-        }
-    )
-    coordinator.finish(reference, staged.execution_run_id, terminal)
-    timing = read_retained_timings(committer)
-    assert timing.data["steps"][0]["timings"] == {"execute": 1.25}
-    assert timing.data["steps"][0]["duration_seconds"] == 2.0
-    frame = timing.execution_timings(8)
-    assert frame["execution_run_id"].to_list() == [staged.execution_run_id]
-    assert frame["duration_seconds"][0] is not None
-    assert frame["duration_seconds"][0] >= 0
-    assert timing.command_timings(8)["entry_type"].to_list() == ["empty_recording"]
-    _, _, current = admit_curator(
-        committer, operation, {}, step_run_id="b" * 32, step_number=9, **STAMPS
-    )
-    hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert isinstance(hit, CuratorCacheHit)
-    coordinator.reuse(hit)
-    timing = read_retained_timings(committer)
-    assert timing.execution_timings(8).height == 1
-    assert timing.execution_timings(9).is_empty()
-    assert timing.data["steps"][1]["timings"] == {}
-    assert timing.data["steps"][1]["duration_seconds"] is None

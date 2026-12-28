@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
@@ -11,8 +10,8 @@ from typing import Any
 
 import polars as pl
 import pytest
+from fixtures.curator_steps import run_curator
 from fixtures.retained_acceptance import open_committer
-from fixtures.retained_curators import stage_curator
 from fixtures.retained_readers import Backend, admit_read_case
 from fixtures.retained_results import RetainedCase
 from fsspec.implementations.local import LocalFileSystem
@@ -22,18 +21,14 @@ from artisan.errors import ArtifactIntegrityError, StoreIntegrityError
 from artisan.execution.lineage.graph import OccurrenceGraph
 from artisan.operations.curator.ingest_csv import IngestCSV
 from artisan.operations.curator.merge import Merge
-from artisan.orchestration.engine.curator_inputs import prepare_curator_inputs
-from artisan.orchestration.engine.retained_curator import CuratorResults
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.artifact.file_ref import FileRefArtifact
+from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
-from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.curator_reader import CuratorReader
-from artisan.storage.core.curator_view import CuratorView, capture_curator_view
+from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
 from artisan.storage.core.table_schemas import get_physical_schema_for_path
-from artisan.storage.io.curator_external_reads import capture_curator_file
+from artisan.storage.io.carrier_reads import capture_managed_file
 from artisan.storage.io.input_registration import (
     read_registered_inputs,
     recover_input_registration,
@@ -47,6 +42,7 @@ from artisan.storage.io.input_registration_plan import (
     registration_directory,
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_store import initialize_framework_tables
 from artisan.utils.hashing import STREAM_CHUNK_BYTES, compute_content_digest
 from artisan.utils.path import uri_join
 
@@ -90,11 +86,11 @@ def _source(tmp_path: Path, name: str = "values.csv") -> Path:
     return path
 
 
-def _view(committer: RetainedCommitter) -> CuratorView:
-    return CuratorView(committer, capture_curator_view(committer))
+def _view(committer: RetainedCommitter) -> FixedStoreView:
+    return FixedStoreView(committer, capture_store_snapshot(committer))
 
 
-def _load(view: CuratorView, artifact_id: str) -> FileRefArtifact:
+def _load(view: FixedStoreView, artifact_id: str) -> FileRefArtifact:
     committer = view.committer
     store = ArtifactStore(
         committer.delta_root,
@@ -172,7 +168,7 @@ def test_raw_registration_preserves_order_and_owns_copies(
         artifact = _load(_view(committer), item.artifact_id)
         assert artifact.origin_step_number == 3
         assert artifact.path.startswith(committer.files_root + "/carriers/")
-        with capture_curator_file(_view(committer), artifact) as captured:
+        with capture_managed_file(_view(committer), artifact) as captured:
             assert captured.path.read_bytes() == b"x\n1\n"
     assert _register(committer, backend_fs, paths) == plan
     with pytest.raises(StoreIntegrityError, match="ordered acquisition"):
@@ -461,64 +457,25 @@ def test_registration_plan_rejects_missing_exact_membership(
 
 
 @pytest.mark.parametrize("ingest", [True, False])
-def test_registered_inputs_support_curator_admission_execution_and_reading(
+def test_registered_inputs_are_read_by_a_curator(
     backend_fs: Backend, tmp_path: Path, ingest: bool
 ) -> None:
     committer = _open(backend_fs)
     source = _source(tmp_path)
     registered = _register(committer, backend_fs, [str(source)] * 2)
     source.unlink()
-    operation = IngestCSV() if ingest else Merge()
-    record = StepStartRecord(
-        step_run_id="b" * 32,
-        step_number=4,
-        step_name=operation.name,
-        operation_class=f"{type(operation).__module__}.{type(operation).__qualname__}",
-        params_json="{}",
-        input_refs_json="{}",
-        compute_backend="local",
-        compute_options_json=json.dumps(
-            {"dynamic_output_roles": not operation.outputs}
-        ),
-        output_roles_json=json.dumps(list(operation.outputs)),
-        output_types_json=json.dumps(
-            {role: spec.artifact_type for role, spec in operation.outputs.items()}
-        ),
-    )
-    coordinator = CuratorResults(
-        RetainedStepTracker(committer, "raw-input-test"),
-        f"{committer.delta_root}/curator-staging",
-    )
-    coordinator.initialize()
-    admission = prepare_curator_inputs(
-        operation,
-        record,
+    step = run_curator(
+        committer,
+        IngestCSV if ingest else Merge,
         {"file": [item.artifact_id for item in registered.inputs]},
-        software_digest="c" * 64,
-        software_cacheable=False,
-        committer=committer,
     )
-    assert len(admission.inputs[0].members) == 2
-    assert all(not member.producers for member in admission.inputs[0].members)
-    assert registered.logical_commit_id in {
-        control.logical_commit_id for control in admission.view.controls
-    }
-    reference = coordinator.admit(admission)
-    staged, terminal = stage_curator(coordinator, admission, operation)
-    assert staged.success, staged.error
-    assert staged.execution_run_id is not None
-    coordinator.finish(reference, staged.execution_run_id, terminal)
-    plan = coordinator._plan(record.step_run_id)
-    assert plan is not None
-    result = CuratorReader(committer).read_result(record.step_run_id, plan.plan_digest)
-    outputs = result.output("csv" if ingest else "merged")
-    assert len(outputs) == 1
+    outputs = step.outputs["csv" if ingest else "merged"]
     assert [
         item.artifact.read_content(fs=committer.fs)
         if isinstance(item.artifact, FileRefArtifact)
         else item.artifact.content
         for item in outputs
-    ] == [b"x\n1\n"]
+    ] == [b"x\n1\n"] * 2
 
 
 def test_registration_preserves_preexisting_standalone_origin(
@@ -598,43 +555,32 @@ def test_failed_source_copy_does_not_publish_partial_registration(
     assert len(_register(committer, backend_fs, [str(one), str(two)]).inputs) == 2
 
 
-def test_registration_cannot_own_scientific_edges_in_current_or_frozen_views(
+def test_registration_cannot_own_other_rows_in_current_or_frozen_views(
     backend_fs: Backend, tmp_path: Path
 ) -> None:
     committer = _open(backend_fs)
     plan = _register(committer, backend_fs, [str(_source(tmp_path))])
-    CuratorResults(
-        RetainedStepTracker(committer, "raw-test"), f"{committer.delta_root}/staging"
-    ).initialize()
-    path = uri_join(committer.delta_root, TablePath.ARTIFACT_EDGES.value)
-    schema = get_physical_schema_for_path(TablePath.ARTIFACT_EDGES)
-    row = {
-        "execution_run_id": "f" * 32,
-        "source_artifact_id": plan.inputs[0].artifact_id,
-        "target_artifact_id": "e" * 32,
-        "source_artifact_type": "file_ref",
-        "target_artifact_type": "file_ref",
-        "source_role": "file",
-        "target_role": "derived",
-        "group_id": None,
-        "step_boundary": True,
-        "logical_commit_id": plan.logical_commit_id,
-    }
+    initialize_framework_tables(committer)
+    table = ArtifactTypeDef.get_table_path("metric")
+    committer.create_table(table)
+    path = uri_join(committer.delta_root, table)
+    schema = get_physical_schema_for_path(table)
+    row = {"artifact_id": "e" * 32, "logical_commit_id": plan.logical_commit_id}
     pl.DataFrame([row], schema=schema).write_delta(
         path, mode="append", storage_options=committer.storage_options
     )
     frozen = _view(committer)
     with pytest.raises(StoreIntegrityError, match="undeclared"):
-        frozen.artifact_edges(direct=True).collect()
+        frozen.scan(table).collect()
     with pytest.raises(StoreIntegrityError, match="unplanned"):
         recover_input_registration(committer, OWNER)
     pl.DataFrame(schema=schema).write_delta(
         path, mode="overwrite", storage_options=committer.storage_options
     )
     assert recover_input_registration(committer, OWNER) == plan
-    assert _view(committer).artifact_edges(direct=True).collect().is_empty()
+    assert _view(committer).scan(table).collect().is_empty()
     with pytest.raises(StoreIntegrityError, match="undeclared"):
-        frozen.artifact_edges(direct=True).collect()
+        frozen.scan(table).collect()
 
 
 def test_cancellation_interrupts_source_capture_between_bounded_reads(

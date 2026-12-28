@@ -203,6 +203,7 @@ def test_retained_commit_rejects_redelivery_and_preserves_independent_units(
             delivery=DeliveryIdentity.new(receipt.delivery.attempt),
             computation_complete=True,
             cleanup_complete=True,
+            read_beyond_inputs=False,
         ),
         case.projection,
         case.artifacts,
@@ -323,6 +324,7 @@ def test_retained_acceptance_preserves_order_and_exact_previous_equal_content_pr
             producer=AcceptedOccurrence(
                 delivery_id=receipt.delivery.delivery_id,
                 seal_digest=receipt.seal_digest,
+                accepted_by=receipt.delivery.attempt.assignment,
                 address=producer,
             ),
         )
@@ -343,7 +345,7 @@ def test_retained_acceptance_preserves_order_and_exact_previous_equal_content_pr
     assert projected == next_case.projection
     assert projected.input_attribution == attribution
     wrong = attribution[0].producer.model_copy(update={"seal_digest": "0" * 32})
-    with pytest.raises(StoreIntegrityError, match="another complete seal"):
+    with pytest.raises(StoreIntegrityError, match="did not accept its result"):
         verify_each_producer(committer)(wrong, projected.occurrences[0])
 
 
@@ -372,10 +374,11 @@ def test_selected_producer_uses_fresh_controls_with_stale_directory_listing(
         producer = AcceptedOccurrence(
             delivery_id=second.delivery.delivery_id,
             seal_digest=second.seal_digest,
+            accepted_by=second.delivery.attempt.assignment,
             address=occurrence.address,
         )
         monkeypatch.setattr(fs_type, "glob", stale_glob)
-        with pytest.raises(StoreIntegrityError, match="no unique completed"):
+        with pytest.raises(StoreIntegrityError, match="did not accept its result"):
             worker._verify_producer(producer, occurrence, _read=old_read)
         verify_each_producer(worker)(producer, occurrence)
 
@@ -409,6 +412,7 @@ def test_selected_producer_rejects_changed_controller_plan(
     producer = AcceptedOccurrence(
         delivery_id=receipt.delivery.delivery_id,
         seal_digest=receipt.seal_digest,
+        accepted_by=receipt.delivery.attempt.assignment,
         address=occurrence.address,
     )
     with pytest.raises((FileNotFoundError, StoreIntegrityError)):
@@ -572,6 +576,7 @@ def test_producer_changed_between_two_admissions_is_refused(
     producer = AcceptedOccurrence(
         delivery_id=receipt.delivery.delivery_id,
         seal_digest=receipt.seal_digest,
+        accepted_by=receipt.delivery.attempt.assignment,
         address=address,
     )
 
@@ -636,6 +641,7 @@ def test_producer_verifier_refuses_a_producer_it_was_not_given(
     producer = AcceptedOccurrence(
         delivery_id=receipt.delivery.delivery_id,
         seal_digest=receipt.seal_digest,
+        accepted_by=receipt.delivery.attempt.assignment,
         address=occurrence.address,
     )
     committer.producer_verifier([producer])(producer, occurrence)

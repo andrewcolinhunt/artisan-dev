@@ -18,10 +18,11 @@ from pathlib import Path
 import polars as pl
 from integration.conftest import create_native_pipeline
 
-from artisan.operations.curator import Merge
+from artisan.operations.curator import Filter, Merge
 from artisan.operations.examples import DataGenerator, MetricCalculator
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.storage.core.store_format import STORE_FORMAT_DIGEST, STORE_VERSION
+from artisan.storage.io.writer_lock import WRITER_LOCK_PATH
 
 ARCHIVE = Path(__file__).with_suffix(".tar.gz")
 FORMAT_FILE = "format.json"
@@ -64,7 +65,9 @@ def _write_run(name: str) -> None:
                 "metrics": metrics.output("metrics"),
             },
         )
-    assert {files.status, metrics.status, merged.status} == {StepStatus.SUCCEEDED}
+        kept = manager.run(Filter, inputs={"passthrough": files.output("datasets")})
+    steps = (files, metrics, merged, kept)
+    assert {step.status for step in steps} == {StepStatus.SUCCEEDED}
 
 
 def _stored_text(path: Path) -> str:
@@ -106,6 +109,8 @@ def main() -> None:
     try:
         for name in ("saved", "repeated"):
             _write_run(name)
+        # It names this process, which is not part of the store.
+        (BUILD_ROOT / "delta" / WRITER_LOCK_PATH).unlink()
         _require_neutral_content(BUILD_ROOT / "delta")
         (BUILD_ROOT / FORMAT_FILE).write_text(json.dumps(current))
         with tarfile.open(ARCHIVE, "w:gz") as archive:

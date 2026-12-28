@@ -35,12 +35,8 @@ def _attach_verified_location(
     files_root: str | None,
 ) -> None:
     assert artifact.artifact_id is not None
-    locations = sorted(
-        set(location_uris(artifact.artifact_id)),
-        key=lambda uri: (not _is_managed_location(uri, files_root), uri),
-    )
     attempted: list[str] = []
-    for uri in locations:
+    for uri in ordered_locations(location_uris(artifact.artifact_id), files_root):
         attempted.append(sanitized_uri(uri))
         try:
             validate_persistable_uri(uri)
@@ -60,6 +56,13 @@ def _attach_verified_location(
         f"has no readable verified location; attempted {attempted!r}"
     )
     raise ArtifactIntegrityError(msg)
+
+
+def ordered_locations(uris: Iterable[str], files_root: str | None) -> list[str]:
+    """Return each location once, in the order in which a reader tries them."""
+    return sorted(
+        set(uris), key=lambda uri: (not _is_managed_location(uri, files_root), uri)
+    )
 
 
 def _is_managed_location(uri: str, files_root: str | None) -> bool:

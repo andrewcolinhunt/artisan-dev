@@ -294,10 +294,8 @@ def test_metrics_preserve_direct_associations_and_collapsed_ancestry(
     )
     publication = _publish(tmp_path, case)
     store = publication.open_store()
-    expected = () if hidden else (_id(metric),)
-    assert store.capture_associated({_id(primary): ("metric",)}) == {
-        (_id(primary), "metric"): expected
-    }
+    direct = store.provenance.get_direct_descendants({_id(primary)}, "metric")
+    assert direct == ({} if hidden else {_id(primary): [_id(metric)]})
     assert store.provenance.get_descendant_ids(_id(primary)) == [_id(metric)]
     assert store.load_metrics_df([_id(metric)]).height == 1
     associated = store.get_associated({_id(primary)}, "metric")
@@ -432,7 +430,7 @@ def test_captured_readonly_descriptor_can_transfer_to_its_caller(
 def test_publication_store_membership_and_batch_traversal_parity(
     tmp_path: Path,
 ) -> None:
-    from artisan.storage.core.curator_membership import ACCEPTED_MEMBERSHIP_SCHEMA
+    from artisan.storage.core.accepted_membership import ACCEPTED_MEMBERSHIP_SCHEMA
 
     case = retained_case(tmp_path / "original", kind="file")
     committer = create_retained_store(

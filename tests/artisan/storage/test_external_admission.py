@@ -273,6 +273,7 @@ def test_admission_canonical_fields_round_trip(tmp_path: Path) -> None:
         "external_bindings": [],
         "access_digest": None,
         "access_artifact_ids": [],
+        "view": None,
     }
     encoded = canonical_json_bytes(fields)
     parsed = AdmissionRecord.model_validate_json(encoded)

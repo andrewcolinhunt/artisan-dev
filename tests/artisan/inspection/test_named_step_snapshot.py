@@ -6,8 +6,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from fixtures.inspection_curator import commit_curator_record
-from fixtures.retained_inspection import commit_inspection_attempt
+from fixtures.retained_inspection import (
+    commit_inspection_attempt,
+    commit_observed_execution,
+)
 
 from artisan.inspection import inspect_evidence
 from artisan.orchestration.run_status import resolve_step_number
@@ -83,7 +85,7 @@ def test_named_logs_read_only_the_highest_current_position(tmp_path: Path) -> No
     args = {"pipeline_run_id": "sample", "step_name": "score"}
     for number, day, label in ((5, 1, "higher position"), (2, 2, "later failure")):
         timestamp = datetime(2024, 1, day, tzinfo=UTC)
-        execution = commit_curator_record(
+        execution = commit_observed_execution(
             root, run_id="sample", number=number, name="score", timestamp=timestamp
         )
         log = (
@@ -129,7 +131,7 @@ def test_named_request_keeps_its_original_step(
         key = "items"
     else:
         timestamp = datetime(2024, 1, 1, tzinfo=UTC)
-        execution = commit_curator_record(
+        execution = commit_observed_execution(
             root, run_id="sample", number=1, name="original", timestamp=timestamp
         )
         log = (

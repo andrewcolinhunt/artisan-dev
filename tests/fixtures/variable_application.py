@@ -15,7 +15,7 @@ from artisan.execution.local_software import local_software
 from artisan.operations.base import OperationDefinition
 from artisan.operations.examples import DataGenerator
 from artisan.orchestration.runners import LocalRunner
-from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.specs.input_models import ExecuteInput
 from artisan.storage.core.artifact_store import ArtifactStore
 
@@ -36,12 +36,6 @@ class SchedulerRunner(LocalRunner):
             dispatch, runtime_env=SCHEDULER_ENV, public_runtime_env=PUBLIC_ENV
         )
         return super().launch(assignments, software=software, dispatch=dispatch)
-
-    def launch_curator(self, curator: Any, *, software: Any, dispatch: Any) -> Any:
-        dispatch = replace(
-            dispatch, runtime_env=SCHEDULER_ENV, public_runtime_env=PUBLIC_ENV
-        )
-        return super().launch_curator(curator, software=software, dispatch=dispatch)
 
 
 def message() -> str:

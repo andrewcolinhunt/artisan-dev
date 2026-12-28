@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from artisan.errors import StoreIntegrityError
-from artisan.orchestration.engine.retained_curator import CuratorResults
 from artisan.orchestration.engine.retained_step_results import RetainedStepResults
 from artisan.orchestration.engine.retained_step_tracker import (
     RetainedStepTracker,
@@ -18,17 +17,15 @@ from artisan.storage.io.input_registration import recover_input_registration
 from artisan.storage.io.input_registration_plan import read_input_registration
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.step_result_plan import (
-    StepResultPlan,
+    read_step_result_plan,
     validate_unit_admission,
 )
-from artisan.storage.io.terminal_plan import read_terminal_plan
 
 
 def recover_pipeline_results(
     committer: RetainedCommitter,
     *,
     pipeline_run_id: str,
-    staging_root: str,
     preserve_staging: bool = False,
 ) -> tuple[StepState, ...]:
     """Finish this run's durable selections under exclusive controller ownership.
@@ -60,7 +57,7 @@ def recover_pipeline_results(
             raise ValueError(message)
         _require_run_types(committer, states)
         for state in states:
-            _recover_attempt(committer, tracker, state, staging_root, preserve_staging)
+            _recover_attempt(committer, tracker, state, preserve_staging)
         return _run_attempts(committer, pipeline_run_id)
 
 
@@ -91,11 +88,10 @@ def _recover_attempt(
     committer: RetainedCommitter,
     tracker: RetainedStepTracker,
     state: StepState,
-    staging_root: str,
     preserve_staging: bool,
 ) -> None:
     step_run_id = state.step_run_id
-    terminal = read_terminal_plan(committer.delta_root, step_run_id, committer.fs)
+    selected = read_step_result_plan(committer.delta_root, step_run_id, committer.fs)
     registration = read_input_registration(
         committer.delta_root, step_run_id, committer.fs
     )
@@ -111,12 +107,8 @@ def _recover_attempt(
         _recover_winners(
             committer, tracker.read_admission(step_run_id), preserve_staging
         )
-    if isinstance(terminal, StepResultPlan):
+    if selected is not None:
         RetainedStepResults(tracker).recover(step_run_id)
-    elif terminal is not None:
-        CuratorResults(
-            tracker, staging_root, preserve_staging=preserve_staging
-        ).recover(step_run_id)
 
 
 def _recover_winners(

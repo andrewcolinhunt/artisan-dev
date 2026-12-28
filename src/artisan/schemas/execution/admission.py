@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.execution.assignment import AssignmentAttempt, ContentDigest
 from artisan.schemas.execution.retained_result import RetainedTableFile
+from artisan.schemas.execution.store_view import StoreView
 from artisan.schemas.provenance.projection import BoundaryProjection
 
 
@@ -45,7 +46,12 @@ class AdmissionReference(_AdmissionModel):
 
 
 class AdmissionRecord(_AdmissionModel):
-    """Required recipe and exact input evidence persisted before dispatch."""
+    """Required recipe and exact input evidence persisted before dispatch.
+
+    An admission holds a copy of all input content, or a ``view``. A view lets a
+    curator query the store as it was when it was admitted, so the content of its
+    inputs stays there. Creators cannot reach the store, so they always get copies.
+    """
 
     domain: Literal["artisan.assignment-admission"] = "artisan.assignment-admission"
     attempt: AssignmentAttempt
@@ -57,6 +63,12 @@ class AdmissionRecord(_AdmissionModel):
     external_bindings: tuple[ManagedArtifactBinding, ...] = ()
     access_digest: ContentDigest | None = None
     access_artifact_ids: tuple[ContentDigest, ...] = ()
+    view: StoreView | None = None
+
+    @property
+    def inputs_by_reference(self) -> bool:
+        """Whether the content of the inputs stays in the store."""
+        return self.view is not None
 
     @model_validator(mode="after")
     def _validate_evidence(self) -> Self:
@@ -76,6 +88,14 @@ class AdmissionRecord(_AdmissionModel):
             )
         ):
             msg = "Admission contains only boundary inputs and frozen context"
+            raise ValueError(msg)
+        if self.inputs_by_reference and (
+            self.recipe.definition.kind != "curator"
+            or self.tables
+            or self.carriers
+            or self.access_digest is not None
+        ):
+            msg = "Only a curator can view the store, and without copies of its inputs"
             raise ValueError(msg)
         filenames = [item.filename for item in self.tables]
         paths = [item.table_path for item in self.tables]

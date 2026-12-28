@@ -16,7 +16,7 @@ class BatchStrategy(BaseModel):
     name by the orchestrator during instance construction.
 
     Attributes:
-        artifacts_per_unit: Artifacts per ExecutionUnit (level 1 batching).
+        artifacts_per_unit: Artifacts per execution unit (level 1 batching).
         max_artifacts_per_unit: Upper bound on artifacts per unit when
             using adaptive batching. None disables the cap.
         units_per_worker: ExecutionUnits per worker (level 2 batching).

@@ -21,6 +21,10 @@ if TYPE_CHECKING:
 WORKER_OUTPUT_HEADING = "Last worker error output:"
 
 
+class ReportedFailure(Exception):
+    """A failure that an operation returned. Its text is reported without a traceback."""
+
+
 class AssignmentExecutionError(RuntimeError):
     """A confirmed operation failure, distinct from assignment infrastructure.
 

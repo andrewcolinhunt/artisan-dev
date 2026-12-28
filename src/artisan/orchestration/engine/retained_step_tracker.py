@@ -24,11 +24,11 @@ from artisan.schemas.orchestration.step_lifecycle import (
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.storage.core.curator_result import dynamic_output_roles
 from artisan.storage.core.step_history import (
     StepAttemptHistory,
     current_step_state,
     decode_step_state,
+    dynamic_output_roles,
     find_step_attempt,
     read_step_attempt,
     read_step_history,
@@ -45,7 +45,7 @@ from artisan.storage.io.step_admission import (
     publish_step_admission,
     read_step_admission,
 )
-from artisan.storage.io.terminal_plan import read_terminal_plan
+from artisan.storage.io.step_result_plan import read_step_result_plan
 
 
 class RetainedStepTracker:
@@ -260,7 +260,8 @@ class RetainedStepTracker:
                 steps = read.snapshot(TablePath.STEPS.value)
             current = history.state
             if current.status not in TERMINAL_STEP_STATUSES and (
-                read_terminal_plan(self._delta_root, step_run_id, self._fs) is not None
+                read_step_result_plan(self._delta_root, step_run_id, self._fs)
+                is not None
             ):
                 msg = (
                     "Recover the frozen terminal result before requesting cancellation"
@@ -536,10 +537,14 @@ class RetainedStepTracker:
         """Append one row, unless the table changed since it was read as ``steps``.
 
         A controller that decided on the row before another process abandoned its
-        step is refused here.
+        step is refused here. The caller holds the commit lock, so the row gets a
+        number that no other row or commit has.
         """
         frame = pl.DataFrame([row], schema=STEPS_SCHEMA).with_columns(
-            pl.lit(None).cast(pl.String).alias("logical_commit_id")
+            pl.lit(self.committer.last_sequence() + 1, pl.Int64).alias(
+                "store_sequence"
+            ),
+            pl.lit(None).cast(pl.String).alias("logical_commit_id"),
         )
         append_table_files(
             steps,
@@ -599,7 +604,9 @@ def read_step_admission_for(
 def _validate_identity(state: StepState, admission: StepAdmission) -> None:
     identity = admission.recipe.definition
     outputs = {item.role: item.artifact_type for item in admission.recipe.outputs}
-    has_output_contract = state.status not in {
+    runtime_defined = admission.recipe.runtime_defined_outputs
+    finished = state.status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
+    has_output_contract = not (runtime_defined and finished) and state.status not in {
         StepStatus.FAILED,
         StepStatus.CANCELLED,
         StepStatus.SKIPPED,
@@ -615,7 +622,7 @@ def _validate_identity(state: StepState, admission: StepAdmission) -> None:
                 or state.output_types != outputs
             )
         )
-        or dynamic_output_roles(state.compute_options_json)
+        or dynamic_output_roles(state.compute_options_json) != runtime_defined
         or any(
             reference.attempt.replay_of_execution_run_id
             != state.replay_of_execution_run_id

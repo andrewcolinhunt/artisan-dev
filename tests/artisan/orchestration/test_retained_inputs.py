@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+from fixtures.curator_steps import CuratorStep, run_curator
 from fixtures.replay_operations import Increment, TwoIncrements
 from fixtures.retained_acceptance import open_committer
-from fixtures.retained_curators import admit_curator, stage_curator
 from fixtures.retained_readers import admit_read_case
 from fixtures.retained_results import RetainedCase, _derive, retained_case
 
@@ -49,17 +47,12 @@ from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.provenance.occurrence import ReferenceContext, RequiredReference
 from artisan.schemas.provenance.projection import (
-    AcceptedCuratorOccurrence,
     BoundaryInputAttribution,
 )
-from artisan.storage.core.curator_reader import AcceptedCuratorResult, CuratorReader
 from artisan.storage.core.retained_reader import (
     AcceptedArtifact,
-    AssociationQuery,
     RetainedReader,
 )
-from artisan.storage.io.curator_plan import read_curator_plan
-from artisan.storage.io.retained_read import RetainedReadSnapshot
 
 
 @pytest.fixture
@@ -763,23 +756,9 @@ def test_lineage_pairing_rejects_distinct_equal_content_ancestors_at_same_depth(
 
 
 def _merge(
-    reader: RetainedReader,
-    members: tuple[AcceptedArtifact, ...],
-    step_run_id: str,
-) -> AcceptedCuratorResult:
-    operation = Merge()
-    coordinator, admission, reference = admit_curator(
-        reader.committer, operation, {"data": members}, step_run_id=step_run_id
-    )
-    staged, terminal = stage_curator(coordinator, admission, operation)
-    assert staged.success, staged.error
-    assert staged.execution_run_id is not None
-    coordinator.finish(reference, staged.execution_run_id, terminal)
-    plan = read_curator_plan(
-        reader.committer.delta_root, step_run_id, reader.committer.fs
-    )
-    assert plan is not None
-    return CuratorReader(reader.committer).read_result(step_run_id, plan.plan_digest)
+    reader: RetainedReader, members: tuple[AcceptedArtifact, ...], *, number: int = 8
+) -> CuratorStep:
+    return run_curator(reader.committer, Merge, {"data": members}, step_number=number)
 
 
 def _measure(
@@ -805,102 +784,6 @@ def _measure(
     return reader.read(receipt).output("metric")[0]
 
 
-def test_curator_associations_union_frozen_seed_and_exact_later_edges(
-    reader: RetainedReader,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _, receipt = _seed(reader)
-    original = reader.read(receipt).output("structures")[0]
-    first = _merge(reader, (original,), "b" * 32).output("merged")[0]
-    other = _merge(reader, (original,), "c" * 32).output("merged")[0]
-    assert first.artifact.artifact_id == other.artifact.artifact_id
-    assert first.reference != other.reference
-    recipe = _recipe("data", associated=("metric",))
-    frozen = prepare_step_inputs(
-        recipe, {"data": [first]}, step_run_id="d" * 32, reader=reader
-    )[0]
-    snapshot = frozen.boundary.model_dump_json()
-    queries = tuple(
-        AssociationQuery(item.reference, "metric") for item in (first, other, first)
-    )
-    before = reader.associated_many(queries)
-    assert tuple(len(items) for items in before) == (1, 1, 1)
-    later = _measure(reader, first, "e" * 32)
-    original_snapshot = reader.committer._read_snapshot
-    reads = 0
-
-    @contextmanager
-    def count_snapshots() -> Iterator[RetainedReadSnapshot]:
-        nonlocal reads
-        reads += 1
-        with original_snapshot() as read:
-            yield read
-
-    with monkeypatch.context() as patch:
-        patch.setattr(reader.committer, "_read_snapshot", count_snapshots)
-        after = reader.associated_many(queries)
-
-    assert reads == 1
-    before_references = tuple(
-        tuple(item.reference for item in items) for items in before
-    )
-    after_references = tuple(tuple(item.reference for item in items) for items in after)
-    assert after_references == (
-        (*before_references[0], later.reference),
-        before_references[1],
-        (*before_references[2], later.reference),
-    )
-    fresh = prepare_step_inputs(
-        recipe.model_copy(update={"policy": InvocationPolicy(artifacts_per_unit=3)}),
-        {"data": [first, other, first]},
-        step_run_id="f" * 32,
-        reader=reader,
-    )[0]
-    positions = fresh.boundary.input_roles()["data"]
-    context = fresh.boundary.frozen_context
-    assert len(set(positions)) == 3
-    assert len(context.associated(positions[0], "metric")) == 2
-    assert len(context.associated(positions[1], "metric")) == 1
-    assert context.associated(positions[0], "metric") == context.associated(
-        positions[2], "metric"
-    )
-    assert frozen.boundary.model_dump_json() == snapshot
-    assert len(frozen.boundary.frozen_context.associations[0].members) == 1
-    assert isinstance(first.reference, AcceptedCuratorOccurrence)
-    assert (
-        len(CuratorReader(reader.committer).associated(first.reference, "metric")) == 1
-    )
-
-
-def test_curator_selection_sources_are_ancestry_without_aliasing(
-    reader: RetainedReader,
-) -> None:
-    _, receipt = _seed(reader)
-    originals = reader.read(receipt).output("structures")
-    merged = _merge(reader, originals, "b" * 32).output("merged")[0]
-    recipe = _recipe(
-        "source", "merged", policy=InvocationPolicy(group_by=GroupByStrategy.LINEAGE)
-    )
-    with pytest.raises(RuntimeError, match="multiple targets"):
-        prepare_step_inputs(
-            recipe,
-            {"source": originals, "merged": [merged]},
-            step_run_id="c" * 32,
-            reader=reader,
-        )
-    for original in originals:
-        unit = prepare_step_inputs(
-            recipe,
-            {"source": [original], "merged": [merged]},
-            step_run_id="c" * 32,
-            reader=reader,
-        )[0]
-        assert unit.boundary.input_attribution[0].producer == original.reference
-        assert unit.boundary.input_attribution[1].producer == merged.reference
-        assert not unit.boundary.parents
-        assert not unit.boundary.associations
-
-
 def test_curator_required_context_uses_direct_parents_not_selection_sources(
     reader: RetainedReader, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -911,7 +794,7 @@ def test_curator_required_context_uses_direct_parents_not_selection_sources(
     )
     _, receipt = _seed(reader)
     original = reader.read(receipt).output("metrics")[0]
-    merged = _merge(reader, (original,), "b" * 32).output("merged")[0]
+    merged = _merge(reader, (original,)).outputs["merged"][0]
     unit = prepare_step_inputs(
         _recipe("metric", policy=InvocationPolicy(artifacts_per_unit=2)),
         {"metric": [merged, merged]},
@@ -929,13 +812,9 @@ def test_curator_required_context_uses_direct_parents_not_selection_sources(
         for address in captures[0].members
     )
     assert len(unit.artifacts) == 3
-    assert all(
-        isinstance(item.producer, AcceptedCuratorOccurrence)
-        for item in unit.boundary.input_attribution
-    )
-    assert original.reference not in {
-        item.producer for item in unit.boundary.input_attribution
-    }
+    producers = {item.producer for item in unit.boundary.input_attribution}
+    assert merged.reference in producers
+    assert original.reference not in producers
     assert not unit.boundary.parents
     assert not unit.boundary.associations
 
@@ -958,10 +837,10 @@ def test_curator_config_reference_restores_sibling_without_parent_edge(
     )
     _, receipt = admit_read_case(reader.committer, case, step_run_id="a" * 32)
     reader.committer.accept(receipt)
-    merged = _merge(reader, reader.read(receipt).output("config"), "b" * 32)
+    merged = _merge(reader, reader.read(receipt).output("config"))
     unit = prepare_step_inputs(
         _recipe("config", associated=("metric",)),
-        {"config": merged.output("merged")},
+        {"config": merged.outputs["merged"]},
         step_run_id="c" * 32,
         reader=reader,
     )[0]
@@ -988,11 +867,11 @@ def test_creator_replay_preserves_curator_input_authority(
     )
     _, receipt = admit_read_case(reader.committer, case, step_run_id="a" * 32)
     reader.committer.accept(receipt)
-    merged = _merge(reader, reader.read(receipt).output("metric"), "b" * 32)
+    merged = _merge(reader, reader.read(receipt).output("metric"))
     plan = compile_definition(TwoIncrements)
     unit = prepare_step_inputs(
         plan.recipe,
-        {"source": merged.output("merged")},
+        {"source": merged.outputs["merged"]},
         step_run_id="c" * 32,
         reader=reader,
     )[0]
@@ -1030,7 +909,7 @@ def test_creator_replay_preserves_curator_input_authority(
     )
     assert (
         replay.boundary.input_attribution[0].producer
-        == merged.output("merged")[0].reference
+        == merged.outputs["merged"][0].reference
     )
     assert (
         replay.boundary.input_attribution[0].boundary
@@ -1072,26 +951,13 @@ def test_lineage_grouping_follows_curator_authored_edges(
     _, receipt = admit_read_case(reader.committer, case, step_run_id="a" * 32)
     reader.committer.accept(receipt)
     original_parent, original_child = reader.read(receipt).output("data")
-    operation = DeclareLineage(
-        params=DeclareLineage.Params(pairing=GroupByStrategy.ZIP)
-    )
-    coordinator, admission, reference = admit_curator(
+    declared = run_curator(
         reader.committer,
-        operation,
+        DeclareLineage,
         {"parents": (original_parent,), "children": (original_child,)},
-        step_run_id="b" * 32,
+        params={"pairing": GroupByStrategy.ZIP},
     )
-    staged, terminal = stage_curator(coordinator, admission, operation)
-    assert staged.success, staged.error
-    assert staged.execution_run_id is not None
-    coordinator.finish(reference, staged.execution_run_id, terminal)
-    plan = read_curator_plan(reader.committer.delta_root, "b" * 32, reader.committer.fs)
-    assert plan is not None
-    declared = CuratorReader(reader.committer).read_result(
-        plan.step_run_id, plan.plan_digest
-    )
-    assert len(declared.projection.lineage) == 1
-    selected = declared.output("children")[0]
+    selected = declared.outputs["children"][0]
     units = prepare_step_inputs(
         _recipe(
             "parent", "child", policy=InvocationPolicy(group_by=GroupByStrategy.LINEAGE)
@@ -1111,18 +977,18 @@ def test_unrelated_missing_carriers_do_not_block_exact_association_queries(
     reader: RetainedReader, tmp_path: Path
 ) -> None:
     _, seed = _seed(reader)
-    primary = reader.read(seed).output("structures")[0]
+    result = reader.read(seed)
+    primary, metric = result.output("structures")[0], result.output("metrics")[0]
     case = retained_case(tmp_path / "external")
     _, receipt = admit_read_case(reader.committer, case, step_run_id="b" * 32)
     reader.committer.accept(receipt)
     original = reader.read(receipt).support[0]
-    merged = _merge(reader, (original,), "c" * 32).output("merged")[0]
+    merged = _merge(reader, (original,)).outputs["merged"][0]
     _measure(reader, merged, "d" * 32)
     assert isinstance(original.artifact, FileRefArtifact)
     reader.committer.fs.rm(original.artifact.path)
     found = reader.associated(primary.reference, "metric")
-    assert len(found) == 1
-    assert found[0].artifact.values == {"score": 1}
+    assert [item.reference for item in found] == [metric.reference]
     for selected, error in (
         (original, FileNotFoundError),
         (merged, ArtifactIntegrityError),

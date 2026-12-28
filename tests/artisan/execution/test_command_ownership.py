@@ -9,10 +9,8 @@ from enum import StrEnum, auto
 from pathlib import Path
 from typing import Any, ClassVar
 
-import polars as pl
 import pytest
 from fixtures.commands import IdentityCommandEnvironment
-from fsspec.implementations.local import LocalFileSystem
 
 from artisan.composites.base.compiler import compile_definition
 from artisan.execution import invocation
@@ -20,21 +18,17 @@ from artisan.execution.composition import PlanExecution, execute_compiled_plan
 from artisan.execution.compute.base import ExecuteRouter
 from artisan.execution.compute.local import LocalExecuteRouter
 from artisan.execution.executor import Executor
-from artisan.execution.executors import curator
-from artisan.execution.models.execution_unit import ExecutionUnit
 from artisan.execution.recording import delivery_diagnostics
 from artisan.execution.recording.delivery_diagnostics import DeliveryRecorder
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.artifact.metric import MetricArtifact
-from artisan.schemas.execution.curator_result import ArtifactResult, PassthroughResult
-from artisan.schemas.execution.worker_config import WorkerConfig
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.specs.input_models import (
     ExecuteInput,
     PostprocessInput,
     PreprocessInput,
 )
 from artisan.schemas.specs.output_spec import OutputSpec
-from artisan.storage.io.retained_store import create_retained_store
 from artisan.utils import command_supervisor
 from artisan.utils.external_tools import run_command
 
@@ -62,38 +56,6 @@ class _OwnedCreator(OperationDefinition):
             "metrics", MetricArtifact.draft({"value": 1}, "metric", 1), sources={}
         )
         return result
-
-
-class _OwnedCurator(OperationDefinition):
-    name = "owned_phase_curator"
-
-    class OutputRole(StrEnum):
-        metrics = auto()
-
-    outputs: ClassVar[dict[str, OutputSpec]] = {
-        "metrics": OutputSpec(artifact_type="metric", derives_from={"inputs": []})
-    }
-
-    def execute_curator(self, **kwargs: Any) -> ArtifactResult:
-        result = ArtifactResult()
-        result.add_artifact(
-            "metrics", MetricArtifact.draft({"value": 1}, "metric", 1), sources={}
-        )
-        return result
-
-
-@pytest.fixture
-def runtime(tmp_path: Path) -> WorkerConfig:
-    delta = tmp_path / "owner-store"
-    files = tmp_path / "files"
-    create_retained_store(str(delta), str(files), fs=LocalFileSystem())
-    return WorkerConfig(
-        delta_root=str(delta),
-        files_root=str(files),
-        staging_root=str(tmp_path / "staging"),
-        working_root=str(tmp_path / "work"),
-        failure_logs_root=str(tmp_path / "failures"),
-    )
 
 
 def _lose_owner(executor: Executor | None = None) -> None:
@@ -207,125 +169,6 @@ def test_creator_preserves_primary_error_without_reading_unclosed_logs(
     assert diagnostics.invocations[0].cleanup == "unknown"
     assert executor._root is not None
     assert executor._root.is_dir()
-
-
-@pytest.mark.parametrize(
-    "result_kind", ["bootstrap", "artifact", "passthrough", "exception"]
-)
-def test_curator_owner_loss_forbids_success_handlers(
-    runtime: WorkerConfig, monkeypatch: pytest.MonkeyPatch, result_kind: str
-) -> None:
-    original = _OwnedCurator.execute_curator
-
-    def execute(
-        self: _OwnedCurator, **kwargs: Any
-    ) -> ArtifactResult | PassthroughResult:
-        assert result_kind != "bootstrap"
-        _lose_owner()
-        if result_kind == "exception":
-            message = "primary curator failure"
-            raise ValueError(message)
-        if result_kind == "passthrough":
-            return PassthroughResult(passthrough={"metrics": ["a" * 32]})
-        return original(self, **kwargs)
-
-    monkeypatch.setattr(_OwnedCurator, "execute_curator", execute)
-    if result_kind == "bootstrap":
-        monkeypatch.setattr(
-            curator, "bootstrap_applications", lambda *a, **k: _lose_owner()
-        )
-    monkeypatch.setattr(curator, "_handle_artifact_result", _forbid_publication)
-    monkeypatch.setattr(curator, "_handle_passthrough_result", _forbid_publication)
-    with pytest.raises(command_supervisor.CommandOwnershipError):
-        curator.run_curator_flow(
-            ExecutionUnit(operation=_OwnedCurator(), inputs={}, step_number=1), runtime
-        )
-    records = list(Path(runtime.staging_root).rglob("executions.parquet"))
-    if result_kind == "bootstrap":
-        assert not records
-    else:
-        assert len(records) == 1
-        row = pl.read_parquet(records[0]).row(0, named=True)
-        assert row["success"] is False
-        assert "cleanup could not be confirmed" in row["error"]
-        if result_kind == "exception":
-            assert "primary curator failure" in row["error"]
-
-
-def _curator_result_hook(monkeypatch: pytest.MonkeyPatch, result_kind: str) -> str:
-    if result_kind == "passthrough":
-        monkeypatch.setattr(
-            _OwnedCurator,
-            "execute_curator",
-            lambda *a, **k: PassthroughResult(passthrough={"metrics": ["a" * 32]}),
-        )
-    return (
-        "finalize_artifacts"
-        if result_kind == "artifact"
-        else "validate_passthrough_result"
-    )
-
-
-@pytest.mark.parametrize("result_kind", ["artifact", "passthrough"])
-def test_curator_finishes_owned_supervisor_before_result_processing(
-    runtime: WorkerConfig, monkeypatch: pytest.MonkeyPatch, result_kind: str
-) -> None:
-    hook_name = _curator_result_hook(monkeypatch, result_kind)
-    original = getattr(curator, hook_name)
-
-    def check_owner_before_result_processing(*args: Any, **kwargs: Any) -> Any:
-        scope = command_supervisor._current
-        assert scope is not None
-        assert scope.closed
-        assert not scope.uncertain
-        assert scope.owner is not None
-        assert scope.owner.process.poll() == 0
-        assert scope.owner.poll().state == "closed"
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(curator, hook_name, check_owner_before_result_processing)
-    result = curator.run_curator_flow(
-        ExecutionUnit(operation=_OwnedCurator(), inputs={}, step_number=1), runtime
-    )
-    assert result.success
-    records = list(Path(runtime.staging_root).rglob("executions.parquet"))
-    assert len(records) == 1
-    assert pl.read_parquet(records[0])["success"].to_list() == [True]
-
-
-@pytest.mark.parametrize("result_kind", ["artifact", "passthrough"])
-def test_curator_closed_scope_does_not_prove_shared_owner_closure(
-    runtime: WorkerConfig, monkeypatch: pytest.MonkeyPatch, result_kind: str
-) -> None:
-    hook_name = _curator_result_hook(monkeypatch, result_kind)
-    original = getattr(curator, hook_name)
-
-    def lose_owner_during_result_processing(*args: Any, **kwargs: Any) -> Any:
-        result = original(*args, **kwargs)
-        scope = command_supervisor._current
-        assert scope is not None
-        assert scope.closed
-        assert not scope.uncertain
-        assert scope.owner is None
-        assert outer.owner is not None
-        assert outer.owner.process.poll() is None
-        outer.owner.process.kill()
-        outer.owner.process.wait(timeout=5)
-        return result
-
-    monkeypatch.setattr(curator, hook_name, lose_owner_during_result_processing)
-    with (
-        pytest.raises(command_supervisor.CommandOwnershipError),
-        command_supervisor.managed_invocation() as outer,
-    ):
-        result = curator.run_curator_flow(
-            ExecutionUnit(operation=_OwnedCurator(), inputs={}, step_number=1), runtime
-        )
-        assert result.success
-    assert outer.uncertain
-    records = list(Path(runtime.staging_root).rglob("executions.parquet"))
-    assert len(records) == 1
-    assert pl.read_parquet(records[0])["success"].to_list() == [True]
 
 
 @pytest.mark.parametrize("joined_threads", [False, True])

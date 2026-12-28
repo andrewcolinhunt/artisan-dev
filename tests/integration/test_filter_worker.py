@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
-from artisan.execution.assignment_transport import CuratorDispatch
-from artisan.execution.curator_worker import AdmittedCurator
 from artisan.operations.curator import Filter
 from artisan.operations.examples import DataGeneratorWithMetrics
 from artisan.orchestration.run_status import run_status
-from artisan.orchestration.runners.assignment import AssignmentSoftware
-from artisan.orchestration.runners.curator import CuratorHandle
+from artisan.orchestration.runners.assignment import AssignmentHandle
 from artisan.orchestration.runners.local import LocalRunner
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
@@ -33,21 +32,15 @@ def test_filter_closes_local_worker_owner(
     passed_count: int,
     output_count: int,
 ) -> None:
-    handles: list[CuratorHandle] = []
-    launch = LocalRunner.launch_curator
+    handles: list[AssignmentHandle] = []
+    launch = LocalRunner.launch
 
-    def tracked_launch(
-        runner: LocalRunner,
-        curator: AdmittedCurator,
-        *,
-        software: AssignmentSoftware,
-        dispatch: CuratorDispatch,
-    ) -> CuratorHandle:
-        handle = launch(runner, curator, software=software, dispatch=dispatch)
-        handles.append(handle)
-        return handle
+    def tracked_launch(*args: Any, **options: Any) -> tuple[AssignmentHandle, ...]:
+        launched = launch(*args, **options)
+        handles.extend(launched)
+        return launched
 
-    monkeypatch.setattr(LocalRunner, "launch_curator", tracked_launch)
+    monkeypatch.setattr(LocalRunner, "launch", tracked_launch)
     with create_native_pipeline(name="filter_worker", **pipeline_env) as pipeline:
         source = pipeline.run(DataGeneratorWithMetrics, params={"seed": 42, "count": 3})
         result = pipeline.run(

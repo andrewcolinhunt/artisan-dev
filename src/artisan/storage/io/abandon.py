@@ -17,7 +17,6 @@ from fsspec.utils import get_protocol
 from pydantic import BaseModel, ConfigDict, Field
 
 from artisan.errors import StoreIntegrityError
-from artisan.orchestration.engine.retained_curator import CuratorResults
 from artisan.orchestration.engine.retained_step_results import RetainedStepResults
 from artisan.orchestration.engine.retained_step_tracker import (
     RetainedStepTracker,
@@ -25,7 +24,6 @@ from artisan.orchestration.engine.retained_step_tracker import (
 )
 from artisan.schemas.artifact.external import validate_persistable_uri
 from artisan.schemas.enums import FailurePolicy
-from artisan.schemas.execution.curator_admission import CuratorAdmissionReference
 from artisan.schemas.execution.step_admission import ADMISSION_DIGEST
 from artisan.schemas.orchestration.ownership_resolution import OwnershipResolution
 from artisan.schemas.orchestration.step_lifecycle import (
@@ -37,7 +35,6 @@ from artisan.schemas.orchestration.step_lifecycle import (
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.core.step_history import StepAttemptHistory, find_step_attempt
-from artisan.storage.io.curator_admission import read_curator_admission
 from artisan.storage.io.ownership_resolution import (
     is_valid_ownership_resolution,
     publish_ownership_resolution,
@@ -45,8 +42,10 @@ from artisan.storage.io.ownership_resolution import (
 )
 from artisan.storage.io.retained_repair import inspect_retained_store
 from artisan.storage.io.retained_store import bind_configured_store
-from artisan.storage.io.step_result_plan import StepUnitFailure
-from artisan.storage.io.terminal_plan import read_terminal_plan
+from artisan.storage.io.step_result_plan import (
+    StepUnitFailure,
+    read_step_result_plan,
+)
 from artisan.utils.hashing import canonical_json_bytes
 from artisan.utils.path import uri_join
 
@@ -205,7 +204,7 @@ def abandon_unfinished_step(
 
         if (
             state.status not in TERMINAL_STEP_STATUSES
-            and read_terminal_plan(committer.delta_root, step_run_id, committer.fs)
+            and read_step_result_plan(committer.delta_root, step_run_id, committer.fs)
             is not None
         ):
             msg = (
@@ -303,7 +302,7 @@ def abandon_unfinished_step(
                 extra_metadata=extra_metadata,
             )
         elif state.status == StepStatus.RUNNING and ADMISSION_DIGEST in state.metadata:
-            final_state, fenced_units, preserved_units = _abandon_running_creator(
+            final_state, fenced_units, preserved_units = _abandon_running_step(
                 committer,
                 tracker,
                 history,
@@ -312,11 +311,10 @@ def abandon_unfinished_step(
                 extra_metadata=extra_metadata,
             )
         elif state.status == StepStatus.RUNNING:
-            final_state = _abandon_running_curator_or_unadmitted(
+            final_state = _abandon_running_without_admission(
                 committer,
                 tracker,
                 state,
-                staging_root=staging_root,
                 abandon_error=abandon_error,
                 extra_metadata=extra_metadata,
             )
@@ -396,7 +394,7 @@ def _abandon_pending(
     return final_state, fenced
 
 
-def _abandon_running_creator(
+def _abandon_running_step(
     committer: Any,
     tracker: RetainedStepTracker,
     history: StepAttemptHistory,
@@ -448,12 +446,11 @@ def _abandon_running_creator(
     return tracker.current_state(step_run_id), fenced_units, preserved_units
 
 
-def _abandon_running_curator_or_unadmitted(
+def _abandon_running_without_admission(
     committer: Any,
     tracker: RetainedStepTracker,
     state: StepState,
     *,
-    staging_root: str,
     abandon_error: str,
     extra_metadata: dict[str, Any],
 ) -> StepState:
@@ -464,17 +461,6 @@ def _abandon_running_curator_or_unadmitted(
             StepStatus.RUNNING,
             CancellationAcknowledgement(CancellationStatus.UNKNOWN, abandon_error),
         )
-    if state.step_spec_id is not None:
-        reference = CuratorAdmissionReference(
-            step_run_id=step_run_id, admission_digest=state.step_spec_id
-        )
-        read_curator_admission(
-            reference, delta_root=committer.delta_root, fs=committer.fs
-        )
-        CuratorResults(tracker, staging_root).finish_without_execution(
-            reference, error=abandon_error, extra_metadata=extra_metadata
-        )
-        return tracker.current_state(step_run_id)
     result = StepResult(
         step_run_id=step_run_id,
         step_number=state.step_number,

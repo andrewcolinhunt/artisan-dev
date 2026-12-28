@@ -50,7 +50,7 @@ class RunStepStatus(BaseModel):
         started_at: ISO timestamp when this attempt entered ``running`` (or ``pending``).
         elapsed_seconds: Durable duration for terminal steps or live elapsed
             seconds for nonterminal steps on a live store.
-        total_units: Admitted unit count (or ``1`` for a running curator).
+        total_units: Admitted unit count.
         accepted_units: Newly executed winning units committed or selected.
         reused_units: Units satisfied via cache reuse.
         failed_units: Failed or fenced units without an accepted result.
@@ -60,9 +60,8 @@ class RunStepStatus(BaseModel):
         active_progress: Bounded diagnostic heartbeats for active units (max 5).
         active_progress_omitted: Count of active-unit heartbeats omitted by cap.
         cache_reuse: Units reused, and units run for each reason. Null while a
-            step runs, for curator steps, for a whole-step reuse (disposition
-            ``cache_hit`` says everything was reused) and when no lookup was
-            reached.
+            step runs, for a whole-step reuse (disposition ``cache_hit`` says
+            everything was reused) and when no lookup was reached.
     """
 
     step_number: int

@@ -63,10 +63,10 @@ and reader that uses it must load the definition; see
 (glossary-backend)=
 ## Step runner
 
-An execution component that places scientific or curator workers and owns their
+An execution component that places workers and owns their
 transport and process resources. Artisan includes `LocalRunner` (creators,
 composites, and curators) and the optional `artisan.modal.ModalRunner`
-(`AssignmentRunner` only: creators and composites, not curators; invokes
+(creators and composites, not curators; invokes
 pre-deployed Modal `Cls` workers via `Cls.with_options()` over ephemeral Modal
 v2 transfer volumes). The separate `artisan-submitit` package supplies
 `SlurmRunner` and `SlurmIntraRunner`.
@@ -239,16 +239,6 @@ hint). Set as the `batch_strategy` attribute on an
 
 ---
 
-(glossary-execution-context)=
-## ExecutionContext
-
-A frozen dataclass used in store-bound curator execution and replay capture,
-carrying execution identities, worker and step details, a store reference, and
-staging location. Store-blind creator and composite workers use
-`AssignmentDispatch` and `WorkerExecutionContext` instead.
-
----
-
 (glossary-execution-record)=
 ## Execution record
 
@@ -345,7 +335,7 @@ See [Explicit lineage](../concepts/provenance-system.md#explicit-lineage).
 ## Logical commit
 
 An immutable plan that coordinates a batch of effects across Delta tables.
-A creator unit can have its own completed commit while sibling units are still
+A unit can have its own completed commit while sibling units are still
 running. A separate terminal plan records the step outcome and its selected
 results. Each physical table write is atomic.
 The writer verifies the effects before recording completion, and supported
@@ -441,9 +431,9 @@ execution defaults. See [Build a Pipeline](../how-to-guides/building-a-pipeline.
 ## Provenance
 
 The record of where data came from and how it was produced. Artisan maintains
-dual provenance: *execution provenance* (execution records and their input/output
-`ExecutionEdge` relationships) and *artifact provenance* (which specific input
-produced which specific output, stored as `ArtifactProvenanceEdge` records).
+dual provenance: *execution provenance* (which execution consumed and produced
+which artifacts) and *artifact provenance* (which specific input produced which
+specific output).
 See [Provenance System](../concepts/provenance-system.md).
 
 ---
@@ -491,7 +481,7 @@ work may also leave directories behind; see
 ## Staging
 
 The area where workers write result files and seal an inventory for the
-controller to verify. The controller commits each accepted creator unit and,
+controller to verify. The controller commits each accepted unit and,
 once the unit outcomes are known, publishes the step's output selection. See
 [logical commit](#glossary-logical-commit).
 
@@ -569,17 +559,6 @@ Declares the external binary or script that a
 (path or name resolved via PATH), optional `interpreter` prefix (e.g.
 `"python"`), and optional `subcommand`. Set as the `tool` attribute on an
 operation. `None` for pure-Python operations.
-
----
-
-(glossary-worker-config)=
-## WorkerConfig
-
-An internal configuration model used by curator execution and replay capture
-for storage access, scratch paths, cleanup preferences, and worker metadata.
-Store-blind creator and composite workers use `AssignmentDispatch` and
-`WorkerExecutionContext` instead. Software dependencies belong to
-[Environment](#glossary-environment) declarations.
 
 ---
 

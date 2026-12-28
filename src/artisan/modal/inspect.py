@@ -30,7 +30,7 @@ from artisan.storage.io.ownership_resolution import (
     read_all_ownership_resolutions,
 )
 from artisan.storage.io.retained_store import bind_configured_store
-from artisan.storage.io.terminal_plan import read_terminal_plan
+from artisan.storage.io.step_result_plan import read_step_result_plan
 
 if TYPE_CHECKING:
     from artisan.schemas.execution.storage_config import StorageConfig
@@ -443,7 +443,7 @@ def inspect_modal_run(
             continue
         counts = _durable_step_counts(committer, state)
         has_plan = (
-            read_terminal_plan(committer.delta_root, state.step_run_id, committer.fs)
+            read_step_result_plan(committer.delta_root, state.step_run_id, committer.fs)
             is not None
         )
         resolved = is_valid_ownership_resolution(

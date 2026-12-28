@@ -58,11 +58,9 @@ with PipelineManager.create(
 ### Local runners and software preparation
 
 - `LocalRunner()` observes the current Python interpreter and sets
-  `software_cacheable = False`, minting fresh producer attribution on every run.
-  Running any upstream creator or curator on bare `LocalRunner()` therefore
-  cascades cache misses into all downstream steps (including cacheable Modal
-  steps). Use a prepared `LocalRunner(environment=...)` whenever downstream
-  cache reuse is expected.
+  `software_cacheable = False`, so its creators and curators run every time. A later
+  step is still reused when it receives the same content in the same order. Use a
+  prepared `LocalRunner(environment=...)` to reuse the upstream steps too.
 - Call `runner.prepare(Definition, ...)` explicitly before running steps that
   declare a command `Environment.from_pixi(...)` or require a prepared worker
   environment. Pass the same `params` (if composition depends on them) and the

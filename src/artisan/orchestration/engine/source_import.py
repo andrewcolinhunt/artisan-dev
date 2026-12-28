@@ -11,9 +11,9 @@ from artisan.execution.curator_resources import capture_curator_carrier
 from artisan.operations.curator.ingest_pipeline_step import IngestPipelineStep
 from artisan.orchestration.engine.current_outputs import read_source_run_outputs
 from artisan.schemas.artifact.base import Artifact
-from artisan.schemas.execution.curator_result import ArtifactResult
-from artisan.storage.core.curator_view import CuratorView, capture_curator_view
-from artisan.storage.io.curator_external_reads import curator_carrier_read
+from artisan.schemas.execution.artifact_result import ArtifactResult
+from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
+from artisan.storage.io.carrier_reads import managed_carrier_read
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import (
     open_retained_store,
@@ -71,7 +71,7 @@ def import_candidate_outputs(
     """Redraft sorted unique content with full source copies owned through sealing.
 
     The explicit source committer supplies its real files root and credentials.
-    External imports require the private resource scope of ``run_curator_flow``.
+    External imports require an active curator resource scope.
     """
     params = operation.params
     if source.delta_root != params.source_delta_root:
@@ -114,7 +114,9 @@ def import_candidate_outputs(
         )
     drafts: dict[str, list[Artifact]] = {}
     with source._read_snapshot() as read:
-        view = CuratorView(source, capture_curator_view(source, _read=read), _read=read)
+        view = FixedStoreView(
+            source, capture_store_snapshot(source, _read=read), _read=read
+        )
         for (artifact_type, _), artifact in sorted(content.items()):
             localized = _localize(view, artifact)
             drafts.setdefault(artifact_type, []).append(
@@ -134,13 +136,13 @@ def import_candidate_outputs(
     )
 
 
-def _localize(view: CuratorView, artifact: Artifact) -> Artifact:
+def _localize(view: FixedStoreView, artifact: Artifact) -> Artifact:
     protected = artifact.to_row()
     if not artifact.EXTERNALLY_BACKED:
         return artifact
     assert artifact.artifact_id is not None
     uri = cast(str, artifact._managed_location)
-    witness = curator_carrier_read(view, artifact.artifact_id, uri)
+    witness = managed_carrier_read(view, artifact.artifact_id, uri)
     path = capture_curator_carrier(
         artifact,
         uri=uri,

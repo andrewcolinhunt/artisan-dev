@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.execution.assignment_transport import AdmittedAssignment
@@ -16,6 +16,7 @@ from artisan.execution.composition import (
     execute_compiled_plan,
 )
 from artisan.execution.compute.prepared import freeze_runtime_injections
+from artisan.execution.curator_unit import execute_curator_unit
 from artisan.execution.exceptions import AssignmentExecutionError
 from artisan.execution.executor import Executor
 from artisan.execution.external_access import verify_external_access
@@ -43,11 +44,16 @@ from artisan.schemas.execution.worker_transport import RuntimeCompatibility
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import (
     BoundaryInputAttribution,
+    BoundaryProjection,
     FrozenBoundaryContext,
 )
+from artisan.storage.io.streamed_seal import StreamedResult
 from artisan.utils.command_supervisor import CommandOwnershipError, close_command_scope
 from artisan.utils.configuration_secrets import sensitive_environment
 from artisan.utils.external_tools import redact_values
+
+if TYPE_CHECKING:
+    from artisan.storage.core.artifact_store import ArtifactStore
 
 
 class PreparedAssignmentSoftware(Protocol):
@@ -81,7 +87,12 @@ class PreparedAssignmentSoftware(Protocol):
 
 @dataclass(frozen=True)
 class Assignment:
-    """Trusted live scientific inputs paired with controller-frozen admission."""
+    """Trusted live scientific inputs paired with controller-frozen admission.
+
+    ``references`` describes the inputs if their content stays in the store. The
+    assignment then holds no input artifacts. ``artifact_store`` shows a curator
+    the view that was admitted with them.
+    """
 
     attempt: AssignmentAttempt
     plan: CompiledPlan
@@ -93,6 +104,8 @@ class Assignment:
     input_attribution: tuple[BoundaryInputAttribution, ...] = ()
     step_number: int | None = None
     external_access: ExternalAccessRecord | None = None
+    references: BoundaryProjection | None = None
+    artifact_store: ArtifactStore | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -114,7 +127,7 @@ class RetainedResultSealer(Protocol):
     """Stage retained bytes while files exist, using storage I/O only."""
 
     def __call__(
-        self, successful: SuccessfulDelivery, result: PlanExecution
+        self, successful: SuccessfulDelivery, result: PlanExecution | StreamedResult
     ) -> SealedDelivery:
         """Write the complete seal last and return its typed locator and digest."""
         ...
@@ -192,17 +205,8 @@ def execute_assignment(
             with executor:
                 try:
                     with assignment_science(sensitive_values=sensitive_values):
-                        result = execute_compiled_plan(
-                            assignment.plan,
-                            assignment.inputs,
-                            executor,
-                            invocation_id=assignment.attempt.assignment.assignment_id,
-                            execute_adapter=adapter,
-                            context_artifacts=assignment.context_artifacts,
-                            frozen_context=assignment.frozen_context,
-                            input_attribution=assignment.input_attribution,
-                            expected_input_context_digest=assignment.attempt.input_context_digest,
-                            step_number=assignment.step_number,
+                        result = _execute_plan(
+                            assignment, executor, adapter, sensitive_values
                         )
                 except AssignmentExecutionError as error:
                     authored_failure = AssignmentExecutionError(
@@ -220,8 +224,12 @@ def execute_assignment(
                     raise authored_failure from None
                 if not close_command_scope():
                     raise CommandOwnershipError()
+                store = assignment.artifact_store
                 successful = SuccessfulDelivery(
-                    delivery=delivery, computation_complete=True, cleanup_complete=True
+                    delivery=delivery,
+                    computation_complete=True,
+                    cleanup_complete=True,
+                    read_beyond_inputs=store is not None and store.read_beyond_inputs,
                 )
                 receipt = SealedDelivery.model_validate(sealer(successful, result))
                 if receipt.delivery != delivery:
@@ -243,6 +251,38 @@ def execute_assignment(
                 error_envelope=error.error_envelope,
             ) from None
     return receipt
+
+
+def _execute_plan(
+    assignment: Assignment,
+    executor: Executor,
+    adapter: ExecuteAdapter,
+    sensitive_values: tuple[str, ...],
+) -> PlanExecution | StreamedResult:
+    if assignment.references is not None:
+        assert assignment.step_number is not None
+        assert assignment.artifact_store is not None
+        return execute_curator_unit(
+            assignment.plan,
+            assignment.references,
+            executor,
+            invocation_id=assignment.attempt.assignment.assignment_id,
+            step_number=assignment.step_number,
+            sensitive_values=sensitive_values,
+            artifact_store=assignment.artifact_store,
+        )
+    return execute_compiled_plan(
+        assignment.plan,
+        assignment.inputs,
+        executor,
+        invocation_id=assignment.attempt.assignment.assignment_id,
+        execute_adapter=adapter,
+        context_artifacts=assignment.context_artifacts,
+        frozen_context=assignment.frozen_context,
+        input_attribution=assignment.input_attribution,
+        expected_input_context_digest=assignment.attempt.input_context_digest,
+        step_number=assignment.step_number,
+    )
 
 
 def verify_assignment(

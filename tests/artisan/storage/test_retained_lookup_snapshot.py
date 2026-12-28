@@ -6,9 +6,8 @@ from pathlib import Path
 
 import polars as pl
 import pytest
-from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
+from fixtures.curator_steps import DynamicCurator, run_curator
 from fixtures.retained_acceptance import open_committer
-from fixtures.retained_curators import admit_curator
 from fixtures.retained_readers import Backend, admit_read_case, lookup_unit_hits
 from fixtures.retained_results import RetainedCase, retained_case
 
@@ -22,16 +21,14 @@ from artisan.schemas.provenance.projection import (
     ProjectedOccurrence,
 )
 from artisan.schemas.specs.output_spec import OutputSpec
-from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReader
-from artisan.storage.io.curator_plan import read_curator_plan
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_read import RetainedControlProof
 from artisan.utils.path import uri_join
 
 
 def _producer(
-    committer: RetainedCommitter, backend: Backend, scratch: Path, kind: str
+    committer: RetainedCommitter, scratch: Path, kind: str
 ) -> AcceptedArtifact:
     if kind == "scientific":
         _, receipt = admit_read_case(
@@ -39,22 +36,7 @@ def _producer(
         )
         committer.accept(receipt)
         return RetainedReader(committer).read(receipt).output("data")[0]
-    operation = DynamicCurator()
-    coordinator, admission, reference = admit_curator(
-        committer, operation, {}, step_run_id="a" * 32, **STAMPS
-    )
-    staged, terminal, _ = stage_observed(
-        coordinator, admission, operation, storage=backend[1]
-    )
-    assert staged.execution_run_id is not None
-    coordinator.finish(reference, staged.execution_run_id, terminal)
-    plan = read_curator_plan(committer.delta_root, reference.step_run_id, committer.fs)
-    assert plan is not None
-    return (
-        CuratorReader(committer)
-        .read_result(plan.step_run_id, plan.plan_digest)
-        .output("found")[0]
-    )
+    return run_curator(committer, DynamicCurator).outputs["found"][0]
 
 
 def _consuming(producer: AcceptedArtifact) -> RetainedCase:
@@ -81,7 +63,7 @@ def test_cache_lookup_shares_one_proof_for_current_and_selected_input_producers(
     fs, storage, root = raw_backend_fs
     committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
     reader = RetainedReader(committer)
-    case = _consuming(_producer(committer, raw_backend_fs, tmp_path, producer_kind))
+    case = _consuming(_producer(committer, tmp_path, producer_kind))
     _, source = admit_read_case(committer, case, step_run_id="b" * 32)
     committer.accept(source)
     current = tuple(
@@ -107,12 +89,12 @@ def test_cache_lookup_shares_one_proof_for_current_and_selected_input_producers(
     monkeypatch.setattr(committer.journal, "_verify_incremental", count_winners)
     hits = lookup_unit_hits(current, reader=reader)
     assert tuple(hit.receipt for hit in hits) == (source, source)
-    # One read makes the keys and one finds the sources, whatever the number of units.
+    # The keys are stored, so one read serves any number of units.
+    assert proofs == 1
+    assert winner_batches == 1
+    assert lookup_unit_hits(current[:1], reader=reader) == hits[:1]
     assert proofs == 2
     assert winner_batches == 2
-    assert lookup_unit_hits(current[:1], reader=reader) == hits[:1]
-    assert proofs == 4
-    assert winner_batches == 4
 
 
 def _plain(value: int) -> RetainedCase:
@@ -181,7 +163,7 @@ def test_shared_producer_proof_keeps_exact_reference_and_store_binding(
 ) -> None:
     fs, storage, root = raw_backend_fs
     committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
-    producer = _producer(committer, raw_backend_fs, tmp_path, producer_kind)
+    producer = _producer(committer, tmp_path, producer_kind)
     assert producer.artifact.artifact_id is not None
     boundary = ProjectedOccurrence(
         address=producer.reference.address,

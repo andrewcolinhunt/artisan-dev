@@ -16,19 +16,17 @@ from artisan.execution.admitted_worker import execute_staged_assignment
 from artisan.execution.assignment_transport import (
     AdmittedAssignment,
     AssignmentDispatch,
-    CuratorDispatch,
     WorkerExecutionContext,
 )
-from artisan.execution.curator_worker import execute_admitted_curator
 from artisan.execution.environments.requirements import ToolEnvironmentSelection
 from artisan.execution.local_packing import LocalPackStartupError
 from artisan.operations.curator.merge import Merge
+from artisan.operations.examples import DataGenerator
 from artisan.orchestration.engine.pipeline_submission import freeze_submission
 from artisan.orchestration.runners.assignment import AssignmentLaunchError
 from artisan.orchestration.runners.local import LocalRunner
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import AssignmentAttempt, AssignmentIdentity
-from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.operation_config.environment import Environment
 from artisan.schemas.operation_config.runner_resources import RunnerResources
 from artisan.schemas.orchestration.step_lifecycle import (
@@ -80,12 +78,8 @@ def test_prepare_uses_the_same_resource_defaults_and_patch_as_submission(
     runner = LocalRunner(cache_root=tmp_path)
     resolve = Mock()
     monkeypatch.setattr(LocalRunner, "resolve", resolve)
-    monkeypatch.setattr(LocalRunner, "resolve_curator", resolve)
     expected = freeze_submission(definition, runner_resources=override).resources
-    if definition is ResourceMerge:
-        runner.prepare_curator(definition(), runner_resources=override)
-    else:
-        runner.prepare(definition, runner_resources=override)
+    runner.prepare(definition, runner_resources=override)
     selected = resolve.call_args.args[1]
     assert selected == expected
     assert selected.cpus == 4
@@ -145,13 +139,12 @@ def test_prepare_removes_unused_environments_after_everything_is_resolved(
 ) -> None:
     runner = LocalRunner(cache_root=tmp_path)
     events: list[object] = []
-    for name in ("resolve", "resolve_curator"):
-        monkeypatch.setattr(
-            LocalRunner, name, lambda *_, **__: events.append("resolve")
-        )
+    monkeypatch.setattr(
+        LocalRunner, "resolve", lambda *_, **__: events.append("resolve")
+    )
     monkeypatch.setattr(f"{MODULE}.remove_unused_environments", events.append)
     runner.prepare(Transform)
-    runner.prepare_curator(Merge())
+    runner.prepare(Merge)
     assert events == ["resolve", runner.cache_root] * 2
 
 
@@ -381,15 +374,10 @@ def test_launch_submits_one_exact_pack_and_retains_startup_evidence(
     )
 
 
-@pytest.mark.parametrize("kind", ["creator", "curator"])
 @pytest.mark.parametrize("mismatched", [False, True])
 def test_launch_uses_resolved_application_selection_without_reopening_sources(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, mismatched: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mismatched: bool
 ) -> None:
-    from artisan.execution.curator_worker import AdmittedCurator
-    from artisan.operations.curator.merge import Merge
-    from artisan.schemas.execution.curator_admission import CuratorAdmissionReference
-
     modules = ("selected_application",)
     software = SimpleNamespace(compatibility=object(), application_modules=modules)
     monkeypatch.setattr(f"{MODULE}.PreparedLocalBindings", SimpleNamespace)
@@ -401,99 +389,30 @@ def test_launch_uses_resolved_application_selection_without_reopening_sources(
     )
     runner = _runner(tmp_path)
     handle = Mock()
-    if kind == "creator":
-        dispatch = AssignmentDispatch(
-            tmp_path / "store" / "_artisan" / "admissions",
-            tmp_path / "files",
-            tmp_path / "staging",
-            tmp_path / "workers",
-            application_modules=() if mismatched else modules,
-        )
-        launch = Mock(return_value=(handle,))
-        monkeypatch.setattr(f"{MODULE}.launch_local_assignments", launch)
-        execute = partial(
-            runner.launch, _admissions(), software=software, dispatch=dispatch
-        )
-    else:
-        curator_dispatch = CuratorDispatch(
-            str(tmp_path / "store"),
-            str(tmp_path / "files"),
-            str(tmp_path / "staging"),
-            StorageConfig(),
-            tmp_path / "workers",
-            application_modules=() if mismatched else modules,
-        )
-        launch = Mock(return_value=handle)
-        monkeypatch.setattr(f"{MODULE}.LocalCuratorHandle", launch)
-        admitted = AdmittedCurator(
-            Merge(),
-            CuratorAdmissionReference(step_run_id="a" * 32, admission_digest="b" * 32),
-        )
-        execute = partial(
-            runner.launch_curator,
-            admitted,
-            software=software,
-            dispatch=curator_dispatch,
-        )
+    dispatch = AssignmentDispatch(
+        tmp_path / "store" / "_artisan" / "admissions",
+        tmp_path / "files",
+        tmp_path / "staging",
+        tmp_path / "workers",
+        application_modules=() if mismatched else modules,
+    )
+    launch = Mock(return_value=(handle,))
+    monkeypatch.setattr(f"{MODULE}.launch_local_assignments", launch)
+    execute = partial(
+        runner.launch, _admissions(), software=software, dispatch=dispatch
+    )
     if mismatched:
         with pytest.raises(ValueError, match="qualified software selection"):
             execute()
         launch.assert_not_called()
     else:
-        assert execute() == ((handle,) if kind == "creator" else handle)
+        assert execute() == (handle,)
         launch.assert_called_once()
-        if kind == "curator":
-            assert launch.call_args.kwargs["worker_entry"] is execute_admitted_curator
 
 
-@pytest.mark.parametrize("closure", ["closed", "unknown"])
-def test_curator_startup_failure_retains_exact_handle(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, closure: str
-) -> None:
-    from artisan.execution.curator_worker import AdmittedCurator, LocalCuratorHandle
-    from artisan.execution.local_assignment import PreparedLocalBindings
-    from artisan.execution.local_call import LocalCallStartupError
-    from artisan.operations.curator.merge import Merge
-    from artisan.orchestration.runners.curator import CuratorLaunchError
-    from artisan.schemas.execution.curator_admission import CuratorAdmissionReference
-
-    reference = CuratorAdmissionReference(
-        step_run_id="a" * 32, admission_digest="b" * 32
-    )
-    handle = Mock(spec=LocalCuratorHandle)
-    handle.admission = reference
-    software = Mock(spec=PreparedLocalBindings)
-    software.application_modules = ()
-    software.compatibility.packages = ()
-    monkeypatch.setattr(f"{MODULE}.verify_runtime_compatibility", lambda *a, **kw: None)
-    monkeypatch.setattr(
-        f"{MODULE}.LocalCuratorHandle",
-        Mock(side_effect=LocalCallStartupError(handle, OwnershipOutcome(closure))),
-    )
-    dispatch = CuratorDispatch(
-        str(tmp_path / "delta"),
-        str(tmp_path / "files"),
-        str(tmp_path / "staging"),
-        StorageConfig(),
-        tmp_path / "scratch",
-    )
-    with pytest.raises(CuratorLaunchError) as caught:
-        LocalRunner(cache_root=tmp_path / "cache").launch_curator(
-            AdmittedCurator(Merge(), reference), software=software, dispatch=dispatch
-        )
-    assert caught.value.handles == (handle,)
-    assert caught.value.cancellation.status == (
-        CancellationStatus.CONFIRMED
-        if closure == "closed"
-        else CancellationStatus.UNKNOWN
-    )
-
-
-def test_resolver_uses_trusted_provider_roots_for_creator_and_curator(
+def test_resolver_uses_trusted_provider_roots(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from artisan.operations.curator.merge import Merge
-
     class SDK:
         pass
 
@@ -504,28 +423,20 @@ def test_resolver_uses_trusted_provider_roots_for_creator_and_curator(
     runner = Provider(cache_root=tmp_path)
     worker = object()
     selected = Mock(return_value=((), {}))
-    curator = Mock(return_value=worker)
     monkeypatch.setattr(f"{MODULE}.observed_controller_sources", selected)
     monkeypatch.setattr(f"{MODULE}.qualify_observed_worker", lambda *a, **kw: worker)
     monkeypatch.setattr(f"{MODULE}.bind_local_software", lambda *a, **kw: worker)
-    monkeypatch.setattr(f"{MODULE}.resolve_curator_software", curator)
     plan = compile_definition(Transform)
     assert runner.resolve(plan, _resources()) is worker
     selected.assert_called_once_with(plan, (Provider, SDK), application_modules=())
-    operation = Merge()
-    assert runner.resolve_curator(operation, _resources()) is worker
-    assert curator.call_args.args == (operation, (Provider, SDK))
     assert LocalRunner(cache_root=tmp_path).worker_code_roots() == (LocalRunner,)
 
 
-@pytest.mark.parametrize("curator", [False, True])
+@pytest.mark.parametrize("definition", [DataGenerator, Merge])
 def test_explicit_preparation_bootstraps_applications_before_definition_inspection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, curator: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, definition: type
 ) -> None:
     import sys
-
-    from artisan.operations.curator import Merge
-    from artisan.operations.examples import DataGenerator
 
     name = "explicit_prepare_application"
     (tmp_path / f"{name}.py").write_text("INITIALIZED = True\n")
@@ -537,7 +448,7 @@ def test_explicit_preparation_bootstraps_applications_before_definition_inspecti
     def inspect(*args: object, **kwargs: object) -> object:
         assert sys.modules[name].INITIALIZED
         observed.append("definition")
-        return compile_definition(DataGenerator)
+        return compile_definition(*args, **kwargs)
 
     def resolve(*args: object, **kwargs: object) -> None:
         assert kwargs["application_modules"] == (name,)
@@ -547,19 +458,12 @@ def test_explicit_preparation_bootstraps_applications_before_definition_inspecti
     monkeypatch.setattr(f"{MODULE}.capture_native_gpu", lambda *_: None)
     monkeypatch.setattr(f"{MODULE}.select_tool_environments", lambda *_: ())
     monkeypatch.setattr(
-        f"{MODULE}.capture_curator_definition"
-        if curator
-        else f"{MODULE}.compile_definition",
+        f"{MODULE}.compile_definition",
         inspect,
     )
-    monkeypatch.setattr(
-        LocalRunner, "resolve_curator" if curator else "resolve", resolve
-    )
+    monkeypatch.setattr(LocalRunner, "resolve", resolve)
     try:
-        if curator:
-            runner.prepare_curator(Merge(), application_modules=(name,))
-        else:
-            runner.prepare(DataGenerator, application_modules=(name,))
+        runner.prepare(definition, application_modules=(name,))
         assert observed == ["definition", "resolved"]
     finally:
         sys.modules.pop(name, None)

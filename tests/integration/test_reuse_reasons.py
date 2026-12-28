@@ -6,13 +6,13 @@ from typing import Any, ClassVar
 
 import pytest
 from fixtures.retained_execution import NativeRunner, NativeSoftware
+from fixtures.store_search import ReadLinks
 
 from artisan.inspection import inspect_evidence
-from artisan.operations.curator import Filter, Merge
+from artisan.operations.curator import Merge
 from artisan.operations.examples import (
     DataGenerator,
     DataTransformer,
-    MetricCalculator,
 )
 from artisan.orchestration import PipelineManager
 from artisan.orchestration._run_display import software_notices
@@ -81,7 +81,7 @@ def test_counts_cover_reused_missed_and_whole_step_reuse(pipeline_env):
         assert "cache_reuse" not in whole.metadata
 
 
-def test_recomputed_inputs_name_their_role(pipeline_env):
+def test_equal_inputs_from_another_execution_are_reused(pipeline_env):
     with _pipeline(pipeline_env) as (pipeline, _):
         _transform(pipeline, _generate(pipeline))
     with _pipeline(pipeline_env) as (pipeline, _):
@@ -91,14 +91,7 @@ def test_recomputed_inputs_name_their_role(pipeline_env):
         result = _transform(pipeline, source)
         assert _counts(source) == {"disabled": 1}
         # The unit that failed before has no earlier result at all.
-        assert _counts(result) == {
-            "inputs_recomputed": 2,
-            "no_match": 1,
-            "recomputed_inputs": ["dataset"],
-        }
-        assert _shown(pipeline, result) == (
-            "not reused: 2 inputs recomputed (dataset), 1 no matching earlier result"
-        )
+        assert _counts(result) == {"reused": 2, "no_match": 1}
 
 
 @pytest.mark.parametrize("composite", [False, True])
@@ -204,7 +197,7 @@ def test_curator_steps_show_their_reason_in_the_run_output(pipeline_env):
     with _pipeline(pipeline_env) as (pipeline, _):
         result = merge(pipeline, _generate(pipeline))
         assert _shown(pipeline, result) == "not reused: no matching earlier result"
-        assert "cache_reuse" not in result.metadata
+        assert _counts(result) == {"no_match": 1}
     with _pipeline(pipeline_env) as (pipeline, _):
         source = _generate(pipeline)
         assert _shown(pipeline, merge(pipeline, source)) == ""
@@ -214,37 +207,22 @@ def test_curator_steps_show_their_reason_in_the_run_output(pipeline_env):
         source = pipeline.run(
             DataGenerator, params={"count": 3, "seed": 42}, skip_cache=True
         )
-        result = merge(pipeline, source)
-        assert result.status == StepStatus.SUCCEEDED, result.error
-        assert _shown(pipeline, result) == "not reused: no matching earlier result"
+        assert _shown(pipeline, merge(pipeline, source)) == ""
 
 
-def test_changed_store_reads_are_the_curator_reason(pipeline_env):
-    for expected in (
-        "not reused: no matching earlier result",
-        "not reused: store reads changed",
-    ):
-        with _pipeline(pipeline_env) as (pipeline, _):
-            source = _generate(pipeline)
-            metrics = pipeline.run(
-                MetricCalculator,
-                inputs={"dataset": source.output("datasets")},
-                batch_strategy=_ONE_WORKER,
-            )
+def test_a_curator_that_searches_the_store_says_so(pipeline_env):
+    with _pipeline(pipeline_env) as (pipeline, _):
+        source = _generate(pipeline)
+        for expected in ("no matching earlier result", "curator searches the store"):
             result = pipeline.run(
-                Filter,
-                inputs={
-                    "passthrough": source.output("datasets"),
-                    "metrics": metrics.output("metrics"),
-                },
-                params={
-                    "criteria": [
-                        {"metric": "summary.row_count", "operator": "gt", "value": 0}
-                    ]
-                },
+                ReadLinks, inputs={"items": source.output("datasets")}
             )
             assert result.status == StepStatus.SUCCEEDED, result.error
-            assert _shown(pipeline, result) == expected
+            assert _shown(pipeline, result) == f"not reused: {expected}"
+    report = _explain(pipeline_env, pipeline, result)
+    assert report.note == (
+        "The curator searches the store, so it runs again each time."
+    )
 
 
 def test_explanation_prefers_the_earlier_step_of_the_same_name(pipeline_env):
