@@ -91,12 +91,13 @@ def receive(
 
 
 def _set_remaining_timeout(connection: socket.socket, expires_at: float | None) -> None:
-    """A partial frame must not acquire a fresh socket timeout."""
+    """Give one absolute limit to a whole frame, however many parts it arrives in.
+
+    After the limit, bytes that have already arrived are still read, without waiting.
+    This process may have been stalled while its peer answered in time.
+    """
     if expires_at is not None:
-        remaining = expires_at - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError
-        connection.settimeout(remaining)
+        connection.settimeout(max(0, expires_at - time.monotonic()))
 
 
 def _read_exact(
@@ -197,18 +198,24 @@ class Command:
     external: bool = False
     external_uncertain: bool = False
     collection: str = "pending"
+    collection_deadline: float | None = None
     client_channel: Channel | None = None
     tree: CommandTree | None = None
     tree_complete: bool = False
     tool_returncode: int | None = None
 
     def settlement(self, observed_at: float, *, waive: bool = False) -> _Settlement:
+        """Judge the group's exit and whether its client has read the output.
+
+        A connected client may be stalled, so its reading is late only after its
+        scope was closed or its connection was lost.
+        """
         if self.collection == "pending" and (
             self.state == "unknown"
             or (
                 self.state == "closed"
-                and self.deadline is not None
-                and observed_at >= self.deadline
+                and self.collection_deadline is not None
+                and observed_at >= self.collection_deadline
             )
         ):
             self.collection = "unknown"
@@ -225,6 +232,10 @@ class Command:
                 or self.collection == "unknown"
             ),
         )
+
+    def limit_collection(self, deadline: float) -> None:
+        """Stop waiting for the client at a deadline that later calls only shorten."""
+        self.collection_deadline = min(self.collection_deadline or deadline, deadline)
 
     @property
     def pid(self) -> int:
@@ -656,7 +667,7 @@ class Supervisor:
                 self.close_scope(scope.identity, deadline, cancelled=True)
         accepted_at = time.monotonic()
         for command in self.commands.values():
-            if command.client == descriptor and command.state not in TERMINAL:
+            if command.client == descriptor:
                 self.stop_command(command, deadline, accepted_at=accepted_at)
 
     def stop_command(
@@ -669,13 +680,16 @@ class Supervisor:
         interrupted: bool = True,
     ) -> None:
         accepted_at = time.monotonic() if accepted_at is None else accepted_at
-        if interrupted and command.external and command.state == "running":
-            command.external_uncertain = True
+        if interrupted:
+            command.limit_collection(deadline)
+            if command.external and command.state == "running":
+                command.external_uncertain = True
         command.stop(deadline, immediate=immediate, accepted_at=accepted_at)
         for child in self.commands.values():
             if self._nested(child, command.request_id):
                 if child.external and child.state == "running":
                     child.external_uncertain = True
+                child.limit_collection(deadline)
                 child.stop(deadline, immediate=immediate, accepted_at=accepted_at)
         for scope in self.scopes.values():
             if scope.parent_command == command.request_id:
@@ -704,8 +718,6 @@ class Supervisor:
                 scope.deadline = min(scope.deadline or deadline, deadline)
         for command in self.commands.values():
             if self._descends(command.scope, identity):
-                if command.state == "closed" and command.collection == "pending":
-                    command.deadline = min(command.deadline or deadline, deadline)
                 self.stop_command(
                     command, deadline, immediate=immediate, accepted_at=accepted_at
                 )
@@ -769,6 +781,7 @@ class Supervisor:
             "external": self.external,
             "cancelled": self.cancelled,
             "deadline": self.deadline,
+            "observed_at": observed_at,
         }
 
     def command_snapshot(self, command: Command) -> dict[str, Any]:

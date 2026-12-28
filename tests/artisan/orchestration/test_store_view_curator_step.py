@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sized
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, ClassVar
 
+import polars as pl
 import pytest
 from fixtures.composition_operations import Measure, Transform, structure
 from fixtures.pipeline_store import pipeline_store
@@ -348,6 +349,84 @@ def test_filter_rules_find_the_metrics_of_the_run(pipeline: PipelineManager) -> 
     assert result.metadata["diagnostics"]["total_passed"] == 2
 
 
+def _damage_metrics(pipeline: PipelineManager, damage: str) -> None:
+    """Change what the metrics table says, or lose a row, without a new commit."""
+    table = Path(pipeline_store(pipeline).delta_root) / "artifacts/metrics"
+    (path,) = table.rglob("*.parquet")
+    rows = pl.read_parquet(path)
+    if damage == "lost row":
+        rows = rows.head(rows.height - 1)
+    elif damage == "name":
+        rows = rows.with_columns(original_name=pl.lit("other"))
+    else:
+        rows = rows.with_columns(content=pl.lit(b'{"score": -1}'))
+    rows.write_parquet(path)
+
+
+def _metric_ids(store: ArtifactStore) -> list[str]:
+    return sorted(store.provenance.load_artifact_ids_by_type("metric"))
+
+
+_CONTENT_READS: dict[str, Callable[[ArtifactStore], Sized]] = {
+    "get_artifact": lambda store: [
+        store.get_artifact(item) for item in _metric_ids(store)
+    ],
+    "get_artifacts_by_type": lambda store: store.get_artifacts_by_type(
+        _metric_ids(store), "metric"
+    ),
+    "get_associated": lambda store: store.get_associated(set(_own(store)), "metric"),
+    "load_metrics_df": lambda store: store.load_metrics_df(_metric_ids(store)),
+    "load_original_names": lambda store: store.load_original_names(_metric_ids(store)),
+}
+
+
+@pytest.mark.parametrize("damage", ["content", "name", "lost row"])
+@pytest.mark.parametrize("read", _CONTENT_READS.values(), ids=_CONTENT_READS.keys())
+def test_a_curator_cannot_read_damaged_content(
+    pipeline: PipelineManager,
+    monkeypatch: pytest.MonkeyPatch,
+    read: Callable[[ArtifactStore], Sized],
+    damage: str,
+) -> None:
+    source = _source(pipeline, 1, 2)
+    pipeline.run(
+        Measure,
+        inputs={"structure": source},
+        batch_strategy={"artifacts_per_unit": 6},
+    )
+
+    def ask(store: ArtifactStore, _step_number: int) -> int:
+        return len(read(store))
+
+    intact = _look(monkeypatch, pipeline, source, ask)
+    assert intact.status is StepStatus.SUCCEEDED, intact.error
+    assert intact.metadata["seen"] == 2
+    _damage_metrics(pipeline, damage)
+    refused = _look(monkeypatch, pipeline, source, ask)
+    assert refused.status is StepStatus.FAILED
+    assert refused.error is not None
+    assert "ArtifactIntegrityError" in refused.error
+
+
+@pytest.mark.parametrize("damage", ["content", "lost row"])
+def test_filter_refuses_damaged_metrics(pipeline: PipelineManager, damage: str) -> None:
+    source = _source(pipeline, 1, 2)
+    pipeline.run(
+        Measure,
+        inputs={"structure": source},
+        batch_strategy={"artifacts_per_unit": 6},
+    )
+    _damage_metrics(pipeline, damage)
+    result = pipeline.run(
+        Filter,
+        inputs={"passthrough": source},
+        params={"criteria": [{"metric": "score", "operator": "gt", "value": 0}]},
+    )
+    assert result.status is StepStatus.FAILED
+    assert result.error is not None
+    assert "ArtifactIntegrityError" in result.error
+
+
 class _MeasureHuge(Measure):
     name = "store_view_measure_huge"
 
@@ -381,7 +460,7 @@ def test_a_missing_commit_fails_the_step(
     step = _look(monkeypatch, pipeline, _source(pipeline, 1), _index_height)
     record, context = _unit(pipeline, _Look, step)
     assert record.view is not None
-    changed = record.view.model_copy(update={"commits_digest": "0" * 32})
+    changed = record.view.model_copy(update={"digest": "0" * 32})
     with pytest.raises(StoreIntegrityError, match="missing from the store"):
         open_view(record.model_copy(update={"view": changed}), context)
 

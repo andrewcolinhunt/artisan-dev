@@ -136,12 +136,36 @@ def test_a_view_of_a_missing_commit_is_an_error(tmp_path: Path, change: str) -> 
     if change == "removed":
         controls.delete(first)
     elif change == "replaced":
-        view = StoreView(sequence=view.sequence, commits_digest="0" * 32)
+        view = StoreView(sequence=view.sequence, digest="0" * 32)
     else:
         controls.update(
             predicate=first, updates={"store_sequence": str(view.sequence + 1)}
         )
     with closing(_store(tmp_path)) as store, pytest.raises(StoreIntegrityError):
+        open_store_view(store, view)
+
+
+@pytest.mark.parametrize("change", ["missing", "changed", "changed result", "added"])
+def test_a_view_of_a_damaged_step_row_is_an_error(tmp_path: Path, change: str) -> None:
+    with open_pipeline(tmp_path, "run") as pipeline:
+        submit_source(pipeline, "generate", tmp_path).result()
+    view = _take_view(tmp_path)
+    with closing(_store(tmp_path)) as store:
+        open_store_view(store, view)
+    path = str(tmp_path / "delta/orchestration/steps")
+    steps = DeltaTable(path)
+    if change == "missing":
+        steps.delete("status = 'running'")
+    elif change == "added":
+        row = pl.read_delta(path).filter(pl.col("status") == "running")
+        row.with_columns(step_run_id=pl.lit("0" * 32)).write_delta(path, mode="append")
+    else:
+        status = "succeeded" if change == "changed result" else "running"
+        steps.update(predicate=f"status = '{status}'", updates={"step_name": "'other'"})
+    with (
+        closing(_store(tmp_path)) as store,
+        pytest.raises(StoreIntegrityError, match="step row"),
+    ):
         open_store_view(store, view)
 
 

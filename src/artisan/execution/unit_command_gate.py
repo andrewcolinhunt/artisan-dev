@@ -94,19 +94,18 @@ class RemoteUnitGate:
         self.attachment = _validate_attachment(attachment)
 
     def _request(self, kind: str) -> dict[str, Any]:
-        deadline = time.monotonic() + CLEANUP_SECONDS
-        connection = _Connection(self.attachment, expires_at=deadline)
+        connection = _Connection(self.attachment)
         try:
-            # Activation may include a cold interpreter start.
             send(
                 connection.socket,
                 {
                     "type": kind,
                     "capability": self.attachment["secret"],
                 },
-                expires_at=deadline,
             )
-            response = receive(connection.socket, expires_at=deadline)
+            # The controller may be stalled. If it dies, its owner ends this worker.
+            connection.socket.settimeout(None)
+            response = receive(connection.socket)
         except (OSError, EOFError, ValueError) as error:
             raise CommandOwnershipError() from error
         finally:

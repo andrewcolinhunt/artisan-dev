@@ -316,6 +316,10 @@ its result can change when the store does. The run output then says
 | `artifact_store.filesystem.open` for reading the file of an input, as `read_content(fs=...)` does | Any other use of `artifact_store.filesystem` outside `files_root` |
 | Files in `artifact_store.files_root` | Queries such as `artifact_store.provenance`, `load_artifact_ids_by_type` and lineage |
 
+Artifacts, metrics and names that these methods return are checked against the artifact
+ID. If the stored content is damaged or missing, the method raises
+`ArtifactIntegrityError`.
+
 A curator that reads other files, a network service, or another store through its own
 code must set `cacheable = False`, as a creator must.
 

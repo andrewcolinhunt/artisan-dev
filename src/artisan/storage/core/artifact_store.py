@@ -29,6 +29,9 @@ from artisan.storage.core.unit_filesystem import UnitFileSystem
 if TYPE_CHECKING:
     from artisan.storage.core.query_view import QueryScope, QueryView
 
+# How many whole rows are held at once to check the names of artifacts.
+_CHECKED_ROWS = 1000
+
 
 class ArtifactStore:
     """Query artifacts stored in Delta Lake tables.
@@ -181,12 +184,12 @@ class ArtifactStore:
 
         Returns:
             Typed artifact model, or None if the ID is not found in
-            the index or content table.
+            the index.
 
         Raises:
             ArtifactIntegrityError: If the indexed type conflicts with the
-                expected type, persisted content is invalid, or an external
-                artifact has no readable location with matching content.
+                expected type, persisted content is missing or invalid, or an
+                external artifact has no readable location with matching content.
         """
         stored_type = self.get_artifact_type(artifact_id)
         if stored_type is None:
@@ -206,19 +209,7 @@ class ArtifactStore:
                 model_cls(artifact_id=artifact_id, artifact_type=artifact_type),
             )
 
-        table_path_str = ArtifactTypeDef.get_table_path(artifact_type)
-
-        result = (
-            self._scan(table_path_str)
-            .filter(pl.col("artifact_id") == artifact_id)
-            .limit(1)
-            .collect()
-        )
-
-        if result.is_empty():
-            return None
-
-        row = result.row(0, named=True)
+        row = self._read_rows(artifact_type, [artifact_id]).row(0, named=True)
         model_cls = ArtifactTypeDef.get_model(artifact_type)
         return hydrate_artifact_row(
             model_cls,
@@ -227,6 +218,35 @@ class ArtifactStore:
             fs=self._fs,
             files_root=self._files_root,
         )
+
+    def _read_rows(self, artifact_type: str, artifact_ids: list[str]) -> pl.DataFrame:
+        """Read the content rows of the artifacts that have this type.
+
+        Raises:
+            ArtifactIntegrityError: If the index lists an artifact without a row.
+        """
+        rows = (
+            self._scan(ArtifactTypeDef.get_table_path(artifact_type))
+            .filter(pl.col("artifact_id").is_in(artifact_ids))
+            .collect()
+        )
+        absent = set(artifact_ids).difference(rows["artifact_id"])
+        if absent:
+            lost = (
+                self._scan(TablePath.ARTIFACT_INDEX)
+                .filter(
+                    pl.col("artifact_id").is_in(absent),
+                    pl.col("artifact_type") == artifact_type,
+                )
+                .collect()
+            )
+            if not lost.is_empty():
+                msg = (
+                    f"The content of {artifact_type} artifact "
+                    f"{lost['artifact_id'][0]} is missing from the store"
+                )
+                raise ArtifactIntegrityError(msg)
+        return rows
 
     def _as_supplied(self, row: dict[str, Any]) -> dict[str, Any]:
         """Leave out the origin step for a curator's unit, as for any other unit."""
@@ -250,28 +270,19 @@ class ArtifactStore:
             artifact_type: Determines which content table to scan.
 
         Returns:
-            Mapping of artifact ID to typed model. IDs not found in
-            storage are silently omitted.
+            Mapping of artifact ID to typed model. IDs that the index does not
+            list with this type are silently omitted.
 
         Raises:
-            ArtifactIntegrityError: If persisted content is invalid or an
-                external artifact has no readable location with matching content.
+            ArtifactIntegrityError: If persisted content is missing or invalid, or
+                an external artifact has no readable location with matching content.
         """
         if not artifact_ids:
             return {}
 
-        table_path_str = ArtifactTypeDef.get_table_path(artifact_type)
-
-        result = (
-            self._scan(table_path_str)
-            .filter(pl.col("artifact_id").is_in(artifact_ids))
-            .collect()
+        return self._hydrate_rows(
+            artifact_type, self._read_rows(artifact_type, artifact_ids)
         )
-
-        if result.is_empty():
-            return {}
-
-        return self._hydrate_rows(artifact_type, result)
 
     def _hydrate_rows(
         self,
@@ -485,22 +496,35 @@ class ArtifactStore:
             ``content`` column is raw ``Binary``; the caller is
             responsible for JSON decoding. Empty with correct schema
             when no metrics are found.
+
+        Raises:
+            ArtifactIntegrityError: If a stored metric is missing or does not match
+                its ID.
         """
-        empty = pl.DataFrame(schema={"artifact_id": pl.String, "content": pl.Binary})
-
         if not artifact_ids:
-            return empty
+            return pl.DataFrame(schema={"artifact_id": pl.String, "content": pl.Binary})
+        rows = self._read_rows("metric", artifact_ids)
+        self._check_ids("metric", rows)
+        return rows.select("artifact_id", "content")
 
-        table_path_str = ArtifactTypeDef.get_table_path("metric")
+    def _check_ids(self, artifact_type: str, rows: pl.DataFrame) -> None:
+        """Refuse rows whose content, name or metadata does not match their ID."""
+        model_cls = cast("type[Artifact]", ArtifactTypeDef.get_model(artifact_type))
+        for row in rows.iter_rows(named=True):
+            model_cls.from_row(row)
 
-        result = (
-            self._scan(table_path_str)
-            .filter(pl.col("artifact_id").is_in(artifact_ids))
-            .select(["artifact_id", "content"])
-            .collect()
-        )
+    def _check_names(self, artifact_type: str, artifact_ids: list[str]) -> None:
+        """Check the rows that a curator's unit reads beyond its own inputs.
 
-        return result if not result.is_empty() else empty
+        The rows of its inputs are checked before its result is accepted.
+        """
+        view = self._view
+        if not isinstance(view, FixedStoreView) or view.unit_inputs is None:
+            return
+        others = sorted(set(artifact_ids) - view.unit_inputs)
+        for start in range(0, len(others), _CHECKED_ROWS):
+            rows = self._read_rows(artifact_type, others[start : start + _CHECKED_ROWS])
+            self._check_ids(artifact_type, rows)
 
     @with_read_scope
     @about_artifacts
@@ -525,6 +549,10 @@ class ArtifactStore:
             Mapping of artifact ID to ``original_name``. IDs missing
             from the index, missing from their content table, or with a
             null ``original_name`` are omitted.
+
+        Raises:
+            ArtifactIntegrityError: If a curator asks for the name of an artifact
+                whose stored row is missing or does not match its ID.
         """
         if not artifact_ids:
             return {}
@@ -543,6 +571,7 @@ class ArtifactStore:
             if "original_name" not in schema:
                 continue
 
+            self._check_names(artifact_type, ids)
             df = (
                 self._scan(ArtifactTypeDef.get_table_path(artifact_type))
                 .filter(pl.col("artifact_id").is_in(ids))
