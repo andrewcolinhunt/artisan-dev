@@ -99,6 +99,7 @@ from artisan.storage.cache.retained_identity import (
 )
 from artisan.storage.cache.retained_lookup import (
     RetainedCacheHit,
+    UnitLookup,
     admitted_match_keys,
     lookup_units,
 )
@@ -239,13 +240,14 @@ class CreatorStep:
                     return self.results.reuse(
                         whole, duration_seconds=time.monotonic() - started
                     )
-                hits = lookup_units(
+                lookup = lookup_units(
                     admissions,
                     keys,
                     reader=self.reader,
                     check_cancelled=self.check_cancelled,
                 )
-                self._count_lookup(len(admissions), hits)
+                hits = lookup.hits
+                self._count_lookup(len(admissions), lookup)
             pending = self._record_reuse_and_select_misses(plan, admissions, hits)
             observed, infrastructure_error = self._dispatch_and_collect(
                 pending, software
@@ -542,11 +544,12 @@ class CreatorStep:
         if self.progress:
             self.progress.reuse = reuse
 
-    def _count_lookup(self, units: int, hits: Sequence[RetainedCacheHit]) -> None:
+    def _count_lookup(self, units: int, lookup: UnitLookup) -> None:
         """Give every unit one reason; hits wait until their reuse is recorded."""
         reuse = CacheReuse()
-        reuse.add(MissReason.NO_MATCH, units - len(hits))
-        self._count_reuse(reuse, MissReason.STOPPED_BEFORE_REUSE, len(hits))
+        reuse.add(MissReason.SEARCHED_STORE, lookup.searched_store)
+        reuse.add(MissReason.NO_MATCH, units - len(lookup.hits) - lookup.searched_store)
+        self._count_reuse(reuse, MissReason.STOPPED_BEFORE_REUSE, len(lookup.hits))
 
     def _reuse_metadata(self) -> dict[str, object] | None:
         if self._reuse is None:

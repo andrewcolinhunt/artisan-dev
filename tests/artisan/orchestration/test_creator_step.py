@@ -2844,11 +2844,11 @@ def test_cache_lookup_reads_no_unit_that_does_not_match(
 
     def observed(*args: Any, **kwargs: Any) -> Any:
         reads.clear()
-        hits = lookup(*args, **kwargs)
-        assert hits == ()
+        found = lookup(*args, **kwargs)
+        assert found.hits == ()
         assert not reads
         reads["lookups"] += 1
-        return hits
+        return found
 
     monkeypatch.setattr(admission_io, "_read_admission_record_at", counted)
     monkeypatch.setattr(_creator_step, "lookup_units", observed)

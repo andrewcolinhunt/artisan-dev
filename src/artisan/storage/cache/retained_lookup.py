@@ -28,6 +28,17 @@ class RetainedCacheHit:
         return ResultSelection(self.admission.attempt.assignment, self.receipt)
 
 
+@dataclass(frozen=True)
+class UnitLookup:
+    """Verified hits in unit order, and how many units cannot use their match.
+
+    A result that depends on more of the store than its inputs is not reused.
+    """
+
+    hits: tuple[RetainedCacheHit, ...] = ()
+    searched_store: int = 0
+
+
 def admitted_match_keys(
     admissions: Sequence[AdmissionReference], journal: AssignmentJournal
 ) -> tuple[str | None, ...]:
@@ -54,8 +65,8 @@ def lookup_units(
     *,
     reader: RetainedReader,
     check_cancelled: Callable[[], None],
-) -> tuple[RetainedCacheHit, ...]:
-    """Return a verified hit, in unit order, for every unit that has one.
+) -> UnitLookup:
+    """Find a verified hit for every unit that has one.
 
     Sources may come from different historical steps, including successful units
     of a partially successful step. The controller must durably record each
@@ -64,8 +75,9 @@ def lookup_units(
     """
     wanted = set(keys) - {None}
     if not wanted:
-        return ()
+        return UnitLookup()
     sources: dict[str | None, SealedDelivery] = {}
+    searched = set()
     with reader.committer._read_snapshot(check_cancelled=check_cancelled) as snapshot:
         completed = snapshot.controls.filter(
             (pl.col("state") == "complete")
@@ -75,13 +87,19 @@ def lookup_units(
             candidate = snapshot.selected_control_plan(owner)
             assert isinstance(candidate, RetainedCommitPlan)
             key = candidate.receipt.delivery.attempt.match_key
-            if key not in wanted or key in sources or candidate.read_beyond_inputs:
+            if key not in wanted or key in sources:
+                continue
+            if candidate.read_beyond_inputs:
+                searched.add(key)
                 continue
             snapshot.check_cancelled()
             with reader._capture_inputs(candidate.receipt, snapshot):
                 sources[key] = candidate.receipt
-    return tuple(
-        RetainedCacheHit(admission, sources[key])
-        for admission, key in zip(admissions, keys, strict=True)
-        if key in sources
+    return UnitLookup(
+        tuple(
+            RetainedCacheHit(admission, sources[key])
+            for admission, key in zip(admissions, keys, strict=True)
+            if key in sources
+        ),
+        sum(key in searched - sources.keys() for key in keys),
     )

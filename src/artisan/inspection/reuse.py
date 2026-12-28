@@ -83,10 +83,15 @@ def _comparison(
     recorded = state.metadata.get(CACHE_REUSE_KEY)
     if recorded is None:
         return {
-            "note": "No reuse counts are stored: curator steps only show their "
-            "reason in the run output, and a step may stop before lookup."
+            "note": "No reuse counts are stored: the step was reused as a whole, "
+            "or stopped before it looked for earlier results."
         }
-    if not CacheReuse.model_validate(recorded).no_match:
+    counts = CacheReuse.model_validate(recorded)
+    if counts.searched_store:
+        return {
+            "note": "The curator searches the store, so it runs again each time."
+        }
+    if not counts.no_match:
         return {"note": "No unit ran for lack of a matching earlier result."}
     earlier = [
         item

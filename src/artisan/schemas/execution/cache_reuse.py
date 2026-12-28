@@ -17,6 +17,9 @@ class MissReason(StrEnum):
     OPERATION_NOT_CACHEABLE = "operation_not_cacheable"
     SOFTWARE_NOT_QUALIFIED = "software_not_qualified"
     STORE_READS_CHANGED = "store_reads_changed"
+    # An earlier result matches, but its curator asked the store about more than
+    # its inputs, so the answer may be different now.
+    SEARCHED_STORE = "searched_store"
     NO_MATCH = "no_match"
     # A reusable result was found; the step stopped before recording the reuse.
     STOPPED_BEFORE_REUSE = "stopped_before_reuse"
@@ -27,6 +30,7 @@ _REASON_TEXT = {
     MissReason.OPERATION_NOT_CACHEABLE: "operation is not cacheable",
     MissReason.SOFTWARE_NOT_QUALIFIED: "software not recorded",
     MissReason.STORE_READS_CHANGED: "store reads changed",
+    MissReason.SEARCHED_STORE: "curator searches the store",
     MissReason.NO_MATCH: "no matching earlier result",
 }
 
@@ -41,6 +45,7 @@ class CacheReuse(BaseModel):
     operation_not_cacheable: int = 0
     software_not_qualified: int = 0
     store_reads_changed: int = 0
+    searched_store: int = 0
     no_match: int = 0
     stopped_before_reuse: int = 0
 

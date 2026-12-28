@@ -293,6 +293,9 @@ def test_a_step_is_reused_only_if_it_asked_about_its_own_inputs(
             StepDisposition.EXECUTED,
             StepDisposition.CACHE_HIT if reused else StepDisposition.EXECUTED,
         ]
+        if not reused:
+            counts = step.metadata["cache_reuse"]
+            assert (counts["searched_store"], counts["no_match"]) == (1, 0)
 
 
 def test_an_input_does_not_say_which_step_made_it(

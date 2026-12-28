@@ -110,7 +110,7 @@ def lookup_unit_hits(
         admitted_match_keys(admissions, committer.journal),
         reader=reader,
         check_cancelled=lambda: None,
-    )
+    ).hits
 
 
 def lookup_step_hit(
