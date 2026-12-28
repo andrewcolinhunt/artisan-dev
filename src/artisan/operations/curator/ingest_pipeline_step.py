@@ -13,7 +13,6 @@ import polars as pl
 from pydantic import BaseModel, Field, field_validator
 
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.base.store_access import store_view
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.execution.batch_strategy import BatchStrategy
 from artisan.schemas.execution.curator_result import ArtifactResult
@@ -90,7 +89,6 @@ class IngestPipelineStep(OperationDefinition):
 
     batch_strategy: BatchStrategy = BatchStrategy(job_name="ingest_pipeline_step")  # type: ignore[call-arg]
 
-    @store_view
     def execute_curator(
         self,
         inputs: Mapping[str, pl.DataFrame],

@@ -261,6 +261,7 @@ def _execute_plan(
 ) -> PlanExecution | StreamedResult:
     if assignment.references is not None:
         assert assignment.step_number is not None
+        assert assignment.artifact_store is not None
         return execute_curator_unit(
             assignment.plan,
             assignment.references,

@@ -16,7 +16,6 @@ import polars as pl
 
 from artisan.execution.recording.curator_read_filesystem import CuratorReadFileSystem
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.base.store_access import store_view
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.file_ref import FileRefArtifact
 from artisan.schemas.artifact.types import ArtifactTypes
@@ -72,7 +71,6 @@ class IngestFiles(OperationDefinition):
             A draft artifact of the target type.
         """
 
-    @store_view
     def execute_curator(
         self,
         inputs: Mapping[str, pl.DataFrame],

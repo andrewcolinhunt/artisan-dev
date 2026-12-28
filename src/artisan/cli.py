@@ -158,9 +158,6 @@ def _build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--staging-root")
     replay.add_argument("--local-runner", action="store_true")
     replay.add_argument(
-        "--supply", action="append", default=[], metavar="POINTER=ENV_NAME"
-    )
-    replay.add_argument(
         "--runtime",
         action="append",
         default=[],
@@ -764,8 +761,7 @@ def _execution_replay(args: argparse.Namespace) -> int:
     def payload() -> Any:
         nonlocal outcome
         storage = _storage_config(args)
-        replacements = _replay_replacements(args.supply, pointers=True)
-        runtime = _replay_replacements(args.runtime, pointers=False)
+        runtime = _runtime_replacements(args.runtime)
         try:
             operation = resolve_definition(args.operation)
             definitions = tuple(resolve_definition(item) for item in args.definition)
@@ -785,7 +781,6 @@ def _execution_replay(args: argparse.Namespace) -> int:
             application_modules=args.application_modules,
             step_runner=LocalRunner() if args.local_runner else None,
             runtime_replacements=runtime,
-            configuration_replacements=replacements,
             allow_code_change=args.allow_code_change,
             working_root=Path(args.debug_root).resolve(),
             staging_root=args.staging_root,
@@ -801,22 +796,16 @@ def _execution_replay(args: argparse.Namespace) -> int:
     return code
 
 
-def _replay_replacements(values: Sequence[str], *, pointers: bool) -> dict[str, Any]:
+def _runtime_replacements(values: Sequence[str]) -> dict[str, str]:
     from artisan.errors import ArtisanError, ErrorCode
 
     replacements = {}
     for supplied in values:
         key, separator, variable = supplied.partition("=")
-        if (
-            not separator
-            or not key
-            or not variable
-            or key in replacements
-            or (pointers and not key.startswith("/"))
-        ):
+        if not separator or not key or not variable or key in replacements:
             raise ArtisanError(
                 ErrorCode.REPLAY_CONFIGURATION_INVALID,
-                "Replacements require unique POINTER=ENV_NAME or KEY=ENV_NAME entries",
+                "Replacements require unique KEY=ENV_NAME entries",
                 error_type="config",
             )
         if variable not in os.environ:
@@ -825,14 +814,7 @@ def _replay_replacements(values: Sequence[str], *, pointers: bool) -> dict[str, 
                 "A replacement environment variable is unset",
                 error_type="config",
             )
-        value = os.environ[variable]
-        if pointers:
-            try:
-                replacements[key] = json.loads(value)
-            except ValueError:
-                replacements[key] = value
-        else:
-            replacements[key] = value
+        replacements[key] = os.environ[variable]
     return replacements
 
 

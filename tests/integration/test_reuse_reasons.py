@@ -6,14 +6,13 @@ from typing import Any, ClassVar
 
 import pytest
 from fixtures.retained_execution import NativeRunner, NativeSoftware
-from fixtures.unmarked_curator import ReadLinks
+from fixtures.store_search import ReadLinks
 
 from artisan.inspection import inspect_evidence
 from artisan.operations.curator import Merge
 from artisan.operations.examples import (
     DataGenerator,
     DataTransformer,
-    MetricCalculator,
 )
 from artisan.orchestration import PipelineManager
 from artisan.orchestration._run_display import software_notices
@@ -211,23 +210,19 @@ def test_curator_steps_show_their_reason_in_the_run_output(pipeline_env):
         assert _shown(pipeline, merge(pipeline, source)) == ""
 
 
-def test_changed_store_reads_are_the_curator_reason(pipeline_env):
+def test_a_curator_that_searches_the_store_says_so(pipeline_env):
     with _pipeline(pipeline_env) as (pipeline, _):
         source = _generate(pipeline)
-        for expected in (
-            "not reused: no matching earlier result",
-            "not reused: store reads changed",
-        ):
+        for expected in ("no matching earlier result", "curator searches the store"):
             result = pipeline.run(
                 ReadLinks, inputs={"items": source.output("datasets")}
             )
             assert result.status == StepStatus.SUCCEEDED, result.error
-            assert _shown(pipeline, result) == expected
-            pipeline.run(
-                MetricCalculator,
-                inputs={"dataset": source.output("datasets")},
-                batch_strategy=_ONE_WORKER,
-            )
+            assert _shown(pipeline, result) == f"not reused: {expected}"
+    report = _explain(pipeline_env, pipeline, result)
+    assert report.note == (
+        "The curator searches the store, so it runs again each time."
+    )
 
 
 def test_explanation_prefers_the_earlier_step_of_the_same_name(pipeline_env):

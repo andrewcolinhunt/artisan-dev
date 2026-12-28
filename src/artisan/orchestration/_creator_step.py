@@ -40,7 +40,6 @@ from artisan.execution.recording.retained_replay import (
     record_replay_diagnostic,
     record_selected_failed_replay_diagnostic,
 )
-from artisan.operations.base.store_access import store_access
 from artisan.orchestration._run_display import StepProgress
 from artisan.orchestration.engine.pipeline_inputs import (
     capture_stored_associations,
@@ -1619,11 +1618,7 @@ def _publish_assignment(
                 delta_root=committer.delta_root,
                 fs=committer.fs,
                 verify_stored=read.require_stored,
-                view=(
-                    capture_store_view(read)
-                    if store_access(plan.definition) == "view"
-                    else None
-                ),
+                view=capture_store_view(read),
             )
     return publish_admission(
         attempt,

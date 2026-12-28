@@ -8,9 +8,9 @@ from pathlib import Path
 from typing import ClassVar
 
 import polars as pl
+from fixtures.output_references import reused_by
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
-from fixtures.unmarked_curator import ReadLinks
 from pydantic import BaseModel, Field
 
 from artisan.operations.base.operation_definition import OperationDefinition
@@ -114,12 +114,11 @@ def test_run_cache_hit_has_new_identity_and_original_accepted_outputs(
         result = current.run(RepeatableSource, step_runner=runner)
         assert result.status == StepStatus.SUCCEEDED, result.error
         assert result.disposition == StepDisposition.CACHE_HIT
-        assert runner.curator_launches == 0
+        assert not runner.packs
         assert result.step_run_id != source.step_run_id
-        assert (
-            read_current_step_outputs(pipeline_store(current), result.step_run_id)
-            == accepted
-        )
+        assert read_current_step_outputs(
+            pipeline_store(current), result.step_run_id
+        ) == reused_by(result.step_run_id, accepted)
         state = pipeline_tracker(current).current_state(result.step_run_id)
         assert state.to_step_result().model_dump() == result.model_dump()
         assert result.output("data").source.step_run_id == result.step_run_id
@@ -141,46 +140,6 @@ def test_merge_of_equal_content_from_a_changed_producer_is_reused(
         assert changed.disposition == StepDisposition.EXECUTED
         merged = second.run(Merge, inputs=[changed.output("data")], step_runner=runner)
         assert merged.disposition == StepDisposition.CACHE_HIT, merged.error
-
-
-def test_same_content_from_changed_producer_does_not_reuse_curator_membership(
-    tmp_path: Path,
-) -> None:
-    curator, role = ReadLinks, "items"
-    with _create(tmp_path) as first:
-        runner = NativePipelineRunner(pipeline_store(first))
-        source = first.run(RepeatableSource, step_runner=runner)
-        selected = first.run(
-            curator, inputs={role: source.output("data")}, step_runner=runner
-        )
-        assert selected.status == StepStatus.SUCCEEDED, selected.error
-        accepted = read_current_step_outputs(
-            pipeline_store(first), selected.step_run_id
-        )
-    with _create(tmp_path) as second:
-        runner = NativePipelineRunner(pipeline_store(second))
-        changed = second.run(RepeatableSource, params={"seed": 99}, step_runner=runner)
-        assert changed.disposition == StepDisposition.EXECUTED
-        reused = second.run(
-            curator, inputs={role: changed.output("data")}, step_runner=runner
-        )
-        assert reused.status == StepStatus.SUCCEEDED, reused.error
-        assert reused.disposition == StepDisposition.EXECUTED
-        current = read_current_step_outputs(pipeline_store(second), reused.step_run_id)
-        assert [item.artifact.artifact_id for item in current[0].occurrences] == [
-            item.artifact.artifact_id for item in accepted[0].occurrences
-        ]
-        assert (
-            current[0].occurrences[0].reference != accepted[0].occurrences[0].reference
-        )
-        exact_retry = second.run(
-            curator, inputs={role: changed.output("data")}, step_runner=runner
-        )
-        assert exact_retry.disposition == StepDisposition.CACHE_HIT, exact_retry.error
-        assert (
-            read_current_step_outputs(pipeline_store(second), exact_retry.step_run_id)
-            == current
-        )
 
 
 def test_pipeline_run_ids_are_generated_and_distinct(tmp_path: Path) -> None:

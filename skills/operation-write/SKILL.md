@@ -25,7 +25,7 @@ not duplicate a full signature or configuration catalog in the new operation.
 
 - A **creator** transforms artifacts through preprocess, execute, and postprocess.
   Implement either native `execute_function` or argv-producing `execute_command`.
-- A **curator** selects or ingests content against a captured store view through
+- A **curator** selects or ingests content with a read-only view of the store through
   `execute_curator`. It returns `PassthroughResult`, `ArtifactResult`, or the
   supported `ArtifactStreamResult` contract.
 

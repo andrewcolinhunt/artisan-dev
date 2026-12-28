@@ -8,15 +8,13 @@ from pathlib import Path
 
 import pytest
 from deltalake import DeltaTable
-from deltalake.exceptions import TableNotFoundError
-from fixtures.unmarked_curator import ReadLinks
+from fixtures.store_search import ReadLinks
 
 from artisan.operations.curator import Merge
 from artisan.operations.examples import DataGenerator, MetricCalculator
 from artisan.orchestration import PipelineManager, list_runs
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.io import delta_files
 from artisan.storage.io.retained_store import open_configured_store
 from integration.conftest import _SerialNativePipelineRunner, create_native_pipeline
 
@@ -33,7 +31,7 @@ def _pipeline(root: Path, name: str) -> PipelineManager:
 
 
 def _write_old_run(root: Path) -> str:
-    """Commit creator and curator steps, one of which records table versions."""
+    """Commit creator and curator steps, one of which searches the store."""
     with _pipeline(root, "old") as manager:
         files = manager.run(DataGenerator, params={"count": 2, "seed": 1})
         manager.run(Merge, inputs={"files": files.output("datasets")})
@@ -99,18 +97,3 @@ def test_store_stays_usable_after_the_log_retention_period(
     ) as manager:
         assert manager.get_step(1).status == StepStatus.SUCCEEDED
     assert not _start_of_log_deleted(tmp_path)
-
-
-def test_default_log_cleanup_ends_access_to_a_store_with_table_versions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The aged log above reaches the cleanup that the table property turns off."""
-    monkeypatch.setattr(delta_files, "TABLE_CONFIGURATION", {})
-    _write_old_run(tmp_path)
-    _write_checkpoints_and_age_the_log(tmp_path, timedelta(days=31))
-    with (
-        pytest.RaisesGroup(TableNotFoundError, TableNotFoundError),
-        _pipeline(tmp_path, "new") as manager,
-    ):
-        manager.run(DataGenerator, params={"count": 1, "seed": 3})
-    assert "index" in _start_of_log_deleted(tmp_path)

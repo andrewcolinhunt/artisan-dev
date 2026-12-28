@@ -11,7 +11,6 @@ from typing import Literal
 from uuid import uuid4
 
 from fsspec.utils import get_protocol
-from pydantic import JsonValue
 
 from artisan.composites.base.composite_definition import CompositeDefinition
 from artisan.errors import ArtisanError, ErrorCode, StoreIntegrityError
@@ -19,17 +18,9 @@ from artisan.execution.assignment_transport import CuratorDispatch
 from artisan.execution.recording.retained_replay import read_replay_diagnostic
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.orchestration._creator_step import CreatorStep
-from artisan.orchestration._curator_step import (
-    CuratorStep,
-)
-from artisan.orchestration.curator_replay import (
-    curator_replay_record,
-    prepare_curator_replay,
-)
 from artisan.orchestration.engine.retained_execution_query import (
     read_retained_execution_membership,
 )
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.pipeline_manager import PipelineManager, StepRunner
 from artisan.orchestration.retained_replay import Definition, prepare_retained_replay
 from artisan.orchestration.runners.assignment import AssignmentRunner
@@ -70,7 +61,6 @@ def replay_execution(
     storage: StorageConfig | None = None,
     step_runner: StepRunner | None = None,
     runtime_replacements: Mapping[str, str] | None = None,
-    configuration_replacements: Mapping[str, JsonValue] | None = None,
     allow_code_change: bool = False,
     working_root: Path | None = None,
     staging_root: str | None = None,
@@ -94,8 +84,6 @@ def replay_execution(
         step_runner: Configured provider. Omission selects local only for a source
             whose recorded lifecycle provider was local.
         runtime_replacements: Values for exactly the captured runtime keys.
-        configuration_replacements: Curator configuration values keyed by the
-            captured JSON pointers. Scientific parameters come from the recipe.
         allow_code_change: Explicitly allow different code or resolved software.
         working_root: Absolute parent for fresh, preserved worker diagnostics.
         staging_root: Parent for fresh, preserved staging on the store backend.
@@ -140,71 +128,39 @@ def replay_execution(
             modules,
         )
         resources = runner_resources or RunnerResources.model_validate({})
-        if isinstance(source, CuratorExecutionSource):
-            if not isinstance(runner, CuratorRunner):
-                msg = f"Curator replay requires a CuratorRunner; got {type(runner).__name__}"
-                raise TypeError(msg)
-            if definitions or not issubclass(operation, OperationDefinition):
-                raise _error(
-                    ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
-                    "Curator replay requires one explicit operation class",
-                )
-            replay = prepare_curator_replay(
-                committer,
-                execution_run_id,
-                operation_class=operation,
-                configuration_replacements=configuration_replacements or {},
-                runtime_replacements=dispatch.runtime_env,
-                allow_code_change=allow_code_change,
+        captured = prepare_retained_replay(
+            committer,
+            execution_run_id,
+            registered_definitions=registered,
+            runtime_replacements=dispatch.runtime_env,
+            allow_code_change=allow_code_change,
+        )
+        if captured.plan.recipe.definition.kind == "curator" and not isinstance(
+            runner, CuratorRunner
+        ):
+            msg = (
+                f"Curator replay requires a CuratorRunner; got {type(runner).__name__}"
             )
-            execution: CreatorStep | CuratorStep = CuratorStep(
-                curator_replay_record(replay, runner_name=runner.name),
-                source=replay,
-                tracker=RetainedStepTracker(committer, f"replay-{uuid4().hex}"),
-                runner=runner,
-                dispatch=dispatch,
-                replay_resources=resources,
+            raise TypeError(msg)
+        if captured.plan.definition is not operation:
+            raise _error(
+                ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
+                "Supplied root operation differs from the captured root",
             )
-            manager_dispatch = dispatch
-        else:
-            if not isinstance(runner, AssignmentRunner):
-                msg = (
-                    "Scientific replay requires an AssignmentRunner; "
-                    f"got {type(runner).__name__}"
-                )
-                raise TypeError(msg)
-            if configuration_replacements:
-                raise _error(
-                    ErrorCode.REPLAY_CONFIGURATION_INVALID,
-                    "Scientific replay restores parameters from its captured recipe",
-                )
-            captured = prepare_retained_replay(
-                committer,
-                execution_run_id,
-                registered_definitions=registered,
-                runtime_replacements=dispatch.runtime_env,
-                allow_code_change=allow_code_change,
-            )
-            if captured.plan.recipe.definition.kind == "curator" and not isinstance(
-                runner, CuratorRunner
-            ):
-                msg = f"Curator replay requires a CuratorRunner; got {type(runner).__name__}"
-                raise TypeError(msg)
-            if captured.plan.definition is not operation:
-                raise _error(
-                    ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
-                    "Supplied root operation differs from the captured root",
-                )
-            execution = CreatorStep.from_replay(
-                captured,
-                committer=committer,
-                runner=runner,
-                dispatch=dispatch.for_assignments(),
-                storage=storage,
-                runner_resources=resources,
-            )
-            manager_dispatch = replace(dispatch, runtime_env=captured.runtime_env)
-        manager = _open_manager(committer, execution, manager_dispatch, runner)
+        execution = CreatorStep.from_replay(
+            captured,
+            committer=committer,
+            runner=runner,
+            dispatch=dispatch.for_assignments(),
+            storage=storage,
+            runner_resources=resources,
+        )
+        manager = _open_manager(
+            committer,
+            execution,
+            replace(dispatch, runtime_env=captured.runtime_env),
+            runner,
+        )
     try:
         with manager:
             result = manager._queue_step(execution).result()
@@ -243,7 +199,7 @@ def replay_execution(
 
 def _open_manager(
     committer: RetainedCommitter,
-    execution: CreatorStep | CuratorStep,
+    execution: CreatorStep,
     dispatch: CuratorDispatch,
     runner: StepRunner,
 ) -> PipelineManager:
@@ -292,44 +248,27 @@ def _select_runner(
     committer: RetainedCommitter,
     source: ExecutionSource,
     supplied: StepRunner | None,
-) -> StepRunner:
+) -> AssignmentRunner:
     if supplied is not None:
         if isinstance(supplied, str):
             msg = "Replay providers require an explicit configured instance"
             raise ValueError(msg)
-        if isinstance(source, CuratorExecutionSource):
-            if not isinstance(supplied, CuratorRunner):
-                msg = (
-                    "Curator replay requires a CuratorRunner; "
-                    f"got {type(supplied).__name__}"
-                )
-                raise TypeError(msg)
-        elif not isinstance(supplied, AssignmentRunner):
-            msg = (
-                "Scientific replay requires an AssignmentRunner; "
-                f"got {type(supplied).__name__}"
-            )
+        if not isinstance(supplied, AssignmentRunner):
+            msg = f"Replay requires an AssignmentRunner; got {type(supplied).__name__}"
             raise TypeError(msg)
         if not supplied.name.strip():
             msg = "Replay providers require an explicit configured instance"
             raise ValueError(msg)
         return supplied
-    name: str | None
-    if isinstance(source, CuratorExecutionSource):
-        name = source.admission.record.compute_backend
-    else:
-        step_id = (
-            source.plan.receipt.delivery.attempt.assignment.step_run_id
-            if isinstance(source, ScientificExecutionSource)
-            else source.plan.step_run_id
-        )
-        with committer._read_snapshot() as snapshot:
-            _, attempts = read_step_history(snapshot)
-        names = [
-            item.compute_backend for item in attempts if item.step_run_id == step_id
-        ]
-        name = names[0] if len(names) == 1 else None
-    if name != "local":
+    step_id = (
+        source.plan.receipt.delivery.attempt.assignment.step_run_id
+        if isinstance(source, ScientificExecutionSource)
+        else source.plan.step_run_id
+    )
+    with committer._read_snapshot() as snapshot:
+        _, attempts = read_step_history(snapshot)
+    names = [item.compute_backend for item in attempts if item.step_run_id == step_id]
+    if names != ["local"]:
         raise _error(
             ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
             "Supply a configured provider or explicitly select LocalRunner()",

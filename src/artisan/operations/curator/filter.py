@@ -18,7 +18,6 @@ import polars as pl
 from pydantic import BaseModel, Field
 
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.base.store_access import store_view
 from artisan.schemas.artifact.types import ArtifactTypes
 from artisan.schemas.execution.curator_result import PassthroughResult
 from artisan.schemas.specs.input_spec import InputSpec
@@ -125,7 +124,6 @@ class Filter(OperationDefinition):
 
     params: Params = Params()
 
-    @store_view
     def execute_curator(
         self,
         inputs: Mapping[str, pl.DataFrame],

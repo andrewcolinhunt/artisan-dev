@@ -1,4 +1,4 @@
-"""A curator that does not declare how it reads the store."""
+"""A curator that searches the store."""
 
 from __future__ import annotations
 

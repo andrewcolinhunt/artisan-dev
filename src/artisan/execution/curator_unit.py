@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -51,10 +50,10 @@ def execute_curator_unit(
     *,
     invocation_id: str,
     step_number: int,
+    artifact_store: ArtifactStore,
     sensitive_values: tuple[str, ...] = (),
-    artifact_store: ArtifactStore | None = None,
 ) -> PlanExecution | StreamedResult:
-    """Run the curator on artifact IDs, and on its view of the store if it has one.
+    """Run the curator on artifact IDs and its view of the store.
 
     Returns:
         The input entries that a ``PassthroughResult`` selects, or the finished
@@ -79,14 +78,12 @@ def execute_curator_unit(
         executor.invocation() as paths,
         scientific_phase("execute"),
         curator_resources(paths.files, preserve_working=True),
-        nullcontext()
-        if artifact_store is None
-        else artifact_store._unit_files(cast(str, paths.files)),
+        artifact_store._unit_files(cast(str, paths.files)),
     ):
         result: object = operation.execute_curator(
             inputs=CuratorInput(frames, _load_associated(boundary, artifact_store)),
             step_number=step_number,
-            artifact_store=cast("ArtifactStore", artifact_store),
+            artifact_store=artifact_store,
         )
         if isinstance(result, PassthroughResult):
             _validate_selection(operation, result)
@@ -105,7 +102,7 @@ def execute_curator_unit(
 
 
 def _load_associated(
-    boundary: BoundaryProjection, store: ArtifactStore | None
+    boundary: BoundaryProjection, store: ArtifactStore
 ) -> dict[tuple[str, str], tuple[Artifact, ...]]:
     """Load the artifacts that were captured for each input, by input ID and type."""
     ids = {item.address: item.artifact_id for item in boundary.occurrences}
@@ -115,9 +112,6 @@ def _load_associated(
         ]
         for item in boundary.frozen_context.associations
     }
-    if not members:
-        return {}
-    assert store is not None
     wanted: dict[str, set[str]] = {}
     for (_, kind), found in members.items():
         wanted.setdefault(kind, set()).update(found)

@@ -12,7 +12,6 @@ import polars as pl
 from pydantic import BaseModel, Field
 
 from artisan.operations.base import OperationDefinition
-from artisan.operations.base.store_access import store_free
 from artisan.schemas import (
     ArtifactEmission,
     ArtifactStreamResult,
@@ -70,7 +69,6 @@ class StreamPayloads(OperationDefinition):
 
     params: Params
 
-    @store_free
     def execute_curator(
         self,
         inputs: Mapping[str, pl.DataFrame],

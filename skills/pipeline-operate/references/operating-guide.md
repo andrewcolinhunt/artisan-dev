@@ -73,7 +73,7 @@ from live schemas rather than treating this table as a signature catalogue.
 | Find which settings produced a result | `query_history` | One row per accepted output of every run; see below. |
 | Set ancestors beside results | `project_lineage` | Command line and Python only; join its IDs to the history rows for settings. |
 | Inspect progress | `get_run_status` | `last_status` is the most recently updated step/attempt, not whole-run success. |
-| See why units ran again | `get_run_status`, then `explain_reuse` | `cache_reuse` counts units per reason; `explain_reuse` names changed settings and inputs. Command line and Python only; curator reasons are not stored. |
+| See why units ran again | `get_run_status`, then `explain_reuse` | `cache_reuse` counts units per reason; `explain_reuse` names changed settings and inputs. Command line and Python only. |
 | Diagnose a failure | `diagnose_run` | Suggested actions are hypotheses to verify against logs and provenance. |
 | Inspect accepted outputs | `query_artifacts`, `get_step_result` | `get_step_result` preserves each output `role` and lists `available_roles`; membership references are not quality verdicts. |
 | Discover metric schema & values | `inspect_metrics` | `view="schema"` discovers exact nested paths and unrounded min/max before `assess_outcomes`; `view="values"` reads exact unrounded JSON (`role` auto-selects if unique). |
@@ -227,14 +227,10 @@ execution.
   `max_containers`) preserves `ModalSoftware.software_digest` and reuses cached
   results. Changing `(gpu_count, gpu_type)` or sliced scientific software inputs
   invalidates the cache.
-- **Unexpected downstream cache misses from bare `LocalRunner()`:** Running any
-  upstream creator or curator on bare `LocalRunner()` disables
-  `software_cacheable`, minting fresh producer attribution
-  (`AcceptedOccurrence` or `AcceptedCuratorOccurrence`) in input semantics on
-  every run. That fresh producer identity cascades cache misses into every
-  downstream step, even cacheable Modal steps. Use a prepared
-  `LocalRunner(environment=...)` for upstream local and curator steps whenever
-  downstream reuse is expected.
+- **Steps that run every time:** Bare `LocalRunner()` does not record its software, so
+  its steps are never reused (`software_not_qualified`). A curator that reads more of
+  the store than its inputs is never reused either (`searched_store`). A step after
+  them is reused when it receives the same content in the same order.
 
 ## Explain the conclusion and next action
 

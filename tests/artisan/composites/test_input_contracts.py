@@ -162,7 +162,7 @@ def test_canonical_generator_recipe_bytes_and_digest() -> None:
     ).read_bytes()
     recipe = ExecutionRecipe.model_validate_json(encoded)
     assert canonical_json_bytes(recipe.model_dump(mode="json")) == encoded
-    assert recipe.digest == "19cf966febf04f5cfabd58e76d4865f5"
+    assert recipe.digest == "b1d7cf69b3923ceb4600e8828c375c72"
     assert compile_captured_definition(DataGenerator, recipe).recipe == recipe
 
 
@@ -199,11 +199,11 @@ def test_python_command_records_replay_flag() -> None:
 @pytest.mark.parametrize(
     ("definition", "filename", "digest"),
     [
-        (SharedOffset, "shared-offset.json", "d3f2b75a743f56bfe36087651b3dda28"),
+        (SharedOffset, "shared-offset.json", "45e3e0a3443624157694b01c69c5165d"),
         (
             NestedSharedOffset,
             "nested-shared-offset.json",
-            "32315cad03f96f9acf74987302ac8016",
+            "aea48eca64580c13fdfb52ce6b8c6fc4",
         ),
     ],
 )

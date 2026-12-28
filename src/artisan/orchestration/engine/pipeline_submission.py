@@ -37,7 +37,6 @@ from artisan.composites.base.snapshots import (
 from artisan.execution.recording.commands import CommandRecorder
 from artisan.execution.recording.durable import configuration_recorder
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.base.store_access import store_access
 from artisan.operations.curator.declare_lineage import DeclareLineage
 from artisan.orchestration.engine.pipeline_inputs import (
     FrozenPipelineInputs,
@@ -79,11 +78,6 @@ class CapturedStepRequest:
     def is_curator(self) -> bool:
         """Whether one worker takes the complete input streams of this step."""
         return _is_curator(self.definition)
-
-    @property
-    def reads_store(self) -> bool:
-        """Whether this is a curator that declares no store access and has no recipe."""
-        return _reads_store(self.definition)
 
     def pairs_by_position(self) -> bool:
         """Whether this step declares lineage between the items at equal positions."""
@@ -177,7 +171,7 @@ def freeze_submission(
         msg = "Curators do not support configured calls"
         raise ValueError(msg)
     captured_calls = capture_called_operations(called_operations)
-    params_json = parameter_snapshot(instance, allow_private=_reads_store(definition))
+    params_json = parameter_snapshot(instance)
     recorder = configuration_recorder(instance)
     recorder._learn_json(dict(tool_patch) if tool_patch is not None else None)
     if is_curator and (
@@ -187,8 +181,7 @@ def freeze_submission(
     ):
         msg = "Curator inputs are whole streams; scientific batching is not supported"
         raise ValueError(msg)
-    if not _reads_store(definition):
-        refuse_credentials([parameter_settings(definition.name, params_json)], recorder)
+    refuse_credentials([parameter_settings(definition.name, params_json)], recorder)
     return CapturedStepRequest(
         definition=definition,
         inputs=complete_pipeline_inputs(
@@ -212,10 +205,6 @@ def _is_curator(definition: Definition) -> TypeGuard[type[OperationDefinition]]:
     return issubclass(definition, OperationDefinition) and (
         definition._kind() == "curator"
     )
-
-
-def _reads_store(definition: Definition) -> bool:
-    return _is_curator(definition) and store_access(definition) is None
 
 
 def _model_patch[M: BaseModel](

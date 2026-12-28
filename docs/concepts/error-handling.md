@@ -226,10 +226,11 @@ role/type checks or the validation of its source. See
 
 ### Curator operations in subprocesses
 
-The selected runner places a curator in its own worker. If setup fails before
-the execution context is built, the failed step records the worker's diagnostic
-without an execution ID. A killed worker can also leave only a step-level
-diagnostic. A failure sealed by the worker can have its own execution record.
+The selected runner places a curator in its own worker, as one unit. An error in
+`execute_curator`, or in the iterator that it returned, is recorded as a failed unit
+with its own execution record. Nothing that the curator produced before the error is
+accepted. A killed worker is handled like
+[any other local worker](#when-a-local-worker-dies).
 If worker or managed command cleanup remains unconfirmed, the step fails and
 preserves available workspace and evidence. Output acceptance requires closure.
 

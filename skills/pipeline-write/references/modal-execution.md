@@ -262,10 +262,9 @@ def prepare_families(
   Changing these reuses cached results while recording the actual placement of
   newly executed units in `ExecutionResourcesObservation` under
   `_artisan/diagnostics/` (omitted from `PublicationExport`).
-- **Prevent upstream cache cascades:** Do not run upstream local creators or
-  curators on bare `LocalRunner()`; uncacheable upstream steps generate fresh
-  producer attribution on every run and cause cache misses on all downstream
-  Modal steps. Use a prepared `LocalRunner(environment=...)`.
+- **Upstream local steps:** Creators and curators on bare `LocalRunner()` run every
+  time. Modal steps after them are reused when they receive the same content in the same
+  order. Use a prepared `LocalRunner(environment=...)` to reuse the upstream steps too.
 - **Diagnostic replay:** When replaying a recorded execution after modifying
   code or resolved software, pass `allow_code_change=True` to
   `replay_execution` (from `artisan.orchestration`) or `--allow-code-change` to

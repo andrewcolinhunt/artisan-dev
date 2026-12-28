@@ -62,8 +62,8 @@ Because Execution does not require Orchestration or Storage to run a creator or
 composite, `run_operation` and `Executor` call the Execution layer directly in
 Python and return finalized outputs in memory. `PipelineManager` in
 Orchestration adds admission, caching, batching, remote dispatch, result
-staging, and durable Delta Lake commits. Curators receive an `ArtifactStore`
-for collection queries and run as top-level pipeline steps.
+staging, and durable Delta Lake commits. Curators receive a read-only view of the
+store for collection queries and run as top-level pipeline steps.
 
 (layers-depend-downward-only)=
 Application packages supply their own artifact types and operations through
@@ -98,8 +98,8 @@ selects additional creator or static `CompositeDefinition` calls through
 `CalledOperation`, admission also captures those choices, their fixed
 parameters, and any `runner_resources` overrides for isolated or remote
 callees (nested callbacks beyond depth 1 are rejected). Dispatch configuration
-supplies storage and working locations. A curator has its own admitted
-store-bound request. Both use the same controller acceptance rules.
+supplies storage and working locations. A curator step is one unit that is admitted
+and accepted like a creator unit. Its worker also gets a read-only view of the store.
 
 Incomplete worker output is not accepted as a successful result. Recovery can
 finish verified output only after the controller has recorded its acceptance claim. The orchestrator writes the

@@ -100,8 +100,7 @@ delta_root/
 
 **Provenance tables** store ordered occurrences, exact producer attribution,
 direct relations, collapsed ancestry, and frozen dependency context. Content
-deduplication does not collapse these occurrences. The curator path also records
-its artifact and execution edges.
+deduplication does not collapse these occurrences.
 
 **Orchestration tables** record executions, run membership, cache reuse, step
 state, and logical commit completion. Shared content and result membership have
@@ -206,7 +205,7 @@ permission to become a pipeline result.
 
 ### Why staging directories are sharded
 
-Curator staging and operation scratch paths use a two-level hash shard: the first
+Operation scratch paths use a two-level hash shard: the first
 two and next two characters of the execution run ID become directory levels
 (`{run_id[0:2]}/{run_id[2:4]}/`). This prevents creating a single directory
 with thousands of subdirectories, which would degrade filesystem performance on
@@ -214,12 +213,10 @@ both local and networked filesystems.
 
 ### The sentinel file
 
-The creator's `retained-result.json` seal binds its delivery identity, output
-projection, Parquet inventories, and external file digests. `Merge` uses the same
-seal. Other curators publish
-their sealed `executions.parquet` record last. The controller checks the
-appropriate complete inventory; it never treats a missing output file as a
-successful execution with no outputs.
+A unit's `retained-result.json` seal binds its delivery identity, output
+projection, Parquet inventories, and external file digests. Creators and curators use
+the same seal. The controller checks the complete inventory; it never treats a missing
+output file as a successful execution with no outputs.
 
 Once sealed, the shard is immutable. Provider logs that arrive later are stored
 separately under `_artisan/worker_logs/` in the Delta root; use
@@ -238,7 +235,7 @@ be persisted according to the step's failure policy.
 
 **Consistency checks.** Before selecting a curator result for acceptance, the
 controller checks that every artifact the result references was visible to the
-curator at admission or staged by that same execution. It validates the artifact
+curator at admission or staged by that same unit. It validates the artifact
 types and content and verifies external bytes against the recorded identity.
 
 ---

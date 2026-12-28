@@ -31,7 +31,6 @@ from artisan.execution.assignment_transport import (
     CuratorDispatch,
 )
 from artisan.orchestration._creator_step import CreatorStep
-from artisan.orchestration._curator_step import CuratorStep
 from artisan.orchestration._run_display import StepProgress, run_footer
 from artisan.orchestration._run_output import RunOutput
 from artisan.orchestration._step_queue import RunSteps
@@ -109,7 +108,6 @@ from artisan.utils.configuration_secrets import safe_text, sensitive_environment
 from artisan.utils.logging import RunLogSession, bind_run_log, configure_default_logging
 from artisan.utils.path import uri_join, uri_parent
 
-type _StepAttempt = CreatorStep | CuratorStep
 logger = logging.getLogger(__name__)
 
 
@@ -321,9 +319,9 @@ class PipelineManager:
                     f"got {type(runner).__name__}"
                 )
                 raise TypeError(msg)
-            if not request.reads_store and not isinstance(runner, AssignmentRunner):
+            if not isinstance(runner, AssignmentRunner):
                 msg = (
-                    "Creator operations require an AssignmentRunner; "
+                    "Pipeline steps require an AssignmentRunner; "
                     f"got {type(runner).__name__}"
                 )
                 raise TypeError(msg)
@@ -335,46 +333,29 @@ class PipelineManager:
                 self._dispatch.application_modules,
                 name,
             )
-            step: _StepAttempt
-            if request.reads_store:
-                assert isinstance(runner, CuratorRunner)
-                step = CuratorStep(
-                    record,
-                    source=request,
-                    tracker=self._tracker,
-                    runner=runner,
-                    dispatch=self._dispatch,
-                )
-            else:
-                assert isinstance(runner, AssignmentRunner)
-                step = CreatorStep(
-                    record,
-                    source=request,
-                    tracker=self._tracker,
-                    runner=runner,
-                    dispatch=self._creator_dispatch(),
-                    storage=self._dispatch.storage,
-                )
+            step = CreatorStep(
+                record,
+                source=request,
+                tracker=self._tracker,
+                runner=runner,
+                dispatch=self._creator_dispatch(),
+                storage=self._dispatch.storage,
+            )
             return self._queue_step(step)
 
     def _creator_dispatch(self) -> AssignmentDispatch:
         return self._dispatch.for_assignments()
 
-    def _queue_step(self, execution: _StepAttempt) -> StepFuture:
+    def _queue_step(self, execution: CreatorStep) -> StepFuture:
         """Retain one controller under this manager's run and cleanup ownership."""
         with self._log_context(), self._steps.lock:
             if self._closed:
                 msg = "Pipeline coordinator is closed"
                 raise RuntimeError(msg)
-            expected_dispatch: CuratorDispatch | AssignmentDispatch = (
-                self._dispatch
-                if isinstance(execution, CuratorStep)
-                else self._creator_dispatch()
-            )
             if (
                 execution.tracker.committer is not self._committer
                 or execution.tracker._pipeline_run_id != self.config.pipeline_run_id
-                or execution.dispatch != expected_dispatch
+                or execution.dispatch != self._creator_dispatch()
             ):
                 msg = "Execution controller belongs to another pipeline owner"
                 raise ValueError(msg)
@@ -391,8 +372,7 @@ class PipelineManager:
             execution.progress = StepProgress(
                 record, self._output, self.config.pipeline_run_id
             )
-            if isinstance(execution, CreatorStep):
-                execution.results.capture_selection = self._output is not None
+            execution.results.capture_selection = self._output is not None
             future = self._steps.submit(execution, self._pool)
             self._step_run_ids[record.step_number] = record.step_run_id
             self._next_step = max(self._next_step, record.step_number + 1)
@@ -1218,20 +1198,15 @@ def _start_record(
     recorder._learn_json(diagnostics)
     recorder._learn_json(request.resources)
     recorder._learn_json(request.batch_strategy)
-    if not request.reads_store:
-        refuse_credentials(
-            [parameter_settings(definition.name, request.params_json)], recorder
-        )
+    refuse_credentials(
+        [parameter_settings(definition.name, request.params_json)], recorder
+    )
     return StepStartRecord(
         step_run_id=uuid4().hex,
         step_number=step_number,
         step_name=definition.name if name is None else name,
         operation_class=f"{definition.__module__}.{definition.__qualname__}",
-        params_json=(
-            json.dumps(recorder.sanitize_json(json.loads(request.params_json)))
-            if request.reads_store
-            else request.params_json
-        ),
+        params_json=request.params_json,
         input_refs_json=json.dumps(recorder.sanitize_json(diagnostics)),
         compute_backend=runner_name,
         compute_options_json=json.dumps(

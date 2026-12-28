@@ -266,9 +266,9 @@ for new submissions.
 ### See why a step ran again
 
 The run output ends each step row with the reason its units were not reused.
-Creator steps also store the counts in `StepResult.metadata["cache_reuse"]`,
-and run status returns them as `cache_reuse`. The counts add up to the number of
-units.
+A step also stores the counts in `StepResult.metadata["cache_reuse"]`, and run
+status returns them as `cache_reuse`. The counts add up to the number of units. A
+curator step has one unit.
 
 | Count | Meaning |
 | --- | --- |
@@ -276,18 +276,17 @@ units.
 | `disabled` | `skip_cache` was set for the step or the run |
 | `operation_not_cacheable` | The operation, or one inside the composite, sets `cacheable = False` |
 | `software_not_qualified` | The runner does not record its software |
+| `searched_store` | The curator read more of the store than its inputs, so its result can change when the store does |
 | `no_match` | None of the above |
 | `stopped_before_reuse` | A reusable result was found, but the step stopped before recording the reuse |
 
 A step reused as a whole has no counts, because its `cache_hit` disposition
 says that everything was reused. A step that stopped before looking for earlier
-results has no counts either. `Merge` and `Filter` report their reasons like a creator
-step with one unit. `Filter` always runs, because it searches the store for metrics.
-Other curator steps show their reason only in the run output, where
-`store reads changed` means that what the curator read from the store differs from
-last time. At the end of a run, one line says
-how many steps cannot be reused later because their runner does not record its
-software.
+results has no counts either. `Filter` always runs, because it searches the store for
+metrics. See
+[when a curator is reused](writing-curator-operations.md#when-a-curator-is-reused).
+At the end of a run, one line says how many steps cannot be reused later because
+their runner does not record its software.
 
 For `no_match` units, `explain_reuse` compares the step with the most recent
 earlier attempt of the same operation, preferring one with the same step name:

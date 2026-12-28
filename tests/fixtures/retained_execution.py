@@ -196,6 +196,7 @@ class NativeRunner:
         boundary = captured.record.boundary
         artifacts = captured.artifacts
         if artifacts is None:
+            assert artifact_store is not None
             return execute_curator_unit(
                 plan,
                 boundary,

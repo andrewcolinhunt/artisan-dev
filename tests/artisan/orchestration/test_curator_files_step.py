@@ -15,7 +15,6 @@ from fsspec import AbstractFileSystem
 from pydantic import BaseModel
 
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.base.store_access import store_view
 from artisan.operations.curator import ConsolidateAppendables, IngestCSV
 from artisan.operations.examples import AppendableGenerator
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
@@ -90,7 +89,6 @@ class _SplitLines(OperationDefinition):
     }
     hydrate_inputs: ClassVar[bool] = False
 
-    @store_view
     def execute_curator(
         self,
         inputs: Mapping[str, pl.DataFrame],
@@ -411,7 +409,6 @@ class _WriteFiles(OperationDefinition):
 
     name = "write_files"
 
-    @store_view
     def execute_curator(
         self,
         inputs: Mapping[str, pl.DataFrame],

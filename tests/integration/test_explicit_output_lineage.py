@@ -205,8 +205,6 @@ def test_mixed_input_and_output_lineage_persists_joint_parents(
             (structure.artifact_id, "structures"),
         }
         assert set(parents["target_role"]) == {"metrics"}
-        assert parents["group_id"].null_count() == 0
-        assert parents["group_id"].n_unique() == 1
 
 
 class TwoInputParity(OperationDefinition):
@@ -432,7 +430,6 @@ def test_config_parents_are_operation_declared_once(pipeline_env, declare_all) -
     assert sorted(edges["source_artifact_id"]) == expected
     assert set(edges["source_role"]) == {"referenced"}
     assert set(edges["target_role"]) == {"config"}
-    assert edges["group_id"].null_count() == (0 if declare_all else 1)
 
 
 class DeclarationCreator(OperationDefinition):

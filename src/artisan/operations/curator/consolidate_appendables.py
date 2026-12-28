@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, ClassVar, cast
 import polars as pl
 
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.base.store_access import store_view
 from artisan.schemas.artifact.appendable import AppendableArtifact
 from artisan.schemas.execution.curator_result import ArtifactResult
 from artisan.schemas.specs.input_spec import InputSpec
@@ -63,7 +62,6 @@ class ConsolidateAppendables(OperationDefinition):
         ),
     }
 
-    @store_view
     def execute_curator(
         self,
         inputs: Mapping[str, pl.DataFrame],

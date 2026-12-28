@@ -48,10 +48,9 @@ class AdmissionReference(_AdmissionModel):
 class AdmissionRecord(_AdmissionModel):
     """Required recipe and exact input evidence persisted before dispatch.
 
-    An admission holds a copy of all input content, unless ``inputs_by_reference``
-    says that the content stays in the store. Creators cannot reach the store, so
-    they always get copies. ``view`` lets a curator query the store as it was when
-    it was admitted.
+    An admission holds a copy of all input content, or a ``view``. A view lets a
+    curator query the store as it was when it was admitted, so the content of its
+    inputs stays there. Creators cannot reach the store, so they always get copies.
     """
 
     domain: Literal["artisan.assignment-admission"] = "artisan.assignment-admission"
@@ -64,8 +63,12 @@ class AdmissionRecord(_AdmissionModel):
     external_bindings: tuple[ManagedArtifactBinding, ...] = ()
     access_digest: ContentDigest | None = None
     access_artifact_ids: tuple[ContentDigest, ...] = ()
-    inputs_by_reference: bool = False
     view: StoreView | None = None
+
+    @property
+    def inputs_by_reference(self) -> bool:
+        """Whether the content of the inputs stays in the store."""
+        return self.view is not None
 
     @model_validator(mode="after")
     def _validate_evidence(self) -> Self:
@@ -92,10 +95,7 @@ class AdmissionRecord(_AdmissionModel):
             or self.carriers
             or self.access_digest is not None
         ):
-            msg = "Only a curator can admit inputs by reference, and without copies"
-            raise ValueError(msg)
-        if self.view is not None and not self.inputs_by_reference:
-            msg = "Only a curator that admits inputs by reference can view the store"
+            msg = "Only a curator can view the store, and without copies of its inputs"
             raise ValueError(msg)
         filenames = [item.filename for item in self.tables]
         paths = [item.table_path for item in self.tables]

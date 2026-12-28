@@ -14,7 +14,7 @@ def test_replay_help_exposes_unit_and_diagnostic_options(capsys):
         main(["execution", "replay", "--help"])
     assert caught.value.code == 0
     output = capsys.readouterr().out
-    for flag in ("--debug-root", "--supply", "--local-runner", "--allow-code-change"):
+    for flag in ("--debug-root", "--runtime", "--local-runner", "--allow-code-change"):
         assert flag in output
 
 
@@ -41,8 +41,8 @@ def test_replay_rejects_remote_store_roots_with_config_envelope(tmp_path, capsys
     assert "Remote pipeline stores are currently unsupported" in payload["message"]
 
 
-@pytest.mark.parametrize("supply", ["token=ENV", "/params/token", "/params/token="])
-def test_replay_supply_rejects_values_without_slot_and_name(tmp_path, capsys, supply):
+@pytest.mark.parametrize("supplied", ["=ENV", "TOKEN", "TOKEN="])
+def test_replay_runtime_rejects_values_without_key_and_name(tmp_path, capsys, supplied):
     code = main(
         [
             "execution",
@@ -54,8 +54,8 @@ def test_replay_supply_rejects_values_without_slot_and_name(tmp_path, capsys, su
             str(tmp_path / "delta"),
             "--debug-root",
             str(tmp_path / "debug"),
-            "--supply",
-            supply,
+            "--runtime",
+            supplied,
             "--json",
         ]
     )
@@ -128,7 +128,6 @@ def test_replay_resolves_explicit_definitions_and_replacement_values(
     run = Mock(return_value=outcome)
     monkeypatch.setattr(orchestration, "replay_execution", run)
     monkeypatch.setenv("TEST_RUNTIME_VALUE", '"keep-runtime-quotes"')
-    monkeypatch.setenv("TEST_CONFIG_VALUE", '{"token": "private-value"}')
     code = main(
         [
             "execution",
@@ -143,8 +142,6 @@ def test_replay_resolves_explicit_definitions_and_replacement_values(
             "--debug-root",
             str(tmp_path / "debug"),
             "--local-runner",
-            "--supply",
-            "/params/credentials=TEST_CONFIG_VALUE",
             "--runtime",
             "TOKEN=TEST_RUNTIME_VALUE",
             "--json",
@@ -155,8 +152,5 @@ def test_replay_resolves_explicit_definitions_and_replacement_values(
     assert values["operation"] is DataGenerator
     assert isinstance(values["step_runner"], LocalRunner)
     assert values["runtime_replacements"] == {"TOKEN": '"keep-runtime-quotes"'}
-    assert values["configuration_replacements"] == {
-        "/params/credentials": {"token": "private-value"},
-    }
     assert values["files_root"] == str(tmp_path / "carriers")
-    assert "private-value" not in capsys.readouterr().out
+    assert "keep-runtime-quotes" not in capsys.readouterr().out

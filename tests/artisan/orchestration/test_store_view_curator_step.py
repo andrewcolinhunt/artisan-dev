@@ -23,7 +23,6 @@ from artisan.execution.assignment_transport import (
     WorkerExecutionContext,
 )
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.base.store_access import store_view
 from artisan.operations.curator import Filter, Merge
 from artisan.orchestration.pipeline_manager import PipelineManager
 from artisan.schemas import ExecuteInput, InputSpec, OutputSpec
@@ -60,7 +59,6 @@ class _Look(OperationDefinition):
     hydrate_inputs: ClassVar[bool] = False
     independent_input_streams: ClassVar[bool] = True
 
-    @store_view
     def execute_curator(
         self, inputs: Any, step_number: int, artifact_store: Any
     ) -> PassthroughResult:
@@ -376,17 +374,14 @@ def test_only_a_unit_with_a_view_reaches_the_store(
         pipeline, _Look, _look(monkeypatch, pipeline, source, _index_height)
     )
     assert viewing.store_root == Path(pipeline_store(pipeline).delta_root)
-    merged = pipeline.run(Merge, inputs=[source])
-    for unit in (
-        _unit(pipeline, Transform, made, add=0),
-        _unit(pipeline, Merge, merged),
-    ):
-        record, context = unit
-        assert record.view is None
-        assert context.store_root is None
-        assert open_view(record, context) is None
-        with pytest.raises(StoreIntegrityError, match="admitted with a view"):
-            open_view(record, viewing)
+    merged, _ = _unit(pipeline, Merge, pipeline.run(Merge, inputs=[source]))
+    assert merged.view is not None
+    record, context = _unit(pipeline, Transform, made, add=0)
+    assert record.view is None
+    assert context.store_root is None
+    assert open_view(record, context) is None
+    with pytest.raises(StoreIntegrityError, match="admitted with a view"):
+        open_view(record, viewing)
     with pytest.raises(StoreIntegrityError, match="admitted with a view"):
         open_view(viewed, replace(viewing, store_root=None))
 

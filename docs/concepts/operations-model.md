@@ -34,7 +34,7 @@ queries. They use different lifecycles and input delivery:
 | Lifecycle | `preprocess` → `execute_function` / `execute_command` → `postprocess` | `execute_curator` |
 | Sandboxing | Isolated directories per phase | Isolated process without creator phase directories |
 | Input delivery | Artifact models, optionally hydrated and materialized | DataFrames of artifact IDs |
-| Where it runs | Direct Python (`run_operation`/`Executor`), composites/`CalledOperation`, or pipeline workers | Top-level pipeline workers (store-bound) |
+| Where it runs | Direct Python (`run_operation`/`Executor`), composites/`CalledOperation`, or pipeline workers | Top-level pipeline workers, with a read-only view of the store |
 | Worker dispatch | Built-in `LocalRunner`, optional `ModalRunner`, or external `AssignmentRunner` provider | Built-in `LocalRunner` or external `CuratorRunner` provider |
 | Return type | `ArtifactResult` (from postprocess) | `ArtifactResult`, `ArtifactStreamResult`, or `PassthroughResult` |
 
@@ -145,9 +145,9 @@ Curators return new artifacts as a
 collection (`ArtifactResult`) or stream (`ArtifactStreamResult`), or route
 existing artifact IDs (`PassthroughResult`).
 
-They run in a provider-placed worker with an admitted store view, without the
+They run in a provider-placed worker with a read-only view of the store, without the
 creator's sandbox phases or input materialization. They remain top-level
-pipeline operations; creator composites do not invoke store-bound curators.
+pipeline operations; creator composites do not invoke curators.
 
 ### Three result shapes
 
@@ -163,9 +163,12 @@ staging fails. Streams support static roles and explicit input parents; see
 [streamed curator results](../how-to-guides/writing-curator-operations.md#artifactstreamresult-emit-one-draft-at-a-time).
 
 **`PassthroughResult`** forwards existing artifact IDs without creating artifacts.
-Filter and Merge use this pattern to select which artifacts continue. Both keep
-the order and repeats of their inputs. Filter always runs, because it searches the
-store for metrics.
+Filter and Merge use this pattern to select which artifacts continue. The output keeps
+the order and the repeats of the returned IDs.
+
+A curator that reads only its inputs is reused like a creator. One that searches the
+store always runs, as Filter does. See
+[when a curator is reused](../how-to-guides/writing-curator-operations.md#when-a-curator-is-reused).
 
 ### Explicit lineage in ArtifactResult
 

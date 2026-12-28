@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, ClassVar
 import polars as pl
 
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.base.store_access import store_free
 from artisan.schemas.artifact.types import ArtifactTypes
 from artisan.schemas.execution.curator_result import PassthroughResult
 from artisan.schemas.specs.input_spec import InputSpec
@@ -54,7 +53,6 @@ class Merge(OperationDefinition):
     hydrate_inputs: ClassVar[bool] = False
     independent_input_streams: ClassVar[bool] = True
 
-    @store_free
     def execute_curator(
         self,
         inputs: Mapping[str, pl.DataFrame],

@@ -36,17 +36,18 @@ class MeasuredIngestCSV(IngestCSV):
     params: Params
 
     def execute_curator(self, inputs, step_number, artifact_store):
-        from artisan.execution.recording.stream_recorder import StreamRecorder
+        from artisan.storage.io.streamed_seal import StreamedResultWriter
 
-        cleanup = StreamRecorder.cleanup
+        finish = StreamedResultWriter.finish
         peak_path = self.params.peak_path
         Path(peak_path + ".baseline").write_text(str(peak_rss_bytes()))
 
-        def measured_cleanup(session):
-            cleanup(session)
+        def measured_finish(writer, metadata):
+            result = finish(writer, metadata)
             Path(peak_path).write_text(str(peak_rss_bytes()))
+            return result
 
-        StreamRecorder.cleanup = measured_cleanup
+        StreamedResultWriter.finish = measured_finish
         return super().execute_curator(inputs, step_number, artifact_store)
 
 

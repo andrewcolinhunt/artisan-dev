@@ -119,8 +119,8 @@ return PassthroughResult(
 
 The `passthrough` dict maps output role names to lists of artifact ID strings.
 
-An output role holds each returned artifact once, sorted by ID. `Merge` is an exception:
-its output keeps the order and the repeats of its inputs.
+Return only IDs of inputs; any other ID fails the step. An output role keeps the order
+and the repeats of the returned list.
 
 ### `ArtifactResult` — create new artifacts
 
@@ -290,12 +290,44 @@ for artifact_id in inputs["dataset"]["artifact_id"]:
     metrics = inputs.associated_artifacts(artifact_id, "metric")
 ```
 
-The framework captures all declared memberships before cache lookup. Types and
-exact IDs, including empty memberships, participate in both cache keys and are
-saved for diagnostic replay. The accessor loads that captured membership without
-discovering newer associations. Undeclared primary/type pairs raise `ValueError`.
-Use it instead of live association discovery when those artifacts affect the
-result.
+The framework finds the associated artifacts before it looks for an earlier result.
+They count as inputs: a step is reused only when they are the same, and replay uses
+the same ones. Undeclared primary/type pairs raise `ValueError`. Use this instead of
+searching the store when those artifacts affect the result.
+
+(when-a-curator-is-reused)=
+### When a curator is reused
+
+A curator runs as one unit. Its result is reused when the settings, the software, and
+the content, names, roles and order of its inputs match, and when the curator read
+nothing else from the store. A curator that read more runs again every time, because
+its result can change when the store does. The run output then says
+`curator searches the store`.
+
+| Reading only the inputs | Reading more of the store |
+| --- | --- |
+| `get_artifact`, `get_artifacts_by_type`, `load_metrics_df`, `load_type_map` and `load_original_names` with IDs of inputs or their associated artifacts | The same methods with any other ID |
+| `artifact_store.filesystem.open` for reading the file of an input, as `read_content(fs=...)` does | Any other use of `artifact_store.filesystem` outside `files_root` |
+| Files in `artifact_store.files_root` | Queries such as `artifact_store.provenance`, `load_artifact_ids_by_type` and lineage |
+
+A curator that reads other files, a network service, or another store through its own
+code must set `cacheable = False`, as a creator must.
+
+### Read and write files
+
+Read the file of an input through `artifact_store.filesystem`. The bytes must match the
+digest that was recorded for that input. If the file changed, the step fails, even when
+the curator catches the error.
+
+To write files, use `artifact_store.files_root`. It is an empty directory for one run of
+the step. Return an artifact that names the file, and Artisan checks the file and keeps
+it with the result. Other files in the directory are not kept, and a failed or stopped
+step leaves nothing that a later step can see. A curator cannot write to the store.
+
+### Credentials
+
+Artisan refuses a curator whose parameters contain a credential, as it does for creators.
+See [Supply credentials safely](debugging-executions.md#supply-credentials-safely).
 
 ---
 

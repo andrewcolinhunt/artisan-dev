@@ -186,7 +186,7 @@ with create(SchedulerRunner()) as pipeline:
 """
     errors = _run_application(_CREATE_PIPELINE + program, tmp_path)
     assert f"RuntimeError: {_TEXT}\n" in errors
-    assert f"Prepared local worker failed (1): {_TEXT}\n" in errors
+    assert f"Last worker error output:\n{_TEXT}\n" in errors
 
 
 def test_scheduler_variables_leave_isolated_callback_errors_readable(

@@ -14,7 +14,6 @@ from fixtures.pipeline_store import pipeline_store
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.base.store_access import store_view
 from artisan.operations.curator import DeclareLineage
 from artisan.operations.examples import DataGenerator, MetricCalculator
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
@@ -58,7 +57,6 @@ class _Rank(OperationDefinition):
     outputs: ClassVar = {"data": OutputSpec(artifact_type="csv", required=False)}
     hydrate_inputs: ClassVar[bool] = False
 
-    @store_view
     def execute_curator(
         self,
         inputs: Mapping[str, pl.DataFrame],
@@ -79,7 +77,6 @@ class _RankInOneStep(_Rank):
 
     name = "rank_datasets_in_one_step"
 
-    @store_view
     def execute_curator(
         self,
         inputs: Mapping[str, pl.DataFrame],
@@ -125,7 +122,6 @@ class _Summarize(OperationDefinition):
         "summary": OutputSpec(artifact_type="csv", derives_from={"inputs": ["data"]})
     }
 
-    @store_view
     def execute_curator(
         self,
         inputs: Mapping[str, pl.DataFrame],

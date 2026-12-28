@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Self
 
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.execution.compute.prepared import freeze_runtime_injections
-from artisan.operations.base.store_access import store_access
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import AssignmentAttempt
 from artisan.schemas.execution.storage_config import StorageConfig
@@ -216,7 +215,7 @@ class WorkerExecutionContext:
             preserve_working=dispatch.preserve_working,
             store_root=(
                 dispatch.store_root
-                if store_access(admitted.plan.definition) == "view"
+                if admitted.plan.recipe.definition.kind == "curator"
                 else None
             ),
         )

@@ -153,13 +153,10 @@ Docker, and Apptainer are runner launch choices over the same canonical source.
 Use `skip_cache=True` for an intentional recomputation. Observed software and
 ineligible operations still execute even when a cache policy permits reuse:
 
-- **Upstream bare `LocalRunner()` cascade:** Running any upstream creator or
-  curator on bare `LocalRunner()` disables `software_cacheable`, minting fresh
-  producer attribution (`AcceptedOccurrence` or `AcceptedCuratorOccurrence`) in
-  input semantics on every run. That fresh producer identity cascades cache
-  misses into every downstream step, including cacheable Modal steps. Use a
-  prepared `LocalRunner(environment=...)` for upstream local and curator steps
-  whenever downstream reuse is expected.
+- **Bare `LocalRunner()`:** It does not record its software, so its creators and
+  curators run every time. A later step with a prepared runner is still reused when
+  they produce the same content in the same order. Use a prepared
+  `LocalRunner(environment=...)` to reuse the upstream steps too.
 - **Modal operational vs. scientific cache keys:** Changing operational placement
   knobs (`cpus`, `memory_gb`, `time_limit`, `volumes`, `app_name`, `image_id`,
   `max_containers`) preserves `ModalSoftware.software_digest` and reuses cached

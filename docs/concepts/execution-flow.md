@@ -26,7 +26,7 @@ and `Executor`), see [Operations Model](operations-model.md) and
 ```
 
 The diagram follows a creator. A curator worker calls `execute_curator`
-with the admitted input roles and store view. A creator unit can be accepted
+with the admitted input roles and a view of the store. A creator unit can be accepted
 while its siblings are still running. The step’s published result determines
 which outputs downstream steps can use. See
 [Architecture Overview](architecture-overview.md#the-orchestrator-worker-split).
@@ -238,17 +238,21 @@ an operation error. Set `preserve_working=True` to keep them for diagnosis.
 ### Curator operations: the lightweight path
 
 [Curators](operations-model.md#the-curator-lifecycle) receive input DataFrames
-and a bound store view in a provider-placed worker. They do not use the creator's
+and a read-only view of the store in a provider-placed worker. They do not use the creator's
 sandbox, materialization, or three-phase lifecycle. Process isolation lets the
 operating system reclaim their memory after execution.
 
-`Merge` runs differently. It only selects among its inputs, so its worker gets the
-artifact IDs and no store view. Its step has one unit that is admitted, accepted,
-recovered, and reused like a creator unit. The admission names the producer of each
-input instead of copying its content. The worker never reads that content. The
-controller verifies it, a batch at a time, before it accepts the result, before it
-completes an interrupted step, and before it reuses an earlier result. If a stored row
-or file was changed or removed, the step fails.
+A curator step has one unit that is admitted, accepted, recovered, and reused like a
+creator unit. The admission names the producer of each input instead of copying its
+content, and says which commits the worker can see. Later commits do not change what a
+running curator reads. The controller verifies the content of the inputs, a batch at a
+time, before it accepts the result, before it completes an interrupted step, and before
+it reuses an earlier result. If a stored row or file was changed or removed, the step
+fails.
+
+The result also says whether the curator read more of the store than its inputs. Such a
+result is never reused. See
+[when a curator is reused](../how-to-guides/writing-curator-operations.md#when-a-curator-is-reused).
 
 File ingestion can return an `ArtifactStreamResult`. The worker converts,
 validates, finalizes, and stages one draft before requesting the next. It retains
@@ -325,8 +329,8 @@ Workers never write to shared Delta tables. A creator worker stages selected
 output content, occurrence membership, lineage, and required external files,
 then writes the `StagedResultManifest` to `retained-result.json` as its final
 write. The receipt identifies the delivery and gives the manifest location and
-digest. A curator stages a sealed execution record. For both kinds of worker,
-the controller verifies the admitted owner and file inventory before acceptance.
+digest. A curator worker does the same for its one unit. The controller verifies the
+admitted owner and file inventory before acceptance.
 
 This [staging-commit pattern](storage-and-delta-lake.md#the-staging-commit-pattern)
 isolates worker writes and preserves evidence for verification and recovery.
@@ -419,7 +423,6 @@ An error's phase determines where Artisan records it:
 | Dispatch or unit infrastructure | Caught in step executor (`AssignmentInfrastructureError` halts new dispatches; under `CONTINUE`, healthy active sibling packs drain and commit) | Failed step + `error` diagnostic + already-accepted or drained healthy sibling commits |
 | Local worker process dies or a unit exceeds its time limit | The running unit fails; units that had not started run in a new worker | Results of finished units and other workers, plus the [exit reason](error-handling.md#when-a-local-worker-dies) |
 | Commit (orchestrator) | Attempt becomes `failed` | Error plus any physical records already written |
-| Curator worker fails before sealing a result | Attempt becomes `failed` | Step-level diagnostic. Available worker logs or incomplete staging may remain. |
 
 **Recording failures.** Before an execution is sealed, failure-recording errors
 are combined with the original error in the returned diagnostic. An error after
@@ -430,9 +433,7 @@ failed execution under
 `logs/failures/YYYYMMDD/YYYYMMDDTHHMMSSffffffZ_executionID.log` alongside the
 local Delta root, named by the source execution's UTC start time. Creator
 scientific failure logs record `Run ID`, `Started`, `Phase`, `Error`, each
-`Invocation` call path, and available `Tool Output`. Curator failure logs
-record `Run ID`, `Operation`, `Step`, `Backend`, `Time`, `Error`, and the last
-100 lines of available `Tool Output`.
+`Invocation` call path, and available `Tool Output`.
 
 The default `continue` policy makes a mix of scientific successes and failures
 `partial`; `fail_fast` makes an observed failure fail the step. On a closed
@@ -462,8 +463,8 @@ evidence separately from the step's lifecycle status:
 
 The submitting `PipelineManager` can call `pipeline.cancel_unit(attempt)` with
 an exact identity from `future.dispatched_attempts()`. This read-only tuple is
-a snapshot of the creator units dispatched so far. It is empty before launch
-and for cache-only steps and curator steps other than `Merge`. Select a unit by its
+a snapshot of the units dispatched so far. It is empty before launch
+and for cache-only steps. A curator step has one unit. Select a unit by its
 `attempt.assignment.unit_index` and check the cancellation acknowledgement
 because the unit may finish after the snapshot. Artisan records that
 the unit's result cannot be accepted, then asks the runner to stop that unit.

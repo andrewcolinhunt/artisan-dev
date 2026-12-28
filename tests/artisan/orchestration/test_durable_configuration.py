@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping
+from functools import partial
 from pathlib import Path
-from typing import Any
 
 import polars as pl
 import pytest
+from fixtures.composition_operations import Transform
 from fixtures.pipeline_store import pipeline_store
 from fixtures.retained_pipeline import NativePipelineRunner
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, SecretStr
 
 from artisan.operations.base import OperationDefinition
 from artisan.operations.curator import IngestCSV
@@ -27,31 +29,21 @@ from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage import ArtifactStore
 
 
-class NestedSecret(BaseModel):
-    value: SecretStr = Field(validation_alias="supplied")
-
-
 class DurableCurator(OperationDefinition):
     name = "durable_configuration_curator"
 
     class Params(BaseModel):
-        """Private and public curator configuration.
+        """Public curator configuration.
 
         Attributes:
-            nested: Nested private credential.
-            token_count: Credential scalar.
-            secret_flag: Credential Boolean.
             label: Public diagnostic.
             fail: Whether authored execution fails.
         """
 
-        nested: NestedSecret
-        token_count: int = 2
-        secret_flag: bool = True
         label: str = "public value"
         fail: bool = False
 
-    params: Params
+    params: Params = Params()
 
     def execute_curator(
         self,
@@ -59,7 +51,7 @@ class DurableCurator(OperationDefinition):
         step_number: int,
         artifact_store: ArtifactStore,
     ) -> ArtifactResult:
-        value = self.params.nested.value.get_secret_value()
+        value = os.environ["DURABLE_API_KEY"]
         if self.params.fail:
             message = f"failed with {value}"
             raise RuntimeError(message)
@@ -97,7 +89,7 @@ def test_initial_pending_row_and_every_terminal_copy_are_safe(
 ) -> None:
     with _manager(tmp_path) as manager:
         raw = "durable-nested-plaintext"
-        params = {"nested": {"supplied": raw}, "fail": outcome == "failure"}
+        monkeypatch.setenv("DURABLE_API_KEY", raw)
         if outcome == "cancel":
             manager.cancel()
         create = RetainedStepTracker.create_attempt
@@ -124,7 +116,7 @@ def test_initial_pending_row_and_every_terminal_copy_are_safe(
         result = manager.run(
             DurableCurator,
             inputs=[] if outcome == "skip" else None,
-            params=params,
+            params={"fail": outcome == "failure"},
             runner_resources={"extra": {"api_token": resource_secret}},
             step_runner=NativePipelineRunner(pipeline_store(manager)),
         )
@@ -153,7 +145,6 @@ def test_initial_pending_row_and_every_terminal_copy_are_safe(
             assert _rows(manager, "artifacts/csvs")["content"].to_list() == [
                 raw.encode()
             ]
-        assert params["nested"]["supplied"] == raw
         assert raw not in caplog.text
         for document in Path(manager.config.delta_root).rglob("*.json"):
             assert raw not in document.read_text()
@@ -161,26 +152,13 @@ def test_initial_pending_row_and_every_terminal_copy_are_safe(
     assert raw not in Path(manager.log_path).read_text()
 
 
-def test_invalid_private_parameter_rejects_before_pending(tmp_path: Path) -> None:
-    with _manager(tmp_path) as manager:
-        params: dict[str, Any] = {
-            "nested": {"supplied": "private-value"},
-            "token_count": "invalid-credential-number",
-        }
-        with pytest.raises(ValueError):
-            manager.submit(DurableCurator, params=params)
-        assert _rows(manager, TablePath.STEPS).is_empty()
-        assert params["nested"]["supplied"] == "private-value"
-
-
-def test_dynamic_curator_marker_overlap_survives_cache_and_reopen(
-    tmp_path: Path,
+def test_redacted_metadata_survives_cache_and_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    params = {"nested": {"supplied": "red"}}
+    monkeypatch.setenv("DURABLE_API_KEY", "durable-reused-plaintext")
     with _manager(tmp_path) as manager:
         first = manager.run(
             DurableCurator,
-            params=params,
             step_runner=NativePipelineRunner(pipeline_store(manager)),
         )
         assert first.status == StepStatus.SUCCEEDED
@@ -191,27 +169,19 @@ def test_dynamic_curator_marker_overlap_survives_cache_and_reopen(
         storage=manager.config.storage,
         preserve_staging=True,
     ) as resumed:
-        cached = resumed.run(
-            DurableCurator,
-            params=params,
-            step_runner=NativePipelineRunner(pipeline_store(resumed)),
-        )
+        runner = NativePipelineRunner(pipeline_store(resumed))
+        cached = resumed.run(DurableCurator, step_runner=runner)
         assert cached.status == StepStatus.SUCCEEDED
         assert cached.disposition == StepDisposition.CACHE_HIT
         assert cached.metadata["alias"] == "<redacted>"
-        assert _rows(resumed, TablePath.EXECUTIONS).height == 1
-        assert _rows(resumed, TablePath.CACHE_REUSE).height == 1
+        assert not runner.packs
         assert cached.output_roles == first.output_roles == frozenset({"actual"})
     with _manager(tmp_path) as fresh:
-        cached_again = fresh.run(
-            DurableCurator,
-            params=params,
-            step_runner=NativePipelineRunner(pipeline_store(fresh)),
-        )
+        runner = NativePipelineRunner(pipeline_store(fresh))
+        cached_again = fresh.run(DurableCurator, step_runner=runner)
         assert cached_again.disposition == StepDisposition.CACHE_HIT
         assert cached_again.metadata["alias"] == "<redacted>"
-        assert _rows(fresh, TablePath.EXECUTIONS).height == 1
-        assert _rows(fresh, TablePath.CACHE_REUSE).height == 2
+        assert not runner.packs
     with PipelineManager.resume(
         fresh.config.delta_root,
         fresh.config.staging_root,
@@ -236,45 +206,28 @@ def test_rejected_input_uri_remains_redacted_in_pending_and_failure(
         )
 
 
-def test_private_curator_parameter_digest_preserves_typed_secret_values() -> None:
-    from artisan.execution.curator_definition import capture_curator_definition
-    from artisan.orchestration.engine.pipeline_submission import freeze_submission
-
-    snapshots = []
-    for value in ("private-first", "private-second"):
-        submission = freeze_submission(
-            DurableCurator, params={"nested": {"supplied": value}}
-        )
-        restored = submission.instantiate()
-        assert restored.params.nested.value.get_secret_value() == value
-        contract = capture_curator_definition(restored)
-        assert value not in contract.model_dump_json()
-        assert value not in repr(submission)
-        snapshots.append(contract.params_digest)
-    assert snapshots[0] != snapshots[1]
-
-
-def test_scientific_secret_parameters_remain_rejected_without_disclosure() -> None:
-    from fixtures.composition_operations import Transform
-
+@pytest.mark.parametrize("operation", [Transform, DurableCurator])
+def test_secret_parameters_are_rejected_without_disclosure(
+    operation: type[OperationDefinition],
+) -> None:
     from artisan.composites.base.compiler import compile_definition
     from artisan.orchestration.engine.pipeline_submission import freeze_submission
 
-    class PrivateCreator(Transform):
-        name = "private_scientific_rejected"
+    class Private(operation):
+        name = "private_parameters_rejected"
 
         class Params(BaseModel):
             """Private fixture parameters.
 
             Attributes:
-                credential: Typed secret which cannot enter a scientific recipe.
+                credential: Typed secret which cannot enter a recipe.
             """
 
             credential: SecretStr
 
         params: Params
 
-    for prepare in (compile_definition, freeze_submission):
+    for prepare in (partial(compile_definition, allow_curator=True), freeze_submission):
         with pytest.raises(ValueError) as error:
-            prepare(PrivateCreator, params={"credential": "private-scientific-value"})
+            prepare(Private, params={"credential": "private-scientific-value"})
         assert "private-scientific-value" not in str(error.value)

@@ -167,7 +167,7 @@ def publish_reference_admission(
     delta_root: str,
     fs: AbstractFileSystem,
     verify_stored: StoredInputVerifier,
-    view: StoreView | None = None,
+    view: StoreView,
 ) -> AdmissionReference:
     """Publish inputs whose content stays in the store, without reading it.
 
@@ -181,7 +181,6 @@ def publish_reference_admission(
         recipe=recipe,
         boundary=boundary,
         tables=(),
-        inputs_by_reference=True,
         view=view,
     )
     _validate_input_contract(record.recipe, record.boundary)

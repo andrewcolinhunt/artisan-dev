@@ -210,10 +210,9 @@ correct parents. That responsibility belongs to the operation and its tests.
 
 ## Edge types
 
-Artifact provenance has directed parent-to-derived relations. Retained creator
+Artifact provenance has directed parent-to-derived relations. Retained
 results address exact occurrences; public content-level graph views can project
-those relations onto artifact IDs. Curator evidence also uses
-`ArtifactProvenanceEdge` records.
+those relations onto artifact IDs.
 
 Four edge patterns appear in practice:
 
@@ -221,7 +220,7 @@ Four edge patterns appear in practice:
 |---------|-------------|---------|
 | Input -> Output | Standard derivation | `sample_001.csv` -> `sample_001_transformed.csv` |
 | Output -> Output | Same-execution derivation | `data_001.dat` -> `data_001_metrics.json` |
-| Co-input -> Output | Joint derivation (shared `group_id`) | `{dataset_a, dataset_b}` -> `comparison_report` |
+| Co-input -> Output | Joint derivation | `{dataset_a, dataset_b}` -> `comparison_report` |
 | Config reference | Configuration referencing an artifact | `referenced_artifact` -> `execution_config` |
 
 All parents declared for one output occurrence form one joint derivation.
@@ -249,9 +248,8 @@ finalize to the same artifact ID. Authors do not supply a grouping hash.
 | Join(left_table, right_table) | Requires both tables | Co-input |
 
 All exact parents of an output occurrence belong to that derivation. Equal
-content from separate producers does not erase producer attribution. Content-level
-edge views may assign a `group_id` to joint parents for graph display; that
-display label is not the identity of the original occurrences.
+content from separate producers does not erase producer attribution. The `group_id`
+column of content-level edge views is empty.
 
 ### How multi-input pairing works
 

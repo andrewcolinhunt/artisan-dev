@@ -26,7 +26,6 @@ from artisan.composites.base.snapshots import (
     parameter_class,
 )
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.base.store_access import store_access
 from artisan.schemas.composites.plan import ExecutionRecipe, InvocationPolicy
 from artisan.schemas.enums import GroupByStrategy
 from artisan.schemas.execution.batch_strategy import BatchStrategy
@@ -163,7 +162,9 @@ def _compile_instance(
     recipe = selection.apply_and_snapshot(instance)
     if isinstance(instance, OperationDefinition):
         if instance._kind() == "curator":
-            _validate_curator(instance, allowed=allow_curator)
+            if not allow_curator:
+                msg = "Curators cannot run inside compositions or standalone executors"
+                raise ValueError(msg)
         else:
             _validate_creator_policy(instance, nested=bool(stack))
         return CompiledPlan(
@@ -184,15 +185,6 @@ def _definition_class(value: object) -> Definition:
         msg = "Calls require an operation or composite definition class"
         raise TypeError(msg)
     return value
-
-
-def _validate_curator(instance: OperationDefinition, *, allowed: bool) -> None:
-    if not allowed:
-        msg = "Curators cannot run inside compositions or standalone executors"
-        raise ValueError(msg)
-    if store_access(type(instance)) is None:
-        msg = f"Curator {instance.name!r} reads the store, so it has no recipe"
-        raise ValueError(msg)
 
 
 def _validate_creator_policy(instance: OperationDefinition, *, nested: bool) -> None:

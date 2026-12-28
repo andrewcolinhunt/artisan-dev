@@ -1,4 +1,4 @@
-"""A curator that never reads the store runs as one unit on creator records."""
+"""A curator runs as one unit on the records of a creator."""
 
 from __future__ import annotations
 
@@ -22,12 +22,10 @@ from fixtures.composition_operations import (
 from fixtures.pipeline_store import pipeline_store
 from fixtures.reference_ops import AssociationConsumer, ReferenceConsumer
 from fixtures.retained_pipeline import NativePipelineRunner
-from fixtures.unmarked_curator import ReadLinks
 from pydantic import BaseModel, Field
 
 from artisan.composites.base.compiler import compile_definition
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.base.store_access import store_free
 from artisan.operations.curator import Filter, Merge
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.engine.retained_inputs import _InputSources
@@ -74,11 +72,9 @@ class _Select(OperationDefinition):
     hydrate_inputs: ClassVar[bool] = False
     independent_input_streams: ClassVar[bool] = True
 
-    @store_free
     def execute_curator(
         self, inputs: Any, step_number: int, artifact_store: Any
     ) -> Any:
-        assert artifact_store is None
         return _ANSWER["now"](
             {role: frame["artifact_id"].to_list() for role, frame in inputs.items()}
         )
@@ -110,11 +106,9 @@ class _Stream(OperationDefinition):
     hydrate_inputs: ClassVar[bool] = False
     independent_input_streams: ClassVar[bool] = True
 
-    @store_free
     def execute_curator(
         self, inputs: Any, step_number: int, artifact_store: Any
     ) -> ArtifactStreamResult:
-        assert artifact_store is None
         ids = {role: frame["artifact_id"].to_list() for role, frame in inputs.items()}
         answer = _ANSWER["now"](ids)
         if isinstance(answer, ArtifactStreamResult):
@@ -490,25 +484,9 @@ def test_a_credential_parameter_is_refused_as_for_creators(
 def test_only_a_pipeline_step_compiles_a_curator() -> None:
     with pytest.raises(ValueError, match="Curators cannot run inside compositions"):
         compile_definition(Merge)
-    with pytest.raises(ValueError, match="'test_read_links' reads the store"):
-        compile_definition(ReadLinks, allow_curator=True)
     recipe = compile_definition(Merge, allow_curator=True).recipe
     assert recipe.definition.kind == "curator"
     assert recipe.runtime_defined_inputs
-
-
-def test_an_overridden_method_loses_the_declaration(pipeline: PipelineManager) -> None:
-    class Overridden(Merge):
-        name = "input_selection_overridden"
-
-        def execute_curator(self, inputs: Any, *args: Any, **options: Any) -> Any:
-            return super().execute_curator(inputs, *args, **options)
-
-    source = _source(pipeline, 1)
-    result = pipeline.run(Overridden, inputs=[source])
-    assert result.status == StepStatus.SUCCEEDED
-    assert isinstance(pipeline.runner, NativePipelineRunner)
-    assert pipeline.runner.curator_launches == 1
 
 
 def test_a_stream_makes_new_artifacts_from_inputs_it_did_not_read(

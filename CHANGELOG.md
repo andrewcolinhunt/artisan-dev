@@ -7,8 +7,8 @@ User-facing changes are recorded here using
 
 ### Added
 
-- See why a step ran again. The run output gives each step's reason, creator
-  steps count reused and recomputed units in
+- See why a step ran again. The run output gives each step's reason, each step
+  counts reused and recomputed units in
   `StepResult.metadata["cache_reuse"]`, and `artisan inspect run explain_reuse`
   names the settings and inputs that differ from the previous attempt. Curator
   operations can no longer set a `cache_reuse` metadata key. See
@@ -109,6 +109,17 @@ User-facing changes are recorded here using
 - **`with_associated` finds the children that `DeclareLineage` declared** wherever the
   same parents are used. Before, it found them only for parents that a curator had
   passed on. `DeclareLineage` also keeps the order and the repeats of its children.
+- **Every curator runs as one unit, recorded like a creator's.** Outputs keep the order
+  and the repeats of the returned list; before, each artifact was in the output once,
+  sorted by ID. A curator that reads only its inputs is reused when it receives equal
+  content. One that reads more of the store runs every time, and `searched_store` counts
+  it in `cache_reuse`. A `PassthroughResult` may name only inputs of the step. A curator now stores its reuse counts, fails when a file of one of
+  its inputs changed, and is refused when its parameters contain a credential. The
+  `FileRefArtifact` that `convert_file` receives has no `origin_step_number`. Runner
+  providers get a curator's unit through `resolve` and `launch`. `replay_execution` has
+  no `configuration_replacements`, and `artisan execution replay` no `--supply`, because
+  no parameter can hold a credential. See
+  [when a curator is reused](docs/how-to-guides/writing-curator-operations.md#when-a-curator-is-reused).
 - **A curator writes files into a directory of its own.** `artifact_store.files_root`
   is an empty directory for one run of the step, and Artisan keeps the files that the
   result names. Two runs that wrote the same path used to replace each other's file.

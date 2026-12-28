@@ -18,7 +18,6 @@ from pydantic import Field
 
 from artisan.composites import CompositeContext, CompositeDefinition
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.operations.base.store_access import store_free
 from artisan.operations.curator import DeclareLineage, Filter, Merge
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.engine.zip_ancestry import (
@@ -476,7 +475,6 @@ class _Reverse(OperationDefinition):
     hydrate_inputs: ClassVar[bool] = False
     independent_input_streams: ClassVar[bool] = True
 
-    @store_free
     def execute_curator(
         self, inputs: Any, step_number: int, artifact_store: Any
     ) -> PassthroughResult:

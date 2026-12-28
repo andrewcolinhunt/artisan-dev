@@ -21,7 +21,7 @@ from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
 from artisan.orchestration import pipeline_manager as module
 from artisan.orchestration.engine.retained_step_results import RetainedStepResults
 from artisan.orchestration.pipeline_manager import PipelineManager
-from artisan.orchestration.runners.curator import CuratorLaunchError
+from artisan.orchestration.runners.assignment import AssignmentLaunchError
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.orchestration.step_lifecycle import (
@@ -305,14 +305,14 @@ def test_finalize_unknown_preserves_owners_and_closes_only_log_sink(
 
     def fail(*args: object, **kwargs: object) -> None:
         msg = "curator startup did not establish closure"
-        raise CuratorLaunchError(
+        raise AssignmentLaunchError(
             msg,
             handles=(),
             worker_owners=(owner,),
             cancellation=CancellationAcknowledgement(CancellationStatus.UNKNOWN),
         )
 
-    monkeypatch.setattr(pipeline.runner, "launch_curator", fail)
+    monkeypatch.setattr(pipeline.runner, "launch", fail)
     result = pipeline.run(DynamicCurator)
     assert result.status == StepStatus.FAILED
     for _ in range(2):

@@ -20,6 +20,7 @@ from artisan.schemas.execution.assignment import (
     SealedDelivery,
     SuccessfulDelivery,
 )
+from artisan.schemas.execution.store_view import StoreView
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import BoundaryProjection
 from artisan.storage.io.admission import publish_reference_admission
@@ -114,5 +115,6 @@ class StreamedCase:
             delta_root=committer.delta_root,
             fs=committer.fs,
             verify_stored=lambda _: None,
+            view=StoreView(sequence=0, commits_digest="0" * 32),
         )
         committer.journal.admit(attempt, admission_digest=reference.record_digest)
