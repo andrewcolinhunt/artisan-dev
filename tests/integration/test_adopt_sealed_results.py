@@ -1118,24 +1118,71 @@ def test_damaged_referenced_stored_input_refused_on_adoption(tmp_path: Path) -> 
 
 
 def test_damaged_referenced_stored_input_refused_after_unit_commit_before_step_plan(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Finishing already-committed units before StepResultPlan must verify stored inputs."""
+    from artisan.operations.curator import Merge
+    from artisan.operations.examples import AppendableGenerator
     from artisan.storage.io.step_result_plan import read_step_result_plan
 
-    run_id, step_run_id = interrupt_pipeline(tmp_path, "consolidate", None, "complete")
-    with closing(open_configured_store(str(tmp_path / "delta"))) as check:
-        assert read_step_result_plan(check.delta_root, step_run_id, check.fs) is None
-    managed_files = sorted(
+    # Run 1 produces managed AppendableArtifact carriers under files/.
+    with open_pipeline(tmp_path, "producer") as producer:
+        gen = producer.run(
+            AppendableGenerator,
+            params={"count": 4, "num_files": 2, "seed": 7},
+            name="gen",
+        )
+        assert gen.status is StepStatus.SUCCEEDED
+        producer_run_id = producer.config.pipeline_run_id
+    run1_files = sorted(
         path for path in (tmp_path / "files").rglob("*") if path.is_file()
     )
-    assert managed_files
-    # Corrupt every managed file so the input carrier referenced by consolidate is damaged.
-    for path in managed_files:
-        path.write_bytes(b"corrupted-stored-input")
+    assert run1_files
 
-    with pytest.raises(StoreIntegrityError):
-        _resume(tmp_path, run_id)
+    # Run 2 runs Merge referencing Run 1's outputs and crashes after unit commit
+    # completes in LOGICAL_COMMITS, right before StepResultPlan is written.
+    consumer = open_pipeline(tmp_path, "consumer")
+    consumer_run_id = consumer.config.pipeline_run_id
+    source_out = consumer.get_step(0, pipeline_run_id=producer_run_id).output("records")
+
+    def crash_before_step_plan(
+        _self: RetainedStepResults, _step_run_id: str, **_kwargs: Any
+    ) -> Any:
+        msg = "controller died after unit commit before StepResultPlan"
+        raise _SimulatedCrashError(msg)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            RetainedStepResults, "publish_step_result", crash_before_step_plan
+        )
+        future = consumer.submit(
+            Merge,
+            inputs={"left": source_out, "right": source_out},
+            name="merged",
+        )
+        with pytest.raises(_SimulatedCrashError):
+            future.result()
+    step_run_id = future.output("merged").source.step_run_id
+    consumer._committer.close()
+
+    with closing(open_configured_store(str(tmp_path / "delta"))) as check:
+        assert read_step_result_plan(check.delta_root, step_run_id, check.fs) is None
+        states = [
+            s
+            for s in check.journal.all_states()
+            if s.attempt.assignment.step_run_id == step_run_id
+        ]
+        assert len(states) == 1
+        assert states[0].winner is not None
+        owner = f"retained_result:{states[0].attempt.assignment.assignment_id}"
+        controls = check._controls().filter(pl.col("logical_commit_id") == owner)
+        assert controls["state"].to_list() == ["complete"]
+
+    # Corrupt ONLY Run 1's stored input carrier (Run 2 wrote no carriers of its own).
+    run1_files[0].write_bytes(b"corrupted-stored-input")
+
+    with pytest.raises(StoreIntegrityError, match="Selected full carrier changed"):
+        _resume(tmp_path, consumer_run_id)
 
     with closing(open_configured_store(str(tmp_path / "delta"))) as check:
         assert read_step_result_plan(check.delta_root, step_run_id, check.fs) is None
