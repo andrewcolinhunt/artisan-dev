@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
@@ -110,7 +111,13 @@ class ArtifactStore:
 
     @property
     def files_root(self) -> str | None:
-        """Root URI/path for Artisan-managed external files."""
+        """Root URI/path for Artisan-managed external files.
+
+        For a curator's unit this is an empty directory of its own. The files that
+        its result names are captured before the directory is removed.
+        """
+        if self._unit_fs is not None:
+            return self._unit_fs.files_root
         self._note_wider_read()
         return self._files_root
 
@@ -135,18 +142,24 @@ class ArtifactStore:
         A curator's unit reads the files of its inputs through it from verified
         copies. Any other use counts as a wider read.
         """
-        view = self._view
-        if isinstance(view, CuratorView) and view.unit_inputs is not None:
-            if self._unit_fs is None:
-                self._unit_fs = UnitFileSystem(view, self._fs)
+        if self._unit_fs is not None:
             return cast("AbstractFileSystem", self._unit_fs)
-        if isinstance(view, CuratorView):
-            view.exclude_cache("untracked_filesystem_access")
+        if isinstance(self._view, CuratorView):
+            self._view.exclude_cache("untracked_filesystem_access")
         return self._fs
 
-    def _close_files(self) -> None:
-        """Finish the reads of a curator's unit, and fail if a file had changed."""
-        if self._unit_fs is not None:
+    @contextmanager
+    def _unit_files(self, directory: str) -> Iterator[None]:
+        """Give a curator's unit its own ``files_root``, and check what it reads.
+
+        Raises:
+            ArtifactIntegrityError: If a file of an input was not as recorded.
+        """
+        assert isinstance(self._view, CuratorView)
+        self._unit_fs = UnitFileSystem(self._view, self._fs, directory)
+        try:
+            yield
+        finally:
             self._unit_fs.close()
 
     @with_read_scope

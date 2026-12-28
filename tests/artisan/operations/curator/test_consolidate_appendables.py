@@ -78,8 +78,8 @@ class TestConsolidateBasicExecution:
         worker_b = f"{root}/workers/b/records.jsonl"
         fs.makedirs(f"{root}/workers/a", exist_ok=True)
         fs.makedirs(f"{root}/workers/b", exist_ok=True)
-        _write_jsonl(fs, worker_a, [{"record_id": "rec_0", "values": {"x": 1}}])
-        _write_jsonl(fs, worker_b, [{"record_id": "rec_1", "values": {"x": 2}}])
+        _write_jsonl(fs, worker_a, [{"record_id": "rec_0", "values": {"x": 1.0}}])
+        _write_jsonl(fs, worker_b, [{"record_id": "rec_1", "values": {"x": 1.0}}])
 
         art_0 = _make_appendable_artifact("rec_0", worker_a)
         art_1 = _make_appendable_artifact("rec_1", worker_b)
@@ -219,9 +219,9 @@ class TestConsolidateAppendablesBackendParametrized:
         fs.makedirs(f"{root}/workers/a", exist_ok=True)
         fs.makedirs(f"{root}/workers/b", exist_ok=True)
         with fs.open(worker_a, "w") as f:
-            f.write(json.dumps({"record_id": "rec_0", "values": {"x": 1}}) + "\n")
+            f.write(json.dumps({"record_id": "rec_0", "values": {"x": 1.0}}) + "\n")
         with fs.open(worker_b, "w") as f:
-            f.write(json.dumps({"record_id": "rec_1", "values": {"x": 2}}) + "\n")
+            f.write(json.dumps({"record_id": "rec_1", "values": {"x": 1.0}}) + "\n")
 
         art_0 = _make_appendable_artifact("rec_0", worker_a)
         art_1 = _make_appendable_artifact("rec_1", worker_b)

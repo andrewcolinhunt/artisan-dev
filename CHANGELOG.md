@@ -109,6 +109,11 @@ User-facing changes are recorded here using
 - **`with_associated` finds the children that `DeclareLineage` declared** wherever the
   same parents are used. Before, it found them only for parents that a curator had
   passed on. `DeclareLineage` also keeps the order and the repeats of its children.
+- **A curator writes files into a directory of its own.** `artifact_store.files_root`
+  is an empty directory for one run of the step, and Artisan keeps the files that the
+  result names. Two runs that wrote the same path used to replace each other's file.
+  `ConsolidateAppendables` now also writes each record once when the store already
+  knows it in several files.
 - **Units that finish together are committed together.** A step with many small units
   finishes sooner and writes far fewer files: 100 one-artifact units make 69 Delta
   commits instead of 906. Each unit is still checked, selected, and recovered on its

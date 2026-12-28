@@ -13,8 +13,17 @@ from typing import Any
 
 import polars as pl
 
-from artisan.operations.curator import Filter, IngestCSV, Merge
-from artisan.operations.examples import DataGeneratorWithMetrics, DataTransformer
+from artisan.operations.curator import (
+    ConsolidateAppendables,
+    Filter,
+    IngestCSV,
+    Merge,
+)
+from artisan.operations.examples import (
+    AppendableGenerator,
+    DataGeneratorWithMetrics,
+    DataTransformer,
+)
 from artisan.orchestration import PipelineManager
 from artisan.orchestration.engine.retained_step_results import RetainedStepResults
 from artisan.orchestration.runners import LocalRunner
@@ -42,6 +51,9 @@ def submit_source(pipeline: PipelineManager, operation: str, root: Path) -> Step
         return pipeline.submit(
             IngestCSV, inputs=[str(root / "source.csv")], name="source"
         )
+    if operation == "consolidate":
+        params = {"count": 4, "num_files": 2, "seed": 7}
+        return pipeline.submit(AppendableGenerator, params=params, name="source")
     return pipeline.submit(
         DataGeneratorWithMetrics, params={"count": 2, "seed": 7}, name="source"
     )
@@ -62,6 +74,15 @@ def submit_filter(pipeline: PipelineManager, source: StepFuture) -> StepFuture:
         Filter,
         inputs={"passthrough": source.output("datasets")},
         params={"criteria": [criterion]},
+        name="selected",
+    )
+
+
+def submit_consolidation(pipeline: PipelineManager, source: StepFuture) -> StepFuture:
+    """Submit a curator that writes one file with the records of all others."""
+    return pipeline.submit(
+        ConsolidateAppendables,
+        inputs={"records": source.output("records")},
         name="selected",
     )
 
@@ -115,7 +136,7 @@ def interrupt_pipeline(
     assert process.returncode == INTERRUPTED, process.stderr
     steps = pl.read_delta(str(root / "delta/orchestration/steps")).filter(
         pl.col("step_name")
-        == ("selected" if operation in {"merge", "filter"} else "source")
+        == ("source" if operation in {"generate", "ingest"} else "selected")
     )
     return steps["pipeline_run_id"][0], steps["step_run_id"][0]
 
@@ -150,8 +171,8 @@ def main() -> None:
     request = json.load(sys.stdin)
     root = Path(request["root"])
     with open_pipeline(root, "interrupted") as pipeline:
-        if request["operation"] in {"merge", "filter"}:
-            source = submit_source(pipeline, "generate", root)
+        if request["operation"] not in {"generate", "ingest"}:
+            source = submit_source(pipeline, request["operation"], root)
             source.result()
         if request["module"] is None:
             _exit_at_boundary(request["location"])
@@ -161,6 +182,8 @@ def main() -> None:
             submit_merge(pipeline, source, "datasets").result()
         elif request["operation"] == "filter":
             submit_filter(pipeline, source).result()
+        elif request["operation"] == "consolidate":
+            submit_consolidation(pipeline, source).result()
         else:
             submit_source(pipeline, request["operation"], root).result()
     msg = "Requested interruption was not reached"

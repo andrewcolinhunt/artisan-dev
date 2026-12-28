@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
+from functools import wraps
+from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -29,11 +32,15 @@ if TYPE_CHECKING:
 class UnitFileSystem:
     """Read the files of the unit's own inputs from verified copies.
 
-    Every other access goes to the configured filesystem and counts as a wider read
-    than the inputs. This is not an I/O sandbox: Python can open a path directly.
+    ``files_root`` is a directory that only this unit writes. Every access outside it
+    goes to the configured filesystem and counts as a wider read than the inputs.
+    This is not an I/O sandbox: Python can open a path directly.
     """
 
-    def __init__(self, view: CuratorView, fs: AbstractFileSystem) -> None:
+    def __init__(
+        self, view: CuratorView, fs: AbstractFileSystem, files_root: str
+    ) -> None:
+        self.files_root = files_root
         self._view = view
         self._fs = fs
         self._locations: dict[object, tuple[str, str]] | None = None
@@ -52,6 +59,8 @@ class UnitFileSystem:
             ArtifactIntegrityError: If its bytes differ from those recorded.
             OSError: If it is gone.
         """
+        if self._is_private(path):
+            return self._fs.open(path, mode, **kwargs)
         read = self._own_carrier(path)
         if read is None or mode not in READ_MODES or set(kwargs) - READ_OPTIONS:
             self._view.note_wider_read()
@@ -109,6 +118,28 @@ class UnitFileSystem:
             found = self._locations.get(self._fs._strip_protocol(path))
             return None if found is None else curator_carrier_read(self._view, *found)
 
+    def _is_private(self, path: object) -> bool:
+        if not isinstance(path, str | PathLike):
+            return False
+        name = Path(os.path.normpath(self._fs._strip_protocol(path)))
+        return name.is_relative_to(self.files_root)
+
     def __getattr__(self, name: str) -> Any:
-        self._view.note_wider_read()
-        return getattr(self._fs, name)
+        """Return a method that notes a wider read if a path is not private."""
+        attribute = getattr(self._fs, name)
+        if not callable(attribute):
+            self._view.note_wider_read()
+            return attribute
+
+        @wraps(attribute)
+        def call(*args: Any, **kwargs: Any) -> Any:
+            paths = [
+                item
+                for item in (*args, *kwargs.values())
+                if isinstance(item, str | PathLike)
+            ]
+            if not paths or not all(map(self._is_private, paths)):
+                self._view.note_wider_read()
+            return attribute(*args, **kwargs)
+
+        return call

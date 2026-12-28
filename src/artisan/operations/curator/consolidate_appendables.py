@@ -14,10 +14,12 @@ from typing import TYPE_CHECKING, ClassVar, cast
 import polars as pl
 
 from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.operations.base.store_access import store_view
 from artisan.schemas.artifact.appendable import AppendableArtifact
 from artisan.schemas.execution.curator_result import ArtifactResult
 from artisan.schemas.specs.input_spec import InputSpec
 from artisan.schemas.specs.output_spec import OutputSpec
+from artisan.utils.hashing import compute_content_digest
 
 if TYPE_CHECKING:
     from artisan.storage.core.artifact_store import ArtifactStore
@@ -61,13 +63,14 @@ class ConsolidateAppendables(OperationDefinition):
         ),
     }
 
+    @store_view
     def execute_curator(
         self,
         inputs: Mapping[str, pl.DataFrame],
         step_number: int,
         artifact_store: ArtifactStore,
     ) -> ArtifactResult:
-        """Concatenate worker JSONL files and create consolidated artifacts.
+        """Copy each record once into one file and create consolidated artifacts.
 
         Args:
             inputs: Must contain a ``records`` key with a DataFrame of
@@ -93,8 +96,8 @@ class ConsolidateAppendables(OperationDefinition):
         raw_artifacts = artifact_store.get_artifacts_by_type(record_ids, "appendable")
         artifacts: dict[str, AppendableArtifact] = {
             aid: art
-            for aid, art in raw_artifacts.items()
-            if isinstance(art, AppendableArtifact)
+            for aid in record_ids
+            if isinstance(art := raw_artifacts.get(aid), AppendableArtifact)
         }
 
         worker_files: set[str] = set()
@@ -105,10 +108,17 @@ class ConsolidateAppendables(OperationDefinition):
         combined_uri = f"{artifact_store.files_root}/{step_number}/combined.jsonl"
         combined_dir = f"{artifact_store.files_root}/{step_number}"
         fs.makedirs(combined_dir, exist_ok=True)
-        with fs.open(combined_uri, "w") as out:
+        # The store can know a record in several files, so files can overlap.
+        remaining = {art.content_hash for art in artifacts.values()}
+        with fs.open(combined_uri, "wb") as out:
             for worker_file in sorted(worker_files):
-                with fs.open(worker_file, "r") as f:
-                    out.write(f.read())
+                with fs.open(worker_file, "rb") as source:
+                    for line in source:
+                        record = line.removesuffix(b"\n").removesuffix(b"\r")
+                        digest = compute_content_digest(record)
+                        if digest in remaining:
+                            remaining.remove(digest)
+                            out.write(record + b"\n")
 
         result = ArtifactResult(artifacts={"records": []}, lineage={"records": []})
         for art in artifacts.values():

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -78,7 +78,9 @@ def execute_curator_unit(
         executor.invocation() as paths,
         scientific_phase("execute"),
         curator_resources(paths.files, preserve_working=True),
-        _checked_files(artifact_store),
+        nullcontext()
+        if artifact_store is None
+        else artifact_store._unit_files(cast(str, paths.files)),
     ):
         result: object = operation.execute_curator(
             inputs=CuratorInput(frames),
@@ -99,16 +101,6 @@ def execute_curator_unit(
         )
         writer = StreamedResultWriter(occurrences, Path(paths.execute))
         return _write_drafts(operation, result, writer, record)
-
-
-@contextmanager
-def _checked_files(store: ArtifactStore | None) -> Iterator[None]:
-    """Fail if a file of an input changed while the curator had it open."""
-    try:
-        yield
-    finally:
-        if store is not None:
-            store._close_files()
 
 
 def _project_selection(

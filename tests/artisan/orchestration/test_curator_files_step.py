@@ -16,10 +16,12 @@ from pydantic import BaseModel
 
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.operations.base.store_access import store_view
-from artisan.operations.curator import IngestCSV
+from artisan.operations.curator import ConsolidateAppendables, IngestCSV
+from artisan.operations.examples import AppendableGenerator
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.pipeline_manager import PipelineManager
 from artisan.schemas import ExecuteInput, InputSpec, OutputSpec, PostprocessInput
+from artisan.schemas.artifact.appendable import AppendableArtifact
 from artisan.schemas.artifact.csv import CSVArtifact
 from artisan.schemas.artifact.file_ref import FileRefArtifact
 from artisan.schemas.execution.curator_result import ArtifactResult
@@ -29,6 +31,7 @@ from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.utils.hashing import compute_content_digest
 
 _READ: dict[str, Callable[[AbstractFileSystem, str], object]] = {}
+_WRITE: dict[str, Callable[[ArtifactStore], None]] = {}
 
 
 class _WriteFile(OperationDefinition):
@@ -354,3 +357,127 @@ def test_an_ingest_that_bypasses_its_filesystem_is_not_reused(tmp_path: Path) ->
         with _open(tmp_path) as pipeline:
             step = pipeline.run(_OpenDirectly, inputs=[str(source)])
             assert step.disposition is StepDisposition.EXECUTED, step.error
+
+
+def _consolidate(
+    root: Path, seed: int, *, skip_cache: bool = False
+) -> tuple[StepResult, dict[str, str]]:
+    """Return the step, and where the store now finds each of its records."""
+    with _open(root) as pipeline:
+        records = pipeline.run(
+            AppendableGenerator, params={"count": 4, "num_files": 2, "seed": seed}
+        )
+        step = pipeline.run(
+            ConsolidateAppendables,
+            inputs={"records": records.output("records")},
+            skip_cache=skip_cache,
+        )
+        assert step.status is StepStatus.SUCCEEDED, step.error
+        (role,) = read_current_step_outputs(pipeline_store(pipeline), step.step_run_id)
+        found = {}
+        for item in role.occurrences:
+            assert isinstance(item.artifact, AppendableArtifact)
+            item.artifact.verify_external_content()
+            assert item.artifact.artifact_id is not None
+            found[item.artifact.artifact_id] = str(item.artifact.external_path)
+        return step, found
+
+
+def test_two_runs_that_write_a_file_do_not_share_it(tmp_path: Path) -> None:
+    first, records = _consolidate(tmp_path, 1)
+    (path,) = set(records.values())
+    content = Path(path).read_bytes()
+    assert len(content.splitlines()) == len(records) == 4
+
+    second, others = _consolidate(tmp_path, 2)
+    assert first.disposition is second.disposition is StepDisposition.EXECUTED
+    assert not records.keys() & others.keys()
+    assert set(others.values()) != {path}
+    assert Path(path).read_bytes() == content
+
+    run_again, rewritten = _consolidate(tmp_path, 1, skip_cache=True)
+    assert run_again.disposition is StepDisposition.EXECUTED
+    assert rewritten.keys() == records.keys()
+    (rewritten_path,) = set(rewritten.values())
+    assert len(Path(rewritten_path).read_bytes().splitlines()) == 4
+
+    again, repeated = _consolidate(tmp_path, 1)
+    assert again.disposition is StepDisposition.CACHE_HIT
+    assert repeated.keys() == records.keys()
+
+
+class _WriteFiles(OperationDefinition):
+    """Use the files directory of the unit in the way of the test."""
+
+    name = "write_files"
+
+    @store_view
+    def execute_curator(
+        self,
+        inputs: Mapping[str, pl.DataFrame],
+        step_number: int,
+        artifact_store: ArtifactStore,
+    ) -> ArtifactResult:
+        _WRITE["now"](artifact_store)
+        return ArtifactResult(metadata={"files_root": artifact_store.files_root})
+
+
+def _write(store: ArtifactStore) -> None:
+    fs, root = store.filesystem, store.files_root
+    assert root is not None
+    assert fs.ls(root) == []
+    fs.makedirs(f"{root}/{0}", exist_ok=True)
+    with fs.open(f"{root}/0/part", "wb") as stream:
+        stream.write(b"one")
+    fs.mv(f"{root}/0/part", f"{root}/whole")
+    assert fs.cat_file(f"{root}/whole") == b"one"
+
+
+def _escape(store: ArtifactStore) -> None:
+    store.filesystem.exists(f"{store.files_root}/../elsewhere")
+
+
+def _copy_out(store: ArtifactStore) -> None:
+    fs, root = store.filesystem, store.files_root
+    fs.pipe_file(f"{root}/file", b"one")
+    fs.copy(f"{root}/file", f"{root}.copy")
+
+
+@pytest.mark.parametrize(
+    ("write", "reused"), [(_write, True), (_escape, False), (_copy_out, False)]
+)
+def test_a_unit_has_a_files_directory_of_its_own(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    write: Callable[[ArtifactStore], None],
+    reused: bool,
+) -> None:
+    monkeypatch.setitem(_WRITE, "now", write)
+    steps = []
+    for _ in range(2):
+        with _open(tmp_path) as pipeline:
+            steps.append(pipeline.run(_WriteFiles))
+            assert steps[-1].status is StepStatus.SUCCEEDED, steps[-1].error
+    root = Path(steps[0].metadata["files_root"])
+    assert not root.exists()
+    assert not root.is_relative_to(tmp_path / "files")
+    assert not [item for item in (tmp_path / "files").rglob("*") if item.is_file()]
+    expected = StepDisposition.CACHE_HIT if reused else StepDisposition.EXECUTED
+    assert steps[1].disposition is expected
+    if not reused:
+        assert steps[1].metadata["files_root"] != str(root)
+
+
+def test_a_failed_curator_leaves_no_file_in_the_store(
+    pipeline: PipelineManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def write(store: ArtifactStore) -> None:
+        _write(store)
+        msg = "stopped after writing"
+        raise RuntimeError(msg)
+
+    monkeypatch.setitem(_WRITE, "now", write)
+    step = pipeline.run(_WriteFiles)
+    assert step.status is StepStatus.FAILED
+    assert "stopped after writing" in (step.error or "")
+    assert not [item for item in (tmp_path / "files").rglob("*") if item.is_file()]

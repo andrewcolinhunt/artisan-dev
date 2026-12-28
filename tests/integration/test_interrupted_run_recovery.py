@@ -9,6 +9,7 @@ import pytest
 from fixtures.interrupted_pipeline import (
     interrupt_pipeline,
     open_pipeline,
+    submit_consolidation,
     submit_filter,
     submit_merge,
     submit_source,
@@ -25,6 +26,7 @@ from artisan.orchestration import (
 )
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.schemas.orchestration.step_result import StepResult
+from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.core.retained_reader import AcceptedArtifact
 from artisan.storage.io.repair import repair_store
@@ -38,7 +40,6 @@ from artisan.visualization import (
 
 pytestmark = pytest.mark.integration
 
-_CURATOR = "artisan.orchestration.engine.retained_curator"
 _REGISTRATION = "artisan.storage.io.input_registration"
 
 
@@ -53,9 +54,11 @@ def _repair(root: Path) -> RepairReport:
 
 def _run_with_curator(pipeline: PipelineManager, operation: str, root: Path) -> None:
     source = submit_source(pipeline, operation, root)
-    role = "csv" if operation == "ingest" else "datasets"
+    role = {"ingest": "csv", "consolidate": "records"}.get(operation, "datasets")
     if operation == "filter":
         selected, output = submit_filter(pipeline, source).result(), "passthrough"
+    elif operation == "consolidate":
+        selected, output = submit_consolidation(pipeline, source).result(), "records"
     else:
         selected, output = submit_merge(pipeline, source, role).result(), "merged"
     assert selected.status is StepStatus.SUCCEEDED, selected.error
@@ -64,7 +67,8 @@ def _run_with_curator(pipeline: PipelineManager, operation: str, root: Path) -> 
         for step, name in ((source.result(), role), (selected, output))
     )
     assert supplied
-    assert returned == (supplied if operation == "filter" else supplied * 2)
+    repeats = 1 if operation in {"filter", "consolidate"} else 2
+    assert returned == supplied * repeats
 
 
 def _outputs(
@@ -93,18 +97,16 @@ def _read_generated_outputs(delta_root: str, run_id: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("operation", "module", "location"),
+    ("operation", "location"),
     [
-        ("generate", None, "planned"),
-        ("generate", None, "artifacts/csvs"),
-        ("generate", None, "artifacts/index"),
-        ("generate", None, "provenance/retained_relations"),
-        ("generate", None, "complete"),
-        ("ingest", _CURATOR, "artifacts/csvs"),
-        ("ingest", _CURATOR, "artifacts/index"),
+        ("generate", "planned"),
+        ("generate", "artifacts/csvs"),
+        ("generate", "artifacts/index"),
+        ("generate", "provenance/retained_relations"),
+        ("generate", "complete"),
         *(
-            (operation, None, location)
-            for operation in ("merge", "filter")
+            (operation, location)
+            for operation in ("merge", "filter", "ingest", "consolidate")
             for location in (
                 "claimed",
                 "plan",
@@ -118,29 +120,39 @@ def _read_generated_outputs(delta_root: str, run_id: str) -> None:
                 "step_complete",
             )
         ),
+        ("ingest", "artifacts/csvs"),
+        *(
+            (operation, f"artifacts/{table}")
+            for operation in ("ingest", "consolidate")
+            for table in ("index", "locations")
+            if (operation, table) != ("ingest", "locations")
+        ),
     ],
 )
 def test_run_killed_during_commit_recovers_after_a_rerun(
-    tmp_path: Path, operation: str, module: str | None, location: str
+    tmp_path: Path, operation: str, location: str
 ) -> None:
-    run_id, step_run_id = interrupt_pipeline(tmp_path, operation, module, location)
+    run_id, step_run_id = interrupt_pipeline(tmp_path, operation, None, location)
     delta_root, staging_root = str(tmp_path / "delta"), str(tmp_path / "staging")
     interrupted = read_store_sequence(delta_root)
+    _read_stored_records(tmp_path)
 
     with open_pipeline(tmp_path, "rerun") as pipeline:
         _run_with_curator(pipeline, operation, tmp_path)
         rerun_id = pipeline.config.pipeline_run_id
-    if operation != "ingest":
+    if operation not in {"ingest", "consolidate"}:
         _read_generated_outputs(delta_root, rerun_id)
     rerun = read_store_sequence(delta_root)
     assert_sequence_extends(interrupted, rerun)
 
     assert not _corrupt_items(_repair(tmp_path))
     assert_sequence_extends(rerun, read_store_sequence(delta_root))
-    for table in ("artifacts/csvs", "artifacts/index"):
+    _read_stored_records(tmp_path)
+    content = "appendables" if operation == "consolidate" else "csvs"
+    for table in (f"artifacts/{content}", "artifacts/index"):
         ids = pl.read_delta(f"{delta_root}/{table}")["artifact_id"]
         assert ids.is_unique().all()
-    if operation != "ingest" and not _finished(delta_root, step_run_id):
+    if not _finished(delta_root, step_run_id):
         abandon_unfinished_step(
             delta_root,
             step_run_id=step_run_id,
@@ -168,6 +180,14 @@ def test_run_killed_during_registration_needs_repair_before_a_rerun(
     assert not _corrupt_items(_repair(tmp_path))
     with open_pipeline(tmp_path, "rerun") as pipeline:
         _run_with_curator(pipeline, "ingest", tmp_path)
+
+
+def _read_stored_records(root: Path) -> None:
+    """Load every visible record, which checks a file that holds it."""
+    store = ArtifactStore(str(root / "delta"), files_root=str(root / "files"))
+    ids = sorted(store.provenance.load_artifact_ids_by_type("appendable"))
+    records = store.get_artifacts_by_type(ids, "appendable")
+    assert len(records) == len(ids)
 
 
 def _finished(delta_root: str, step_run_id: str) -> bool:
