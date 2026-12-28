@@ -21,6 +21,7 @@ from artisan.operations.curator import DeclareLineage, Filter, Merge
 from artisan.operations.examples import DataGenerator, DataTransformer
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.pipeline_manager import PipelineManager
+from artisan.schemas.orchestration.output_reference import OutputReference
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage.cache import retained_identity
@@ -267,6 +268,38 @@ def test_declared_children_are_associated_with_their_parents(new_run: NewRun) ->
             for source in (parents, others)
         ]
         assert _artifact_ids(run, found[0]) == _artifact_ids(run, found[1])
+
+
+def test_a_reused_declaration_gives_children_to_every_step_with_the_parent(
+    new_run: NewRun,
+) -> None:
+    def declare(run: PipelineManager, *parents: OutputReference) -> StepResult:
+        other = _run(run, Tables, params={"values": (7, 8)})
+        measured = _run(run, Measure, inputs={"data": other.output("data")})
+        return _run(
+            run,
+            DeclareLineage,
+            inputs={"parents": list(parents), "children": measured.output("metrics")},
+            params={"pairing": "zip"},
+        )
+
+    def source(run: PipelineManager) -> OutputReference:
+        made = _run(run, Tables, params={"values": (1,)}, skip_cache=True)
+        return made.output("data")
+
+    with new_run() as run:
+        declare(run, *[source(run)] * 2)
+    with new_run() as run:
+        parents = source(run), source(run)
+        declared = declare(run, *parents)
+        assert _reuse(declared) == {"reused": 1}
+        collected = [
+            _run(run, CollectMeasures, inputs={"data": parent}) for parent in parents
+        ]
+        assert _artifact_ids(run, collected[0]) == _artifact_ids(run, collected[1])
+        for parent in parents:
+            inputs = {"data": parent, "metrics": declared.output("children")}
+            assert len(_artifact_ids(run, _run(run, PairByLineage, inputs=inputs))) == 2
 
 
 @pytest.mark.parametrize("values", [(2, 1, 1), (1, 2), (1, 2, 2)])

@@ -136,7 +136,7 @@ def _project_selection(
     entries: Mapping[str, Sequence[OccurrenceAddress]],
     boundary: BoundaryProjection,
 ) -> BoundaryProjection:
-    declared = _declared_parents(result.lineage_edges or (), entries, boundary)
+    declared = _declared_parents(result.lineage_edges or (), entries)
     exports = tuple(
         RoleOccurrences(
             role=role,
@@ -201,23 +201,21 @@ def _validate_selection(
 def _declared_parents(
     edges: Iterable[ArtifactProvenanceEdge],
     entries: Mapping[str, Sequence[OccurrenceAddress]],
-    boundary: BoundaryProjection,
 ) -> tuple[OccurrenceRelation, ...]:
-    """Give every entry of a child each different output that supplied its parent."""
-    producers = {item.boundary: item.producer for item in boundary.input_attribution}
-    suppliers: dict[str, tuple[OccurrenceAddress, ...]] = {}
+    """Give every entry of a child each entry of its parent.
+
+    Entries of one parent can come from one output or from several. The result does
+    not say which, because a later unit can reuse it with other suppliers.
+    """
     declared: dict[OccurrenceRelation, None] = {}
     for edge in edges:
         parent, child = edge.source_artifact_id, edge.target_artifact_id
         for artifact_id in (parent, child):
             if artifact_id not in entries:
                 raise _not_an_input(artifact_id)
-        if parent not in suppliers:
-            distinct = {producers[address]: address for address in entries[parent]}
-            suppliers[parent] = tuple(distinct.values())
         if parent == child:
             continue
-        for source in suppliers[parent]:
+        for source in entries[parent]:
             for target in entries[child]:
                 declared[OccurrenceRelation(source=source, target=target)] = None
     return tuple(declared)
