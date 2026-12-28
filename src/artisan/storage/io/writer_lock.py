@@ -62,7 +62,9 @@ class StoreWriter:
     def lock_held(self) -> bool:
         """Whether this process holds the OS file lock on the store."""
         hold = self._hold()
-        return hold is not None and hold.locked and not self.released
+        return (
+            hold is not None and hold.locked and hold.close.alive and not self.released
+        )
 
     def release(self) -> None:
         """Give up this share. Releasing again has no effect."""

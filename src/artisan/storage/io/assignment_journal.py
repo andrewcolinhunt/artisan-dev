@@ -341,21 +341,42 @@ class AssignmentJournal:
                 [attempt.assignment for attempt in attempts]
             )
             if failed_map:
-                failed_ids = tuple(
-                    dict.fromkeys(
-                        delivery.delivery_id for delivery in failed_map.values()
+                expected_failed: dict[str, DeliveryIdentity] = {}
+                seen_attempts: dict[str, AssignmentAttempt] = {}
+                for attempt, delivery in failed_map.items():
+                    prior_attempt = seen_attempts.setdefault(
+                        delivery.delivery_id, attempt
                     )
-                )
+                    previous = expected_failed.setdefault(
+                        delivery.delivery_id, delivery
+                    )
+                    if prior_attempt != attempt or previous != delivery:
+                        msg = (
+                            "Failed delivery identity is already recorded for "
+                            "another assignment"
+                        )
+                        raise StoreIntegrityError(msg)
                 if journal_state is not None:
-                    for delivery_id in failed_ids:
+                    for delivery_id, expected_delivery in expected_failed.items():
                         if _deliveries_for_id(journal_state, delivery_id):
                             msg = (
                                 "Failed delivery identity is already claimed as "
                                 "a winner"
                             )
                             raise StoreIntegrityError(msg)
+                        if any(
+                            item != expected_delivery
+                            for item in _failed_deliveries_for_id(
+                                journal_state, delivery_id
+                            )
+                        ):
+                            msg = (
+                                "Failed delivery identity is already recorded for "
+                                "another assignment"
+                            )
+                            raise StoreIntegrityError(msg)
                 else:
-                    _require_failed_deliveries_unclaimed(snapshot, failed_ids)
+                    _require_failed_deliveries_unclaimed(snapshot, expected_failed)
             events = []
             fenced = []
             for attempt in attempts:
@@ -984,16 +1005,31 @@ def _require_unique_deliveries(
 
 
 def _require_failed_deliveries_unclaimed(
-    snapshot: DeltaSnapshot, delivery_ids: Sequence[str]
+    snapshot: DeltaSnapshot, expected: Mapping[str, DeliveryIdentity]
 ) -> None:
-    if not delivery_ids:
+    if not expected:
         return
-    identifiers = list(delivery_ids)
+    identifiers = list(expected)
     for _, _, frame in snapshot.iter_located():
-        selected = frame.filter(pl.col("delivery_id").is_in(identifiers))
-        if not selected.is_empty():
-            msg = "Failed delivery identity is already claimed as a winner"
-            raise StoreIntegrityError(msg)
+        selected = frame.filter(
+            pl.col("delivery_id").is_in(identifiers)
+            | pl.col("failed_delivery_id").is_in(identifiers)
+        )
+        for row in selected.iter_rows(named=True):
+            decision = _row_decision(row)
+            if row["delivery_id"] in expected:
+                msg = "Failed delivery identity is already claimed as a winner"
+                raise StoreIntegrityError(msg)
+            failed_id = row["failed_delivery_id"]
+            if (
+                failed_id in expected
+                and decision.failed_delivery != expected[failed_id]
+            ):
+                msg = (
+                    "Failed delivery identity is already recorded for another "
+                    "assignment"
+                )
+                raise StoreIntegrityError(msg)
 
 
 def _fold_assignment_state(

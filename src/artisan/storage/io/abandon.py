@@ -478,6 +478,7 @@ def _abandon_running_step(
 
     cleanly_settled = (
         fenced_units == 0
+        and not refused_seals
         and not summary.is_whole_step_reuse
         and not summary.has_step_cancel
         and state.cancellation_status is None
@@ -493,6 +494,7 @@ def _abandon_running_step(
             failure_policy=admission.failure_policy,
             infrastructure_error=infrastructure_error,
             extra_metadata=None,
+            verify_input_content=True,
         )
     else:
         started_at = _attempt_started_at(history)

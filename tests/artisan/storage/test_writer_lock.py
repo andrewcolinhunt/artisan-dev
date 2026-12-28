@@ -182,9 +182,12 @@ def test_children_do_not_keep_the_lock(root: str, start: str) -> None:
 
 def test_forked_child_leaves_the_parents_lock_and_name_in_place(root: str) -> None:
     writer = open_store_writer(root, "run 'a'", fs=FS)
+    assert writer.lock_held
     child = os.fork()
     if child == 0:
         with suppress(BaseException):
+            if writer.lock_held:
+                os._exit(2)
             writer.release()
             try:
                 open_store_writer(root, "run 'child'", fs=FS)
@@ -192,6 +195,7 @@ def test_forked_child_leaves_the_parents_lock_and_name_in_place(root: str) -> No
                 os._exit(0)
         os._exit(1)
     assert os.waitpid(child, 0)[1] == 0
+    assert writer.lock_held
     assert _is_locked(root)
     assert _holder(root)["writers"][0]["name"] == "run 'a'"
     writer.release()

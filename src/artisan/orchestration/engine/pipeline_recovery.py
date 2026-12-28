@@ -170,6 +170,7 @@ def _adopt_and_publish_running_step(
         duration_seconds=None,
         failure_policy=admission.failure_policy,
         infrastructure_error=infrastructure_error,
+        verify_input_content=True,
     )
     return seal_index, tracker.current_state(state.step_run_id)
 

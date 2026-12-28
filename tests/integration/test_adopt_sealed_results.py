@@ -589,6 +589,29 @@ def test_three_consecutive_worker_crashes_under_continue_with_settled_sibling_fa
     _repair_clean(tmp_path)
 
 
+def test_one_or_two_worker_crashes_under_continue_with_settled_sibling_publishes_partial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fewer than 3 consecutive worker crashes under CONTINUE publish PARTIAL."""
+    run_id, pipeline = _seed_datasets(tmp_path, count=3)
+    committer = pipeline._committer
+    runner = _ScriptedUnitRunner(
+        committer,
+        outcomes={0: "worker_crash", 1: "worker_crash", 2: "seal_only"},
+    )
+    run_id, step_run_id = _kill_after_step_loop(
+        pipeline, runner, max_workers=3, kill_at="mid_dispatch", monkeypatch=monkeypatch
+    )
+
+    with _resume(tmp_path, run_id, default_step_runner=pipeline.runner) as resumed:
+        step = resumed[-1]
+        assert step.step_run_id == step_run_id
+        assert step.status is StepStatus.PARTIAL
+        assert step.succeeded_count == 1
+        assert step.failed_count == 2
+    _repair_clean(tmp_path)
+
+
 def test_crash_between_fence_unclaimed_and_cancellation_requested_does_not_adopt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1092,6 +1115,114 @@ def test_damaged_referenced_stored_input_refused_on_adoption(tmp_path: Path) -> 
     # abandon-step must also refuse because the store itself has a damaged carrier.
     with pytest.raises(StoreIntegrityError, match="Managed retained carrier changed"):
         _abandon(tmp_path, step_run_id)
+
+
+def test_damaged_referenced_stored_input_refused_after_unit_commit_before_step_plan(
+    tmp_path: Path,
+) -> None:
+    """Finishing already-committed units before StepResultPlan must verify stored inputs."""
+    from artisan.storage.io.step_result_plan import read_step_result_plan
+
+    run_id, step_run_id = interrupt_pipeline(tmp_path, "consolidate", None, "complete")
+    with closing(open_configured_store(str(tmp_path / "delta"))) as check:
+        assert read_step_result_plan(check.delta_root, step_run_id, check.fs) is None
+    managed_files = sorted(
+        path for path in (tmp_path / "files").rglob("*") if path.is_file()
+    )
+    assert managed_files
+    # Corrupt every managed file so the input carrier referenced by consolidate is damaged.
+    for path in managed_files:
+        path.write_bytes(b"corrupted-stored-input")
+
+    with pytest.raises(StoreIntegrityError):
+        _resume(tmp_path, run_id)
+
+    with closing(open_configured_store(str(tmp_path / "delta"))) as check:
+        assert read_step_result_plan(check.delta_root, step_run_id, check.fs) is None
+    steps_df = pl.read_delta(str(tmp_path / "delta/orchestration/steps")).filter(
+        pl.col("step_run_id") == step_run_id
+    )
+    assert "succeeded" not in steps_df["status"].to_list()
+
+
+@pytest.mark.parametrize("corruption", ["damaged_seal_file", "copied_seal"])
+def test_direct_abandon_adopts_healthy_sibling_and_refuses_bad_seal_in_one_call(
+    tmp_path: Path, corruption: str
+) -> None:
+    """Calling abandon-step directly (without prior resume) adopts healthy seals."""
+    run_id, step_run_id = interrupt_pipeline(tmp_path, "group", None, "before_accept")
+    seals = sorted((tmp_path / "staging").glob(f"*/{RETAINED_SEAL_FILENAME}"))
+    assert len(seals) == 2
+    target_dir = seals[0].parent
+    if corruption == "damaged_seal_file":
+        parquet = next(target_dir.glob("*.parquet"))
+        parquet.write_bytes(b"corrupted-parquet-bytes")
+        expected_names = [target_dir.name]
+    else:
+        copy_dir = tmp_path / "staging" / "copied-second-folder"
+        shutil.copytree(target_dir, copy_dir)
+        expected_names = [target_dir.name, "copied-second-folder"]
+
+    abandoned = _abandon(tmp_path, step_run_id)
+    assert abandoned.new_status is StepStatus.FAILED
+    assert abandoned.adopted_units == 1
+    assert abandoned.preserved_units == 1
+    assert abandoned.fenced_units == 1
+    assert abandoned.refused_seals
+    joined = " ".join(abandoned.refused_seals)
+    for name in expected_names:
+        assert name in joined
+
+    with _resume(tmp_path, run_id) as resumed:
+        assert resumed[-1].status is StepStatus.FAILED
+        assert resumed[-1].succeeded_count == 1
+        assert resumed[-1].metadata.get("abandoned_by_operator") is True
+
+
+def test_malformed_step_seal_without_unit_index_and_unrelated_unreadable_seal(
+    tmp_path: Path,
+) -> None:
+    # A. Malformed seal naming this step_run_id without unit_index blocks adoption
+    # across repeated resume calls and fences all unsettled units in abandon-step.
+    bad_root = tmp_path / "malformed"
+    run_a, step_a = interrupt_pipeline(bad_root, "group", None, "before_accept")
+    malformed_dir = bad_root / "staging" / "ambiguous-step-seal"
+    malformed_dir.mkdir(parents=True)
+    (malformed_dir / RETAINED_SEAL_FILENAME).write_text(
+        f'{{"completion":{{"delivery":{{"attempt":{{"assignment":{{"step_run_id":"{step_a}"}}}}}}}}}}'
+    )
+    for _ in range(2):
+        with pytest.raises(StoreIntegrityError, match="ambiguous-step-seal"):
+            _resume(bad_root, run_a)
+    with closing(open_configured_store(str(bad_root / "delta"))) as check:
+        states = [
+            s
+            for s in check.journal.all_states()
+            if s.attempt.assignment.step_run_id == step_a
+        ]
+        assert all(s.winner is None for s in states)
+
+    abandoned = _abandon(bad_root, step_a)
+    assert abandoned.new_status is StepStatus.FAILED
+    assert abandoned.adopted_units == 0
+    assert abandoned.fenced_units == 2
+    assert any("ambiguous-step-seal" in item for item in abandoned.refused_seals)
+    with _resume(bad_root, run_a) as resumed_a:
+        assert resumed_a[-1].metadata.get("abandoned_by_operator") is True
+
+    # B. An unrelated unreadable seal in shared staging_root does NOT block a step
+    # whose unsettled units all have valid seals.
+    clean_root = tmp_path / "unrelated_unreadable"
+    run_b, step_b = interrupt_pipeline(clean_root, "group", None, "before_accept")
+    garbage_dir = clean_root / "staging" / "unrelated-corrupt-seal"
+    garbage_dir.mkdir(parents=True)
+    (garbage_dir / RETAINED_SEAL_FILENAME).write_bytes(b"corrupt-json-garbage")
+
+    with _resume(clean_root, run_b) as resumed_b:
+        step = next(s for s in resumed_b if s.step_run_id == step_b)
+        assert step.status is StepStatus.SUCCEEDED
+        assert step.succeeded_count == 2
+    _repair_clean(clean_root, allow_unplanned=True)
 
 
 # ---------------------------------------------------------------------------

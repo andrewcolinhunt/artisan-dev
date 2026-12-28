@@ -1120,7 +1120,12 @@ def test_stale_failed_delivery_does_not_fence_current_admission(
 def test_failed_source_duplicate_identity_across_completed_owners_rejects(
     raw_backend_fs: Backend, tmp_path: Path
 ) -> None:
+    from artisan.schemas.orchestration.step_result import StepResult
     from artisan.storage.core.execution_source import read_execution_source
+    from artisan.storage.io.step_result_plan import (
+        StepUnitResolution,
+        publish_step_result_plan,
+    )
 
     committer = _committer(raw_backend_fs)
     first, admitted, _ = _prepare(committer, tmp_path / "first", count=1)
@@ -1133,12 +1138,49 @@ def test_failed_source_duplicate_identity_across_completed_owners_rejects(
         committer, tmp_path / "second", count=1, step_run_id="b" * 32
     )
     duplicate = delivery.model_copy(update={"attempt": admitted.assignments[0].attempt})
-    second.publish_step_result(
-        admitted.step_run_id,
-        failures={
-            0: StepUnitFailure(error="second failure", failed_delivery=duplicate)
-        },
+    # Journal enforces uniqueness of failed_delivery_id at write time.
+    with pytest.raises(StoreIntegrityError, match="already recorded for another"):
+        second.publish_step_result(
+            admitted.step_run_id,
+            failures={
+                0: StepUnitFailure(error="second failure", failed_delivery=duplicate)
+            },
+        )
+    # Reader defense-in-depth also rejects two completed plans sharing a delivery_id.
+    state = committer.journal.cancel(
+        admitted.assignments[0].attempt, reason="second failure", kind="failure"
     )
+    resolution = StepUnitResolution(
+        admission=admitted.assignments[0],
+        decision_sequence=state.sequence,
+        error="second failure",
+        failed_delivery=duplicate,
+    )
+    current_state = second.tracker.current_state(admitted.step_run_id)
+    result = StepResult(
+        step_run_id=admitted.step_run_id,
+        step_number=admitted.step_number,
+        step_name=current_state.step_name,
+        status=StepStatus.FAILED,
+        error="second failure",
+        total_count=1,
+        succeeded_count=0,
+        failed_count=1,
+        metadata={**current_state.metadata, "step_admission_digest": admitted.digest},
+    )
+    with committer._read_snapshot() as read:
+        terminal, _, _ = second._capture_terminal_candidate(
+            read, admitted.step_run_id, admitted, (resolution,), result
+        )
+    plan = publish_step_result_plan(
+        admitted,
+        CurrentStepUnits(units=(resolution,), failure_policy=admitted.failure_policy),
+        result,
+        terminal,
+        delta_root=committer.delta_root,
+        fs=committer.fs,
+    )
+    second._complete_published_plan(plan)
     with pytest.raises(StoreIntegrityError, match="multiple completed source owners"):
         read_execution_source(committer, delivery.delivery_id)
 

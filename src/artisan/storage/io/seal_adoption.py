@@ -277,12 +277,21 @@ def adopt_step_seals(
     blocked_units: set[int] = set()
 
     for bad in index.invalid_by_step.get(admission.step_run_id, ()):
-        if bad.unit_index is None or bad.unit_index in unsettled_set:
+        if bad.unit_index is None:
             refused.append(f"{bad.seal_uri}: {bad.error}")
-            if bad.unit_index is not None:
-                blocked_units.add(bad.unit_index)
-    for bad in index.unreadable:
-        refused.append(f"{bad.seal_uri}: {bad.error}")
+            blocked_units.update(unsettled_set)
+        elif bad.unit_index in unsettled_set:
+            refused.append(f"{bad.seal_uri}: {bad.error}")
+            blocked_units.add(bad.unit_index)
+    unmatched_unsettled = any(
+        not index.by_attempt.get(
+            summary.states[admission.assignments[unit_index].attempt.assignment].attempt
+        )
+        for unit_index in summary.unsettled_units
+    )
+    if unmatched_unsettled:
+        for bad in index.unreadable:
+            refused.append(f"{bad.seal_uri}: {bad.error}")
 
     candidates: list[SealedDelivery] = []
     for unit_index in summary.unsettled_units:

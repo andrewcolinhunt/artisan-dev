@@ -254,6 +254,87 @@ def test_adopt_step_seals_refuses_damaged_file_damaged_manifest_and_damaged_inpu
             committer.journal.state(admission.assignments[2].attempt.assignment).winner
             is None
         )
+
+        # Unit 3 (separate step with inputs_by_reference=True): damaged stored input!
+        from fixtures.retained_acceptance import boundary_projection
+        from fixtures.retained_results import RetainedCase, _derive
+
+        from artisan.execution.lineage.graph import OccurrenceGraph
+        from artisan.schemas.artifact.metric import MetricArtifact
+        from artisan.schemas.execution.assignment import (
+            AssignmentAttempt,
+            AssignmentIdentity,
+        )
+        from artisan.schemas.execution.step_admission import StepAdmission
+        from artisan.schemas.specs.output_spec import OutputSpec
+        from artisan.storage.core.fixed_store_view import capture_store_view
+        from artisan.storage.io.admission import publish_reference_admission
+
+        stored_file_ref = next(iter(case.artifacts.values()))
+        derived_metric = MetricArtifact.draft({"score": 1.0}, "derived", 8).finalize()
+        ref_graph = OccurrenceGraph()
+        ref_in = ref_graph.add_input("data", stored_file_ref)
+        ref_out = _derive(ref_graph, "produce", derived_metric, [ref_in])
+        ref_case = RetainedCase(
+            ref_graph.project({"data": [ref_out]}, {"data": OutputSpec()}),
+            {ref_in: stored_file_ref},
+            {ref_out: derived_metric},
+        )
+        ref_boundary = boundary_projection(ref_case)
+        ref_recipe = ref_case.recipe.model_copy(
+            update={
+                "definition": ref_case.recipe.definition.model_copy(
+                    update={"kind": "curator"}
+                )
+            }
+        )
+        ref_step_id = "b" * 32
+        ref_attempt = AssignmentAttempt(
+            assignment=AssignmentIdentity(step_run_id=ref_step_id, unit_index=0),
+            attempt=0,
+            generation=0,
+            recipe_digest=ref_recipe.digest,
+            software_digest="c" * 64,
+            software_cacheable=True,
+            input_context_digest=ref_boundary.input_context_digest,
+        )
+        with committer._read_snapshot() as read:
+            ref_admission_ref = publish_reference_admission(
+                ref_attempt,
+                ref_recipe,
+                ref_boundary,
+                step_number=8,
+                delta_root=committer.delta_root,
+                fs=committer.fs,
+                verify_stored=read.require_stored,
+                view=capture_store_view(read),
+            )
+        committer.journal.admit(
+            ref_attempt, admission_digest=ref_admission_ref.record_digest
+        )
+        ref_step_admission = StepAdmission(
+            step_run_id=ref_step_id,
+            step_number=8,
+            recipe=ref_recipe,
+            software_digest="c" * 64,
+            assignments=(ref_admission_ref,),
+        )
+        ref_receipt = _stage_into(committer, staging, ref_case, ref_attempt)
+        managed_files = sorted(
+            path for path in (tmp_path / "files").rglob("*") if path.is_file()
+        )
+        assert managed_files
+        managed_files[0].write_bytes(b"corrupted-stored-input")
+        ref_result = adopt_step_seals(committer, ref_step_admission, str(staging))
+        assert ref_result.adopted_units == 0
+        assert any(
+            ref_receipt.delivery.delivery_id in item
+            and "Selected full carrier changed" in item
+            for item in ref_result.refused_seals
+        )
+        ref_state = committer.journal.state(ref_attempt.assignment)
+        assert ref_state is not None
+        assert ref_state.winner is None
     finally:
         committer.close()
 
@@ -394,5 +475,84 @@ def test_adopt_step_seals_rejects_non_canonical_seal_and_stale_attempt_ignored(
         assert result.adopted_units == 0
         assert len(result.refused_seals) == 1
         assert "not canonical" in result.refused_seals[0]
+    finally:
+        committer.close()
+
+
+def test_malformed_step_seal_without_unit_index_blocks_all_unsettled_units(
+    tmp_path: Path,
+) -> None:
+    committer = _locked_committer(tmp_path)
+    try:
+        staging = tmp_path / "staging"
+        case = retained_case(tmp_path / "case", kind="alias")
+        _, admission, _ = prepare_scientific(committer, case, count=2)
+        _stage_into(committer, staging, case, admission.assignments[0].attempt)
+        _stage_into(committer, staging, case, admission.assignments[1].attempt)
+
+        bad_dir = staging / "malformed-step-seal"
+        bad_dir.mkdir(parents=True)
+        (bad_dir / RETAINED_SEAL_FILENAME).write_text(
+            f'{{"completion":{{"delivery":{{"attempt":{{"assignment":{{"step_run_id":"{admission.step_run_id}"}}}}}}}}}}'
+        )
+
+        # Neither unsettled unit may be adopted (no commit-then-fail).
+        for _ in range(2):
+            result = adopt_step_seals(committer, admission, str(staging))
+            assert result.adopted_units == 0
+            assert any("malformed-step-seal" in item for item in result.refused_seals)
+            for ref in admission.assignments:
+                state = committer.journal.state(ref.attempt.assignment)
+                assert state is not None
+                assert state.winner is None
+    finally:
+        committer.close()
+
+
+def test_unrelated_unreadable_seal_ignored_when_all_unsettled_units_match(
+    tmp_path: Path,
+) -> None:
+    committer = _locked_committer(tmp_path)
+    try:
+        staging = tmp_path / "staging"
+        case = retained_case(tmp_path / "case", kind="alias")
+        _, admission, _ = prepare_scientific(committer, case, count=2)
+        _stage_into(committer, staging, case, admission.assignments[0].attempt)
+        _stage_into(committer, staging, case, admission.assignments[1].attempt)
+
+        garbage_dir = staging / "unrelated-garbage"
+        garbage_dir.mkdir(parents=True)
+        (garbage_dir / RETAINED_SEAL_FILENAME).write_bytes(b"not-json-at-all")
+
+        result = adopt_step_seals(committer, admission, str(staging))
+        assert result.adopted_units == 2
+        assert result.refused_seals == ()
+    finally:
+        committer.close()
+
+
+def test_orphan_step_infrastructure_error_flagged_by_repair_inspection(
+    tmp_path: Path,
+) -> None:
+    from artisan.storage.io.retained_repair import inspect_retained_store
+
+    committer = _locked_committer(tmp_path)
+    try:
+        orphan_step_id = "e" * 32
+        publish_step_infrastructure_error(
+            orphan_step_id,
+            "orphan infrastructure error",
+            delta_root=committer.delta_root,
+            fs=committer.fs,
+        )
+        report = inspect_retained_store(
+            committer, staging_root=str(tmp_path / "staging")
+        )
+        assert report.blocking
+        assert any(
+            item.evidence_id == f"step_infrastructure_error:{orphan_step_id}"
+            and item.classification == "corrupt"
+            for item in report.blocking_items
+        )
     finally:
         committer.close()

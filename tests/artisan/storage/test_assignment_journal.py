@@ -515,3 +515,54 @@ def test_cancel_metadata_validation_and_failed_delivery_column(
             kind="failure",
             failed_delivery=colliding_failed,
         )
+
+    # Idempotent re-cancel of the same attempt with the same failed_delivery succeeds.
+    assert (
+        journal.cancel(
+            attempt,
+            reason="Call <root>: boom",
+            kind="failure",
+            failed_delivery=delivery,
+        )
+        == state
+    )
+
+    # Recording a second unit's cancellation with an already-used failed_delivery_id
+    # is rejected on BOTH watermarked and cold journal reads.
+    dup_failed = DeliveryIdentity(attempt=third, delivery_id=delivery.delivery_id)
+    with pytest.raises(StoreIntegrityError, match="already recorded for another"):
+        journal.cancel(
+            third,
+            reason="duplicate failed delivery watermarked",
+            kind="failure",
+            failed_delivery=dup_failed,
+        )
+    fresh_journal = _journal(backend_fs)
+    assert fresh_journal._verified_journal is None
+    with pytest.raises(StoreIntegrityError, match="already recorded for another"):
+        fresh_journal.cancel(
+            third,
+            reason="duplicate failed delivery cold",
+            kind="failure",
+            failed_delivery=dup_failed,
+        )
+
+    # Duplicate failed_delivery_id across two distinct attempts in one cancel_many batch
+    # is also rejected instead of silently collapsed.
+    fourth = attempt.model_copy(
+        update={"assignment": AssignmentIdentity(step_run_id="a" * 32, unit_index=3)}
+    )
+    journal.admit(fourth, admission_digest="d" * 32)
+    shared = DeliveryIdentity.new(third)
+    with pytest.raises(StoreIntegrityError, match="already recorded for another"):
+        journal.cancel_many(
+            (third, fourth),
+            reason="duplicate in batch",
+            kind="failure",
+            failed_deliveries={
+                third: shared,
+                fourth: DeliveryIdentity(
+                    attempt=fourth, delivery_id=shared.delivery_id
+                ),
+            },
+        )

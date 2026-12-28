@@ -346,6 +346,7 @@ class UnitStep:
         self._cancel_answered = threading.Event()
         self._closure_unknown = False
         self._step_admitted = False
+        self._infrastructure_error_recorded = False
         self._worker_crashes_in_a_row = 0
         self._observed_failures: dict[
             int, tuple[AssignmentHandle, StepUnitFailure]
@@ -625,6 +626,10 @@ class UnitStep:
                 ownership = self._pack_ownership(running.handles)
                 if ownership == OwnershipState.UNKNOWN:
                     self._closure_unknown = True
+                    self._record_infrastructure_error(
+                        "Assignment cleanup could not be confirmed",
+                        suppress_errors=True,
+                    )
                     self._stop.set()
                 if ownership != OwnershipState.CLOSED or any(
                     attempt not in observed for attempt in running.units
@@ -695,6 +700,9 @@ class UnitStep:
                 elif self._closure_unknown:
                     cancel_reason = "Assignment cleanup could not be confirmed"
                     cancel_kind = "infrastructure"
+                    self._record_infrastructure_error(
+                        cancel_reason, suppress_errors=True
+                    )
                 else:
                     cancel_reason = "Stopped after sibling unit failed"
                     cancel_kind = "failure"
@@ -1520,7 +1528,7 @@ class UnitStep:
     def _record_infrastructure_error(
         self, error: str, *, suppress_errors: bool = False
     ) -> None:
-        if not self._step_admitted:
+        if not self._step_admitted or self._infrastructure_error_recorded:
             return
         committer = self.tracker.committer
         try:
@@ -1531,6 +1539,7 @@ class UnitStep:
                     delta_root=committer.delta_root,
                     fs=committer.fs,
                 )
+            self._infrastructure_error_recorded = True
         except Exception:
             if not suppress_errors:
                 raise
