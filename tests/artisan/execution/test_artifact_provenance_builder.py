@@ -20,7 +20,6 @@ def pair() -> SourceTargetPair:
         target="b" * 32,
         source_role="input",
         target_role="output",
-        group_id="c" * 32,
     )
 
 
@@ -33,12 +32,8 @@ def test_enrichment_preserves_exact_pair_and_metadata() -> None:
     assert edge.source_artifact_type == "csv"
     assert edge.target_artifact_type == "metric"
     assert (edge.source_artifact_id, edge.target_artifact_id) == ("a" * 32, "b" * 32)
-    assert (
-        edge.source_role,
-        edge.target_role,
-        edge.group_id,
-        edge.execution_run_id,
-    ) == ("input", "output", "c" * 32, "d" * 32)
+    assert (edge.source_role, edge.target_role) == ("input", "output")
+    assert edge.execution_run_id == "d" * 32
 
 
 @pytest.mark.parametrize("endpoint", ["a" * 32, "b" * 32])

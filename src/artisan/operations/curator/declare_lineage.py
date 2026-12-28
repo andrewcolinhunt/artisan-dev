@@ -164,7 +164,6 @@ class DeclareLineage(OperationDefinition):
                 target=child_id,
                 source_role=_SOURCE_ROLE,
                 target_role=_TARGET_ROLE,
-                group_id=None,
             )
             for parent_id, child_id in pairs
         ]

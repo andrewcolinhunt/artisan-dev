@@ -403,6 +403,8 @@ User-facing changes are recorded here using
 - Removed the top-level `recording` field of command records. Each command is under the
   entry in `invocations` that ran it. Publication exports made by earlier development
   versions cannot be opened.
+- Removed `group_id` from `ArtifactProvenanceEdge`, `load_edges_df`, and
+  `load_direct_edges_df`. It was always empty for the results of creators.
 - Removed the `ArtifactStore` methods `prepare_artifact_index_entry`,
   `prepare_artifact_location_entry`, and `validate_staged_artifacts`.
   The staging and acceptance paths construct and validate these records.

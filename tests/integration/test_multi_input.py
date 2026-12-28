@@ -717,11 +717,10 @@ def test_name_grouping_creates_co_input_edges(pipeline_env: dict[str, str]):
     ancestry**. The downstream NAME-paired op must:
       - Produce one output per matched stem (2 total).
       - Materialize co-input edges from BOTH input roles to each output.
-      - Edges within a pair share a ``group_id``; group_ids differ across pairs.
+      - Record the edges of a pair in one execution, and each pair in its own.
 
     NAME grouping selects which inputs the operation receives together.
-    The operation explicitly declares both parents for each output; the
-    framework records that declared set with its own deterministic group ID.
+    The operation explicitly declares both parents for each output.
     """
     delta_root = pipeline_env["delta_root"]
     pipeline = create_native_pipeline(
@@ -781,13 +780,13 @@ def test_name_grouping_creates_co_input_edges(pipeline_env: dict[str, str]):
         assert sources & a_ids, f"output {tid} missing from_a edge"
         assert sources & b_ids, f"output {tid} missing from_b edge"
 
-        gids = {e["execution_run_id"] for e in in_edges}
-        assert len(gids) == 1, (
-            f"Edges for output {tid} must share a single execution ID, got {gids}"
+        execution_ids = {e["execution_run_id"] for e in in_edges}
+        assert len(execution_ids) == 1, (
+            f"Edges for output {tid} must share a single execution ID, got {execution_ids}"
         )
-        assert None not in gids, f"output {tid} has a null execution ID"
-        pair_execution_ids.update(gids)
+        assert None not in execution_ids, f"output {tid} has a null execution ID"
+        pair_execution_ids.update(execution_ids)
 
     assert len(pair_execution_ids) == 2, (
-        f"Each pair must have a distinct group_id, got {pair_execution_ids}"
+        f"Each pair must have its own execution, got {pair_execution_ids}"
     )

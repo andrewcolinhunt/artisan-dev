@@ -335,7 +335,7 @@ def _run_parity_pipeline(
     return str(delta_root)
 
 
-def test_manual_and_helper_persist_identical_edges_and_groups(tmp_path: Path) -> None:
+def test_manual_and_helper_persist_identical_edges(tmp_path: Path) -> None:
     """Both authoring forms persist exact parents despite duplicate output names."""
     manual_root = _run_parity_pipeline(tmp_path / "manual", use_helper=False)
     helper_root = _run_parity_pipeline(tmp_path / "helper", use_helper=True)
@@ -351,7 +351,6 @@ def test_manual_and_helper_persist_identical_edges_and_groups(tmp_path: Path) ->
         "target_artifact_id",
         "source_role",
         "target_role",
-        "group_id",
     ]
     manual = load_artifact_edges(manual_root, targets)
     helper = load_artifact_edges(helper_root, targets)
@@ -359,7 +358,6 @@ def test_manual_and_helper_persist_identical_edges_and_groups(tmp_path: Path) ->
         helper.select(columns).iter_rows()
     )
     assert manual.height == 4
-    assert manual["group_id"].null_count() == manual.height
     for target in targets:
         rows = manual.filter(pl.col("target_artifact_id") == target)
         assert set(rows["source_role"]) == {"primary", "secondary"}

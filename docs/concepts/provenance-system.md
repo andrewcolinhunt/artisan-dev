@@ -232,10 +232,10 @@ config parents. Config edges support “what configs used this artifact?” quer
 Co-input edges record jointly necessary parents. A comparison of two datasets,
 for example, depends on both datasets.
 
-The author declares the complete parent set for each output occurrence. Artisan
-labels every set of several unique parents as one joint derivation. Independent
-derivations need separate output occurrences and declarations, even if they
-finalize to the same artifact ID. Authors do not supply a grouping hash.
+The author declares the complete parent set for each output occurrence. A set of
+several unique parents is one joint derivation. Independent derivations need
+separate output occurrences and declarations, even if they finalize to the same
+artifact ID.
 
 | Scenario | Subset test | Edge pattern |
 |----------|-------------|--------------|
@@ -246,16 +246,15 @@ finalize to the same artifact ID. Authors do not supply a grouping hash.
 | Join(left_table, right_table) | Requires both tables | Co-input |
 
 All exact parents of an output occurrence belong to that derivation. Equal
-content from separate producers does not erase producer attribution. The `group_id`
-column of content-level edge views is empty.
+content from separate producers does not erase producer attribution.
 
 ### How multi-input pairing works
 
 Operations declare how inputs across roles should be
 [paired](operations-model.md#pairing-strategies) via the `group_by` field. The
 orchestrator pairs inputs before dispatch. Its group identifiers
-serve batching and cache identity; artifact edge groups are calculated separately
-from the operation’s declared parent sets. For example, `S+A -> P` and `S+B -> P`
+serve batching and cache identity; joint derivations come from the operation’s
+declared parent sets. For example, `S+A -> P` and `S+B -> P`
 retain distinct derivations even when P has the same semantic artifact ID.
 
 ---

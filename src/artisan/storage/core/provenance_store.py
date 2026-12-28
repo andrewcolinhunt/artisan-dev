@@ -206,7 +206,7 @@ class ProvenanceStore:
         Args:
             target_artifact_ids: Target content IDs. Repeated IDs do not repeat
                 rows; an empty selection returns an empty frame.
-            include_roles: Include source_role, target_role, and group_id.
+            include_roles: Include source_role and target_role.
             execution_ids: Restrict to these executions when supplied. Obtain
                 current-run IDs from authoritative membership; None includes
                 all visible ordinary executions, and an empty set matches none.
@@ -219,7 +219,7 @@ class ProvenanceStore:
         """
         columns = ["source_artifact_id", "target_artifact_id"]
         if include_roles:
-            columns.extend(["source_role", "target_role", "group_id"])
+            columns.extend(["source_role", "target_role"])
         if not target_artifact_ids or (execution_ids is not None and not execution_ids):
             return pl.DataFrame(schema=dict.fromkeys(columns, pl.String))
         edges = self._artifact_edges(direct=True).filter(
@@ -520,8 +520,8 @@ class ProvenanceStore:
             step_max: Maximum origin step number (inclusive).
             include_target_type: When True, include ``target_artifact_type``
                 column in the output.
-            include_roles: When True, include ``source_role``,
-                ``target_role``, and ``group_id`` columns.
+            include_roles: When True, include ``source_role``
+                and ``target_role`` columns.
             execution_ids: When provided, restrict edges to executions in an
                 authoritative current-run membership projection.
 
@@ -529,7 +529,7 @@ class ProvenanceStore:
             DataFrame with columns ``[source_artifact_id,
             target_artifact_id]`` (plus ``target_artifact_type`` when
             ``include_target_type`` is True; plus ``source_role``,
-            ``target_role``, ``group_id`` when ``include_roles`` is True).
+            ``target_role`` when ``include_roles`` is True).
             An edge that several executions recorded appears once. Empty with
             correct schema when no edges match.
         """
@@ -538,7 +538,7 @@ class ProvenanceStore:
         if include_target_type:
             extra_cols.append("target_artifact_type")
         if include_roles:
-            extra_cols.extend(["source_role", "target_role", "group_id"])
+            extra_cols.extend(["source_role", "target_role"])
         output_cols = [*base_cols, *extra_cols]
         empty = pl.DataFrame(schema=dict.fromkeys(output_cols, pl.String))
 

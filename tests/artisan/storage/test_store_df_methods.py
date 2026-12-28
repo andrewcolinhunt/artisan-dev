@@ -129,7 +129,6 @@ def test_empty_dataframe_queries_keep_declared_columns(
         "target_artifact_type",
         "source_role",
         "target_role",
-        "group_id",
     ]
 
 
@@ -158,7 +157,6 @@ def test_direct_edges_include_null_origins_and_preserve_exact_roles(
             "target_artifact_id",
             "source_role",
             "target_role",
-            "group_id",
         ],
         pl.String,
     )
@@ -167,7 +165,6 @@ def test_direct_edges_include_null_origins_and_preserve_exact_roles(
     ).rows() == [(parent.artifact_id, "shared"), (source.artifact_id, "source")]
     assert result["target_artifact_id"].to_list() == [target.artifact_id] * 2
     assert result["target_role"].to_list() == ["result"] * 2
-    assert result["group_id"].to_list() == [None, None]
     assert set(result["source_artifact_id"]) == set(
         provenance.get_direct_ancestors(target.artifact_id)
     )
@@ -249,7 +246,7 @@ def test_direct_edges_empty_selections_and_unknown_ids_keep_string_schema(
     provenance = _store(backend_committer).provenance
     columns = ["source_artifact_id", "target_artifact_id"]
     if include_roles:
-        columns.extend(["source_role", "target_role", "group_id"])
+        columns.extend(["source_role", "target_role"])
     expected = dict.fromkeys(columns, pl.String)
     unknown = provenance.load_direct_edges_df(["f" * 32], include_roles=include_roles)
     assert unknown.is_empty()

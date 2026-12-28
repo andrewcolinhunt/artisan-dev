@@ -34,7 +34,6 @@ ARTIFACT_EDGES_SCHEMA = {
     "target_artifact_type": pl.String,
     "source_role": pl.String,
     "target_role": pl.String,
-    "group_id": pl.String,
     "step_boundary": pl.Boolean,
 }
 
@@ -102,7 +101,6 @@ def artifact_edges(
                     "target_artifact_type": target.artifact_type,
                     "source_role": source.address.role,
                     "target_role": target.address.role,
-                    "group_id": None,
                     "step_boundary": source.address in boundary,
                 }
             )
