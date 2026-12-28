@@ -378,6 +378,27 @@ different settings, each set appears as its own row. From the command line, use
 `artisan inspect run query_history` and `artisan inspect run project_lineage`
 with a `--request` file.
 
+To query several local stores together in Python, use `read_histories`:
+
+```python
+from artisan.visualization import read_histories
+
+campaign = read_histories(["runs/a/delta", "runs/b/delta"], operation="DataTransformer")
+rows = campaign.rows
+unreadable = campaign.unreadable
+```
+
+`read_histories` returns a `StoreHistories` with two DataFrames. `rows` adds a
+leading `store` column in front of `read_history`'s columns, preserves the
+input store order (deduplicating repeated paths as given), and emits separate
+rows when two stores hold equal content. `unreadable` lists any store that
+could not be opened or read (`store`, `error_type`, `message`) so healthy
+stores still return rows, while invalid query arguments still raise. When
+`params` is given, a parameter name recorded by at least one readable store
+returns rows from the stores that match it; a name recorded by none of the
+readable stores raises an error. The CLI and MCP `query_history` interfaces
+remain single-store.
+
 ### Inspect a limited neighborhood
 
 When you need the edges near an artifact, continue with the same store and

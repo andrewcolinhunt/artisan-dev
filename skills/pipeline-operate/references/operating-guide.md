@@ -70,7 +70,7 @@ from live schemas rather than treating this table as a signature catalogue.
 | Check configured application discovery | `capabilities` | Discovery counts/errors are separate from store availability. |
 | Find an operation | `list_operations`, then `describe_operation` | A contract does not prove tools, credentials or compute work. |
 | Find a run | `list_runs` | Retain the selected ID for subsequent reads. |
-| Find which settings produced a result | `query_history` | One row per accepted output of every run; see below. |
+| Find which settings produced a result | `query_history` | One row per accepted output of every run; see below (`read_histories` for several stores in Python). |
 | Set ancestors beside results | `project_lineage` | Command line and Python only; join its IDs to the history rows for settings. |
 | Inspect progress | `get_run_status` | `last_status` is the most recently updated step/attempt, not whole-run success. |
 | See why units ran again | `get_run_status`, then `explain_reuse` | `cache_reuse` counts units per reason; `explain_reuse` names changed settings and inputs. Command line and Python only. |
@@ -109,6 +109,14 @@ in their environment look equal here. A nested `params` filter value must be
 complete, as recorded; criteria written without their defaults match nothing.
 `produced` is false when the step passed an input through, and `reused_from`
 names the run that first executed a reused result.
+
+To query several local stores in Python without failing on a damaged store, use
+`artisan.visualization.read_histories(stores, ...)`. It returns a
+`StoreHistories` with `rows` (the same columns after a leading `store` column,
+in input store order with exact repeated paths deduplicated) and `unreadable`
+(`store`, `error_type`, `message`). Unreadable stores are recorded and logged
+in one summary warning instead of aborting the query, while invalid query
+arguments still raise. CLI and MCP `query_history` target one store.
 
 To set the settings of every ancestor beside a result, join lineage IDs to the
 produced rows. Settings from any run in the store are found, and equal content

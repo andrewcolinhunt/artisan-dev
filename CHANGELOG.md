@@ -18,6 +18,11 @@ User-facing changes are recorded here using
   with the `query_history` inspection and the `artisan_query_history` MCP tool
   returning the same rows. See
   [finding the settings behind a result](docs/how-to-guides/inspecting-provenance.md#find-the-settings-behind-a-result).
+- Query run histories across several local stores in Python with
+  `read_histories` and `StoreHistories` in `artisan.visualization`. Readable
+  stores appear in `rows` with a leading `store` column, while damaged or
+  unreadable stores are listed in `unreadable` instead of ending the query. See
+  [finding the settings behind a result](docs/how-to-guides/inspecting-provenance.md#find-the-settings-behind-a-result).
 - Run `project_lineage` from the command line with
   `artisan inspect run project_lineage`.
 - `list_runs` returns each run's `run_name`.
