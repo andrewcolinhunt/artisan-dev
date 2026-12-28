@@ -14,6 +14,7 @@ from artisan.orchestration.engine.current_outputs import (
 )
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.types import ArtifactTypes
+from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.output_reference import (
     OutputReference,
@@ -290,6 +291,34 @@ def resolve_stored_inputs(
         role: tuple(_stored_input(value, types) for value in values)
         for role, values in roles.items()
     }
+
+
+def capture_stored_associations(
+    inputs: Mapping[str, Sequence[StoredInput]],
+    recipe: ExecutionRecipe,
+    committer: RetainedCommitter,
+) -> dict[tuple[str, str], tuple[str, ...]]:
+    """Name what the store now associates with each input, by input ID and type."""
+    requests: dict[str, tuple[str, ...]] = {}
+    for spec in recipe.inputs:
+        if spec.with_associated:
+            for value in inputs.get(spec.role, ()):
+                kinds = requests.get(value.artifact_id, ())
+                requests[value.artifact_id] = (*kinds, *spec.with_associated)
+    if not requests:
+        return {}
+    with committer._read_snapshot() as read:
+        view = CuratorView(
+            committer, capture_curator_view(committer, _read=read), _read=read
+        )
+        store = ArtifactStore(
+            committer.delta_root,
+            fs=committer.fs,
+            storage_options=committer.storage_options,
+            files_root=committer.files_root,
+            _view=view,
+        )
+        return store.capture_associated(requests)
 
 
 def _stored_input(value: ResolvedMember, types: Mapping[str, str]) -> StoredInput:

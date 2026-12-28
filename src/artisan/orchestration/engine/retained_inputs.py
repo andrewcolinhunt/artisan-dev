@@ -126,9 +126,17 @@ def prepare_step_inputs(
 
 
 def prepare_stored_inputs(
-    inputs: Mapping[str, Sequence[StoredInput]], *, step_run_id: str
+    inputs: Mapping[str, Sequence[StoredInput]],
+    recipe: ExecutionRecipe,
+    associated: Mapping[tuple[str, str], tuple[str, ...]],
+    *,
+    step_run_id: str,
 ) -> UnitInputs:
-    """Describe a step's complete input streams as one unit, without their content."""
+    """Describe a step's complete input streams as one unit, without their content.
+
+    ``associated`` names the artifacts of each type that the recipe asks for with
+    an input. They become context of the unit.
+    """
     assignment = AssignmentIdentity(step_run_id=step_run_id, unit_index=0)
     slots = {
         role: tuple(
@@ -144,6 +152,24 @@ def prepare_stored_inputs(
         for role, values in inputs.items()
         for address, value in zip(slots[role], values, strict=True)
     ]
+    context = {
+        artifact_id: OccurrenceAddress(
+            invocation_id=f"{assignment.assignment_id}/context",
+            role="captured",
+            index=index,
+        )
+        for index, artifact_id in enumerate(
+            dict.fromkeys(member for found in associated.values() for member in found)
+        )
+    }
+    types = {
+        member: kind for (_, kind), found in associated.items() for member in found
+    }
+    entries.extend(
+        (address, StoredInput(artifact_id, types[artifact_id]))
+        for artifact_id, address in context.items()
+    )
+    kinds = {spec.role: spec.with_associated for spec in recipe.inputs}
     return UnitInputs(
         assignment,
         BoundaryProjection(
@@ -164,6 +190,21 @@ def prepare_stored_inputs(
                 for address, value in entries
             ),
             exports=(),
+            frozen_context=FrozenBoundaryContext(
+                associations=tuple(
+                    FrozenAssociation(
+                        primary=address,
+                        artifact_type=kind,
+                        members=tuple(
+                            context[member]
+                            for member in associated[(value.artifact_id, kind)]
+                        ),
+                    )
+                    for role, values in inputs.items()
+                    for address, value in zip(slots[role], values, strict=True)
+                    for kind in kinds.get(role, ())
+                )
+            ),
         ),
         None,
     )

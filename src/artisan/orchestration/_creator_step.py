@@ -43,6 +43,7 @@ from artisan.execution.recording.retained_replay import (
 from artisan.operations.base.store_access import store_access
 from artisan.orchestration._run_display import StepProgress
 from artisan.orchestration.engine.pipeline_inputs import (
+    capture_stored_associations,
     resolve_creator_inputs,
     resolve_stored_inputs,
 )
@@ -414,7 +415,15 @@ class CreatorStep:
                     stored, self.tracker.committer, setting="pairing", lineage=False
                 )
             check_cancelled()
-            return (prepare_stored_inputs(stored, step_run_id=self.record.step_run_id),)
+            assert plan is not None
+            associated = capture_stored_associations(
+                stored, plan.recipe, self.tracker.committer
+            )
+            return (
+                prepare_stored_inputs(
+                    stored, plan.recipe, associated, step_run_id=self.record.step_run_id
+                ),
+            )
         roles = resolve_creator_inputs(
             source.inputs,
             record=self.record,

@@ -297,7 +297,7 @@ class CuratorView:
                 for address in addresses
             ),
         )
-        self.unit_inputs = frozenset(item.artifact_id for item in self._owner.inputs)
+        self.unit_inputs = frozenset(item.artifact_id for item in boundary.occurrences)
 
     def accepted_artifact_ids_by_step(
         self, artifact_type: str, *, pipeline_run_id: str | None = None

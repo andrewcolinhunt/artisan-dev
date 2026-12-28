@@ -502,6 +502,10 @@ def _validate_input_contract(
         msg = "Admitted input roles disagree with the frozen recipe"
         raise StoreIntegrityError(msg)
     occurrences = {item.address: item for item in boundary.occurrences}
+    captured = {
+        (item.primary, item.artifact_type)
+        for item in boundary.frozen_context.associations
+    }
     for role, addresses in roles.items():
         if role not in specs:
             continue
@@ -511,8 +515,11 @@ def _validate_input_contract(
             ):
                 msg = "Admitted input artifact type disagrees with the frozen recipe"
                 raise StoreIntegrityError(msg)
-            for associated_type in specs[role].with_associated:
-                boundary.frozen_context.associated(address, associated_type)
+            if any(
+                (address, kind) not in captured for kind in specs[role].with_associated
+            ):
+                msg = "Association membership was not captured"
+                raise ValueError(msg)
             model = ArtifactTypeDef.get(occurrences[address].artifact_type).model
             if issubclass(model, ExecutionConfigArtifact) and (
                 specs[role].materialize or specs[role].resolve_references

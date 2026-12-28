@@ -24,6 +24,7 @@ from artisan.execution.recording.durable import record_curator_metadata
 from artisan.execution.scientific_failure import scientific_phase
 from artisan.execution.utils import validate_passthrough_result
 from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.provenance import ArtifactProvenanceEdge
 from artisan.schemas.execution.curator_result import (
     ArtifactResult,
@@ -83,7 +84,7 @@ def execute_curator_unit(
         else artifact_store._unit_files(cast(str, paths.files)),
     ):
         result: object = operation.execute_curator(
-            inputs=CuratorInput(frames),
+            inputs=CuratorInput(frames, _load_associated(boundary, artifact_store)),
             step_number=step_number,
             artifact_store=cast("ArtifactStore", artifact_store),
         )
@@ -101,6 +102,33 @@ def execute_curator_unit(
         )
         writer = StreamedResultWriter(occurrences, Path(paths.execute))
         return _write_drafts(operation, result, writer, record)
+
+
+def _load_associated(
+    boundary: BoundaryProjection, store: ArtifactStore | None
+) -> dict[tuple[str, str], tuple[Artifact, ...]]:
+    """Load the artifacts that were captured for each input, by input ID and type."""
+    ids = {item.address: item.artifact_id for item in boundary.occurrences}
+    members = {
+        (ids[item.primary], item.artifact_type): [
+            ids[member] for member in item.members
+        ]
+        for item in boundary.frozen_context.associations
+    }
+    if not members:
+        return {}
+    assert store is not None
+    wanted: dict[str, set[str]] = {}
+    for (_, kind), found in members.items():
+        wanted.setdefault(kind, set()).update(found)
+    loaded = {
+        kind: store.get_artifacts_by_type(sorted(found), kind)
+        for kind, found in wanted.items()
+    }
+    return {
+        (primary, kind): tuple(loaded[kind][member] for member in found)
+        for (primary, kind), found in members.items()
+    }
 
 
 def _project_selection(
