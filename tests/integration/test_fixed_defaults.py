@@ -109,7 +109,7 @@ def test_nested_defaults_keep_old_selection_on_replay_after_declaration_change(
         delta_root=pipeline.config.delta_root,
         operation=NestedDefaultPair,
         definitions=(DefaultPair, DefaultOffset, OtherDefaultOffset),
-        step_runner=_SerialNativePipelineRunner(pipeline_store(pipeline)),
+        step_runner=_SerialNativePipelineRunner(),
         working_root=tmp_path / "replay-work",
         staging_root=str(tmp_path / "replay-staging"),
     )

@@ -88,13 +88,12 @@ class NativeHandle:
         )
 
 
-class NativeRunner:
+class BaseNativeRunner:
     """Execute each submitted pack sequentially in one thread of this test process."""
 
     name = "native-test"
 
-    def __init__(self, committer: RetainedCommitter) -> None:
-        self.committer = committer
+    def __init__(self) -> None:
         self.packs: list[tuple[int, ...]] = []
         self.resolutions = 0
 
@@ -246,3 +245,11 @@ class NativeRunner:
             step_number=captured.record.step_number,
             fs=LocalFileSystem(),
         )
+
+
+class NativeRunner(BaseNativeRunner):
+    """In-process native runner holding a store committer for unit-step tests."""
+
+    def __init__(self, committer: RetainedCommitter) -> None:
+        super().__init__()
+        self.committer = committer

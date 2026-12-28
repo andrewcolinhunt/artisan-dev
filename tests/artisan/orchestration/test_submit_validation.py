@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from fixtures.composition_operations import PredictMeasure, Transform
 from fixtures.output_references import SYNTHETIC_STORE, output_reference
-from fixtures.pipeline_store import pipeline_store, pipeline_tracker
+from fixtures.pipeline_store import pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.composites import CompositeContext, CompositeDefinition
@@ -115,7 +115,7 @@ def test_missing_or_unknown_input_roles_fail_before_software_resolution(
     tmp_path: Path, inputs: dict[str, list[str]]
 ) -> None:
     with _pipeline(tmp_path) as pipeline:
-        runner = NativePipelineRunner(pipeline_store(pipeline))
+        runner = NativePipelineRunner()
         with pytest.raises(ValueError, match="missing required or undeclared roles"):
             pipeline.run(Transform, inputs=inputs, step_runner=runner)
         assert runner.resolutions == 0

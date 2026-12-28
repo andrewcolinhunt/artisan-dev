@@ -90,7 +90,7 @@ def case(tmp_path: Path) -> Case:
         working_root=str(tmp_path / "source-work"),
     ) as manager:
         committer = pipeline_store(manager)
-        runner = NativePipelineRunner(committer)
+        runner = NativePipelineRunner()
         data = manager.run(DataGenerator, params={"count": 1}, step_runner=runner)
         source = data.output("datasets")
         manager.run(MetricCalculator, inputs={"dataset": source}, step_runner=runner)
@@ -128,7 +128,7 @@ def test_replay_keeps_the_given_artifacts_but_reads_the_current_store(
         case.execution_id,
         delta_root=case.committer.delta_root,
         operation=CountMetrics,
-        step_runner=NativePipelineRunner(case.committer),
+        step_runner=NativePipelineRunner(),
         working_root=tmp_path / "replay-work",
     )
     assert result.step_result.status == StepStatus.SUCCEEDED, result.step_result.error
@@ -149,7 +149,7 @@ def test_only_an_execution_can_be_replayed(case: Case, identifier: str) -> None:
             identity,
             delta_root=case.committer.delta_root,
             operation=CountMetrics,
-            step_runner=NativePipelineRunner(case.committer),
+            step_runner=NativePipelineRunner(),
         )
     assert caught.value.code == "replay_execution_not_found"
 
@@ -176,7 +176,7 @@ def test_replay_roots_cannot_overlap_managed_store(case: Case, which: str) -> No
             case.execution_id,
             delta_root=case.committer.delta_root,
             operation=CountMetrics,
-            step_runner=NativePipelineRunner(case.committer),
+            step_runner=NativePipelineRunner(),
             **arguments,
         )
 
@@ -197,7 +197,7 @@ def test_the_root_must_be_the_recorded_operation(case: Case) -> None:
             delta_root=case.committer.delta_root,
             operation=DataGenerator,
             definitions=(CountMetrics,),
-            step_runner=NativePipelineRunner(case.committer),
+            step_runner=NativePipelineRunner(),
         )
 
 

@@ -34,7 +34,7 @@ def _pipeline(tmp_path: Path) -> tuple[PipelineManager, NativePipelineRunner]:
         str(tmp_path / "staging"),
         working_root=str(tmp_path / "work"),
     )
-    runner = NativePipelineRunner(pipeline_store(pipeline))
+    runner = NativePipelineRunner()
     pipeline.runner = runner
     return pipeline, runner
 

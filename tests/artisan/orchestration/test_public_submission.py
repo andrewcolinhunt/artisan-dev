@@ -27,7 +27,7 @@ def test_definition_keyword_and_positional_submit_share_public_submission(
     tmp_path: Path,
 ) -> None:
     with _pipeline(tmp_path) as pipeline:
-        runner = NativePipelineRunner(pipeline_store(pipeline))
+        runner = NativePipelineRunner()
         first = pipeline.run(
             definition=Transform,
             inputs={"structure": [structure(0)]},

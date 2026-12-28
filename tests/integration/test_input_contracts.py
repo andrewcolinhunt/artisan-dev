@@ -86,7 +86,7 @@ def test_shared_input_and_optional_parents_survive_retained_cache_and_replay(
         original.plan.receipt.delivery.delivery_id,
         delta_root=pipeline.config.delta_root,
         operation=SharedOffset,
-        step_runner=_SerialNativePipelineRunner(pipeline_store(pipeline)),
+        step_runner=_SerialNativePipelineRunner(),
         working_root=tmp_path / "replay-work",
         staging_root=str(tmp_path / "replay-staging"),
     )
@@ -392,7 +392,7 @@ def test_optional_lineage_shared_input_cross_run_cache_and_replay(
             original.plan.receipt.delivery.delivery_id,
             delta_root=run2.config.delta_root,
             operation=OptionalLineageOffset,
-            step_runner=_SerialNativePipelineRunner(pipeline_store(run2)),
+            step_runner=_SerialNativePipelineRunner(),
             working_root=tmp_path / f"replay-work-{label}",
             staging_root=str(tmp_path / f"replay-staging-{label}"),
         )

@@ -61,7 +61,7 @@ def test_resume_policy_default_applies_only_to_new_submissions(
     tmp_path: Path, default: CachePolicy | None
 ) -> None:
     with _create(tmp_path) as original:
-        runner = NativePipelineRunner(pipeline_store(original))
+        runner = NativePipelineRunner()
         first = original.run(
             Transform,
             inputs={"structure": [structure(0)]},
@@ -105,7 +105,7 @@ def test_resume_reconstructs_accepted_and_skipped_state(tmp_path: Path) -> None:
         accepted = original.run(
             Transform,
             inputs={"structure": [structure(0)]},
-            step_runner=NativePipelineRunner(pipeline_store(original)),
+            step_runner=NativePipelineRunner(),
         )
         skipped = original.run(Transform, inputs={"structure": []})
     with _resume(original) as resumed:
@@ -129,7 +129,7 @@ def test_resume_output_chaining_preserves_exact_accepted_sources(
         source = original.run(
             Transform,
             inputs={"structure": [structure(0)]},
-            step_runner=NativePipelineRunner(pipeline_store(original)),
+            step_runner=NativePipelineRunner(),
         )
         outputs = read_current_step_outputs(
             pipeline_store(original), source.step_run_id
@@ -146,7 +146,7 @@ def test_resume_output_chaining_preserves_exact_accepted_sources(
         child = resumed.run(
             Transform,
             inputs={"structure": ref},
-            step_runner=NativePipelineRunner(pipeline_store(resumed)),
+            step_runner=NativePipelineRunner(),
         )
         assert child.status == StepStatus.SUCCEEDED
         assert child.step_number == 1
@@ -180,7 +180,7 @@ def _external_pipeline(
         if local_override:
             selected = pipeline.run(
                 DynamicCurator,
-                step_runner=NativePipelineRunner(pipeline_store(pipeline)),
+                step_runner=NativePipelineRunner(),
             )
             assert selected.status == StepStatus.SUCCEEDED
         skipped = pipeline.run(
@@ -283,7 +283,7 @@ def test_resume_recovers_selected_terminal_before_exposing_results(
             raise ControllerInterrupted()
 
     pipeline = _create(tmp_path)
-    runner = NativePipelineRunner(pipeline_store(pipeline))
+    runner = NativePipelineRunner()
     with monkeypatch.context() as patch:
         patch.setattr(RetainedStepResults, "_checkpoint", interrupt)
         future = pipeline.submit(
@@ -315,7 +315,7 @@ def test_resume_appends_after_failure_and_preserves_run_failure(tmp_path: Path) 
         failed = pipeline.run(
             DynamicCurator,
             params={"fail": True},
-            step_runner=NativePipelineRunner(pipeline_store(pipeline)),
+            step_runner=NativePipelineRunner(),
         )
         assert failed.status == StepStatus.FAILED
     original = _steps(pipeline)
@@ -324,7 +324,7 @@ def test_resume_appends_after_failure_and_preserves_run_failure(tmp_path: Path) 
         succeeded = resumed.run(
             Transform,
             inputs={"structure": [structure(0)]},
-            step_runner=NativePipelineRunner(pipeline_store(resumed)),
+            step_runner=NativePipelineRunner(),
         )
         assert succeeded.step_number == 1
         assert succeeded.status == StepStatus.SUCCEEDED

@@ -94,7 +94,7 @@ def test_create_resume_science_curator_and_downstream_refs_use_existing_controll
     tmp_path: Path,
 ) -> None:
     with _create(tmp_path, preserve_working=True, preserve_staging=True) as pipeline:
-        runner = NativePipelineRunner(pipeline_store(pipeline))
+        runner = NativePipelineRunner()
         source = pipeline.run(
             PredictMeasure, inputs={"structure": [structure(0)]}, step_runner=runner
         )
@@ -123,7 +123,7 @@ def test_create_resume_science_curator_and_downstream_refs_use_existing_controll
         result = resumed.run(
             MeasureCSV,
             inputs={"source": selected.output("merged")},
-            step_runner=NativePipelineRunner(pipeline_store(resumed)),
+            step_runner=NativePipelineRunner(),
         )
         assert result.status == StepStatus.SUCCEEDED
         assert result.step_number == 2
@@ -312,7 +312,7 @@ def test_completed_defaults_require_exact_terminal_effect_before_reconstruction(
         result = pipeline.run(
             PredictMeasure,
             inputs={"structure": [structure(0)]},
-            step_runner=NativePipelineRunner(pipeline_store(pipeline)),
+            step_runner=NativePipelineRunner(),
         )
         record = recorded_step(pipeline, result.step_run_id)
     options = json.loads(record.compute_options_json)
@@ -407,7 +407,7 @@ def test_metadata_only_resume_does_not_hydrate_payloads_and_uses_latest_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with _create(tmp_path) as first:
-        runner = NativePipelineRunner(pipeline_store(first))
+        runner = NativePipelineRunner()
         first.run(
             PredictMeasure, inputs={"structure": [structure(0)]}, step_runner=runner
         )
@@ -435,7 +435,7 @@ def test_resume_recovers_only_selected_terminal_without_reexecuting_science(
             raise ControllerInterrupted()
 
     pipeline = _create(tmp_path)
-    runner = NativePipelineRunner(pipeline_store(pipeline))
+    runner = NativePipelineRunner()
     with monkeypatch.context() as patch:
         patch.setattr(RetainedStepResults, "_checkpoint", interrupt)
         future = pipeline.submit(

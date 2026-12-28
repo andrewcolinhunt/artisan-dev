@@ -15,7 +15,6 @@ from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.store_format import STORE_FORMAT_DIGEST, STORE_VERSION
 from artisan.storage.io.repair import repair_store
-from artisan.storage.io.retained_store import open_configured_store
 from integration.conftest import _SerialNativePipelineRunner, create_native_pipeline
 
 pytestmark = pytest.mark.integration
@@ -65,7 +64,7 @@ def test_saved_store_passes_repair_and_extends(
         pipeline_run_id=run,
         delta_root=delta,
         staging_root=staging,
-        default_step_runner=_SerialNativePipelineRunner(open_configured_store(delta)),
+        default_step_runner=_SerialNativePipelineRunner(),
     ) as manager:
         assert manager.get_step(2).status == StepStatus.SUCCEEDED
 

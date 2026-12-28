@@ -33,7 +33,7 @@ def pipeline(
         staging_root=str(tmp_path / "staging"),
         working_root=str(tmp_path / "work"),
     ) as manager:
-        runner = NativePipelineRunner(pipeline_store(manager))
+        runner = NativePipelineRunner()
         try:
             yield manager, runner
         finally:

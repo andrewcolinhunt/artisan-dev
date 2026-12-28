@@ -547,7 +547,7 @@ def _open(root: Path) -> Iterator[_Store]:
         str(root / "staging"),
         working_root=str(root / "work"),
     )
-    pipeline.runner = NativePipelineRunner(pipeline_store(pipeline))
+    pipeline.runner = NativePipelineRunner()
     with pipeline:
         yield _Store(pipeline)
 

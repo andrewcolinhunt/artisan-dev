@@ -20,7 +20,6 @@ from artisan.operations.examples import DataGenerator, MetricCalculator
 from artisan.orchestration import PipelineManager, list_runs, run_status
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.io.retained_store import open_configured_store
 from artisan.visualization import build_macro_graph, build_micro_graph, inspect_step
 from integration.conftest import _SerialNativePipelineRunner, create_native_pipeline
 
@@ -33,7 +32,7 @@ def pipeline(name):
     return create_native_pipeline(name=name, working_root=str(root / "work"), **roots)
 
 def resume(run):
-    runner = _SerialNativePipelineRunner(open_configured_store(delta))
+    runner = _SerialNativePipelineRunner()
     with PipelineManager.resume(pipeline_run_id=run, default_step_runner=runner, **roots) as manager:
         return manager.get_step(0).status
 

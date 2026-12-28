@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 from fixtures.composition_operations import Transform, structure
-from fixtures.pipeline_store import pipeline_store, pipeline_tracker
+from fixtures.pipeline_store import pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.orchestration.engine import pipeline_signals as signals
@@ -362,7 +362,7 @@ def _pipeline(tmp_path: Path) -> PipelineManager:
         str(tmp_path / "staging"),
         working_root=str(tmp_path / "work"),
     )
-    pipeline.runner = NativePipelineRunner(pipeline_store(pipeline))
+    pipeline.runner = NativePipelineRunner()
     return pipeline
 
 

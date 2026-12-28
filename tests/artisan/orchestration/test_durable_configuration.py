@@ -11,7 +11,6 @@ from pathlib import Path
 import polars as pl
 import pytest
 from fixtures.composition_operations import Transform
-from fixtures.pipeline_store import pipeline_store
 from fixtures.retained_pipeline import NativePipelineRunner
 from pydantic import BaseModel, SecretStr
 
@@ -118,7 +117,7 @@ def test_initial_pending_row_and_every_terminal_copy_are_safe(
             inputs=[] if outcome == "skip" else None,
             params={"fail": outcome == "failure"},
             runner_resources={"extra": {"api_token": resource_secret}},
-            step_runner=NativePipelineRunner(pipeline_store(manager)),
+            step_runner=NativePipelineRunner(),
         )
         assert (
             result.status
@@ -156,7 +155,7 @@ def test_redacted_metadata_survives_cache_and_reopen(
     with _manager(tmp_path) as manager:
         first = manager.run(
             DurableCurator,
-            step_runner=NativePipelineRunner(pipeline_store(manager)),
+            step_runner=NativePipelineRunner(),
         )
         assert first.status == StepStatus.SUCCEEDED
         assert first.metadata["alias"] == "<redacted>"
@@ -166,7 +165,7 @@ def test_redacted_metadata_survives_cache_and_reopen(
         storage=manager.config.storage,
         preserve_staging=True,
     ) as resumed:
-        runner = NativePipelineRunner(pipeline_store(resumed))
+        runner = NativePipelineRunner()
         cached = resumed.run(DurableCurator, step_runner=runner)
         assert cached.status == StepStatus.SUCCEEDED
         assert cached.disposition == StepDisposition.CACHE_HIT
@@ -174,7 +173,7 @@ def test_redacted_metadata_survives_cache_and_reopen(
         assert not runner.packs
         assert cached.output_roles == first.output_roles == frozenset({"actual"})
     with _manager(tmp_path) as fresh:
-        runner = NativePipelineRunner(pipeline_store(fresh))
+        runner = NativePipelineRunner()
         cached_again = fresh.run(DurableCurator, step_runner=runner)
         assert cached_again.disposition == StepDisposition.CACHE_HIT
         assert cached_again.metadata["alias"] == "<redacted>"
@@ -195,7 +194,7 @@ def test_rejected_input_uri_remains_redacted_in_pending_and_failure(
         result = manager.run(
             IngestCSV,
             inputs=["https://:durable-uri-password@host.invalid/input.csv"],
-            step_runner=NativePipelineRunner(pipeline_store(manager)),
+            step_runner=NativePipelineRunner(),
         )
         assert result.status == StepStatus.FAILED
         assert "durable-uri-password" not in str(

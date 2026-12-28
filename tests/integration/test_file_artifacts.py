@@ -76,15 +76,7 @@ def _pipeline(env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> PipelineM
     from fixtures.commands import command_router
     from fixtures.retained_pipeline import NativePipelineRunner
 
-    from artisan.storage.io.retained_store import create_retained_store
-
     monkeypatch.setattr(retained_execution, "LocalExecuteRouter", command_router)
-    committer = create_retained_store(
-        env["delta_root"],
-        env["files_root"],
-        fs=env["fs"],
-        storage_options=env["storage"].delta_storage_options(),
-    )
     return PipelineManager.create(
         "file-ingestion",
         env["delta_root"],
@@ -92,7 +84,7 @@ def _pipeline(env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> PipelineM
         working_root=env["working_root"],
         files_root=env["files_root"],
         storage=env["storage"],
-        default_step_runner=NativePipelineRunner(committer),
+        default_step_runner=NativePipelineRunner(),
     )
 
 

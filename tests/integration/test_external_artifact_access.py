@@ -65,8 +65,6 @@ from artisan.storage.core.execution_source import (
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.external_access import prepare_external_files
 from artisan.storage.io.repair import repair_store
-from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_store import create_retained_store
 from artisan.utils.hashing import compute_content_digest
 
 from .conftest import (
@@ -97,10 +95,9 @@ class _ExternalSoftware(_DirectNativeSoftware):
 class _ExternalRunner(_SerialNativePipelineRunner):
     def __init__(
         self,
-        committer: RetainedCommitter,
         bindings: Mapping[str, PreparedExternalFiles],
     ) -> None:
-        super().__init__(committer)
+        super().__init__()
         self.external_files = freeze_external_files(bindings)
 
     def resolve(
@@ -318,17 +315,13 @@ def _manager(
     root: Path, bindings: Mapping[str, PreparedExternalFiles]
 ) -> PipelineManager:
     bootstrap_applications(_APPLICATIONS, purpose="external artifact integration test")
-    storage = StorageConfig()
-    committer = create_retained_store(
-        str(root / "delta"), str(root / "files"), fs=storage.filesystem()
-    )
     return PipelineManager.create(
         "external-artifacts",
-        committer.delta_root,
+        str(root / "delta"),
         str(root / "staging"),
-        files_root=committer.files_root,
+        files_root=str(root / "files"),
         working_root=str(root / "work"),
-        default_step_runner=_ExternalRunner(committer, bindings),
+        default_step_runner=_ExternalRunner(bindings),
         application_modules=_APPLICATIONS,
         failure_policy=FailurePolicy.CONTINUE,
     )
@@ -512,9 +505,7 @@ def test_external_cache_reuses_replicas_without_probing_unavailable_files(
             _ReadExternal, inputs={"database": emitted.output("database")}
         )
         assert original.status is StepStatus.SUCCEEDED, original.error
-        replica_runner = _ExternalRunner(
-            pipeline_store(manager), {artifact.artifact_id: second}
-        )
+        replica_runner = _ExternalRunner({artifact.artifact_id: second})
         replica = manager.run(
             _ReadExternal,
             inputs={"database": emitted.output("database")},
@@ -533,7 +524,7 @@ def test_external_cache_reuses_replicas_without_probing_unavailable_files(
         missing = manager.run(
             _ReadExternal,
             inputs={"database": emitted.output("database")},
-            step_runner=_ExternalRunner(pipeline_store(manager), {}),
+            step_runner=_ExternalRunner({}),
         )
         assert missing.status is StepStatus.FAILED
         assert "external" in missing.error.lower()
@@ -543,9 +534,7 @@ def test_external_cache_reuses_replicas_without_probing_unavailable_files(
         miss = manager.run(
             _ReadExternal,
             inputs={"database": changed_output.output("database")},
-            step_runner=_ExternalRunner(
-                pipeline_store(manager), {changed_artifact.artifact_id: changed}
-            ),
+            step_runner=_ExternalRunner({changed_artifact.artifact_id: changed}),
         )
         assert miss.status is StepStatus.SUCCEEDED, miss.error
         assert miss.disposition is StepDisposition.EXECUTED
@@ -689,9 +678,7 @@ def test_external_replay_uses_explicit_new_binding_and_preserves_scientific_ids(
         files_root=manager.config.files_root,
         operation=_ReadExternal,
         application_modules=_APPLICATIONS,
-        step_runner=_ExternalRunner(
-            pipeline_store(manager), {artifact.artifact_id: replica}
-        ),
+        step_runner=_ExternalRunner({artifact.artifact_id: replica}),
         working_root=tmp_path / "replay-work",
         staging_root=str(tmp_path / "replay-staging"),
     )
@@ -857,9 +844,7 @@ def test_external_singleton_name_pairing_survives_cache_and_replay_chain(
             files_root=manager.config.files_root,
             operation=_NamedExternalOffset,
             application_modules=_APPLICATIONS,
-            step_runner=_ExternalRunner(
-                pipeline_store(manager), {artifact.artifact_id: replica}
-            ),
+            step_runner=_ExternalRunner({artifact.artifact_id: replica}),
             working_root=tmp_path / f"replay-work-{index}",
             staging_root=str(tmp_path / f"replay-staging-{index}"),
         )

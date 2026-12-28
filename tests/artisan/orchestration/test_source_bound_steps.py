@@ -36,7 +36,7 @@ def _pipeline(root: Path, name: str) -> PipelineManager:
         str(root / "staging"),
         working_root=str(root / "work"),
     )
-    pipeline.runner = NativePipelineRunner(pipeline_store(pipeline))
+    pipeline.runner = NativePipelineRunner()
     return pipeline
 
 

@@ -178,7 +178,7 @@ class TestAppendableGeneratorLifecycle:
             files_root=files_root,
             storage=storage,
         ) as pipeline:
-            pipeline.runner = NativePipelineRunner(pipeline_store(pipeline))
+            pipeline.runner = NativePipelineRunner()
             result = pipeline.run(
                 AppendableGenerator,
                 params=AppendableGenerator.Params(
