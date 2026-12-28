@@ -520,8 +520,11 @@ def _validate_input_contract(
                 msg = "Association membership was not captured"
                 raise ValueError(msg)
             model = ArtifactTypeDef.get(occurrences[address].artifact_type).model
-            if issubclass(model, ExecutionConfigArtifact) and (
-                specs[role].materialize or specs[role].resolve_references
+            # A curator gets the IDs of its inputs, not configurations to resolve.
+            if (
+                recipe.definition.kind != "curator"
+                and issubclass(model, ExecutionConfigArtifact)
+                and (specs[role].materialize or specs[role].resolve_references)
             ):
                 boundary.frozen_context.referenced(address)
 
