@@ -355,7 +355,7 @@ def test_the_commands_and_phases_of_a_curator_are_recorded(
     _select(monkeypatch, pipeline, {"a": source}, answer)
     (invocation,) = recorder.invocations
     assert invocation.succeeded is not fails
-    assert set(invocation.timings) == ({"setup"} if fails else {"setup", "execute"})
+    assert set(invocation.timings) == (set() if fails else {"execute"})
     (command,) = invocation.command_recording.commands
     assert command.outcome == "succeeded"
 

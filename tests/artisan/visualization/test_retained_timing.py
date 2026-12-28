@@ -212,7 +212,7 @@ def test_a_stored_creator_and_curator_have_phases_stats_and_bars(
     assert curator.height == 1
     phases = {"setup", "preprocess", "execute", "postprocess"}
     assert phases <= set(creator.columns)
-    assert phases & set(curator.columns) == {"setup", "execute"}
+    assert phases & set(curator.columns) == {"execute"}
     assert _stats(timings) == _inspected_stats(store, timings)
     assert {row["step_number"] for row in _stats(timings)} == {0, 1, 2}
     assert timings.command_timings(2)["entry_type"].to_list() == ["empty_recording"]
