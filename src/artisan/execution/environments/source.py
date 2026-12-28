@@ -119,7 +119,8 @@ class CapturedEnvironment:
         Args:
             destination: Directory to create.
             only: Source files to write besides the manifest and lock. Defaults to
-                all of them.
+                all of them. When omitted, local package README placeholders are
+                also written as empty files for wheel builds.
             placeholders: Empty files to write for wheels that only other
                 environments install. Defaults to those the source records.
         """
@@ -143,6 +144,12 @@ class CapturedEnvironment:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(b"")
             target.chmod(0o644)
+        if only is None:
+            for name in self.source.readme_placeholders:
+                target = destination / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"")
+                target.chmod(0o644)
 
 
 def base_dependency_paths(
@@ -361,6 +368,13 @@ def capture_environment_source(
         )
         raise ValueError(msg)
     placeholder_paths = tuple(sorted(set(inputs.placeholders) - entries.keys()))
+    normalized_packages = tuple(
+        package.model_copy(update={"readme_placeholder": None})
+        if (virtual_readme := package.virtual_readme_placeholder) is not None
+        and virtual_readme in entries
+        else package
+        for package in packages
+    )
     records, contents = [], []
     for name in sorted(entries):
         entry = entries[name]
@@ -385,7 +399,7 @@ def capture_environment_source(
             selected_manifest_sha256=inputs.selected_manifest_sha256,
             selected_lock_sha256=inputs.selected_lock_sha256,
             files=tuple(records),
-            packages=packages,
+            packages=normalized_packages,
             placeholders=placeholder_paths,
         ),
         tuple(contents),

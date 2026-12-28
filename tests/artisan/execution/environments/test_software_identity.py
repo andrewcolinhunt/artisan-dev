@@ -139,3 +139,25 @@ def test_unset_code_location_is_not_serialized(
     layered = native.model_copy(update={"code": code})
     restored = PreparedNativeEnvironment.model_validate_json(layered.model_dump_json())
     assert restored.code == code
+
+
+def test_unset_readme_placeholder_is_not_serialized_and_set_value_binds_digests(
+    native: PreparedNativeEnvironment,
+) -> None:
+    package = native.source.packages[0]
+    assert "readme_placeholder" not in package.model_dump()
+    assert "readme_placeholder" not in package.model_dump(mode="json")
+    assert "readme_placeholder" not in native.model_dump_json()
+
+    with_readme_pkg = package.model_copy(update={"readme_placeholder": "README.md"})
+    with_readme_source = native.source.model_copy(
+        update={"packages": (with_readme_pkg,)}
+    )
+    with_readme_native = native.model_copy(update={"source": with_readme_source})
+    restored = PreparedNativeEnvironment.model_validate_json(
+        with_readme_native.model_dump_json()
+    )
+    assert restored == with_readme_native
+    assert restored.source.packages[0].readme_placeholder == "README.md"
+    assert with_readme_source.digest != native.source.digest
+    assert with_readme_native.digest != native.digest

@@ -603,3 +603,126 @@ def test_driver_ownership_and_modal_compatibility_without_installing_overlay(
     finally:
         sys.modules.pop("uninstalled_overlay", None)
         OperationDefinition._registry.pop("uninstalled_overlay_unit_op", None)
+
+
+def test_overlay_with_readme_preserves_digest_worker_deps_and_dependency_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        pytest.skip("Real Hatchling builder check requires Linux x86-64")
+
+    from artisan.execution.environments.native import (
+        _dependency_key,
+        _select_dependency_inputs,
+    )
+
+    cache_root = LocalRunner().cache_root
+    platform_name = native_platform()
+    base_dir = tmp_path / "base_project"
+    base_manifest = _write_base_env(base_dir, with_local_pkg=True)
+    # Add a README to the base package as well.
+    (base_dir / "README.md").write_text("# Base README v1\n")
+    base_manifest.write_text(
+        base_manifest.read_text().replace(
+            'version="0.2.0"', 'version="0.2.0"\nreadme="README.md"'
+        )
+    )
+
+    overlay_dir = _write_overlay(
+        tmp_path / "overlay_with_readme",
+        dist_name="exp-readme",
+        module_name="exp_readme",
+        dependencies=["base-app", "numpy>=2.0"],
+        extra_pyproject='readme="README.md"\n',
+    )
+    (overlay_dir / "README.md").write_text("# Overlay README v1\n")
+
+    pixi_stub = tmp_path / "pixi-bin"
+    pixi_stub.write_bytes(b"pixi-stub")
+    pixi_stub.chmod(0o755)
+    monkeypatch.setattr(container_source, "pixi_version", lambda: "0.83.0")
+    monkeypatch.setattr(container_source, "pixi_executable", lambda: str(pixi_stub))
+
+    # 1. Base without overlay.
+    ctx_base = tmp_path / "ctx_base"
+    ctx_base.mkdir()
+    decl_base = Environment.from_pixi(base_manifest)
+    base_inputs = container_source.capture_container_inputs(
+        decl_base, ctx_base, cache_root=cache_root
+    )
+    base_deps_cmds = container_source.write_worker_deps_payload(
+        base_inputs, ctx_base, workspace=Path("/opt/artisan/worker")
+    )
+    base_deps_bytes = (ctx_base / "worker-deps.tar.xz").read_bytes()
+    base_env_inputs = read_environment_inputs(decl_base, platform=platform_name)
+    base_dep_key = _dependency_key(
+        base_inputs.captured.source,
+        _select_dependency_inputs(base_env_inputs, base_inputs.captured.source),
+        platform_name,
+    )
+
+    # 2. Base + overlay with README.
+    ctx_v1 = tmp_path / "ctx_v1"
+    ctx_v1.mkdir()
+    decl_overlay = Environment.from_pixi(base_manifest, extra_packages=(overlay_dir,))
+    v1_inputs = container_source.capture_container_inputs(
+        decl_overlay, ctx_v1, cache_root=cache_root
+    )
+    v1_source = v1_inputs.captured.source
+    assert v1_source.placeholders == ()
+    assert v1_source.readme_placeholders == (
+        ".artisan-overlays/exp-readme/README.md",
+        "README.md",
+    )
+    v1_deps_cmds = container_source.write_worker_deps_payload(
+        v1_inputs, ctx_v1, workspace=Path("/opt/artisan/worker")
+    )
+    v1_deps_bytes = (ctx_v1 / "worker-deps.tar.xz").read_bytes()
+    assert v1_deps_cmds == base_deps_cmds
+    assert v1_deps_bytes == base_deps_bytes
+    with tarfile.open(ctx_v1 / "worker-deps.tar.xz") as archive:
+        member_names = {m.name for m in archive.getmembers() if m.isfile()}
+        assert not any(NATIVE_OVERLAY_DIRECTORY in name for name in member_names)
+        assert not any("README.md" in name for name in member_names)
+    v1_code_cmds = container_source.write_worker_code_payload(
+        v1_inputs, ctx_v1, workspace=Path("/opt/artisan/worker")
+    )
+    v1_code_bytes = (ctx_v1 / "worker-code.tar.xz").read_bytes()
+    v1_env_inputs = read_environment_inputs(decl_overlay, platform=platform_name)
+    v1_dep_key = _dependency_key(
+        v1_source,
+        _select_dependency_inputs(v1_env_inputs, v1_source),
+        platform_name,
+    )
+    assert v1_dep_key == base_dep_key
+
+    # 3. Edit both base and overlay READMEs: digest, lookup, deps, and code tarballs stay identical!
+    (base_dir / "README.md").write_text("# Base README v2\n\nExtra docs.\n")
+    (overlay_dir / "README.md").write_text("# Overlay README v2\n\nMore prose.\n")
+    v2_env_inputs = read_environment_inputs(decl_overlay, platform=platform_name)
+    assert source_matches(v2_env_inputs, v1_source)
+    verify_current_source(decl_overlay, v1_source, platform_name)
+
+    ctx_v2 = tmp_path / "ctx_v2"
+    ctx_v2.mkdir()
+    v2_inputs = container_source.capture_container_inputs(
+        decl_overlay, ctx_v2, cache_root=cache_root
+    )
+    assert v2_inputs.captured.source == v1_source
+    assert v2_inputs.captured.source.digest == v1_source.digest
+    assert v2_inputs.wheels == v1_inputs.wheels
+    container_source.write_worker_deps_payload(
+        v2_inputs, ctx_v2, workspace=Path("/opt/artisan/worker")
+    )
+    assert (ctx_v2 / "worker-deps.tar.xz").read_bytes() == base_deps_bytes
+    v2_code_cmds = container_source.write_worker_code_payload(
+        v2_inputs, ctx_v2, workspace=Path("/opt/artisan/worker")
+    )
+    assert v2_code_cmds == v1_code_cmds
+    assert (ctx_v2 / "worker-code.tar.xz").read_bytes() == v1_code_bytes
+    v2_dep_key = _dependency_key(
+        v2_inputs.captured.source,
+        _select_dependency_inputs(v2_env_inputs, v2_inputs.captured.source),
+        platform_name,
+    )
+    assert v2_dep_key == base_dep_key

@@ -588,3 +588,386 @@ def test_real_hatchling_nested_gitignore_matches_isolated_build(
             name for name in archive.namelist() if ".dist-info/" not in name
         )
     assert wheel_payloads == selected_targets
+
+
+@pytest.mark.parametrize(
+    ("readme_rel", "readme_text"),
+    [
+        ("README.md", "# Markdown title\n\nSome prose.\n"),
+        ("README.rst", "Title\n=====\n\nRestructuredText body.\n"),
+        ("docs/README.md", "# Nested docs README\n\nDetails.\n"),
+    ],
+)
+def test_real_hatchling_builds_valid_wheel_from_empty_readme_placeholder(
+    tmp_path: Path, readme_rel: str, readme_text: str
+) -> None:
+    import platform
+    import subprocess
+    import sys
+    import venv
+    from email.parser import BytesParser
+    from zipfile import ZipFile
+
+    from artisan.execution.environments.native_target import native_executable
+    from artisan.execution.environments.pixi import native_platform
+    from artisan.execution.environments.source_membership import source_matches
+    from artisan.execution.environments.wheels import (
+        verify_wheel_installation,
+        verify_wheel_metadata,
+    )
+    from artisan.orchestration.runners import LocalRunner
+
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        pytest.skip("Real Hatchling builder check requires Linux x86-64")
+
+    pkg = tmp_path / "pkg"
+    (pkg / "src/demo").mkdir(parents=True)
+    (pkg / ".gitignore").write_text("__pycache__/\n")
+    (pkg / "src/demo/__init__.py").write_text("VALUE = 42\n")
+    readme_file = pkg / readme_rel
+    readme_file.parent.mkdir(parents=True, exist_ok=True)
+    readme_file.write_text(readme_text)
+    (pkg / "pyproject.toml").write_text(
+        '[build-system]\nrequires=["hatchling==1.31.0"]\nbuild-backend="hatchling.build"\n'
+        f'[project]\nname="demo"\nversion="0.1.0"\nreadme="{readme_rel}"\n'
+        'requires-python=">=3.12"\n'
+        '[tool.hatch.build.targets.wheel]\npackages=["src/demo"]\n'
+        '[tool.pixi.workspace]\nname="demo"\nplatforms=["linux-64"]\n'
+    )
+    (pkg / "pixi.lock").write_text(
+        json.dumps(
+            {
+                "version": 7,
+                "environments": {
+                    "default": {"packages": {"linux-64": [{"pypi": "./"}]}}
+                },
+                "packages": [
+                    {"pypi": "./", "name": "demo", "requires_python": ">=3.12"}
+                ],
+            }
+        )
+    )
+
+    decl = Environment.from_pixi(pkg / "pyproject.toml")
+    platform_name = native_platform()
+    inputs = read_environment_inputs(decl, platform=platform_name)
+    build_source = _wheel_builder.capture_build_source(
+        inputs, cache_root=LocalRunner().cache_root, selected_platform=platform_name
+    )
+    source = build_source.captured.source
+    assert source.packages[0].readme_placeholder == readme_rel
+    assert readme_rel not in source.packages[0].files
+    assert readme_rel not in {item.path for item in source.files}
+    assert source.placeholders == ()
+
+    workspace = tmp_path / "build-workspace"
+    build_source.captured.write(workspace)
+    assert (workspace / readme_rel).read_bytes() == b""
+    wheels, wheel_paths = _wheel_builder.build_wheels(build_source, workspace)
+    (wheel_path,) = wheel_paths
+    verify_wheel_metadata(wheel_path, inputs.packages[0], source_version="0.1.0")
+    with ZipFile(wheel_path) as archive:
+        meta_name = next(
+            name for name in archive.namelist() if name.endswith(".dist-info/METADATA")
+        )
+        metadata = BytesParser().parsebytes(archive.read(meta_name))
+    assert metadata.get("Description-Content-Type") is None
+    assert metadata.get_payload() == ""
+
+    # Install into an isolated venv and confirm verify_wheel_installation passes.
+    venv_dir = tmp_path / "venv"
+    venv.EnvBuilder(with_pip=False).create(venv_dir)
+    venv_python = venv_dir / "bin/python"
+    assert build_source.builder is not None
+    builder_python = native_executable(build_source.builder, "python")
+    subprocess.run(
+        [
+            str(builder_python),
+            "-I",
+            "-m",
+            "pip",
+            "--isolated",
+            "--python",
+            str(venv_python),
+            "install",
+            "--no-index",
+            "--no-deps",
+            "--no-compile",
+            str(wheel_path),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=60,
+    )
+    verify_wheel_installation(wheel_paths, interpreter=venv_python)
+
+    # Editing the README leaves EnvironmentSource.digest and built wheel identical.
+    readme_file.write_text(readme_text + "\nEdited prose line.\n")
+    edited_inputs = read_environment_inputs(decl, platform=platform_name)
+    assert source_matches(edited_inputs, source)
+    build_source_2 = _wheel_builder.capture_build_source(
+        edited_inputs,
+        cache_root=LocalRunner().cache_root,
+        selected_platform=platform_name,
+    )
+    assert build_source_2.captured.source == source
+    assert build_source_2.captured.source.digest == source.digest
+    workspace_2 = tmp_path / "build-workspace-2"
+    build_source_2.captured.write(workspace_2)
+    wheels_2, _ = _wheel_builder.build_wheels(build_source_2, workspace_2)
+    assert wheels_2 == wheels
+
+
+@pytest.mark.parametrize(
+    "packaging_mode",
+    ["packages", "force-include", "license-files", "assets"],
+)
+def test_real_hatchling_packaged_readme_stays_hashed_and_preserves_real_bytes(
+    tmp_path: Path, packaging_mode: str
+) -> None:
+    import platform
+    import sys
+    from email.parser import BytesParser
+    from zipfile import ZipFile
+
+    from artisan.execution.environments.pixi import native_platform
+    from artisan.execution.environments.source_membership import source_matches
+    from artisan.orchestration.runners import LocalRunner
+
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        pytest.skip("Real Hatchling builder check requires Linux x86-64")
+
+    pkg = tmp_path / f"pkg-{packaging_mode}"
+    (pkg / "src/demo").mkdir(parents=True)
+    (pkg / ".gitignore").write_text("__pycache__/\n")
+    (pkg / "src/demo/__init__.py").write_text("VALUE = 1\n")
+
+    readme_rel = "src/demo/README.md" if packaging_mode == "packages" else "README.md"
+    readme_file = pkg / readme_rel
+    readme_file.write_text("# Packaged README v1\n")
+
+    license_line = (
+        'license-files = ["README.md"]\n' if packaging_mode == "license-files" else ""
+    )
+    force_include = (
+        '\n[tool.hatch.build.targets.wheel.force-include]\n"README.md" = "demo/README.md"\n'
+        if packaging_mode == "force-include"
+        else ""
+    )
+    assets_block = (
+        '\n[tool.dexterity-artisan.environment]\nassets = ["README.md"]\n'
+        if packaging_mode == "assets"
+        else ""
+    )
+    (pkg / "pyproject.toml").write_text(
+        '[build-system]\nrequires=["hatchling==1.31.0"]\nbuild-backend="hatchling.build"\n'
+        f'[project]\nname="demo"\nversion="0.1.0"\nreadme="{readme_rel}"\n'
+        f'{license_line}requires-python=">=3.12"\n'
+        '[tool.hatch.build.targets.wheel]\npackages=["src/demo"]\n'
+        f"{force_include}"
+        '[tool.pixi.workspace]\nname="demo"\nplatforms=["linux-64"]\n'
+        f"{assets_block}"
+    )
+    (pkg / "pixi.lock").write_text(
+        json.dumps(
+            {
+                "version": 7,
+                "environments": {
+                    "default": {"packages": {"linux-64": [{"pypi": "./"}]}}
+                },
+                "packages": [
+                    {"pypi": "./", "name": "demo", "requires_python": ">=3.12"}
+                ],
+            }
+        )
+    )
+
+    decl = Environment.from_pixi(pkg / "pyproject.toml")
+    platform_name = native_platform()
+    cache_root = LocalRunner().cache_root
+
+    def _capture_and_build(tag: str) -> tuple[object, Path]:
+        inputs = read_environment_inputs(decl, platform=platform_name)
+        build_source = _wheel_builder.capture_build_source(
+            inputs, cache_root=cache_root, selected_platform=platform_name
+        )
+        workspace = tmp_path / f"ws-{packaging_mode}-{tag}"
+        build_source.captured.write(workspace)
+        _, wheel_paths = _wheel_builder.build_wheels(build_source, workspace)
+        return build_source.captured.source, wheel_paths[0]
+
+    source_v1, wheel_v1 = _capture_and_build("v1")
+    from artisan.schemas.execution.prepared_environment import EnvironmentSource
+
+    assert isinstance(source_v1, EnvironmentSource)
+    assert source_v1.packages[0].readme_placeholder is None
+    assert readme_rel in {item.path for item in source_v1.files}
+
+    with ZipFile(wheel_v1) as archive:
+        meta_name = next(
+            name for name in archive.namelist() if name.endswith(".dist-info/METADATA")
+        )
+        metadata = BytesParser().parsebytes(archive.read(meta_name))
+        assert "# Packaged README v1" in str(metadata.get_payload())
+        if packaging_mode in {"packages", "force-include"}:
+            assert archive.read("demo/README.md") == b"# Packaged README v1\n"
+        elif packaging_mode == "license-files":
+            lic_name = next(
+                name
+                for name in archive.namelist()
+                if name.endswith(".dist-info/licenses/README.md")
+            )
+            assert archive.read(lic_name) == b"# Packaged README v1\n"
+
+    # Editing the packaged README invalidates lookup and updates captured/built bytes.
+    readme_file.write_text("# Packaged README v2\n")
+    edited_inputs = read_environment_inputs(decl, platform=platform_name)
+    assert not source_matches(edited_inputs, source_v1)
+    source_v2, wheel_v2 = _capture_and_build("v2")
+    assert isinstance(source_v2, EnvironmentSource)
+    assert source_v2.digest != source_v1.digest
+    assert source_v2.packages[0].readme_placeholder is None
+    with ZipFile(wheel_v2) as archive:
+        meta_name = next(
+            name for name in archive.namelist() if name.endswith(".dist-info/METADATA")
+        )
+        metadata_v2 = BytesParser().parsebytes(archive.read(meta_name))
+        assert "# Packaged README v2" in str(metadata_v2.get_payload())
+
+
+@pytest.mark.parametrize(
+    ("readme_toml", "setup_kind", "match"),
+    [
+        ('readme = "MISSING.md"', "missing", "non-file source input"),
+        ('readme = "readme_dir"', "dir", "non-file source input"),
+        ('readme = "README.md"', "symlink", "symbolic links"),
+        (
+            'readme = {file = "README.md", content-type = "text/markdown"}',
+            "file",
+            "non-file README metadata",
+        ),
+        ('readme = "../README.md"', "file", "canonical relative paths"),
+        ('readme = "/abs/README.md"', "file", "canonical relative paths"),
+        ('readme = ".pixi/README.md"', "file", "canonical relative paths"),
+        ('readme = "README*.md"', "file", "canonical relative paths"),
+    ],
+)
+def test_select_local_package_rejects_invalid_missing_or_symlinked_readme(
+    local_source: Path,
+    locked: LocalPackageInput,
+    readme_toml: str,
+    setup_kind: str,
+    match: str,
+) -> None:
+    manifest = local_source / "pyproject.toml"
+    manifest.write_text(
+        manifest.read_text().replace(
+            'version="0.1.0"', f'version="0.1.0"\n{readme_toml}'
+        )
+    )
+    if setup_kind == "dir":
+        (local_source / "readme_dir").mkdir()
+    elif setup_kind == "symlink":
+        target = local_source / "real_readme.md"
+        target.write_text("# Real\n")
+        (local_source / "README.md").symlink_to(target)
+    elif setup_kind == "file":
+        (local_source / "README.md").write_text("# Real\n")
+
+    with (
+        patch(
+            "artisan.execution.environments.local_packages.backend_command",
+            return_value={
+                "files": [
+                    {"source": "src/probe/__init__.py", "target": "probe/__init__.py"}
+                ],
+                "license_files": [],
+            },
+        ),
+        pytest.raises(ValueError, match=match),
+    ):
+        select_local_package(
+            local_source,
+            locked,
+            builder_python=Path("/unused/python"),
+            exclude_root_manifest=True,
+        )
+
+
+def test_subdir_local_package_readme_omitted_and_dependency_key_unchanged(
+    tmp_path: Path,
+) -> None:
+    from artisan.execution.environments.native import (
+        _dependency_key,
+        _select_dependency_inputs,
+    )
+    from artisan.execution.environments.source_membership import source_matches
+
+    root = tmp_path / "workspace"
+    sub = root / "packages/sub"
+    (sub / "subpkg").mkdir(parents=True)
+    (sub / ".gitignore").write_text("__pycache__/\n")
+    (sub / "subpkg/__init__.py").write_text("X = 1\n")
+    (sub / "README.md").write_text("# Subpackage v1\n")
+    (sub / "pyproject.toml").write_text(
+        '[build-system]\nrequires=["hatchling==1.31.0"]\nbuild-backend="hatchling.build"\n'
+        '[project]\nname="sub"\nversion="0.1.0"\nreadme="README.md"\n'
+        'requires-python=">=3.12"\n'
+        '[tool.hatch.build.targets.wheel]\npackages=["subpkg"]\n'
+    )
+    (root / "pixi.toml").write_text(
+        '[workspace]\nname="monorepo"\nplatforms=["linux-64"]\n'
+    )
+    (root / "pixi.lock").write_text(
+        json.dumps(
+            {
+                "version": 7,
+                "environments": {
+                    "default": {"packages": {"linux-64": [{"pypi": "./packages/sub"}]}}
+                },
+                "packages": [
+                    {
+                        "pypi": "./packages/sub",
+                        "name": "sub",
+                        "requires_python": ">=3.12",
+                    }
+                ],
+            }
+        )
+    )
+    decl = Environment.from_pixi(root / "pixi.toml")
+    inputs_v1 = read_environment_inputs(decl, platform="linux-64")
+    with patch(
+        "artisan.execution.environments.local_packages.backend_command",
+        return_value={
+            "files": [{"source": "subpkg/__init__.py", "target": "subpkg/__init__.py"}],
+            "license_files": [],
+        },
+    ):
+        selection = select_local_package(
+            sub,
+            inputs_v1.packages[0],
+            builder_python=Path("/unused/python"),
+            exclude_root_manifest=False,
+        )
+    captured_v1 = capture_environment_source(inputs_v1, (selection.source,))
+    assert selection.source.readme_placeholder == "README.md"
+    assert captured_v1.source.readme_placeholders == ("packages/sub/README.md",)
+    assert captured_v1.source.placeholders == ()
+    assert "packages/sub/README.md" not in {
+        item.path for item in captured_v1.source.files
+    }
+    dep_sel_v1 = _select_dependency_inputs(inputs_v1, captured_v1.source)
+    dep_key_v1 = _dependency_key(captured_v1.source, dep_sel_v1, "linux-64")
+    assert dep_sel_v1.placeholders == ()
+    assert "packages/sub/README.md" not in dep_sel_v1.paths
+
+    # Edit subdir README: source_matches hits and dependency key stays identical.
+    (sub / "README.md").write_text("# Subpackage v2 with more notes\n")
+    inputs_v2 = read_environment_inputs(decl, platform="linux-64")
+    assert source_matches(inputs_v2, captured_v1.source)
+    captured_v2 = capture_environment_source(inputs_v2, (selection.source,))
+    assert captured_v2.source == captured_v1.source
+    assert captured_v2.source.digest == captured_v1.source.digest
+    dep_sel_v2 = _select_dependency_inputs(inputs_v2, captured_v2.source)
+    assert _dependency_key(captured_v2.source, dep_sel_v2, "linux-64") == dep_key_v1

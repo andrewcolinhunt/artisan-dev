@@ -1086,3 +1086,340 @@ def test_escaping_locked_local_dependency_error_suggests_remedies(
     assert "extra_packages" in message
     assert ".whl" in message
     assert "Git URL" in message
+
+
+@pytest.mark.parametrize(
+    "bad_readme",
+    [
+        "",
+        ".",
+        "/abs/README.md",
+        "C:/README.md",
+        "../README.md",
+        "docs/../README.md",
+        "docs\\README.md",
+        "docs:README.md",
+        "__pycache__/README.md",
+        "README*.md",
+        "README?.md",
+        "README[1].md",
+        "./README.md",
+        "docs//README.md",
+        ".pixi/README.md",
+        ".artisan-wheels/README.md",
+        ".artisan-overlays/README.md",
+        ".artisan-native.json",
+        ".artisan-dependencies.json",
+        ".artisan-native.pending.json",
+        ".artisan-activation.json",
+        "src/pkg/__init__.py",
+    ],
+)
+def test_local_package_source_rejects_invalid_or_overlapping_readme_placeholder(
+    bad_readme: str,
+) -> None:
+    from artisan.schemas.execution.prepared_environment import (
+        LocalPackageSource,
+        SourcePayload,
+    )
+
+    with pytest.raises(ValueError, match="README placeholder"):
+        LocalPackageSource(
+            root=".",
+            name="demo",
+            version="0.1.0",
+            files=("src/pkg/__init__.py",),
+            payloads=(
+                SourcePayload(path="pkg/__init__.py", source="src/pkg/__init__.py"),
+            ),
+            scan_roots=("src/pkg",),
+            membership_sha256="a" * 64,
+            readme_placeholder=bad_readme,
+        )
+
+
+@pytest.mark.parametrize(
+    ("pkg_root", "readme_placeholder", "extra_files", "placeholders"),
+    [
+        # Direct overlap with another captured source file (e.g., asset or sibling pkg).
+        (".", "README.md", ("README.md",), ()),
+        ("sub", "README.md", ("sub/README.md",), ()),
+        # Overlap with an unselected .whl placeholder.
+        (".", "wheels/other.whl", (), ("wheels/other.whl",)),
+        # Overlap with raw manifest or lockfile.
+        (".", "pyproject.toml", (), ()),
+        (".", "pixi.lock", (), ()),
+        # File/directory prefix collisions with captured files or wheel placeholders.
+        (".", "docs/README.md", ("docs",), ()),
+        (".", "docs/README.md", ("docs/README.md/extra.txt",), ()),
+        (".", "README.md", ("README.md/nested.txt",), ()),
+        (".", "docs/README.md", (), ("docs/README.md/other.whl",)),
+        ("sub", "docs/README.md", ("sub/docs",), ()),
+    ],
+)
+def test_environment_source_rejects_readme_placeholder_overlaps_and_prefix_collisions(
+    pkg_root: str,
+    readme_placeholder: str,
+    extra_files: tuple[str, ...],
+    placeholders: tuple[str, ...],
+) -> None:
+    from artisan.schemas.execution.prepared_environment import (
+        EnvironmentFile,
+        EnvironmentSource,
+        LocalPackageSource,
+        SourcePayload,
+    )
+
+    pkg_files = ("src/pkg/__init__.py",) if pkg_root == "." else ("pkg/__init__.py",)
+    pkg_virtual = f"{pkg_root}/{pkg_files[0]}" if pkg_root != "." else pkg_files[0]
+    all_file_paths = sorted({pkg_virtual, *extra_files})
+    files = tuple(
+        EnvironmentFile(path=path, sha256="0" * 64) for path in all_file_paths
+    )
+    pkg = LocalPackageSource(
+        root=pkg_root,
+        name="demo",
+        version="0.1.0",
+        files=pkg_files,
+        payloads=(SourcePayload(path="pkg/__init__.py", source=pkg_files[0]),),
+        scan_roots=(pkg_files[0],),
+        membership_sha256="a" * 64,
+        readme_placeholder=readme_placeholder,
+    )
+    with pytest.raises(ValueError, match="disjoint|duplicate|overlap"):
+        EnvironmentSource(
+            manifest_name="pyproject.toml",
+            name="default",
+            selected_manifest_sha256="1" * 64,
+            selected_lock_sha256="2" * 64,
+            files=files,
+            packages=(pkg,),
+            placeholders=placeholders,
+        )
+
+
+def test_captured_environment_writes_readme_placeholder_only_for_full_workspaces(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+    import stat
+
+    from artisan.execution.environments.source import CapturedEnvironment
+    from artisan.schemas.execution.prepared_environment import (
+        EnvironmentFile,
+        EnvironmentSource,
+        LocalPackageSource,
+        SourcePayload,
+    )
+
+    pkg_content = b"VALUE = 1\n"
+    sub_manifest = b'[project]\nname = "sub"\nversion = "0.1.0"\n'
+    sub_code = b"SUB = 2\n"
+    files = (
+        EnvironmentFile(
+            path="src/rootpkg/__init__.py",
+            sha256=hashlib.sha256(pkg_content).hexdigest(),
+        ),
+        EnvironmentFile(
+            path="sub/pyproject.toml",
+            sha256=hashlib.sha256(sub_manifest).hexdigest(),
+        ),
+        EnvironmentFile(
+            path="sub/subpkg/__init__.py",
+            sha256=hashlib.sha256(sub_code).hexdigest(),
+        ),
+    )
+    packages = (
+        LocalPackageSource(
+            root=".",
+            name="rootpkg",
+            version="0.1.0",
+            files=("src/rootpkg/__init__.py",),
+            payloads=(
+                SourcePayload(
+                    path="rootpkg/__init__.py", source="src/rootpkg/__init__.py"
+                ),
+            ),
+            scan_roots=("src/rootpkg",),
+            membership_sha256="a" * 64,
+            readme_placeholder="docs/README.md",
+        ),
+        LocalPackageSource(
+            root="sub",
+            name="sub",
+            version="0.1.0",
+            files=("pyproject.toml", "subpkg/__init__.py"),
+            payloads=(
+                SourcePayload(path="subpkg/__init__.py", source="subpkg/__init__.py"),
+            ),
+            scan_roots=("subpkg",),
+            membership_sha256="b" * 64,
+            readme_placeholder="README.rst",
+        ),
+    )
+    source = EnvironmentSource(
+        manifest_name="pyproject.toml",
+        name="default",
+        selected_manifest_sha256="1" * 64,
+        selected_lock_sha256="2" * 64,
+        files=files,
+        packages=packages,
+        placeholders=("wheels/other-1.0-py3-none-any.whl",),
+    )
+    captured = CapturedEnvironment(
+        source=source,
+        contents=(pkg_content, sub_manifest, sub_code),
+        raw_files=(
+            ("pixi.lock", b"lock"),
+            ("pyproject.toml", b"manifest"),
+        ),
+    )
+
+    full = tmp_path / "full"
+    captured.write(full)
+    for rel in (
+        "docs/README.md",
+        "sub/README.rst",
+        "wheels/other-1.0-py3-none-any.whl",
+    ):
+        target = full / rel
+        assert target.is_file()
+        assert target.read_bytes() == b""
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+    deps = tmp_path / "deps"
+    captured.write(
+        deps,
+        only=("sub/pyproject.toml",),
+        placeholders=("wheels/other-1.0-py3-none-any.whl",),
+    )
+    assert (deps / "sub/pyproject.toml").is_file()
+    assert (deps / "wheels/other-1.0-py3-none-any.whl").read_bytes() == b""
+    assert not (deps / "docs/README.md").exists()
+    assert not (deps / "sub/README.rst").exists()
+
+
+@pytest.mark.parametrize("overlap_kind", ["assets", "activation", "sibling_package"])
+def test_capture_clears_readme_placeholder_when_real_file_is_captured(
+    tmp_path: Path, overlap_kind: str
+) -> None:
+    import hashlib
+
+    from artisan.schemas.execution.prepared_environment import (
+        LocalPackageSource,
+        SourcePayload,
+    )
+
+    root = tmp_path / "project"
+    (root / "src/demo").mkdir(parents=True)
+    (root / "src/demo/__init__.py").write_text("X = 1\n")
+    (root / "README.md").write_text("# Real readme v1\n")
+
+    extra_manifest = ""
+    if overlap_kind == "assets":
+        extra_manifest = (
+            '[tool.dexterity-artisan.environment]\nassets = ["README.md"]\n'
+        )
+    elif overlap_kind == "activation":
+        extra_manifest = '[tool.pixi.activation]\nscripts = ["README.md"]\n'
+
+    packages_lock: list[dict[str, object]] = [
+        {"pypi": "./", "name": "demo", "requires_python": ">=3.12"}
+    ]
+    env_refs: list[dict[str, str]] = [{"pypi": "./"}]
+    if overlap_kind == "sibling_package":
+        (root / "sub/subpkg").mkdir(parents=True)
+        (root / "sub/subpkg/__init__.py").write_text("Y = 2\n")
+        (root / "sub/pyproject.toml").write_text(
+            '[project]\nname = "sub"\nversion = "0.1.0"\n'
+        )
+        (root / "sub/README.md").write_text("# Shared sub readme v1\n")
+        packages_lock.append(
+            {"pypi": "./sub", "name": "sub", "requires_python": ">=3.12"}
+        )
+        env_refs.append({"pypi": "./sub"})
+
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n'
+        + (
+            'readme = "sub/README.md"\n'
+            if overlap_kind == "sibling_package"
+            else 'readme = "README.md"\n'
+        )
+        + '[tool.pixi.workspace]\nname = "demo"\nplatforms = ["linux-64"]\n'
+        + extra_manifest
+    )
+    (root / "pixi.lock").write_text(
+        json.dumps(
+            {
+                "version": 7,
+                "environments": {"default": {"packages": {"linux-64": env_refs}}},
+                "packages": packages_lock,
+            }
+        )
+    )
+    decl = Environment.from_pixi(root / "pyproject.toml")
+
+    def _capture() -> tuple[str, bytes, str | None]:
+        inputs = read_environment_inputs(decl, platform="linux-64")
+        root_pkg = LocalPackageSource(
+            root=".",
+            name="demo",
+            version="0.1.0",
+            files=("src/demo/__init__.py",),
+            payloads=(
+                SourcePayload(path="demo/__init__.py", source="src/demo/__init__.py"),
+            ),
+            scan_roots=("src/demo",),
+            membership_sha256="a" * 64,
+            readme_placeholder="sub/README.md"
+            if overlap_kind == "sibling_package"
+            else "README.md",
+        )
+        pkgs: tuple[LocalPackageSource, ...] = (root_pkg,)
+        if overlap_kind == "sibling_package":
+            sub_pkg = LocalPackageSource(
+                root="sub",
+                name="sub",
+                version="0.1.0",
+                files=("README.md", "pyproject.toml", "subpkg/__init__.py"),
+                payloads=(
+                    SourcePayload(path="subpkg/README.md", source="README.md"),
+                    SourcePayload(
+                        path="subpkg/__init__.py", source="subpkg/__init__.py"
+                    ),
+                ),
+                scan_roots=("subpkg",),
+                membership_sha256="b" * 64,
+            )
+            pkgs = (root_pkg, sub_pkg)
+        captured = capture_environment_source(inputs, pkgs)
+        target_rel = (
+            "sub/README.md" if overlap_kind == "sibling_package" else "README.md"
+        )
+        out_dir = (
+            tmp_path
+            / f"written-{hashlib.sha256(captured.source.digest.encode()).hexdigest()[:8]}"
+        )
+        if not out_dir.exists():
+            captured.write(out_dir)
+        return (
+            captured.source.digest,
+            (out_dir / target_rel).read_bytes(),
+            captured.source.packages[0].readme_placeholder,
+        )
+
+    digest_v1, bytes_v1, placeholder_v1 = _capture()
+    assert placeholder_v1 is None
+    assert b"v1" in bytes_v1
+
+    target_file = (
+        root / "sub/README.md"
+        if overlap_kind == "sibling_package"
+        else root / "README.md"
+    )
+    target_file.write_text("# Updated real readme v2\n")
+    digest_v2, bytes_v2, placeholder_v2 = _capture()
+    assert placeholder_v2 is None
+    assert digest_v2 != digest_v1
+    assert b"v2" in bytes_v2

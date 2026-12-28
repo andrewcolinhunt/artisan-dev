@@ -468,3 +468,98 @@ def test_worker_deps_excludes_local_code_and_keeps_deps_identical_across_code_ed
     )
     assert not (ctx_fast / "worker-code.tar.xz").exists()
     assert (ctx_fast / NATIVE_BINDING_FILENAME).is_file()
+
+
+def test_payload_archives_readme_placeholder_as_zero_byte_and_worker_deps_omits_it(
+    tmp_path: Path,
+) -> None:
+    from artisan.schemas.execution.prepared_environment import (
+        DerivedWheel,
+        LocalPackageSource,
+        SourcePayload,
+    )
+
+    raw = (
+        ("pixi.lock", b"locked packages"),
+        ("pyproject.toml", b"[project]\nname='demo'\nreadme='docs/README.md'\n"),
+    )
+    code_bytes = b"VALUE = 1\n"
+    package = LocalPackageSource(
+        root=".",
+        name="demo",
+        version="1.0",
+        files=("src/demo/__init__.py",),
+        payloads=(
+            SourcePayload(path="demo/__init__.py", source="src/demo/__init__.py"),
+        ),
+        scan_roots=("src/demo",),
+        membership_sha256="a" * 64,
+        readme_placeholder="docs/README.md",
+    )
+    source = EnvironmentSource(
+        manifest_name="pyproject.toml",
+        name="default",
+        selected_manifest_sha256="1" * 64,
+        selected_lock_sha256="2" * 64,
+        files=(
+            EnvironmentFile(
+                path="src/demo/__init__.py",
+                sha256=hashlib.sha256(code_bytes).hexdigest(),
+            ),
+        ),
+        packages=(package,),
+    )
+    captured = CapturedEnvironment(source, (code_bytes,), raw)
+    captured.write(tmp_path / "workspace")
+    wheel_dir = tmp_path / "workspace" / ".artisan-wheels"
+    wheel_dir.mkdir()
+    wheel_path = wheel_dir / "demo-1.0-py3-none-any.whl"
+    wheel_path.write_bytes(b"deterministic wheel bytes")
+    wheel = DerivedWheel(
+        name="demo",
+        version="1.0",
+        source_root=".",
+        source_digest="b" * 64,
+        builder_digest="c" * 64,
+        filename=wheel_path.name,
+        sha256=hashlib.sha256(wheel_path.read_bytes()).hexdigest(),
+    )
+    inputs = ContainerBuildInputs(
+        captured,
+        (wheel,),
+        (wheel_path,),
+        None,
+        "d" * 64,
+        base_paths=("pixi.lock", "pyproject.toml"),
+    )
+    location = "/opt/artisan/environment"
+    write_container_payload(inputs, tmp_path, workspace=Path(location))
+    with tarfile.open(tmp_path / "payload.tar.xz") as archive:
+        members = {item.name: item for item in archive.getmembers() if item.isfile()}
+        readme_member = members[location.lstrip("/") + "/docs/README.md"]
+        assert readme_member.size == 0
+        assert readme_member.mode & 0o777 == 0o644
+        stream = archive.extractfile(readme_member)
+        assert stream is not None
+        assert stream.read() == b""
+        pending_stream = archive.extractfile(
+            location.lstrip("/") + "/" + NATIVE_PENDING_FILENAME
+        )
+        assert pending_stream is not None
+        completion = json.loads(pending_stream.read())
+        assert completion["source"]["placeholders"] == []
+        assert (
+            completion["source"]["packages"][0]["readme_placeholder"]
+            == "docs/README.md"
+        )
+
+    write_worker_deps_payload(inputs, tmp_path, workspace=Path("/opt/artisan/worker"))
+    with tarfile.open(tmp_path / "worker-deps.tar.xz") as archive:
+        deps_members = {item.name for item in archive.getmembers() if item.isfile()}
+        assert deps_members == {
+            "opt/artisan/worker/pixi.lock",
+            "opt/artisan/worker/pyproject.toml",
+        }
+
+    write_worker_code_payload(inputs, tmp_path, workspace=Path("/opt/artisan/worker"))
+    assert (tmp_path / "worker-code.tar.xz").is_file()

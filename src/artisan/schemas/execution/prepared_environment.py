@@ -89,6 +89,18 @@ class LocalPackageSource(_PreparedModel):
     scan_roots: tuple[str, ...] = Field(min_length=1)
     license_patterns: tuple[str, ...] = DEFAULT_LICENSE_PATTERNS
     membership_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
+    # Exclude unset placeholders so packages without a README keep byte-identical
+    # serialization and software digests.
+    readme_placeholder: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @property
+    def virtual_readme_placeholder(self) -> str | None:
+        """Return the manifest-root-relative README placeholder path, if any."""
+        if self.readme_placeholder is None:
+            return None
+        return str(PurePosixPath(self.root) / self.readme_placeholder)
 
     @model_validator(mode="after")
     def _validate_paths(self) -> LocalPackageSource:
@@ -118,6 +130,19 @@ class LocalPackageSource(_PreparedModel):
             ):
                 msg = "Local package paths must remain canonical and relative"
                 raise ValueError(msg)
+        if self.readme_placeholder is not None:
+            if not _is_canonical_relative_input_path(self.readme_placeholder):
+                msg = (
+                    "Local package README placeholder must be an exact canonical "
+                    "relative path inside the package root"
+                )
+                raise ValueError(msg)
+            if self.readme_placeholder in self.files:
+                msg = (
+                    "Local package README placeholder must be disjoint from "
+                    "captured package files"
+                )
+                raise ValueError(msg)
         if self.files != tuple(sorted(set(self.files))) or self.scan_roots != tuple(
             sorted(set(self.scan_roots))
         ):
@@ -142,9 +167,9 @@ class LocalPackageSource(_PreparedModel):
         return self
 
 
-def _validate_placeholder_path(value: str) -> None:
+def _is_canonical_relative_input_path(value: str) -> bool:
     path = PurePosixPath(value)
-    if (
+    return not (
         not value
         or value == "."
         or path.is_absolute()
@@ -156,6 +181,13 @@ def _validate_placeholder_path(value: str) -> None:
         or path.parts[0] in _RESERVED_TOP_LEVEL
         or any(character in value for character in "*?[]")
         or str(path) != value
+    )
+
+
+def _validate_placeholder_path(value: str) -> None:
+    path = PurePosixPath(value)
+    if (
+        not _is_canonical_relative_input_path(value)
         or not value.endswith(".whl")
         or path.name == ".whl"
     ):
@@ -173,6 +205,19 @@ class EnvironmentSource(_PreparedModel):
     files: tuple[EnvironmentFile, ...] = ()
     packages: tuple[LocalPackageSource, ...] = ()
     placeholders: tuple[str, ...] = ()
+
+    @property
+    def readme_placeholders(self) -> tuple[str, ...]:
+        """Return sorted unique manifest-root-relative README placeholder paths."""
+        return tuple(
+            sorted(
+                {
+                    virtual
+                    for package in self.packages
+                    if (virtual := package.virtual_readme_placeholder) is not None
+                }
+            )
+        )
 
     @model_validator(mode="after")
     def _validate_files(self) -> EnvironmentSource:
@@ -193,9 +238,10 @@ class EnvironmentSource(_PreparedModel):
         if roots != sorted(set(roots)):
             msg = "Local package roots must be unique and sorted"
             raise ValueError(msg)
+        path_set = set(paths)
         for package in self.packages:
             if any(
-                str(PurePosixPath(package.root) / name) not in paths
+                str(PurePosixPath(package.root) / name) not in path_set
                 for name in package.files
             ):
                 msg = (
@@ -207,12 +253,35 @@ class EnvironmentSource(_PreparedModel):
         if list(self.placeholders) != sorted(set(self.placeholders)):
             msg = "Placeholder wheel paths must be unique and sorted"
             raise ValueError(msg)
-        path_set = set(paths)
         placeholder_set = set(self.placeholders)
         if not placeholder_set.isdisjoint(path_set):
             msg = "Placeholder wheel paths must be disjoint from captured source files"
             raise ValueError(msg)
-        all_paths = path_set | placeholder_set | {self.manifest_name, "pixi.lock"}
+        readme_placeholder_set = set(self.readme_placeholders)
+        if not readme_placeholder_set.isdisjoint(path_set):
+            msg = (
+                "Local package README placeholders must be disjoint from "
+                "captured source files"
+            )
+            raise ValueError(msg)
+        if not readme_placeholder_set.isdisjoint(placeholder_set):
+            msg = (
+                "Local package README placeholders must be disjoint from "
+                "placeholder wheel paths"
+            )
+            raise ValueError(msg)
+        if not readme_placeholder_set.isdisjoint({self.manifest_name, "pixi.lock"}):
+            msg = (
+                "Local package README placeholders must not duplicate raw "
+                "manifest or lock"
+            )
+            raise ValueError(msg)
+        all_paths = (
+            path_set
+            | placeholder_set
+            | readme_placeholder_set
+            | {self.manifest_name, "pixi.lock"}
+        )
         directories: set[str] = set()
         for entry in all_paths:
             parent = PurePosixPath(entry).parent
