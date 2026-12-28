@@ -78,6 +78,14 @@ User-facing changes are recorded here using
 
 ### Changed
 
+- **Editing a local package's README no longer invalidates prepared environments or cached results.**
+  `project.readme` is materialized as an empty file when building local wheels, so
+  README edits leave `EnvironmentSource.digest` unchanged unless the README is also
+  packaged into the wheel (`packages`, `only-include`, `force-include`, or
+  `license-files`) or listed in `[tool.dexterity-artisan.environment] assets`.
+  This changes the software digest once for every environment whose local packages
+  declare `project.readme`: earlier cached results miss and Modal deployments must
+  be updated. The Artisan store format is unchanged.
 - **A step is reused when it receives equal content, whichever step produced it.**
   Before, a step ran again whenever an earlier step had run again, even with the same
   output. The settings, the software, and the content, names, roles and order of the

@@ -57,8 +57,12 @@ environment: Environment = Environment.from_pixi(
 - `EnvironmentSource` hashes only the selected environment and platform slices
   (`selected_manifest_sha256`, `selected_lock_sha256`) plus narrowed
   `source_membership()` (`pyproject.toml`, configured package scan roots,
-  declared `project.readme`, `.gitignore`/`.hgignore`, and Hatch
-  `license-files`).
+  `.gitignore`/`.hgignore`, and Hatch `license-files`).
+- Declared `project.readme` files are materialized as empty placeholders for
+  local wheel builds, so README edits do not invalidate prepared targets unless
+  the file is also packaged into the wheel (`packages`, `only-include`,
+  `force-include`, or `license-files`) or listed in
+  `[tool.dexterity-artisan.environment] assets`.
 - Unselected environments, tasks, platforms, TOML comments, dev/lint/docs tool
   sections, and unrelated repo directories (`docs/`, `tests/`, `scripts/`) do
   not invalidate prepared targets.

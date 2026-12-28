@@ -156,14 +156,15 @@ See [environments and hygiene](references/environments-and-hygiene.md).
 `EnvironmentSource` hashes only the selected environment and platform slices
 (`selected_manifest_sha256`, `selected_lock_sha256`) and narrows
 `source_membership()` to declared package roots. Unselected Pixi environments,
-tasks, and platforms, lint/docs/dev tool sections, TOML comments, and unrelated
-repository-root directories (`docs/`, `tests/`, `scripts/`) do not invalidate
-caches; declared `project.readme`, `.gitignore`/`.hgignore`, and Hatch
-`license-files` remain tracked for wheel soundness. Two build requirements still
-apply: unselected local directory packages present in a shared lockfile must
-keep static Hatch metadata for canonical lock validation (or be replaced with an
-ordinary wheel), and custom Modal `base_image` overrides must provide `git` when
-any locked environment contains `git+` PyPI dependencies.
+tasks, and platforms, lint/docs/dev tool sections, TOML comments, unrelated
+repository-root directories (`docs/`, `tests/`, `scripts/`), and `project.readme`
+edits (when not packaged into the wheel or listed in `assets`) do not invalidate
+caches; `.gitignore`/`.hgignore` and Hatch `license-files` remain tracked for
+wheel soundness. Two build requirements still apply: unselected local directory
+packages present in a shared lockfile must keep static Hatch metadata for
+canonical lock validation (or be replaced with an ordinary wheel), and custom
+Modal `base_image` overrides must provide `git` when any locked environment
+contains `git+` PyPI dependencies.
 
 The runner's environment supplies worker Python and native libraries. An
 operation's `environment` supplies its command software; it does not move native
