@@ -11,8 +11,6 @@ from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.storage.core.committed_scan import TableKeyIndex
 from artisan.storage.core.step_history import (
-    current_step_state,
-    read_step_attempt,
     read_step_history,
     select_current_steps,
 )
@@ -85,37 +83,9 @@ def metadata_read(view: CuratorView) -> RetainedReadSnapshot:
 
 def owning_pipeline_run(view: CuratorView, owner: ViewOwner) -> str:
     """Resolve immutable invocation ownership, never current result membership."""
-
-    def read_owner(step_run_id: str) -> StepState:
-        if view.sequence is not None:
-            return _own_state(view, step_run_id)
-        return (
-            current_step_state(view.committer, step_run_id)
-            if view._read is None
-            else read_step_attempt(view._read, step_run_id).state
-        )
-
-    state = read_owner(owner.step_run_id)
-    if owner.step_spec_id not in (None, state.step_spec_id):
-        msg = "Curator query owner differs from its admitted invocation"
-        raise StoreIntegrityError(msg)
-    if view.sequence is not None:
-        while state.replay_of_execution_run_id is not None:
-            state = read_owner(_source_step(view, state.replay_of_execution_run_id))
-        return state.pipeline_run_id
-    seen = {state.step_run_id}
+    state = _own_state(view, owner.step_run_id)
     while state.replay_of_execution_run_id is not None:
-        source = (
-            view._visible(TablePath.EXECUTIONS.value)
-            .filter(pl.col("execution_run_id") == state.replay_of_execution_run_id)
-            .select("step_run_id")
-            .collect()
-        )
-        if source.height != 1 or source.item() in seen:
-            msg = "Curator replay has no unique captured source execution ancestry"
-            raise StoreIntegrityError(msg)
-        state = read_owner(source.item())
-        seen.add(state.step_run_id)
+        state = _own_state(view, _source_step(view, state.replay_of_execution_run_id))
     return state.pipeline_run_id
 
 
@@ -151,28 +121,20 @@ def _step_states(view: CuratorView) -> list[StepState]:
 
 
 def _read_step_states(view: CuratorView) -> list[StepState]:
-    from artisan.storage.core.curator_evidence import curator_result_evidence
-
     read = metadata_read(view)
     if (
         view.snapshot.table(TablePath.STEPS.value) is None
         and "step_result" not in read.controls["commit_kind"]
     ):
         return []
-    evidence_view = view._at(view.snapshot)
-    _, states = read_step_history(
-        read,
-        curator_evidence=lambda step_run_id: curator_result_evidence(
-            evidence_view, step_run_id
-        ),
-    )
+    _, states = read_step_history(read)
     return states
 
 
 def accepted_step_frame(
     view: CuratorView, *, pipeline_run_id: str | None = None
 ) -> pl.DataFrame:
-    """Include ownership and empty steps in the complete cache dependency."""
+    """List the run's current steps, and what each accepted step exports."""
     from artisan.orchestration.engine.retained_artifact_query import _step_role_exports
 
     run_id = view._pipeline_run_id if pipeline_run_id is None else pipeline_run_id

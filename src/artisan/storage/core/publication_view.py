@@ -20,10 +20,6 @@ from artisan.schemas.execution.admission import ManagedCarrier
 from artisan.schemas.execution.retained_result import RetainedTableFile
 from artisan.schemas.provenance.projection import BoundaryProjection
 from artisan.storage._publication_filesystem import _PublicationFileSystem
-from artisan.storage._publication_provenance import (
-    curator_artifact_edges,
-    curator_execution_edges,
-)
 from artisan.storage._retained_publication import (
     PublicationExport,
     RetainedInspectionManifest,
@@ -33,7 +29,6 @@ from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_membership import ACCEPTED_MEMBERSHIP_SCHEMA
 from artisan.storage.core.curator_provenance import artifact_edges, execution_edges
 from artisan.storage.core.table_schemas import (
-    ARTIFACT_EDGES_SCHEMA,
     ARTIFACT_INDEX_SCHEMA,
     ARTIFACT_LOCATIONS_SCHEMA,
     STEPS_SCHEMA,
@@ -200,7 +195,6 @@ class _PublicationView:
         self.scratch = scratch
         self._tables: dict[str, pl.LazyFrame] = {}
         self._index: pl.DataFrame | None = None
-        self._curator: pl.DataFrame | None = None
 
     @property
     def files_root(self) -> str:
@@ -239,17 +233,7 @@ class _PublicationView:
         if path == TablePath.ARTIFACT_EDGES:
             return self.artifact_edges(direct=False)
         if path == TablePath.EXECUTION_EDGES:
-            self._curator_edges()
-            return (
-                pl.concat(
-                    [
-                        execution_edges(self._scientific_projections()),
-                        curator_execution_edges(self.manifest.curator_sources),
-                    ]
-                )
-                .unique()
-                .lazy()
-            )
+            return execution_edges(self._scientific_projections()).lazy()
         if path == TablePath.ARTIFACT_LOCATIONS:
             return self._locations().lazy()
         if path == TablePath.STEPS:
@@ -263,27 +247,8 @@ class _PublicationView:
             if source.delivery.attempt.replay_of_execution_run_id is None
         }
 
-    def _curator_edges(self) -> pl.DataFrame:
-        if self._curator is None:
-            frame = self._capture(
-                self.manifest.curator_artifact_edges, ARTIFACT_EDGES_SCHEMA
-            ).collect()
-            self._curator = curator_artifact_edges(
-                frame, self.manifest, self._artifact_index()
-            )
-        return self._curator
-
     def artifact_edges(self, *, direct: bool) -> pl.LazyFrame:
-        return (
-            pl.concat(
-                [
-                    artifact_edges(self._scientific_projections(), direct=direct),
-                    self._curator_edges(),
-                ]
-            )
-            .unique()
-            .lazy()
-        )
+        return artifact_edges(self._scientific_projections(), direct=direct).lazy()
 
     def _locations(self) -> pl.DataFrame:
         carriers = {item.digest: item for item in self.manifest.carriers}

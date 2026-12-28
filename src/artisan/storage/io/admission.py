@@ -35,7 +35,7 @@ from artisan.schemas.execution.retained_result import RetainedTableFile
 from artisan.schemas.execution.store_view import StoreView
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import (
-    AcceptedProducer,
+    AcceptedOccurrence,
     BoundaryProjection,
     ProjectedOccurrence,
 )
@@ -57,7 +57,7 @@ from artisan.utils.hashing import (
 )
 from artisan.utils.path import uri_join
 
-type ProducerVerifier = Callable[[AcceptedProducer, ProjectedOccurrence], None]
+type ProducerVerifier = Callable[[AcceptedOccurrence, ProjectedOccurrence], None]
 type StoredInputVerifier = Callable[[BoundaryProjection], None]
 """Match inputs by reference to what the store recorded about them."""
 

@@ -35,7 +35,6 @@ def test_absent_empty_and_omitted_observations_remain_distinct(
         {
             "execution_run_id": "source",
             "status": status,
-            "recording": None,
             "invocations": (),
             "omitted_invocations": omitted,
         }
@@ -49,7 +48,6 @@ def test_group_order_and_partial_coverage_are_preserved() -> None:
     result = ExecutionCommands(
         execution_run_id="source",
         status="partial",
-        recording=None,
         invocations=groups,
         omitted_invocations=0,
     )
@@ -65,27 +63,17 @@ def test_omission_counts_are_strict_nonnegative_integers(omitted: object) -> Non
             {
                 "execution_run_id": "source",
                 "status": "unavailable",
-                "recording": None,
                 "invocations": (),
                 "omitted_invocations": omitted,
             }
         )
 
 
-def test_direct_and_grouped_recordings_cannot_coexist() -> None:
-    with pytest.raises(ValidationError, match="coexist"):
-        ExecutionCommands(
-            execution_run_id="source",
-            status="complete",
-            recording=CommandRecording.empty(),
-            invocations=(_group("child"),),
-            omitted_invocations=0,
-        )
+def test_an_invocation_cannot_repeat() -> None:
     with pytest.raises(ValidationError, match="repeat"):
         ExecutionCommands(
             execution_run_id="source",
             status="complete",
-            recording=None,
             invocations=(_group("child"), _group("child")),
             omitted_invocations=0,
         )

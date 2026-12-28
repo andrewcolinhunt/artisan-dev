@@ -53,27 +53,11 @@ class AcceptedOccurrence(_ProjectionModel):
     address: OccurrenceAddress
 
 
-class AcceptedCuratorOccurrence(_ProjectionModel):
-    """One curator's accepted content membership, not an assignment delivery.
-
-    The completed curator plan proves membership and its captured query context.
-    Selecting existing content does not claim that the curator created new bytes
-    or selected one particular upstream producer among equal-content inputs.
-    """
-
-    step_run_id: str = Field(pattern=r"^[0-9a-f]{32}$", strict=True)
-    plan_digest: str = Field(pattern=r"^[0-9a-f]{32}$", strict=True)
-    address: OccurrenceAddress
-
-
-type AcceptedProducer = AcceptedOccurrence | AcceptedCuratorOccurrence
-
-
 class BoundaryInputAttribution(_ProjectionModel):
     """Bind one fresh input slot to an exact producer, or explicitly no producer."""
 
     boundary: OccurrenceAddress
-    producer: AcceptedProducer | None
+    producer: AcceptedOccurrence | None
 
 
 class OccurrenceRelation(_ProjectionModel):

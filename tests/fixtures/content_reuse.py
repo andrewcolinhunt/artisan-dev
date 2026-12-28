@@ -24,8 +24,7 @@ from artisan.schemas import (
 )
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.provenance.projection import (
-    AcceptedCuratorOccurrence,
-    AcceptedProducer,
+    AcceptedOccurrence,
 )
 from artisan.storage.core.step_history import read_step_attempt
 from artisan.storage.io.retained_read import RetainedReadSnapshot
@@ -243,15 +242,14 @@ def suppliers(run: PipelineManager, result: StepResult) -> list[list[object]]:
 
 
 def _place(
-    run: PipelineManager, producer: AcceptedProducer | None, read: RetainedReadSnapshot
+    run: PipelineManager,
+    producer: AcceptedOccurrence | None,
+    read: RetainedReadSnapshot,
 ) -> object:
     if producer is None:
         return None
-    if isinstance(producer, AcceptedCuratorOccurrence):
-        step_run_id, unit = producer.step_run_id, None
-    else:
-        step_run_id = producer.accepted_by.step_run_id
-        unit = producer.accepted_by.unit_index
+    step_run_id = producer.accepted_by.step_run_id
+    unit = producer.accepted_by.unit_index
     state = read_step_attempt(read, step_run_id).state
     assert state.pipeline_run_id == run.config.pipeline_run_id
     return state.step_number, unit, producer.address.role, producer.address.index

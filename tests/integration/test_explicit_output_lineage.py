@@ -521,7 +521,6 @@ def test_missing_declaration_never_falls_back_to_names(
         read_retained_execution_membership,
     )
     from artisan.storage.core.execution_source import (
-        CuratorExecutionSource,
         FailedScientificExecutionSource,
     )
 
@@ -534,7 +533,4 @@ def test_missing_declaration_never_falls_back_to_names(
     ]
     assert len(members) == 1
     source = members[0].source
-    if isinstance(source, CuratorExecutionSource):
-        assert source.execution_record["success"] is (not omit)
-    else:
-        assert isinstance(source, FailedScientificExecutionSource) is omit
+    assert isinstance(source, FailedScientificExecutionSource) is omit

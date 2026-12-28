@@ -23,7 +23,7 @@ from artisan.schemas.orchestration.output_reference import (
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.schemas.provenance.projection import AcceptedProducer
+from artisan.schemas.provenance.projection import AcceptedOccurrence
 from artisan.schemas.specs.input_defaults import capture_input_defaults
 from artisan.schemas.specs.input_spec import InputSpec
 from artisan.storage.core.artifact_store import ArtifactStore
@@ -58,7 +58,7 @@ class StoredInput:
 
     artifact_id: str
     artifact_type: str
-    producer: AcceptedProducer | None = None
+    producer: AcceptedOccurrence | None = None
 
 
 @dataclass(frozen=True)

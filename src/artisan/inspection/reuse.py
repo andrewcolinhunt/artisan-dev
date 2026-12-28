@@ -135,7 +135,7 @@ def _attempt(read: RetainedReadSnapshot, state: StepState) -> _Attempt:
     )
     from artisan.storage.cache.retained_identity import input_artifact_ids
     from artisan.storage.io.admission import read_admission_record
-    from artisan.visualization.history import called_params, creator_settings
+    from artisan.visualization.history import called_params, recipe_settings
 
     committer = read.committer
     admission = read_step_admission_for(committer, state)
@@ -150,7 +150,7 @@ def _attempt(read: RetainedReadSnapshot, state: StepState) -> _Attempt:
     settings = {
         "params": json.loads(state.params_json),
         "called_params": {call["path"]: call["params"] for call in called},
-        "other_settings": json.loads(creator_settings(admission.recipe)),
+        "other_settings": json.loads(recipe_settings(admission.recipe)),
     }
     return _Attempt(admission.software_digest, settings, inputs)
 

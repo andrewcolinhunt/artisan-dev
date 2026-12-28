@@ -19,10 +19,10 @@ from artisan.schemas.composites.input_contracts import split_shared_inputs
 from artisan.schemas.composites.plan import InvocationPolicy
 from artisan.schemas.enums import GroupByStrategy
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
-from artisan.schemas.provenance.projection import AcceptedProducer
+from artisan.schemas.provenance.projection import AcceptedOccurrence
 from artisan.utils.filename import strip_extensions
 
-type SelectionKey = AcceptedProducer | OccurrenceAddress
+type SelectionKey = AcceptedOccurrence | OccurrenceAddress
 
 
 @dataclass(frozen=True)
@@ -33,10 +33,10 @@ class InputSelection:
     key: SelectionKey
 
     @property
-    def producer(self) -> AcceptedProducer | None:
+    def producer(self) -> AcceptedOccurrence | None:
         return None if isinstance(self.key, OccurrenceAddress) else self.key
 
-    def accepted_producer(self) -> AcceptedProducer:
+    def accepted_producer(self) -> AcceptedOccurrence:
         """Require qualified provenance for ancestry pairing."""
         producer = self.producer
         if producer is None:
@@ -49,8 +49,8 @@ class InputSelection:
 class LineageSnapshot:
     """Verified producer aliases and ancestry used only for outer pairing."""
 
-    canonical: Mapping[AcceptedProducer, AcceptedProducer]
-    parents: Mapping[AcceptedProducer, tuple[AcceptedProducer, ...]]
+    canonical: Mapping[AcceptedOccurrence, AcceptedOccurrence]
+    parents: Mapping[AcceptedOccurrence, tuple[AcceptedOccurrence, ...]]
 
 
 def partition_occurrence_inputs(
@@ -115,11 +115,11 @@ def _by_name(
 
 
 def _strict_ancestors(
-    nodes: set[AcceptedProducer],
-    parents: Mapping[AcceptedProducer, tuple[AcceptedProducer, ...]],
-) -> set[AcceptedProducer]:
+    nodes: set[AcceptedOccurrence],
+    parents: Mapping[AcceptedOccurrence, tuple[AcceptedOccurrence, ...]],
+) -> set[AcceptedOccurrence]:
     """Return all ancestors reachable at depth >= 1 from ``nodes``."""
-    ancestors: set[AcceptedProducer] = set()
+    ancestors: set[AcceptedOccurrence] = set()
     pending = deque(parent for node in nodes for parent in parents.get(node, ()))
     while pending:
         parent = pending.popleft()

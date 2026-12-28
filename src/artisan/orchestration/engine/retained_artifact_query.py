@@ -12,8 +12,7 @@ from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.schemas.provenance.projection import (
-    AcceptedCuratorOccurrence,
-    AcceptedProducer,
+    AcceptedOccurrence,
     ProjectedOccurrence,
 )
 from artisan.storage.core.artifact_query import ArtifactRef, _parse_metadata
@@ -26,15 +25,8 @@ from artisan.storage.core.step_history import (
     read_step_history,
     select_current_steps,
 )
-from artisan.storage.io.curator_plan import (
-    CuratorCommitPlan,
-)
-from artisan.storage.io.curator_reuse_plan import CuratorReusePlan
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_metadata import (
-    read_curator_source_metadata,
-    read_terminal_metadata,
-)
+from artisan.storage.io.retained_metadata import read_terminal_metadata
 from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.storage.io.step_result_plan import StepResultPlan, WholeStepReuse
 
@@ -193,19 +185,15 @@ def _step_exports(
 
 def _accepted_source(
     snapshot: RetainedReadSnapshot, state: StepState
-) -> StepResultPlan | CuratorCommitPlan:
+) -> StepResultPlan:
     """Resolve the original plan behind a step's result, following reuse."""
     plan = snapshot.completed_control_plan(f"step_result:{state.step_run_id}")
-    if not isinstance(plan, (StepResultPlan, CuratorCommitPlan, CuratorReusePlan)):
+    if not isinstance(plan, StepResultPlan):
         msg = "Current step has no matching terminal selection plan"
         raise StoreIntegrityError(msg)
-    terminal = read_terminal_metadata(snapshot, plan)
-    if terminal != state.to_step_result():
+    if read_terminal_metadata(snapshot, plan) != state.to_step_result():
         msg = "Current step differs from its exact terminal selection"
         raise StoreIntegrityError(msg)
-    if not isinstance(plan, StepResultPlan):
-        curator, _ = read_curator_source_metadata(snapshot, plan, terminal)
-        return curator
     if not isinstance(plan.selection, WholeStepReuse):
         return plan
     source = snapshot.completed_control_plan(
@@ -221,32 +209,16 @@ def _accepted_source(
 def _step_role_exports(
     snapshot: RetainedReadSnapshot, state: StepState, *, role: str | None = None
 ) -> Iterator[tuple[str, ProjectedOccurrence]]:
-    source = _accepted_source(snapshot, state)
-    for _, output_role, occurrence in _source_exports(snapshot, state, source):
+    _accepted_source(snapshot, state)
+    for _, output_role, occurrence in _source_exports(snapshot, state):
         if role is None or output_role == role:
             yield output_role, occurrence
 
 
 def _source_exports(
-    snapshot: RetainedReadSnapshot,
-    state: StepState,
-    source: StepResultPlan | CuratorCommitPlan,
-) -> Iterator[tuple[AcceptedProducer, str, ProjectedOccurrence]]:
-    """List a step's outputs with their role. ``source`` is its accepted source."""
-    if isinstance(source, CuratorCommitPlan):
-        members = {
-            item.occurrence.address: item.occurrence
-            for item in source.projection.occurrences
-        }
-        for group in source.projection.outputs:
-            for address in group.occurrences:
-                reference = AcceptedCuratorOccurrence(
-                    step_run_id=source.step_run_id,
-                    plan_digest=source.plan_digest,
-                    address=address,
-                )
-                yield reference, group.role, members[address]
-        return
+    snapshot: RetainedReadSnapshot, state: StepState
+) -> Iterator[tuple[AcceptedOccurrence, str, ProjectedOccurrence]]:
+    """List a step's outputs with their role, once its source has been accepted."""
     plan = snapshot.completed_control_plan(f"step_result:{state.step_run_id}")
     assert isinstance(plan, StepResultPlan)
     for unit in snapshot.accepted_units(plan):

@@ -8,14 +8,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fixtures.candidate_outputs import external_case
 from fsspec.implementations.local import LocalFileSystem
 
-from artisan.errors import ArtifactIntegrityError
 from artisan.execution import curator_resources as resources
 from artisan.schemas.artifact import external
 from artisan.schemas.artifact.file_ref import FileRefArtifact
-from artisan.storage.io import curator_carriers
 from artisan.utils.command_supervisor import CommandOwnershipError
 from artisan.utils.hashing import compute_content_digest
 
@@ -54,7 +51,6 @@ def test_capture_owns_bytes_through_scope_then_removes_after_closure(
         assert _capture(source) == target
         if working:
             assert target.is_relative_to(tmp_path / "worker")
-        assert resources.verify_owned_curator_file(str(target))
         source.unlink()
         assert target.read_bytes() == b"source"
     assert closed == [True]
@@ -80,20 +76,6 @@ def test_unknown_ownership_retains_copies_without_finalizer_cleanup(
     gc.collect()
     assert target.read_bytes() == b"source"
     shutil.rmtree(target.parent)
-
-
-def test_owned_copy_mutation_is_rejected_before_staging(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(resources, "close_command_scope", lambda _error: True)
-    source = tmp_path / "source"
-    source.write_bytes(b"source")
-    with resources.curator_resources(str(tmp_path)):
-        target = _capture(source)
-        target.write_bytes(b"changed")
-        with pytest.raises(ArtifactIntegrityError):
-            resources.verify_owned_curator_file(str(target))
-        assert not resources.verify_owned_curator_file(str(source))
 
 
 def test_external_capture_requires_explicit_invocation_scope(tmp_path: Path) -> None:
@@ -134,38 +116,3 @@ def test_capture_uses_supplied_source_binding_without_ambient_resolution(
             fs=BoundSource(),
         )
         assert target.read_bytes() == payload
-
-
-def test_destination_staging_rechecks_complete_capture_after_the_precheck(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    case = external_case(tmp_path / "source", appendable=True)
-    artifact = next(iter(case.artifacts.values()))
-    source = Path(artifact.external_path)
-    payload = source.read_bytes()
-    monkeypatch.setattr(resources, "close_command_scope", lambda _error: True)
-    precheck = curator_carriers.verify_owned_curator_file
-
-    def mutate_after_precheck(uri: str) -> tuple[str, int] | None:
-        identity = precheck(uri)
-        with open(uri, "ab") as stream:
-            stream.write(b'{"record_id": "added", "value": 3}\n')
-        return identity
-
-    monkeypatch.setattr(
-        curator_carriers, "verify_owned_curator_file", mutate_after_precheck
-    )
-    with resources.curator_resources(str(tmp_path / "worker")):
-        target = resources.capture_curator_carrier(
-            artifact,
-            uri=str(source),
-            digest=compute_content_digest(payload),
-            size_bytes=len(payload),
-            fs=LocalFileSystem(),
-        )
-        localized = artifact.model_copy(update={"external_path": str(target)})
-        stager = curator_carriers.CuratorCarrierStager(
-            str(tmp_path / "staging"), LocalFileSystem()
-        )
-        with pytest.raises(ArtifactIntegrityError, match="changed during"):
-            stager.capture(localized)

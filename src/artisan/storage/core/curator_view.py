@@ -16,15 +16,13 @@ from fsspec import AbstractFileSystem
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.admission import AdmissionRecord
-from artisan.schemas.execution.curator_admission import (
-    CuratorAdmission,
-    CuratorCompletedControl,
-    CuratorReadSnapshot,
-    CuratorTableVersion,
+from artisan.schemas.execution.store_snapshot import (
+    CompletedControl,
+    StoreSnapshot,
+    TableVersion,
 )
-from artisan.schemas.execution.curator_cache import CuratorCacheExclusion
 from artisan.schemas.execution.store_view import StoreView
-from artisan.schemas.provenance.projection import AcceptedProducer
+from artisan.schemas.provenance.projection import AcceptedOccurrence
 from artisan.storage.core.committed_scan import _visibility_expression
 from artisan.storage.core.curator_lineage import AcceptedLineage, accepted_lineage
 from artisan.storage.core.curator_membership import (
@@ -45,8 +43,6 @@ from artisan.storage.core.table_schemas import (
     FRAMEWORK_SCHEMAS,
     get_physical_schema_for_path,
 )
-from artisan.storage.io.curator_admission import read_curator_admission
-from artisan.storage.io.curator_plan import CuratorCommitPlan
 from artisan.storage.io.delta_files import table_exists
 from artisan.storage.io.input_registration_plan import REGISTRATION_TABLES
 from artisan.storage.io.retained_commit import RetainedCommitter
@@ -57,7 +53,6 @@ from artisan.utils.path import uri_join
 
 if TYPE_CHECKING:
     from artisan.schemas.orchestration.step_state import StepState
-    from artisan.storage.cache.curator_dependencies import CuratorReadRecorder
     from artisan.storage.core.artifact_store import ArtifactStore
     from artisan.storage.core.provenance_store import ProvenanceStore
 
@@ -108,7 +103,7 @@ def capture_curator_view(
     *,
     sequence: int | None = None,
     _read: RetainedReadSnapshot | None = None,
-) -> CuratorReadSnapshot:
+) -> StoreSnapshot:
     """Freeze complete owners and registered versions under the controller lock.
 
     Only the owners up to ``sequence`` are included, if it is given.
@@ -134,19 +129,19 @@ def capture_curator_tables(
     table_paths: Iterable[str],
     *,
     sequence: int | None = None,
-) -> CuratorReadSnapshot:
+) -> StoreSnapshot:
     """Capture the required table versions and their visible owners for this read."""
     controls = read.controls.filter(pl.col("state") == "complete")
     if sequence is not None:
         controls = controls.filter(pl.col("store_sequence") <= sequence)
-    return CuratorReadSnapshot(
+    return StoreSnapshot(
         tables=tuple(
-            CuratorTableVersion(table_path=path, version=read.snapshot(path).version)
+            TableVersion(table_path=path, version=read.snapshot(path).version)
             for path in sorted(table_paths)
         ),
         controls=tuple(
-            CuratorCompletedControl.model_validate(
-                {name: row[name] for name in CuratorCompletedControl.model_fields}
+            CompletedControl.model_validate(
+                {name: row[name] for name in CompletedControl.model_fields}
             )
             for row in controls.sort("logical_commit_id").iter_rows(named=True)
         ),
@@ -186,7 +181,7 @@ class SuppliedInput:
     role: str
     artifact_id: str
     artifact_type: str
-    producers: tuple[AcceptedProducer, ...]
+    producers: tuple[AcceptedOccurrence, ...]
 
 
 @dataclass(frozen=True)
@@ -195,7 +190,6 @@ class ViewOwner:
 
     step_run_id: str
     inputs: tuple[SuppliedInput, ...]
-    step_spec_id: str | None = None
 
 
 class CuratorView:
@@ -204,14 +198,14 @@ class CuratorView:
     def __init__(
         self,
         committer: RetainedCommitter,
-        snapshot: CuratorReadSnapshot,
+        snapshot: StoreSnapshot,
         *,
         sequence: int | None = None,
         _read: RetainedReadSnapshot | None = None,
     ) -> None:
         self.committer = committer
         self.sequence = sequence
-        self.snapshot = CuratorReadSnapshot.model_validate(snapshot)
+        self.snapshot = StoreSnapshot.model_validate(snapshot)
         if _read is not None:
             _read.require_committer(committer)
         self._read = _read
@@ -238,7 +232,6 @@ class CuratorView:
         self._projections: RetainedProjections | None = None
         self._metadata_read: RetainedReadSnapshot | None = None
         self._step_states: list[StepState] | None = None
-        self._read_recorder: CuratorReadRecorder | None = None
         self._owner: ViewOwner | None = None
         self._pipeline_run_id: str | None = None
         self.unit_inputs: frozenset[str] | None = None
@@ -248,33 +241,6 @@ class CuratorView:
     def files_root(self) -> str:
         """Return the managed carrier root bound to this fixed view."""
         return self.committer.files_root
-
-    def _at(self, snapshot: CuratorReadSnapshot) -> CuratorView:
-        """Validate another exact view within the same finite read, when present."""
-        return CuratorView(
-            self.committer, snapshot, sequence=self.sequence, _read=self._read
-        )
-
-    def bind_admission(self, admission: CuratorAdmission) -> None:
-        """Bind query defaults to immutable invocation ownership before observation."""
-        owner = ViewOwner(
-            admission.record.step_run_id,
-            tuple(
-                SuppliedInput(
-                    role.role,
-                    member.artifact_id,
-                    member.artifact_type,
-                    member.producers,
-                )
-                for role in admission.inputs
-                for member in role.members
-            ),
-            step_spec_id=admission.digest,
-        )
-        if self.snapshot != admission.view or self._owner not in (None, owner):
-            msg = "Curator query context differs from its exact admission"
-            raise StoreIntegrityError(msg)
-        self._owner = owner
 
     def bind_unit(self, record: AdmissionRecord) -> None:
         """Answer queries for the run of the step that admitted this unit."""
@@ -306,7 +272,7 @@ class CuratorView:
         if pipeline_run_id is None:
             frame = self.scan(ACCEPTED_STEP_VIEW)
         else:
-            self._observe(TablePath.STEPS.value)
+            self.note_wider_read()
             frame = accepted_step_frame(self, pipeline_run_id=pipeline_run_id).lazy()
         rows = (
             frame.filter(pl.col("artifact_type") == artifact_type)
@@ -329,7 +295,7 @@ class CuratorView:
                 .collect()
             )
         else:
-            self._observe(TablePath.STEPS.value)
+            self.note_wider_read()
             base = accepted_step_frame(self, pipeline_run_id=pipeline_run_id).filter(
                 pl.col("artifact_id").is_not_null()
             )
@@ -348,7 +314,7 @@ class CuratorView:
 
     def accepted_lineage(self, *, before_step: int) -> AcceptedLineage:
         """Read the exact ancestry of the owning run's outputs and this curator's inputs."""
-        self._observe(ACCEPTED_STEP_VIEW)
+        self.note_wider_read()
         self._bind_owning_run()
         return accepted_lineage(self, before_step=before_step)
 
@@ -376,17 +342,6 @@ class CuratorView:
         if not _own_inputs_only.get():
             self.read_beyond_inputs = True
 
-    def exclude_cache(self, reason: CuratorCacheExclusion) -> None:
-        """Record an unsupported authored dependency without preventing execution."""
-        self.note_wider_read()
-        if self._read_recorder is not None:
-            self._read_recorder.exclusions.add(reason)
-
-    def _observe(self, table_path: str, *, direct: bool = False) -> None:
-        self.note_wider_read()
-        if self._read_recorder is not None:
-            self._read_recorder.views.add((table_path, direct))
-
     def validate_binding(
         self, root: str, fs: AbstractFileSystem, storage_options: dict[str, str]
     ) -> None:
@@ -411,7 +366,7 @@ class CuratorView:
                 .collect()
             )
             return dict(rows.iter_rows())
-        self._observe(TablePath.STEPS.value)
+        self.note_wider_read()
         return {
             state.step_number: state.step_name
             for state in current_states(self, pipeline_run_id)
@@ -420,7 +375,7 @@ class CuratorView:
     def scan(self, table: str | TablePath) -> pl.LazyFrame:
         """Scan registered rows at the captured version and completion boundary."""
         table_path = table.value if isinstance(table, TablePath) else table
-        self._observe(table_path)
+        self.note_wider_read()
         if table_path == ACCEPTED_STEP_VIEW:
             self._bind_owning_run()
             return accepted_step_frame(self).lazy()
@@ -450,7 +405,7 @@ class CuratorView:
 
     def artifact_edges(self, *, direct: bool) -> pl.LazyFrame:
         """Keep original direct links distinct from collapsed ancestry shortcuts."""
-        self._observe(TablePath.ARTIFACT_EDGES.value, direct=direct)
+        self.note_wider_read()
         return pl.concat(
             [
                 self._visible(TablePath.ARTIFACT_EDGES.value),
@@ -484,39 +439,11 @@ class CuratorView:
                 msg = "Raw registration owns an undeclared curator table effect"
                 raise StoreIntegrityError(msg)
         visible = self.committed(table_path)
-        if table_path in {
-            TablePath.ARTIFACT_EDGES.value,
-            TablePath.EXECUTION_EDGES.value,
-        }:
-            visible = visible.filter(
-                ~pl.col("logical_commit_id").is_in(self.diagnostic_curator_owners())
-            )
         return (
             visible.drop("logical_commit_id")
             if "logical_commit_id" in physical.collect_schema()
             else visible
         )
-
-    def diagnostic_curator_owners(self) -> tuple[str, ...]:
-        """Separate diagnostic graph evidence from ordinary content discovery."""
-        owners = []
-        for row in self.controls.filter(
-            pl.col("commit_kind") == "step_result"
-        ).iter_rows(named=True):
-            plan = (
-                self.committer._control_plan(row)
-                if self._read is None
-                else self._read.completed_control_plan(row["logical_commit_id"])
-            )
-            if isinstance(plan, CuratorCommitPlan):
-                admission = read_curator_admission(
-                    plan.admission,
-                    delta_root=self.committer.delta_root,
-                    fs=self.committer.fs,
-                )
-                if admission.record.replay_of_execution_run_id is not None:
-                    owners.append(plan.logical_commit_id)
-        return tuple(owners)
 
     def committed(self, table_path: str) -> pl.LazyFrame:
         """Read rows with their owners, ignoring those outside this view."""

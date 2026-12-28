@@ -15,7 +15,6 @@ Usage:
 
 from __future__ import annotations
 
-import json
 import math
 from typing import TYPE_CHECKING, Any
 
@@ -454,8 +453,6 @@ def _command_rows(
         "omitted_invocations": commands.omitted_invocations,
     }
     rows: list[dict[str, Any]] = []
-    if commands.recording is not None:
-        rows.extend(common | entry for entry in _recording_entries(commands.recording))
     for invocation in commands.invocations:
         identity = {
             "invocation_id": invocation.invocation_id,
@@ -467,9 +464,7 @@ def _command_rows(
             common | identity | entry
             for entry in _recording_entries(invocation.recording)
         )
-    if commands.recording is None and (
-        not commands.invocations or commands.omitted_invocations
-    ):
+    if not commands.invocations or commands.omitted_invocations:
         rows.append(common | {"entry_type": "delivery_coverage"})
     return rows
 
@@ -513,22 +508,6 @@ def _command_timing_entries(recording: CommandRecording) -> list[dict[str, Any]]
         )
     )
     return entries or [{"entry_type": "empty_recording"}]
-
-
-def _parse_timings(metadata_json: object) -> dict[str, float]:
-    """Read optional phase observations; malformed present evidence is explicit."""
-    if metadata_json is None:
-        return {}
-    try:
-        if not isinstance(metadata_json, str):
-            raise TypeError
-        data = json.loads(metadata_json)
-        if not isinstance(data, dict):
-            raise TypeError
-    except (ValueError, TypeError):
-        msg = "Execution timing metadata is malformed"
-        raise StoreIntegrityError(msg) from None
-    return _timing_values(data.get("timings"))
 
 
 def _timing_values(value: object) -> dict[str, float]:

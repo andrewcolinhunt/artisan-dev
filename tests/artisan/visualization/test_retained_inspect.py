@@ -148,7 +148,6 @@ def test_missing_and_present_empty_scientific_commands_are_distinct(
     assert present.status == "complete"
     assert present.omitted_invocations == 0
     assert present.invocations == absent.invocations == ()
-    assert present.recording is None
 
 
 def test_scientific_command_groups_keep_order_indices_and_omissions_without_payload_reads(

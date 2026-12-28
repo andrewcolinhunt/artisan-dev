@@ -9,23 +9,19 @@ from typing import TYPE_CHECKING
 
 import polars as pl
 
-from artisan.errors import StoreIntegrityError
-from artisan.schemas.enums import TablePath
-from artisan.schemas.provenance.projection import AcceptedOccurrence, AcceptedProducer
+from artisan.schemas.provenance.projection import AcceptedOccurrence
 from artisan.storage.core.curator_membership import (
     ACCEPTED_STATUSES,
     current_states,
     metadata_read,
 )
 from artisan.storage.io.accepted_unit import unit_owner
-from artisan.storage.io.curator_admission import read_curator_admission
-from artisan.storage.io.curator_plan import CuratorCommitPlan
 
 if TYPE_CHECKING:
     from artisan.storage.core.curator_view import CuratorView
 
 type _Output = tuple[str, str]
-"""Unit or curator step-run ID, and the occurrence key within it.
+"""The accepting unit, and the occurrence key within it.
 
 An artifact ID that was used without its producer has an empty owner.
 """
@@ -95,13 +91,9 @@ def accepted_lineage(view: CuratorView, *, before_step: int) -> AcceptedLineage:
     for state in current_states(view, view._pipeline_run_id):
         if state.status not in ACCEPTED_STATUSES or state.step_number >= before_step:
             continue
-        source = _accepted_source(metadata_read(view), state)
-        recorded.declare_lineage(
-            [source.step_run_id]
-            if isinstance(source, CuratorCommitPlan)
-            else recorded.units[state.step_run_id]
-        )
-        for reference, _, item in _source_exports(metadata_read(view), state, source):
+        _accepted_source(metadata_read(view), state)
+        recorded.declare_lineage(recorded.units[state.step_run_id])
+        for reference, _, item in _source_exports(metadata_read(view), state):
             (output,) = _supplied(item.artifact_id, (reference,))
             add(state.step_number, None, item.artifact_type, output)
     if view._owner is not None:
@@ -115,24 +107,18 @@ def accepted_lineage(view: CuratorView, *, before_step: int) -> AcceptedLineage:
 
 
 def _supplied(
-    artifact_id: str, producers: tuple[AcceptedProducer, ...]
+    artifact_id: str, producers: tuple[AcceptedOccurrence, ...]
 ) -> list[_Output]:
-    return [
-        (
-            unit_owner(item.accepted_by)
-            if isinstance(item, AcceptedOccurrence)
-            else item.step_run_id,
-            item.address.key,
-        )
-        for item in producers
-    ] or [("", artifact_id)]
+    return [(unit_owner(item.accepted_by), item.address.key) for item in producers] or [
+        ("", artifact_id)
+    ]
 
 
 class _RecordedOutputs:
     """Read recorded parents and tell outputs from the slots that pass them along.
 
-    Deliveries come from two table scans. Units and curators are added one at a
-    time, when the ancestry reaches them. A unit that reused a delivery has the
+    Deliveries come from two table scans. Units are added one at a time, when the
+    ancestry reaches them. A unit that reused a delivery has the
     parents within it, but its own suppliers.
     """
 
@@ -157,10 +143,9 @@ class _RecordedOutputs:
             "occurrence_key",
             "artifact_id",
             pl.col("input_position").is_not_null(),
-            pl.when(pl.col("producer_kind") == "retained")
-            .then(pl.format("{}:{}", "producer_step_run_id", "producer_unit_index"))
-            .otherwise(pl.col("producer_owner_id"))
-            .fill_null(""),
+            pl.format("{}:{}", "producer_step_run_id", "producer_unit_index").fill_null(
+                ""
+            ),
             pl.col("producer_occurrence_key").fill_null(pl.col("artifact_id")),
         )
         rows = occurrences.collect().iter_rows()
@@ -183,7 +168,7 @@ class _RecordedOutputs:
     def originals(self, output: _Output) -> list[_Output]:
         """Follow steps that passed an output along back to where it was made.
 
-        Stops at a curator that declared parents for the output it passed along,
+        Stops at a unit that declared parents for the output it passed along,
         because those belong to its copy.
         """
         found: dict[_Output, None] = {}
@@ -278,15 +263,7 @@ class _RecordedOutputs:
     def _makers(self, artifact_id: str) -> list[_Output]:
         """List every output that an artifact ID may stand for, except replays."""
         if self._made is None:
-            read = metadata_read(self._view)
-            diagnostic = set(self._view.diagnostic_curator_owners())
             excluded = set()
-            for plan in read.control_plans():
-                if isinstance(plan, CuratorCommitPlan):
-                    if plan.logical_commit_id in diagnostic:
-                        excluded.add(plan.step_run_id)
-                    else:
-                        self._read(plan.step_run_id)
             for owner, unit in self._units.items():
                 if unit.receipt.delivery.attempt.replay_of_execution_run_id is None:
                     self._read(owner)
@@ -299,16 +276,13 @@ class _RecordedOutputs:
         return self._made.get(artifact_id, [])
 
     def _read(self, owner: str) -> None:
-        """Add the outputs of a unit or curator, unless that was done before."""
+        """Add the outputs of a unit, unless that was done before."""
         if not owner or owner in self._declared:
             return
-        children = (
-            self._read_unit(owner)
-            if owner in self._units
-            else self._read_curator(owner)
-        )
         self._declared[owner] = [
-            output for output in dict.fromkeys(children) if output in self._sources
+            output
+            for output in dict.fromkeys(self._read_unit(owner))
+            if output in self._sources
         ]
 
     def _read_unit(self, owner: str) -> list[_Output]:
@@ -334,39 +308,3 @@ class _RecordedOutputs:
         for child, parent in edges:
             self._parents.setdefault((owner, child), []).append((owner, parent))
         return [(owner, child) for child, _ in edges]
-
-    def _read_curator(self, step_run_id: str) -> list[_Output]:
-        """Add a curator's outputs, telling the ones it made from its inputs.
-
-        Returns:
-            The ones that have parents.
-        """
-        plan = metadata_read(self._view).completed_control_plan(
-            f"step_result:{step_run_id}"
-        )
-        if not isinstance(plan, CuratorCommitPlan):
-            msg = "Accepted curator content has no original execution"
-            raise StoreIntegrityError(msg)
-        committer = self._view.committer
-        admission = read_curator_admission(
-            plan.admission, delta_root=committer.delta_root, fs=committer.fs
-        )
-        supplied: dict[str, list[_Output]] = {}
-        for role in admission.inputs:
-            for member in role.members:
-                supplied.setdefault(member.artifact_id, []).extend(
-                    _supplied(member.artifact_id, member.producers)
-                )
-        index = plan.table(TablePath.ARTIFACT_INDEX.value)
-        created = {key[0] for key in index.row_keys} if index is not None else set()
-        for item in plan.projection.occurrences:
-            artifact_id = item.occurrence.artifact_id
-            output = step_run_id, item.occurrence.address.key
-            self._artifacts[output] = artifact_id
-            if artifact_id in supplied or artifact_id not in created:
-                self._sources[output] = supplied.get(artifact_id, [("", artifact_id)])
-        for edge in plan.projection.lineage:
-            self._parents.setdefault((step_run_id, edge.target.key), []).append(
-                (step_run_id, edge.source.key)
-            )
-        return [(step_run_id, edge.target.key) for edge in plan.projection.lineage]

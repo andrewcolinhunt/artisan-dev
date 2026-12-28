@@ -34,9 +34,7 @@ from artisan.schemas.provenance.occurrence import (
     ReferenceContext,
 )
 from artisan.schemas.provenance.projection import (
-    AcceptedCuratorOccurrence,
     AcceptedOccurrence,
-    AcceptedProducer,
     BoundaryInputAttribution,
     BoundaryProjection,
     FrozenAssociation,
@@ -46,15 +44,14 @@ from artisan.schemas.provenance.projection import (
     ProjectedOccurrence,
     RoleOccurrences,
 )
-from artisan.storage.core.curator_reader import AcceptedCuratorResult, CuratorReader
 from artisan.storage.core.retained_reader import (
     AcceptedArtifact,
     AcceptedResult,
     AssociationQuery,
     RetainedReader,
 )
+from artisan.storage.core.stored_relations import StoredRelations
 from artisan.storage.io.accepted_unit import AcceptedUnit
-from artisan.storage.io.curator_projection import StoredRelations
 
 _STORED = "stored"
 """Invocation of the keys that select an artifact of the store by its ID."""
@@ -395,15 +392,13 @@ class _InputSources:
         self._receipts: dict[str, SealedDelivery] | None = None
         self._reused: Mapping[AssignmentIdentity, AcceptedUnit] = {}
         self._producers: dict[
-            AssignmentIdentity, Mapping[OccurrenceAddress, AcceptedProducer | None]
+            AssignmentIdentity, Mapping[OccurrenceAddress, AcceptedOccurrence | None]
         ] = {}
         self._results: dict[str, AcceptedResult] = {}
         self._artifacts: dict[SelectionKey, Artifact] = {}
         self._inventory: dict[OccurrenceAddress, SelectionKey] = {}
-        self._canonical: dict[AcceptedProducer, AcceptedProducer] = {}
+        self._canonical: dict[AcceptedOccurrence, AcceptedOccurrence] = {}
         self._parents: dict[str, dict[OccurrenceAddress, list[OccurrenceAddress]]] = {}
-        self._curator_reader = CuratorReader(reader.committer)
-        self._curators: dict[tuple[str, str], AcceptedCuratorResult] = {}
         self._relations: StoredRelations | None = None
 
     def select(
@@ -465,37 +460,7 @@ class _InputSources:
             raise ValueError(msg)
         return result
 
-    def curator_result(
-        self, reference: AcceptedCuratorOccurrence
-    ) -> AcceptedCuratorResult:
-        owner = (reference.step_run_id, reference.plan_digest)
-        if owner not in self._curators:
-            self._curators[owner] = self._curator_reader.read_result(*owner)
-        result = self._curators[owner]
-        if (
-            reference.address not in result.artifacts
-            or result.reference(reference.address) != reference
-        ):
-            msg = "Selected curator input is absent from its completed membership"
-            raise ValueError(msg)
-        return result
-
-    def parents(self, reference: AcceptedProducer) -> tuple[AcceptedProducer, ...]:
-        if isinstance(reference, AcceptedCuratorOccurrence):
-            projection = self.curator_result(reference).projection
-            member = next(
-                item
-                for item in projection.occurrences
-                if item.occurrence.address == reference.address
-            )
-            return (
-                *member.sources,
-                *(
-                    _reference(reference, edge.source)
-                    for edge in projection.lineage
-                    if edge.target == reference.address
-                ),
-            )
+    def parents(self, reference: AcceptedOccurrence) -> tuple[AcceptedOccurrence, ...]:
         supplier = self._input_producers(reference).get(reference.address)
         return (
             *(() if supplier is None else (supplier,)),
@@ -521,12 +486,7 @@ class _InputSources:
             if isinstance(key, OccurrenceAddress):
                 msg = "Unscoped referent is outside the supplied inventory"
                 raise ValueError(msg)
-            result = (
-                self.curator_result(key)
-                if isinstance(key, AcceptedCuratorOccurrence)
-                else self.result(key)
-            )
-            self._artifacts[key] = result.artifacts[key.address]
+            self._artifacts[key] = self.result(key).artifacts[key.address]
         return self._artifacts[key]
 
     def has_policy(self, key: SelectionKey) -> bool:
@@ -573,8 +533,6 @@ class _InputSources:
         """Return whether only the store knows how a canonical selection is related."""
         if isinstance(key, OccurrenceAddress):
             return key.invocation_id == _STORED
-        if not isinstance(key, AcceptedOccurrence):
-            return False
         result = self.result(key)
         return (
             result.inputs_by_reference
@@ -619,16 +577,6 @@ class _InputSources:
                 artifact.artifact_type
             ).resolve_required_references(artifact, context)
             return tuple(self._inventory[item.address] for item in required), ()
-        if isinstance(key, AcceptedCuratorOccurrence):
-            capture = next(
-                item
-                for item in self.curator_result(key).projection.references
-                if item.source == key.address
-            )
-            return (
-                tuple(_reference(key, address) for address in capture.members),
-                tuple(_reference(key, address) for address in capture.direct_parents),
-            )
         projection = self.result(key).projection
         if key.address in projection.boundary_addresses():
             captured = projection.frozen_context.reference_capture(key.address)
@@ -651,7 +599,7 @@ class _InputSources:
 
     def _input_producers(
         self, reference: AcceptedOccurrence
-    ) -> Mapping[OccurrenceAddress, AcceptedProducer | None]:
+    ) -> Mapping[OccurrenceAddress, AcceptedOccurrence | None]:
         """Map each input of a result to what supplied it to the accepting unit."""
         unit = reference.accepted_by
         if unit not in self._producers:
@@ -669,7 +617,7 @@ class _InputSources:
     def canonical_key(self, key: SelectionKey) -> SelectionKey:
         return key if isinstance(key, OccurrenceAddress) else self.canonical(key)
 
-    def canonical(self, reference: AcceptedProducer) -> AcceptedProducer:
+    def canonical(self, reference: AcceptedOccurrence) -> AcceptedOccurrence:
         chain = []
         current = reference
         while current not in self._canonical:
@@ -677,10 +625,6 @@ class _InputSources:
                 msg = "Selected producer attribution contains a cycle"
                 raise ValueError(msg)
             chain.append(current)
-            if isinstance(current, AcceptedCuratorOccurrence):
-                self.curator_result(current)
-                self._canonical[current] = current
-                break
             producer = self._input_producers(current).get(current.address)
             if producer is None:
                 self._canonical[current] = current
@@ -697,13 +641,10 @@ class _InputSources:
         self._canonical.update(dict.fromkeys(chain, target))
         return target
 
-    def _with_own_parents(self, reference: AcceptedProducer) -> AcceptedProducer:
+    def _with_own_parents(self, reference: AcceptedOccurrence) -> AcceptedOccurrence:
         """Return the last step on the way from the original that gave it parents."""
         self.canonical(reference)
-        while not (
-            isinstance(reference, AcceptedCuratorOccurrence)
-            or self._recorded_parents(reference)
-        ):
+        while not self._recorded_parents(reference):
             producer = self._input_producers(reference).get(reference.address)
             if producer is None:
                 break
@@ -713,7 +654,7 @@ class _InputSources:
     def lineage(
         self, inputs: Mapping[str, Sequence[InputSelection]]
     ) -> LineageSnapshot:
-        nodes: dict[AcceptedProducer, AcceptedProducer] = {}
+        nodes: dict[AcceptedOccurrence, AcceptedOccurrence] = {}
         for selections in inputs.values():
             for item in selections:
                 if item.producer is None:
@@ -734,6 +675,6 @@ class _InputSources:
 
 
 def _reference(
-    source: AcceptedProducer, address: OccurrenceAddress
-) -> AcceptedProducer:
+    source: AcceptedOccurrence, address: OccurrenceAddress
+) -> AcceptedOccurrence:
     return source.model_copy(update={"address": address})

@@ -25,7 +25,7 @@ from artisan.schemas.orchestration.output_reference import OutputReference
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.provenance.projection import AcceptedOccurrence
 from artisan.storage.core.retained_reader import AcceptedArtifact
-from artisan.storage.io.curator_projection import StoredRelations
+from artisan.storage.core.stored_relations import StoredRelations
 
 # The test runner gives each worker a thread, and they cannot run side by side.
 _ONE_WORKER = {"artifacts_per_unit": 1, "units_per_worker": 2}

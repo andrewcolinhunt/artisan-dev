@@ -75,8 +75,3 @@ class TablePath(str, Enum):
     CACHE_REUSE = "orchestration/cache_reuse"
     LOGICAL_COMMITS = "orchestration/logical_commits"
     STEPS = "orchestration/steps"
-
-    @property
-    def table_name(self) -> str:
-        """Short table name (last path segment), used for staging filenames."""
-        return self.value.rsplit("/", 1)[-1]

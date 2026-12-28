@@ -17,8 +17,7 @@ from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import AssignmentIdentity, SealedDelivery
 from artisan.schemas.provenance.occurrence import OccurrenceAddress, OccurrenceArtifacts
 from artisan.schemas.provenance.projection import (
-    AcceptedCuratorOccurrence,
-    AcceptedProducer,
+    AcceptedOccurrence,
     BoundaryProjection,
     ProjectedOccurrence,
     RoleOccurrences,
@@ -32,14 +31,11 @@ from artisan.storage.io.admission import (
 )
 from artisan.storage.io.bounded_artifacts import BoundedArtifacts
 from artisan.storage.io.bounded_io import value_size
-from artisan.storage.io.curator_admission import read_curator_admission
-from artisan.storage.io.curator_plan import CuratorCommitPlan
 from artisan.storage.io.retained_artifacts import verified_artifact
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 
 if TYPE_CHECKING:
-    from artisan.storage.core.curator_reader import AcceptedCuratorResult, CuratorReader
     from artisan.storage.io.delta_files import DeltaSnapshot
     from artisan.storage.io.retained_read import RetainedReadSnapshot
 
@@ -48,7 +44,7 @@ if TYPE_CHECKING:
 class AcceptedArtifact:
     """Hydrated content with its exact accepted-result occurrence authority."""
 
-    reference: AcceptedProducer
+    reference: AcceptedOccurrence
     artifact: Artifact
 
 
@@ -60,7 +56,7 @@ class StoredArtifact(AcceptedArtifact):
     """
 
     def __init__(
-        self, reference: AcceptedProducer, artifacts: OccurrenceArtifacts
+        self, reference: AcceptedOccurrence, artifacts: OccurrenceArtifacts
     ) -> None:
         object.__setattr__(self, "reference", reference)
         object.__setattr__(self, "_artifacts", artifacts)
@@ -97,7 +93,7 @@ class AcceptedRole:
 def accepted_roles(
     groups: Iterable[RoleOccurrences],
     artifacts: OccurrenceArtifacts,
-    reference: Callable[[OccurrenceAddress], AcceptedProducer],
+    reference: Callable[[OccurrenceAddress], AcceptedOccurrence],
 ) -> tuple[AcceptedRole, ...]:
     """Bind each output occurrence to its accepted result."""
     return tuple(
@@ -175,7 +171,7 @@ class AcceptedResult:
 
 @dataclass(frozen=True)
 class AssociationQuery:
-    primary: AcceptedProducer
+    primary: AcceptedOccurrence
     artifact_type: str
 
 
@@ -398,7 +394,7 @@ class RetainedReader:
         return tuple(plans)
 
     def associated(
-        self, primary: AcceptedProducer, artifact_type: str
+        self, primary: AcceptedOccurrence, artifact_type: str
     ) -> tuple[AcceptedArtifact, ...]:
         return self.associated_many((AssociationQuery(primary, artifact_type),))[0]
 
@@ -414,7 +410,6 @@ class RetainedReader:
     def _associated_many(
         self, queries: Sequence[AssociationQuery], read: RetainedReadSnapshot
     ) -> tuple[tuple[AcceptedArtifact, ...], ...]:
-        from artisan.storage.core.curator_reader import CuratorReader
         from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 
         view = CuratorView(
@@ -428,30 +423,14 @@ class RetainedReader:
             for plan in self._completed_plans(read, ordinary=False)
             if plan.receipt.delivery.attempt.replay_of_execution_run_id is not None
         )
-        index = _Associations(
-            projections, CuratorReader(self.committer), diagnostics, read
-        )
+        index = _Associations(projections, diagnostics, read)
         index.connect(queries)
         selected = [index.lookup(query) for query in queries]
         results: dict[str, AcceptedResult] = {}
-        curators: dict[tuple[str, str], AcceptedCuratorResult] = {}
         output = []
         for references in selected:
             artifacts = []
             for reference in references:
-                if isinstance(reference, AcceptedCuratorOccurrence):
-                    owner = (reference.step_run_id, reference.plan_digest)
-                    if owner not in curators:
-                        curators[owner] = index.curator_reader._read_result(
-                            *owner, read
-                        )
-                    curator = curators[owner]
-                    artifacts.append(
-                        AcceptedArtifact(
-                            reference, curator.artifacts[reference.address]
-                        )
-                    )
-                    continue
                 if reference.delivery_id not in results:
                     results[reference.delivery_id] = self._read(
                         projections[reference.delivery_id][0], read
@@ -517,18 +496,14 @@ class _Associations:
     def __init__(
         self,
         projections: Mapping[str, tuple[SealedDelivery, BoundaryProjection]],
-        curator_reader: CuratorReader,
         diagnostic_deliveries: frozenset[str],
         read: RetainedReadSnapshot,
     ) -> None:
         self._read = read
         self.projections = projections
-        self.curator_reader = curator_reader
-        self.curators: dict[tuple[str, str], CuratorCommitPlan] = {}
         self.diagnostic_deliveries = diagnostic_deliveries
-        self.diagnostic_curators: set[tuple[str, str]] = set()
-        self.canonical: dict[AcceptedProducer, AcceptedProducer | None] = {}
-        self.edges: dict[AcceptedProducer, list[AcceptedProducer]] = {}
+        self.canonical: dict[AcceptedOccurrence, AcceptedOccurrence | None] = {}
+        self.edges: dict[AcceptedOccurrence, list[AcceptedOccurrence]] = {}
 
     def connect(self, queries: Sequence[AssociationQuery]) -> None:
         """Find what every unit derived from the content that the queries name."""
@@ -552,45 +527,10 @@ class _Associations:
                 if target not in members:
                     members.append(target)
 
-    def curator_plan(self, reference: AcceptedCuratorOccurrence) -> CuratorCommitPlan:
-        owner = (reference.step_run_id, reference.plan_digest)
-        if owner not in self.curators:
-            plan = self.curator_reader._metadata(*owner, self._read)
-            if not isinstance(plan, CuratorCommitPlan):
-                msg = "Curator cache membership is not an artifact producer"
-                raise StoreIntegrityError(msg)
-            committer = self.curator_reader.committer
-            admission = read_curator_admission(
-                plan.admission, delta_root=committer.delta_root, fs=committer.fs
-            )
-            if admission.record.replay_of_execution_run_id is not None:
-                self.diagnostic_curators.add(owner)
-            self.curators[owner] = plan
-        plan = self.curators[owner]
-        if not any(
-            item.occurrence.address == reference.address
-            for item in plan.projection.occurrences
-        ):
-            msg = "Association refers to an absent curator content occurrence"
-            raise StoreIntegrityError(msg)
-        return plan
-
-    def diagnostic(self, reference: AcceptedProducer) -> bool:
-        if isinstance(reference, AcceptedCuratorOccurrence):
-            self.curator_plan(reference)
-            return (
-                reference.step_run_id,
-                reference.plan_digest,
-            ) in self.diagnostic_curators
+    def diagnostic(self, reference: AcceptedOccurrence) -> bool:
         return reference.delivery_id in self.diagnostic_deliveries
 
-    def occurrence(self, reference: AcceptedProducer) -> ProjectedOccurrence:
-        if isinstance(reference, AcceptedCuratorOccurrence):
-            return next(
-                item.occurrence
-                for item in self.curator_plan(reference).projection.occurrences
-                if item.occurrence.address == reference.address
-            )
+    def occurrence(self, reference: AcceptedOccurrence) -> ProjectedOccurrence:
         receipt, projection = self.projections.get(reference.delivery_id, (None, None))
         if (
             receipt is None
@@ -612,8 +552,8 @@ class _Associations:
             raise StoreIntegrityError(msg)
         return occurrence
 
-    def resolve(self, reference: AcceptedProducer) -> AcceptedProducer | None:
-        chain: list[AcceptedProducer] = []
+    def resolve(self, reference: AcceptedOccurrence) -> AcceptedOccurrence | None:
+        chain: list[AcceptedOccurrence] = []
         current = reference
         while current not in self.canonical:
             if current in chain:
@@ -624,9 +564,6 @@ class _Associations:
                 self.canonical[current] = None
                 break
             occurrence = self.occurrence(current)
-            if isinstance(current, AcceptedCuratorOccurrence):
-                self.canonical[current] = current
-                break
             unit = self._read.accepted_unit(current)
             producer = self._read.input_producers(unit).get(current.address)
             if producer is None:
@@ -648,67 +585,16 @@ class _Associations:
         self.canonical.update(dict.fromkeys(chain, target))
         return target
 
-    def _require_no_members(
-        self,
-        plan: CuratorCommitPlan,
-        source: AcceptedCuratorOccurrence,
-        artifact_type: str,
-    ) -> None:
-        """Accept a type the curator had not registered if it saw no such artifacts."""
-        from artisan.storage.core.curator_view import CuratorView
-
-        committer = self.curator_reader.committer
-        admission = read_curator_admission(
-            plan.admission, delta_root=committer.delta_root, fs=committer.fs
-        )
-        seen = CuratorView(committer, admission.view, _read=self._read).artifact_edges(
-            direct=True
-        )
-        if (
-            seen.filter(
-                (pl.col("source_artifact_id") == self.occurrence(source).artifact_id)
-                & (pl.col("target_artifact_type") == artifact_type)
-            )
-            .collect()
-            .height
-        ):
-            msg = (
-                f"Curator step ran without the module that registers {artifact_type!r}, "
-                "so its associations were not captured; "
-                "run the step again with skip_cache=True"
-            )
-            raise StoreIntegrityError(msg)
-
-    def lookup(self, query: AssociationQuery) -> tuple[AcceptedProducer, ...]:
+    def lookup(self, query: AssociationQuery) -> tuple[AcceptedOccurrence, ...]:
         source = self.resolve(query.primary)
         if source is None:
             msg = (
                 "Diagnostic producers are excluded from ordinary association discovery"
             )
             raise StoreIntegrityError(msg)
-        references: list[AcceptedProducer] = []
-        if isinstance(source, AcceptedCuratorOccurrence):
-            plan = self.curator_plan(source)
-            capture = next(
-                (
-                    item
-                    for item in plan.projection.queries
-                    if (item.primary, item.artifact_type)
-                    == (source.address, query.artifact_type)
-                ),
-                None,
-            )
-            if capture is None:
-                self._require_no_members(plan, source, query.artifact_type)
-            else:
-                references.extend(
-                    source.model_copy(update={"address": address})
-                    for address in capture.members
-                )
-        references.extend(self.edges.get(source, ()))
         return tuple(
             reference
-            for reference in dict.fromkeys(references)
+            for reference in dict.fromkeys(self.edges.get(source, ()))
             if self.occurrence(reference).artifact_type == query.artifact_type
         )
 

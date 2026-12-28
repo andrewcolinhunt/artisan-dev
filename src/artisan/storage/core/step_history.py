@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
@@ -13,7 +12,6 @@ from deltalake.exceptions import TableNotFoundError
 
 from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
 from artisan.schemas.enums import TablePath
-from artisan.schemas.execution.step_admission import ADMISSION_DIGEST
 from artisan.schemas.orchestration.step_lifecycle import (
     TERMINAL_STEP_STATUSES,
     CancellationStatus,
@@ -26,10 +24,6 @@ from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.core.committed_scan import (
     StepTerminalRows,
     _visibility_expression,
-)
-from artisan.storage.core.curator_result import (
-    dynamic_output_roles,
-    validate_dynamic_result,
 )
 from artisan.storage.core.table_schemas import get_physical_schema
 
@@ -48,14 +42,12 @@ class StepAttemptHistory:
 
 def read_step_history(
     read: RetainedReadSnapshot,
-    *,
-    curator_evidence: Callable[[str], dict[str, pl.DataFrame]] | None = None,
 ) -> tuple[pl.DataFrame, list[StepState]]:
     """Read every exact attempt at one captured steps version and control proof."""
     rows = _read_physical_rows(read)
     _verify_completed_terminals(read, rows=rows)
     return rows, [
-        _decode_live_attempt(group, read, curator_evidence=curator_evidence)
+        _decode_live_attempt(group, read)
         for group in rows.partition_by("step_run_id", maintain_order=True)
     ]
 
@@ -210,12 +202,7 @@ def _read_all_physical_rows(
     return result, None
 
 
-def _decode_live_attempt(
-    rows: pl.DataFrame,
-    read: RetainedReadSnapshot,
-    *,
-    curator_evidence: Callable[[str], dict[str, pl.DataFrame]] | None = None,
-) -> StepState:
+def _decode_live_attempt(rows: pl.DataFrame, read: RetainedReadSnapshot) -> StepState:
     attempt = rows["step_run_id"][0]
     physical = _ordered_rows(rows)
     if [row["state_sequence"] for row in physical] != list(range(len(physical))):
@@ -238,22 +225,7 @@ def _decode_live_attempt(
     if not snapshots:
         msg = f"Step attempt {attempt} has no authoritative state"
         raise PersistenceIntegrityError(msg)
-    state = decode_step_history(snapshots)
-    if (
-        dynamic_output_roles(state.compute_options_json)
-        and state.status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
-        and ADMISSION_DIGEST not in state.metadata
-    ):
-        if curator_evidence is None:
-            from artisan.storage.core.curator_evidence import (
-                read_curator_result_evidence,
-            )
-
-            evidence = read_curator_result_evidence(read.committer, attempt, _read=read)
-        else:
-            evidence = curator_evidence(attempt)
-        validate_dynamic_result(snapshots[-1], evidence)
-    return state
+    return decode_step_history(snapshots)
 
 
 def _complete_control_ids(controls: pl.DataFrame) -> frozenset[str]:
@@ -300,12 +272,7 @@ def _verify_completed_terminals(
     rows: pl.DataFrame | None = None,
 ) -> None:
     """Bind all selected terminals, including an entirely missing history row."""
-    from artisan.storage.io.curator_plan import CuratorCommitPlan
-    from artisan.storage.io.curator_reuse_plan import CuratorReusePlan
-    from artisan.storage.io.retained_metadata import (
-        read_curator_source_metadata,
-        read_terminal_metadata,
-    )
+    from artisan.storage.io.retained_metadata import read_terminal_metadata
     from artisan.storage.io.step_result_plan import StepResultPlan
 
     controls = read.controls
@@ -330,25 +297,10 @@ def _verify_completed_terminals(
         StepTerminalRows(rows, plans).effect_row if rows is not None and plans else None
     )
     for plan in plans:
-        if not isinstance(plan, (StepResultPlan, CuratorCommitPlan, CuratorReusePlan)):
+        if not isinstance(plan, StepResultPlan):
             msg = "Completed step has an incompatible terminal selection"
             raise StoreIntegrityError(msg)
-        terminal = read_terminal_metadata(
-            read, plan, read_terminal_row=read_terminal_row
-        )
-        if (
-            isinstance(plan, CuratorCommitPlan)
-            and plan.table(TablePath.EXECUTIONS.value) is None
-            and terminal.status in {StepStatus.FAILED, StepStatus.CANCELLED}
-        ):
-            continue
-        if isinstance(plan, (CuratorCommitPlan, CuratorReusePlan)):
-            read_curator_source_metadata(
-                read,
-                plan,
-                terminal,
-                read_terminal_row=read_terminal_row if step_run_id is None else None,
-            )
+        read_terminal_metadata(read, plan, read_terminal_row=read_terminal_row)
 
 
 _VALID_STEP_STATUSES = frozenset(status.value for status in StepStatus)
@@ -397,6 +349,22 @@ def decode_step_state(row: dict[str, Any]) -> StepState:
         )
         raise PersistenceIntegrityError(msg) from exc
     return state
+
+
+def dynamic_output_roles(options_json: str) -> bool:
+    """Read the framework-owned marker without coercing persisted values."""
+    try:
+        options = json.loads(options_json)
+        if not isinstance(options, dict):
+            msg = "compute options must be an object"
+            raise ValueError(msg)
+        value = options.get("dynamic_output_roles", False)
+        if type(value) is not bool:
+            msg = "dynamic_output_roles must be a Boolean"
+            raise ValueError(msg)
+    except (TypeError, ValueError) as exc:
+        raise PersistenceIntegrityError(str(exc)) from exc
+    return value
 
 
 def validate_step_history(rows: list[dict[str, Any]]) -> None:

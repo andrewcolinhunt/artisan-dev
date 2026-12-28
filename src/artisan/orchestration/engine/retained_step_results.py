@@ -652,9 +652,9 @@ class RetainedStepResults:
         with self.committer._read_snapshot() as read:
             state = read_step_attempt(read, step_run_id).state
             plan = selected_terminal_plan(read, step_run_id)
-            if isinstance(plan, StepResultPlan):
+            if plan is not None:
                 return read_scientific_outputs(plan, read, state)
-            if plan is None and state.status == StepStatus.SKIPPED:
+            if state.status == StepStatus.SKIPPED:
                 return ()
             msg = "Step has no completed result membership"
             raise StoreIntegrityError(msg)

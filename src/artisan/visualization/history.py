@@ -13,15 +13,12 @@ import polars as pl
 from pydantic_core import to_jsonable_python
 
 from artisan.errors import ArtisanError, ErrorCode
-from artisan.schemas.provenance.projection import AcceptedOccurrence
 
 if TYPE_CHECKING:
     from artisan.schemas.composites.plan import DefinitionIdentity, ExecutionRecipe
-    from artisan.schemas.execution.curator_admission import CuratorAdmission
     from artisan.schemas.execution.storage_config import StorageConfig
     from artisan.schemas.orchestration.step_state import StepState
     from artisan.schemas.provenance.projection import ProjectedOccurrence
-    from artisan.storage.io.curator_plan import CuratorCommitPlan
     from artisan.storage.io.retained_read import RetainedReadSnapshot
     from artisan.storage.io.step_result_plan import StepResultPlan
 
@@ -202,28 +199,13 @@ def _step_rows(
     """Yield one row per role and artifact of a successfully finished step."""
     from artisan.orchestration.engine.retained_artifact_query import _accepted_source
     from artisan.schemas.orchestration.step_lifecycle import StepStatus
-    from artisan.storage.io.curator_admission import read_curator_admission
-    from artisan.storage.io.curator_plan import CuratorCommitPlan
     from artisan.storage.io.step_result_plan import StepResultPlan
 
     if state.status not in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:
         return
     source = _accepted_source(read, state)
-    if isinstance(source, CuratorCommitPlan):
-        admission = read_curator_admission(
-            source.admission,
-            delta_root=read.committer.delta_root,
-            fs=read.committer.fs,
-        )
-        called = None
-        settings = _curator_settings(admission)
-        outputs = _curator_outputs(read, state, source, admission)
-    else:
-        plan = read.completed_control_plan(f"step_result:{state.step_run_id}")
-        assert isinstance(plan, StepResultPlan)
-        called = called_params(plan.admission.recipe)
-        settings = creator_settings(plan.admission.recipe)
-        outputs = _creator_outputs(read, state, source)
+    plan = read.completed_control_plan(f"step_result:{state.step_run_id}")
+    assert isinstance(plan, StepResultPlan)
     step = {
         "pipeline_run_id": state.pipeline_run_id,
         "run_name": names.get(state.pipeline_run_id),
@@ -232,12 +214,12 @@ def _step_rows(
         "step_run_id": state.step_run_id,
         "operation": state.operation_class,
         "params": state.params_json,
-        "called_params": called,
-        "other_settings": settings,
+        "called_params": called_params(plan.admission.recipe),
+        "other_settings": recipe_settings(plan.admission.recipe),
         "finished_at": state.timestamp,
     }
     rows: dict[tuple[str, str], dict[str, Any]] = {}
-    for output in outputs:
+    for output in _outputs(read, state, source):
         executed_in = run_of[output.executed_by]
         reused_from = None if executed_in == state.pipeline_run_id else executed_in
         key = output.role, output.item.artifact_id
@@ -258,22 +240,7 @@ def _step_rows(
     yield from rows.values()
 
 
-def _curator_outputs(
-    read: RetainedReadSnapshot,
-    state: StepState,
-    source: CuratorCommitPlan,
-    admission: CuratorAdmission,
-) -> Iterator[_Output]:
-    from artisan.orchestration.engine.retained_artifact_query import _source_exports
-
-    inputs = {
-        member.artifact_id for role in admission.inputs for member in role.members
-    }
-    for _, role, item in _source_exports(read, state, source):
-        yield _Output(role, item, source.step_run_id, item.artifact_id not in inputs)
-
-
-def _creator_outputs(
+def _outputs(
     read: RetainedReadSnapshot, state: StepState, source: StepResultPlan
 ) -> Iterator[_Output]:
     from artisan.orchestration.engine.retained_artifact_query import _source_exports
@@ -285,13 +252,12 @@ def _creator_outputs(
         )
         for receipt in source.selected_receipts
     }
-    for reference, role, item in _source_exports(read, state, source):
-        assert isinstance(reference, AcceptedOccurrence)
+    for reference, role, item in _source_exports(read, state):
         executed_by, passed_through = deliveries[reference.delivery_id]
         yield _Output(role, item, executed_by, item.address not in passed_through)
 
 
-def creator_settings(recipe: ExecutionRecipe) -> str:
+def recipe_settings(recipe: ExecutionRecipe) -> str:
     """Serialize everything the recipe's cache identity covers but parameters.
 
     ``params`` and ``called_params`` hold the parameters left out here.
@@ -300,16 +266,6 @@ def creator_settings(recipe: ExecutionRecipe) -> str:
         _without_keys(
             recipe.model_dump(mode="json"), {"params_json", "fixed_params_json"}
         )
-    )
-
-
-def _curator_settings(admission: CuratorAdmission) -> str:
-    """Serialize the curator's definition, or its version when none was recorded."""
-    if admission.definition is None:
-        return _settings_json({"version": admission.operation_version})
-    # The digest covers parameters before redaction, which ``params`` shows.
-    return _settings_json(
-        admission.definition.model_dump(mode="json", exclude={"params_digest"})
     )
 
 

@@ -9,7 +9,7 @@ from graphlib import TopologicalSorter
 from itertools import permutations
 
 from artisan.orchestration.engine.pipeline_inputs import StoredInput
-from artisan.schemas.provenance.projection import AcceptedProducer
+from artisan.schemas.provenance.projection import AcceptedOccurrence
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.occurrence_ancestry import (
     Occurrence,
@@ -61,7 +61,7 @@ def check_zip_ancestry(
         ancestry = read_occurrence_ancestry(producers, read)
     # An item that a curator passed on is a child of the original here, so that its
     # copies in two streams are close relatives and not one item used twice.
-    parents: dict[Occurrence | AcceptedProducer, tuple[Occurrence, ...]] = {
+    parents: dict[Occurrence | AcceptedOccurrence, tuple[Occurrence, ...]] = {
         copy: (original,) for copy, original in ancestry.selected.items()
     }
     parents.update(ancestry.parents.items())
@@ -79,7 +79,7 @@ def check_zip_ancestry(
         raise ValueError(_message(ids, names, misplaced, setting, by_lineage))
 
 
-def _reference(item: object) -> AcceptedProducer | None:
+def _reference(item: object) -> AcceptedOccurrence | None:
     if isinstance(item, StoredInput):
         return item.producer
     return item.reference if isinstance(item, AcceptedArtifact) else None

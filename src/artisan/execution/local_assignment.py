@@ -373,19 +373,6 @@ class PreparedLocalBindings:
                 raise ValueError(msg)
         self._verify_payloads()
 
-    def verify_worker(self) -> None:
-        """Verify a worker-only call without inventing compiled command paths."""
-        if (
-            self.tools
-            or self.container_runtime is not None
-            or self.container_launcher is not None
-            or self.gpu_driver is not None
-            or self.command_witness is not None
-        ):
-            msg = "Worker-only software cannot contain command tool bindings"
-            raise ValueError(msg)
-        self._verify_payloads()
-
     def _verify_payloads(self) -> None:
         """Check prepared identities and launch capability without payload scans."""
         if self.native_gpu is not None:
@@ -692,30 +679,6 @@ def qualify_local_worker(
         run_command(environment, ["python", "-I", "-c", program, str(measured)])
         compatibility = RuntimeCompatibility.model_validate_json(measured.read_bytes())
     return target.model_copy(update={"compatibility": compatibility})
-
-
-def bind_local_worker(
-    worker: PreparedNativeEnvironment | ObservedWorker,
-    *,
-    pixi: Path,
-    system_env: Path,
-    native_gpu: NativeGPUAllocation | None = None,
-    application_modules: tuple[str, ...] = (),
-) -> PreparedLocalBindings:
-    """Bind a measured worker without a creator plan or command-only targets."""
-    bindings = PreparedLocalBindings(
-        worker=worker,
-        tools=(),
-        pixi=pixi,
-        system_env=system_env,
-        launcher=LocalLauncherIdentity.capture(pixi, system_env)
-        if isinstance(worker, PreparedNativeEnvironment)
-        else None,
-        native_gpu=native_gpu,
-        application_modules=application_modules,
-    )
-    bindings.verify_worker()
-    return bindings
 
 
 def _bind_isolated_local_callee(

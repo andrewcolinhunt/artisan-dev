@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 
 from artisan.errors import StoreIntegrityError
-from artisan.orchestration.engine.retained_curator import CuratorResults
 from artisan.orchestration.engine.retained_step_results import RetainedStepResults
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.execution.admission import AdmissionReference
@@ -13,9 +12,6 @@ from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.core.step_history import read_step_history
 from artisan.storage.io.admission import read_admission_record
 from artisan.storage.io.assignment_journal import AssignmentState
-from artisan.storage.io.curator_control import CandidatePlan
-from artisan.storage.io.curator_plan import CuratorCommitPlan, read_curator_plan
-from artisan.storage.io.curator_reuse_plan import CuratorReusePlan
 from artisan.storage.io.input_registration import recover_input_registration
 from artisan.storage.io.input_registration_plan import (
     InputRegistrationPlan,
@@ -24,6 +20,7 @@ from artisan.storage.io.input_registration_plan import (
 from artisan.storage.io.logical_control import control_for
 from artisan.storage.io.repair_report import RepairItem, RepairReport
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_read import CandidatePlan
 from artisan.storage.io.retained_repair import (
     _EVIDENCE_ERRORS,
     _plans,
@@ -35,13 +32,7 @@ from artisan.storage.io.step_result_plan import (
     validate_unit_admission,
 )
 
-type _Selection = (
-    InputRegistrationPlan
-    | AssignmentState
-    | StepResultPlan
-    | CuratorCommitPlan
-    | CuratorReusePlan
-)
+type _Selection = InputRegistrationPlan | AssignmentState | StepResultPlan
 
 
 def apply_retained_repair(
@@ -74,7 +65,7 @@ def apply_retained_repair(
                 _validate_step_owner(committer, selection, states)
             for selection in selections:
                 owner = _owner(selection)
-                _recover(committer, selection, states, staging_root, preserve_staging)
+                _recover(committer, selection, states, preserve_staging)
         except _EVIDENCE_ERRORS as error:
             return _failure_report(committer, staging_root, before, owner, error)
         return inspect_retained_store(committer, staging_root=staging_root)
@@ -114,11 +105,7 @@ def _ordered_selections(
         for state in assignments
         if state.winner is not None and _owner(state) not in abandoned
     )
-    yield from (
-        plan
-        for plan in ordered
-        if isinstance(plan, (StepResultPlan, CuratorCommitPlan, CuratorReusePlan))
-    )
+    yield from (plan for plan in ordered if isinstance(plan, StepResultPlan))
 
 
 def _owner(selection: _Selection) -> str:
@@ -174,7 +161,6 @@ def _recover(
     committer: RetainedCommitter,
     selection: _Selection,
     states: Mapping[str, StepState],
-    staging_root: str,
     preserve_staging: bool,
 ) -> None:
     if isinstance(selection, AssignmentState):
@@ -196,12 +182,8 @@ def _recover(
         current_plan: CandidatePlan | None = read_input_registration(
             committer.delta_root, selection.step_run_id, committer.fs
         )
-    elif isinstance(selection, StepResultPlan):
-        current_plan = read_step_result_plan(
-            committer.delta_root, selection.step_run_id, committer.fs
-        )
     else:
-        current_plan = read_curator_plan(
+        current_plan = read_step_result_plan(
             committer.delta_root, selection.step_run_id, committer.fs
         )
     if current_plan != selection:
@@ -213,12 +195,7 @@ def _recover(
     tracker = RetainedStepTracker(
         committer, states[selection.step_run_id].pipeline_run_id
     )
-    if isinstance(selection, StepResultPlan):
-        RetainedStepResults(tracker).recover(selection.step_run_id)
-    else:
-        CuratorResults(
-            tracker, staging_root, preserve_staging=preserve_staging
-        ).recover(selection.step_run_id)
+    RetainedStepResults(tracker).recover(selection.step_run_id)
 
 
 def _failure_report(

@@ -81,9 +81,9 @@ from artisan.schemas.orchestration.step_lifecycle import (
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.storage.core.curator_result import dynamic_output_roles
 from artisan.storage.core.step_history import (
     decode_step_state,
+    dynamic_output_roles,
     latest_steps_by_position,
     read_step_history,
     select_current_steps,
@@ -678,7 +678,6 @@ class PipelineManager:
                 recover_pipeline_results(
                     committer,
                     pipeline_run_id=run_id,
-                    staging_root=staging_root,
                     preserve_staging=preserve_staging,
                 )
             return cls._open_run(

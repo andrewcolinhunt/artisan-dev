@@ -29,10 +29,6 @@ from artisan.storage.core.table_schemas import (
     require_registered_tables,
 )
 from artisan.storage.io.assignment_journal import AssignmentState
-from artisan.storage.io.curator_carrier_effects import verify_curator_carriers
-from artisan.storage.io.curator_control import CandidatePlan
-from artisan.storage.io.curator_plan import CuratorCommitPlan, read_curator_plan
-from artisan.storage.io.curator_reuse_plan import CuratorReusePlan
 from artisan.storage.io.input_registration import _verify_content
 from artisan.storage.io.input_registration_plan import (
     InputRegistrationPlan,
@@ -49,14 +45,12 @@ from artisan.storage.io.repair_report import RepairItem, RepairReport
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_effects import read_retained_plan
 from artisan.storage.io.retained_metadata import (
-    read_curator_source_metadata,
     read_terminal_metadata,
 )
 from artisan.storage.io.retained_plan import RetainedCommitPlan, retained_table_paths
-from artisan.storage.io.retained_read import RetainedReadSnapshot
+from artisan.storage.io.retained_read import CandidatePlan, RetainedReadSnapshot
 from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
 from artisan.storage.io.step_result_plan import StepResultPlan, read_step_result_plan
-from artisan.storage.io.worker_seal import EXECUTION_SEAL_FILENAME
 from artisan.utils.path import uri_join
 
 _EVIDENCE_ERRORS = (
@@ -111,7 +105,6 @@ def inspect_retained_store(
                 require_registered_tables(
                     table.table_path for plan in plans.values() for table in plan.tables
                 )
-                selected_seals.update(_curator_seals(committer, staging_root, plans))
                 _audit_tables(snapshot, items)
                 for plan in plans.values():
                     items.append(_plan_item(snapshot, plan))
@@ -144,12 +137,7 @@ def _plans(
     items: list[RepairItem],
 ) -> dict[str, CandidatePlan]:
     plans = dict(snapshot._plans)
-    for namespace in (
-        "retained-commits",
-        "input-registrations",
-        "step-results",
-        "curator-commits",
-    ):
+    for namespace in ("retained-commits", "input-registrations", "step-results"):
         pattern = uri_join(
             committer.delta_root, "_artisan", namespace, "*", "plan.json"
         )
@@ -179,10 +167,8 @@ def _read_plan(
         plan: CandidatePlan | None = retained
     elif namespace == "input-registrations":
         plan = read_input_registration(committer.delta_root, owner, committer.fs)
-    elif namespace == "step-results":
-        plan = read_step_result_plan(committer.delta_root, owner, committer.fs)
     else:
-        plan = read_curator_plan(committer.delta_root, owner, committer.fs)
+        plan = read_step_result_plan(committer.delta_root, owner, committer.fs)
     if plan is None:
         message = "Inventoried plan disappeared during offline inspection"
         raise StoreIntegrityError(message)
@@ -227,15 +213,8 @@ def _plan_item(snapshot: RetainedReadSnapshot, plan: CandidatePlan) -> RepairIte
             verify_snapshot_effect(
                 plan, path, snapshot.snapshot(path), snapshot.controls
             )
-        if isinstance(plan, (StepResultPlan, CuratorCommitPlan, CuratorReusePlan)):
-            terminal = read_terminal_metadata(snapshot, plan)
-            if isinstance(plan, CuratorCommitPlan) and (
-                plan.table(TablePath.EXECUTIONS.value) is None
-                and terminal.status in {StepStatus.FAILED, StepStatus.CANCELLED}
-            ):
-                pass
-            elif isinstance(plan, (CuratorCommitPlan, CuratorReusePlan)):
-                read_curator_source_metadata(snapshot, plan, terminal)
+        if isinstance(plan, StepResultPlan):
+            read_terminal_metadata(snapshot, plan)
         _verify_carriers(snapshot.committer, plan)
         return RepairItem(
             evidence_id=owner,
@@ -249,13 +228,6 @@ def _plan_item(snapshot: RetainedReadSnapshot, plan: CandidatePlan) -> RepairIte
 def _verify_carriers(committer: RetainedCommitter, plan: CandidatePlan) -> None:
     if isinstance(plan, RetainedCommitPlan):
         committer._verify_carriers(plan)
-    elif isinstance(plan, CuratorCommitPlan):
-        verify_curator_carriers(
-            plan.carrier_inventory,
-            plan.managed_locations,
-            files_root=committer.files_root,
-            fs=committer.fs,
-        )
     elif isinstance(plan, InputRegistrationPlan):
         with capture_table_effects(
             plan,
@@ -352,8 +324,7 @@ def _orphan_seals(
         return
     for path in sorted(committer.fs.find(staging_root)):
         if (
-            posixpath.basename(path)
-            in {RETAINED_SEAL_FILENAME, EXECUTION_SEAL_FILENAME}
+            posixpath.basename(path) == RETAINED_SEAL_FILENAME
             and committer.fs._strip_protocol(path) not in selected
         ):
             yield RepairItem(
@@ -361,19 +332,6 @@ def _orphan_seals(
                 classification="unplanned",
                 detail="Unclaimed worker seal is diagnostic only; discovery does not authorize acceptance or cleanup",
             )
-
-
-def _curator_seals(
-    committer: RetainedCommitter, staging_root: str, plans: dict[str, CandidatePlan]
-) -> Iterator[str]:
-    for plan in plans.values():
-        if isinstance(plan, CuratorCommitPlan):
-            execution = plan.effects.table(TablePath.EXECUTIONS.value)
-            if execution is not None:
-                for item in execution.files:
-                    yield committer.fs._strip_protocol(
-                        uri_join(staging_root, item.relative_path)
-                    )
 
 
 def _corrupt(owner: str, error: Exception) -> RepairItem:

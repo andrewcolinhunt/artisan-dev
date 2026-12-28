@@ -24,11 +24,11 @@ from artisan.schemas.orchestration.step_lifecycle import (
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.storage.core.curator_result import dynamic_output_roles
 from artisan.storage.core.step_history import (
     StepAttemptHistory,
     current_step_state,
     decode_step_state,
+    dynamic_output_roles,
     find_step_attempt,
     read_step_attempt,
     read_step_history,
@@ -45,7 +45,7 @@ from artisan.storage.io.step_admission import (
     publish_step_admission,
     read_step_admission,
 )
-from artisan.storage.io.terminal_plan import read_terminal_plan
+from artisan.storage.io.step_result_plan import read_step_result_plan
 
 
 class RetainedStepTracker:
@@ -260,7 +260,8 @@ class RetainedStepTracker:
                 steps = read.snapshot(TablePath.STEPS.value)
             current = history.state
             if current.status not in TERMINAL_STEP_STATUSES and (
-                read_terminal_plan(self._delta_root, step_run_id, self._fs) is not None
+                read_step_result_plan(self._delta_root, step_run_id, self._fs)
+                is not None
             ):
                 msg = (
                     "Recover the frozen terminal result before requesting cancellation"

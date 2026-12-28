@@ -2,23 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
-from types import MappingProxyType
 
 import polars as pl
 
 from artisan.errors import StoreIntegrityError
-from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.admission import AdmissionRecord
-from artisan.schemas.execution.curator_admission import CuratorAdmission
 from artisan.schemas.execution.step_admission import ADMISSION_DIGEST
 from artisan.storage.io.admission import read_admission_record
-from artisan.storage.io.curator_admission import read_curator_admission
-from artisan.storage.io.curator_plan import CuratorCommitPlan
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_metadata import (
-    read_curator_source_metadata,
     read_terminal_metadata,
 )
 from artisan.storage.io.retained_plan import RetainedCommitPlan
@@ -48,19 +41,7 @@ class FailedScientificExecutionSource:
     admission: AdmissionRecord
 
 
-@dataclass(frozen=True)
-class CuratorExecutionSource:
-    """An original curator execution and its frozen store/input admission."""
-
-    plan: CuratorCommitPlan
-    admission: CuratorAdmission
-    execution_record: Mapping[str, object]
-    """Verified physical metadata; optional diagnostic fields remain unparsed."""
-
-
-type ExecutionSource = (
-    ScientificExecutionSource | FailedScientificExecutionSource | CuratorExecutionSource
-)
+type ExecutionSource = ScientificExecutionSource | FailedScientificExecutionSource
 
 
 def read_execution_source(
@@ -87,9 +68,7 @@ def _read_execution_source(
     """Resolve an exact source within one caller-owned metadata read."""
     committer = snapshot.committer
     candidates: list[
-        RetainedCommitPlan
-        | CuratorCommitPlan
-        | tuple[StepResultPlan, StepUnitResolution]
+        RetainedCommitPlan | tuple[StepResultPlan, StepUnitResolution]
     ] = []
     owners = snapshot.controls.filter(pl.col("state") == "complete")[
         "logical_commit_id"
@@ -108,10 +87,6 @@ def _read_execution_source(
                 if unit.failed_delivery is not None
                 and unit.failed_delivery.delivery_id == execution_run_id
             )
-        elif isinstance(plan, CuratorCommitPlan):
-            execution = plan.table(TablePath.EXECUTIONS.value)
-            if execution is not None and (execution_run_id,) in execution.row_keys:
-                candidates.append(plan)
     if not candidates:
         return None
     if len(candidates) != 1:
@@ -140,18 +115,8 @@ def _read_execution_source(
             msg = "Failed execution source changed its admitted step number"
             raise StoreIntegrityError(msg)
         return FailedScientificExecutionSource(plan, unit, admission)
-    if isinstance(selected, RetainedCommitPlan):
-        snapshot.projection_metadata(selected.receipt)
-        admission = read_admission_record(
-            selected.admission, delta_root=committer.delta_root, fs=committer.fs
-        )
-        return ScientificExecutionSource(selected, admission)
-    terminal = read_terminal_metadata(snapshot, selected)
-    _, execution_record = read_curator_source_metadata(snapshot, selected, terminal)
-    return CuratorExecutionSource(
-        selected,
-        read_curator_admission(
-            selected.admission, delta_root=committer.delta_root, fs=committer.fs
-        ),
-        MappingProxyType(execution_record),
+    snapshot.projection_metadata(selected.receipt)
+    admission = read_admission_record(
+        selected.admission, delta_root=committer.delta_root, fs=committer.fs
     )
+    return ScientificExecutionSource(selected, admission)

@@ -553,7 +553,7 @@ class CreatorStep:
     def _reuse_metadata(self) -> dict[str, object] | None:
         if self._reuse is None:
             return None
-        counts = self._reuse.model_dump(mode="json", exclude={"store_reads_changed"})
+        counts = self._reuse.model_dump(mode="json")
         return {CACHE_REUSE_KEY: counts}
 
     def _dispatch_and_collect(

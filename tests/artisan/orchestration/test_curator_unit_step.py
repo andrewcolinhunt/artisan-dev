@@ -43,7 +43,7 @@ from artisan.schemas.execution.curator_result import PassthroughResult
 from artisan.schemas.orchestration.output_reference import OutputReference
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
-from artisan.schemas.provenance.projection import AcceptedOccurrence, AcceptedProducer
+from artisan.schemas.provenance.projection import AcceptedOccurrence
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReader
 from artisan.storage.io import delta_files
@@ -196,8 +196,8 @@ def _slots(
 
 
 def _original(
-    pipeline: PipelineManager, reference: AcceptedProducer
-) -> AcceptedProducer:
+    pipeline: PipelineManager, reference: AcceptedOccurrence
+) -> AcceptedOccurrence:
     return _InputSources(RetainedReader(pipeline_store(pipeline))).canonical(reference)
 
 

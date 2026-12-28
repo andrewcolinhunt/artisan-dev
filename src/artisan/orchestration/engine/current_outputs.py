@@ -8,7 +8,6 @@ from artisan.errors import StoreIntegrityError
 from artisan.orchestration.engine.retained_step_results import read_scientific_outputs
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.retained_reader import AcceptedRole
 from artisan.storage.core.step_history import (
     read_step_attempt,
@@ -17,7 +16,6 @@ from artisan.storage.core.step_history import (
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_read import RetainedReadSnapshot
-from artisan.storage.io.step_result_plan import StepResultPlan
 from artisan.storage.io.terminal_plan import selected_terminal_plan
 
 
@@ -58,18 +56,8 @@ def _read_terminal_outputs(
 ) -> tuple[AcceptedRole, ...]:
     plan = selected_terminal_plan(read, state.step_run_id)
     _require_terminal(state)
-    if isinstance(plan, StepResultPlan):
-        return read_scientific_outputs(plan, read, state, recorded=recorded)
     if plan is not None:
-        reader = CuratorReader(read.committer)
-        owner = state.step_run_id, plan.plan_digest
-        outputs = (
-            reader._recorded_outputs(*owner, read)
-            if recorded
-            else reader._read_result(*owner, read).outputs
-        )
-        succeeded = state.status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
-        return outputs if succeeded else ()
+        return read_scientific_outputs(plan, read, state, recorded=recorded)
     if state.status in {StepStatus.FAILED, StepStatus.CANCELLED, StepStatus.SKIPPED}:
         return ()
     msg = "Successful step has no completed result membership"

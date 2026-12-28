@@ -404,24 +404,17 @@ class InvocationCommands(Projection):
 class ExecutionCommands(Projection):
     """Command observations under one original execution, without new child nodes.
 
-    A direct curator recording and grouped scientific observations are exclusive.
     A null omission count denotes absent diagnostics. A present zero count keeps
     an observed empty invocation collection distinct from unavailable evidence.
     """
 
     execution_run_id: str = Field(min_length=1, strict=True)
     status: Literal["complete", "partial", "unavailable"]
-    recording: CommandRecording | None
     invocations: tuple[InvocationCommands, ...]
     omitted_invocations: int | None = Field(strict=True, ge=0)
 
     @model_validator(mode="after")
     def _validate_coverage(self) -> ExecutionCommands:
-        if self.recording is not None and (
-            self.invocations or self.omitted_invocations != 0
-        ):
-            msg = "Direct command evidence cannot coexist with invocation groups"
-            raise ValueError(msg)
         if self.omitted_invocations is None and self.invocations:
             msg = "Absent diagnostics cannot contain invocation observations"
             raise ValueError(msg)
@@ -429,21 +422,16 @@ class ExecutionCommands(Projection):
         if len(ids) != len(set(ids)):
             msg = "Command observations repeat an invocation identity"
             raise ValueError(msg)
-        if self.status != _command_coverage(
-            self.recording, self.invocations, self.omitted_invocations
-        ):
+        if self.status != _command_coverage(self.invocations, self.omitted_invocations):
             msg = "Command coverage differs from its available observations"
             raise ValueError(msg)
         return self
 
 
 def _command_coverage(
-    recording: CommandRecording | None,
     invocations: tuple[InvocationCommands, ...],
     omitted: int | None,
 ) -> Literal["complete", "partial", "unavailable"]:
-    if recording is not None:
-        return recording.status
     if omitted is None:
         return "unavailable"
     statuses = [item.recording.status for item in invocations]
@@ -744,7 +732,6 @@ class ExecutionCommandsResponse(PageResponse[InvocationCommands]):
     view: Literal["commands"] = "commands"
     execution_run_id: str
     status: Literal["complete", "partial", "unavailable"]
-    recording: CommandRecording | None = None
     omitted_invocations: int | None = None
 
 

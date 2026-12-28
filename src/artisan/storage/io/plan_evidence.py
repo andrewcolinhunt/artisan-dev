@@ -10,7 +10,6 @@ import polars as pl
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from artisan.errors import StoreIntegrityError
-from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
 from artisan.storage.core.table_schemas import (
     get_natural_key,
@@ -139,16 +138,6 @@ def canonical_table_plan_key(
     return table_effect_digest(logical_commit_id, table_path, rows)
 
 
-def staging_table_paths() -> dict[str, str]:
-    paths = {
-        definition.parquet_filename(): definition.table_path
-        for definition in ArtifactTypeDef.get_all().values()
-    }
-    for table_path in _FRAMEWORK_EFFECT_PATHS:
-        paths[f"{TablePath(table_path).table_name}.parquet"] = table_path
-    return paths
-
-
 def _planned_effect_rows(
     table_path: str,
     frame: pl.DataFrame,
@@ -187,11 +176,6 @@ def _is_content_digest(value: object) -> bool:
     except ValueError:
         return False
     return True
-
-
-def ordered_table_paths(table_paths: Iterable[str]) -> list[str]:
-    """Keep content before relationships and the terminal lifecycle effect."""
-    return content_first(table_paths, _FRAMEWORK_EFFECT_PATHS)
 
 
 def content_first(table_paths: Iterable[str], framework: Sequence[str]) -> list[str]:

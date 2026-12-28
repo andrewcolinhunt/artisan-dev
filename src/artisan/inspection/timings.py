@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime
 from typing import Any
 
 from pydantic import StrictInt
@@ -14,7 +13,6 @@ from artisan.orchestration.engine.retained_execution_query import _execution_mem
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.storage.core.execution_source import (
-    CuratorExecutionSource,
     FailedScientificExecutionSource,
     ScientificExecutionSource,
 )
@@ -22,7 +20,7 @@ from artisan.storage.core.step_history import read_step_history, select_current_
 from artisan.storage.io.retained_store import open_configured_store
 from artisan.visualization._read import select_step_attempt
 from artisan.visualization.retained_inspect import _scientific_diagnostics
-from artisan.visualization.timing import _parse_timings, _timing_values
+from artisan.visualization.timing import _timing_values
 
 
 def run_timings_payload(
@@ -123,17 +121,10 @@ def _execution_stats_rows(
             source = member.source
             if member.cache_hit or isinstance(source, FailedScientificExecutionSource):
                 continue
-            if (
-                isinstance(source, CuratorExecutionSource)
-                and not source.execution_record["success"]
-            ):
-                continue
             total_fresh += 1
-            if isinstance(source, CuratorExecutionSource):
-                timings = _parse_timings(source.execution_record["metadata"])
-            else:
-                diagnostic = _scientific_diagnostics(committer, source)
-                timings = _aggregate_invocation_timings(diagnostic)
+            timings = _aggregate_invocation_timings(
+                _scientific_diagnostics(committer, source)
+            )
             for phase, value in timings.items():
                 if math.isfinite(value):
                     phase_samples.setdefault(phase, []).append(value)
@@ -180,49 +171,34 @@ def _execution_membership_rows(
     rows: list[dict[str, Any]] = []
     for member in _execution_membership(snapshot, states):
         source = member.source
-        if isinstance(source, CuratorExecutionSource):
-            record = source.execution_record
-            execution_run_id = str(record["execution_run_id"])
-            operation_name = source.admission.operation_name
-            outcome = "success" if record["success"] else "failed"
-            start, end = record["timestamp_start"], record["timestamp_end"]
-            duration = (
-                (end - start).total_seconds()
-                if isinstance(start, datetime) and isinstance(end, datetime)
-                else None
-            )
-            diag_status = "complete" if duration is not None else "unavailable"
-            gpu_host = None
-            execution_resources = None
+        diagnostic = _scientific_diagnostics(committer, source)
+        if isinstance(source, ScientificExecutionSource):
+            execution_run_id = source.plan.receipt.delivery.delivery_id
+            fallback_outcome = "success"
         else:
-            diagnostic = _scientific_diagnostics(committer, source)
-            if isinstance(source, ScientificExecutionSource):
-                execution_run_id = source.plan.receipt.delivery.delivery_id
-                fallback_outcome = "success"
-            else:
-                assert source.unit.failed_delivery is not None
-                execution_run_id = source.unit.failed_delivery.delivery_id
-                fallback_outcome = "science"
-            operation_name = source.admission.recipe.definition.name
-            outcome = diagnostic.outcome if diagnostic is not None else fallback_outcome
-            duration = diagnostic.duration_seconds if diagnostic is not None else None
-            diag_status = (
-                "unavailable"
-                if diagnostic is None
-                else "partial"
-                if diagnostic.omitted_invocations
-                else "complete"
-            )
-            gpu_host = (
-                diagnostic.gpu_host.model_dump(mode="json")
-                if diagnostic is not None and diagnostic.gpu_host is not None
-                else None
-            )
-            execution_resources = (
-                diagnostic.execution_resources.model_dump(mode="json")
-                if diagnostic is not None and diagnostic.execution_resources is not None
-                else None
-            )
+            assert source.unit.failed_delivery is not None
+            execution_run_id = source.unit.failed_delivery.delivery_id
+            fallback_outcome = "science"
+        operation_name = source.admission.recipe.definition.name
+        outcome = diagnostic.outcome if diagnostic is not None else fallback_outcome
+        duration = diagnostic.duration_seconds if diagnostic is not None else None
+        diag_status = (
+            "unavailable"
+            if diagnostic is None
+            else "partial"
+            if diagnostic.omitted_invocations
+            else "complete"
+        )
+        gpu_host = (
+            diagnostic.gpu_host.model_dump(mode="json")
+            if diagnostic is not None and diagnostic.gpu_host is not None
+            else None
+        )
+        execution_resources = (
+            diagnostic.execution_resources.model_dump(mode="json")
+            if diagnostic is not None and diagnostic.execution_resources is not None
+            else None
+        )
 
         rows.append(
             {

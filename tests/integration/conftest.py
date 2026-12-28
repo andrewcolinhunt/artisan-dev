@@ -59,7 +59,6 @@ from artisan.schemas.specs.input_models import (
 from artisan.schemas.specs.input_spec import InputSpec
 from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
-from artisan.storage.core.execution_source import CuratorExecutionSource
 from artisan.storage.core.step_history import read_step_history, select_current_steps
 from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.storage.io.retained_store import open_configured_store
@@ -294,14 +293,6 @@ def get_execution_inputs(
     ) as (read, states):
         ids = []
         for member in _execution_membership(read, states):
-            if isinstance(member.source, CuratorExecutionSource):
-                ids.extend(
-                    item.artifact_id
-                    for group in member.source.admission.inputs
-                    if group.role == role
-                    for item in group.members
-                )
-                continue
             boundary = member.source.admission.boundary
             inventory = {item.address: item for item in boundary.occurrences}
             ids.extend(

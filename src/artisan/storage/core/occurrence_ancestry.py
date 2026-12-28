@@ -8,16 +8,12 @@ from dataclasses import dataclass
 
 import polars as pl
 
-from artisan.schemas.provenance.projection import (
-    AcceptedCuratorOccurrence,
-    AcceptedProducer,
-)
+from artisan.schemas.provenance.projection import AcceptedOccurrence
 from artisan.storage.io.accepted_unit import unit_owner
-from artisan.storage.io.curator_plan import CuratorCommitPlan
 from artisan.storage.io.retained_read import RetainedReadSnapshot
 
-type Occurrence = tuple[str, str, str]
-"""Producer kind, unit or curator step-run ID, and occurrence key."""
+type Occurrence = tuple[str, str]
+"""The accepting unit, and the occurrence key within it."""
 
 
 @dataclass(frozen=True)
@@ -28,12 +24,12 @@ class OccurrenceAncestry:
     input that a step passed along counts as the output it came from.
     """
 
-    selected: Mapping[AcceptedProducer, Occurrence]
+    selected: Mapping[AcceptedOccurrence, Occurrence]
     parents: Mapping[Occurrence, tuple[Occurrence, ...]]
 
 
 def read_occurrence_ancestry(
-    producers: Iterable[AcceptedProducer], read: RetainedReadSnapshot
+    producers: Iterable[AcceptedOccurrence], read: RetainedReadSnapshot
 ) -> OccurrenceAncestry:
     """Follow recorded parents from accepted outputs back to their first sources.
 
@@ -61,14 +57,12 @@ def read_occurrence_ancestry(
     return OccurrenceAncestry(selected, reached)
 
 
-def _occurrence(producer: AcceptedProducer) -> Occurrence:
-    if isinstance(producer, AcceptedCuratorOccurrence):
-        return "curator", producer.step_run_id, producer.address.key
-    return "retained", unit_owner(producer.accepted_by), producer.address.key
+def _occurrence(producer: AcceptedOccurrence) -> Occurrence:
+    return unit_owner(producer.accepted_by), producer.address.key
 
 
 class _RecordedRelations:
-    """Read parents and suppliers of the units and curators that ancestry reaches.
+    """Read parents and suppliers of the units that ancestry reaches.
 
     A unit that reused a result has the parents within it, but its own suppliers.
     """
@@ -89,14 +83,12 @@ class _RecordedRelations:
         ):
             self._parents[delivery, child].append(parent)
         self._suppliers: dict[Occurrence, Occurrence | None] = {}
-        for delivery, key, kind, owner, step_run_id, unit_index, source in (
+        for delivery, key, step_run_id, unit_index, source in (
             _scan(read, "occurrences")
-            .filter(pl.col("producer_kind").is_not_null())
+            .filter(pl.col("producer_delivery_id").is_not_null())
             .select(
                 "delivery_id",
                 "occurrence_key",
-                "producer_kind",
-                "producer_owner_id",
                 "producer_step_run_id",
                 "producer_unit_index",
                 "producer_occurrence_key",
@@ -106,16 +98,14 @@ class _RecordedRelations:
         ):
             if delivery not in read.computing_units:
                 continue
-            supplier = f"{step_run_id}:{unit_index}" if kind == "retained" else owner
             unit = unit_owner(read.computing_units[delivery].assignment)
-            self._suppliers["retained", unit, key] = (kind, supplier, source)
-        self._curators: dict[str, dict[Occurrence, list[Occurrence]]] = {}
+            self._suppliers[unit, key] = f"{step_run_id}:{unit_index}", source
 
     def original(self, occurrence: Occurrence) -> Occurrence:
         """Follow an input back to the output that supplied it.
 
-        Stops where a curator declared parents for what it passed on, because
-        those belong to its copy.
+        Stops where a unit declared parents for what it passed on, because those
+        belong to its copy.
         """
         while (supplier := self._supplier(occurrence)) and not self._recorded(
             occurrence
@@ -125,49 +115,23 @@ class _RecordedRelations:
 
     def parents(self, occurrence: Occurrence) -> list[Occurrence]:
         """Return an output's direct parents, and the original of a copy."""
-        kind, owner, _ = occurrence
-        if kind == "curator":
-            if owner not in self._curators:
-                self._curators[owner] = _curator_relations(owner, self._read)
-            return self._curators[owner].get(occurrence, [])
         supplier = self._supplier(occurrence)
         return [*([supplier] if supplier else []), *self._recorded(occurrence)]
 
     def _recorded(self, occurrence: Occurrence) -> list[Occurrence]:
-        kind, owner, key = occurrence
+        owner, key = occurrence
         delivery = self._units[owner].receipt.delivery.delivery_id
-        return [(kind, owner, parent) for parent in self._parents[delivery, key]]
+        return [(owner, parent) for parent in self._parents[delivery, key]]
 
     def _supplier(self, occurrence: Occurrence) -> Occurrence | None:
-        kind, owner, _ = occurrence
-        if kind == "curator":
-            return None
+        owner, _ = occurrence
         unit = self._units[owner]
         if occurrence not in self._suppliers and unit.admission != unit.computed_from:
             for address, producer in self._read.input_producers(unit).items():
-                self._suppliers[kind, owner, address.key] = (
+                self._suppliers[owner, address.key] = (
                     None if producer is None else _occurrence(producer)
                 )
         return self._suppliers.get(occurrence)
-
-
-def _curator_relations(
-    step_run_id: str, read: RetainedReadSnapshot
-) -> dict[Occurrence, list[Occurrence]]:
-    """Return a curator's parents: the outputs it selected and lineage it declared."""
-    plan = read.completed_control_plan(f"step_result:{step_run_id}")
-    assert isinstance(plan, CuratorCommitPlan)
-    parents = {
-        ("curator", step_run_id, member.occurrence.address.key): [
-            _occurrence(source) for source in member.sources
-        ]
-        for member in plan.projection.occurrences
-    }
-    for edge in plan.projection.lineage:
-        parents["curator", step_run_id, edge.target.key].append(
-            ("curator", step_run_id, edge.source.key)
-        )
-    return parents
 
 
 def _scan(read: RetainedReadSnapshot, name: str) -> pl.LazyFrame:

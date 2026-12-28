@@ -145,7 +145,7 @@ class ArtifactStore:
         if self._unit_fs is not None:
             return cast("AbstractFileSystem", self._unit_fs)
         if isinstance(self._view, CuratorView):
-            self._view.exclude_cache("untracked_filesystem_access")
+            self._view.note_wider_read()
         return self._fs
 
     @contextmanager
@@ -302,7 +302,7 @@ class ArtifactStore:
         """Resolve framework ingestion inputs without exposing untracked carriers.
 
         IngestFiles owns the subsequent verified capture and supported filesystem
-        read scope. Ordinary artifact hydration continues to exclude reuse.
+        read scope. Ordinary artifact hydration still counts as a wider read.
         """
         if not isinstance(self._view, CuratorView):
             msg = "Captured ingestion requires a frozen curator view"
@@ -383,7 +383,7 @@ class ArtifactStore:
         self, artifact_id: str, candidate_locations: pl.DataFrame | None = None
     ) -> list[str]:
         if isinstance(self._view, CuratorView):
-            self._view.exclude_cache("untracked_external_content")
+            self._view.note_wider_read()
         rows = (
             self._scan(TablePath.ARTIFACT_LOCATIONS)
             if candidate_locations is None

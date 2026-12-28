@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterator, Mapping
-from dataclasses import dataclass, field
-from types import MappingProxyType
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
@@ -15,9 +14,7 @@ from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import AssignmentIdentity, SealedDelivery
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import (
-    AcceptedCuratorOccurrence,
     AcceptedOccurrence,
-    AcceptedProducer,
     BoundaryProjection,
     ProjectedOccurrence,
 )
@@ -29,9 +26,8 @@ from artisan.storage.core.committed_scan import (
 )
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.io.accepted_unit import AcceptedUnit
-from artisan.storage.io.curator_control import CandidatePlan
-from artisan.storage.io.curator_plan import CuratorCommitPlan
 from artisan.storage.io.delta_files import DeltaSnapshot
+from artisan.storage.io.input_registration_plan import InputRegistrationPlan
 from artisan.storage.io.logical_control import control_for
 from artisan.storage.io.projection_encoding import decode_projection
 from artisan.storage.io.retained_effects import read_retained_plan
@@ -46,6 +42,9 @@ if TYPE_CHECKING:
     from artisan.storage.io.retained_commit import RetainedCommitter
 
 
+type CandidatePlan = RetainedCommitPlan | StepResultPlan | InputRegistrationPlan
+
+
 @dataclass(frozen=True)
 class RetainedControlProof:
     """Control plans whose admission, winner and global UUID checks have passed."""
@@ -54,9 +53,6 @@ class RetainedControlProof:
     plans: Mapping[str, CandidatePlan]
     control_snapshot: DeltaSnapshot | None = None
     fresh_plans: frozenset[str] = frozenset()
-    curator_view_graph: Mapping[str, frozenset[str]] = field(
-        default_factory=lambda: MappingProxyType({})
-    )
     use_watermark: bool = True
     sequence: int | None = None
 
@@ -82,7 +78,6 @@ class RetainedReadSnapshot:
         self.sequence = proof.sequence
         self._plans = proof.plans
         self._fresh_plans = proof.fresh_plans
-        self.curator_view_graph = proof.curator_view_graph
         self._use_watermark = proof.use_watermark
         self._snapshots: dict[tuple[str, int | None], DeltaSnapshot] = {}
         control_snapshot = proof.control_snapshot
@@ -103,7 +98,7 @@ class RetainedReadSnapshot:
         self._computing_units: Mapping[str, AcceptedUnit] | None = None
         self._reused_units: Mapping[AssignmentIdentity, AcceptedUnit] | None = None
         self._input_producers: dict[
-            AssignmentIdentity, Mapping[OccurrenceAddress, AcceptedProducer | None]
+            AssignmentIdentity, Mapping[OccurrenceAddress, AcceptedOccurrence | None]
         ] = {}
 
     def require_committer(self, committer: RetainedCommitter) -> None:
@@ -205,7 +200,7 @@ class RetainedReadSnapshot:
         return plan
 
     def producer_occurrence(
-        self, producer: AcceptedProducer
+        self, producer: AcceptedOccurrence
     ) -> ProjectedOccurrence | None:
         """Find one exact occurrence, verifying its complete producer once per read."""
         owner = _producer_owner(producer)
@@ -286,7 +281,7 @@ class RetainedReadSnapshot:
             .collect()
         )
 
-    def recorded_occurrence(self, producer: AcceptedProducer) -> ProjectedOccurrence:
+    def recorded_occurrence(self, producer: AcceptedOccurrence) -> ProjectedOccurrence:
         """Find one accepted output from its records, without reading its content."""
         owner = _producer_owner(producer)
         if owner not in self._recorded:
@@ -300,18 +295,8 @@ class RetainedReadSnapshot:
         return self._recorded[owner][producer.address]
 
     def _recorded_occurrences(
-        self, producer: AcceptedProducer
+        self, producer: AcceptedOccurrence
     ) -> tuple[ProjectedOccurrence, ...]:
-        if isinstance(producer, AcceptedCuratorOccurrence):
-            from artisan.storage.core.curator_reader import CuratorReader
-
-            plan = CuratorReader(self.committer)._metadata(
-                producer.step_run_id, producer.plan_digest, self
-            )
-            if not isinstance(plan, CuratorCommitPlan):
-                msg = "Selected curator producer did not execute its result"
-                raise StoreIntegrityError(msg)
-            return tuple(item.occurrence for item in plan.projection.occurrences)
         return self.projection_metadata(
             self.accepted_unit(producer).receipt
         ).occurrences
@@ -411,7 +396,7 @@ class RetainedReadSnapshot:
 
     def input_producers(
         self, unit: AcceptedUnit
-    ) -> Mapping[OccurrenceAddress, AcceptedProducer | None]:
+    ) -> Mapping[OccurrenceAddress, AcceptedOccurrence | None]:
         """Map each input that a result names to what supplied it to this unit."""
         if unit.assignment not in self._input_producers:
             self._input_producers[unit.assignment] = unit.input_producers(
@@ -426,18 +411,8 @@ class RetainedReadSnapshot:
             yield self._plans[owner]
 
     def _verified_occurrences(
-        self, producer: AcceptedProducer
+        self, producer: AcceptedOccurrence
     ) -> tuple[ProjectedOccurrence, ...]:
-        if isinstance(producer, AcceptedCuratorOccurrence):
-            from artisan.storage.core.curator_reader import CuratorReader
-
-            result = CuratorReader(self.committer)._read(producer, self)
-            registered = ArtifactTypeDef.get_all()
-            return tuple(
-                item.occurrence
-                for item in result.projection.occurrences
-                if item.occurrence.artifact_type in registered
-            )
         return self.projection(self.accepted_unit(producer).receipt).occurrences
 
     def completed_control_plan(self, owner: str) -> CandidatePlan:
@@ -515,7 +490,5 @@ class RetainedReadSnapshot:
         return self._projections[receipt]
 
 
-def _producer_owner(producer: AcceptedProducer) -> tuple[Any, ...]:
-    if isinstance(producer, AcceptedCuratorOccurrence):
-        return producer.step_run_id, producer.plan_digest
+def _producer_owner(producer: AcceptedOccurrence) -> tuple[Any, ...]:
     return producer.delivery_id, producer.seal_digest, producer.accepted_by

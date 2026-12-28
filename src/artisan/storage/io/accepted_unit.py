@@ -11,7 +11,6 @@ from artisan.schemas.execution.assignment import AssignmentIdentity, SealedDeliv
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import (
     AcceptedOccurrence,
-    AcceptedProducer,
     BoundaryProjection,
 )
 from artisan.storage.cache.retained_identity import match_inputs
@@ -57,7 +56,7 @@ class AcceptedUnit(ResultSelection):
 
     def input_producers(
         self, committer: RetainedCommitter
-    ) -> Mapping[OccurrenceAddress, AcceptedProducer | None]:
+    ) -> Mapping[OccurrenceAddress, AcceptedOccurrence | None]:
         """Map each input that the result names to what supplied it to this unit."""
         current = _boundary(self.admission, committer)
         producers = {item.boundary: item.producer for item in current.input_attribution}

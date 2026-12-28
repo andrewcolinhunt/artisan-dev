@@ -15,7 +15,6 @@ from artisan.schemas.enums import TablePath
 from artisan.storage.core.artifact_hydration import ordered_locations
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
-from artisan.storage.io.curator_plan import CuratorCommitPlan
 from artisan.storage.io.input_registration_plan import InputRegistrationPlan
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 from artisan.storage.io.retained_read import RetainedReadSnapshot
@@ -176,9 +175,7 @@ def _verify_located_carriers(
         raise StoreIntegrityError(msg)
     for owner in rows["logical_commit_id"].unique():
         source = read.completed_control_plan(owner)
-        if not isinstance(
-            source, (RetainedCommitPlan, CuratorCommitPlan, InputRegistrationPlan)
-        ):
+        if not isinstance(source, (RetainedCommitPlan, InputRegistrationPlan)):
             msg = "Selected external content lacks a complete carrier inventory"
             raise StoreIntegrityError(msg)
         uris = set(rows.filter(pl.col("logical_commit_id") == owner)["uri"])
@@ -186,7 +183,7 @@ def _verify_located_carriers(
 
 
 def _verify_selected_carriers(
-    plan: RetainedCommitPlan | CuratorCommitPlan | InputRegistrationPlan,
+    plan: RetainedCommitPlan | InputRegistrationPlan,
     uris: set[str],
     read: RetainedReadSnapshot,
 ) -> None:

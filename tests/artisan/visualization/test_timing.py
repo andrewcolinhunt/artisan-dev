@@ -405,8 +405,15 @@ def _command_timings_data(*recordings):
                             "status": recording.get("status", "unavailable")
                             if isinstance(recording, dict)
                             else "unavailable",
-                            "recording": recording,
-                            "invocations": [],
+                            "invocations": [
+                                {
+                                    "invocation_id": f"invocation-{index}",
+                                    "call_path": ["op"],
+                                    "operation_name": "op",
+                                    "operation_version": "1",
+                                    "recording": recording,
+                                }
+                            ],
                             "omitted_invocations": 0,
                         },
                     }
@@ -608,40 +615,6 @@ def test_from_delta_rejects_invalid_canonical_recording(
         PipelineTimings.from_delta(
             root, pipeline_run_id=cache_isolation_store.current_run
         )
-
-
-@pytest.mark.parametrize(
-    "metadata",
-    [
-        "sensitive malformed JSON",
-        '"sensitive value"',
-        '{"timings": []}',
-        '{"timings": {"execute": -1.0}}',
-        '{"timings": {"execute": NaN}}',
-        '{"timings": {"execute": true}}',
-        '{"timings": {"execute": "sensitive value"}}',
-    ],
-)
-def test_present_phase_metadata_must_be_valid(metadata: str) -> None:
-    from artisan.errors import StoreIntegrityError
-    from artisan.visualization.timing import _parse_timings
-
-    with pytest.raises(StoreIntegrityError) as error:
-        _parse_timings(metadata)
-    assert "sensitive" not in str(error.value)
-
-
-@pytest.mark.parametrize("metadata", [None, "{}", '{"timings": {}}'])
-def test_absent_phase_metadata_has_no_measurements(metadata: str | None) -> None:
-    from artisan.visualization.timing import _parse_timings
-
-    assert _parse_timings(metadata) == {}
-
-
-def test_observed_integral_zero_is_a_real_phase_measurement() -> None:
-    from artisan.visualization.timing import _parse_timings
-
-    assert _parse_timings('{"timings": {"execute": 0}}') == {"execute": 0.0}
 
 
 def test_late_observations_survive_initial_missing_rows() -> None:

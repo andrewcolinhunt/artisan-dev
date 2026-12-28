@@ -164,20 +164,17 @@ def _conversion_input(
     """Observe supported reads through staging without changing original paths.
 
     Direct Python I/O outside the adapter is not intercepted. A bypass-only
-    conversion has no observed read and retains the external-input exclusion.
+    conversion has no observed read, which counts as a wider read.
     """
     if view is None:
         yield artifact, fs
         return
-    recorder = view._read_recorder
-    if recorder is not None:
-        recorder.begin_carrier_read()
     with capture_curator_file(view, artifact) as captured:
         adapter = CuratorReadFileSystem(
             fs,
             captured.witness.uri,
             captured.path,
-            exclude=lambda: view.exclude_cache("untracked_filesystem_access"),
+            exclude=view.note_wider_read,
         )
         try:
             yield captured.artifact, cast("AbstractFileSystem", adapter)
@@ -185,5 +182,3 @@ def _conversion_input(
             adapter.close()
     if not adapter.read_observed:
         view.note_wider_read()
-    elif recorder is not None:
-        recorder.record_carrier_read(captured.witness)

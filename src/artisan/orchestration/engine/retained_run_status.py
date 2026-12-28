@@ -6,7 +6,6 @@ from collections import Counter
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
@@ -38,7 +37,6 @@ from artisan.schemas.execution.progress import ActiveUnitProgress
 from artisan.schemas.execution.step_admission import ADMISSION_DIGEST
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.storage.core.curator_evidence import read_required_curator_result_evidence
 from artisan.storage.core.step_history import (
     latest_steps_by_position,
     read_named_current_step,
@@ -301,12 +299,7 @@ def _read_run_history(
     try:
         with committer._read_snapshot() as snapshot:
             snapshot.snapshot(TablePath.STEPS.value)
-            rows, attempts = read_step_history(
-                snapshot,
-                curator_evidence=partial(
-                    read_required_curator_result_evidence, snapshot
-                ),
-            )
+            rows, attempts = read_step_history(snapshot)
             yield snapshot, rows, attempts
     except (
         DeltaProtocolError,

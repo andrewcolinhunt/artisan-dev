@@ -29,7 +29,6 @@ from artisan.schemas.provenance.occurrence import (
 )
 from artisan.schemas.provenance.projection import (
     AcceptedOccurrence,
-    AcceptedProducer,
     BoundaryInputAttribution,
     BoundaryProjection,
     FrozenBoundaryContext,
@@ -265,7 +264,7 @@ def test_admission_requires_exact_accepted_producer_verification(
         publish_admission(attempt, recipe, boundary, artifacts, **arguments)
     checked = []
 
-    def verify(actual: AcceptedProducer, expected: ProjectedOccurrence) -> None:
+    def verify(actual: AcceptedOccurrence, expected: ProjectedOccurrence) -> None:
         assert actual == producer
         assert expected.artifact_id == artifacts[address].artifact_id
         assert expected.address == address

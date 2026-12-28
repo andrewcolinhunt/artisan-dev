@@ -114,34 +114,6 @@ def compute_artifact_id(
     return hasher.hexdigest()
 
 
-def digest_utf8(s: str) -> str:
-    """Compute xxh3_128 hex digest of a UTF-8 string.
-
-    Args:
-        s: String to hash.
-
-    Returns:
-        32-character hexadecimal hash string.
-    """
-    return xxhash.xxh3_128(s.encode()).hexdigest()
-
-
-def serialize_params(operation: Any) -> dict[str, Any]:
-    """Safely serialize operation/composite params to a JSON-ready dict.
-
-    Args:
-        operation: An OperationDefinition or CompositeDefinition instance.
-
-    Returns:
-        JSON-serializable dict, or empty dict if no params.
-    """
-    params = getattr(operation, "params", None)
-    if params is None or not hasattr(params, "model_dump"):
-        return {}
-    dumped: dict[str, Any] = params.model_dump(mode="json")
-    return dumped
-
-
 def compute_execution_spec_id(
     operation_name: str,
     inputs: dict[str, list[CacheInputIdentity]],

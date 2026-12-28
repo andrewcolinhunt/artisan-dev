@@ -19,7 +19,7 @@ from artisan.schemas.execution.assignment import (
 )
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.provenance.projection import (
-    AcceptedProducer,
+    AcceptedOccurrence,
     BoundaryProjection,
     ProjectedOccurrence,
 )
@@ -62,7 +62,7 @@ def open_committer(
 def verify_each_producer(committer: RetainedCommitter) -> ProducerVerifier:
     """Check every producer against a store state read for that producer alone."""
 
-    def verify(producer: AcceptedProducer, boundary: ProjectedOccurrence) -> None:
+    def verify(producer: AcceptedOccurrence, boundary: ProjectedOccurrence) -> None:
         committer.producer_verifier([producer])(producer, boundary)
 
     return verify

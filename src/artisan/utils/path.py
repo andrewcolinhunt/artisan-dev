@@ -102,51 +102,6 @@ def find_project_root() -> Path:
     raise RuntimeError(msg)
 
 
-def step_dir_name(step_number: int, operation_name: str) -> str:
-    """Build a human-readable step directory name.
-
-    Args:
-        step_number: Pipeline step number.
-        operation_name: Operation name (e.g. "ingest", "tool_c").
-
-    Returns:
-        Directory name like ``"0_ingest"`` or ``"1_tool_c"``.
-    """
-    return f"{step_number}_{operation_name}"
-
-
-def shard_uri(
-    root: str,
-    execution_run_id: str,
-    step_number: int | None = None,
-    operation_name: str | None = None,
-) -> str:
-    """Create sharded URI from execution_run_id, optionally partitioned by step.
-
-    Works with local paths and cloud URIs (s3://, gcs://).
-
-    Args:
-        root: Base URI or path string.
-        execution_run_id: 32-character hex hash.
-        step_number: Optional pipeline step number for partitioning.
-        operation_name: Optional operation name. When provided together with
-            step_number, the step directory becomes ``{step_number}_{operation_name}``.
-
-    Returns:
-        Sharded URI string.
-    """
-    prefix = execution_run_id[:2]
-    shard = execution_run_id[2:4]
-    if step_number is not None:
-        step_segment = (
-            step_dir_name(step_number, operation_name)
-            if operation_name
-            else str(step_number)
-        )
-        return f"{root}/{step_segment}/{prefix}/{shard}/{execution_run_id}"
-    return f"{root}/{prefix}/{shard}/{execution_run_id}"
-
-
 def uri_join(base: str, *parts: str) -> str:
     """Join URI/path segments. Works for local paths and cloud URIs.
 

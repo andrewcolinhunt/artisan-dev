@@ -23,7 +23,6 @@ import polars as pl
 from fsspec import AbstractFileSystem
 from pydantic import BaseModel
 
-from artisan.errors import StoreIntegrityError
 from artisan.schemas.artifact.array import ArrayArtifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.artifact.types import ArtifactTypes
@@ -62,11 +61,6 @@ def inspect_worker_log(
         files_root: Managed carrier root; required for nonlocal/custom storage.
         storage_options: Delta-rs options for reading embedded diagnostics.
     """
-    from artisan.storage.core.execution_source import (
-        CuratorExecutionSource,
-        read_execution_source,
-    )
-
     path = worker_log_path(delta_root, execution_run_id)
     committer = open_configured_store(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
@@ -74,14 +68,7 @@ def inspect_worker_log(
     if committer.fs.exists(path):
         with committer.fs.open(path, "rb") as stream:
             return bytes(stream.read()).decode("utf-8")
-    source = read_execution_source(committer, execution_run_id)
-    if not isinstance(source, CuratorExecutionSource):
-        return None
-    value = source.execution_record["worker_log"]
-    if value is not None and not isinstance(value, str):
-        msg = "Worker log evidence is malformed"
-        raise StoreIntegrityError(msg)
-    return value
+    return None
 
 
 def inspect_commands(

@@ -8,9 +8,6 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from artisan.schemas.enums import TablePath
-from artisan.schemas.execution.command_record import CommandRecording
-from artisan.schemas.execution.replay import ReplaySnapshot
-from artisan.utils.json import child_pointer
 
 
 @dataclass(frozen=True)
@@ -90,24 +87,10 @@ class PublicationPolicy:
         result = dict(row)
         if table == TablePath.ARTIFACT_LOCATIONS:
             result["uri"] = locations[row["artifact_id"]]
-        elif table == TablePath.EXECUTIONS:
-            self._execution(result)
         elif table == TablePath.STEPS:
             self._step(result)
         self.protected(result, table)
         return result
-
-    def _execution(self, row: dict[str, Any]) -> None:
-        for field in ("error", "tool_output", "worker_log"):
-            if row[field] is not None:
-                row[field] = self.text(row[field])
-        for field in ("error_envelope", "command_recording"):
-            if row[field] is not None:
-                payload = self.diagnostic(json.loads(row[field]))
-                if field == "command_recording":
-                    CommandRecording.model_validate(payload)
-                row[field] = json.dumps(payload, separators=(",", ":"))
-        row["replay_snapshot"] = self.replay(row["replay_snapshot"])
 
     def _step(self, row: dict[str, Any]) -> None:
         if row["error"] is not None:
@@ -125,43 +108,3 @@ class PublicationPolicy:
             if isinstance(entry, dict) and entry.get("type") == "literal":
                 entry["value"] = self.diagnostic(entry["value"])
         row["input_refs_json"] = json.dumps(inputs, separators=(",", ":"))
-
-    def replay(self, value: str) -> str:
-        """Omit config values with explicit replay replacement obligations."""
-        snapshot = ReplaySnapshot.model_validate_json(value).model_dump(mode="json")
-        operation = snapshot["operation"]
-        if operation is not None:
-            pointers = self._omit(operation["configuration"])
-            snapshot["required_replacements"].extend(
-                {"pointer": pointer, "suggested_environment": None}
-                for pointer in pointers
-            )
-        for name in ("source", "diagnostic"):
-            if snapshot[name] is not None:
-                roots = snapshot[name]["roots"]
-                for key, root in roots.items():
-                    if self.matches(root):
-                        roots[key] = None
-        if snapshot["diagnostic"] is not None:
-            for name in ("errors", "reproducibility_notes"):
-                snapshot["diagnostic"][name] = self.diagnostic(
-                    snapshot["diagnostic"][name]
-                )
-        self.protected(snapshot, "replay evidence")
-        return ReplaySnapshot.model_validate(snapshot).model_dump_json()
-
-    def _omit(self, value: dict[str, Any] | list[Any], pointer: str = "") -> list[str]:
-        pointers = []
-        entries = value.items() if isinstance(value, dict) else enumerate(value)
-        for key, item in entries:
-            self.protected(key, "replay configuration key")
-            child = child_pointer(pointer, key)
-            if isinstance(item, str) and self.matches(item):
-                if isinstance(value, dict):
-                    value[cast(str, key)] = None
-                else:
-                    value[cast(int, key)] = None
-                pointers.append(child)
-            elif isinstance(item, (dict, list)):
-                pointers.extend(self._omit(item, child))
-        return pointers

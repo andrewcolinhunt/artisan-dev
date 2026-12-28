@@ -19,8 +19,8 @@ from artisan.execution.recording.curator_read_filesystem import (
     read_captured,
 )
 from artisan.schemas.enums import TablePath
-from artisan.schemas.execution.curator_cache import CuratorCarrierRead
 from artisan.storage.io.curator_external_reads import (
+    CarrierRead,
     capture_carrier,
     curator_carrier_read,
 )
@@ -107,7 +107,7 @@ class UnitFileSystem:
             self._failure = error
             raise
 
-    def _own_carrier(self, path: str) -> CuratorCarrierRead | None:
+    def _own_carrier(self, path: str) -> CarrierRead | None:
         own = self._view.unit_inputs or frozenset()
         with self._view.about(own):
             if self._locations is None:

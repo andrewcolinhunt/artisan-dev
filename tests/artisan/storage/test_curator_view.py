@@ -19,7 +19,7 @@ from artisan.errors import StoreIntegrityError
 from artisan.execution.lineage.graph import OccurrenceGraph
 from artisan.schemas.artifact.metric import MetricArtifact
 from artisan.schemas.enums import TablePath
-from artisan.schemas.execution.curator_admission import CuratorReadSnapshot
+from artisan.schemas.execution.store_snapshot import StoreSnapshot
 from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
@@ -103,7 +103,7 @@ def test_curator_view_excludes_later_complete_content(
     _, receipt = admit_read_case(committer, case, step_run_id="a" * 32)
     committer.accept(receipt)
     populated = capture_curator_view(committer)
-    assert empty.digest != populated.digest
+    assert empty != populated
     assert (
         CuratorView(committer, empty)
         .scan(TablePath.ARTIFACT_INDEX)
@@ -117,7 +117,7 @@ def test_curator_view_excludes_later_complete_content(
         .height
         == 1
     )
-    reopened = CuratorReadSnapshot.model_validate_json(populated.model_dump_json())
+    reopened = StoreSnapshot.model_validate_json(populated.model_dump_json())
     assert reopened == populated
 
     later = retained_case(tmp_path / "later", kind="file")

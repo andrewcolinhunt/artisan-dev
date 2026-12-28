@@ -27,14 +27,12 @@ from artisan.orchestration.runners.assignment import AssignmentRunner
 from artisan.orchestration.runners.curator import CuratorRunner
 from artisan.orchestration.runners.local import LocalRunner
 from artisan.schemas.artifact.external import validate_persistable_uri
-from artisan.schemas.execution.replay import ReplaySnapshot
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.operation_config.runner_resources import RunnerResources
 from artisan.schemas.orchestration.pipeline_config import PipelineConfig
 from artisan.schemas.orchestration.replay_result import ReplayResult
 from artisan.storage.core.execution_source import (
-    CuratorExecutionSource,
     ExecutionSource,
     FailedScientificExecutionSource,
     ScientificExecutionSource,
@@ -247,7 +245,7 @@ def _registered_definitions(
 def _select_runner(
     committer: RetainedCommitter,
     source: ExecutionSource,
-    supplied: AssignmentRunner | None,
+    supplied: object | None,
 ) -> AssignmentRunner:
     if supplied is not None:
         if isinstance(supplied, str):
@@ -353,12 +351,6 @@ def _execution_id(source: ExecutionSource | None) -> str | None:
     if isinstance(source, FailedScientificExecutionSource):
         assert source.unit.failed_delivery is not None
         return source.unit.failed_delivery.delivery_id
-    if isinstance(source, CuratorExecutionSource):
-        value = source.execution_record["execution_run_id"]
-        if not isinstance(value, str):
-            msg = "Curator execution identity is invalid"
-            raise StoreIntegrityError(msg)
-        return value
     return None
 
 
@@ -380,20 +372,6 @@ def _diagnostic_coverage(
             )
             if diagnostic is not None:
                 return "complete", []
-        elif isinstance(source, CuratorExecutionSource):
-            encoded = source.execution_record.get("replay_snapshot")
-            if isinstance(encoded, str):
-                snapshot = ReplaySnapshot.model_validate_json(encoded)
-                if snapshot.diagnostic is not None:
-                    if (
-                        snapshot.diagnostic.source_execution_run_id
-                        != source.admission.record.replay_of_execution_run_id
-                        or snapshot.diagnostic.selected_software_digest
-                        != source.admission.software_digest
-                    ):
-                        msg = "Replay diagnostic differs from its curator owner"
-                        raise StoreIntegrityError(msg)
-                    return snapshot.diagnostic.status, snapshot.diagnostic.errors
     except (OSError, ValueError, StoreIntegrityError):
         return "incomplete", ["Persisted replay diagnostics could not be verified"]
     return "unavailable", ["No persisted replay diagnostic is available"]

@@ -130,7 +130,6 @@ def _resume(committer: RetainedCommitter) -> None:
     recover_pipeline_results(
         committer,
         pipeline_run_id="synthetic-pipeline",
-        staging_root=f"{committer.delta_root}/staging",
     )
 
 

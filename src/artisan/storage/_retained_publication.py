@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
-from typing import Any, Literal, cast
+from typing import Literal, cast
 
 import polars as pl
 from fsspec.implementations.local import LocalFileSystem
@@ -29,53 +29,29 @@ from artisan.schemas.execution.admission import ManagedArtifactBinding, ManagedC
 from artisan.schemas.execution.assignment import (
     ContentDigest,
     DeliveryIdentity,
-    SoftwareDigest,
 )
-from artisan.schemas.execution.curator_admission import (
-    CuratorInputAssociation,
-    CuratorInputRole,
-    CuratorReadSnapshot,
-)
-from artisan.schemas.execution.curator_definition import CuratorDefinitionContract
 from artisan.schemas.execution.retained_replay import (
     RetainedReplayConfiguration,
     RetainedReplayDiagnostic,
     RetainedReplayDiagnosticRecord,
 )
 from artisan.schemas.execution.retained_result import RetainedTableFile
-from artisan.schemas.orchestration.step_lifecycle import StepStatus
-from artisan.schemas.provenance.curator_projection import CuratorProjection
 from artisan.schemas.provenance.projection import BoundaryProjection
 from artisan.storage._publication_filesystem import _PublicationFileSystem
 from artisan.storage._publication_policy import PublicationPolicy
-from artisan.storage._publication_provenance import (
-    curator_artifact_edges,
-    curator_execution_edges,
-)
 from artisan.storage._publication_runs import InspectedRuns
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.committed_scan import scan_plan_keys
-from artisan.storage.core.curator_reader import CuratorReader, _validate_references
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.core.table_schemas import (
-    ARTIFACT_EDGES_SCHEMA,
     ARTIFACT_INDEX_SCHEMA,
-    EXECUTION_EDGES_SCHEMA,
 )
-from artisan.storage.io.curator_admission import read_curator_admission
-from artisan.storage.io.curator_plan import CuratorCommitPlan
 from artisan.storage.io.input_registration import read_registered_inputs
 from artisan.storage.io.input_registration_plan import InputRegistrationPlan
 from artisan.storage.io.retained_artifacts import (
     hydrate_artifact_content,
     validate_retained_membership,
 )
-from artisan.storage.io.retained_metadata import (
-    read_curator_source_metadata,
-    read_terminal_metadata,
-)
 from artisan.storage.io.retained_plan import RetainedCommitPlan
-from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.storage.io.table_payload import capture_table_payload, stage_table_payload
 from artisan.utils.hashing import (
     canonical_json_bytes,
@@ -127,52 +103,6 @@ class InspectedResult(_InspectionModel):
         return self
 
 
-class InspectedCurator(_InspectionModel):
-    """Original curator assertions, without executable configuration or authority.
-
-    Admission and plan digests identify the original complete records. They are
-    not hashes of this deliberately smaller inspection representation.
-    """
-
-    step_run_id: ContentDigest
-    execution_run_id: ContentDigest
-    plan_digest: ContentDigest
-    admission_digest: ContentDigest
-    operation_name: str = Field(min_length=1, strict=True)
-    operation_version: str = Field(min_length=1, strict=True)
-    definition: CuratorDefinitionContract | None
-    software_digest: SoftwareDigest | None
-    inputs: tuple[CuratorInputRole, ...]
-    associations: tuple[CuratorInputAssociation, ...]
-    view: CuratorReadSnapshot
-    projection: CuratorProjection
-    success: bool = Field(strict=True)
-    replay_of_execution_run_id: str | None
-    omitted_fields: tuple[Literal["step_record"]] = ("step_record",)
-
-    @model_validator(mode="after")
-    def _validate_source(self) -> InspectedCurator:
-        if (self.definition is None) != (self.software_digest is None):
-            msg = "Curator inspection requires both definition and software identity"
-            raise ValueError(msg)
-        if self.definition is not None and (
-            self.definition.name != self.operation_name
-            or self.definition.version != self.operation_version
-        ):
-            msg = "Curator inspection definition differs from its operation identity"
-            raise ValueError(msg)
-        if any(
-            item.occurrence.address.invocation_id != self.step_run_id
-            for item in self.projection.occurrences
-        ):
-            msg = "Curator inspection membership belongs to another source"
-            raise ValueError(msg)
-        if not self.success and self.projection.occurrences:
-            msg = "Failed curator inspection cannot publish output content"
-            raise ValueError(msg)
-        return self
-
-
 class InspectedRegistration(_InspectionModel):
     """Original completed acquisition assertions, without source URIs or execution.
 
@@ -195,10 +125,8 @@ class RetainedInspectionManifest(_InspectionModel):
     schema_version: Literal[1] = 1
     purpose: Literal["sanitized_inspection"] = "sanitized_inspection"
     sources: tuple[InspectedResult, ...]
-    curator_sources: tuple[InspectedCurator, ...]
     registration_sources: tuple[InspectedRegistration, ...]
     artifact_index: RetainedTableFile
-    curator_artifact_edges: RetainedTableFile
     runs: InspectedRuns | None = None
     tables: tuple[RetainedTableFile, ...]
     carriers: tuple[ManagedCarrier, ...]
@@ -216,40 +144,27 @@ class RetainedInspectionManifest(_InspectionModel):
     @model_validator(mode="after")
     def _validate_inventory(self) -> RetainedInspectionManifest:
         sources = [source.delivery.delivery_id for source in self.sources]
-        curators = [source.step_run_id for source in self.curator_sources]
         registrations = [source.step_run_id for source in self.registration_sources]
-        executions = sources + [
-            source.execution_run_id for source in self.curator_sources
-        ]
         tables = [table.table_path for table in self.tables]
         files = [table.filename for table in self.tables]
         files.append(self.artifact_index.filename)
-        files.append(self.curator_artifact_edges.filename)
         if self.artifact_index.table_path != TablePath.ARTIFACT_INDEX.value:
             msg = "Inspection index has another logical schema"
-            raise ValueError(msg)
-        if self.curator_artifact_edges.table_path != TablePath.ARTIFACT_EDGES.value:
-            msg = "Inspection curator edges have another logical schema"
             raise ValueError(msg)
         if self.runs is not None:
             files.append(self.runs.lifecycle.filename)
         carriers = [carrier.digest for carrier in self.carriers]
         bindings = [binding.artifact_id for binding in self.external_bindings]
-        if (
-            any(
-                values != sorted(set(values))
-                for values in (
-                    sources,
-                    curators,
-                    registrations,
-                    tables,
-                    carriers,
-                    bindings,
-                )
+        if any(
+            values != sorted(set(values))
+            for values in (
+                sources,
+                registrations,
+                tables,
+                carriers,
+                bindings,
             )
-            or len(files) != len(set(files))
-            or len(executions) != len(set(executions))
-        ):
+        ) or len(files) != len(set(files)):
             msg = "Inspection inventory must be unique and canonically ordered"
             raise ValueError(msg)
         if {binding.carrier_digest for binding in self.external_bindings} != set(
@@ -290,7 +205,6 @@ class PublicationExport:
         expected = {
             _MANIFEST,
             manifest.artifact_index.filename,
-            manifest.curator_artifact_edges.filename,
             *(item.filename for item in manifest.tables),
             *(item.relative_path for item in manifest.carriers),
         }
@@ -313,39 +227,6 @@ class PublicationExport:
         """Read protected metadata without artifact models or external carrier bytes."""
         return self._artifact_index(self.metadata())
 
-    def curator_artifact_edges(self, *, ordinary: bool = True) -> pl.DataFrame:
-        """Read original declared relations without constructing acceptance authority."""
-        manifest = self.metadata()
-        return self._curator_artifact_edges(
-            manifest, self._artifact_index(manifest), ordinary=ordinary
-        )
-
-    def curator_execution_edges(self, *, ordinary: bool = True) -> pl.DataFrame:
-        """Read losslessly derived original memberships, including failed inputs."""
-        manifest = self.metadata()
-        self._curator_artifact_edges(
-            manifest, self._artifact_index(manifest), ordinary=False
-        )
-        return curator_execution_edges(manifest.curator_sources, ordinary=ordinary)
-
-    def _curator_artifact_edges(
-        self,
-        manifest: RetainedInspectionManifest,
-        index: pl.DataFrame,
-        *,
-        ordinary: bool,
-    ) -> pl.DataFrame:
-        with TemporaryDirectory(prefix="artisan-inspection-edges-") as scratch:
-            table = capture_table_payload(
-                manifest.curator_artifact_edges,
-                directory=str(self.directory),
-                scratch=Path(scratch),
-                expected_schema=ARTIFACT_EDGES_SCHEMA,
-                fs=_PublicationFileSystem(self.directory),
-            )
-            frame = pl.read_parquet(table.path)
-        return curator_artifact_edges(frame, manifest, index, ordinary=ordinary)
-
     def _artifact_index(self, manifest: RetainedInspectionManifest) -> pl.DataFrame:
         with TemporaryDirectory(prefix="artisan-inspection-index-") as scratch:
             table = capture_table_payload(
@@ -364,7 +245,6 @@ class PublicationExport:
         """Hydrate already registered schemas through a confined read-only filesystem."""
         manifest = self.metadata()
         index = self._artifact_index(manifest)
-        self._curator_artifact_edges(manifest, index, ordinary=False)
         fs = _PublicationFileSystem(self.directory)
         by_path = {item.table_path: item for item in ArtifactTypeDef.get_all().values()}
         with TemporaryDirectory(prefix="artisan-inspection-") as scratch:
@@ -404,11 +284,6 @@ class PublicationExport:
                 for item in source.projection.occurrences
             }
             expected.update(
-                item.occurrence.artifact_id
-                for source in manifest.curator_sources
-                for item in source.projection.occurrences
-            )
-            expected.update(
                 artifact_id
                 for source in manifest.registration_sources
                 for artifact_id in source.input_artifact_ids
@@ -446,16 +321,6 @@ class PublicationExport:
                 validate_retained_membership(
                     source.projection, staged, inputs, artifact_fs=fs
                 )
-            for curator in manifest.curator_sources:
-                artifacts = {}
-                for member in curator.projection.occurrences:
-                    occurrence = member.occurrence
-                    artifact = content[occurrence.artifact_id]
-                    if artifact.artifact_type != occurrence.artifact_type:
-                        msg = "Curator inspection content has another artifact type"
-                        raise StoreIntegrityError(msg)
-                    artifacts[occurrence.address] = artifact
-                _validate_references(curator.projection, artifacts)
             by_digest = {item.digest: item for item in manifest.carriers}
             for registration in manifest.registration_sources:
                 for artifact_id in set(registration.input_artifact_ids):
@@ -477,23 +342,15 @@ def _validate_artifact_index(
     manifest: RetainedInspectionManifest, index: pl.DataFrame
 ) -> None:
     """Validate captured index membership without opening payloads or a new read."""
-    expected = (
-        {
-            (item.artifact_id, item.artifact_type)
-            for source in manifest.sources
-            for item in source.projection.occurrences
-        }
-        | {
-            (item.occurrence.artifact_id, item.occurrence.artifact_type)
-            for source in manifest.curator_sources
-            for item in source.projection.occurrences
-        }
-        | {
-            (artifact_id, "file_ref")
-            for source in manifest.registration_sources
-            for artifact_id in source.input_artifact_ids
-        }
-    )
+    expected = {
+        (item.artifact_id, item.artifact_type)
+        for source in manifest.sources
+        for item in source.projection.occurrences
+    } | {
+        (artifact_id, "file_ref")
+        for source in manifest.registration_sources
+        for artifact_id in source.input_artifact_ids
+    }
     if (
         index.height != len(expected)
         or index["artifact_id"].n_unique() != len(expected)
@@ -612,9 +469,6 @@ def _write_inspection(
     registration_sources = _write_registrations(
         reader, target, policy, content, bindings, carriers
     )
-    curator_sources, curator_edges = _write_curators(
-        reader, target, policy, content, bindings, carriers, by_uri
-    )
     with TemporaryDirectory(prefix="artisan-inspection-stage-") as scratch:
         artifact_index = stage_table_payload(
             TablePath.ARTIFACT_INDEX.value,
@@ -661,13 +515,11 @@ def _write_inspection(
         "schema_version": 1,
         "purpose": "sanitized_inspection",
         "sources": [item.model_dump(mode="json") for item in sources],
-        "curator_sources": [item.model_dump(mode="json") for item in curator_sources],
         "registration_sources": [
             item.model_dump(mode="json") for item in registration_sources
         ],
         "runs": None,
         "artifact_index": artifact_index.model_dump(mode="json"),
-        "curator_artifact_edges": curator_edges.model_dump(mode="json"),
         "tables": [item.model_dump(mode="json") for item in tables],
         "carriers": [carriers[key].model_dump(mode="json") for key in sorted(carriers)],
         "external_bindings": [
@@ -691,9 +543,7 @@ def _carriers_by_uri(reader: RetainedReader) -> dict[str, ManagedCarrier]:
     return {
         uri_join(reader.committer.files_root, item.relative_path): item
         for plan in plans
-        if isinstance(
-            plan, (RetainedCommitPlan, CuratorCommitPlan, InputRegistrationPlan)
-        )
+        if isinstance(plan, (RetainedCommitPlan, InputRegistrationPlan))
         for item in plan.carriers
     }
 
@@ -747,134 +597,6 @@ def _write_registrations(
         for plan in selected:
             read_registered_inputs(fresh, plan)
     return tuple(sources)
-
-
-def _write_curators(
-    reader: RetainedReader,
-    target: Path,
-    policy: PublicationPolicy,
-    content: dict[str, Artifact],
-    bindings: dict[str, ManagedArtifactBinding],
-    carriers: dict[str, ManagedCarrier],
-    by_uri: Mapping[str, ManagedCarrier],
-) -> tuple[tuple[InspectedCurator, ...], RetainedTableFile]:
-    sources = []
-    curator_reader = CuratorReader(reader.committer)
-    with reader.committer._read_snapshot() as snapshot:
-        plans = [
-            snapshot.completed_control_plan(owner)
-            for owner in snapshot.controls.filter(pl.col("state") == "complete")[
-                "logical_commit_id"
-            ]
-        ]
-        selected = sorted(
-            (plan for plan in plans if isinstance(plan, CuratorCommitPlan)),
-            key=lambda plan: plan.step_run_id,
-        )
-        for plan in selected:
-            terminal = read_terminal_metadata(snapshot, plan)
-            if plan.table(TablePath.EXECUTIONS.value) is None:
-                if terminal.status not in {StepStatus.FAILED, StepStatus.CANCELLED}:
-                    msg = "Curator completion lacks its required execution"
-                    raise StoreIntegrityError(msg)
-                _validate_execution_membership(snapshot, plan, ())
-                continue
-            accepted = curator_reader._read_result(
-                plan.step_run_id, plan.plan_digest, snapshot
-            )
-            _, execution = read_curator_source_metadata(snapshot, plan, terminal)
-            admission = read_curator_admission(
-                plan.admission,
-                delta_root=reader.committer.delta_root,
-                fs=reader.committer.fs,
-            )
-            source = InspectedCurator(
-                step_run_id=plan.step_run_id,
-                execution_run_id=execution["execution_run_id"],
-                plan_digest=plan.plan_digest,
-                admission_digest=plan.admission.admission_digest,
-                operation_name=admission.operation_name,
-                operation_version=admission.operation_version,
-                definition=admission.definition,
-                software_digest=admission.software_digest,
-                inputs=admission.inputs,
-                associations=admission.associations,
-                view=admission.view,
-                projection=accepted.projection,
-                success=execution["success"],
-                replay_of_execution_run_id=admission.record.replay_of_execution_run_id,
-            )
-            policy.protected(
-                source.model_dump(mode="json"), "curator source assertions"
-            )
-            sources.append(source)
-            _validate_execution_membership(snapshot, plan, (source,))
-            _copy_content(
-                accepted.artifacts.values(),
-                by_uri,
-                reader,
-                target,
-                policy,
-                content,
-                bindings,
-                carriers,
-            )
-        with TemporaryDirectory(prefix="artisan-inspection-curator-edges-") as scratch:
-            edges = stage_table_payload(
-                TablePath.ARTIFACT_EDGES.value,
-                "curator-artifact-edges.parquet",
-                _curator_edge_rows(snapshot, selected, policy),
-                ARTIFACT_EDGES_SCHEMA,
-                str(target),
-                Path(scratch),
-                LocalFileSystem(),
-            )
-    for plan in selected:
-        if plan.table(TablePath.EXECUTIONS.value) is None:
-            with reader.committer._read_snapshot() as fresh:
-                read_terminal_metadata(fresh, plan)
-        else:
-            curator_reader.read_result(plan.step_run_id, plan.plan_digest)
-    return tuple(sources), edges
-
-
-def _curator_edge_rows(
-    snapshot: RetainedReadSnapshot,
-    plans: Sequence[CuratorCommitPlan],
-    policy: PublicationPolicy,
-) -> Iterator[dict[str, Any]]:
-    for plan in plans:
-        for row in _curator_effect_rows(snapshot, plan, TablePath.ARTIFACT_EDGES):
-            policy.protected(row, "original curator provenance")
-            yield row
-
-
-def _curator_effect_rows(
-    read: RetainedReadSnapshot,
-    plan: CuratorCommitPlan,
-    path: TablePath,
-) -> Iterator[dict[str, Any]]:
-    physical = read.verify_effect(plan, path.value)
-    effect = plan.table(path.value)
-    if effect is None:
-        return
-    selected = scan_plan_keys(plan, effect, physical, read.controls)
-    for frame in physical.iter_frames(rows_by_file=selected.matched):
-        yield from frame.drop("logical_commit_id").iter_rows(named=True)
-
-
-def _validate_execution_membership(
-    read: RetainedReadSnapshot,
-    plan: CuratorCommitPlan,
-    sources: Sequence[InspectedCurator],
-) -> None:
-    actual = pl.DataFrame(
-        _curator_effect_rows(read, plan, TablePath.EXECUTION_EDGES),
-        schema=EXECUTION_EDGES_SCHEMA,
-    ).sort(list(EXECUTION_EDGES_SCHEMA))
-    if not actual.equals(curator_execution_edges(sources, ordinary=False)):
-        msg = "Inspection curator membership differs from original execution edges"
-        raise StoreIntegrityError(msg)
 
 
 def _copy_content(

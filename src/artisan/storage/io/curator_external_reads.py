@@ -7,21 +7,26 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 import polars as pl
 from fsspec import AbstractFileSystem
 from fsspec.implementations.local import LocalFileSystem
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.errors import ArtifactIntegrityError, StoreIntegrityError
-from artisan.schemas.artifact.external import copy_verified_file, verify_complete_file
+from artisan.schemas.artifact.external import (
+    copy_verified_file,
+    validate_persistable_uri,
+    verify_complete_file,
+)
 from artisan.schemas.artifact.file_ref import FileRefArtifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
-from artisan.schemas.execution.curator_cache import CuratorCarrierRead
+from artisan.schemas.execution.admission import ManagedCarrier
+from artisan.schemas.execution.assignment import ContentDigest
 from artisan.storage.core.committed_scan import verify_snapshot_effect
 from artisan.storage.core.table_schemas import get_physical_schema_for_path
-from artisan.storage.io.curator_plan import CuratorCommitPlan
 from artisan.storage.io.delta_files import DeltaSnapshot
 from artisan.storage.io.input_registration_plan import InputRegistrationPlan
 from artisan.storage.io.retained_plan import RetainedCommitPlan
@@ -31,18 +36,33 @@ if TYPE_CHECKING:
     from artisan.storage.core.curator_view import CuratorView
 
 
+class CarrierRead(BaseModel):
+    """One supported read of a complete managed carrier at its original URI."""
+
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, revalidate_instances="always"
+    )
+
+    artifact_id: ContentDigest
+    uri: str = Field(min_length=1, strict=True)
+    carrier: ManagedCarrier
+
+    @model_validator(mode="after")
+    def _validate_uri(self) -> Self:
+        validate_persistable_uri(self.uri)
+        return self
+
+
 @dataclass(frozen=True)
 class CapturedCuratorFile:
     """Original descriptor plus a private, lifetime-owned copy of its carrier."""
 
     artifact: FileRefArtifact
     path: Path
-    witness: CuratorCarrierRead
+    witness: CarrierRead
 
 
-def curator_carrier_read(
-    view: CuratorView, artifact_id: str, uri: str
-) -> CuratorCarrierRead:
+def curator_carrier_read(view: CuratorView, artifact_id: str, uri: str) -> CarrierRead:
     """Bind a selected location to its exact completed physical owner's inventory."""
     path = TablePath.ARTIFACT_LOCATIONS.value
     rows = (
@@ -57,9 +77,7 @@ def curator_carrier_read(
         pl.col("logical_commit_id") == rows["logical_commit_id"][0]
     )
     plan = view.committer._control_plan(control.row(0, named=True))
-    if not isinstance(
-        plan, (RetainedCommitPlan, CuratorCommitPlan, InputRegistrationPlan)
-    ):
+    if not isinstance(plan, (RetainedCommitPlan, InputRegistrationPlan)):
         msg = "Curator carrier read lacks a complete managed inventory"
         raise StoreIntegrityError(msg)
     version = next(
@@ -85,10 +103,10 @@ def curator_carrier_read(
     if carrier is None or table is None or (artifact_id, uri) not in table.row_keys:
         msg = "Curator read differs from its completed carrier/location membership"
         raise StoreIntegrityError(msg)
-    return CuratorCarrierRead(artifact_id=artifact_id, uri=uri, carrier=carrier)
+    return CarrierRead(artifact_id=artifact_id, uri=uri, carrier=carrier)
 
 
-def verify_curator_carrier_read(view: CuratorView, read: CuratorCarrierRead) -> None:
+def verify_curator_carrier_read(view: CuratorView, read: CarrierRead) -> None:
     """Recheck exact location authority and complete bytes at acceptance or reuse."""
     if curator_carrier_read(view, read.artifact_id, read.uri) != read:
         msg = "Curator carrier witness changed its completed inventory"
@@ -153,7 +171,7 @@ def capture_curator_file(
 
 
 @contextmanager
-def capture_carrier(read: CuratorCarrierRead, fs: AbstractFileSystem) -> Iterator[Path]:
+def capture_carrier(read: CarrierRead, fs: AbstractFileSystem) -> Iterator[Path]:
     """Copy one file of an input, and check it against its record before and after.
 
     Raises:
@@ -174,7 +192,7 @@ def capture_carrier(read: CuratorCarrierRead, fs: AbstractFileSystem) -> Iterato
         _verify_bytes(read, read.uri, fs)
 
 
-def _verify_bytes(read: CuratorCarrierRead, uri: str, fs: AbstractFileSystem) -> None:
+def _verify_bytes(read: CarrierRead, uri: str, fs: AbstractFileSystem) -> None:
     verify_complete_file(
         artifact_id=read.artifact_id,
         artifact_type="curator carrier",

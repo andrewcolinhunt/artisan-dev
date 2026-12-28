@@ -7,7 +7,6 @@ from datetime import datetime
 from typing import Any, Literal
 
 import polars as pl
-from pydantic import ValidationError
 
 from artisan.errors import ArtisanErrorEnvelope, StoreIntegrityError
 from artisan.execution.recording.delivery_diagnostics import read_delivery_diagnostics
@@ -22,13 +21,10 @@ from artisan.orchestration.engine.retained_execution_query import (
     _execution_membership,
 )
 from artisan.orchestration.engine.retained_run_status import started_at_by_attempt
-from artisan.schemas.enums import TablePath
-from artisan.schemas.execution.command_record import CommandRecording
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.core.execution_source import (
-    CuratorExecutionSource,
     ExecutionSource,
     FailedScientificExecutionSource,
     ScientificExecutionSource,
@@ -38,10 +34,8 @@ from artisan.storage.core.step_history import (
     read_step_history,
     select_current_steps,
 )
-from artisan.storage.io.curator_control import CandidatePlan
-from artisan.storage.io.curator_plan import CuratorCommitPlan
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_read import RetainedReadSnapshot
+from artisan.storage.io.retained_read import CandidatePlan, RetainedReadSnapshot
 from artisan.storage.io.step_result_plan import (
     CurrentStepUnits,
     StepResultPlan,
@@ -113,7 +107,7 @@ def retained_delivery_diagnostics(
 ) -> DeliveryDiagnostics | None:
     """Read validated ``DeliveryDiagnostics`` for one completed execution.
 
-    Returns None when optional diagnostics are absent or for curator executions.
+    Returns None when optional diagnostics are absent.
     Raises ``FileNotFoundError`` for an unknown execution and
     ``StoreIntegrityError`` on seal or diagnostic-contract mismatch.
     """
@@ -121,8 +115,6 @@ def retained_delivery_diagnostics(
     if source is None:
         msg = f"Completed execution {execution_run_id!r} not found"
         raise FileNotFoundError(msg)
-    if isinstance(source, CuratorExecutionSource):
-        return None
     return _scientific_diagnostics(committer, source)
 
 
@@ -177,10 +169,6 @@ def _failures_without_execution(
     if isinstance(plan, StepResultPlan):
         operation = plan.admission.recipe.definition.name
         units_by_error, step_error = _unit_and_step_errors(plan)
-    elif isinstance(plan, CuratorCommitPlan):
-        operation = plan.effects.operation_name
-        if plan.table(TablePath.EXECUTIONS.value) is not None:
-            step_error = None
 
     failures: list[tuple[Literal["unit", "step"], str | None, str]] = [
         ("unit", _unit_ranges(indexes), error)
@@ -267,7 +255,6 @@ def _execution_failures(
     rows: list[FailureRow] = []
     origins: dict[str | None, int] = {}
     for member in members:
-        previous_count = len(rows)
         source = member.source
         if isinstance(source, FailedScientificExecutionSource):
             diagnostic = _scientific_diagnostics(committer, source)
@@ -305,18 +292,7 @@ def _execution_failures(
                     log=log,
                 )
             )
-        elif (
-            isinstance(source, CuratorExecutionSource)
-            and not source.execution_record["success"]
-        ):
-            rows.append(_curator_failure(committer, member, source.execution_record))
-        if len(rows) != previous_count:
-            origin = (
-                source.admission.record.step_number
-                if isinstance(source, CuratorExecutionSource)
-                else source.admission.step_number
-            )
-            origins[rows[-1].execution_run_id] = origin
+            origins[rows[-1].execution_run_id] = source.admission.step_number
     if original_origins:
         rows = list(
             {
@@ -337,42 +313,31 @@ def retained_commands(
     if source is None:
         msg = f"Completed execution {execution_run_id!r} not found"
         raise FileNotFoundError(msg)
-    diagnostic = (
-        None
-        if isinstance(source, CuratorExecutionSource)
-        else _scientific_diagnostics(committer, source)
+    return _execution_commands(
+        execution_run_id, _scientific_diagnostics(committer, source)
     )
-    return _execution_commands(execution_run_id, source, diagnostic)
 
 
 def _execution_commands(
-    execution_run_id: str,
-    source: ExecutionSource,
-    diagnostic: DeliveryDiagnostics | None,
+    execution_run_id: str, diagnostic: DeliveryDiagnostics | None
 ) -> ExecutionCommands:
     """Project already selected evidence without reopening source authority."""
-    recording = None
     invocations: tuple[InvocationCommands, ...] = ()
-    if isinstance(source, CuratorExecutionSource):
-        recording = _curator_commands(source.execution_record["command_recording"])
-        omitted: int | None = 0
-    else:
-        omitted = diagnostic.omitted_invocations if diagnostic is not None else None
-        if diagnostic is not None:
-            invocations = tuple(
-                InvocationCommands(
-                    invocation_id=item.invocation_id,
-                    call_path=item.call_path,
-                    operation_name=item.operation_name,
-                    operation_version=item.operation_version,
-                    recording=item.command_recording,
-                )
-                for item in diagnostic.invocations
+    omitted = diagnostic.omitted_invocations if diagnostic is not None else None
+    if diagnostic is not None:
+        invocations = tuple(
+            InvocationCommands(
+                invocation_id=item.invocation_id,
+                call_path=item.call_path,
+                operation_name=item.operation_name,
+                operation_version=item.operation_version,
+                recording=item.command_recording,
             )
+            for item in diagnostic.invocations
+        )
     return ExecutionCommands(
         execution_run_id=execution_run_id,
-        status=_command_coverage(recording, invocations, omitted),
-        recording=recording,
+        status=_command_coverage(invocations, omitted),
         invocations=invocations,
         omitted_invocations=omitted,
     )
@@ -380,7 +345,7 @@ def _execution_commands(
 
 def _scientific_diagnostics(
     committer: RetainedCommitter,
-    source: ScientificExecutionSource | FailedScientificExecutionSource,
+    source: ExecutionSource,
 ) -> DeliveryDiagnostics | None:
     if isinstance(source, ScientificExecutionSource):
         delivery = source.plan.receipt.delivery
@@ -405,59 +370,3 @@ def _scientific_diagnostics(
         msg = "Diagnostic outcome contradicts its selected closed scientific failure"
         raise StoreIntegrityError(msg)
     return diagnostic
-
-
-def _curator_commands(encoded: object) -> CommandRecording:
-    if not isinstance(encoded, str):
-        msg = "Curator command evidence is not encoded JSON"
-        raise StoreIntegrityError(msg)
-    try:
-        return CommandRecording.model_validate_json(encoded)
-    except ValidationError as error:
-        msg = "Curator command evidence is malformed"
-        raise StoreIntegrityError(msg) from error
-
-
-def _curator_failure(
-    committer: RetainedCommitter,
-    member: ExecutionMembership,
-    row: Mapping[str, object],
-) -> FailureRow:
-    try:
-        encoded = row["error_envelope"]
-        if encoded is not None and not isinstance(encoded, str):
-            msg = "Curator failure envelope is not encoded JSON"
-            raise StoreIntegrityError(msg)
-        envelope = (
-            ArtisanErrorEnvelope.model_validate_json(encoded)
-            if encoded is not None
-            else None
-        )
-        result = FailureRow.model_validate(
-            {
-                "step": member.state.step_number,
-                "operation": row["operation_name"],
-                "scope": "execution",
-                "execution_run_id": row["execution_run_id"],
-                "timestamp_start": row["timestamp_start"],
-                "code": envelope.code if envelope else None,
-                "recovery_hint": envelope.recovery_hint if envelope else None,
-                "field": envelope.field if envelope else None,
-                "suggestions": envelope.suggestions if envelope else None,
-                "units": None,
-                "error": row["error"],
-                "log": None,
-            }
-        )
-    except ValidationError as error:
-        msg = "Curator failure diagnostics are malformed"
-        raise StoreIntegrityError(msg) from error
-    assert result.execution_run_id is not None
-    if result.timestamp_start is not None:
-        relative = failure_log_relative_path(
-            result.execution_run_id, result.timestamp_start
-        )
-        path = uri_join(uri_parent(committer.delta_root), "logs", "failures", relative)
-        if committer.fs.exists(path):
-            result.log = relative
-    return result
