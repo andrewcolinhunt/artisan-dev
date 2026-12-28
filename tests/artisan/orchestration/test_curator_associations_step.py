@@ -6,11 +6,12 @@ import json
 from collections.abc import Iterator, Mapping
 from enum import StrEnum
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import polars as pl
 import pytest
 from fixtures.pipeline_store import pipeline_store
+from fixtures.reference_ops import AssociationConsumer
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.operations.base.operation_definition import OperationDefinition
@@ -154,9 +155,11 @@ def _open(root: Path) -> PipelineManager:
     return pipeline
 
 
-def _data(pipeline: PipelineManager, rows: int) -> OutputReference:
+def _data(pipeline: PipelineManager, rows: int, **options: Any) -> OutputReference:
     return pipeline.run(
-        DataGenerator, params={"count": 1, "rows_per_file": rows, "seed": rows}
+        DataGenerator,
+        params={"count": 1, "rows_per_file": rows, "seed": rows},
+        **options,
     ).output("datasets")
 
 
@@ -240,3 +243,64 @@ def test_repeated_inputs_share_their_associations(pipeline: PipelineManager) -> 
     first, second = _ids(pipeline, ranked)
     assert first == second
     assert ranked.metadata["counts"] == [1, 1]
+
+
+def _found(pipeline: PipelineManager, data: object) -> list[int]:
+    """Count the metrics that a curator and a creator are given with one dataset."""
+    ranked = pipeline.run(_Rank, inputs={"data": data})
+    assert ranked.status is StepStatus.SUCCEEDED, ranked.error
+    step = pipeline.run(AssociationConsumer, inputs={"dataset": data}, skip_cache=True)
+    assert step.status is StepStatus.SUCCEEDED, step.error
+    (role,) = read_current_step_outputs(pipeline_store(pipeline), step.step_run_id)
+    (found,) = role.occurrences
+    assert isinstance(found.artifact, MetricArtifact)
+    return [*ranked.metadata["counts"], len(found.artifact.values["ids"])]
+
+
+def test_metrics_that_only_an_earlier_run_made_are_not_found(tmp_path: Path) -> None:
+    found = []
+    for measure in (True, False):
+        with _open(tmp_path) as pipeline:
+            data = _data(pipeline, 2)
+            if measure:
+                _measure(pipeline, data)
+            found.append(_found(pipeline, data))
+    assert found == [[1, 1], [0, 0]]
+
+
+def test_metrics_of_equal_data_from_another_step_are_not_found(
+    pipeline: PipelineManager,
+) -> None:
+    measured, other = (_data(pipeline, 2, skip_cache=True) for _ in range(2))
+    _measure(pipeline, measured)
+    assert _found(pipeline, other) == [0, 0]
+    assert _found(pipeline, measured) == [1, 1]
+
+
+def test_an_id_has_the_metrics_of_every_input_that_it_names(
+    pipeline: PipelineManager,
+) -> None:
+    measured, other = (_data(pipeline, 2, skip_cache=True) for _ in range(2))
+    _measure(pipeline, measured)
+    ranked = pipeline.run(_Rank, inputs={"data": [measured, other]})
+    assert ranked.metadata["counts"] == [1, 1]
+
+
+def test_an_input_without_a_known_producer_has_every_metric_of_its_content(
+    pipeline: PipelineManager,
+) -> None:
+    measured, other = (_data(pipeline, 2, skip_cache=True) for _ in range(2))
+    metrics = _measure(pipeline, _data(pipeline, 3)).output("metrics")
+    _measure(pipeline, measured)
+    pipeline.run(
+        DeclareLineage,
+        inputs={"parents": other, "children": metrics},
+        params={"pairing": GroupByStrategy.ZIP},
+    )
+    (role,) = read_current_step_outputs(
+        pipeline_store(pipeline), measured.source.step_run_id
+    )
+    artifact_id = role.occurrences[0].artifact.artifact_id
+    ranked = pipeline.run(_Rank, inputs={"data": [artifact_id]})
+    assert ranked.metadata["counts"] == [2]
+    assert _found(pipeline, ranked.output("data")) == [2, 2]

@@ -191,7 +191,8 @@ def test_composite_step_publishes_exact_outputs(
     selected = outputs["structure"][0]
     assert coordinate(selected.artifact) == expected
     metric = outputs["metrics"][0]
-    assert execution.reader.associated(selected.reference, "metric") == (metric,)
+    (found,) = execution.reader.associated(selected.reference, "metric")
+    assert found.reference == metric.reference
     receipt = execution.handles[0].result()
     accepted = execution.reader.read(receipt)
     assert execution.tracker.committer.fs.exists(receipt.seal_uri) == preserve

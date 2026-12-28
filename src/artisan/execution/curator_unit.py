@@ -111,14 +111,15 @@ def execute_curator_unit(
 def _load_associated(
     boundary: BoundaryProjection, store: ArtifactStore
 ) -> dict[tuple[str, str], tuple[Artifact, ...]]:
-    """Load the artifacts that were captured for each input, by input ID and type."""
+    """Load the artifacts that were captured for each input, by input ID and type.
+
+    An ID that several outputs supplied has the artifacts of all of them.
+    """
     ids = {item.address: item.artifact_id for item in boundary.occurrences}
-    members = {
-        (ids[item.primary], item.artifact_type): [
-            ids[member] for member in item.members
-        ]
-        for item in boundary.frozen_context.associations
-    }
+    members: dict[tuple[str, str], dict[str, None]] = {}
+    for item in boundary.frozen_context.associations:
+        found = members.setdefault((ids[item.primary], item.artifact_type), {})
+        found.update(dict.fromkeys(ids[member] for member in item.members))
     wanted: dict[str, set[str]] = {}
     for (_, kind), found in members.items():
         wanted.setdefault(kind, set()).update(found)

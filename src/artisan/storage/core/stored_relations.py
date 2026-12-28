@@ -19,7 +19,7 @@ class StoredRelations:
     """Find by artifact ID what ordinary accepted results recorded about artifacts.
 
     This serves an artifact that was selected by its ID alone. The ID does not say
-    which of its producers is meant, so all of them count, as they do for a curator.
+    which of its producers is meant, so all of them count.
     """
 
     def __init__(self, committer: RetainedCommitter) -> None:
@@ -39,14 +39,6 @@ class StoredRelations:
                 types = read.stored_types({artifact_id})
                 self._artifacts.update(read_stored_content(types, read))
         return self._artifacts[artifact_id]
-
-    def associated(self, artifact_id: str, artifact_type: str) -> tuple[str, ...]:
-        """Return the artifacts of one type that were derived directly from this one."""
-        members = self._direct.filter(
-            (pl.col("source_artifact_id") == artifact_id)
-            & (pl.col("target_artifact_type") == artifact_type)
-        )["target_artifact_id"]
-        return tuple(sorted(set(members)))
 
     def references(
         self, artifact_id: str, supplied: Iterable[Artifact]

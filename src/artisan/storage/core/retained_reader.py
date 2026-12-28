@@ -36,6 +36,7 @@ from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 
 if TYPE_CHECKING:
+    from artisan.storage.core.fixed_store_view import FixedStoreView
     from artisan.storage.io.delta_files import DeltaSnapshot
     from artisan.storage.io.retained_read import RetainedReadSnapshot
 
@@ -171,8 +172,22 @@ class AcceptedResult:
 
 @dataclass(frozen=True)
 class AssociationQuery:
-    primary: AcceptedOccurrence
+    """Ask what was derived directly from an output, or from an artifact ID.
+
+    An ID does not say which producer is meant, so everything that was derived from
+    its content counts.
+    """
+
+    primary: AcceptedOccurrence | str
     artifact_type: str
+
+
+@dataclass(frozen=True)
+class AssociatedArtifact:
+    """One associated artifact, without an output if it was found by ID."""
+
+    artifact_id: str
+    reference: AcceptedOccurrence | None = None
 
 
 class RetainedReader:
@@ -394,13 +409,17 @@ class RetainedReader:
 
     def associated(
         self, primary: AcceptedOccurrence, artifact_type: str
-    ) -> tuple[AcceptedArtifact, ...]:
+    ) -> tuple[AssociatedArtifact, ...]:
         return self.associated_many((AssociationQuery(primary, artifact_type),))[0]
 
     def associated_many(
         self, queries: Sequence[AssociationQuery]
-    ) -> tuple[tuple[AcceptedArtifact, ...], ...]:
-        """Combine exact direct edges with verified input aliases."""
+    ) -> tuple[tuple[AssociatedArtifact, ...], ...]:
+        """Find the direct relations of each artifact without reading any content.
+
+        An input that a step passed on counts as the output that supplied it. If it
+        was given to a curator by ID alone, it is looked up by its ID.
+        """
         if not queries:
             return ()
         with self.committer._read_snapshot() as read:
@@ -408,7 +427,7 @@ class RetainedReader:
 
     def _associated_many(
         self, queries: Sequence[AssociationQuery], read: RetainedReadSnapshot
-    ) -> tuple[tuple[AcceptedArtifact, ...], ...]:
+    ) -> tuple[tuple[AssociatedArtifact, ...], ...]:
         from artisan.storage.core.fixed_store_view import (
             FixedStoreView,
             capture_store_snapshot,
@@ -426,23 +445,19 @@ class RetainedReader:
             if plan.receipt.delivery.attempt.replay_of_execution_run_id is not None
         )
         index = _Associations(projections, diagnostics, read)
-        index.connect(queries)
-        selected = [index.lookup(query) for query in queries]
-        results: dict[str, AcceptedResult] = {}
-        output = []
-        for references in selected:
-            artifacts = []
-            for reference in references:
-                if reference.delivery_id not in results:
-                    results[reference.delivery_id] = self._read(
-                        projections[reference.delivery_id][0], read
-                    )
-                result = results[reference.delivery_id]
-                artifacts.append(
-                    AcceptedArtifact(reference, result.artifacts[reference.address])
-                )
-            output.append(tuple(artifacts))
-        return tuple(output)
+        primaries = {query: index.primary(query) for query in queries}
+        index.connect(
+            {item for item in primaries.values() if not isinstance(item, str)}
+        )
+        by_id = _related_by_id(
+            view, {item for item in primaries.values() if isinstance(item, str)}
+        )
+        return tuple(
+            by_id.get((primary, query.artifact_type), ())
+            if isinstance(primary := primaries[query], str)
+            else index.lookup(primary, query.artifact_type)
+            for query in queries
+        )
 
     def _content(
         self, plan: RetainedCommitPlan, proof: RetainedReadSnapshot
@@ -506,11 +521,42 @@ class _Associations:
         self.diagnostic_deliveries = diagnostic_deliveries
         self.canonical: dict[AcceptedOccurrence, AcceptedOccurrence | None] = {}
         self.edges: dict[AcceptedOccurrence, list[AcceptedOccurrence]] = {}
+        self._occurrences: dict[str, dict[OccurrenceAddress, ProjectedOccurrence]] = {}
+        self._inputs: dict[str, frozenset[OccurrenceAddress]] = {}
+        self._by_reference: dict[str, bool] = {}
 
-    def connect(self, queries: Sequence[AssociationQuery]) -> None:
-        """Find what every unit derived from the content that the queries name."""
-        primaries = {self.resolve(query.primary) for query in queries} - {None}
-        wanted = {self.occurrence(item).artifact_id for item in primaries if item}
+    def primary(self, query: AssociationQuery) -> AcceptedOccurrence | str:
+        """Return the output that a query is about, or its ID if that is all we know."""
+        if isinstance(query.primary, str):
+            return query.primary
+        source = self.resolve(query.primary)
+        if source is None:
+            msg = (
+                "Diagnostic producers are excluded from ordinary association discovery"
+            )
+            raise StoreIntegrityError(msg)
+        return self.occurrence(source).artifact_id if self._by_id(source) else source
+
+    def _by_id(self, source: AcceptedOccurrence) -> bool:
+        """Return whether a canonical source is an input that a curator got by ID."""
+        delivery = source.delivery_id
+        if delivery not in self._inputs:
+            _, projection = self.projections[delivery]
+            self._inputs[delivery] = projection.boundary_addresses()
+        if source.address not in self._inputs[delivery]:
+            return False
+        if delivery not in self._by_reference:
+            committer = self._read.committer
+            self._by_reference[delivery] = read_admission_record(
+                self._read.accepted_unit(source).admission,
+                delta_root=committer.delta_root,
+                fs=committer.fs,
+            ).inputs_by_reference
+        return self._by_reference[delivery]
+
+    def connect(self, primaries: Collection[AcceptedOccurrence]) -> None:
+        """Find what every unit derived from the content of these outputs."""
+        wanted = {self.occurrence(item).artifact_id for item in primaries}
         for unit in self._read.ordinary_units():
             _, projection = self.projections[unit.receipt.delivery.delivery_id]
             if not projection.associations:
@@ -541,14 +587,11 @@ class _Associations:
         ):
             msg = "Association refers to an unavailable or diagnostic accepted producer"
             raise StoreIntegrityError(msg)
-        occurrence = next(
-            (
-                item
-                for item in projection.occurrences
-                if item.address == reference.address
-            ),
-            None,
-        )
+        if reference.delivery_id not in self._occurrences:
+            self._occurrences[reference.delivery_id] = {
+                item.address: item for item in projection.occurrences
+            }
+        occurrence = self._occurrences[reference.delivery_id].get(reference.address)
         if occurrence is None:
             msg = "Association refers to an absent accepted occurrence"
             raise StoreIntegrityError(msg)
@@ -587,18 +630,41 @@ class _Associations:
         self.canonical.update(dict.fromkeys(chain, target))
         return target
 
-    def lookup(self, query: AssociationQuery) -> tuple[AcceptedOccurrence, ...]:
-        source = self.resolve(query.primary)
-        if source is None:
-            msg = (
-                "Diagnostic producers are excluded from ordinary association discovery"
-            )
-            raise StoreIntegrityError(msg)
-        return tuple(
-            reference
+    def lookup(
+        self, source: AcceptedOccurrence, artifact_type: str
+    ) -> tuple[AssociatedArtifact, ...]:
+        members = [
+            (reference, self.occurrence(reference))
             for reference in dict.fromkeys(self.edges.get(source, ()))
-            if self.occurrence(reference).artifact_type == query.artifact_type
+        ]
+        return tuple(
+            AssociatedArtifact(item.artifact_id, reference)
+            for reference, item in members
+            if item.artifact_type == artifact_type
         )
+
+
+def _related_by_id(
+    view: FixedStoreView, artifact_ids: Collection[str]
+) -> dict[tuple[str, str], tuple[AssociatedArtifact, ...]]:
+    """List what any step derived directly from each ID, by ID and type."""
+    if not artifact_ids:
+        return {}
+    edges = (
+        view.artifact_edges(direct=True)
+        .filter(pl.col("source_artifact_id").is_in(sorted(artifact_ids)))
+        .select("source_artifact_id", "target_artifact_type", "target_artifact_id")
+        .unique()
+        .sort("target_artifact_id")
+        .collect()
+    )
+    found: dict[tuple[str, str], tuple[AssociatedArtifact, ...]] = {}
+    for source, kind, target in edges.iter_rows():
+        found[source, kind] = (
+            *found.get((source, kind), ()),
+            AssociatedArtifact(target),
+        )
+    return found
 
 
 def _own_unit(receipt: SealedDelivery) -> ResultSelection:

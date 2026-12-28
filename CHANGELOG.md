@@ -87,9 +87,9 @@ User-facing changes are recorded here using
   [bypass caching and resume](docs/how-to-guides/configuring-execution.md#bypass-caching-and-resume).
 - **Lineage and associated artifacts follow the current run through reused steps.**
   `LINEAGE` pairing, the `ZIP` check, and `with_associated` give the same answers as
-  with `skip_cache=True`. `with_associated` no longer finds an artifact that only an
-  earlier run derived from the same reused input. The current run must run the step
-  that derives it, which reuses its result.
+  with `skip_cache=True`. In creators and curators, `with_associated` no longer finds
+  an artifact that only an earlier run derived from the same reused input. The current
+  run must run the step that derives it, which reuses its result.
 - **Every curator runs as one unit, recorded like a creator's.** `cancel_unit`,
   `metadata["cache_reuse"]`, failure reports, timings, command records, and replay work
   the same for both. A curator that reads only its inputs, such as `Merge`, is reused

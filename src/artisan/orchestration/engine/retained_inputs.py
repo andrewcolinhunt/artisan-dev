@@ -125,7 +125,7 @@ def prepare_step_inputs(
 def prepare_stored_inputs(
     inputs: Mapping[str, Sequence[StoredInput]],
     recipe: ExecutionRecipe,
-    associated: Mapping[tuple[str, str], tuple[str, ...]],
+    associated: Mapping[AssociationQuery, tuple[str, ...]],
     *,
     step_run_id: str,
 ) -> UnitInputs:
@@ -160,7 +160,9 @@ def prepare_stored_inputs(
         )
     }
     types = {
-        member: kind for (_, kind), found in associated.items() for member in found
+        member: query.artifact_type
+        for query, found in associated.items()
+        for member in found
     }
     entries.extend(
         (address, StoredInput(artifact_id, types[artifact_id]))
@@ -194,7 +196,7 @@ def prepare_stored_inputs(
                         artifact_type=kind,
                         members=tuple(
                             context[member]
-                            for member in associated[(value.artifact_id, kind)]
+                            for member in associated[value.association(kind)]
                         ),
                     )
                     for role, values in inputs.items()
@@ -507,20 +509,14 @@ class _InputSources:
                         msg = "Associated input queries require accepted producer scope"
                         raise ValueError(msg)
                     queries[AssociationQuery(item.producer, kind)] = None
-        associated: dict[AssociationQuery, tuple[SelectionKey, ...]] = {}
-        for query in queries:
-            source = self.canonical(query.primary)
-            if self._selected_by_id(source):
-                artifact_id = self.artifact(source).artifact_id
-                assert artifact_id is not None
-                associated[query] = self._stored(
-                    self.relations.associated(artifact_id, query.artifact_type)
-                )
-        recorded = [query for query in queries if query not in associated]
-        found = self.reader.associated_many(recorded)
-        for query, members in zip(recorded, found, strict=True):
-            associated[query] = tuple(item.reference for item in members)
-        return associated
+        found = self.reader.associated_many(tuple(queries))
+        return {
+            query: tuple(
+                item.reference or self._stored([item.artifact_id])[0]
+                for item in members
+            )
+            for query, members in zip(queries, found, strict=True)
+        }
 
     @property
     def relations(self) -> StoredRelations:

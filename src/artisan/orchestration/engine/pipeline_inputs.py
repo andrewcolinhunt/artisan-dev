@@ -29,7 +29,12 @@ from artisan.schemas.specs.input_spec import InputSpec
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
 from artisan.storage.core.registered_content import RegisteredContent
-from artisan.storage.core.retained_reader import AcceptedArtifact, StoredArtifact
+from artisan.storage.core.retained_reader import (
+    AcceptedArtifact,
+    AssociationQuery,
+    RetainedReader,
+    StoredArtifact,
+)
 from artisan.storage.core.step_history import current_step_state, read_step_attempt
 from artisan.storage.io.carrier_reads import (
     managed_carrier_read,
@@ -59,6 +64,10 @@ class StoredInput:
     artifact_id: str
     artifact_type: str
     producer: AcceptedOccurrence | None = None
+
+    def association(self, artifact_type: str) -> AssociationQuery:
+        """Ask for artifacts of one type that were derived directly from this input."""
+        return AssociationQuery(self.producer or self.artifact_id, artifact_type)
 
 
 @dataclass(frozen=True)
@@ -272,28 +281,21 @@ def capture_stored_associations(
     inputs: Mapping[str, Sequence[StoredInput]],
     recipe: ExecutionRecipe,
     committer: RetainedCommitter,
-) -> dict[tuple[str, str], tuple[str, ...]]:
-    """Name what the store now associates with each input, by input ID and type."""
-    requests: dict[str, tuple[str, ...]] = {}
-    for spec in recipe.inputs:
-        if spec.with_associated:
-            for value in inputs.get(spec.role, ()):
-                kinds = requests.get(value.artifact_id, ())
-                requests[value.artifact_id] = (*kinds, *spec.with_associated)
-    if not requests:
-        return {}
-    with committer._read_snapshot() as read:
-        view = FixedStoreView(
-            committer, capture_store_snapshot(committer, _read=read), _read=read
+) -> dict[AssociationQuery, tuple[str, ...]]:
+    """Name each artifact that is associated with an input, once and sorted by ID."""
+    queries = tuple(
+        dict.fromkeys(
+            value.association(kind)
+            for spec in recipe.inputs
+            for kind in spec.with_associated
+            for value in inputs.get(spec.role, ())
         )
-        store = ArtifactStore(
-            committer.delta_root,
-            fs=committer.fs,
-            storage_options=committer.storage_options,
-            files_root=committer.files_root,
-            _view=view,
-        )
-        return store.capture_associated(requests)
+    )
+    found = RetainedReader(committer).associated_many(queries)
+    return {
+        query: tuple(sorted({item.artifact_id for item in members}))
+        for query, members in zip(queries, found, strict=True)
+    }
 
 
 def _stored_input(value: ResolvedMember, types: Mapping[str, str]) -> StoredInput:

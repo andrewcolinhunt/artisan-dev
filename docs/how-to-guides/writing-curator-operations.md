@@ -290,6 +290,12 @@ for artifact_id in inputs["dataset"]["artifact_id"]:
     metrics = inputs.associated_artifacts(artifact_id, "metric")
 ```
 
+These are the artifacts that a step derived directly from the output you supply, the
+same ones that a creator is given. An equal artifact from another step or an earlier
+run does not add its own. If two inputs of the step have the same ID, that ID has the
+artifacts of both. An input given by ID alone has everything that any step derived
+from that ID.
+
 The framework finds the associated artifacts before it looks for an earlier result.
 They count as inputs: a step is reused only when they are the same, and replay uses
 the same ones. Undeclared primary/type pairs raise `ValueError`. Use this instead of

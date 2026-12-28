@@ -977,7 +977,8 @@ def test_unrelated_missing_carriers_do_not_block_exact_association_queries(
     reader: RetainedReader, tmp_path: Path
 ) -> None:
     _, seed = _seed(reader)
-    primary = reader.read(seed).output("structures")[0]
+    result = reader.read(seed)
+    primary, metric = result.output("structures")[0], result.output("metrics")[0]
     case = retained_case(tmp_path / "external")
     _, receipt = admit_read_case(reader.committer, case, step_run_id="b" * 32)
     reader.committer.accept(receipt)
@@ -987,8 +988,7 @@ def test_unrelated_missing_carriers_do_not_block_exact_association_queries(
     assert isinstance(original.artifact, FileRefArtifact)
     reader.committer.fs.rm(original.artifact.path)
     found = reader.associated(primary.reference, "metric")
-    assert len(found) == 1
-    assert found[0].artifact.values == {"score": 1}
+    assert [item.reference for item in found] == [metric.reference]
     for selected, error in (
         (original, FileNotFoundError),
         (merged, ArtifactIntegrityError),
