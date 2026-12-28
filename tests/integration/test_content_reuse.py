@@ -19,12 +19,16 @@ from fixtures.pipeline_store import pipeline_store
 
 from artisan.operations.curator import DeclareLineage, Filter, Merge
 from artisan.operations.examples import DataGenerator, DataTransformer
-from artisan.orchestration.engine.current_outputs import read_current_step_outputs
+from artisan.orchestration.engine.current_outputs import (
+    read_current_step_outputs,
+    read_exact_step_outputs,
+)
 from artisan.orchestration.pipeline_manager import PipelineManager
 from artisan.schemas.orchestration.output_reference import OutputReference
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage.cache import retained_identity
+from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.utils.hashing import compute_content_digest
 
 from .conftest import create_native_pipeline
@@ -34,17 +38,21 @@ pytestmark = pytest.mark.integration
 type NewRun = Callable[[], PipelineManager]
 
 
+def _start_run(root: Path) -> PipelineManager:
+    return create_native_pipeline(
+        name="content",
+        delta_root=root / "delta",
+        staging_root=root / "staging",
+        working_root=root / "work",
+    )
+
+
 @pytest.fixture
 def new_run(tmp_path: Path) -> NewRun:
     """Start another run on one store."""
 
     def start() -> PipelineManager:
-        return create_native_pipeline(
-            name="content",
-            delta_root=tmp_path / "delta",
-            staging_root=tmp_path / "staging",
-            working_root=tmp_path / "work",
-        )
+        return _start_run(tmp_path)
 
     return start
 
@@ -66,8 +74,16 @@ def _transform(run: PipelineManager, source: StepResult, **options: Any) -> Step
     return result
 
 
-def _artifact_ids(run: PipelineManager, result: StepResult) -> list[str]:
-    (outputs,) = read_current_step_outputs(pipeline_store(run), result.step_run_id)
+def _artifact_ids(
+    run: PipelineManager,
+    result: StepResult,
+    *,
+    read: RetainedReadSnapshot | None = None,
+) -> list[str]:
+    if read is None:
+        (outputs,) = read_current_step_outputs(pipeline_store(run), result.step_run_id)
+    else:
+        (outputs,) = read_exact_step_outputs(read, result.step_run_id).outputs
     return [item.artifact.artifact_id for item in outputs.occurrences]
 
 
@@ -112,14 +128,29 @@ def _run(run: PipelineManager, operation: type, **options: Any) -> StepResult:
 
 
 EACH = {"artifacts_per_unit": 1, "units_per_worker": 8}
+ALL_IN_ONE = {"artifacts_per_unit": 16}
 
 
 @pytest.mark.parametrize(
     "kind", ["creator", "composite", "merge", "filter", "declared"]
 )
 def test_relations_through_reused_units_are_those_of_a_run_without_reuse(
-    new_run: NewRun, kind: str
+    new_run: NewRun, tmp_path: Path, kind: str
 ) -> None:
+    measure = MeasureComposite if kind == "composite" else Measure
+
+    def prime(run: PipelineManager) -> None:
+        source = _run(run, Tables, params={"values": (1,)}, skip_cache=True).output(
+            "data"
+        )
+        if kind == "merge":
+            source = _run(run, Merge, inputs=[source]).output("merged")
+        if kind == "filter":
+            source = _run(run, Filter, inputs={"passthrough": source}).output(
+                "passthrough"
+            )
+        _run(run, measure, inputs={"data": source}, batch_strategy=EACH)
+
     def script(run: PipelineManager, *values: int, skip: bool) -> dict[str, Any]:
         # Two steps with equal content, so only the producers tell their outputs apart.
         sources = [
@@ -136,7 +167,6 @@ def test_relations_through_reused_units_are_those_of_a_run_without_reuse(
             sources = [
                 _run(run, Filter, inputs=item).output("passthrough") for item in inputs
             ]
-        measure = MeasureComposite if kind == "composite" else Measure
         for source in sources:
             steps.append(
                 _run(
@@ -162,29 +192,46 @@ def test_relations_through_reused_units_are_those_of_a_run_without_reuse(
                 )
             measured = [step.output("children") for step in steps[-2:]]
         related = [
-            _run(run, operation, inputs=inputs, batch_strategy=EACH, skip_cache=True)
+            _run(
+                run,
+                operation,
+                inputs=inputs,
+                batch_strategy=ALL_IN_ONE,
+                skip_cache=True,
+            )
             for operation, inputs in (
                 (PairByLineage, {"data": sources, "metrics": measured[::-1]}),
                 (CollectMeasures, {"data": sources}),
             )
         ]
-        return {
-            "steps": [_reuse(step) for step in steps],
-            "relations": [suppliers(run, step) for step in related],
-            "content": [_artifact_ids(run, step) for step in related],
-        }
+        with pipeline_store(run)._read_snapshot() as read:
+            return {
+                "steps": [_reuse(step) for step in steps],
+                "relations": [suppliers(run, step, read=read) for step in related],
+                "content": [_artifact_ids(run, step, read=read) for step in related],
+            }
 
     with new_run() as run:
-        script(run, 1, 2, skip=False)
+        prime(run)
     with new_run() as run:
-        partial = script(run, 1, 2, 3, skip=False)
+        partial = script(run, 1, 2, skip=False)
     with new_run() as run:
-        whole = script(run, 1, 2, 3, skip=False)
-    with new_run() as run:
-        expected = script(run, 1, 2, 3, skip=True)
+        whole = script(run, 1, 2, skip=False)
+    with _start_run(tmp_path / "expected") as run:
+        expected = script(run, 1, 2, skip=True)
     assert all("disabled" in counts for counts in expected.pop("steps"))
-    assert {"reused": 2, "no_match": 1} in partial.pop("steps")
+    partial_steps = partial.pop("steps")
+    assert {"reused": 1, "no_match": 1} in partial_steps
+    assert {"reused": 2} in partial_steps
+    if kind in {"merge", "declared"}:
+        assert {"reused": 1} in partial_steps
     assert all(counts == {"whole_step": 1} for counts in whole.pop("steps"))
+    pair_units, collect_units = expected["relations"]
+    assert len(pair_units) == 1
+    assert len(collect_units) == 1
+    assert [len(members) for *_, members in collect_units[0]["associations"]] == [
+        3 if kind == "declared" else 2
+    ] * 4
     assert partial == expected
     assert whole == expected
 
