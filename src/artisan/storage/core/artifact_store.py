@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
@@ -90,10 +90,6 @@ class ArtifactStore:
 
     def _scan(self, table: str | TablePath) -> pl.LazyFrame:
         return require_query_view(self._fixed_view, self._read_scope).scan(table)
-
-    def _artifact_edges(self, *, direct: bool) -> pl.LazyFrame:
-        view = require_query_view(self._fixed_view, self._read_scope)
-        return view.artifact_edges(direct=direct)
 
     def _note_wider_read(self) -> None:
         if isinstance(self._fixed_view, FixedStoreView):
@@ -405,41 +401,6 @@ class ArtifactStore:
             .collect()["uri"]
             .to_list()
         )
-
-    @with_read_scope
-    def capture_associated(
-        self, requests: Mapping[str, tuple[str, ...]]
-    ) -> dict[tuple[str, str], tuple[str, ...]]:
-        """Freeze direct association IDs at one logical-commit visibility boundary.
-
-        Args:
-            requests: Primary artifact IDs mapped to declared associated types.
-
-        Returns:
-            Exact sorted membership for every requested primary/type pair,
-            including explicit empty tuples.
-        """
-        pairs = {
-            (primary, kind) for primary, kinds in requests.items() for kind in kinds
-        }
-        if not pairs:
-            return {}
-        edges = (
-            self._artifact_edges(direct=True)
-            .filter(
-                pl.col("source_artifact_id").is_in(sorted(requests)),
-                pl.col("target_artifact_type").is_in(
-                    sorted({kind for _, kind in pairs})
-                ),
-            )
-            .select("source_artifact_id", "target_artifact_type", "target_artifact_id")
-            .collect()
-        )
-        captured: dict[tuple[str, str], set[str]] = {pair: set() for pair in pairs}
-        for primary, kind, target in edges.iter_rows():
-            if (primary, kind) in captured:
-                captured[(primary, kind)].add(target)
-        return {pair: tuple(sorted(captured[pair])) for pair in sorted(captured)}
 
     @with_read_scope
     def get_associated(

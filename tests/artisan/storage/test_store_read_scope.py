@@ -145,9 +145,6 @@ def test_queries_refresh_while_curator_keeps_admitted_view(
         == expected
     )
     assert len(frozen.get_associated({primary}, "metric")[primary]) == 1
-    assert store.capture_associated({primary: ("metric",)}) == {
-        (primary, "metric"): tuple(expected)
-    }
     assert store._read_scope is not None
     assert store._read_scope.view is None
 

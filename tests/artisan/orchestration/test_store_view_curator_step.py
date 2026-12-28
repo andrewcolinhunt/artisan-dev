@@ -192,9 +192,6 @@ _ABOUT_INPUTS: dict[str, Callable[[ArtifactStore], object]] = {
 }
 _WIDER: dict[str, Callable[[ArtifactStore], object]] = {
     "base_path": lambda store: store.base_path,
-    "capture_associated": lambda store: store.capture_associated(
-        {_own(store)[0]: ("metric",)}
-    ),
     "get_associated": lambda store: store.get_associated(set(_own(store)), "metric"),
 }
 

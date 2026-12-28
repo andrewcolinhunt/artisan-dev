@@ -294,10 +294,8 @@ def test_metrics_preserve_direct_associations_and_collapsed_ancestry(
     )
     publication = _publish(tmp_path, case)
     store = publication.open_store()
-    expected = () if hidden else (_id(metric),)
-    assert store.capture_associated({_id(primary): ("metric",)}) == {
-        (_id(primary), "metric"): expected
-    }
+    direct = store.provenance.get_direct_descendants({_id(primary)}, "metric")
+    assert direct == ({} if hidden else {_id(primary): [_id(metric)]})
     assert store.provenance.get_descendant_ids(_id(primary)) == [_id(metric)]
     assert store.load_metrics_df([_id(metric)]).height == 1
     associated = store.get_associated({_id(primary)}, "metric")
