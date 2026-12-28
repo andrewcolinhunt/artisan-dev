@@ -88,9 +88,7 @@ def _comparison(
         }
     counts = CacheReuse.model_validate(recorded)
     if counts.searched_store:
-        return {
-            "note": "The curator searches the store, so it runs again each time."
-        }
+        return {"note": "The curator searches the store, so it runs again each time."}
     if not counts.no_match:
         return {"note": "No unit ran for lack of a matching earlier result."}
     earlier = [

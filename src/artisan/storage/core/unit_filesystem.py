@@ -52,6 +52,12 @@ class UnitFileSystem:
         """Pass the ``isinstance`` check of libraries that take a filesystem."""
         return type(self._fs)
 
+    @property
+    def protocol(self) -> str | tuple[str, ...]:
+        """The URI schemes of the configured filesystem."""
+        protocol: str | tuple[str, ...] = self._fs.protocol
+        return protocol
+
     def open(self, path: str, mode: str = "rb", **kwargs: Any) -> Any:
         """Open a file. One of an own input is checked now and when it is closed.
 

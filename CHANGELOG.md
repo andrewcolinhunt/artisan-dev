@@ -113,12 +113,12 @@ User-facing changes are recorded here using
   and the repeats of the returned list; before, each artifact was in the output once,
   sorted by ID. A curator that reads only its inputs is reused when it receives equal
   content. One that reads more of the store runs every time, and `searched_store` counts
-  it in `cache_reuse`. A `PassthroughResult` may name only inputs of the step. A curator now stores its reuse counts, fails when a file of one of
-  its inputs changed, and is refused when its parameters contain a credential. The
-  `FileRefArtifact` that `convert_file` receives has no `origin_step_number`. Runner
-  providers get a curator's unit through `resolve` and `launch`. `replay_execution` has
-  no `configuration_replacements`, and `artisan execution replay` no `--supply`, because
-  no parameter can hold a credential. See
+  it in `cache_reuse`. A `PassthroughResult` may name only inputs of the step. A step
+  fails when a file of one of its inputs changed, and is refused when its parameters
+  contain a credential. The `FileRefArtifact` that `convert_file` receives has no
+  `origin_step_number`. Runner providers get a curator's unit through `resolve` and
+  `launch`. `replay_execution` has no `configuration_replacements`, and `artisan
+  execution replay` no `--supply`, because no parameter can hold a credential. See
   [when a curator is reused](docs/how-to-guides/writing-curator-operations.md#when-a-curator-is-reused).
 - **A curator writes files into a directory of its own.** `artifact_store.files_root`
   is an empty directory for one run of the step, and Artisan keeps the files that the

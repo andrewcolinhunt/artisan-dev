@@ -478,3 +478,114 @@ def test_a_failed_curator_leaves_no_file_in_the_store(
     assert step.status is StepStatus.FAILED
     assert "stopped after writing" in (step.error or "")
     assert not [item for item in (tmp_path / "files").rglob("*") if item.is_file()]
+
+
+class _CopyWholeFiles(OperationDefinition):
+    """Join the files of all records, then read the new file back to check it."""
+
+    name = "copy_whole_files"
+
+    class InputRole(StrEnum):
+        records = "records"
+
+    class OutputRole(StrEnum):
+        records = "records"
+
+    inputs: ClassVar = {"records": InputSpec(artifact_type="appendable")}
+    outputs: ClassVar = {
+        "records": OutputSpec(
+            artifact_type="appendable", derives_from={"inputs": ["records"]}
+        )
+    }
+    hydrate_inputs: ClassVar[bool] = False
+
+    def execute_curator(
+        self,
+        inputs: Mapping[str, pl.DataFrame],
+        step_number: int,
+        artifact_store: ArtifactStore,
+    ) -> ArtifactResult:
+        fs = artifact_store.filesystem
+        directory = f"{artifact_store.files_root}/{step_number}"
+        fs.makedirs(directory, exist_ok=True)
+        records = artifact_store.get_artifacts_by_type(
+            inputs["records"]["artifact_id"].to_list(), "appendable"
+        )
+        with fs.open(f"{directory}/combined.jsonl", "wb") as combined:
+            for path in sorted({str(item.external_path) for item in records.values()}):
+                with fs.open(path, "rb") as source:
+                    combined.write(source.read())
+        with fs.open(f"{directory}/combined.jsonl", "rb") as combined:
+            assert len(combined.read().splitlines()) == len(records)
+        result = ArtifactResult()
+        for artifact_id, record in records.items():
+            assert isinstance(record, AppendableArtifact)
+            record.verify_external_content(fs=fs)
+            draft = record.model_copy(
+                update={
+                    "artifact_id": None,
+                    "origin_step_number": step_number,
+                    "external_path": f"{directory}/combined.jsonl",
+                }
+            )
+            draft.verify_external_content(fs=fs)
+            result.add_artifact("records", draft, sources={"records": [artifact_id]})
+        return result
+
+
+def test_a_curator_can_check_the_file_that_it_wrote(tmp_path: Path) -> None:
+    for disposition in (StepDisposition.EXECUTED, StepDisposition.CACHE_HIT):
+        with _open(tmp_path) as pipeline:
+            made = pipeline.run(
+                AppendableGenerator, params={"count": 4, "num_files": 2}
+            )
+            step = pipeline.run(
+                _CopyWholeFiles, inputs={"records": made.output("records")}
+            )
+            assert step.disposition is disposition, step.error
+            (role,) = read_current_step_outputs(
+                pipeline_store(pipeline), step.step_run_id
+            )
+            for item in role.occurrences:
+                item.artifact.verify_external_content()
+            paths = {item.artifact.external_path for item in role.occurrences}
+            assert len(paths) == 1
+            assert len(role.occurrences) == 4
+
+
+class _SplitIfGiven(_SplitLines):
+    """Make nothing when no file is given."""
+
+    name = "split_if_given"
+
+    class OutputRole(StrEnum):
+        line = "line"
+
+    inputs: ClassVar = {"file": InputSpec(artifact_type="file_ref", required=False)}
+    outputs: ClassVar = {
+        "line": OutputSpec(
+            artifact_type="csv", derives_from={"inputs": ["file"]}, required=False
+        )
+    }
+
+    def execute_curator(
+        self,
+        inputs: Mapping[str, pl.DataFrame],
+        step_number: int,
+        artifact_store: ArtifactStore,
+    ) -> ArtifactResult:
+        if "file" in inputs:
+            return super().execute_curator(inputs, step_number, artifact_store)
+        return ArtifactResult(artifacts={"line": []}, lineage={"line": []})
+
+
+def test_an_ingest_can_run_without_a_file(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(_READ, "now", _read)
+    file = pipeline.run(_WriteFile, params={"content": "a\nb"}).output("file")
+    for inputs, counts in ((None, []), ({"file": file}, [2])):
+        step = pipeline.run(_SplitIfGiven, inputs=inputs)
+        assert step.status is StepStatus.SUCCEEDED, step.error
+        roles = read_current_step_outputs(pipeline_store(pipeline), step.step_run_id)
+        assert [len(role.occurrences) for role in roles if role.occurrences] == counts
