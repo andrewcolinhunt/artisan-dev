@@ -335,6 +335,9 @@ User-facing changes are recorded here using
   `load_original_names` checks the names that a curator reads beyond its inputs. An
   artifact that the store lists but whose content is missing is now an error in
   `get_artifact`, `get_artifacts_by_type`, `get_associated` and both of these.
+- A step that accepts a very large result no longer fails with
+  `Assignment cleanup could not be confirmed` when the pipeline process is too busy to
+  notice in time that its workers have ended.
 - `Filter` selects only on metrics from its own run. A store that held the same
   artifacts from several runs could select on another run's scores without an error.
   Step names and numbers now refer to steps of the current run, also when a

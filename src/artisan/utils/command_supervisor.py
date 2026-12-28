@@ -41,6 +41,7 @@ from artisan.utils._command_supervisor import (
 
 _UNKNOWN = "Managed command cleanup could not be confirmed; workspace retained"
 _INVALID = "Managed command attachment is invalid or unavailable"
+_LATE_READS = 4
 
 
 class CommandOwnershipError(ArtisanError):
@@ -230,15 +231,17 @@ class _Connection:
             "scope": self.attachment["scope"],
             **values,
         }
-        expires_at = min(
-            float("inf") if expires_at is None else expires_at,
-            time.monotonic() + 1.0,
-        )
-        if not self.lock.acquire(timeout=max(0, expires_at - time.monotonic())):
+        limit = float("inf") if expires_at is None else expires_at
+        if not self.lock.acquire(timeout=max(0, min(1.0, limit - time.monotonic()))):
             raise CommandOwnershipError(_INVALID)
         try:
-            send(self.socket, message, fds, expires_at=expires_at)
-            return receive(self.socket, expires_at=expires_at)
+            send(
+                self.socket,
+                message,
+                fds,
+                expires_at=min(limit, time.monotonic() + 1.0),
+            )
+            return receive(self.socket, expires_at=min(limit, time.monotonic() + 1.0))
         except (OSError, EOFError, ValueError, TypeError):
             self.socket.close()
             raise CommandOwnershipError(_INVALID) from None
@@ -437,7 +440,8 @@ class CommandSupervisor:
         return "unknown"
 
     def _consume_report(self, report: dict[str, Any]) -> None:
-        self._observe_deadline(time.monotonic())
+        """Judge a report by when the owner made it, not by when it was read."""
+        self._observe_deadline(report["observed_at"])
         self._snapshot = report
         self._terminal_unknown |= self._report_state() == "unknown"
 
@@ -475,11 +479,11 @@ class CommandSupervisor:
     def poll(self) -> OwnershipOutcome:
         """Read bounded current evidence without waiting for process termination."""
         with self._lock:
-            self._observe_deadline(time.monotonic())
+            asked_at = time.monotonic()
             if not self._finishing:
                 self._send("status")
             self._read_available()
-            self._observe_deadline(time.monotonic())
+            self._observe_deadline(asked_at)
             state = self._report_state()
             self._terminal_unknown |= self._failed or state == "unknown"
             if self._terminal_unknown:
@@ -506,7 +510,7 @@ class CommandSupervisor:
                 self.request_finish(deadline)
         assert self.deadline is not None
         outcome = self.poll()
-        while outcome.state == "pending" and time.monotonic() < self.deadline:
+        while outcome.state == "pending":
             time.sleep(POLL_SECONDS)
             outcome = self.poll()
         with self._lock:
@@ -1110,21 +1114,18 @@ class ManagedCommand:
             self.deadline = min(self.deadline or deadline, deadline)
 
     def poll(self) -> None:
+        """Ask the owner for the command's state.
+
+        Raises:
+            CommandOwnershipError: If the owner does not answer or cannot confirm the
+                exit, or if a question asked after the deadline finds it still open.
+        """
         try:
-            if (
-                self.deadline is not None
-                and time.monotonic() >= self.deadline
-                and self.state != "closed"
-            ):
-                raise CommandOwnershipError(_UNKNOWN)
-            self._update(
-                self.connection.request(
-                    "command", id=self.identity, expires_at=self.deadline
-                )
-            )
+            asked_at = time.monotonic()
+            self._update(self.connection.request("command", id=self.identity))
             if self.state == "unknown" or (
                 self.deadline is not None
-                and time.monotonic() >= self.deadline
+                and asked_at >= self.deadline
                 and self.state != "closed"
             ):
                 raise CommandOwnershipError(_UNKNOWN)
@@ -1159,10 +1160,15 @@ class ManagedCommand:
         for index, descriptor in enumerate(self.readers):
             os.set_blocking(descriptor, False)
             selector.register(descriptor, selectors.EVENT_READ, index)
+        late_reads = 0
         try:
             while selector.get_map() or self.state != "closed":
                 if self.deadline is not None and time.monotonic() >= self.deadline:
-                    raise CommandOwnershipError(_UNKNOWN)
+                    # A closed group leaves at most one full pipe, which these reads
+                    # empty. More output comes from an out-of-scope writer.
+                    late_reads += 1
+                    if late_reads > _LATE_READS:
+                        raise CommandOwnershipError(_UNKNOWN)
                 self.poll()
                 for key, _mask in selector.select(0.05):
                     data = os.read(key.fd, 65536)
