@@ -5,7 +5,14 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from fsspec import AbstractFileSystem
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.artifact.external import validate_persistable_uri
@@ -140,7 +147,11 @@ def read_input_registration(
         return None
     with fs.open(path, "rb", cache_type="none") as stream:
         encoded = stream.read()
-    plan = InputRegistrationPlan.model_validate_json(encoded)
+    try:
+        plan = InputRegistrationPlan.model_validate_json(encoded)
+    except ValidationError as exc:
+        msg = "Registration plan is malformed"
+        raise StoreIntegrityError(msg) from exc
     if (
         plan.step_run_id != step_run_id
         or canonical_json_bytes(plan.model_dump(mode="json")) != encoded

@@ -11,7 +11,7 @@ from typing import Annotated, Any, Literal
 import polars as pl
 from fsspec import AbstractFileSystem
 from fsspec.implementations.local import LocalFileSystem
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import CachePolicy, FailurePolicy, TablePath
@@ -387,7 +387,11 @@ def read_step_result_plan(
         return None
     with fs.open(path, "rb", cache_type="none") as stream:
         encoded = stream.read()
-    plan = StepResultPlan.model_validate_json(encoded)
+    try:
+        plan = StepResultPlan.model_validate_json(encoded)
+    except ValidationError as exc:
+        msg = "Step result plan is malformed"
+        raise StoreIntegrityError(msg) from exc
     if (
         plan.step_run_id != step_run_id
         or canonical_json_bytes(plan.model_dump(mode="json")) != encoded

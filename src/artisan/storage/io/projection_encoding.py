@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import polars as pl
+from pydantic import ValidationError
 
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.execution.assignment import AssignmentIdentity, DeliveryIdentity
@@ -174,30 +175,39 @@ def decode_projection(
     role_rows = tables["roles"].to_dicts()
     membership_rows = tables["memberships"].to_dicts()
     rel_rows = tables["relations"].to_dicts()
-    projection = BoundaryProjection(
-        boundary_inputs=_decode_roles(role_rows, membership_rows, "input"),
-        exports=_decode_roles(role_rows, membership_rows, "export"),
-        occurrences=tuple(
-            ProjectedOccurrence(
-                address=_address(row["occurrence_key"]),
-                artifact_id=row["artifact_id"],
-                artifact_type=row["artifact_type"],
-            )
-            for row in occ_rows
-        ),
-        input_attribution=_decode_attribution(occ_rows),
-        support=tuple(
-            _address(row["occurrence_key"])
-            for row in sorted(
-                (row for row in membership_rows if row["kind"] == "support"),
-                key=lambda row: row["position"],
-            )
-        ),
-        parents=_decode_relations(rel_rows, "parents"),
-        associations=_decode_relations(rel_rows, "associations"),
-        references=_decode_relations(rel_rows, "references"),
-        frozen_context=_decode_context(tables["context"]),
-    )
+    try:
+        projection = BoundaryProjection(
+            boundary_inputs=_decode_roles(role_rows, membership_rows, "input"),
+            exports=_decode_roles(role_rows, membership_rows, "export"),
+            occurrences=tuple(
+                ProjectedOccurrence(
+                    address=_address(row["occurrence_key"]),
+                    artifact_id=row["artifact_id"],
+                    artifact_type=row["artifact_type"],
+                )
+                for row in occ_rows
+            ),
+            input_attribution=_decode_attribution(occ_rows),
+            support=tuple(
+                _address(row["occurrence_key"])
+                for row in sorted(
+                    (row for row in membership_rows if row["kind"] == "support"),
+                    key=lambda row: row["position"],
+                )
+            ),
+            parents=_decode_relations(rel_rows, "parents"),
+            associations=_decode_relations(rel_rows, "associations"),
+            references=_decode_relations(rel_rows, "references"),
+            frozen_context=_decode_context(tables["context"]),
+        )
+    except ValidationError as exc:
+        errors = exc.errors()
+        detail = errors[0]["msg"] if errors else str(exc)
+        msg = f"Retained projection contains malformed stored evidence: {detail}"
+        raise StoreIntegrityError(msg) from exc
+    except json.JSONDecodeError as exc:
+        msg = f"Retained projection contains malformed stored evidence: {exc.msg}"
+        raise StoreIntegrityError(msg) from exc
     expected = encode_projection(projection, delivery=delivery)
     for table in PROJECTION_TABLES:
         exp_df = expected[table.name]
