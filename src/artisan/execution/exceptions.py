@@ -21,8 +21,8 @@ if TYPE_CHECKING:
 WORKER_OUTPUT_HEADING = "Last worker error output:"
 
 
-class ReportedCuratorFailure(Exception):
-    """A failure that a curator returned. Its text is reported without a traceback."""
+class ReportedFailure(Exception):
+    """A failure that an operation returned. Its text is reported without a traceback."""
 
 
 class AssignmentExecutionError(RuntimeError):

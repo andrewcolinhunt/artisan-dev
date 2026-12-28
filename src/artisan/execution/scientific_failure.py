@@ -11,7 +11,7 @@ from typing import Any
 from artisan.errors import ArtisanError
 from artisan.execution.exceptions import (
     AssignmentExecutionError,
-    ReportedCuratorFailure,
+    ReportedFailure,
 )
 from artisan.execution.recording.commands import (
     CommandRecorder,
@@ -49,7 +49,7 @@ def scientific_phase(phase: str, *, call_path: tuple[str, ...] = ()) -> Iterator
         sensitive_values = _assignment_science.get()
         if sensitive_values is None:
             raise
-        reported = isinstance(error, ReportedCuratorFailure)
+        reported = isinstance(error, ReportedFailure)
         text = str(error) if reported else format_error(error)
         raise AssignmentExecutionError(
             redact_values(sanitize_diagnostic(text), sensitive_values),

@@ -15,7 +15,7 @@ from artisan.execution.composition import PlanExecution
 from artisan.execution.curator_resources import curator_resources
 from artisan.execution.exceptions import (
     PassthroughValidationError,
-    ReportedCuratorFailure,
+    ReportedFailure,
 )
 from artisan.execution.executor import Executor
 from artisan.execution.lineage.stream import (
@@ -188,7 +188,7 @@ def _write_drafts(
 
 def _require_success(result: ArtifactResult | PassthroughResult) -> None:
     if not result.success:
-        raise ReportedCuratorFailure(result.error or "Unknown error")
+        raise ReportedFailure(result.error or "Unknown error")
 
 
 def _validate_selection(
