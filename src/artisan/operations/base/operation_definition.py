@@ -33,8 +33,9 @@ from artisan.operations.base._role_docs import (
 )
 from artisan.operations.base.operation_example import OperationExample
 from artisan.schemas.enums import GroupByStrategy
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.execution.batch_strategy import BatchStrategy
-from artisan.schemas.execution.curator_result import ArtifactResult, CuratorResult
+from artisan.schemas.execution.curator_result import CuratorResult
 from artisan.schemas.operation_config.environment import Environment
 from artisan.schemas.operation_config.runner_resources import RunnerResources
 from artisan.schemas.operation_config.tool_spec import ToolSpec

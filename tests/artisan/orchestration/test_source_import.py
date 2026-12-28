@@ -29,14 +29,14 @@ from artisan.operations.curator.ingest_pipeline_step import IngestPipelineStep
 from artisan.orchestration.engine import source_import
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.schemas.enums import TablePath
-from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.curator_view import CuratorView, capture_curator_view
+from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
 from artisan.storage.core.retained_reader import RetainedReader
-from artisan.storage.io.curator_external_reads import curator_carrier_read
+from artisan.storage.io.carrier_reads import managed_carrier_read
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import create_retained_store
 from artisan.utils.path import uri_join
@@ -241,16 +241,16 @@ def test_carrier_effect_is_verified_at_the_captured_location_version(
     source = _source(str(tmp_path / "source"), StorageConfig(), tmp_path / "original")
     artifact = read_current_step_outputs(source, "a" * 32)[0].occurrences[0].artifact
     uri = artifact.path
-    valid = CuratorView(source, capture_curator_view(source))
-    witness = curator_carrier_read(valid, artifact.artifact_id, uri)
+    valid = FixedStoreView(source, capture_store_snapshot(source))
+    witness = managed_carrier_read(valid, artifact.artifact_id, uri)
     path = uri_join(source.delta_root, TablePath.ARTIFACT_LOCATIONS.value)
     table = DeltaTable(path)
     table.update({"uri": "uri || '/changed'"})
-    corrupt = CuratorView(source, capture_curator_view(source))
+    corrupt = FixedStoreView(source, capture_store_snapshot(source))
     table.update({"uri": "replace(uri, '/changed', '')"})
-    assert curator_carrier_read(valid, artifact.artifact_id, uri) == witness
+    assert managed_carrier_read(valid, artifact.artifact_id, uri) == witness
     with pytest.raises(StoreIntegrityError):
-        curator_carrier_read(corrupt, artifact.artifact_id, uri + "/changed")
+        managed_carrier_read(corrupt, artifact.artifact_id, uri + "/changed")
 
 
 def test_configured_import_resolves_local_sibling_files_at_invocation(

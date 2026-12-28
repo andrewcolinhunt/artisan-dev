@@ -126,7 +126,7 @@ def _text(stream: BinaryIO, options: Mapping[str, Any]) -> io.TextIOWrapper:
     )
 
 
-class CuratorReadFileSystem:
+class CapturedReadFileSystem:
     """Route one URI's read opens to a complete capture; exclude other operations.
 
     This is a bounded fsspec-compatible proxy, not an I/O sandbox. Generic calls

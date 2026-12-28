@@ -432,7 +432,7 @@ def test_captured_readonly_descriptor_can_transfer_to_its_caller(
 def test_publication_store_membership_and_batch_traversal_parity(
     tmp_path: Path,
 ) -> None:
-    from artisan.storage.core.curator_membership import ACCEPTED_MEMBERSHIP_SCHEMA
+    from artisan.storage.core.accepted_membership import ACCEPTED_MEMBERSHIP_SCHEMA
 
     case = retained_case(tmp_path / "original", kind="file")
     committer = create_retained_store(

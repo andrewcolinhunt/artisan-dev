@@ -12,7 +12,7 @@ from artisan.orchestration.engine.retained_artifact_query import _references_for
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.core.committed_scan import filter_committed_rows
-from artisan.storage.core.curator_view import CuratorView, capture_curator_view
+from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
 from artisan.storage.core.step_history import (
     read_step_history,
     select_current_steps,
@@ -25,14 +25,14 @@ from artisan.storage.io.retained_read import RetainedReadSnapshot
 @contextmanager
 def read_view(
     committer: RetainedCommitter,
-) -> Iterator[tuple[RetainedReadSnapshot, CuratorView]]:
+) -> Iterator[tuple[RetainedReadSnapshot, FixedStoreView]]:
     """Bind table visibility and finite source proofs to the same fresh read."""
     with committer._read_snapshot() as snapshot:
         yield (
             snapshot,
-            CuratorView(
+            FixedStoreView(
                 committer,
-                capture_curator_view(committer, _read=snapshot),
+                capture_store_snapshot(committer, _read=snapshot),
                 _read=snapshot,
             ),
         )
@@ -169,7 +169,7 @@ def registered_rows(
 
 def artifact_membership(
     snapshot: RetainedReadSnapshot,
-    view: CuratorView,
+    view: FixedStoreView,
     *,
     pipeline_run_id: str | None = None,
     step_run_id: str | None = None,

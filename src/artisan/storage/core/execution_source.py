@@ -47,7 +47,7 @@ type ExecutionSource = ScientificExecutionSource | FailedScientificExecutionSour
 def read_execution_source(
     committer: RetainedCommitter, execution_run_id: str
 ) -> ExecutionSource | None:
-    """Resolve a delivery or curator execution ID without hydration or recovery.
+    """Resolve an execution ID without hydration or recovery.
 
     Reused results retain their original source identifier. Step IDs, unclaimed
     seals and incomplete selections are not execution sources. Explicit source

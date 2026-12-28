@@ -34,8 +34,8 @@ from artisan.execution.recording.retained_replay import (
     record_selected_failed_replay_diagnostic,
 )
 from artisan.operations.base import OperationDefinition
-from artisan.orchestration._creator_step import CreatorStep
 from artisan.orchestration._step_queue import RunSteps
+from artisan.orchestration._unit_step import UnitStep
 from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
 from artisan.orchestration.engine.pipeline_submission import (
     freeze_submission,
@@ -207,7 +207,7 @@ class _WorkerRunner(NativeRunner):
 
 def _failed_source(
     backend: Backend, scratch: Path
-) -> tuple[CreatorStep, DeliveryIdentity, Path]:
+) -> tuple[UnitStep, DeliveryIdentity, Path]:
     fs, storage, root = backend
     committer = create_retained_store(
         f"{root}/replay",
@@ -244,7 +244,7 @@ def _failed_source(
     )
     runner = _WorkerRunner(committer)
     runner.expected_pending = record.step_run_id
-    execution = CreatorStep(
+    execution = UnitStep(
         record,
         source=freeze_submission(
             _RuntimeCheckedFile,
@@ -266,7 +266,7 @@ def _failed_source(
 
 
 def _prepare(
-    first: CreatorStep,
+    first: UnitStep,
     source: DeliveryIdentity,
     *,
     token: str = "replacement-value",
@@ -304,7 +304,7 @@ def test_failed_source_dispatch_uses_frozen_carrier_and_new_diagnostic_owner(
     )
     runner = _WorkerRunner(first.tracker.committer)
     runner.expected_pending = replay.identity.step_run_id
-    execution = CreatorStep.from_replay(
+    execution = UnitStep.from_replay(
         replay,
         committer=first.tracker.committer,
         runner=runner,
@@ -315,7 +315,7 @@ def test_failed_source_dispatch_uses_frozen_carrier_and_new_diagnostic_owner(
         pytest.fail("Diagnostic execution attempted ordinary cache lookup")
 
     monkeypatch.setattr(execution.results, "lookup", forbidden)
-    monkeypatch.setattr("artisan.orchestration._creator_step.lookup_units", forbidden)
+    monkeypatch.setattr("artisan.orchestration._unit_step.lookup_units", forbidden)
     with ThreadPoolExecutor() as pool:
         result = RunSteps().submit(execution, pool).result()
     assert runner.resolutions == 1
@@ -397,7 +397,7 @@ def test_optional_diagnostic_failure_cannot_replace_accepted_replay(
     replay = _prepare(
         first, source, token="replacement-value" if succeeds else "still-invalid"
     )
-    execution = CreatorStep.from_replay(
+    execution = UnitStep.from_replay(
         replay,
         committer=first.tracker.committer,
         runner=_WorkerRunner(first.tracker.committer),
@@ -448,7 +448,7 @@ def test_actual_resolved_software_is_checked_once_before_diagnostic_admission(
     replay = _prepare(first, source, allow_code_change=allow)
     runner = _WorkerRunner(first.tracker.committer, "d" * 64)
     runner.expected_pending = replay.identity.step_run_id
-    execution = CreatorStep.from_replay(
+    execution = UnitStep.from_replay(
         replay,
         committer=first.tracker.committer,
         runner=runner,
@@ -506,7 +506,7 @@ def test_replay_rechecks_original_authority_after_preparation_before_publication
     )
     committer.fs.rm(path)
     runner = _WorkerRunner(committer)
-    execution = CreatorStep.from_replay(
+    execution = UnitStep.from_replay(
         replay,
         committer=first.tracker.committer,
         runner=runner,
@@ -561,7 +561,7 @@ def test_replay_resolution_failure_keeps_pending_owner_and_unknown_cleanup(
 
     runner = FailedResolver(first.tracker.committer)
     runner.expected_pending = replay.identity.step_run_id
-    execution = CreatorStep.from_replay(
+    execution = UnitStep.from_replay(
         replay,
         committer=first.tracker.committer,
         runner=runner,
@@ -588,7 +588,7 @@ def test_public_replay_keeps_frozen_inputs_and_reports_persisted_coverage(
     committer = first.tracker.committer
     if missing_diagnostic:
         monkeypatch.setattr(
-            "artisan.orchestration._creator_step.record_replay_diagnostic",
+            "artisan.orchestration._unit_step.record_replay_diagnostic",
             lambda *args, **kwargs: None,
         )
     result = replay_execution(
@@ -628,7 +628,7 @@ def test_failed_replay_diagnostic_requires_selected_closed_delivery(
         (LocalFileSystem(), StorageConfig(), str(tmp_path)), tmp_path
     )
     replay = _prepare(first, source, token="still-invalid")
-    execution = CreatorStep.from_replay(
+    execution = UnitStep.from_replay(
         replay,
         committer=first.tracker.committer,
         runner=_WorkerRunner(first.tracker.committer),

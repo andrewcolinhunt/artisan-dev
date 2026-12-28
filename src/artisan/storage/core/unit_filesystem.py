@@ -13,20 +13,20 @@ from typing import TYPE_CHECKING, Any
 import polars as pl
 from fsspec import AbstractFileSystem
 
-from artisan.execution.recording.curator_read_filesystem import (
+from artisan.execution.recording.captured_read_filesystem import (
     READ_MODES,
     READ_OPTIONS,
     read_captured,
 )
 from artisan.schemas.enums import TablePath
-from artisan.storage.io.curator_external_reads import (
+from artisan.storage.io.carrier_reads import (
     CarrierRead,
     capture_carrier,
-    curator_carrier_read,
+    managed_carrier_read,
 )
 
 if TYPE_CHECKING:
-    from artisan.storage.core.curator_view import CuratorView
+    from artisan.storage.core.fixed_store_view import FixedStoreView
 
 
 class UnitFileSystem:
@@ -38,7 +38,7 @@ class UnitFileSystem:
     """
 
     def __init__(
-        self, view: CuratorView, fs: AbstractFileSystem, files_root: str
+        self, view: FixedStoreView, fs: AbstractFileSystem, files_root: str
     ) -> None:
         self.files_root = files_root
         self._view = view
@@ -122,7 +122,7 @@ class UnitFileSystem:
                     for artifact_id, uri in rows.iter_rows()
                 }
             found = self._locations.get(self._fs._strip_protocol(path))
-            return None if found is None else curator_carrier_read(self._view, *found)
+            return None if found is None else managed_carrier_read(self._view, *found)
 
     def _is_private(self, path: object) -> bool:
         if not isinstance(path, str | PathLike):

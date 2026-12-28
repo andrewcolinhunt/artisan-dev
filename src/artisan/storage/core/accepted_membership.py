@@ -1,4 +1,4 @@
-"""Accepted step exports at a curator's fixed visibility boundary."""
+"""Accepted step exports at a fixed visibility boundary."""
 
 from __future__ import annotations
 
@@ -18,11 +18,11 @@ from artisan.storage.io.retained_read import RetainedControlProof, RetainedReadS
 
 if TYPE_CHECKING:
     from artisan.schemas.orchestration.step_state import StepState
-    from artisan.storage.core.curator_view import CuratorView, ViewOwner
+    from artisan.storage.core.fixed_store_view import FixedStoreView, ViewOwner
     from artisan.storage.io.delta_files import DeltaSnapshot
 
 
-ACCEPTED_STEP_VIEW = "curator/accepted_step_artifacts"
+ACCEPTED_STEP_VIEW = "accepted_step_artifacts"
 ACCEPTED_MEMBERSHIP_SCHEMA: dict[str, pl.DataType | type[pl.DataType]] = {
     "pipeline_run_id": pl.String,
     "step_number": pl.Int32,
@@ -48,7 +48,7 @@ _SCHEMA: dict[str, pl.DataType | type[pl.DataType]] = {
 class _FrozenMetadataRead(RetainedReadSnapshot):
     """Reuse exact terminal verification without opening newer table versions."""
 
-    def __init__(self, view: CuratorView) -> None:
+    def __init__(self, view: FixedStoreView) -> None:
         self._view = view
         plans = {
             row["logical_commit_id"]: (
@@ -74,14 +74,14 @@ class _FrozenMetadataRead(RetainedReadSnapshot):
         return opened
 
 
-def metadata_read(view: CuratorView) -> RetainedReadSnapshot:
+def metadata_read(view: FixedStoreView) -> RetainedReadSnapshot:
     """Read the view's control plans once and share them between its queries."""
     if view._metadata_read is None:
         view._metadata_read = _FrozenMetadataRead(view)
     return view._metadata_read
 
 
-def owning_pipeline_run(view: CuratorView, owner: ViewOwner) -> str:
+def owning_pipeline_run(view: FixedStoreView, owner: ViewOwner) -> str:
     """Resolve immutable invocation ownership, never current result membership."""
     state = _own_state(view, owner.step_run_id)
     while state.replay_of_execution_run_id is not None:
@@ -89,7 +89,7 @@ def owning_pipeline_run(view: CuratorView, owner: ViewOwner) -> str:
     return state.pipeline_run_id
 
 
-def _own_state(view: CuratorView, step_run_id: str) -> StepState:
+def _own_state(view: FixedStoreView, step_run_id: str) -> StepState:
     """Find a step attempt within the view, without a newer read of the store."""
     for state in _step_states(view):
         if state.step_run_id == step_run_id:
@@ -98,29 +98,31 @@ def _own_state(view: CuratorView, step_run_id: str) -> StepState:
     raise StoreIntegrityError(msg)
 
 
-def _source_step(view: CuratorView, execution_run_id: str) -> str:
+def _source_step(view: FixedStoreView, execution_run_id: str) -> str:
     """Name the step attempt that a diagnostic replay repeats."""
     from artisan.storage.core.execution_source import _read_execution_source
 
     source = _read_execution_source(metadata_read(view), execution_run_id)
     if source is None:
-        msg = "Curator replay has no captured source execution"
+        msg = "The replay has no captured source execution"
         raise StoreIntegrityError(msg)
     return source.plan.step_run_id
 
 
-def current_states(view: CuratorView, pipeline_run_id: str | None) -> list[StepState]:
+def current_states(
+    view: FixedStoreView, pipeline_run_id: str | None
+) -> list[StepState]:
     """Validate complete terminal ownership before selecting current attempts."""
     return select_current_steps(_step_states(view), pipeline_run_id)
 
 
-def _step_states(view: CuratorView) -> list[StepState]:
+def _step_states(view: FixedStoreView) -> list[StepState]:
     if view._step_states is None:
         view._step_states = _read_step_states(view)
     return view._step_states
 
 
-def _read_step_states(view: CuratorView) -> list[StepState]:
+def _read_step_states(view: FixedStoreView) -> list[StepState]:
     read = metadata_read(view)
     if (
         view.snapshot.table(TablePath.STEPS.value) is None
@@ -132,7 +134,7 @@ def _read_step_states(view: CuratorView) -> list[StepState]:
 
 
 def accepted_step_frame(
-    view: CuratorView, *, pipeline_run_id: str | None = None
+    view: FixedStoreView, *, pipeline_run_id: str | None = None
 ) -> pl.DataFrame:
     """List the run's current steps, and what each accepted step exports."""
     from artisan.orchestration.engine.retained_artifact_query import _step_role_exports

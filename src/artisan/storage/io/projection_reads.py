@@ -1,4 +1,4 @@
-"""Read the occurrences of selected creator commits once for one operation."""
+"""Read the occurrences of selected commits once for one operation."""
 
 from __future__ import annotations
 

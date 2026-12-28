@@ -22,7 +22,7 @@ from artisan.execution.recording import delivery_diagnostics
 from artisan.execution.recording.delivery_diagnostics import DeliveryRecorder
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.artifact.metric import MetricArtifact
-from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.specs.input_models import (
     ExecuteInput,
     PostprocessInput,

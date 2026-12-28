@@ -26,7 +26,7 @@ from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.csv import CSVArtifact
 from artisan.schemas.artifact.metric import MetricArtifact
 from artisan.schemas.artifact.types import ArtifactTypes
-from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.specs.output_spec import OutputSpec

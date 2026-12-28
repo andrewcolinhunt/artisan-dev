@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from artisan.orchestration.runner_api import (
     AdmittedAssignment,
@@ -16,7 +16,7 @@ from artisan.orchestration.runner_api import (
 
 
 class ObservedLaunches:
-    supports_curators: ClassVar[bool] = True
+    supports_curators: ClassVar[Literal[True]] = True
 
     def __init__(
         self, runner: LocalRunner, *, environment: dict[str, str] | None = None

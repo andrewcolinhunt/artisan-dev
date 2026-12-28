@@ -15,7 +15,7 @@ import polars as pl
 
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.artifact.appendable import AppendableArtifact
-from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.specs.input_spec import InputSpec
 from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.utils.hashing import compute_content_digest

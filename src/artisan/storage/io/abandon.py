@@ -302,7 +302,7 @@ def abandon_unfinished_step(
                 extra_metadata=extra_metadata,
             )
         elif state.status == StepStatus.RUNNING and ADMISSION_DIGEST in state.metadata:
-            final_state, fenced_units, preserved_units = _abandon_running_creator(
+            final_state, fenced_units, preserved_units = _abandon_running_step(
                 committer,
                 tracker,
                 history,
@@ -394,7 +394,7 @@ def _abandon_pending(
     return final_state, fenced
 
 
-def _abandon_running_creator(
+def _abandon_running_step(
     committer: Any,
     tracker: RetainedStepTracker,
     history: StepAttemptHistory,

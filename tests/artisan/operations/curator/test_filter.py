@@ -28,7 +28,7 @@ from artisan.operations.curator.filter import (
     _criterion_to_expr,
 )
 from artisan.schemas.artifact.types import ArtifactTypes
-from artisan.storage.core.curator_lineage import (
+from artisan.storage.core.accepted_lineage import (
     OUTPUTS_SCHEMA,
     PARENTS_SCHEMA,
     AcceptedLineage,

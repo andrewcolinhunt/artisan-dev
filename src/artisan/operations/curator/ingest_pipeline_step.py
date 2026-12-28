@@ -14,8 +14,8 @@ from pydantic import BaseModel, Field, field_validator
 
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.artifact.base import Artifact
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.execution.batch_strategy import BatchStrategy
-from artisan.schemas.execution.curator_result import ArtifactResult
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.operation_config.runner_resources import RunnerResources
 from artisan.schemas.specs.input_spec import InputSpec

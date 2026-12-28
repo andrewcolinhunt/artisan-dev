@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import ClassVar, Protocol, runtime_checkable
+from typing import ClassVar, Literal, Protocol, runtime_checkable
 
 from artisan.orchestration.runners.assignment import AssignmentRunner
 
@@ -16,4 +16,4 @@ class CuratorRunner(AssignmentRunner, Protocol):
     workers can open the store's folders.
     """
 
-    supports_curators: ClassVar[bool]
+    supports_curators: ClassVar[Literal[True]]

@@ -21,7 +21,8 @@ from artisan.orchestration.pipeline_manager import PipelineManager
 from artisan.schemas import InputSpec, MetricArtifact, OutputSpec
 from artisan.schemas.artifact.csv import CSVArtifact
 from artisan.schemas.enums import GroupByStrategy
-from artisan.schemas.execution.curator_result import ArtifactResult, PassthroughResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
+from artisan.schemas.execution.curator_result import PassthroughResult
 from artisan.schemas.orchestration.output_reference import OutputReference
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult

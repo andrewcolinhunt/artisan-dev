@@ -105,7 +105,7 @@ class LocalRunner:
     base_image: str | None = None
     external_files: Mapping[str, PreparedExternalFiles] = field(default_factory=dict)
     name: ClassVar[str] = "local"
-    supports_curators: ClassVar[bool] = True
+    supports_curators: ClassVar[Literal[True]] = True
 
     def __post_init__(self) -> None:
         object.__setattr__(

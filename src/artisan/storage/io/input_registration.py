@@ -1,4 +1,4 @@
-"""Register and recover complete raw imports before curator admission."""
+"""Register and recover complete raw imports before step admission."""
 
 from __future__ import annotations
 
@@ -73,11 +73,11 @@ def register_raw_inputs(
     check_cancelled: Callable[[], None] | None = None,
     checkpoint: Callable[[str], None] | None = None,
 ) -> InputRegistrationPlan:
-    """Capture inputs and complete exact registration before any curator runs.
+    """Capture inputs and complete exact registration before the step runs.
 
     Cancellation may raise before plan publication. Once published, the plan
-    remains recoverable independently of the curator's cancellation decision.
-    The caller must check cancellation again before curator admission.
+    remains recoverable independently of the step's cancellation decision.
+    The caller must check cancellation again before step admission.
     """
     directory = registration_directory(committer.delta_root, step_run_id)
     if type(step_number) is not int or step_number < 0 or not operation_name:

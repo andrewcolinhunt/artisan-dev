@@ -11,7 +11,7 @@ from typing import Concatenate, Literal, Protocol
 from fsspec import AbstractFileSystem
 
 from artisan.errors import ArtifactIntegrityError, StoreIntegrityError
-from artisan.storage.core.curator_view import CuratorView, capture_curator_view
+from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
 from artisan.storage.core.query_view import QueryScope, QueryView
 from artisan.storage.core.step_history import read_step_history, select_current_steps
 from artisan.storage.core.store_format import assert_retained_store
@@ -31,7 +31,7 @@ class RetainedStoreReadScope:
 
     def __init__(self, committer: RetainedCommitter) -> None:
         self.committer = committer
-        self._current: ContextVar[CuratorView | None] = ContextVar(
+        self._current: ContextVar[FixedStoreView | None] = ContextVar(
             "artisan_store_read", default=None
         )
 
@@ -41,7 +41,7 @@ class RetainedStoreReadScope:
         return self.committer.files_root
 
     @property
-    def view(self) -> CuratorView | None:
+    def view(self) -> FixedStoreView | None:
         """Return only the calling query's view, when a query is active."""
         return self._current.get()
 
@@ -67,7 +67,7 @@ class RetainedStoreReadScope:
         with self.committer._read_snapshot() as read:
             view = _RetainedQueryView(
                 self.committer,
-                capture_curator_view(self.committer, _read=read),
+                capture_store_snapshot(self.committer, _read=read),
                 _read=read,
             )
             token = self._current.set(view)
@@ -77,7 +77,7 @@ class RetainedStoreReadScope:
                 self._current.reset(token)
 
 
-class _RetainedQueryView(CuratorView):
+class _RetainedQueryView(FixedStoreView):
     """Use the current query's complete lifecycle proof for ordinary names."""
 
     def step_names(self, pipeline_run_id: str | None) -> dict[int, str]:
@@ -151,7 +151,7 @@ class _ScopedStore(Protocol):
 def with_read_scope[T: _ScopedStore, **P, R](
     method: Callable[Concatenate[T, P], R],
 ) -> Callable[Concatenate[T, P], R]:
-    """Bind ordinary retained queries while preserving fixed curator reads."""
+    """Bind ordinary retained queries while preserving fixed reads."""
 
     @wraps(method)
     def read(self: T, /, *args: P.args, **kwargs: P.kwargs) -> R:

@@ -179,9 +179,8 @@ class RetainedReader:
     """Read through winner/completion evidence without importing recorded code.
 
     ``associated_many`` builds one exact direct-relation view for a batch of
-    boundary inputs. Curator memberships retain their original query seed and
-    acquire only later edges attributed to that exact owner. Frozen creator input
-    captures never become additional derivation or association edges.
+    boundary inputs. Frozen input captures never become additional derivation or
+    association edges.
     """
 
     def __init__(self, committer: RetainedCommitter) -> None:
@@ -401,7 +400,7 @@ class RetainedReader:
     def associated_many(
         self, queries: Sequence[AssociationQuery]
     ) -> tuple[tuple[AcceptedArtifact, ...], ...]:
-        """Combine exact direct edges with curator seeds and verified input aliases."""
+        """Combine exact direct edges with verified input aliases."""
         if not queries:
             return ()
         with self.committer._read_snapshot() as read:
@@ -410,11 +409,14 @@ class RetainedReader:
     def _associated_many(
         self, queries: Sequence[AssociationQuery], read: RetainedReadSnapshot
     ) -> tuple[tuple[AcceptedArtifact, ...], ...]:
-        from artisan.storage.core.curator_view import CuratorView, capture_curator_view
+        from artisan.storage.core.fixed_store_view import (
+            FixedStoreView,
+            capture_store_snapshot,
+        )
 
-        view = CuratorView(
+        view = FixedStoreView(
             self.committer,
-            capture_curator_view(self.committer, _read=read),
+            capture_store_snapshot(self.committer, _read=read),
             _read=read,
         )
         projections = view.projections()

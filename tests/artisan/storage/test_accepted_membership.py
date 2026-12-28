@@ -19,11 +19,11 @@ from artisan.schemas.enums import CachePolicy, TablePath
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.curator_view import (
-    CuratorView,
+from artisan.storage.core.fixed_store_view import (
+    FixedStoreView,
     SuppliedInput,
     ViewOwner,
-    capture_curator_view,
+    capture_store_snapshot,
 )
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.accepted_unit import unit_owner
@@ -52,13 +52,13 @@ def _produce(
     )
 
 
-def _view(committer: RetainedCommitter, run: str) -> CuratorView:
-    view = CuratorView(committer, capture_curator_view(committer))
+def _view(committer: RetainedCommitter, run: str) -> FixedStoreView:
+    view = FixedStoreView(committer, capture_store_snapshot(committer))
     view._pipeline_run_id = run
     return view
 
 
-def _store(view: CuratorView) -> ArtifactStore:
+def _store(view: FixedStoreView) -> ArtifactStore:
     committer = view.committer
     return ArtifactStore(
         committer.delta_root,
@@ -104,7 +104,7 @@ def test_membership_rejects_missing_completed_lifecycle(
         if removed == "terminal"
         else pl.col("step_run_id") != produced.step_run_id
     ).write_delta(path, mode="overwrite")
-    view = CuratorView(committer, capture_curator_view(committer))
+    view = FixedStoreView(committer, capture_store_snapshot(committer))
     with pytest.raises(StoreIntegrityError):
         _store(view).provenance.load_accepted_artifact_ids_by_step("csv")
 

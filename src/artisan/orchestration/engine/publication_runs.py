@@ -54,10 +54,10 @@ from artisan.storage._retained_publication import (
     _write_inspection,
 )
 from artisan.storage.core.artifact_query import ArtifactRef, _parse_metadata
-from artisan.storage.core.curator_view import capture_curator_view
 from artisan.storage.core.execution_source import (
     FailedScientificExecutionSource,
 )
+from artisan.storage.core.fixed_store_view import capture_store_snapshot
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.core.step_history import (
     decode_step_history,
@@ -235,7 +235,7 @@ def _capture_runs(
                 "ownership resolution assertions",
             )
             ownership_resolutions.append(inspected_res)
-        view = capture_curator_view(committer, _read=read)
+        view = capture_store_snapshot(committer, _read=read)
         fingerprint = compute_content_digest(
             canonical_json_bytes(
                 {

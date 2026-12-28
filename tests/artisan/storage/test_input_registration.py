@@ -26,9 +26,9 @@ from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
 from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.curator_view import CuratorView, capture_curator_view
+from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
 from artisan.storage.core.table_schemas import get_physical_schema_for_path
-from artisan.storage.io.curator_external_reads import capture_curator_file
+from artisan.storage.io.carrier_reads import capture_managed_file
 from artisan.storage.io.input_registration import (
     read_registered_inputs,
     recover_input_registration,
@@ -86,11 +86,11 @@ def _source(tmp_path: Path, name: str = "values.csv") -> Path:
     return path
 
 
-def _view(committer: RetainedCommitter) -> CuratorView:
-    return CuratorView(committer, capture_curator_view(committer))
+def _view(committer: RetainedCommitter) -> FixedStoreView:
+    return FixedStoreView(committer, capture_store_snapshot(committer))
 
 
-def _load(view: CuratorView, artifact_id: str) -> FileRefArtifact:
+def _load(view: FixedStoreView, artifact_id: str) -> FileRefArtifact:
     committer = view.committer
     store = ArtifactStore(
         committer.delta_root,
@@ -168,7 +168,7 @@ def test_raw_registration_preserves_order_and_owns_copies(
         artifact = _load(_view(committer), item.artifact_id)
         assert artifact.origin_step_number == 3
         assert artifact.path.startswith(committer.files_root + "/carriers/")
-        with capture_curator_file(_view(committer), artifact) as captured:
+        with capture_managed_file(_view(committer), artifact) as captured:
             assert captured.path.read_bytes() == b"x\n1\n"
     assert _register(committer, backend_fs, paths) == plan
     with pytest.raises(StoreIntegrityError, match="ordered acquisition"):

@@ -7,7 +7,7 @@ import pytest
 from fixtures.retained_inspection import commit_inspection_attempt
 
 from artisan.schemas import CSVArtifact, MetricArtifact
-from artisan.storage.core.curator_membership import ACCEPTED_MEMBERSHIP_SCHEMA
+from artisan.storage.core.accepted_membership import ACCEPTED_MEMBERSHIP_SCHEMA
 from artisan.storage.core.provenance_store import ProvenanceStore
 from artisan.storage.io.retained_commit import RetainedCommitter
 

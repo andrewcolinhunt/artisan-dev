@@ -35,7 +35,7 @@ from artisan.schemas.composites.plan import (
     RoleBinding,
 )
 from artisan.schemas.enums import GroupByStrategy
-from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.execution.result_support import ArtifactResultSupport
 from artisan.schemas.provenance.occurrence import ArtifactOccurrence, OccurrenceAddress
 from artisan.schemas.provenance.projection import (

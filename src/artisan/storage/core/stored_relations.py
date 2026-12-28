@@ -9,8 +9,8 @@ import polars as pl
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.provenance.occurrence import OccurrenceAddress, ReferenceContext
-from artisan.storage.core.curator_provenance import RetainedProjections
-from artisan.storage.core.curator_view import CuratorView, capture_curator_view
+from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
+from artisan.storage.core.projected_edges import RetainedProjections
 from artisan.storage.core.stored_content import read_stored_content
 from artisan.storage.io.retained_commit import RetainedCommitter
 
@@ -26,8 +26,8 @@ class StoredRelations:
         self._committer = committer
         self._artifacts: dict[str, Artifact] = {}
         with committer._read_snapshot() as read:
-            view = CuratorView(
-                committer, capture_curator_view(committer, _read=read), _read=read
+            view = FixedStoreView(
+                committer, capture_store_snapshot(committer, _read=read), _read=read
             )
             self._direct = view.artifact_edges(direct=True).collect()
             self._evidence = _reference_evidence(view.projections())

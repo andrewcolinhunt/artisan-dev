@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
     from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
     from artisan.schemas.execution.storage_config import StorageConfig
-    from artisan.storage.core.curator_view import CuratorView
+    from artisan.storage.core.fixed_store_view import FixedStoreView
     from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import open_configured_store
 from artisan.visualization._read import artifact_membership, read_view, registered_rows
@@ -125,7 +125,7 @@ def inspect_delivery_diagnostics(
         Validated ``DeliveryDiagnostics`` (including ``gpu_host``,
         ``execution_resources``, ``duration_seconds``, and per-invocation
         ``tool_output`` / timings / commands), or ``None`` when optional
-        diagnostics are absent or the execution is a curator.
+        diagnostics are absent.
 
     Raises:
         FileNotFoundError: No completed execution has this ID.
@@ -488,7 +488,7 @@ def _diagnosis(
 
 def _failure_upstream_edges(
     committer: RetainedCommitter,
-    view: CuratorView,
+    view: FixedStoreView,
     failed_steps: list[dict[str, Any]],
 ) -> tuple[list[dict[str, str]], DiagnosisUpstreamScope]:
     """Read failed-output membership and provenance from the same captured view."""

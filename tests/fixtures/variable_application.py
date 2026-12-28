@@ -15,7 +15,7 @@ from artisan.execution.local_software import local_software
 from artisan.operations.base import OperationDefinition
 from artisan.operations.examples import DataGenerator
 from artisan.orchestration.runners import LocalRunner
-from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.specs.input_models import ExecuteInput
 from artisan.storage.core.artifact_store import ArtifactStore
 

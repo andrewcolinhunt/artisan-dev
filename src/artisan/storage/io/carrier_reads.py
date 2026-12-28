@@ -1,4 +1,4 @@
-"""Capture and revalidate selected complete carriers for supported curator reads."""
+"""Capture and revalidate selected complete carriers for supported reads."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ from artisan.storage.io.retained_plan import RetainedCommitPlan
 from artisan.utils.path import uri_join
 
 if TYPE_CHECKING:
-    from artisan.storage.core.curator_view import CuratorView
+    from artisan.storage.core.fixed_store_view import FixedStoreView
 
 
 class CarrierRead(BaseModel):
@@ -54,7 +54,7 @@ class CarrierRead(BaseModel):
 
 
 @dataclass(frozen=True)
-class CapturedCuratorFile:
+class CapturedManagedFile:
     """Original descriptor plus a private, lifetime-owned copy of its carrier."""
 
     artifact: FileRefArtifact
@@ -62,7 +62,9 @@ class CapturedCuratorFile:
     witness: CarrierRead
 
 
-def curator_carrier_read(view: CuratorView, artifact_id: str, uri: str) -> CarrierRead:
+def managed_carrier_read(
+    view: FixedStoreView, artifact_id: str, uri: str
+) -> CarrierRead:
     """Bind a selected location to its exact completed physical owner's inventory."""
     path = TablePath.ARTIFACT_LOCATIONS.value
     rows = (
@@ -71,14 +73,14 @@ def curator_carrier_read(view: CuratorView, artifact_id: str, uri: str) -> Carri
         .collect()
     )
     if rows.height != 1:
-        msg = "Curator carrier read needs one exact captured location"
+        msg = "A carrier read needs one exact captured location"
         raise StoreIntegrityError(msg)
     control = view.controls.filter(
         pl.col("logical_commit_id") == rows["logical_commit_id"][0]
     )
     plan = view.committer._control_plan(control.row(0, named=True))
     if not isinstance(plan, (RetainedCommitPlan, InputRegistrationPlan)):
-        msg = "Curator carrier read lacks a complete managed inventory"
+        msg = "A carrier read lacks a complete managed inventory"
         raise StoreIntegrityError(msg)
     version = next(
         item.version for item in view.snapshot.tables if item.table_path == path
@@ -101,23 +103,23 @@ def curator_carrier_read(view: CuratorView, artifact_id: str, uri: str) -> Carri
     )
     table = plan.table(path)
     if carrier is None or table is None or (artifact_id, uri) not in table.row_keys:
-        msg = "Curator read differs from its completed carrier/location membership"
+        msg = "A carrier read differs from its completed carrier/location membership"
         raise StoreIntegrityError(msg)
     return CarrierRead(artifact_id=artifact_id, uri=uri, carrier=carrier)
 
 
-def verify_curator_carrier_read(view: CuratorView, read: CarrierRead) -> None:
+def verify_carrier_read(view: FixedStoreView, read: CarrierRead) -> None:
     """Recheck exact location authority and complete bytes at acceptance or reuse."""
-    if curator_carrier_read(view, read.artifact_id, read.uri) != read:
-        msg = "Curator carrier witness changed its completed inventory"
+    if managed_carrier_read(view, read.artifact_id, read.uri) != read:
+        msg = "A carrier witness changed its completed inventory"
         raise StoreIntegrityError(msg)
     _verify_bytes(read, read.uri, view.committer.fs)
 
 
 @contextmanager
-def capture_curator_file(
-    view: CuratorView, artifact: FileRefArtifact
-) -> Iterator[CapturedCuratorFile]:
+def capture_managed_file(
+    view: FixedStoreView, artifact: FileRefArtifact
+) -> Iterator[CapturedManagedFile]:
     """Preserve the original URI while owning verified bytes through conversion.
 
     This captures supported filesystem reads; it does not confine arbitrary
@@ -133,7 +135,7 @@ def capture_curator_file(
             .select("uri")
             .collect()
         )
-    with TemporaryDirectory(prefix="artisan-curator-read-") as directory:
+    with TemporaryDirectory(prefix="artisan-read-") as directory:
         target = Path(directory) / "content"
         for uri in sorted(
             set(locations["uri"]),
@@ -143,7 +145,7 @@ def capture_curator_file(
             ),
         ):
             with view.about([artifact_id]):
-                read = curator_carrier_read(view, artifact_id, uri)
+                read = managed_carrier_read(view, artifact_id, uri)
             try:
                 copy_verified_file(
                     artifact_id=artifact_id,
@@ -162,11 +164,11 @@ def capture_curator_file(
             disposable._cached_content = None
             verification = disposable.model_copy(update={"path": str(target)})
             verification.verify_external_content(fs=LocalFileSystem())
-            yield CapturedCuratorFile(disposable, target, read)
+            yield CapturedManagedFile(disposable, target, read)
             _verify_bytes(read, str(target), LocalFileSystem())
             _verify_bytes(read, uri, view.committer.fs)
             return
-    msg = "Curator file input has no readable verified managed carrier"
+    msg = "The file input has no readable verified managed carrier"
     raise ArtifactIntegrityError(msg)
 
 
@@ -177,11 +179,11 @@ def capture_carrier(read: CarrierRead, fs: AbstractFileSystem) -> Iterator[Path]
     Raises:
         ArtifactIntegrityError: If the file is gone or its bytes are not those recorded.
     """
-    with TemporaryDirectory(prefix="artisan-curator-read-") as directory:
+    with TemporaryDirectory(prefix="artisan-read-") as directory:
         target = Path(directory) / "content"
         copy_verified_file(
             artifact_id=read.artifact_id,
-            artifact_type="curator carrier",
+            artifact_type="managed carrier",
             uri=read.uri,
             destination=str(target),
             expected_digest=read.carrier.digest,
@@ -195,7 +197,7 @@ def capture_carrier(read: CarrierRead, fs: AbstractFileSystem) -> Iterator[Path]
 def _verify_bytes(read: CarrierRead, uri: str, fs: AbstractFileSystem) -> None:
     verify_complete_file(
         artifact_id=read.artifact_id,
-        artifact_type="curator carrier",
+        artifact_type="managed carrier",
         uri=uri,
         expected_digest=read.carrier.digest,
         expected_size=read.carrier.size_bytes,
@@ -203,7 +205,7 @@ def _verify_bytes(read: CarrierRead, uri: str, fs: AbstractFileSystem) -> None:
     )
 
 
-def _verify_descriptor(view: CuratorView, artifact: FileRefArtifact) -> None:
+def _verify_descriptor(view: FixedStoreView, artifact: FileRefArtifact) -> None:
     path = ArtifactTypeDef.get_table_path(artifact.artifact_type)
     rows = (
         view.committed(path)
@@ -211,7 +213,7 @@ def _verify_descriptor(view: CuratorView, artifact: FileRefArtifact) -> None:
         .collect()
     )
     if rows.height != 1:
-        msg = "Curator file descriptor lacks unique captured content"
+        msg = "The file descriptor lacks unique captured content"
         raise StoreIntegrityError(msg)
     control = view.controls.filter(
         pl.col("logical_commit_id") == rows["logical_commit_id"][0]
@@ -220,6 +222,6 @@ def _verify_descriptor(view: CuratorView, artifact: FileRefArtifact) -> None:
     if artifact.origin_step_number != plan.expected_origin(
         path, (artifact.artifact_id,)
     ):
-        msg = "Curator file descriptor changed its protected original origin"
+        msg = "The file descriptor changed its protected original origin"
         raise StoreIntegrityError(msg)
     verify_snapshot_effect(plan, path, view.committer._snapshot(path), view.controls)

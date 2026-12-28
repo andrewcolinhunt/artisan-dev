@@ -13,7 +13,7 @@ from artisan.execution.lineage.validation import (
     validate_lineage_integrity,
 )
 from artisan.schemas.artifact.base import Artifact
-from artisan.schemas.execution.curator_result import ArtifactEmission, ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactEmission, ArtifactResult
 from artisan.schemas.provenance.lineage_mapping import LineageMapping
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import (

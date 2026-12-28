@@ -50,7 +50,7 @@ class RunStepStatus(BaseModel):
         started_at: ISO timestamp when this attempt entered ``running`` (or ``pending``).
         elapsed_seconds: Durable duration for terminal steps or live elapsed
             seconds for nonterminal steps on a live store.
-        total_units: Admitted unit count (or ``1`` for a running curator).
+        total_units: Admitted unit count.
         accepted_units: Newly executed winning units committed or selected.
         reused_units: Units satisfied via cache reuse.
         failed_units: Failed or fenced units without an accepted result.

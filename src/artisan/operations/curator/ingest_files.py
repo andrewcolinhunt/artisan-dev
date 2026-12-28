@@ -14,19 +14,19 @@ from typing import TYPE_CHECKING, ClassVar, cast
 
 import polars as pl
 
-from artisan.execution.recording.curator_read_filesystem import CuratorReadFileSystem
+from artisan.execution.recording.captured_read_filesystem import CapturedReadFileSystem
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.file_ref import FileRefArtifact
 from artisan.schemas.artifact.types import ArtifactTypes
-from artisan.schemas.execution.curator_result import (
+from artisan.schemas.execution.artifact_result import (
     ArtifactEmission,
     ArtifactResult,
     ArtifactStreamResult,
 )
 from artisan.schemas.specs.input_spec import InputSpec
-from artisan.storage.core.curator_view import CuratorView
-from artisan.storage.io.curator_external_reads import capture_curator_file
+from artisan.storage.core.fixed_store_view import FixedStoreView
+from artisan.storage.io.carrier_reads import capture_managed_file
 
 if TYPE_CHECKING:
     from fsspec import AbstractFileSystem
@@ -97,7 +97,7 @@ class IngestFiles(OperationDefinition):
 
         file_ref_ids = file_df["artifact_id"].to_list()
         view = getattr(artifact_store, "_view", None)
-        if not isinstance(view, CuratorView):
+        if not isinstance(view, FixedStoreView):
             view = None
         file_refs_by_id = (
             artifact_store._ingest_file_descriptors(file_ref_ids)
@@ -131,7 +131,7 @@ class IngestFiles(OperationDefinition):
         step_number: int,
         fs: AbstractFileSystem,
         *,
-        view: CuratorView | None = None,
+        view: FixedStoreView | None = None,
     ) -> Iterator[ArtifactEmission]:
         """Preserve ordered occurrences without retaining previous emissions."""
         output_role = next(iter(self.outputs))
@@ -159,7 +159,7 @@ class IngestFiles(OperationDefinition):
 
 @contextmanager
 def _conversion_input(
-    artifact: FileRefArtifact, fs: AbstractFileSystem, view: CuratorView | None
+    artifact: FileRefArtifact, fs: AbstractFileSystem, view: FixedStoreView | None
 ) -> Iterator[tuple[FileRefArtifact, AbstractFileSystem]]:
     """Observe supported reads through staging without changing original paths.
 
@@ -169,8 +169,8 @@ def _conversion_input(
     if view is None:
         yield artifact, fs
         return
-    with capture_curator_file(view, artifact) as captured:
-        adapter = CuratorReadFileSystem(
+    with capture_managed_file(view, artifact) as captured:
+        adapter = CapturedReadFileSystem(
             fs,
             captured.witness.uri,
             captured.path,

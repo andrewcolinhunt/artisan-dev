@@ -23,7 +23,7 @@ from artisan.schemas import ExecuteInput, InputSpec, OutputSpec, PostprocessInpu
 from artisan.schemas.artifact.appendable import AppendableArtifact
 from artisan.schemas.artifact.csv import CSVArtifact
 from artisan.schemas.artifact.file_ref import FileRefArtifact
-from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage.core.artifact_store import ArtifactStore

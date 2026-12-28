@@ -16,7 +16,7 @@ from artisan.schemas.artifact.file_ref import FileRefArtifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
 from artisan.storage.core.artifact_hydration import hydrate_artifact_row
-from artisan.storage.core.curator_view import CuratorView, about_artifacts
+from artisan.storage.core.fixed_store_view import FixedStoreView, about_artifacts
 from artisan.storage.core.provenance_store import ProvenanceStore
 from artisan.storage.core.store_read_scope import (
     active_query_view,
@@ -93,14 +93,14 @@ class ArtifactStore:
         return view.artifact_edges(direct=direct)
 
     def _note_wider_read(self) -> None:
-        if isinstance(self._fixed_view, CuratorView):
+        if isinstance(self._fixed_view, FixedStoreView):
             self._fixed_view.note_wider_read()
 
     @property
     def read_beyond_inputs(self) -> bool:
         """Whether a curator's unit asked about anything but its own inputs."""
         view = self._fixed_view
-        return isinstance(view, CuratorView) and view.read_beyond_inputs
+        return isinstance(view, FixedStoreView) and view.read_beyond_inputs
 
     @property
     def base_path(self) -> str:
@@ -143,7 +143,7 @@ class ArtifactStore:
         """
         if self._unit_fs is not None:
             return cast("AbstractFileSystem", self._unit_fs)
-        if isinstance(self._view, CuratorView):
+        if isinstance(self._view, FixedStoreView):
             self._view.note_wider_read()
         return self._fs
 
@@ -154,7 +154,7 @@ class ArtifactStore:
         Raises:
             ArtifactIntegrityError: If a file of an input was not as recorded.
         """
-        assert isinstance(self._view, CuratorView)
+        assert isinstance(self._view, FixedStoreView)
         self._unit_fs = UnitFileSystem(self._view, self._fs, directory)
         try:
             yield
@@ -231,7 +231,7 @@ class ArtifactStore:
     def _as_supplied(self, row: dict[str, Any]) -> dict[str, Any]:
         """Leave out the origin step for a curator's unit, as for any other unit."""
         view = self._view
-        if isinstance(view, CuratorView) and view.unit_inputs is not None:
+        if isinstance(view, FixedStoreView) and view.unit_inputs is not None:
             return {**row, "origin_step_number": None}
         return row
 
@@ -303,8 +303,8 @@ class ArtifactStore:
         IngestFiles owns the subsequent verified capture and supported filesystem
         read scope. Ordinary artifact hydration still counts as a wider read.
         """
-        if not isinstance(self._view, CuratorView):
-            msg = "Captured ingestion requires a frozen curator view"
+        if not isinstance(self._view, FixedStoreView):
+            msg = "Captured ingestion requires a fixed store view"
             raise ValueError(msg)
         rows = (
             self._scan(ArtifactTypeDef.get_table_path("file_ref"))
@@ -381,7 +381,7 @@ class ArtifactStore:
     def _location_uris(
         self, artifact_id: str, candidate_locations: pl.DataFrame | None = None
     ) -> list[str]:
-        if isinstance(self._view, CuratorView):
+        if isinstance(self._view, FixedStoreView):
             self._view.note_wider_read()
         rows = (
             self._scan(TablePath.ARTIFACT_LOCATIONS)

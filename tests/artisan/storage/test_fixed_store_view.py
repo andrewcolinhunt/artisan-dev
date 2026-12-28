@@ -22,7 +22,7 @@ from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.store_snapshot import StoreSnapshot
 from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.curator_view import CuratorView, capture_curator_view
+from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
 from artisan.storage.io.retained_commit import RetainedCommitter
 
 
@@ -32,7 +32,7 @@ def _store(committer: RetainedCommitter) -> ArtifactStore:
         fs=committer.fs,
         storage_options=committer.storage_options,
         files_root=committer.files_root,
-        _view=CuratorView(committer, capture_curator_view(committer)),
+        _view=FixedStoreView(committer, capture_store_snapshot(committer)),
     )
 
 
@@ -98,20 +98,20 @@ def test_curator_view_excludes_later_complete_content(
 ) -> None:
     fs, storage, root = raw_backend_fs
     committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
-    empty = capture_curator_view(committer)
+    empty = capture_store_snapshot(committer)
     case = retained_case(tmp_path, kind="alias")
     _, receipt = admit_read_case(committer, case, step_run_id="a" * 32)
     committer.accept(receipt)
-    populated = capture_curator_view(committer)
+    populated = capture_store_snapshot(committer)
     assert empty != populated
     assert (
-        CuratorView(committer, empty)
+        FixedStoreView(committer, empty)
         .scan(TablePath.ARTIFACT_INDEX)
         .collect()
         .is_empty()
     )
     assert (
-        CuratorView(committer, populated)
+        FixedStoreView(committer, populated)
         .scan(TablePath.ARTIFACT_INDEX)
         .collect()
         .height
@@ -124,14 +124,14 @@ def test_curator_view_excludes_later_complete_content(
     _, second = admit_read_case(committer, later, step_run_id="b" * 32)
     committer.accept(second)
     frozen_ids = (
-        CuratorView(committer, reopened)
+        FixedStoreView(committer, reopened)
         .scan(TablePath.ARTIFACT_INDEX)
         .select("artifact_id")
         .collect()["artifact_id"]
         .to_list()
     )
     assert frozen_ids == [next(iter(case.boundary.values())).artifact_id]
-    assert CuratorView(committer, capture_curator_view(committer)).scan(
+    assert FixedStoreView(committer, capture_store_snapshot(committer)).scan(
         TablePath.ARTIFACT_INDEX
     ).collect().height > len(frozen_ids)
 
@@ -145,7 +145,7 @@ def test_curator_view_rejects_changed_complete_owner(
         committer, retained_case(tmp_path, kind="alias"), step_run_id="a" * 32
     )
     committer.accept(receipt)
-    snapshot = capture_curator_view(committer)
+    snapshot = capture_store_snapshot(committer)
     changed = snapshot.model_copy(
         update={
             "controls": (
@@ -154,7 +154,7 @@ def test_curator_view_rejects_changed_complete_owner(
         }
     )
     with pytest.raises(StoreIntegrityError, match="differs from its completed plan"):
-        CuratorView(committer, changed)
+        FixedStoreView(committer, changed)
 
 
 def test_curator_step_names_keep_captured_absence_without_hiding_terminal_controls(
@@ -163,7 +163,7 @@ def test_curator_step_names_keep_captured_absence_without_hiding_terminal_contro
     fs, storage, root = raw_backend_fs
     committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
     fs.rm(f"{committer.delta_root}/{TablePath.STEPS.value}", recursive=True)
-    before = capture_curator_view(committer)
+    before = capture_store_snapshot(committer)
     assert before.table(TablePath.STEPS.value) is None
     committer.create_table(TablePath.STEPS.value)
 
@@ -172,10 +172,10 @@ def test_curator_step_names_keep_captured_absence_without_hiding_terminal_contro
     )
     committer.accept(receipts[0])
     results.publish_step_result(admitted.step_run_id)
-    after = capture_curator_view(committer)
+    after = capture_store_snapshot(committer)
 
-    assert CuratorView(committer, before).step_names(None) == {}
-    assert CuratorView(committer, after).step_names(None) == {7: "produce"}
+    assert FixedStoreView(committer, before).step_names(None) == {}
+    assert FixedStoreView(committer, after).step_names(None) == {7: "produce"}
     missing = after.model_copy(
         update={
             "tables": tuple(
@@ -184,4 +184,4 @@ def test_curator_step_names_keep_captured_absence_without_hiding_terminal_contro
         }
     )
     with pytest.raises(StoreIntegrityError, match="exact captured table version"):
-        CuratorView(committer, missing).step_names(None)
+        FixedStoreView(committer, missing).step_names(None)

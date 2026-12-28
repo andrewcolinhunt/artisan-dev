@@ -22,7 +22,7 @@ from artisan.schemas.artifact.external_descriptor import (
     PreparedExternalFiles,
 )
 from artisan.schemas.artifact.registry import ArtifactTypeDef
-from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.execution.result_support import ArtifactResultSupport
 from artisan.schemas.provenance.occurrence import OccurrenceAddress, ReferenceContext
 from artisan.schemas.provenance.projection import (

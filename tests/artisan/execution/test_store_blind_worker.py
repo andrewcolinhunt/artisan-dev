@@ -52,8 +52,8 @@ from artisan.execution.worker_bootstrap import serialize_worker_call
 from artisan.operations.curator import Filter, Merge
 from artisan.operations.examples import DataGenerator
 from artisan.orchestration import PipelineManager, replay_execution
-from artisan.orchestration._creator_step import CreatorStep
 from artisan.orchestration._step_queue import RunSteps
+from artisan.orchestration._unit_step import UnitStep
 from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
 from artisan.orchestration.engine.pipeline_submission import freeze_submission
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
@@ -619,7 +619,7 @@ def test_creator_step_rejects_seal_uri_outside_staging_root(
         output_roles_json='["structure"]',
         output_types_json='{"structure":"csv"}',
     )
-    step = CreatorStep(
+    step = UnitStep(
         record,
         source=freeze_submission(
             Transform,
@@ -792,7 +792,7 @@ def test_creator_step_publishes_inline_diagnostics_before_progress_failure_for_a
         output_roles_json='["metrics","structure"]',
         output_types_json='{"metrics":"metric","structure":"csv"}',
     )
-    step = CreatorStep(
+    step = UnitStep(
         record,
         source=freeze_submission(
             PredictMeasure,

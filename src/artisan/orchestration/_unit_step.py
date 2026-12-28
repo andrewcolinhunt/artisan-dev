@@ -43,7 +43,7 @@ from artisan.execution.recording.retained_replay import (
 from artisan.orchestration._run_display import StepProgress
 from artisan.orchestration.engine.pipeline_inputs import (
     capture_stored_associations,
-    resolve_creator_inputs,
+    resolve_step_inputs,
     resolve_stored_inputs,
 )
 from artisan.orchestration.engine.pipeline_submission import CapturedStepRequest
@@ -103,7 +103,7 @@ from artisan.storage.cache.retained_lookup import (
     lookup_units,
 )
 from artisan.storage.cache.retained_reuse import verify_cache_source
-from artisan.storage.core.curator_view import capture_store_view
+from artisan.storage.core.fixed_store_view import capture_store_view
 from artisan.storage.io.admission import (
     ProducerVerifier,
     publish_admission,
@@ -142,8 +142,8 @@ class _RunningPack:
     unstarted: list[AdmittedAssignment] = field(default_factory=list)
 
 
-class CreatorStep:
-    """Run a creator attempt and retain its workers until cleanup is confirmed."""
+class UnitStep:
+    """Run a step attempt and retain its workers until cleanup is confirmed."""
 
     replay_diagnostic: RetainedReplayDiagnostic | None
 
@@ -362,7 +362,7 @@ class CreatorStep:
         dispatch: AssignmentDispatch,
         storage: StorageConfig | None = None,
         runner_resources: RunnerResources | None = None,
-    ) -> CreatorStep:
+    ) -> UnitStep:
         """Run one frozen unit under a fresh, isolated diagnostic pipeline owner."""
         recipe = replay.plan.recipe
         record = StepStartRecord(
@@ -425,7 +425,7 @@ class CreatorStep:
                     stored, plan.recipe, associated, step_run_id=self.record.step_run_id
                 ),
             )
-        roles = resolve_creator_inputs(
+        roles = resolve_step_inputs(
             source.inputs,
             record=self.record,
             committer=self.tracker.committer,

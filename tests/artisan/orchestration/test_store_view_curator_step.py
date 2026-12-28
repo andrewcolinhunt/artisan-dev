@@ -35,7 +35,7 @@ from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepSt
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage.core import committed_scan
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.curator_view import CuratorView
+from artisan.storage.core.fixed_store_view import FixedStoreView
 from artisan.storage.core.provenance_store import ProvenanceStore
 from artisan.storage.io.admission import read_admission_record
 from artisan.storage.io.step_admission import read_step_admission
@@ -160,7 +160,7 @@ def test_the_store_answers_for_the_run_of_the_step(
 
 
 def _own(store: ArtifactStore) -> list[str]:
-    assert isinstance(store._fixed_view, CuratorView)
+    assert isinstance(store._fixed_view, FixedStoreView)
     return sorted(store._fixed_view.unit_inputs or ())
 
 

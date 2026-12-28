@@ -58,7 +58,7 @@ from artisan.schemas.specs.input_models import (
 )
 from artisan.schemas.specs.input_spec import InputSpec
 from artisan.schemas.specs.output_spec import OutputSpec
-from artisan.storage.core.curator_view import CuratorView, capture_curator_view
+from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
 from artisan.storage.core.step_history import read_step_history, select_current_steps
 from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.storage.io.retained_store import open_configured_store
@@ -241,8 +241,8 @@ def load_artifact_edges(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
     )
     with committer._read_snapshot() as read:
-        view = CuratorView(
-            committer, capture_curator_view(committer, _read=read), _read=read
+        view = FixedStoreView(
+            committer, capture_store_snapshot(committer, _read=read), _read=read
         )
         edges = view.artifact_edges(direct=False)
         if target_ids is not None:
@@ -338,8 +338,8 @@ def get_artifact_edges(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
     )
     with committer._read_snapshot() as read:
-        view = CuratorView(
-            committer, capture_curator_view(committer, _read=read), _read=read
+        view = FixedStoreView(
+            committer, capture_store_snapshot(committer, _read=read), _read=read
         )
         return (
             view.artifact_edges(direct=False)

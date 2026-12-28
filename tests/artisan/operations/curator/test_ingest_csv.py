@@ -21,7 +21,7 @@ from fsspec.implementations.local import LocalFileSystem
 
 from artisan.operations.curator import IngestCSV
 from artisan.schemas.artifact import FileRefArtifact
-from artisan.schemas.execution.curator_result import ArtifactStreamResult
+from artisan.schemas.execution.artifact_result import ArtifactStreamResult
 from artisan.utils.hashing import compute_content_digest
 
 

@@ -11,7 +11,7 @@ from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
 from artisan.storage.core.committed_scan import verify_snapshot_effect
-from artisan.storage.core.curator_view import CuratorView
+from artisan.storage.core.fixed_store_view import FixedStoreView
 from artisan.storage.core.table_schemas import get_physical_schema_for_path
 from artisan.storage.io.commit_contract import LogicalEffect
 from artisan.storage.io.delta_files import DeltaSnapshot
@@ -21,7 +21,7 @@ from artisan.utils.path import uri_join
 class RegisteredContent:
     """Validate only selected registered rows, retaining authority within this call."""
 
-    def __init__(self, view: CuratorView) -> None:
+    def __init__(self, view: FixedStoreView) -> None:
         self.view = view
         self.artifacts: dict[str, Artifact] = {}
         self._plans: dict[str, LogicalEffect] = {}

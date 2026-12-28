@@ -37,7 +37,7 @@ from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.operations.curator.ingest_csv import IngestCSV
 from artisan.operations.curator.merge import Merge
 from artisan.operations.examples.wait_tool import WaitTool
-from artisan.orchestration import _creator_step as creator_module
+from artisan.orchestration import _unit_step as creator_module
 from artisan.orchestration.engine.current_outputs import (
     StepAttemptOutputs,
     read_current_step_outputs,
@@ -57,7 +57,7 @@ from artisan.orchestration.runners.assignment import (
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.metric import MetricArtifact
 from artisan.schemas.enums import CachePolicy, GroupByStrategy
-from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.orchestration.output_reference import OutputReference
@@ -798,7 +798,7 @@ def test_cancel_after_input_resolution_skips_partitioning(
     pipeline, runner = _pipeline(tmp_path)
     resolved = threading.Event()
     release = threading.Event()
-    resolve_inputs = creator_module.resolve_creator_inputs
+    resolve_inputs = creator_module.resolve_step_inputs
 
     def pause_after_resolution(
         inputs: FrozenPipelineInputs, **kwargs: Any
@@ -811,9 +811,7 @@ def test_cancel_after_input_resolution_skips_partitioning(
     def unexpected_partition(*args: object, **kwargs: object) -> None:
         pytest.fail("Cancelled step started partitioning inputs")
 
-    monkeypatch.setattr(
-        creator_module, "resolve_creator_inputs", pause_after_resolution
-    )
+    monkeypatch.setattr(creator_module, "resolve_step_inputs", pause_after_resolution)
     monkeypatch.setattr(creator_module, "prepare_step_inputs", unexpected_partition)
     with pipeline:
         future = pipeline.submit(Transform, inputs={"structure": [structure(0)]})
@@ -833,7 +831,7 @@ def test_pipeline_cancel_before_empty_skip_wins_before_step_cancel_arrives(
     resolved, release_resolution = threading.Event(), threading.Event()
     cancelling, release_cancel = threading.Event(), threading.Event()
     original_resolve = creator_module.resolve_stored_inputs
-    original_cancel = creator_module.CreatorStep.cancel
+    original_cancel = creator_module.UnitStep.cancel
     cancellation_thread: threading.Thread | None = None
 
     def request_cancellation() -> tuple[CancellationAcknowledgement, ...]:
@@ -853,14 +851,14 @@ def test_pipeline_cancel_before_empty_skip_wins_before_step_cancel_arrives(
         source = pipeline.run(_EmptyStructure, inputs={"structure": [structure(0)]})
 
         def pause_cancel(
-            self: creator_module.CreatorStep,
+            self: creator_module.UnitStep,
         ) -> CancellationAcknowledgement:
             if threading.current_thread() is cancellation_thread:
                 cancelling.set()
                 assert release_cancel.wait(10)
             return original_cancel(self)
 
-        monkeypatch.setattr(creator_module.CreatorStep, "cancel", pause_cancel)
+        monkeypatch.setattr(creator_module.UnitStep, "cancel", pause_cancel)
         monkeypatch.setattr(creator_module, "resolve_stored_inputs", pause_resolved)
         consumer = pipeline.submit(
             ReadLinks, inputs={"items": source.output("structure")}

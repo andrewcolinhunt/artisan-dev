@@ -19,7 +19,7 @@ from artisan.execution.invocation import ExecuteFailure
 from artisan.operations.base import OperationDefinition, PerArtifact
 from artisan.operations.lineage import match_outputs_to_inputs_by_stem
 from artisan.schemas.artifact.metric import MetricArtifact
-from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.specs.input_models import (
     ExecuteInput,
     FrozenInputContext,

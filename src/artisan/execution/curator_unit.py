@@ -25,11 +25,11 @@ from artisan.execution.utils import validate_passthrough_result
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.provenance import ArtifactProvenanceEdge
-from artisan.schemas.execution.curator_result import (
+from artisan.schemas.execution.artifact_result import (
     ArtifactResult,
     ArtifactStreamResult,
-    PassthroughResult,
 )
+from artisan.schemas.execution.curator_result import PassthroughResult
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import (
     BoundaryProjection,

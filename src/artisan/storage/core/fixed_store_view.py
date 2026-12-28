@@ -1,4 +1,4 @@
-"""Fixed completion-aware table views for ordinary store-bound curator queries."""
+"""Fixed completion-aware table views for queries of one store."""
 
 from __future__ import annotations
 
@@ -23,16 +23,16 @@ from artisan.schemas.execution.store_snapshot import (
 )
 from artisan.schemas.execution.store_view import StoreView
 from artisan.schemas.provenance.projection import AcceptedOccurrence
-from artisan.storage.core.committed_scan import _visibility_expression
-from artisan.storage.core.curator_lineage import AcceptedLineage, accepted_lineage
-from artisan.storage.core.curator_membership import (
+from artisan.storage.core.accepted_lineage import AcceptedLineage, accepted_lineage
+from artisan.storage.core.accepted_membership import (
     ACCEPTED_MEMBERSHIP_SCHEMA,
     ACCEPTED_STEP_VIEW,
     accepted_step_frame,
     current_states,
     owning_pipeline_run,
 )
-from artisan.storage.core.curator_provenance import (
+from artisan.storage.core.committed_scan import _visibility_expression
+from artisan.storage.core.projected_edges import (
     RetainedProjections,
     artifact_edges,
     capture_retained_projections,
@@ -71,7 +71,7 @@ def open_store_view(
     view: StoreView,
     *,
     _read: RetainedReadSnapshot | None = None,
-) -> CuratorView:
+) -> FixedStoreView:
     """Show the store as it was when the view was taken, from its current tables.
 
     Raises:
@@ -80,15 +80,15 @@ def open_store_view(
     if _read is None:
         with committer._read_snapshot() as read:
             snapshot = open_store_view(committer, view, _read=read).snapshot
-        return CuratorView(committer, snapshot, sequence=view.sequence)
+        return FixedStoreView(committer, snapshot, sequence=view.sequence)
     if _commits_digest(_read.controls, view.sequence) != view.commits_digest:
         msg = (
             "A commit that this step could see when it was admitted is missing from "
             "the store or has changed"
         )
         raise StoreIntegrityError(msg)
-    snapshot = capture_curator_view(committer, sequence=view.sequence, _read=_read)
-    return CuratorView(committer, snapshot, sequence=view.sequence, _read=_read)
+    snapshot = capture_store_snapshot(committer, sequence=view.sequence, _read=_read)
+    return FixedStoreView(committer, snapshot, sequence=view.sequence, _read=_read)
 
 
 def _commits_digest(controls: pl.DataFrame, sequence: int) -> str:
@@ -99,7 +99,7 @@ def _commits_digest(controls: pl.DataFrame, sequence: int) -> str:
     return compute_content_digest(canonical_json_bytes(rows.rows()))
 
 
-def capture_curator_view(
+def capture_store_snapshot(
     committer: RetainedCommitter,
     *,
     sequence: int | None = None,
@@ -111,10 +111,10 @@ def capture_curator_view(
     """
     if _read is None:
         with committer._read_snapshot() as read:
-            return capture_curator_view(committer, sequence=sequence, _read=read)
+            return capture_store_snapshot(committer, sequence=sequence, _read=read)
     _read.require_committer(committer)
     paths = set(retained_table_paths()) | {table.value for table in FRAMEWORK_SCHEMAS}
-    return capture_curator_tables(
+    return capture_table_versions(
         _read,
         (
             path
@@ -125,7 +125,7 @@ def capture_curator_view(
     )
 
 
-def capture_curator_tables(
+def capture_table_versions(
     read: RetainedReadSnapshot,
     table_paths: Iterable[str],
     *,
@@ -162,7 +162,7 @@ def about_artifacts[S: ArtifactStore | ProvenanceStore, **P, R](
     def read(self: S, /, *args: P.args, **kwargs: P.kwargs) -> R:
         view = self._view
         named = args[0] if args else kwargs.get(name)
-        if not isinstance(view, CuratorView) or named is None:
+        if not isinstance(view, FixedStoreView) or named is None:
             return method(self, *args, **kwargs)
         ids = [named] if isinstance(named, str) else cast("Iterable[str]", named)
         with view.about(ids):
@@ -193,7 +193,7 @@ class ViewOwner:
     inputs: tuple[SuppliedInput, ...]
 
 
-class CuratorView:
+class FixedStoreView:
     """Read a fixed visible row set without hydrating unrelated artifact content."""
 
     def __init__(
@@ -217,13 +217,13 @@ class CuratorView:
         for owner in self.snapshot.controls:
             found = by_id.get(owner.logical_commit_id, ())
             if len(found) != 1:
-                msg = "Frozen curator owner is no longer present"
+                msg = "A commit in this store view is no longer present"
                 raise StoreIntegrityError(msg)
             row = found[0]
             if row["state"] != "complete" or any(
                 row[name] != value for name, value in owner.model_dump().items()
             ):
-                msg = "Frozen curator owner differs from its completed plan"
+                msg = "A commit in this store view differs from its completed plan"
                 raise StoreIntegrityError(msg)
         self.controls = current.filter(
             pl.col("logical_commit_id").is_in(
@@ -352,7 +352,7 @@ class CuratorView:
             or fs is not self.committer.fs
             or storage_options != self.committer.storage_options
         ):
-            msg = "Curator query view belongs to another store binding"
+            msg = "The query view belongs to another store binding"
             raise StoreIntegrityError(msg)
         assert_retained_store(root, fs)
 
@@ -453,6 +453,6 @@ class CuratorView:
             )
         )
         if dict(scan.collect_schema()) != schema:
-            msg = "Frozen curator table has an unexpected registered schema"
+            msg = "A table in this store view has an unexpected registered schema"
             raise StoreIntegrityError(msg)
         return scan

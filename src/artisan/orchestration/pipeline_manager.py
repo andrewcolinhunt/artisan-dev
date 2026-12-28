@@ -1,4 +1,4 @@
-"""Pipeline coordination over admitted scientific and curator execution."""
+"""Pipeline coordination over admitted execution."""
 
 from __future__ import annotations
 
@@ -30,10 +30,10 @@ from artisan.execution.assignment_transport import (
     AssignmentDispatch,
     PipelineDispatch,
 )
-from artisan.orchestration._creator_step import CreatorStep
 from artisan.orchestration._run_display import StepProgress, run_footer
 from artisan.orchestration._run_output import RunOutput
 from artisan.orchestration._step_queue import RunSteps
+from artisan.orchestration._unit_step import UnitStep
 from artisan.orchestration.engine.pipeline_inputs import (
     FrozenPipelineInputs,
     PipelineInputs,
@@ -324,20 +324,20 @@ class PipelineManager:
                 self._dispatch.application_modules,
                 name,
             )
-            step = CreatorStep(
+            step = UnitStep(
                 record,
                 source=request,
                 tracker=self._tracker,
                 runner=runner,
-                dispatch=self._creator_dispatch(),
+                dispatch=self._unit_dispatch(),
                 storage=self._dispatch.storage,
             )
             return self._queue_step(step)
 
-    def _creator_dispatch(self) -> AssignmentDispatch:
+    def _unit_dispatch(self) -> AssignmentDispatch:
         return self._dispatch.for_assignments()
 
-    def _queue_step(self, execution: CreatorStep) -> StepFuture:
+    def _queue_step(self, execution: UnitStep) -> StepFuture:
         """Retain one controller under this manager's run and cleanup ownership."""
         with self._log_context(), self._steps.lock:
             if self._closed:
@@ -346,7 +346,7 @@ class PipelineManager:
             if (
                 execution.tracker.committer is not self._committer
                 or execution.tracker._pipeline_run_id != self.config.pipeline_run_id
-                or execution.dispatch != self._creator_dispatch()
+                or execution.dispatch != self._unit_dispatch()
             ):
                 msg = "Execution controller belongs to another pipeline owner"
                 raise ValueError(msg)
@@ -866,14 +866,14 @@ class PipelineManager:
         )
 
     def cancel_unit(self, attempt: AssignmentAttempt) -> CancellationAcknowledgement:
-        """Cancel one dispatched creator unit by its exact admitted identity."""
+        """Cancel one dispatched unit by its exact admitted identity."""
         if self._committer.closed:
             return CancellationAcknowledgement(
                 CancellationStatus.REJECTED, "This pipeline is closed"
             )
         with self._steps.lock:
             execution = self._steps.attempts.get(attempt.assignment.step_run_id)
-        if not isinstance(execution, CreatorStep):
+        if not isinstance(execution, UnitStep):
             return CancellationAcknowledgement(
                 CancellationStatus.REJECTED,
                 "This pipeline does not own the selected unit",

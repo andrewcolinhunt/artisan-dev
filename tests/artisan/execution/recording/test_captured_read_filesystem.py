@@ -10,7 +10,7 @@ from typing import Literal
 import pytest
 from fsspec.implementations.local import LocalFileSystem
 
-from artisan.execution.recording.curator_read_filesystem import CuratorReadFileSystem
+from artisan.execution.recording.captured_read_filesystem import CapturedReadFileSystem
 
 
 @pytest.mark.parametrize("mode", ["rb", "r", "raw", "detach"])
@@ -21,7 +21,7 @@ def test_captured_stream_reads_names_and_owned_closure(
     capture.write_bytes(b"value\n1\n")
     source_uri = "file:///authored/source.csv"
     exclusions: list[str] = []
-    adapter = CuratorReadFileSystem(
+    adapter = CapturedReadFileSystem(
         LocalFileSystem(),
         source_uri,
         capture,
@@ -48,7 +48,7 @@ def test_protocol_stripped_open_keeps_original_source_name(tmp_path: Path) -> No
     source_uri = "file:///authored/source.csv"
     fs = LocalFileSystem()
     with closing(
-        CuratorReadFileSystem(
+        CapturedReadFileSystem(
             fs,
             source_uri,
             capture,

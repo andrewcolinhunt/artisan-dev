@@ -28,7 +28,7 @@ from artisan.orchestration import (
     abandon_unfinished_step,
     run_status,
 )
-from artisan.orchestration import _creator_step as creator_step_mod
+from artisan.orchestration import _unit_step as creator_step_mod
 from artisan.orchestration.engine.publication_runs import publication_run_status
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas import (

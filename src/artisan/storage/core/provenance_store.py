@@ -13,7 +13,7 @@ import polars as pl
 from fsspec import AbstractFileSystem
 
 from artisan.schemas.enums import TablePath
-from artisan.storage.core.curator_view import CuratorView, about_artifacts
+from artisan.storage.core.fixed_store_view import FixedStoreView, about_artifacts
 from artisan.storage.core.store_read_scope import (
     active_query_view,
     bind_store_reads,
@@ -22,7 +22,7 @@ from artisan.storage.core.store_read_scope import (
 )
 
 if TYPE_CHECKING:
-    from artisan.storage.core.curator_lineage import AcceptedLineage
+    from artisan.storage.core.accepted_lineage import AcceptedLineage
     from artisan.storage.core.query_view import QueryScope, QueryView
 
 
@@ -476,7 +476,7 @@ class ProvenanceStore:
             stores select the latest run and have no curator inputs.
         """
         view = self._view
-        if not isinstance(view, CuratorView):
+        if not isinstance(view, FixedStoreView):
             msg = "Accepted lineage requires an active query of a live store"
             raise RuntimeError(msg)
         return view.accepted_lineage(before_step=before_step)

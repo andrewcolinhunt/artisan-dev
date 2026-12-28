@@ -28,7 +28,7 @@ from artisan.execution.recording.delivery_diagnostics import (
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.external_descriptor import PreparedExternalFiles
-from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.specs.input_models import FrozenInputContext
 from artisan.utils.command_supervisor import (
     check_command_scope,

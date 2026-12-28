@@ -27,13 +27,13 @@ from artisan.schemas.provenance.projection import AcceptedOccurrence
 from artisan.schemas.specs.input_defaults import capture_input_defaults
 from artisan.schemas.specs.input_spec import InputSpec
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.curator_view import CuratorView, capture_curator_view
+from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
 from artisan.storage.core.registered_content import RegisteredContent
 from artisan.storage.core.retained_reader import AcceptedArtifact, StoredArtifact
 from artisan.storage.core.step_history import current_step_state, read_step_attempt
-from artisan.storage.io.curator_external_reads import (
-    curator_carrier_read,
-    verify_curator_carrier_read,
+from artisan.storage.io.carrier_reads import (
+    managed_carrier_read,
+    verify_carrier_read,
 )
 from artisan.storage.io.input_registration import register_raw_inputs
 from artisan.storage.io.retained_commit import RetainedCommitter
@@ -194,7 +194,7 @@ def complete_pipeline_inputs(
     return FrozenPipelineInputs(tuple(roles), inputs.raw_paths)
 
 
-def resolve_creator_inputs(
+def resolve_step_inputs(
     inputs: FrozenPipelineInputs,
     *,
     record: StepStartRecord,
@@ -283,8 +283,8 @@ def capture_stored_associations(
     if not requests:
         return {}
     with committer._read_snapshot() as read:
-        view = CuratorView(
-            committer, capture_curator_view(committer, _read=read), _read=read
+        view = FixedStoreView(
+            committer, capture_store_snapshot(committer, _read=read), _read=read
         )
         store = ArtifactStore(
             committer.delta_root,
@@ -456,9 +456,9 @@ def _registered(
     _read: RetainedReadSnapshot | None = None,
 ) -> RegisteredContent:
     content = RegisteredContent(
-        CuratorView(
+        FixedStoreView(
             committer,
-            capture_curator_view(committer, _read=_read),
+            capture_store_snapshot(committer, _read=_read),
             _read=_read,
         )
     )
@@ -518,9 +518,7 @@ def _hydrate_external(content: RegisteredContent, ids: set[str]) -> None:
                 msg = "Hydrated input differs from its captured registered content"
                 raise StoreIntegrityError(msg)
             uri = cast(str, artifact._managed_location)
-            verify_curator_carrier_read(
-                view, curator_carrier_read(view, artifact_id, uri)
-            )
+            verify_carrier_read(view, managed_carrier_read(view, artifact_id, uri))
             content.artifacts[artifact_id] = artifact
 
 

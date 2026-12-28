@@ -17,7 +17,7 @@ from artisan.errors import ArtisanError, ErrorCode, StoreIntegrityError
 from artisan.execution.assignment_transport import PipelineDispatch
 from artisan.execution.recording.retained_replay import read_replay_diagnostic
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.orchestration._creator_step import CreatorStep
+from artisan.orchestration._unit_step import UnitStep
 from artisan.orchestration.engine.retained_execution_query import (
     read_retained_execution_membership,
 )
@@ -145,7 +145,7 @@ def replay_execution(
                 ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
                 "Supplied root operation differs from the captured root",
             )
-        execution = CreatorStep.from_replay(
+        execution = UnitStep.from_replay(
             captured,
             committer=committer,
             runner=runner,
@@ -197,7 +197,7 @@ def replay_execution(
 
 def _open_manager(
     committer: RetainedCommitter,
-    execution: CreatorStep,
+    execution: UnitStep,
     dispatch: PipelineDispatch,
     runner: AssignmentRunner,
 ) -> PipelineManager:

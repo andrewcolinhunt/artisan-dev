@@ -6,7 +6,7 @@ from fsspec.implementations.local import LocalFileSystem
 
 from artisan.schemas.execution.admission import AdmissionRecord
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.curator_view import open_store_view
+from artisan.storage.core.fixed_store_view import open_store_view
 from artisan.storage.io.retained_store import open_retained_store
 
 

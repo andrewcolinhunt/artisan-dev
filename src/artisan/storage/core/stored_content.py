@@ -14,7 +14,7 @@ from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
 from artisan.storage.core.artifact_hydration import ordered_locations
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.curator_view import CuratorView, capture_curator_view
+from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
 from artisan.storage.io.input_registration_plan import InputRegistrationPlan
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 from artisan.storage.io.retained_read import RetainedReadSnapshot
@@ -80,15 +80,15 @@ def verify_stored_content(types: Mapping[str, str], read: RetainedReadSnapshot) 
         _verify_located_carriers(_readable_locations(backed, view, read), view, read)
 
 
-def _content_view(read: RetainedReadSnapshot) -> CuratorView:
+def _content_view(read: RetainedReadSnapshot) -> FixedStoreView:
     committer = read.committer
-    return CuratorView(
-        committer, capture_curator_view(committer, _read=read), _read=read
+    return FixedStoreView(
+        committer, capture_store_snapshot(committer, _read=read), _read=read
     )
 
 
 def _readable_locations(
-    artifact_ids: Collection[str], view: CuratorView, read: RetainedReadSnapshot
+    artifact_ids: Collection[str], view: FixedStoreView, read: RetainedReadSnapshot
 ) -> dict[str, str]:
     """Choose the location that hydration would read for each external artifact."""
     committer = read.committer
@@ -114,7 +114,7 @@ def _readable_locations(
 
 def _verify_content_owners(
     types: Mapping[str, str],
-    view: CuratorView,
+    view: FixedStoreView,
     read: RetainedReadSnapshot,
     verified: str | None,
 ) -> None:
@@ -154,7 +154,7 @@ def _verify_content_owners(
 
 
 def _verify_located_carriers(
-    locations: Mapping[str, str], view: CuratorView, read: RetainedReadSnapshot
+    locations: Mapping[str, str], view: FixedStoreView, read: RetainedReadSnapshot
 ) -> None:
     """Verify the complete file at the one location selected for each artifact."""
     selected = pl.DataFrame(

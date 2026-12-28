@@ -22,7 +22,7 @@ from artisan.orchestration.engine.current_outputs import read_current_step_outpu
 from artisan.orchestration.engine.pipeline_inputs import (
     StoredInput,
     normalize_pipeline_inputs,
-    resolve_creator_inputs,
+    resolve_step_inputs,
     resolve_stored_inputs,
 )
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
@@ -174,7 +174,7 @@ def test_exact_reference_expansion_preserves_duplicates_after_later_retry(
     newer.publish_step_result(
         new_admission.step_run_id, failures={0: StepUnitFailure(error="failed retry")}
     )
-    resolved = resolve_creator_inputs(
+    resolved = resolve_step_inputs(
         frozen,
         record=_pending(committer),
         committer=committer,
@@ -229,7 +229,7 @@ def test_exact_reference_rejects_wrong_role_or_type(
         store_identity=committer.store_identity,
     )
     with pytest.raises((ValueError, StoreIntegrityError)):
-        resolve_creator_inputs(
+        resolve_step_inputs(
             frozen,
             record=_pending(committer),
             committer=committer,
@@ -250,7 +250,7 @@ def test_registered_ids_remain_unscoped_while_typed_accepted_inputs_keep_produce
         store_identity=committer.store_identity,
     )
     record = _pending(committer)
-    scientific = resolve_creator_inputs(
+    scientific = resolve_step_inputs(
         frozen,
         record=record,
         committer=committer,
@@ -318,7 +318,7 @@ def test_curator_bare_artifacts_require_matching_existing_registration(
             check_cancelled=_check,
         )
     assert isinstance(
-        resolve_creator_inputs(
+        resolve_step_inputs(
             snapshot,
             record=record,
             committer=committer,
@@ -349,7 +349,7 @@ def test_raw_paths_register_once_preserve_repeats_and_survive_source_deletion(
         ):
             path.unlink(missing_ok=True)
 
-    resolved = resolve_creator_inputs(
+    resolved = resolve_step_inputs(
         frozen,
         record=record,
         committer=committer,
@@ -414,7 +414,7 @@ def test_resolution_requires_durable_pending_before_raw_file_access(
         "artisan.orchestration.engine.pipeline_inputs.register_raw_inputs", forbidden
     )
     with pytest.raises(PersistenceIntegrityError, match="Unknown step"):
-        resolve_creator_inputs(
+        resolve_step_inputs(
             normalize_pipeline_inputs(
                 ["missing.csv"], store_identity=committer.store_identity
             ),
@@ -453,7 +453,7 @@ def test_registered_external_creator_input_checks_the_entire_selected_carrier(
         check_cancelled=_check,
     ) == {"data": (StoredInput(artifact_id, accepted.artifact.artifact_type),)}
     with pytest.raises(ArtifactIntegrityError):
-        resolve_creator_inputs(
+        resolve_step_inputs(
             frozen,
             record=record,
             committer=committer,
@@ -503,7 +503,7 @@ def test_repeated_attempt_references_each_check_their_declared_type(
         store_identity=committer.store_identity,
     )
     with pytest.raises(StoreIntegrityError, match="type"):
-        resolve_creator_inputs(
+        resolve_step_inputs(
             frozen,
             record=_pending(committer),
             committer=committer,

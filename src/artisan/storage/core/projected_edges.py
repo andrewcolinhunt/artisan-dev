@@ -1,4 +1,4 @@
-"""Lossy content-level curator views of exact retained occurrence evidence."""
+"""Edges between content IDs, computed from exact occurrence evidence."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from artisan.storage.io.projection_reads import decode_commit_projection
 from artisan.storage.io.retained_plan import RetainedCommitPlan
 
 if TYPE_CHECKING:
-    from artisan.storage.core.curator_view import CuratorView
+    from artisan.storage.core.fixed_store_view import FixedStoreView
 
 
 EXECUTION_EDGES_SCHEMA = {
@@ -41,7 +41,7 @@ ARTIFACT_EDGES_SCHEMA = {
 type RetainedProjections = Mapping[str, tuple[SealedDelivery, BoundaryProjection]]
 
 
-def capture_retained_projections(view: CuratorView) -> RetainedProjections:
+def capture_retained_projections(view: FixedStoreView) -> RetainedProjections:
     """Verify only projection metadata against frozen completed logical effects."""
     plans = []
     for row in view.controls.filter(
@@ -53,7 +53,7 @@ def capture_retained_projections(view: CuratorView) -> RetainedProjections:
             else view._read.completed_control_plan(row["logical_commit_id"])
         )
         if not isinstance(plan, RetainedCommitPlan):
-            msg = "Retained curator view has another logical plan domain"
+            msg = "The store view has another logical plan domain"
             raise StoreIntegrityError(msg)
         if plan.receipt.delivery.attempt.replay_of_execution_run_id is None:
             plans.append(plan)
@@ -84,7 +84,7 @@ def capture_retained_projections(view: CuratorView) -> RetainedProjections:
 def artifact_edges(
     projections: Mapping[str, BoundaryProjection], *, direct: bool
 ) -> pl.DataFrame:
-    """Project content IDs only for the curator's existing graph-query contract."""
+    """Reduce exact occurrences to the content IDs that graph queries use."""
     rows: list[dict[str, Any]] = []
     for delivery_id, projection in projections.items():
         inventory = {item.address: item for item in projection.occurrences}

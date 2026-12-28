@@ -17,8 +17,8 @@ from artisan.errors import StoreIntegrityError
 from artisan.execution.lineage.stream import StreamedOccurrences
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
+from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.execution.assignment import SealedDelivery, SuccessfulDelivery
-from artisan.schemas.execution.curator_result import ArtifactResult
 from artisan.schemas.execution.retained_result import (
     ExternalBinding,
     ExternalCarrier,

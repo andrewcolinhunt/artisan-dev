@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import polars as pl
 
 from artisan.schemas.provenance.projection import AcceptedOccurrence
-from artisan.storage.core.curator_membership import (
+from artisan.storage.core.accepted_membership import (
     ACCEPTED_STATUSES,
     current_states,
     metadata_read,
@@ -18,7 +18,7 @@ from artisan.storage.core.curator_membership import (
 from artisan.storage.io.accepted_unit import unit_owner
 
 if TYPE_CHECKING:
-    from artisan.storage.core.curator_view import CuratorView
+    from artisan.storage.core.fixed_store_view import FixedStoreView
 
 type _Output = tuple[str, str]
 """The accepting unit, and the occurrence key within it.
@@ -69,7 +69,7 @@ PARENTS_SCHEMA: dict[str, type[pl.DataType]] = {
 }
 
 
-def accepted_lineage(view: CuratorView, *, before_step: int) -> AcceptedLineage:
+def accepted_lineage(view: FixedStoreView, *, before_step: int) -> AcceptedLineage:
     """Read the ancestry of the run's steps before one step, and of its inputs."""
     from artisan.orchestration.engine.retained_artifact_query import (
         _accepted_source,
@@ -122,7 +122,7 @@ class _RecordedOutputs:
     parents within it, but its own suppliers.
     """
 
-    def __init__(self, view: CuratorView) -> None:
+    def __init__(self, view: FixedStoreView) -> None:
         self._view = view
         self._artifacts: dict[_Output, str] = {}
         self._sources: dict[_Output, list[_Output]] = {}

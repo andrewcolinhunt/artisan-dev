@@ -26,8 +26,8 @@ from artisan.orchestration import (
     replay_execution,
 )
 from artisan.schemas.execution.store_view import StoreView
-from artisan.storage.core.curator_membership import ACCEPTED_STEP_VIEW
-from artisan.storage.core.curator_view import capture_store_view, open_store_view
+from artisan.storage.core.accepted_membership import ACCEPTED_STEP_VIEW
+from artisan.storage.core.fixed_store_view import capture_store_view, open_store_view
 from artisan.storage.core.table_schemas import FRAMEWORK_SCHEMAS
 from artisan.storage.io.repair import repair_store
 from artisan.storage.io.retained_commit import RetainedCommitter

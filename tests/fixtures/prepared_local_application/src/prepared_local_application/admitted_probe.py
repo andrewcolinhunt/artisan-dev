@@ -13,8 +13,8 @@ from unittest.mock import patch
 from artisan.composites.base.compiler import Definition, compile_definition
 from artisan.execution.assignment_transport import AssignmentDispatch
 from artisan.execution.environments.container_runtime import DockerRuntime
-from artisan.orchestration._creator_step import CreatorStep
 from artisan.orchestration._step_queue import RunSteps
+from artisan.orchestration._unit_step import UnitStep
 from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
 from artisan.orchestration.engine.pipeline_submission import (
     freeze_submission,
@@ -47,7 +47,7 @@ def _step(
     definition: Definition,
     inputs: Mapping[str, Sequence[Artifact | AcceptedArtifact]],
     params: dict[str, Any] | None = None,
-) -> CreatorStep:
+) -> UnitStep:
     plan = compile_definition(definition, params=params)
     identity = f"{number + 1:032x}"
     record = StepStartRecord(
@@ -64,7 +64,7 @@ def _step(
             {item.role: item.artifact_type for item in plan.recipe.outputs}
         ),
     )
-    return CreatorStep(
+    return UnitStep(
         record,
         source=freeze_submission(
             definition,
@@ -92,7 +92,7 @@ def _step(
     )
 
 
-def _outputs(step: CreatorStep, role: str) -> tuple[AcceptedArtifact, ...]:
+def _outputs(step: UnitStep, role: str) -> tuple[AcceptedArtifact, ...]:
     return next(
         item.occurrences
         for item in step.results.outputs(step.record.step_run_id)

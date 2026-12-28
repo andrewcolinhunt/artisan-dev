@@ -9,7 +9,7 @@ from concurrent.futures import Executor, Future
 from contextlib import suppress
 from functools import partial
 
-from artisan.orchestration._creator_step import CreatorStep
+from artisan.orchestration._unit_step import UnitStep
 from artisan.orchestration.engine.pipeline_inputs import FrozenPipelineInputs
 from artisan.orchestration.engine.pipeline_submission import CapturedStepRequest
 from artisan.orchestration.step_future import StepFuture
@@ -24,11 +24,11 @@ class RunSteps:
 
     def __init__(self) -> None:
         self.lock = threading.RLock()
-        self.attempts: dict[str, CreatorStep] = {}
+        self.attempts: dict[str, UnitStep] = {}
         self.futures: dict[str, StepFuture] = {}
         self.cancelled = threading.Event()
 
-    def submit(self, step: CreatorStep, pool: Executor) -> StepFuture:
+    def submit(self, step: UnitStep, pool: Executor) -> StepFuture:
         """Record pending, capture ordinary plans, and queue one attempt."""
         identity = step.record.step_run_id
         with self.lock, step.lock:
@@ -68,7 +68,7 @@ class RunSteps:
             return future
 
     @staticmethod
-    def _execute(step: CreatorStep, execute: Callable[[], StepResult]) -> StepResult:
+    def _execute(step: UnitStep, execute: Callable[[], StepResult]) -> StepResult:
         if step.progress:
             step.progress.start()
         try:
@@ -81,7 +81,7 @@ class RunSteps:
         return result
 
     @staticmethod
-    def _settled(step: CreatorStep, result: StepResult) -> None:
+    def _settled(step: UnitStep, result: StepResult) -> None:
         if step.progress:
             selected, step.results.completed_source = (
                 step.results.completed_source,
@@ -90,7 +90,7 @@ class RunSteps:
             with suppress(Exception):
                 step.progress.settle(result, selected, step.tracker.committer)
 
-    def wait_to_start(self, step: CreatorStep, inputs: FrozenPipelineInputs) -> None:
+    def wait_to_start(self, step: UnitStep, inputs: FrozenPipelineInputs) -> None:
         """Wait for dependencies and refuse to start beside an unresolved worker."""
         with self.lock:
             predecessors = tuple(
@@ -113,12 +113,12 @@ class RunSteps:
             msg = "An earlier pipeline worker still has unresolved ownership"
             raise CommandOwnershipError(msg)
 
-    def check_cancellation(self, step: CreatorStep) -> None:
+    def check_cancellation(self, step: UnitStep) -> None:
         if self.cancelled.is_set():
             step.cancel()
         step.check_cancelled()
 
-    def skip_empty_inputs(self, step: CreatorStep) -> StepResult:
+    def skip_empty_inputs(self, step: UnitStep) -> StepResult:
         """Skip one step whose inputs are all empty, unless cancellation came first."""
         with self.lock:
             self.check_cancellation(step)

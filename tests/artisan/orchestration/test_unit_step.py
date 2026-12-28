@@ -49,10 +49,10 @@ from artisan.execution.exceptions import (
     WorkerExitError,
 )
 from artisan.operations.base import OperationDefinition
-from artisan.orchestration import _creator_step
-from artisan.orchestration._creator_step import CreatorStep
+from artisan.orchestration import _unit_step
 from artisan.orchestration._run_display import StepProgress
 from artisan.orchestration._step_queue import RunSteps
+from artisan.orchestration._unit_step import UnitStep
 from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
 from artisan.orchestration.engine.pipeline_submission import (
     freeze_submission,
@@ -113,7 +113,7 @@ def _execution(
     preserve_staging: bool = False,
     runtime_env: Mapping[str, str] | None = None,
     public_runtime_env: tuple[str, ...] = (),
-) -> CreatorStep:
+) -> UnitStep:
     storage = StorageConfig()
     committer = (
         runner.committer
@@ -140,7 +140,7 @@ def _execution(
             {item.role: item.artifact_type for item in plan.recipe.outputs}
         ),
     )
-    return CreatorStep(
+    return UnitStep(
         record,
         source=freeze_submission(
             definition,
@@ -304,7 +304,7 @@ class _GatedRunner(NativeRunner):
 
 
 def _wait_for_dispatched_pair(
-    execution: CreatorStep,
+    execution: UnitStep,
 ) -> tuple[AssignmentHandle, AssignmentHandle]:
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
@@ -595,7 +595,7 @@ class _CrashingRunner(_TransportRunner):
 
 def _start_with_a_crash(
     root: Path, pool: ThreadPoolExecutor
-) -> tuple[CreatorStep, _CrashingRunner, StepFuture]:
+) -> tuple[UnitStep, _CrashingRunner, StepFuture]:
     execution = _execution(
         root,
         PredictMeasure,
@@ -666,7 +666,7 @@ def _seed_and_rerun(
     seeded: int,
     units: int,
     batch: BatchStrategy | None = None,
-) -> CreatorStep:
+) -> UnitStep:
     """Return a second step whose first ``seeded`` units have earlier results."""
     first = _execution(
         root,
@@ -1356,7 +1356,7 @@ def test_pool_rejection_has_durable_pending_failure(tmp_path: Path) -> None:
 def test_resolution_failure_retains_probe_until_cleanup_settles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, closure: OwnershipState
 ) -> None:
-    monkeypatch.setattr(_creator_step, "CLEANUP_SECONDS", 0.01)
+    monkeypatch.setattr(_unit_step, "CLEANUP_SECONDS", 0.01)
     execution = _execution(tmp_path, PredictMeasure, {"structure": [structure(0)]})
     runner = execution.runner
     assert isinstance(runner, NativeRunner)
@@ -1402,7 +1402,7 @@ def test_resolution_failure_retains_probe_until_cleanup_settles(
 def test_expired_pending_cancel_remains_unknown_without_late_launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(_creator_step, "CLEANUP_SECONDS", 0.01)
+    monkeypatch.setattr(_unit_step, "CLEANUP_SECONDS", 0.01)
     execution = _execution(tmp_path, PredictMeasure, {"structure": [structure(0)]})
     entered, release = threading.Event(), threading.Event()
     original = execution.runner.resolve
@@ -1544,7 +1544,7 @@ def test_partial_admission_failure_admits_no_unit(
     execution = _execution(
         tmp_path, PredictMeasure, {"structure": [structure(0), structure(1)]}
     )
-    original = _creator_step._publish_assignment
+    original = _unit_step._publish_assignment
 
     def fail_second(
         prepared: UnitInputs,
@@ -1559,7 +1559,7 @@ def test_partial_admission_failure_admits_no_unit(
             raise RuntimeError(message)
         return original(prepared, plan, record, software, committer, verify_producer)
 
-    monkeypatch.setattr(_creator_step, "_publish_assignment", fail_second)
+    monkeypatch.setattr(_unit_step, "_publish_assignment", fail_second)
     with ThreadPoolExecutor() as pool:
         final = RunSteps().submit(execution, pool).result()
     assert final.status == StepStatus.FAILED
@@ -1628,7 +1628,7 @@ def test_diagnostic_replay_dispatches_frozen_inputs_without_cache_reuse(
             registered_definitions=_registered(first.source.compile()),
             runtime_replacements={},
         )
-        diagnostic = CreatorStep.from_replay(
+        diagnostic = UnitStep.from_replay(
             replay,
             committer=first.tracker.committer,
             runner=first.runner,
@@ -2365,7 +2365,7 @@ def _count_calls(
 
 
 def _launch_until_finished(
-    monkeypatch: pytest.MonkeyPatch, execution: CreatorStep
+    monkeypatch: pytest.MonkeyPatch, execution: UnitStep
 ) -> None:
     """Return a worker's units only once all have finished, so they form one pass."""
     launch = execution.runner.launch
@@ -2381,7 +2381,7 @@ def _launch_until_finished(
     monkeypatch.setattr(execution.runner, "launch", launch_and_wait)
 
 
-def _delta_commits(execution: CreatorStep) -> int:
+def _delta_commits(execution: UnitStep) -> int:
     store = Path(execution.tracker.committer.delta_root)
     return sum(1 for _ in store.rglob("_delta_log/*.json"))
 
@@ -2472,7 +2472,7 @@ class _WaveRunner(NativeRunner):
 
 def _wave_execution(
     root: Path, failures: Mapping[int, Exception], *, units: int, size: int
-) -> tuple[CreatorStep, _WaveRunner]:
+) -> tuple[UnitStep, _WaveRunner]:
     execution = _execution(
         root,
         PredictMeasure,
@@ -2485,7 +2485,7 @@ def _wave_execution(
     return execution, runner
 
 
-def _accepted_units(execution: CreatorStep) -> set[int]:
+def _accepted_units(execution: UnitStep) -> set[int]:
     return {
         plan.receipt.delivery.attempt.assignment.unit_index
         for plan in execution.reader.completed_plans()
@@ -2546,7 +2546,7 @@ def test_unit_that_waits_for_its_group_ends_a_row_of_crashes(tmp_path: Path) -> 
 
 
 def _pause_at(
-    monkeypatch: pytest.MonkeyPatch, execution: CreatorStep, boundary: str
+    monkeypatch: pytest.MonkeyPatch, execution: UnitStep, boundary: str
 ) -> tuple[threading.Event, threading.Event]:
     """Hold the first unit of a group commit at one boundary until released."""
     reached, release = threading.Event(), threading.Event()
@@ -2584,7 +2584,7 @@ def test_progress_shows_units_only_after_their_group_committed(
 
 
 def _boundaries(
-    monkeypatch: pytest.MonkeyPatch, execution: CreatorStep
+    monkeypatch: pytest.MonkeyPatch, execution: UnitStep
 ) -> list[tuple[str, int]]:
     """Record each boundary that a group commit reaches, with the unit there."""
     reached: list[tuple[str, int]] = []
@@ -2836,7 +2836,7 @@ def test_cache_lookup_reads_no_unit_that_does_not_match(
     )
     reads: Counter[str] = Counter()
     read_record = admission_io._read_admission_record_at
-    lookup = _creator_step.lookup_units
+    lookup = _unit_step.lookup_units
 
     def counted(*args: Any, **kwargs: Any) -> Any:
         reads["records"] += 1
@@ -2851,7 +2851,7 @@ def test_cache_lookup_reads_no_unit_that_does_not_match(
         return found
 
     monkeypatch.setattr(admission_io, "_read_admission_record_at", counted)
-    monkeypatch.setattr(_creator_step, "lookup_units", observed)
+    monkeypatch.setattr(_unit_step, "lookup_units", observed)
     with ThreadPoolExecutor() as pool:
         result = RunSteps().submit(execution, pool).result()
     assert result.status == StepStatus.SUCCEEDED, result.error
@@ -2896,7 +2896,7 @@ def test_step_file_reads_do_not_depend_on_its_number_of_artifacts(
 
 def _consumer_of_separate_producers(
     root: Path, count: int, pool: ThreadPoolExecutor
-) -> CreatorStep:
+) -> UnitStep:
     """Prepare a step whose one-artifact units each name their own producer."""
     each = BatchStrategy(artifacts_per_unit=1, units_per_worker=count)
     first = _execution(

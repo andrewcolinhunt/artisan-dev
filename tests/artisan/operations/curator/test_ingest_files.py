@@ -23,7 +23,7 @@ from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.csv import CSVArtifact
 from artisan.schemas.artifact.file_ref import FileRefArtifact
 from artisan.schemas.artifact.types import ArtifactTypes
-from artisan.schemas.execution.curator_result import ArtifactStreamResult
+from artisan.schemas.execution.artifact_result import ArtifactStreamResult
 from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.utils.hashing import compute_content_digest
 

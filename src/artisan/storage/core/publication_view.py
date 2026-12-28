@@ -25,9 +25,9 @@ from artisan.storage._retained_publication import (
     RetainedInspectionManifest,
     _validate_artifact_index,
 )
+from artisan.storage.core.accepted_membership import ACCEPTED_MEMBERSHIP_SCHEMA
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.curator_membership import ACCEPTED_MEMBERSHIP_SCHEMA
-from artisan.storage.core.curator_provenance import artifact_edges, execution_edges
+from artisan.storage.core.projected_edges import artifact_edges, execution_edges
 from artisan.storage.core.table_schemas import (
     ARTIFACT_INDEX_SCHEMA,
     ARTIFACT_LOCATIONS_SCHEMA,

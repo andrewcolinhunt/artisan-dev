@@ -24,7 +24,7 @@ from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_PATH
-from artisan.storage.core.curator_view import capture_curator_view
+from artisan.storage.core.fixed_store_view import capture_store_snapshot
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.core.store_format import initialize_retained_store
@@ -311,7 +311,7 @@ def test_log_folder_without_a_commit_counts_as_a_missing_table(
     if table == ArtifactTypeDef.get("csv").table_path:
         committer = open_retained_store(root, files, fs=fs)
         assert table not in {
-            item.table_path for item in capture_curator_view(committer).tables
+            item.table_path for item in capture_store_snapshot(committer).tables
         }
     else:
         with pytest.raises(StoreIntegrityError, match="missing required table"):
