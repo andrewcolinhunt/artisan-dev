@@ -361,14 +361,19 @@ class RetainedStepResults:
                 ):
                     msg = "Whole-step reuse cannot replace a current decision or fence"
                     raise StoreIntegrityError(msg)
+            fenced_states = self.committer.journal.cancel_many(
+                [reference.attempt for reference in admission.assignments],
+                reason="Step reused an earlier completed result",
+                kind="whole_step_reuse",
+            )
             fences = tuple(
                 StepUnitFence(
                     admission=reference,
-                    decision_sequence=self.committer.journal.cancel(
-                        reference.attempt
-                    ).sequence,
+                    decision_sequence=fenced.sequence,
                 )
-                for reference in admission.assignments
+                for reference, fenced in zip(
+                    admission.assignments, fenced_states, strict=True
+                )
             )
             self._checkpoint("reuse_fenced")
             selection = WholeStepReuse(
@@ -433,7 +438,7 @@ class RetainedStepResults:
         *,
         failures: Mapping[int, StepUnitFailure] | None = None,
         duration_seconds: float | None = None,
-        failure_policy: FailurePolicy = FailurePolicy.CONTINUE,
+        failure_policy: FailurePolicy | None = None,
         infrastructure_error: str | None = None,
         extra_metadata: Mapping[str, Any] | None = None,
     ) -> StepResult:
@@ -460,12 +465,17 @@ class RetainedStepResults:
                         "Step completion requires a final cancellation acknowledgement"
                     )
                     raise ValueError(msg)
+                resolved_policy = (
+                    admission.failure_policy
+                    if failure_policy is None
+                    else failure_policy
+                )
                 units, journal_mutated = self._resolve(admission, failures or {})
                 succeeded = sum(unit.receipt is not None for unit in units)
                 status = classify_step_status(
                     succeeded,
                     len(units) - succeeded,
-                    failure_policy,
+                    resolved_policy,
                     infrastructure_error=infrastructure_error is not None,
                     cancellation_status=state.cancellation_status,
                 )
@@ -529,7 +539,7 @@ class RetainedStepResults:
                 admission,
                 CurrentStepUnits(
                     units=units,
-                    failure_policy=failure_policy,
+                    failure_policy=resolved_policy,
                     infrastructure_error=infrastructure_error,
                 ),
                 result,
@@ -691,7 +701,12 @@ class RetainedStepResults:
                     raise StoreIntegrityError(msg)
                 if not state.cancelled:
                     journal_mutated = True
-                state = self.committer.journal.cancel(selected_admission.attempt)
+                state = self.committer.journal.cancel(
+                    selected_admission.attempt,
+                    reason=failures[index].error,
+                    kind="failure",
+                    failed_delivery=delivery,
+                )
             selected = state.reuse or state.winner
             if selected is not None:
                 resolutions.append(

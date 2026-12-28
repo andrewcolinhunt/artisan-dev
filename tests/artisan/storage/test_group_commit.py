@@ -252,7 +252,9 @@ def test_refused_delivery_records_no_winner_and_the_others_commit(
     receipts = _prepare(committer, cases)
     refused = receipts[0]
     if defect == "cancelled":
-        committer.journal.cancel(refused.delivery.attempt)
+        committer.journal.cancel(
+            refused.delivery.attempt, reason="test cancellation", kind="failure"
+        )
     else:
         staged = next(Path(refused.seal_uri).parent.glob("*.parquet"))
         staged.write_bytes(staged.read_bytes() + b"changed")

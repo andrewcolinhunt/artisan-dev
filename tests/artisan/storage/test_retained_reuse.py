@@ -38,12 +38,16 @@ def test_reuse_and_cancellation_preserve_their_durable_order(
     current, current_delivery = admit_read_case(committer, case, step_run_id="b" * 32)
     verify = partial(verify_cache_source, reader=RetainedReader(committer))
     if cancel_first:
-        committer.journal.cancel(current.attempt)
+        committer.journal.cancel(
+            current.attempt, reason="test cancellation", kind="failure"
+        )
         with pytest.raises(StoreIntegrityError, match="ineligible"):
             committer.journal.reuse(current, source, verify_source=verify)
     else:
         reused = committer.journal.reuse(current, source, verify_source=verify)
-        committer.journal.cancel(current.attempt)
+        committer.journal.cancel(
+            current.attempt, reason="test cancellation", kind="failure"
+        )
         assert committer.journal.reuse(current, source, verify_source=verify) == reused
     reopened = AssignmentJournal(
         committer.delta_root, fs=fs, storage_options=storage.delta_storage_options()
@@ -133,7 +137,9 @@ def test_reuse_rechecks_current_admission_after_source_verification(
     def verify(admission: AdmissionReference, receipt: SealedDelivery) -> None:
         verify_cache_source(admission, receipt, reader=RetainedReader(committer))
         if change == "cancel":
-            committer.journal.cancel(current.attempt)
+            committer.journal.cancel(
+                current.attempt, reason="test cancellation", kind="failure"
+            )
         elif change == "supersede":
             committer.journal.admit(
                 current.attempt.model_copy(update={"attempt": 1, "generation": 1}),
@@ -264,7 +270,7 @@ def test_selected_cache_source_survives_controller_death_before_step_publication
     )
     assert process.returncode == 41, process.stderr
     reopened = open_committer(committer.delta_root, fs, storage)
-    reopened.journal.cancel(current.attempt)
+    reopened.journal.cancel(current.attempt, reason="test cancellation", kind="failure")
     selected = reopened.journal.require_reuse(current, source)
     assert selected.receipt == source
     assert reopened.journal.state(current.attempt.assignment).winner is None

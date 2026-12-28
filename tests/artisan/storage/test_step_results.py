@@ -67,6 +67,7 @@ def _prepare(
     cacheable: bool = True,
     replay_of: str | None = None,
     software_digest: str = "c" * 64,
+    failure_policy: FailurePolicy = FailurePolicy.CONTINUE,
 ) -> tuple[RetainedStepResults, StepAdmission, tuple[SealedDelivery, ...]]:
     case = retained_case(scratch, kind=kind)
     if roles is not None:
@@ -138,6 +139,7 @@ def _prepare(
         recipe=recipe,
         software_digest=software_digest,
         assignments=tuple(item[0] for item in admitted),
+        failure_policy=failure_policy,
     )
     tracker.admit(admission)
     return RetainedStepResults(tracker), admission, tuple(item[1] for item in admitted)
@@ -194,6 +196,8 @@ def test_whole_partial_step_reuse_preserves_failed_slots_and_original_outputs(
         state = committer.journal.state(reference.attempt.assignment)
         assert state is not None
         assert state.cancelled
+        assert state.cancel_kind == "whole_step_reuse"
+        assert state.cancel_reason
         assert state.winner is None
         assert state.reuse is None
 
@@ -693,14 +697,13 @@ def test_failure_policy_preserves_units_but_withholds_failed_step_outputs(
     raw_backend_fs: Backend, tmp_path: Path, infrastructure: bool
 ) -> None:
     committer = _committer(raw_backend_fs)
-    results, admission, receipts = _prepare(committer, tmp_path)
+    policy = FailurePolicy.CONTINUE if infrastructure else FailurePolicy.FAIL_FAST
+    results, admission, receipts = _prepare(committer, tmp_path, failure_policy=policy)
     committer.accept(receipts[0])
     final = results.publish_step_result(
         admission.step_run_id,
         failures={1: StepUnitFailure(error="tool failed")},
-        failure_policy=FailurePolicy.CONTINUE
-        if infrastructure
-        else FailurePolicy.FAIL_FAST,
+        failure_policy=policy,
         infrastructure_error="provider transport failed" if infrastructure else None,
     )
     assert final.status == StepStatus.FAILED
@@ -1138,3 +1141,19 @@ def test_failed_source_duplicate_identity_across_completed_owners_rejects(
     )
     with pytest.raises(StoreIntegrityError, match="multiple completed source owners"):
         read_execution_source(committer, delivery.delivery_id)
+
+
+def test_step_result_plan_rejects_failure_policy_mismatch(
+    raw_backend_fs: Backend, tmp_path: Path
+) -> None:
+    committer = _committer(raw_backend_fs)
+    results, admission, receipts = _prepare(
+        committer, tmp_path, count=2, failure_policy=FailurePolicy.FAIL_FAST
+    )
+    committer.accept(receipts[0])
+    with pytest.raises(ValueError, match="failure policy differs"):
+        results.publish_step_result(
+            admission.step_run_id,
+            failures={1: StepUnitFailure(error="boom")},
+            failure_policy=FailurePolicy.CONTINUE,
+        )

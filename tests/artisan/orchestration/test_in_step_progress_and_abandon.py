@@ -185,7 +185,9 @@ def _seed_running_multi_unit_step(
         )
 
     for index in fenced_indices:
-        committer.journal.cancel(references[index].attempt)
+        committer.journal.cancel(
+            references[index].attempt, reason="test cancellation", kind="failure"
+        )
 
     now = datetime.now(UTC)
     for index in dispatched_indices:
@@ -390,6 +392,8 @@ def test_layer_a_watermark_performance_on_large_running_step(tmp_path: Path) -> 
                         action="cancel",
                         attempt=att,
                         admission_digest=first_ref.record_digest,
+                        cancel_reason="test cancellation",
+                        cancel_kind="failure",
                     )
                 )
             )

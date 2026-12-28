@@ -22,7 +22,10 @@ from artisan.schemas.execution.assignment import (
     DeliveryIdentity,
     SealedDelivery,
 )
-from artisan.schemas.execution.assignment_decision import AssignmentDecision
+from artisan.schemas.execution.assignment_decision import (
+    AssignmentDecision,
+    CancelKind,
+)
 from artisan.storage.core.assignment_schema import (
     ASSIGNMENT_DECISIONS_PATH,
     ASSIGNMENT_DECISIONS_SCHEMA,
@@ -67,6 +70,9 @@ class AssignmentState:
     cancelled: bool = False
     winner: WinningDelivery | None = None
     reuse: ReusedDelivery | None = None
+    cancel_reason: str | None = None
+    cancel_kind: CancelKind | None = None
+    failed_delivery: DeliveryIdentity | None = None
 
 
 @dataclass(frozen=True)
@@ -94,8 +100,11 @@ class _VerifiedJournalState:
     active_paths: set[str]
     raw_rows_by_assignment: dict[str, list[dict[str, Any]]]
     raw_rows_by_delivery: dict[str, list[dict[str, Any]]]
+    raw_rows_by_failed_delivery: dict[str, list[dict[str, Any]]]
     cached_states: dict[str, tuple[AssignmentIdentity, AssignmentState | None]]
     deliveries_by_id: dict[str, set[SealedDelivery]]
+    failed_deliveries_by_id: dict[str, set[DeliveryIdentity]]
+    step_run_ids: set[str]
 
 
 class AssignmentJournal:
@@ -225,6 +234,19 @@ class AssignmentJournal:
                 if (state := selected[assignment]) is not None
             )
 
+    def has_step_decisions(self, step_run_id: str) -> bool:
+        """Return whether the journal holds any decision for ``step_run_id``."""
+        with self._lock:
+            if self._is_local_watermark():
+                journal_state, _, _, _ = self._sync_incremental_journal()
+                if journal_state is not None:
+                    return step_run_id in journal_state.step_run_ids
+            snapshot = self._snapshot()
+            for _, _, frame in snapshot.iter_located():
+                if not frame.filter(pl.col("step_run_id") == step_run_id).is_empty():
+                    return True
+            return False
+
     def admit(
         self, attempt: AssignmentAttempt, *, admission_digest: str
     ) -> AssignmentState:
@@ -270,21 +292,70 @@ class AssignmentJournal:
                 for admission in admissions
             )
 
-    def cancel(self, attempt: AssignmentAttempt) -> AssignmentState:
+    def cancel(
+        self,
+        attempt: AssignmentAttempt,
+        *,
+        reason: str,
+        kind: CancelKind,
+        failed_delivery: DeliveryIdentity | None = None,
+    ) -> AssignmentState:
         """Fence late results without revoking an existing winner or reused source."""
-        return self.cancel_many((attempt,))[0]
+        validated = AssignmentAttempt.model_validate(attempt)
+        failed = (
+            None
+            if failed_delivery is None
+            else {validated: DeliveryIdentity.model_validate(failed_delivery)}
+        )
+        return self.cancel_many(
+            (validated,),
+            reason=reason,
+            kind=kind,
+            failed_deliveries=failed,
+        )[0]
 
     def cancel_many(
-        self, attempts: Sequence[AssignmentAttempt]
+        self,
+        attempts: Sequence[AssignmentAttempt],
+        *,
+        reason: str,
+        kind: CancelKind,
+        failed_deliveries: Mapping[AssignmentAttempt, DeliveryIdentity] | None = None,
     ) -> tuple[AssignmentState, ...]:
         """Fence late results of several units in one durable write."""
         attempts = tuple(
             AssignmentAttempt.model_validate(attempt) for attempt in attempts
         )
+        failed_map = (
+            {
+                AssignmentAttempt.model_validate(key): DeliveryIdentity.model_validate(
+                    value
+                )
+                for key, value in failed_deliveries.items()
+            }
+            if failed_deliveries
+            else {}
+        )
         with self._lock:
-            _, snapshot, states = self._sync_or_snapshot_states(
+            journal_state, snapshot, states = self._sync_or_snapshot_states(
                 [attempt.assignment for attempt in attempts]
             )
+            if failed_map:
+                failed_ids = tuple(
+                    dict.fromkeys(
+                        delivery.delivery_id for delivery in failed_map.values()
+                    )
+                )
+                if journal_state is not None:
+                    for delivery_id in failed_ids:
+                        if _deliveries_for_id(journal_state, delivery_id):
+                            msg = (
+                                "Failed delivery identity is already claimed as "
+                                "a winner"
+                            )
+                            raise StoreIntegrityError(msg)
+                else:
+                    _require_failed_deliveries_unclaimed(snapshot, failed_ids)
             events = []
             fenced = []
             for attempt in attempts:
@@ -295,8 +366,12 @@ class AssignmentJournal:
                         action="cancel",
                         attempt=attempt,
                         admission_digest=state.admission_digest,
+                        cancel_reason=reason,
+                        cancel_kind=kind,
+                        failed_delivery=failed_map.get(attempt),
                     )
                     state = _apply_decision(state, event)
+                    states[attempt.assignment] = state
                     events.append(event)
                 fenced.append(state)
             if events:
@@ -551,6 +626,16 @@ class AssignmentJournal:
                             cached.raw_rows_by_delivery.setdefault(did, []).append(row)
                             cached.deliveries_by_id.pop(did, None)
                             touched_dids.add(did)
+                        fdid = row.get("failed_delivery_id")
+                        if isinstance(fdid, str):
+                            cached.raw_rows_by_failed_delivery.setdefault(
+                                fdid, []
+                            ).append(row)
+                            cached.failed_deliveries_by_id.pop(fdid, None)
+                            touched_dids.add(fdid)
+                        step_id = row.get("step_run_id")
+                        if isinstance(step_id, str):
+                            cached.step_run_ids.add(step_id)
                     cached.verified_version = snapshot.version
                     cached.version_log_stat = anchors.version_log_stat
                     cached.active_paths = snapshot_paths
@@ -564,6 +649,8 @@ class AssignmentJournal:
         self._verified_journal = None
         raw_rows_by_assignment: dict[str, list[dict[str, Any]]] = {}
         raw_rows_by_delivery: dict[str, list[dict[str, Any]]] = {}
+        raw_rows_by_failed_delivery: dict[str, list[dict[str, Any]]] = {}
+        step_run_ids: set[str] = set()
         for _, _, frame in snapshot.iter_located():
             for row in frame.iter_rows(named=True):
                 aid = row.get("assignment_id")
@@ -572,6 +659,12 @@ class AssignmentJournal:
                 did = row.get("delivery_id")
                 if isinstance(did, str):
                     raw_rows_by_delivery.setdefault(did, []).append(row)
+                fdid = row.get("failed_delivery_id")
+                if isinstance(fdid, str):
+                    raw_rows_by_failed_delivery.setdefault(fdid, []).append(row)
+                step_id = row.get("step_run_id")
+                if isinstance(step_id, str):
+                    step_run_ids.add(step_id)
         rebuilt = _VerifiedJournalState(
             path=self._path,
             table_id=snapshot.table_id,
@@ -583,8 +676,11 @@ class AssignmentJournal:
             active_paths={item.path for item in snapshot.files},
             raw_rows_by_assignment=raw_rows_by_assignment,
             raw_rows_by_delivery=raw_rows_by_delivery,
+            raw_rows_by_failed_delivery=raw_rows_by_failed_delivery,
             cached_states={},
             deliveries_by_id={},
+            failed_deliveries_by_id={},
+            step_run_ids=step_run_ids,
         )
         self._verified_journal = rebuilt
         return rebuilt, frozenset(), frozenset(), True
@@ -770,6 +866,9 @@ def _apply_decision(
             True,
             state.winner,
             state.reuse,
+            cancel_reason=event.cancel_reason,
+            cancel_kind=event.cancel_kind,
+            failed_delivery=event.failed_delivery,
         )
     if (
         event.action in {"claim", "reuse"}
@@ -867,11 +966,34 @@ def _require_unique_deliveries(
         return
     identifiers = list(expected)
     for _, _, frame in snapshot.iter_located():
-        selected = frame.filter(pl.col("delivery_id").is_in(identifiers))
+        selected = frame.filter(
+            pl.col("delivery_id").is_in(identifiers)
+            | pl.col("failed_delivery_id").is_in(identifiers)
+        )
         for row in selected.iter_rows(named=True):
-            if _row_decision(row).winner != expected[row["delivery_id"]]:
+            decision = _row_decision(row)
+            if (
+                row["delivery_id"] in expected
+                and decision.winner != expected[row["delivery_id"]]
+            ):
                 msg = "Delivery identity is already claimed by another assignment"
                 raise StoreIntegrityError(msg)
+            if row["failed_delivery_id"] in expected:
+                msg = "Delivery identity is already recorded as a failed delivery"
+                raise StoreIntegrityError(msg)
+
+
+def _require_failed_deliveries_unclaimed(
+    snapshot: DeltaSnapshot, delivery_ids: Sequence[str]
+) -> None:
+    if not delivery_ids:
+        return
+    identifiers = list(delivery_ids)
+    for _, _, frame in snapshot.iter_located():
+        selected = frame.filter(pl.col("delivery_id").is_in(identifiers))
+        if not selected.is_empty():
+            msg = "Failed delivery identity is already claimed as a winner"
+            raise StoreIntegrityError(msg)
 
 
 def _fold_assignment_state(
@@ -915,12 +1037,30 @@ def _deliveries_for_id(
     return claimed
 
 
+def _failed_deliveries_for_id(
+    journal_state: _VerifiedJournalState, delivery_id: str
+) -> set[DeliveryIdentity]:
+    failed = journal_state.failed_deliveries_by_id.get(delivery_id)
+    if failed is None:
+        parsed: set[DeliveryIdentity] = set()
+        for row in journal_state.raw_rows_by_failed_delivery.get(delivery_id, ()):
+            delivery = _row_decision(row).failed_delivery
+            if delivery is not None:
+                parsed.add(delivery)
+        failed = parsed
+        journal_state.failed_deliveries_by_id[delivery_id] = failed
+    return failed
+
+
 def _require_delivery_unclaimed(
     journal_state: _VerifiedJournalState, receipt: SealedDelivery
 ) -> None:
     claimed = _deliveries_for_id(journal_state, receipt.delivery.delivery_id)
     if any(item != receipt for item in claimed):
         msg = "Delivery identity is already claimed by another assignment"
+        raise StoreIntegrityError(msg)
+    if _failed_deliveries_for_id(journal_state, receipt.delivery.delivery_id):
+        msg = "Delivery identity is already recorded as a failed delivery"
         raise StoreIntegrityError(msg)
 
 
@@ -930,6 +1070,9 @@ def _require_delivery_matches(
     claimed = _deliveries_for_id(journal_state, receipt.delivery.delivery_id)
     if claimed != {receipt}:
         msg = "Delivery identity is already claimed by another assignment"
+        raise StoreIntegrityError(msg)
+    if _failed_deliveries_for_id(journal_state, receipt.delivery.delivery_id):
+        msg = "Delivery identity is already recorded as a failed delivery"
         raise StoreIntegrityError(msg)
 
 
@@ -965,6 +1108,11 @@ def _decision_row(event: AssignmentDecision) -> dict[str, Any]:
         "seal_uri": None if event.winner is None else event.winner.seal_uri,
         "seal_digest": None if event.winner is None else event.winner.seal_digest,
         **_source_row(event.cache_source),
+        "cancel_reason": event.cancel_reason,
+        "cancel_kind": event.cancel_kind,
+        "failed_delivery_id": (
+            None if event.failed_delivery is None else event.failed_delivery.delivery_id
+        ),
     }
 
 
@@ -1038,8 +1186,15 @@ def _row_decision(row: dict[str, Any]) -> AssignmentDecision:
                 seal_uri=row["seal_uri"],
                 seal_digest=row["seal_digest"],
             )
+        failed_delivery = (
+            None
+            if row["failed_delivery_id"] is None
+            else DeliveryIdentity(
+                attempt=attempt, delivery_id=row["failed_delivery_id"]
+            )
+        )
         if row["assignment_id"] != attempt.assignment.assignment_id:
-            msg = "Assignment journal row has a mismatched logical unit key"
+            msg = "Assignment journal key disagrees with its logical unit"
             raise StoreIntegrityError(msg)
         return AssignmentDecision(
             sequence=row["sequence"],
@@ -1048,6 +1203,9 @@ def _row_decision(row: dict[str, Any]) -> AssignmentDecision:
             winner=receipt,
             admission_digest=row["admission_digest"],
             cache_source=_source_receipt(row),
+            cancel_reason=row["cancel_reason"],
+            cancel_kind=row["cancel_kind"],
+            failed_delivery=failed_delivery,
         )
     except ValidationError as exc:
         msg = "Assignment journal contains a malformed controller decision"

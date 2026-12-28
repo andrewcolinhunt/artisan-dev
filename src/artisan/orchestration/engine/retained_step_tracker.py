@@ -296,8 +296,10 @@ class RetainedStepTracker:
             self._write_row(row, steps)
             return state
 
-    def skip_pending(self, step_run_id: str) -> StepResult:
-        """Persist an empty-input skip before admission or provider resolution."""
+    def skip_pending(
+        self, step_run_id: str, *, skip_reason: str = "empty_inputs"
+    ) -> StepResult:
+        """Persist a skip before admission or provider resolution."""
         with self.committer._lock, self._lock:
             state = self.current_state(step_run_id)
             if state.cancellation_status not in (None, CancellationStatus.REJECTED):
@@ -307,7 +309,7 @@ class RetainedStepTracker:
                 step_number=state.step_number,
                 step_name=state.step_name,
                 status=StepStatus.SKIPPED,
-                metadata={"skip_reason": "empty_inputs"},
+                metadata={"skip_reason": skip_reason},
             )
             return self.transition(
                 step_run_id, StepStatus.PENDING, StepStatus.SKIPPED, result=result

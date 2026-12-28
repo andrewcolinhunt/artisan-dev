@@ -9,8 +9,13 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     ContentDigest,
+    DeliveryIdentity,
     SealedDelivery,
 )
+
+type CancelKind = Literal[
+    "failure", "infrastructure", "step_cancel", "whole_step_reuse"
+]
 
 
 class AssignmentDecision(BaseModel):
@@ -26,6 +31,9 @@ class AssignmentDecision(BaseModel):
     admission_digest: ContentDigest
     winner: SealedDelivery | None = None
     cache_source: SealedDelivery | None = None
+    cancel_reason: str | None = Field(default=None, min_length=1, strict=True)
+    cancel_kind: CancelKind | None = None
+    failed_delivery: DeliveryIdentity | None = None
 
     @model_validator(mode="after")
     def _validate_winner(self) -> AssignmentDecision:
@@ -44,4 +52,22 @@ class AssignmentDecision(BaseModel):
         ):
             msg = "Diagnostic assignments cannot participate in ordinary reuse"
             raise ValueError(msg)
+        if self.action == "cancel":
+            if self.cancel_reason is None or self.cancel_kind is None:
+                msg = "Cancellation decisions require a reason and kind"
+                raise ValueError(msg)
+        elif (
+            self.cancel_reason is not None
+            or self.cancel_kind is not None
+            or self.failed_delivery is not None
+        ):
+            msg = "Only cancellation decisions may carry cancellation details"
+            raise ValueError(msg)
+        if self.failed_delivery is not None:
+            if self.cancel_kind != "failure":
+                msg = "Failed delivery identity requires cancel_kind='failure'"
+                raise ValueError(msg)
+            if self.failed_delivery.attempt != self.attempt:
+                msg = "Failed delivery must name the cancelled attempt"
+                raise ValueError(msg)
         return self

@@ -50,6 +50,9 @@ from artisan.storage.io.retained_metadata import (
 from artisan.storage.io.retained_plan import RetainedCommitPlan, retained_table_paths
 from artisan.storage.io.retained_read import CandidatePlan, RetainedReadSnapshot
 from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
+from artisan.storage.io.step_infrastructure_error import (
+    read_all_step_infrastructure_errors,
+)
 from artisan.storage.io.step_result_plan import StepResultPlan, read_step_result_plan
 from artisan.utils.path import uri_join
 
@@ -120,6 +123,7 @@ def inspect_retained_store(
                 resolutions = read_all_ownership_resolutions(
                     committer.delta_root, committer.fs
                 )
+                read_all_step_infrastructure_errors(committer.delta_root, committer.fs)
                 items.extend(_lifecycle_items(snapshot, plans, resolutions))
         except _EVIDENCE_ERRORS as error:
             items.append(_corrupt("retained-store", error))

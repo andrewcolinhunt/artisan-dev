@@ -130,7 +130,9 @@ def test_unclaimed_seal_stays_diagnostic_and_cannot_authorize_retry(
 ) -> None:
     _, receipt = admit_case(committer, tmp_path / "worker", kind="alias")
     if cancelled:
-        committer.journal.cancel(receipt.delivery.attempt)
+        committer.journal.cancel(
+            receipt.delivery.attempt, reason="test cancellation", kind="failure"
+        )
     before = _inventory(committer)
     report = _inspect(committer)
     assert sorted(item.classification for item in report.items) == sorted(
@@ -148,7 +150,9 @@ def test_cancellation_does_not_revoke_an_earlier_claim(
 ) -> None:
     _, receipt = admit_case(committer, tmp_path / "worker", kind="alias")
     _interrupt(committer, receipt, "claimed", monkeypatch)
-    committer.journal.cancel(receipt.delivery.attempt)
+    committer.journal.cancel(
+        receipt.delivery.attempt, reason="test cancellation", kind="failure"
+    )
     assert [item.classification for item in _inspect(committer).items] == ["incomplete"]
     committer.recover(receipt.delivery.attempt.assignment)
     assert [item.classification for item in _inspect(committer).items] == ["complete"]

@@ -341,5 +341,25 @@ def test_threads_open_one_store_at_the_same_time(root: str) -> None:
     assert failures == []
     assert len({id(committer._lock) for committer in committers}) == 1
     for committer in committers:
+        assert committer.holds_writer_lock
         committer.close()
+        assert not committer.holds_writer_lock
     assert not _is_locked(root)
+
+
+def test_lock_held_reports_whether_os_lock_was_acquired(
+    root: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer = open_store_writer(root, "run 'locked'", fs=FS)
+    assert writer.lock_held
+    writer.release()
+    assert not writer.lock_held
+
+    def reject(*_args: object) -> None:
+        raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+
+    monkeypatch.setattr(fcntl, "flock", reject)
+    unlocked = open_store_writer(root, "run 'no-flock'", fs=FS)
+    assert not unlocked.lock_held
+    unlocked.release()
+    assert not unlocked.lock_held
