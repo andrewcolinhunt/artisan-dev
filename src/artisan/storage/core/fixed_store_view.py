@@ -156,7 +156,8 @@ def about_artifacts[S: ArtifactStore | ProvenanceStore, **P, R](
 
     Without IDs in that argument, the query is about the whole store.
     """
-    name = list(signature(method).parameters)[1]
+    parameters = signature(method)
+    name = list(parameters.parameters)[1]
 
     @wraps(method)
     def read(self: S, /, *args: P.args, **kwargs: P.kwargs) -> R:
@@ -164,9 +165,12 @@ def about_artifacts[S: ArtifactStore | ProvenanceStore, **P, R](
         named = args[0] if args else kwargs.get(name)
         if not isinstance(view, FixedStoreView) or named is None:
             return method(self, *args, **kwargs)
+        call = parameters.bind(self, *args, **kwargs)
+        if isinstance(named, Iterator):
+            named = call.arguments[name] = list(named)
         ids = [named] if isinstance(named, str) else cast("Iterable[str]", named)
         with view.about(ids):
-            return method(self, *args, **kwargs)
+            return method(*call.args, **call.kwargs)
 
     return read
 

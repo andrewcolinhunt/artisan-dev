@@ -308,6 +308,19 @@ def test_an_input_does_not_say_which_step_made_it(
     assert step.metadata["seen"] == [None, None]
 
 
+def test_ids_can_come_from_an_iterator(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def ask(store: ArtifactStore, _step_number: int) -> list[int]:
+        ids = _own(store)
+        types = store.load_type_map(artifact_ids=iter(ids))
+        return [len(store.load_original_names(iter(ids))), len(types)]
+
+    step = _look(monkeypatch, pipeline, _source(pipeline, 1, 2), ask)
+    assert step.status is StepStatus.SUCCEEDED, step.error
+    assert step.metadata["seen"] == [2, 2]
+
+
 def test_filter_rules_find_the_metrics_of_the_run(pipeline: PipelineManager) -> None:
     source = _source(pipeline, 1, 2, 3)
     pipeline.run(
