@@ -1299,6 +1299,93 @@ def test_captured_environment_writes_readme_placeholder_only_for_full_workspaces
     assert not (deps / "sub/README.rst").exists()
 
 
+def test_sibling_packages_sharing_one_virtual_readme_placeholder_deduplicate_and_write(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+    import stat
+
+    from artisan.execution.environments.source import CapturedEnvironment
+    from artisan.schemas.execution.prepared_environment import (
+        EnvironmentFile,
+        EnvironmentSource,
+        LocalPackageSource,
+        SourcePayload,
+    )
+
+    root_code = b"ROOT = 1\n"
+    sub_manifest = b'[project]\nname = "sub"\nversion = "0.1.0"\n'
+    sub_code = b"SUB = 2\n"
+    files = (
+        EnvironmentFile(
+            path="src/rootpkg/__init__.py",
+            sha256=hashlib.sha256(root_code).hexdigest(),
+        ),
+        EnvironmentFile(
+            path="sub/pyproject.toml",
+            sha256=hashlib.sha256(sub_manifest).hexdigest(),
+        ),
+        EnvironmentFile(
+            path="sub/subpkg/__init__.py",
+            sha256=hashlib.sha256(sub_code).hexdigest(),
+        ),
+    )
+    packages = (
+        LocalPackageSource(
+            root=".",
+            name="rootpkg",
+            version="0.1.0",
+            files=("src/rootpkg/__init__.py",),
+            payloads=(
+                SourcePayload(
+                    path="rootpkg/__init__.py", source="src/rootpkg/__init__.py"
+                ),
+            ),
+            scan_roots=("src/rootpkg",),
+            membership_sha256="a" * 64,
+            readme_placeholder="sub/README.md",
+        ),
+        LocalPackageSource(
+            root="sub",
+            name="sub",
+            version="0.1.0",
+            files=("pyproject.toml", "subpkg/__init__.py"),
+            payloads=(
+                SourcePayload(path="subpkg/__init__.py", source="subpkg/__init__.py"),
+            ),
+            scan_roots=("subpkg",),
+            membership_sha256="b" * 64,
+            readme_placeholder="README.md",
+        ),
+    )
+    source = EnvironmentSource(
+        manifest_name="pyproject.toml",
+        name="default",
+        selected_manifest_sha256="1" * 64,
+        selected_lock_sha256="2" * 64,
+        files=files,
+        packages=packages,
+    )
+    assert source.readme_placeholders == ("sub/README.md",)
+    assert EnvironmentSource.model_validate_json(source.model_dump_json()) == source
+
+    captured = CapturedEnvironment(
+        source=source,
+        contents=(root_code, sub_manifest, sub_code),
+        raw_files=(("pixi.lock", b"lock"), ("pyproject.toml", b"manifest")),
+    )
+    full = tmp_path / "full"
+    captured.write(full)
+    shared = full / "sub/README.md"
+    assert shared.is_file()
+    assert shared.read_bytes() == b""
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o644
+
+    deps = tmp_path / "deps"
+    captured.write(deps, only=("sub/pyproject.toml",))
+    assert not (deps / "sub/README.md").exists()
+
+
 @pytest.mark.parametrize("overlap_kind", ["assets", "activation", "sibling_package"])
 def test_capture_clears_readme_placeholder_when_real_file_is_captured(
     tmp_path: Path, overlap_kind: str

@@ -562,4 +562,26 @@ def test_payload_archives_readme_placeholder_as_zero_byte_and_worker_deps_omits_
         }
 
     write_worker_code_payload(inputs, tmp_path, workspace=Path("/opt/artisan/worker"))
-    assert (tmp_path / "worker-code.tar.xz").is_file()
+    with tarfile.open(tmp_path / "worker-code.tar.xz") as archive:
+        code_members = {
+            item.name: item for item in archive.getmembers() if item.isfile()
+        }
+        assert set(code_members) == {
+            "opt/artisan/worker/.artisan-wheels/demo-1.0-py3-none-any.whl",
+            "opt/artisan/worker/" + NATIVE_PENDING_FILENAME,
+        }
+        wheel_stream = archive.extractfile(
+            code_members["opt/artisan/worker/.artisan-wheels/demo-1.0-py3-none-any.whl"]
+        )
+        assert wheel_stream is not None
+        assert wheel_stream.read() == b"deterministic wheel bytes"
+        code_pending = archive.extractfile(
+            code_members["opt/artisan/worker/" + NATIVE_PENDING_FILENAME]
+        )
+        assert code_pending is not None
+        code_completion = json.loads(code_pending.read())
+        assert code_completion["source"]["placeholders"] == []
+        assert (
+            code_completion["source"]["packages"][0]["readme_placeholder"]
+            == "docs/README.md"
+        )

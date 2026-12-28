@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from artisan.execution.environments.cache_entries import new_entry
 from artisan.execution.environments.local_packages import (
@@ -148,8 +148,11 @@ def build_wheels(
             wheel, selection.locked, source_version=selection.source.version
         )
         selected = {
-            str(Path(selection.source.root) / name) for name in selection.source.files
+            str(PurePosixPath(selection.source.root) / name)
+            for name in selection.source.files
         }
+        if (virtual_readme := selection.source.virtual_readme_placeholder) is not None:
+            selected.add(virtual_readme)
         digest_files = [
             item.model_dump(mode="json")
             for item in build_source.captured.source.files

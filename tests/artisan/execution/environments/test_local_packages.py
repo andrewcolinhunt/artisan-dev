@@ -786,20 +786,19 @@ def test_real_hatchling_packaged_readme_stays_hashed_and_preserves_real_bytes(
     platform_name = native_platform()
     cache_root = LocalRunner().cache_root
 
-    def _capture_and_build(tag: str) -> tuple[object, Path]:
+    from artisan.schemas.execution.prepared_environment import EnvironmentSource
+
+    def _capture_and_build(tag: str) -> tuple[EnvironmentSource, DerivedWheel, Path]:
         inputs = read_environment_inputs(decl, platform=platform_name)
         build_source = _wheel_builder.capture_build_source(
             inputs, cache_root=cache_root, selected_platform=platform_name
         )
         workspace = tmp_path / f"ws-{packaging_mode}-{tag}"
         build_source.captured.write(workspace)
-        _, wheel_paths = _wheel_builder.build_wheels(build_source, workspace)
-        return build_source.captured.source, wheel_paths[0]
+        wheels, wheel_paths = _wheel_builder.build_wheels(build_source, workspace)
+        return build_source.captured.source, wheels[0], wheel_paths[0]
 
-    source_v1, wheel_v1 = _capture_and_build("v1")
-    from artisan.schemas.execution.prepared_environment import EnvironmentSource
-
-    assert isinstance(source_v1, EnvironmentSource)
+    source_v1, derived_v1, wheel_v1 = _capture_and_build("v1")
     assert source_v1.packages[0].readme_placeholder is None
     assert readme_rel in {item.path for item in source_v1.files}
 
@@ -823,9 +822,10 @@ def test_real_hatchling_packaged_readme_stays_hashed_and_preserves_real_bytes(
     readme_file.write_text("# Packaged README v2\n")
     edited_inputs = read_environment_inputs(decl, platform=platform_name)
     assert not source_matches(edited_inputs, source_v1)
-    source_v2, wheel_v2 = _capture_and_build("v2")
-    assert isinstance(source_v2, EnvironmentSource)
+    source_v2, derived_v2, wheel_v2 = _capture_and_build("v2")
     assert source_v2.digest != source_v1.digest
+    assert derived_v2.source_digest != derived_v1.source_digest
+    assert derived_v2.sha256 != derived_v1.sha256
     assert source_v2.packages[0].readme_placeholder is None
     with ZipFile(wheel_v2) as archive:
         meta_name = next(
