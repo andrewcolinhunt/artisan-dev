@@ -19,8 +19,8 @@ Configure one `ModalRunner` per distinct tool-environment family:
 - **`environment_name`:** 2–64 portable characters starting with an alphanumeric
   character (or `None` to use Modal's active environment). Set it explicitly to
   isolate development or branch deployments from shared environments.
-- **`AssignmentRunner` only:** `ModalRunner` does not implement `CuratorRunner`
-  and raises `TypeError` if selected for a curator. Keep `default_step_runner`
+- **No curators:** `ModalRunner` raises `TypeError` if selected for a curator,
+  because a curator reads the store. Keep `default_step_runner`
   local (use a prepared `LocalRunner(environment=...)` so upstream steps remain
   cacheable) and pass each family's `ModalRunner` via `step_runner=...`.
 - **Read-only volumes and external files:** Attach read-only datasets or model

@@ -264,9 +264,9 @@ reuse. Use a prepared worker `Environment` when you need that guarantee.
 
 ### Remove unused environments
 
-After preparing software, `LocalRunner.prepare` and `LocalRunner.prepare_curator`
-remove environments from the same cache that nothing has used for 14 days. That
-includes environments that other projects prepared there. `ModalRunner` does not
+After preparing software, `LocalRunner.prepare` removes environments from the
+same cache that nothing has used for 14 days. That includes environments that
+other projects prepared there. `ModalRunner` does not
 clean up.
 
 To see what can go, and then remove it yourself:
@@ -343,9 +343,9 @@ Operations keep the same `Environment` declarations. Prepare the operation or
 composite with that provider's runner, then pass the configured runner to
 `pipeline.run(..., step_runner=runner)`. Do not set `ModalRunner` as
 `default_step_runner` for pipelines that include curators: `ModalRunner`
-executes creators and composites (`AssignmentRunner`) only and raises
-`TypeError` on curator steps, which require a local `CuratorRunner` such as a
-prepared `LocalRunner(environment=...)`.
+executes creators and composites only and raises `TypeError` on curator steps,
+which must run where the store can be read. Use a prepared
+`LocalRunner(environment=...)` for them.
 
 Modal places the worker in its prepared image. Slurm places it in a scheduled
 allocation and uses the site's selected tool launcher. Provider installation and

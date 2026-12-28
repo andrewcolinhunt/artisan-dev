@@ -35,7 +35,7 @@ queries. They use different lifecycles and input delivery:
 | Sandboxing | Isolated directories per phase | Isolated process without creator phase directories |
 | Input delivery | Artifact models, optionally hydrated and materialized | DataFrames of artifact IDs |
 | Where it runs | Direct Python (`run_operation`/`Executor`), composites/`CalledOperation`, or pipeline workers | Top-level pipeline workers, with a read-only view of the store |
-| Worker dispatch | Built-in `LocalRunner`, optional `ModalRunner`, or external `AssignmentRunner` provider | Built-in `LocalRunner` or external `CuratorRunner` provider |
+| Worker dispatch | Built-in `LocalRunner`, optional `ModalRunner`, or external `AssignmentRunner` provider | Built-in `LocalRunner` or an external provider whose workers can read the store |
 | Return type | `ArtifactResult` (from postprocess) | `ArtifactResult`, `ArtifactStreamResult`, or `PassthroughResult` |
 
 The framework detects the type from its methods. If your class overrides

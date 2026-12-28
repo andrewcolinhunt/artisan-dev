@@ -169,20 +169,18 @@ src/artisan/                # Framework (domain-agnostic)
 │   └── base/               # CompositeDefinition, composition context, called operations, compiled plans
 ├── execution/              # Worker execution
 │   ├── compute/            # Native Python and prepared command execution
-│   ├── context/            # Execution context builder + sandbox setup
+│   ├── context/            # Sandbox setup
 │   ├── environments/       # Captured Pixi sources, prepared workers, native/OCI/SIF tool targets
-│   ├── executors/          # Curator execution and streamed result staging
-│   ├── inputs/             # Input grouping, instantiation, lineage matching, materialization
+│   ├── inputs/             # Input grouping, lineage matching, materialization
 │   ├── lineage/            # Explicit lineage validation, resolution, enrichment
-│   ├── models/             # Execution unit model
-│   ├── recording/          # Execution records, command evidence, replay snapshots + parquet writer
+│   ├── recording/          # Delivery diagnostics, command evidence, replay configuration
 │   ├── transport/          # Transport log constants
-│   ├── admitted_worker.py  # Admitted worker entrypoint (with curator_worker.py, local_worker.py, local_packing.py)
+│   ├── admitted_worker.py  # Admitted worker entrypoint (with local_worker.py, local_packing.py)
 │   ├── assignment.py       # Admitted worker assignment execution and result sealing
 │   ├── callback_router.py  # Parent-worker Unix-socket callback IPC (with callback_client.py, _isolated_callback_worker.py)
 │   ├── composition.py      # Execute compiled child calls and project retained outputs
 │   ├── external_access.py  # Prepared read-only external artifact access bindings
-│   ├── store_free_curator.py  # Run a curator that never reads the store as one unit
+│   ├── curator_unit.py     # Run a curator as one unit with a read-only view of the store
 │   ├── invocation.py       # One operation's preprocess/execute/postprocess lifecycle
 │   ├── executor.py         # Local definition execution and scratch ownership
 │   ├── exceptions.py       # Execution-phase exceptions
@@ -199,8 +197,7 @@ src/artisan/                # Framework (domain-agnostic)
 │   ├── runners/            # Local worker preparation, launch, packing and cancellation
 │   ├── pipeline_manager.py # PipelineManager orchestration entry point
 │   ├── _step_queue.py      # Serial step scheduling and predecessor waits
-│   ├── _creator_step.py    # Creator and composite unit admission, dispatch and acceptance
-│   ├── _curator_step.py    # Store-bound curator execution and settlement
+│   ├── _unit_step.py       # Unit admission, dispatch and acceptance for every step
 │   ├── runner_api.py       # Stable API for external runner providers
 │   ├── replay.py           # Single-execution diagnostic replay
 │   ├── run_history.py      # Run-history aggregation reader
@@ -211,7 +208,7 @@ src/artisan/                # Framework (domain-agnostic)
 ├── schemas/                # All data models
 │   ├── artifact/           # Artifact base, registry, types, array (ArrayArtifact, ArrayAxis), appendable, csv, execution_config, file_ref, metric, external descriptors
 │   ├── composites/         # Composition references, execution recipes and wiring
-│   ├── execution/          # Admission, assignment, batch strategy, callback wire, called operations, command record, execution context, gpu, prepared environment, storage config, worker config/ownership
+│   ├── execution/          # Admission, assignment, batch strategy, callback wire, called operations, command record, gpu, prepared environment, results, storage config, worker ownership
 │   ├── operation_config/   # Command/resource/environment configuration schemas
 │   ├── orchestration/      # Pipeline/step config + result schemas
 │   ├── provenance/         # Provenance edge + lineage-mapping schemas
@@ -219,7 +216,7 @@ src/artisan/                # Framework (domain-agnostic)
 │   └── enums.py            # Framework enums (CachePolicy, FailurePolicy, GroupByStrategy, TablePath)
 ├── storage/                # Artifact storage and persistence
 │   ├── cache/              # Cache lookup
-│   ├── core/               # Artifact store, provenance store, table schemas
+│   ├── core/               # Artifact store, provenance store, fixed store view, table schemas
 │   ├── io/                 # Sealed deliveries, selected terminal plans, verification + repair
 │   ├── external_access.py  # External artifact descriptor and mount verification
 │   └── publication.py      # Portable read-only publication store export

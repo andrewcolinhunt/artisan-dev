@@ -83,12 +83,8 @@ delta_root/
 │   └── [custom_type]/      Domain types registered at runtime
 ├── provenance/             Derivation and execution relationships
 │   ├── assignment_decisions/ Admission, winner, cancellation, and reuse decisions
-│   ├── retained_*/         Ordered occurrences, roles, relations, and frozen context
-│   ├── artifact_edges/     Source → target derivation edges
-│   └── execution_edges/    Input/output edges per execution
+│   └── retained_*/         Ordered occurrences, roles, relations, and frozen context
 └── orchestration/          Execution history and step state
-    ├── executions/         Operation execution log
-    ├── cache_reuse/        Current step → reused execution links
     ├── steps/              Step-level state transitions
     └── logical_commits/    Exact plans and verified completion
 ```
@@ -102,8 +98,8 @@ delta_root/
 direct relations, collapsed ancestry, and frozen dependency context. Content
 deduplication does not collapse these occurrences.
 
-**Orchestration tables** record executions, run membership, cache reuse, step
-state, and logical commit completion. Shared content and result membership have
+**Orchestration tables** record run membership, step state, and logical commit
+completion. Shared content and result membership have
 different keys because the same bytes can appear in several accepted results.
 
 The orchestrator writes pending and running step snapshots directly. A terminal
@@ -458,8 +454,8 @@ open more files.
 
 **Compaction** merges small files into larger ones. It can optionally apply
 Z-ORDER clustering, which co-locates rows with similar values in key columns
-(e.g., `artifact_id` for content tables, `execution_spec_id` for the
-executions table). Z-ORDER improves predicate pushdown performance for queries
+(e.g., `artifact_id` for content tables, `step_run_id` for the
+steps table). Z-ORDER improves predicate pushdown performance for queries
 that filter on those columns.
 
 **Vacuum** removes stale data files that are no longer referenced by the Delta

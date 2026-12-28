@@ -19,7 +19,7 @@ Run-wide settings include:
 
 Providers belong to pipeline defaults and explicit step overrides. `ModalRunner`
 places creators and composites only (not curators, which run on `LocalRunner`
-or an external `CuratorRunner` provider such as Slurm). Within a creator or
+or an external provider that supports them, such as Slurm). Within a creator or
 composite worker, individual commands may use separate prepared environments,
 while isolated `CalledOperation` callees run in separate local child workers or
 remote Modal `CallbackWorker` apps. See

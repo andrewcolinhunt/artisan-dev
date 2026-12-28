@@ -90,36 +90,28 @@ User-facing changes are recorded here using
   with `skip_cache=True`. `with_associated` no longer finds an artifact that only an
   earlier run derived from the same reused input. The current run must run the step
   that derives it, which reuses its result.
-- **`Merge` keeps the order and the repeats of its inputs.** Before, its output held each
-  artifact once, sorted by ID. An artifact that is in two merged streams is now in the
-  output twice, so a later step processes it twice. `ZIP` pairs a merged stream by
-  position when the order is right. A `Merge` step is recorded like a creator step with
-  one unit: `cancel_unit`, `metadata["cache_reuse"]`, and replay work as for creators.
-  Its worker no longer reads the content of its inputs. As before, the step fails if a
-  stored input was changed or removed. If a config refers to
-  an artifact that the store cannot identify, the creator that takes the config fails.
-  Before, `Merge` failed. See
+- **Every curator runs as one unit, recorded like a creator's.** `cancel_unit`,
+  `metadata["cache_reuse"]`, failure reports, timings, command records, and replay work
+  the same for both. A curator that reads only its inputs, such as `Merge`, is reused
+  when it receives equal content. One that reads more of the store, such as `Filter`,
+  runs every time, and `searched_store` counts it in `cache_reuse`. A step after it is
+  reused when the same artifacts pass. A step fails when a file of one of its inputs
+  changed, and is refused when its parameters contain a credential. A
+  `PassthroughResult` may name only inputs of the step. The `FileRefArtifact` that
+  `convert_file` receives has no `origin_step_number`. `Filter` after a step with many
+  units is much faster. See
+  [when a curator is reused](docs/how-to-guides/writing-curator-operations.md#when-a-curator-is-reused).
+- **Curator outputs keep the order and the repeats of what the curator returns.** Before,
+  each artifact was in an output once, sorted by ID. An artifact that is in two merged
+  streams is now in the output of `Merge` twice, so a later step processes it twice.
+  `ZIP` pairs merged and filtered streams by position when the order is right, and
+  `LINEAGE` pairs filtered items also with results that other steps derived from the
+  same items. If a config refers to an artifact that the store cannot identify, the
+  creator that takes the config fails, not `Merge`. See
   [merging branches](docs/how-to-guides/building-a-pipeline.md#merging-branches).
-- **`Filter` keeps the order and the repeats of its inputs.** Before, its output held
-  each artifact once, sorted by ID. A `Filter` step is recorded like a creator step
-  with one unit, as `Merge` is. It always runs, but a step after it is now reused when
-  the same artifacts pass. Filtering after a step with many units is much faster.
-  `LINEAGE` now also pairs filtered items with results that other steps derived from
-  the same items.
 - **`with_associated` finds the children that `DeclareLineage` declared** wherever the
   same parents are used. Before, it found them only for parents that a curator had
-  passed on. `DeclareLineage` also keeps the order and the repeats of its children.
-- **Every curator runs as one unit, recorded like a creator's.** Outputs keep the order
-  and the repeats of the returned list; before, each artifact was in the output once,
-  sorted by ID. A curator that reads only its inputs is reused when it receives equal
-  content. One that reads more of the store runs every time, and `searched_store` counts
-  it in `cache_reuse`. A `PassthroughResult` may name only inputs of the step. A step
-  fails when a file of one of its inputs changed, and is refused when its parameters
-  contain a credential. The `FileRefArtifact` that `convert_file` receives has no
-  `origin_step_number`. Runner providers get a curator's unit through `resolve` and
-  `launch`. `replay_execution` has no `configuration_replacements`, and `artisan
-  execution replay` no `--supply`, because no parameter can hold a credential. See
-  [when a curator is reused](docs/how-to-guides/writing-curator-operations.md#when-a-curator-is-reused).
+  passed on.
 - **A curator writes files into a directory of its own.** `artifact_store.files_root`
   is an empty directory for one run of the step, and Artisan keeps the files that the
   result names. Two runs that wrote the same path used to replace each other's file.
@@ -140,7 +132,7 @@ User-facing changes are recorded here using
   still share a store. `abandon-step --take-over` ignores the lock of a controller that
   can never continue. See
   [a store that another process is writing](docs/how-to-guides/configuring-execution.md#a-store-that-another-process-is-writing).
-- **Accepting and reading a creator result takes less memory.** The orchestrator checks,
+- **Accepting and reading a result takes less memory.** The orchestrator checks,
   commits, and reads back one artifact at a time, so memory depends on the largest
   artifact and the number of artifacts, not on the size of the result. Every check
   still runs. Custom reference policies can find an artifact with
@@ -215,9 +207,8 @@ User-facing changes are recorded here using
   in interfaces that accept those selectors.
 - **Breaking: consistent execution names.** Pipeline `run` and `submit` use
   `definition=` for either an operation or composite; positional calls remain
-  valid. `artisan.execution.Executor` replaces `ExecutionSession`, and the
-  internal `WorkerConfig` replaces `RuntimeEnvironment`. Retired names have no
-  aliases. Execution behavior and the Artisan store format are unchanged.
+  valid. `artisan.execution.Executor` replaces `ExecutionSession`, and
+  `RuntimeEnvironment` is removed. Retired names have no aliases. Execution behavior and the Artisan store format are unchanged.
 - Prepared environments are reusable across operations and pipelines. Each
   submission resolves shared environments once; repeated preparation reuses
   completed installations and compatible Modal deployments. Normal execution
@@ -246,7 +237,11 @@ User-facing changes are recorded here using
   transaction log. Stores from earlier development versions, which could stop
   opening 30 days after a curator step, are rejected. Incompatible or unlabeled store
   roots reject with `IncompatibleStoreError` without mutation; use fresh Delta
-  and staging roots instead of editing `_artisan/store.json`. Publication exports
+  and staging roots instead of editing `_artisan/store.json`. The tables
+  `orchestration/executions`, `orchestration/cache_reuse`, `provenance/artifact_edges`,
+  and `provenance/execution_edges` are gone. Use `artisan inspect`,
+  `artisan.visualization`, or `ArtifactStore.provenance` for what they held.
+  Publication exports
   are portable read-only inspection bundles without writer or replay authority.
 - Persistent cache reuse requires explicitly prepared, qualified worker software.
   The default `LocalRunner()` can execute in the current Python installation but
@@ -390,6 +385,19 @@ User-facing changes are recorded here using
   S3/MinIO test suites and documentation.
 - Removed pre-release version counters, compatibility shims, and versioned
   prepared-environment cache directories.
+- **Breaking for runner providers:** removed `prepare_curator`, `resolve_curator`, and
+  `launch_curator`, and the types that `artisan.orchestration.runner_api` exported for
+  them: `AdmittedCurator`, `CuratorAdmissionReference`, `CuratorHandle`,
+  `CuratorLaunchError`, `CuratorReply`, `CuratorReplyContext`,
+  `PreparedCuratorSoftware`, `StagingResult`, `capture_curator_definition`, and
+  `execute_admitted_curator`. `resolve` and `launch` get a curator's unit like any other.
+  A runner whose workers can read the store declares `supports_curators = True`.
+  `PipelineDispatch` replaces `CuratorDispatch`.
+- Removed the `configuration_replacements` argument of `replay_execution` and
+  `artisan execution replay --supply`, because no parameter can hold a credential.
+- Removed the top-level `recording` field of command records. Each command is under the
+  entry in `invocations` that ran it. Publication exports made by earlier development
+  versions cannot be opened.
 - Removed the `ArtifactStore` methods `prepare_artifact_index_entry`,
   `prepare_artifact_location_entry`, and `validate_staged_artifacts`.
   The staging and acceptance paths construct and validate these records.

@@ -94,7 +94,7 @@ pipeline.run(
 | **Purpose** | Heavy computation, file I/O | Route, filter, merge, or ingest artifacts |
 | **Execution** | Three phases (`preprocess` / `execute_function` / `postprocess`) | Single `execute_curator` method |
 | **Resources** | Lifecycle scratch and declared input materialization | Scratch for one invocation and a fixed store view |
-| **Dispatch** | Any `AssignmentRunner` (local, Modal, or external provider) | Any `CuratorRunner` (local or external provider; `ModalRunner` implements `AssignmentRunner` only and rejects curators) |
+| **Dispatch** | Any `AssignmentRunner` (local, Modal, or external provider) | A runner that supports curators (local or external provider; `ModalRunner` refuses them) |
 | **Returns** | `ArtifactResult` containing any new artifacts | `ArtifactResult`, `ArtifactStreamResult`, or `PassthroughResult` |
 
 ---

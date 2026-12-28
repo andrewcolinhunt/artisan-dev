@@ -450,8 +450,8 @@ timings.plot_steps()
 
 Run-scoped execution timing includes work actually performed for that run.
 Cached outputs remain visible in results and provenance, but their historical
-execution duration is excluded. Creator execution rows report outer unit
-durations and any recorded phase durations under `invocations`.
+execution duration is excluded. Execution rows report outer unit durations and
+any recorded phase durations under `invocations`.
 
 ## Check unexpected results
 

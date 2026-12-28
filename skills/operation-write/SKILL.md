@@ -29,10 +29,9 @@ not duplicate a full signature or configuration catalog in the new operation.
   `execute_curator`. It returns `PassthroughResult`, `ArtifactResult`, or the
   supported `ArtifactStreamResult` contract.
 
-Do not mix curator and creator methods. Creators and composites run on an
-`AssignmentRunner`, whereas curators run on a `CuratorRunner`. `LocalRunner`
-implements both; `ModalRunner` implements only `AssignmentRunner` and raises
-`TypeError` if selected for a curator. For creators, preprocess, postprocess,
+Do not mix curator and creator methods. `LocalRunner` runs creators, composites,
+and curators. `ModalRunner` raises `TypeError` if selected for a curator, because
+a curator reads the store. For creators, preprocess, postprocess,
 and native Python run in the assigned worker, while a command may use a separate
 declared tool environment. Curators remain top-level pipeline operations,
 outside scientific composites and standalone `run_operation` or `Executor.run`

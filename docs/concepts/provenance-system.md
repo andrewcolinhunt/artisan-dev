@@ -286,16 +286,14 @@ Provenance and result ownership span several evidence tables:
 
 | Table | Path | Contents |
 |-------|------|----------|
-| Artifact edges | `provenance/artifact_edges` | Artifact-to-artifact derivation edges (`ArtifactProvenanceEdge` records) |
-| Execution edges | `provenance/execution_edges` | Artifact-to-execution consumption/production edges (`ExecutionEdge` records) |
-| Executions | `orchestration/executions` | Execution records with dual identity, timing, parameters, and status |
 | Retained occurrences and relations | `provenance/retained_*` | Ordered role membership, exact producer attribution, direct relations, collapsed ancestry, and frozen context |
 | Assignment decisions | `provenance/assignment_decisions` | Admission, winning delivery, cancellation, and selected cache sources |
 
 All provenance data is written through the
 [staging-commit pattern](storage-and-delta-lake.md#the-staging-commit-pattern):
 workers stage Parquet files, and the orchestrator includes them in a logical
-commit with its artifacts. Supported readers validate selected ownership,
+commit with its artifacts. Edges between artifact IDs are not stored. Readers compute
+them from the accepted relations. Supported readers validate selected ownership,
 membership, and completion. Auditing unrelated historical evidence requires an
 explicit store audit.
 Raw Delta reads bypass that boundary and can show incomplete physical writes.

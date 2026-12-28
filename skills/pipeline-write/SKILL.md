@@ -81,8 +81,8 @@ fallback.
 For Modal pipelines, configure one `ModalRunner` per distinct tool-environment
 family with an explicit `environment_name` and fixed `app_name`. Keep
 `default_step_runner` local (preferably a prepared `LocalRunner(environment=...)`)
-or pass a local `CuratorRunner` to curator steps: `ModalRunner` implements only
-`AssignmentRunner` and raises `TypeError` if selected for a curator. See the
+or pass a local runner to curator steps: `ModalRunner` raises `TypeError` if
+selected for a curator, because a curator reads the store. See the
 [Modal execution reference](references/modal-execution.md) for weightless `Cls`
 preparation, canonical GPU selection, remote callbacks, and parallel multi-family
 deployment.

@@ -111,8 +111,8 @@ its rows only after completion. See
 
 A runner places a worker and retains ownership of its transport and processes.
 Artisan supplies `LocalRunner` (creators, composites, and curators) and an
-optional `ModalRunner` (creators and composites only: it implements
-`AssignmentRunner`, not `CuratorRunner`). External providers use the contracts
+optional `ModalRunner` (creators and composites only, because a curator reads
+the store). External providers use the contracts
 exported by `artisan.orchestration.runner_api`.
 
 | Runner | Worker placement |

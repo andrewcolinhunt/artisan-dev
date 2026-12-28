@@ -59,7 +59,7 @@ the generator’s future selects the same attempt and waits for that selection.
 | Start at | What to look for |
 | --- | --- |
 | `PipelineManager.submit` | The manager captures the caller's choices and upstream references in one `CapturedStepRequest`. The queue records a pending attempt before compiling the creator. |
-| `CreatorStep.execute` | Each `UnitInputs` contains the ordered input occurrences and their artifacts. The coordinator authorizes the units, checks for reuse and reserves worker launches. |
+| `UnitStep.execute` | Each `UnitInputs` contains the ordered input occurrences and their artifacts. The coordinator authorizes the units, checks for reuse and reserves worker launches. |
 | `invoke_operation` in `execution/invocation.py` | Follow preprocess, routing and postprocess. The router calls `execute_function` in the worker or runs a managed command. Postprocess receives collected execute files and return values alongside the original input occurrences. |
 | `RetainedCommitter.accept` | The store verifies the worker's receipt and staged files before committing a unit. |
 | `RetainedStepResults.publish_step_result` and `outputs` | The store records the selected outcomes for this step attempt. A downstream reference reads the selected members of its role after publication completes. |
