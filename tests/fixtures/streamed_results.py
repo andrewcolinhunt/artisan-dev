@@ -115,6 +115,6 @@ class StreamedCase:
             delta_root=committer.delta_root,
             fs=committer.fs,
             verify_stored=lambda _: None,
-            view=StoreView(sequence=0, commits_digest="0" * 32),
+            view=StoreView(sequence=0, digest="0" * 32),
         )
         committer.journal.admit(attempt, admission_digest=reference.record_digest)

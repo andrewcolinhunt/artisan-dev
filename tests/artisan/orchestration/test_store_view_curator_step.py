@@ -437,7 +437,7 @@ def test_a_missing_commit_fails_the_step(
     step = _look(monkeypatch, pipeline, _source(pipeline, 1), _index_height)
     record, context = _unit(pipeline, _Look, step)
     assert record.view is not None
-    changed = record.view.model_copy(update={"commits_digest": "0" * 32})
+    changed = record.view.model_copy(update={"digest": "0" * 32})
     with pytest.raises(StoreIntegrityError, match="missing from the store"):
         open_view(record.model_copy(update={"view": changed}), context)
 

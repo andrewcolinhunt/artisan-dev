@@ -41,6 +41,7 @@ from artisan.storage.core.projected_edges import (
 from artisan.storage.core.store_format import assert_retained_store
 from artisan.storage.core.table_schemas import (
     FRAMEWORK_SCHEMAS,
+    NATURAL_KEYS,
     get_physical_schema_for_path,
 )
 from artisan.storage.io.delta_files import table_exists
@@ -48,6 +49,7 @@ from artisan.storage.io.input_registration_plan import REGISTRATION_TABLES
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_plan import retained_table_paths
 from artisan.storage.io.retained_read import RetainedReadSnapshot
+from artisan.storage.io.table_effect_encoding import encode_table_row
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
 from artisan.utils.path import uri_join
 
@@ -61,9 +63,7 @@ if TYPE_CHECKING:
 def capture_store_view(read: RetainedReadSnapshot) -> StoreView:
     """Name everything that the store shows during this read."""
     sequence = read.committer.last_sequence()
-    return StoreView(
-        sequence=sequence, commits_digest=_commits_digest(read.controls, sequence)
-    )
+    return StoreView(sequence=sequence, digest=_view_digest(read, sequence))
 
 
 def open_store_view(
@@ -75,28 +75,41 @@ def open_store_view(
     """Show the store as it was when the view was taken, from its current tables.
 
     Raises:
-        StoreIntegrityError: If a commit that the view covers is missing or changed.
+        StoreIntegrityError: If a commit or step row that the view covers is missing
+            or changed, or if one was added to it.
     """
     if _read is None:
         with committer._read_snapshot() as read:
             snapshot = open_store_view(committer, view, _read=read).snapshot
         return FixedStoreView(committer, snapshot, sequence=view.sequence)
-    if _commits_digest(_read.controls, view.sequence) != view.commits_digest:
+    if _view_digest(_read, view.sequence) != view.digest:
         msg = (
-            "A commit that this step could see when it was admitted is missing from "
-            "the store or has changed"
+            "A commit or step row that this step could see when it was admitted is "
+            "missing from the store or has changed"
         )
         raise StoreIntegrityError(msg)
     snapshot = capture_store_snapshot(committer, sequence=view.sequence, _read=_read)
     return FixedStoreView(committer, snapshot, sequence=view.sequence, _read=_read)
 
 
-def _commits_digest(controls: pl.DataFrame, sequence: int) -> str:
-    covered = controls.filter(pl.col("store_sequence") <= sequence)
-    rows = covered.sort("store_sequence").select(
+def _view_digest(read: RetainedReadSnapshot, sequence: int) -> str:
+    """Hash the commits up to a number, and every step row that they make visible."""
+    table = TablePath.STEPS
+    controls = read.controls.filter(pl.col("store_sequence") <= sequence)
+    commits = controls.sort("store_sequence").select(
         "store_sequence", "logical_commit_id", "plan_digest"
     )
-    return compute_content_digest(canonical_json_bytes(rows.rows()))
+    steps = (
+        pl.scan_delta(read.snapshot(table.value).delta)
+        .filter(_visibility_expression(table.value, controls, sequence))
+        .sort(NATURAL_KEYS[table])
+        .collect()
+    )
+    rows = [
+        encode_table_row(row, steps.columns).decode()
+        for row in steps.iter_rows(named=True)
+    ]
+    return compute_content_digest(canonical_json_bytes([commits.rows(), rows]))
 
 
 def capture_store_snapshot(
