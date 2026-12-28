@@ -13,9 +13,8 @@ import polars as pl
 import pytest
 from deltalake import DeltaTable
 from fixtures.candidate_outputs import external_case, prepare_scientific
-from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
+from fixtures.curator_steps import DynamicCurator, run_curator
 from fixtures.retained_acceptance import open_committer
-from fixtures.retained_curators import admit_curator, stage_curator
 from fixtures.retained_results import retained_case
 from fsspec import AbstractFileSystem
 from fsspec.implementations.local import LocalFileSystem
@@ -26,26 +25,18 @@ from artisan.errors import (
     StoreIntegrityError,
 )
 from artisan.execution.curator_resources import curator_resources
-from artisan.execution.executors.curator import run_curator_flow
-from artisan.execution.models.execution_unit import ExecutionUnit
 from artisan.operations.curator.ingest_pipeline_step import IngestPipelineStep
 from artisan.orchestration.engine import source_import
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.curator_result import ArtifactResult
-from artisan.schemas.execution.replay import ReplaySnapshot
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.schemas.execution.worker_config import WorkerConfig
-from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
-from artisan.schemas.orchestration.step_result import StepResult
-from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
+from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.curator_external_reads import curator_carrier_read
-from artisan.storage.io.curator_plan import read_curator_plan
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import create_retained_store
 from artisan.utils.path import uri_join
@@ -141,34 +132,12 @@ def test_import_seals_independent_destination_bytes_before_source_deletion(
         return result
 
     monkeypatch.setattr(IngestPipelineStep, "execute_curator", execute)
-    coordinator, admission, reference = admit_curator(
-        destination, operation, {}, step_run_id="b" * 32
-    )
-    staged = run_curator_flow(
-        ExecutionUnit(
-            operation=operation,
-            inputs={},
-            step_number=8,
-            step_run_id=reference.step_run_id,
-            execution_spec_id=admission.digest,
-        ),
-        WorkerConfig(
-            delta_root=destination.delta_root,
-            staging_root=coordinator.staging.staging_dir,
-            files_root=destination.files_root,
-            working_root=str(tmp_path / "worker"),
-            storage=destination_storage,
-        ),
-        replay_snapshot=ReplaySnapshot.unavailable("synthetic-import"),
-        curator_view=CuratorView(destination, admission.view),
-    )
-    assert staged.success, staged.error
-    assert staged.execution_run_id is not None
+    step = run_curator(destination, IngestPipelineStep, params=dict(operation.params))
+    assert step.result.status == StepStatus.SUCCEEDED, step.result.error
     result = imported[0]
     assert len(result.artifacts[original.artifact_type]) == 1
     draft = result.artifacts[original.artifact_type][0]
     assert not Path(getattr(draft, locator)).exists()
-    assert not tuple((tmp_path / "worker").glob("artisan-curator-source-*"))
     assert result.lineage == {original.artifact_type: []}
     assert draft.artifact_id != original.artifact_id
     assert draft.metadata["imported_from"] == {
@@ -176,22 +145,8 @@ def test_import_seals_independent_destination_bytes_before_source_deletion(
         "artifact_id": original.artifact_id,
         "origin_step_number": original.origin_step_number,
     }
-    terminal = StepResult(
-        step_run_id=reference.step_run_id,
-        step_number=8,
-        step_name=operation.name,
-        status=StepStatus.SUCCEEDED,
-        disposition=StepDisposition.EXECUTED,
-        total_count=1,
-        succeeded_count=1,
-        failed_count=0,
-        output_roles=frozenset(result.artifacts),
-        output_types={role: role for role in result.artifacts},
-        metadata=result.metadata,
-    )
-    coordinator.finish(reference, staged.execution_run_id, terminal)
     source.fs.rm(source.files_root, recursive=True)
-    accepted = read_current_step_outputs(destination, reference.step_run_id)
+    accepted = read_current_step_outputs(destination, step.step_run_id)
     hydrated = accepted[0].occurrences[0].artifact
     assert getattr(hydrated, locator).startswith(destination.files_root)
     with destination.fs.open(getattr(hydrated, locator), "rb") as stream:
@@ -221,18 +176,8 @@ def test_import_deduplicates_sorted_typed_content_and_records_current_contributo
         verify_source=partial(verify_cache_source, reader=RetainedReader(source)),
     )
     reused.publish_step_result(current.step_run_id)
-    operation = DynamicCurator()
-    coordinator, admitted, reference = admit_curator(
-        source, operation, {}, step_run_id="b" * 32, **STAMPS
-    )
-    staged, terminal, _ = stage_observed(coordinator, admitted, operation)
-    coordinator.finish(reference, staged.execution_run_id, terminal)
-    _, _, current_curator = admit_curator(
-        source, operation, {}, step_run_id="d" * 32, step_number=9, **STAMPS
-    )
-    hit = lookup_curator(current_curator, reader=CuratorReader(source))
-    assert isinstance(hit, CuratorCacheHit)
-    coordinator.reuse(hit)
+    first = run_curator(source, DynamicCurator)
+    second = run_curator(source, DynamicCurator, step_number=9, skip_cache=False)
     importer = _operation(source, through=True)
     importer.params.source_step = 9
     result = source_import.import_candidate_outputs(importer, source, step_number=10)
@@ -243,11 +188,9 @@ def test_import_deduplicates_sorted_typed_content_and_records_current_contributo
     ]
     assert sources == sorted(set(sources))
     assert len(sources) == 2
-    assert result.metadata["ingest_source"]["step_run_ids"] == [
-        "b" * 32,
-        "c" * 32,
-        "d" * 32,
-    ]
+    assert result.metadata["ingest_source"]["step_run_ids"] == sorted(
+        [first.step_run_id, "c" * 32, second.step_run_id]
+    )
     importer.params.artifact_type = "metric"
     empty = source_import.import_candidate_outputs(importer, source, step_number=10)
     assert not empty.success
@@ -547,30 +490,12 @@ def test_configured_import_missing_semantic_referent_rejects_destination_publica
         return result
 
     monkeypatch.setattr(IngestPipelineStep, "execute_curator", execute)
-    coordinator, admission, reference = admit_curator(
-        destination, operation, {}, step_run_id="b" * 32
-    )
-    staged, terminal = stage_curator(coordinator, admission, operation)
-    assert staged.success
-    assert staged.execution_run_id is not None
+    step = run_curator(destination, IngestPipelineStep, params=dict(operation.params))
+    assert step.result.status == StepStatus.FAILED
+    assert "Configuration referent is missing or ambiguous" in str(step.result.error)
     assert set(imported[0].artifacts) == {"config"}
     assert imported[0].lineage == {"config": []}
     assert imported[0].artifacts["config"][0].content == original.content
-    terminal = StepResult.model_validate(
-        {
-            **terminal.model_dump(),
-            "output_roles": frozenset({"config"}),
-            "output_types": {"config": "config"},
-        }
-    )
-    with pytest.raises(
-        ValueError, match="Configuration referent is missing or ambiguous"
-    ):
-        coordinator.finish(reference, staged.execution_run_id, terminal)
-    assert (
-        read_curator_plan(destination.delta_root, reference.step_run_id, destination.fs)
-        is None
-    )
     assert all(
         frame.is_empty()
         for frame in destination._snapshot(TablePath.ARTIFACT_INDEX.value).iter_frames()

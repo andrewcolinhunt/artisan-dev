@@ -6,8 +6,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from fixtures.inspection_curator import commit_curator_record
-from fixtures.retained_inspection import commit_inspection_attempt, inspection_store
+from fixtures.retained_inspection import (
+    commit_inspection_attempt,
+    commit_observed_execution,
+    inspection_store,
+)
 
 from artisan.errors import ArtisanError, IncompatibleStoreError
 from artisan.storage.io.retained_read import RetainedControlProof
@@ -34,7 +37,7 @@ def failed_store(tmp_path: Path) -> Path:
         recovery_hint="CHECK_INPUT",
         field="params.x",
     ).to_dict()
-    commit_curator_record(
+    commit_observed_execution(
         root, run_id="run-1", number=2, error="ValueError: bad row", envelope=envelope
     )
     return root

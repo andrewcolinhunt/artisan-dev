@@ -2,36 +2,29 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
 import polars as pl
 import pytest
 from fixtures.candidate_outputs import external_case, prepare_scientific
-from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
-from fixtures.retained_curators import admit_curator
 from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 
-from artisan.errors import ArtisanError, StoreIntegrityError
+from artisan.errors import StoreIntegrityError
 from artisan.execution.recording.delivery_diagnostics import (
     _path,
     publish_delivery_diagnostics,
 )
-from artisan.execution.recording.recorder import _write_failure_log
 from artisan.schemas.enums import CachePolicy
 from artisan.schemas.execution.assignment import DeliveryIdentity, SealedDelivery
 from artisan.schemas.execution.command_record import CommandRecording
-from artisan.schemas.execution.curator_result import ArtifactResult
 from artisan.schemas.execution.delivery_diagnostics import (
     DeliveryDiagnostics,
     InvocationDiagnostic,
 )
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.execution_source import (
-    CuratorExecutionSource,
     FailedScientificExecutionSource,
     read_execution_source,
 )
@@ -40,33 +33,13 @@ from artisan.storage.io.retained_store import create_retained_store
 from artisan.storage.io.step_result_plan import StepUnitFailure
 from artisan.utils.hashing import canonical_json_bytes
 from artisan.utils.log_paths import failure_log_relative_path
-from artisan.utils.path import uri_join, uri_parent
+from artisan.utils.path import uri_join
 from artisan.visualization.inspect import _FAILURES_SCHEMA
 from artisan.visualization.retained_inspect import (
     _unit_ranges,
     retained_commands,
     retained_failures,
 )
-
-
-class StructuredFailureCurator(DynamicCurator):
-    name = "structured_failure_curator"
-
-    def execute_curator(
-        self,
-        inputs: Mapping[str, pl.DataFrame],
-        step_number: int,
-        artifact_store: ArtifactStore,
-    ) -> ArtifactResult:
-        code = "synthetic_input_error"
-        raise ArtisanError(
-            code,
-            "required field is unavailable",
-            error_type="validation",
-            field="params.value",
-            recovery_hint="CHECK_INPUT",
-            suggestions=["provide value"],
-        )
 
 
 @pytest.fixture
@@ -285,51 +258,6 @@ def test_whole_partial_failures_keep_required_identity_and_error(
         retained_failures(committer, pipeline_run_id="synthetic-pipeline")
 
 
-def test_curator_failure_and_commands_preserve_original_physical_observations(
-    committer: RetainedCommitter,
-) -> None:
-    operation = DynamicCurator(params=DynamicCurator.Params(fail=True))
-    results, admission, reference = admit_curator(
-        committer, operation, {}, step_run_id="a" * 32, **STAMPS
-    )
-    staged, terminal, _ = stage_observed(results, admission, operation)
-    results.finish(reference, staged.execution_run_id, terminal)
-    assert staged.execution_run_id is not None
-    source = read_execution_source(committer, staged.execution_run_id)
-    assert isinstance(source, CuratorExecutionSource)
-    failed = retained_failures(committer, pipeline_run_id="synthetic-pipeline").row(
-        0, named=True
-    )
-    assert failed["timestamp_start"] == source.execution_record["timestamp_start"]
-    assert failed["error"] == source.execution_record["error"]
-    assert failed["log"] is None
-    root = uri_join(uri_parent(committer.delta_root), "logs", "failures")
-    _write_failure_log(
-        root,
-        staged.execution_run_id,
-        failed["timestamp_start"],
-        operation.name,
-        failed["step"],
-        "local",
-        failed["error"],
-        fs=committer.fs,
-    )
-    relative = failure_log_relative_path(
-        staged.execution_run_id, failed["timestamp_start"]
-    )
-    assert retained_failures(committer)["log"].to_list() == [relative]
-    committer.fs.rm(uri_join(root, relative))
-    assert retained_failures(committer)["log"].to_list() == [None]
-    commands = retained_commands(committer, staged.execution_run_id)
-    assert commands.invocations == ()
-    assert commands.omitted_invocations == 0
-    assert commands.recording is not None
-    assert (
-        commands.recording.model_dump_json()
-        == source.execution_record["command_recording"]
-    )
-
-
 def test_unknown_execution_and_empty_run_do_not_invent_observations(
     committer: RetainedCommitter,
 ) -> None:
@@ -340,24 +268,6 @@ def test_unknown_execution_and_empty_run_do_not_invent_observations(
         retained_commands(committer, "missing")
     with pytest.raises(ValueError, match="explicit"):
         retained_failures(committer, pipeline_run_id="")
-
-
-def test_curator_structured_error_fields_remain_typed_observations(
-    committer: RetainedCommitter,
-) -> None:
-    operation = StructuredFailureCurator()
-    results, admission, reference = admit_curator(
-        committer, operation, {}, step_run_id="a" * 32, **STAMPS
-    )
-    staged, terminal, _ = stage_observed(results, admission, operation)
-    results.finish(reference, staged.execution_run_id, terminal)
-    row = retained_failures(committer, pipeline_run_id="synthetic-pipeline").row(
-        0, named=True
-    )
-    assert row["code"] == "synthetic_input_error"
-    assert row["recovery_hint"] == "CHECK_INPUT"
-    assert row["field"] == "params.value"
-    assert row["suggestions"] == ["provide value"]
 
 
 @pytest.mark.parametrize("contradiction", ["success", "seal", "outcome", "cleanup"])

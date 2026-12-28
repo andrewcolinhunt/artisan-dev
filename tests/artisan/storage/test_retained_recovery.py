@@ -8,9 +8,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 from fixtures.candidate_outputs import prepare_scientific
-from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
 from fixtures.retained_acceptance import admit_case
-from fixtures.retained_curators import admit_curator
 from fixtures.retained_readers import admit_read_case
 from fixtures.retained_results import retained_case
 
@@ -210,47 +208,6 @@ def test_repair_finishes_exact_selected_step_terminal(
     before = _inventory(committer)
     assert (
         apply_retained_repair(committer, staging_root=f"{committer.delta_root}/staging")
-        == report
-    )
-    assert _inventory(committer) == before
-
-
-@pytest.mark.parametrize("preserve", [False, True])
-def test_repair_finishes_curator_selection_using_original_staged_evidence(
-    committer: RetainedCommitter, raw_backend_fs, preserve: bool
-) -> None:
-    operation = DynamicCurator()
-    results, admission, reference = admit_curator(
-        committer, operation, {}, step_run_id="a" * 32, **STAMPS
-    )
-    staged, terminal, _ = stage_observed(
-        results, admission, operation, storage=raw_backend_fs[1]
-    )
-
-    def checkpoint(event: str) -> None:
-        if event == "plan":
-            raise InterruptedError(event)
-
-    results.checkpoint = checkpoint
-    with pytest.raises(InterruptedError, match="plan"):
-        results.finish(reference, staged.execution_run_id, terminal)
-    report = apply_retained_repair(
-        committer, staging_root=results.staging.staging_dir, preserve_staging=preserve
-    )
-    assert not report.unresolved
-    assert (
-        results.tracker.current_state(reference.step_run_id).status
-        == StepStatus.SUCCEEDED
-    )
-    assert staged.staging_path is not None
-    assert committer.fs.exists(f"{staged.staging_path}/executions.parquet") is preserve
-    before = _inventory(committer)
-    assert (
-        apply_retained_repair(
-            committer,
-            staging_root=results.staging.staging_dir,
-            preserve_staging=preserve,
-        )
         == report
     )
     assert _inventory(committer) == before

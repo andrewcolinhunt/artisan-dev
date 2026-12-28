@@ -11,8 +11,8 @@ import polars as pl
 import pytest
 from deltalake import DeltaTable
 from fixtures.candidate_outputs import prepare_scientific
+from fixtures.curator_steps import run_curator
 from fixtures.retained_acceptance import admit_case, open_committer
-from fixtures.retained_curators import admit_curator, stage_curator
 from fixtures.retained_inspection import commit_inspection_attempt, inspection_store
 from fixtures.retained_readers import Backend, admit_read_case, lookup_step_hit
 from fixtures.retained_results import retained_case
@@ -24,15 +24,12 @@ from artisan.operations.curator.merge import Merge
 from artisan.schemas.enums import CachePolicy, TablePath
 from artisan.schemas.execution.assignment import AssignmentIdentity
 from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_SCHEMA
-from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.core.table_schemas import (
     LOGICAL_COMMITS_SCHEMA,
-    get_physical_schema_for_path,
 )
 from artisan.storage.io import delta_files
 from artisan.storage.io.admission import admission_directory
-from artisan.storage.io.curator_admission import curator_admission_path
 from artisan.storage.io.delta_files import (
     _ARROW_SCHEMA_CACHE,
     _ARROW_SCHEMA_MAX,
@@ -49,7 +46,6 @@ from artisan.storage.io.retained_plan import retained_plan_digest
 from artisan.storage.io.retained_recovery import apply_retained_repair
 from artisan.storage.io.retained_repair import inspect_retained_store
 from artisan.storage.io.retained_store import create_retained_store
-from artisan.storage.io.step_result_plan import step_result_directory
 from artisan.utils.hashing import canonical_json_bytes
 from artisan.utils.path import uri_join
 
@@ -274,7 +270,7 @@ def test_out_of_band_tamper_rejected_after_twenty_commits(
     fs, storage, root = raw_backend_fs
     committer = open_committer(f"{root}/store", fs, storage, initialize=True)
 
-    # 1. Commit a retained producer + curator commit that pins PROJECTION_TABLES.
+    # 1. Commit a producer and a curator that selects its output.
     _, producer_receipt = admit_read_case(
         committer, retained_case(tmp_path / "p", kind="alias"), step_run_id="a" * 32
     )
@@ -283,19 +279,10 @@ def test_out_of_band_tamper_rejected_after_twenty_commits(
         RetainedReader(committer).read(producer_receipt).output("data")[0]
     )
 
-    curator_op = Merge()
-    curator_coords, curator_adm, curator_ref = admit_curator(
-        committer,
-        curator_op,
-        {"data": (produced_artifact,)},
-        step_run_id="b" * 32,
-    )
-    staged_cur, terminal_cur = stage_curator(curator_coords, curator_adm, curator_op)
-    assert staged_cur.execution_run_id is not None
-    curator_coords.finish(curator_ref, staged_cur.execution_run_id, terminal_cur)
+    run_curator(committer, Merge, {"data": (produced_artifact,)})
 
     # 2. Commit a scientific step and a WholeStepReuse step.
-    step_id_src, _ = commit_inspection_attempt(
+    commit_inspection_attempt(
         committer.delta_root, number=1, step_run_id="c" * 32, committer=committer
     )
     # Build an explicit WholeStepReuse step via RetainedStepResults.
@@ -341,25 +328,7 @@ def test_out_of_band_tamper_rejected_after_twenty_commits(
     ret_plan_path.write_bytes(ret_orig)
     committer._control_proof()
 
-    # B. Conflicting sibling step-results/<id>/plan.json alongside curator-commits/<id>/plan.json.
-    conflict_path = Path(
-        uri_join(step_result_directory(committer.delta_root, "b" * 32), "plan.json")
-    )
-    conflict_path.parent.mkdir(parents=True, exist_ok=True)
-    src_payload = json.loads(
-        Path(
-            uri_join(
-                step_result_directory(committer.delta_root, step_id_src), "plan.json"
-            )
-        ).read_bytes()
-    )
-    conflict_path.write_bytes(canonical_json_bytes(src_payload))
-    with pytest.raises(StoreIntegrityError, match="another owner|conflicting"):
-        committer._control_proof()
-    conflict_path.unlink()
-    committer._control_proof()
-
-    # C. Delete historical unit admission.json referenced by WholeStepReuse.
+    # B. Delete historical unit admission.json referenced by WholeStepReuse.
     unit_adm_path = Path(
         uri_join(
             admission_directory(committer.delta_root, adm_reuse.assignments[0].attempt),
@@ -373,37 +342,7 @@ def test_out_of_band_tamper_rejected_after_twenty_commits(
     unit_adm_path.write_bytes(unit_adm_orig)
     committer._control_proof()
 
-    # D. Tamper historical curator-admissions/<id>/admission.json.
-    cur_adm_path = Path(curator_admission_path(committer.delta_root, "b" * 32))
-    cur_adm_orig = cur_adm_path.read_bytes()
-    cur_adm_path.write_bytes(b"{not valid json")
-    with pytest.raises((ValueError, StoreIntegrityError)):
-        committer._control_proof()
-    cur_adm_path.write_bytes(cur_adm_orig)
-    committer._control_proof()
-
-    # E. Tamper pinned PROJECTION_TABLES Parquet file at historical version.
-    pinned_table = PROJECTION_TABLES[0].table_path
-    pinned_ver = curator_adm.view.table(pinned_table)
-    assert pinned_ver is not None
-    snap = DeltaSnapshot(
-        uri_join(committer.delta_root, pinned_table),
-        get_physical_schema_for_path(pinned_table),
-        fs=fs,
-        version=pinned_ver.version,
-    )
-    if snap.files:
-        pinned_file = Path(
-            uri_join(committer.delta_root, pinned_table, snap.files[0].path)
-        )
-        pinned_bytes = pinned_file.read_bytes()
-        pinned_file.write_bytes(b"corrupted parquet bytes")
-        with pytest.raises(StoreIntegrityError):
-            committer._control_proof()
-        pinned_file.write_bytes(pinned_bytes)
-        committer._control_proof()
-
-    # F. Append duplicate delivery_id to ASSIGNMENT_DECISIONS without advancing LOGICAL_COMMITS.
+    # C. Append duplicate delivery_id to ASSIGNMENT_DECISIONS without advancing LOGICAL_COMMITS.
     foreign = producer_receipt.delivery.attempt.model_copy(
         update={"assignment": AssignmentIdentity(step_run_id="f" * 32, unit_index=77)}
     )

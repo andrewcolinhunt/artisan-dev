@@ -784,8 +784,6 @@ def _measure(
     return reader.read(receipt).output("metric")[0]
 
 
-
-
 def test_curator_required_context_uses_direct_parents_not_selection_sources(
     reader: RetainedReader, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -7,14 +7,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-import arro3.core as ac
 import polars as pl
 import pytest
-from deltalake import write_deltalake
 from fixtures.candidate_outputs import prepare_scientific
-from fixtures.inspection_curator import commit_curator_record
 from fixtures.retained_cache_isolation_store import build_cache_isolation_store
-from fixtures.retained_inspection import commit_inspection_attempt, inspection_store
+from fixtures.retained_inspection import (
+    commit_inspection_attempt,
+    commit_observed_execution,
+    inspection_store,
+)
 from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 from fsspec.implementations.local import LocalFileSystem
@@ -22,7 +23,6 @@ from fsspec.implementations.local import LocalFileSystem
 from artisan.errors import (
     ApplicationRegistrationError,
     ArtisanError,
-    StoreIntegrityError,
 )
 from artisan.inspection import inspect_evidence
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
@@ -35,7 +35,7 @@ from artisan.schemas import (
     MetricArtifact,
 )
 from artisan.schemas.artifact.registry import ArtifactTypeDef
-from artisan.schemas.enums import CachePolicy, TablePath
+from artisan.schemas.enums import CachePolicy
 from artisan.schemas.execution.assignment import DeliveryIdentity
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
@@ -267,7 +267,7 @@ def test_initialized_empty_inspection_has_typed_empty_results(
         inspect_csv(empty_root)
 
 
-def test_inspect_failures_structured_and_plain_curator_records(root: Path) -> None:
+def test_inspect_failures_structured_and_plain_records(root: Path) -> None:
     envelope = ArtisanError(
         "op_execute_failed",
         "boom",
@@ -276,11 +276,11 @@ def test_inspect_failures_structured_and_plain_curator_records(root: Path) -> No
         field="params.scale",
         suggestions=["scale_factor"],
     ).to_dict()
-    structured = commit_curator_record(
+    structured = commit_observed_execution(
         root, number=1, error="boom traceback", envelope=envelope
     )
-    plain = commit_curator_record(root, number=2, error="ValueError: bad")
-    commit_curator_record(root, number=3, success=True)
+    plain = commit_observed_execution(root, number=2, error="ValueError: bad")
+    commit_observed_execution(root, number=3, success=True)
     result = inspect_failures(root)
     assert result.height == 2
     row = result.filter(pl.col("execution_run_id") == structured).row(0, named=True)
@@ -299,7 +299,7 @@ def test_inspect_failures_structured_and_plain_curator_records(root: Path) -> No
         ["scale_factor"],
         "boom traceback",
     )
-    assert row["log"] is None
+    assert row["log"].endswith(f"_{structured}.log")
     row = result.filter(pl.col("execution_run_id") == plain).row(0, named=True)
     assert all(
         row[key] is None for key in ("code", "recovery_hint", "field", "suggestions")
@@ -468,8 +468,8 @@ def test_inspect_pipeline_error_states_a_shared_unit_error_once() -> None:
 
 
 def test_inspect_failures_pipeline_run_id_filter(root: Path) -> None:
-    one = commit_curator_record(root, run_id="one")
-    commit_curator_record(root, run_id="other")
+    one = commit_observed_execution(root, run_id="one")
+    commit_observed_execution(root, run_id="other")
     assert inspect_failures(root, pipeline_run_id="one")[
         "execution_run_id"
     ].to_list() == [one]
@@ -555,41 +555,25 @@ def test_run_scoped_inspection_projects_cached_outputs_without_cross_run_leaks(
 
 
 @pytest.mark.parametrize("success", [True, False])
-def test_inspect_commands_reads_exact_curator_record(root: Path, success: bool) -> None:
-    execution = commit_curator_record(root, success=success)
+def test_inspect_commands_reads_an_execution_without_commands(
+    root: Path, success: bool
+) -> None:
+    execution = commit_observed_execution(root, success=success)
     value = inspect_commands(root, execution)
     assert value["execution_run_id"] == execution
     assert value["status"] == "complete"
-    assert value["recording"]["commands"] == []
     assert value["invocations"] == []
     assert value["omitted_invocations"] == 0
 
 
-def test_inspect_worker_log_prefers_separate_log_then_exact_embedded(
-    root: Path,
-) -> None:
-    one = commit_curator_record(root, worker_log="embedded one")
-    two = commit_curator_record(root, number=1, worker_log="embedded two")
-    assert inspect_worker_log(root, one) == "embedded one"
+def test_inspect_worker_log_reads_the_log_of_one_execution(root: Path) -> None:
+    one = commit_observed_execution(root)
+    two = commit_observed_execution(root, number=1)
     publish_immutable_bytes(
         LocalFileSystem(), worker_log_path(str(root), one), b"provider one"
     )
     assert inspect_worker_log(root, one) == "provider one"
-    assert inspect_worker_log(root, two) == "embedded two"
-
-
-@pytest.mark.parametrize("raw", [None, "{}", '{"status":"complete"}', "not-json"])
-def test_inspect_commands_rejects_malformed_selected_evidence(
-    root: Path, raw: str | None
-) -> None:
-    execution = commit_curator_record(root)
-    path = root / TablePath.EXECUTIONS.value
-    rows = pl.read_delta(str(path)).with_columns(
-        pl.lit(raw, dtype=pl.String).alias("command_recording")
-    )
-    write_deltalake(str(path), ac.Table.from_arrow(rows), mode="overwrite")
-    with pytest.raises(StoreIntegrityError):
-        inspect_commands(root, execution)
+    assert inspect_worker_log(root, two) is None
 
 
 def test_inspect_commands_does_not_read_unclaimed_staging(root: Path) -> None:
@@ -605,12 +589,13 @@ def test_inspect_commands_does_not_read_unclaimed_staging(root: Path) -> None:
 def test_inspect_failures_orders_source_times_then_identity(root: Path) -> None:
     start = datetime(2026, 9, 19, tzinfo=UTC)
     ties = [
-        commit_curator_record(root, number=index, timestamp=start) for index in (0, 1)
+        commit_observed_execution(root, number=index, timestamp=start)
+        for index in (0, 1)
     ]
-    newer = commit_curator_record(
+    newer = commit_observed_execution(
         root, number=2, timestamp=start + timedelta(seconds=1)
     )
-    older = commit_curator_record(
+    older = commit_observed_execution(
         root, number=3, timestamp=start - timedelta(seconds=1)
     )
     rows = inspect_failures(root)

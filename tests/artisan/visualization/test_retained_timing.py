@@ -10,8 +10,6 @@ from typing import Any
 import polars as pl
 import pytest
 from fixtures.candidate_outputs import external_case, prepare_scientific
-from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
-from fixtures.retained_curators import admit_curator
 from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 
@@ -28,9 +26,7 @@ from artisan.schemas.execution.delivery_diagnostics import (
     InvocationDiagnostic,
 )
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.cache.retained_reuse import verify_cache_source
-from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_read import RetainedControlProof
@@ -338,39 +334,3 @@ def test_accepted_source_keeps_postseal_infrastructure_timing(
     _publish(committer, observed)
     timing = read_retained_timings(committer)
     assert timing.execution_timings(7)["duration_seconds"].to_list() == [0.75]
-
-
-def test_curator_uses_original_execution_observations_and_reuse_has_no_worker_time(
-    committer: RetainedCommitter,
-) -> None:
-    operation = DynamicCurator()
-    coordinator, admission, reference = admit_curator(
-        committer, operation, {}, step_run_id="a" * 32, **STAMPS
-    )
-    staged, terminal, _ = stage_observed(coordinator, admission, operation)
-    terminal = terminal.model_copy(
-        update={
-            "metadata": {**terminal.metadata, "timings": {"execute": 1.25}},
-            "duration_seconds": 2.0,
-        }
-    )
-    coordinator.finish(reference, staged.execution_run_id, terminal)
-    timing = read_retained_timings(committer)
-    assert timing.data["steps"][0]["timings"] == {"execute": 1.25}
-    assert timing.data["steps"][0]["duration_seconds"] == 2.0
-    frame = timing.execution_timings(8)
-    assert frame["execution_run_id"].to_list() == [staged.execution_run_id]
-    assert frame["duration_seconds"][0] is not None
-    assert frame["duration_seconds"][0] >= 0
-    assert timing.command_timings(8)["entry_type"].to_list() == ["empty_recording"]
-    _, _, current = admit_curator(
-        committer, operation, {}, step_run_id="b" * 32, step_number=9, **STAMPS
-    )
-    hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert isinstance(hit, CuratorCacheHit)
-    coordinator.reuse(hit)
-    timing = read_retained_timings(committer)
-    assert timing.execution_timings(8).height == 1
-    assert timing.execution_timings(9).is_empty()
-    assert timing.data["steps"][1]["timings"] == {}
-    assert timing.data["steps"][1]["duration_seconds"] is None

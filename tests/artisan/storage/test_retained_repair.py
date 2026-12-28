@@ -8,9 +8,8 @@ from pathlib import Path
 import polars as pl
 import pytest
 from fixtures.candidate_outputs import prepare_scientific
-from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
+from fixtures.curator_steps import DynamicCurator, run_curator
 from fixtures.retained_acceptance import admit_case
-from fixtures.retained_curators import admit_curator
 from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 
@@ -21,18 +20,11 @@ from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_lifecycle import (
     CancellationAcknowledgement,
     CancellationStatus,
+    StepDisposition,
     StepStatus,
 )
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
-from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_PATH
-from artisan.storage.core.curator_reader import CuratorReader
-from artisan.storage.io.curator_plan import (
-    CuratorCommitPlan,
-    curator_plan_digest,
-    curator_plan_path,
-    read_curator_plan,
-)
 from artisan.storage.io.input_registration import register_raw_inputs
 from artisan.storage.io.repair_report import RepairReport
 from artisan.storage.io.retained_commit import RetainedCommitter
@@ -226,25 +218,14 @@ def test_partial_and_whole_step_fences_are_resolved_by_exact_terminal_plans(
 
 def test_curator_execution_and_reuse_are_included_in_complete_inventory(
     committer: RetainedCommitter,
-    raw_backend_fs,
 ) -> None:
-    operation = DynamicCurator()
-    results, admission, reference = admit_curator(
-        committer, operation, {}, step_run_id="a" * 32, **STAMPS
-    )
-    staged, terminal, _ = stage_observed(
-        results, admission, operation, storage=raw_backend_fs[1]
-    )
-    results.finish(reference, staged.execution_run_id, terminal)
-    _, _, current = admit_curator(
-        committer, operation, {}, step_run_id="b" * 32, step_number=9, **STAMPS
-    )
-    hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert isinstance(hit, CuratorCacheHit)
-    results.reuse(hit)
+    run_curator(committer, DynamicCurator)
+    reused = run_curator(committer, DynamicCurator, step_number=9, skip_cache=False)
+    assert reused.result.disposition == StepDisposition.CACHE_HIT
     before = _inventory(committer)
     report = _inspect(committer)
-    assert [item.classification for item in report.items] == ["complete", "complete"]
+    # The accepted unit and the results of both steps.
+    assert [item.classification for item in report.items] == ["complete"] * 3
     assert _inventory(committer) == before
 
 
@@ -311,28 +292,6 @@ def test_unadmitted_unfinished_steps_are_not_reported_as_clean(
     assert _inventory(committer) == before
 
 
-@pytest.mark.parametrize("selected", [False, True])
-def test_curator_seal_inventory_distinguishes_selected_from_unclaimed(
-    committer: RetainedCommitter, raw_backend_fs, selected: bool
-) -> None:
-    operation = DynamicCurator()
-    results, admission, reference = admit_curator(
-        committer, operation, {}, step_run_id="a" * 32, **STAMPS
-    )
-    staged, terminal, _ = stage_observed(
-        results, admission, operation, storage=raw_backend_fs[1]
-    )
-    results.preserve_staging = True
-    if selected:
-        results.finish(reference, staged.execution_run_id, terminal)
-    before = _inventory(committer)
-    report = inspect_retained_store(committer, staging_root=results.staging.staging_dir)
-    assert sorted(item.classification for item in report.items) == (
-        ["complete"] if selected else ["incomplete", "unplanned"]
-    )
-    assert _inventory(committer) == before
-
-
 def test_malformed_lifecycle_history_is_reported_as_corrupt(
     committer: RetainedCommitter,
 ) -> None:
@@ -363,42 +322,21 @@ def test_malformed_lifecycle_history_is_reported_as_corrupt(
     assert _inventory(committer) == before
 
 
-@pytest.mark.parametrize("kind", ["curator", "scientific"])
 def test_complete_plan_metadata_must_match_its_exact_terminal_and_sealed_rows(
-    committer: RetainedCommitter, raw_backend_fs, tmp_path: Path, kind: str
+    committer: RetainedCommitter, tmp_path: Path
 ) -> None:
     step_run_id = "a" * 32
-    if kind == "curator":
-        operation = DynamicCurator()
-        results, admission, reference = admit_curator(
-            committer, operation, {}, step_run_id=step_run_id, **STAMPS
-        )
-        staged, terminal, _ = stage_observed(
-            results, admission, operation, storage=raw_backend_fs[1]
-        )
-        results.finish(reference, staged.execution_run_id, terminal)
-        original = read_curator_plan(committer.delta_root, step_run_id, committer.fs)
-        assert isinstance(original, CuratorCommitPlan)
-        payload = original.model_dump(mode="json", exclude={"plan_digest"})
-        payload["cache_proof"] = None
-        digest = curator_plan_digest(payload)
-        plan_path = curator_plan_path(committer.delta_root, step_run_id)
-    else:
-        results, admission, receipts = prepare_scientific(
-            committer, retained_case(tmp_path, kind="alias")
-        )
-        committer.accept(receipts[0])
-        results.publish_step_result(step_run_id)
-        original = read_step_result_plan(
-            committer.delta_root, step_run_id, committer.fs
-        )
-        assert original is not None
-        payload = original.model_dump(mode="json", exclude={"plan_digest"})
-        payload["result"]["metadata"] = {"changed": True}
-        digest = step_result_digest(payload)
-        plan_path = (
-            f"{step_result_directory(committer.delta_root, step_run_id)}/plan.json"
-        )
+    results, _, receipts = prepare_scientific(
+        committer, retained_case(tmp_path, kind="alias")
+    )
+    committer.accept(receipts[0])
+    results.publish_step_result(step_run_id)
+    original = read_step_result_plan(committer.delta_root, step_run_id, committer.fs)
+    assert original is not None
+    payload = original.model_dump(mode="json", exclude={"plan_digest"})
+    payload["result"]["metadata"] = {"changed": True}
+    digest = step_result_digest(payload)
+    plan_path = f"{step_result_directory(committer.delta_root, step_run_id)}/plan.json"
     committer.fs.pipe_file(
         plan_path, canonical_json_bytes({**payload, "plan_digest": digest})
     )

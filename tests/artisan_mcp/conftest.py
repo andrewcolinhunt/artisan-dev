@@ -150,9 +150,11 @@ def read_only_seeded_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 def _seed_run(workspace: Path) -> SimpleNamespace:
-    """Create accepted outputs, an exact failed curator, and unrelated content."""
-    from fixtures.inspection_curator import commit_curator_record
-    from fixtures.retained_inspection import commit_inspection_attempt
+    """Create accepted outputs, a failed execution, and unrelated content."""
+    from fixtures.retained_inspection import (
+        commit_inspection_attempt,
+        commit_observed_execution,
+    )
 
     from artisan.schemas import CSVArtifact, MetricArtifact
     from artisan.utils.log_paths import failure_log_relative_path
@@ -184,7 +186,7 @@ def _seed_run(workspace: Path) -> SimpleNamespace:
         "suggestions": [],
     }
     timestamp = datetime.now(UTC)
-    exec_id = commit_curator_record(
+    exec_id = commit_observed_execution(
         delta_root,
         run_id=run_id,
         number=2,
@@ -202,7 +204,7 @@ def _seed_run(workspace: Path) -> SimpleNamespace:
     log_path = (
         workspace / "logs/failures" / failure_log_relative_path(exec_id, timestamp)
     )
-    log_path.parent.mkdir(parents=True)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text("\n".join(f"line {i}" for i in range(1, 11)))
     return SimpleNamespace(
         delta_root=delta_root,

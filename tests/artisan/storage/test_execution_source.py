@@ -5,28 +5,17 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-import polars as pl
 import pytest
-from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
 from fixtures.retained_acceptance import admit_case
-from fixtures.retained_curators import admit_curator
 from fixtures.retained_readers import Backend
 
-from artisan.errors import StoreIntegrityError
 from artisan.execution.recording.retained_replay import (
     capture_replay_configuration,
     publish_replay_configuration,
     read_replay_configuration,
 )
-from artisan.orchestration.engine.retained_curator import CuratorResults
-from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import SealedDelivery
-from artisan.schemas.execution.curator_admission import CuratorAdmissionReference
-from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
-from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.execution_source import (
-    CuratorExecutionSource,
     ScientificExecutionSource,
     read_execution_source,
 )
@@ -51,20 +40,6 @@ def _inventory(committer: RetainedCommitter) -> dict[str, str]:
         path: hashlib.sha256(committer.fs.cat_file(path)).hexdigest()
         for path in committer.fs.find(committer.delta_root)
     }
-
-
-def _complete_curator(
-    committer: RetainedCommitter,
-    storage: StorageConfig,
-    operation: DynamicCurator,
-) -> tuple[CuratorResults, CuratorAdmissionReference, str]:
-    results, admission, reference = admit_curator(
-        committer, operation, {}, step_run_id="b" * 32, **STAMPS
-    )
-    staged, terminal, _ = stage_observed(results, admission, operation, storage=storage)
-    assert staged.execution_run_id is not None
-    results.finish(reference, staged.execution_run_id, terminal)
-    return results, reference, staged.execution_run_id
 
 
 def test_scientific_source_is_original_delivery_with_required_input_metadata(
@@ -155,66 +130,3 @@ def test_optional_replay_configuration_is_separate_from_source_authority(
             delta_root=committer.delta_root,
             fs=committer.fs,
         )
-
-
-@pytest.mark.parametrize("failed", [False, True])
-def test_curator_source_keeps_original_frozen_admission_without_science_receipt(
-    committer: RetainedCommitter, backend_fs: Backend, failed: bool
-) -> None:
-    operation = DynamicCurator(params=DynamicCurator.Params(fail=failed))
-    _, reference, execution_id = _complete_curator(committer, backend_fs[1], operation)
-    before = _inventory(committer)
-    source = read_execution_source(committer, execution_id)
-    assert isinstance(source, CuratorExecutionSource)
-    assert source.plan.admission == reference
-    assert source.admission.digest == reference.admission_digest
-    assert source.admission.record.step_run_id == reference.step_run_id
-    assert not committer.journal.all_states()
-    assert read_execution_source(committer, reference.step_run_id) is None
-    assert _inventory(committer) == before
-
-
-def test_curator_reuse_does_not_create_another_source_execution(
-    committer: RetainedCommitter, backend_fs: Backend
-) -> None:
-    operation = DynamicCurator()
-    results, _, execution_id = _complete_curator(committer, backend_fs[1], operation)
-    original = read_execution_source(committer, execution_id)
-    _, _, current = admit_curator(
-        committer, operation, {}, step_run_id="c" * 32, step_number=9, **STAMPS
-    )
-    hit = lookup_curator(current, reader=CuratorReader(committer))
-    assert isinstance(hit, CuratorCacheHit)
-    results.reuse(hit)
-    assert read_execution_source(committer, execution_id) == original
-    assert read_execution_source(committer, current.step_run_id) is None
-
-
-def test_selected_curator_execution_requires_exact_physical_metadata(
-    committer: RetainedCommitter, backend_fs: Backend
-) -> None:
-    _, _, execution_id = _complete_curator(committer, backend_fs[1], DynamicCurator())
-    path = f"{committer.delta_root}/{TablePath.EXECUTIONS.value}"
-    rows = pl.read_delta(path, storage_options=committer.storage_options)
-    rows.with_columns(pl.lit("changed operation").alias("operation_name")).write_delta(
-        path, mode="overwrite", storage_options=committer.storage_options
-    )
-    with pytest.raises(StoreIntegrityError):
-        read_execution_source(committer, execution_id)
-
-
-def test_cross_kind_execution_id_collision_is_rejected(
-    committer: RetainedCommitter,
-    backend_fs: Backend,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _, receipt = admit_case(committer, tmp_path, kind="alias")
-    committer.accept(receipt)
-    monkeypatch.setattr(
-        "artisan.execution.executors.curator.generate_execution_run_id",
-        lambda *args, **kwargs: receipt.delivery.delivery_id,
-    )
-    _complete_curator(committer, backend_fs[1], DynamicCurator())
-    with pytest.raises(StoreIntegrityError, match="multiple completed source owners"):
-        read_execution_source(committer, receipt.delivery.delivery_id)
