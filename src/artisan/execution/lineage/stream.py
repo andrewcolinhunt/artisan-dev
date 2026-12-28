@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from typing import cast
 
@@ -13,6 +14,7 @@ from artisan.execution.lineage.validation import (
 )
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.execution.curator_result import ArtifactEmission, ArtifactResult
+from artisan.schemas.provenance.lineage_mapping import LineageMapping
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import (
     BoundaryProjection,
@@ -95,7 +97,7 @@ def validate_emission(
 
 
 class StreamedOccurrences:
-    """Finalize streamed drafts and keep their identities, roles and parents.
+    """Finalize drafts and keep their identities, roles and parents.
 
     Artifact content is not kept, so memory grows only with the number of drafts.
     """
@@ -116,7 +118,6 @@ class StreamedOccurrences:
             invocation_id: Producer identity of every streamed occurrence.
             step_number: Origin step given to each finalized artifact.
         """
-        validate_stream_outputs(output_specs)
         self._boundary = boundary
         self._specs = output_specs
         self._invocation_id = invocation_id
@@ -135,25 +136,63 @@ class StreamedOccurrences:
         self._parents: list[OccurrenceRelation] = []
 
     def record(self, value: object) -> Artifact:
-        """Finalize one emission and record its occurrence.
+        """Finalize one emission of a stream and record its occurrence.
 
         A parent ID that its input role repeats names the first entry with that ID.
 
         Returns:
             The finalized artifact, which this record does not keep.
         """
-        emission, _ = validate_emission(value, self._input_ids, self._specs)
+        emission, result = validate_emission(value, self._input_ids, self._specs)
+        return self._record(
+            emission.role, emission.artifact, result.lineage[emission.role]
+        )
+
+    def record_result(self, result: ArtifactResult) -> list[Artifact]:
+        """Finalize a complete result, whose artifacts may descend from each other.
+
+        Returns:
+            The finalized artifacts in role order, which this record does not keep.
+        """
+        validate_artifacts_match_specs(
+            result.artifacts, self._specs, allow_dynamic_outputs=True
+        )
+        validate_lineage_integrity(
+            result.lineage,
+            {},
+            result.artifacts,
+            self._specs,
+            prepared_input_ids=self._input_ids,
+        )
+        validate_lineage_completeness(result.artifacts, self._specs, result.lineage)
+        finalized = []
+        for role, artifacts in result.artifacts.items():
+            parents: dict[int, list[LineageMapping]] = defaultdict(list)
+            for mapping in result.lineage[role]:
+                parents[mapping.draft_index].append(mapping)
+            for index, artifact in enumerate(artifacts):
+                finalized.append(self._record(role, artifact, parents[index]))
+        return finalized
+
+    def _address(self, role: str, index: int) -> OccurrenceAddress:
+        return OccurrenceAddress(
+            invocation_id=self._invocation_id, role=role, index=index
+        )
+
+    def _record(
+        self, role: str, draft: Artifact, lineage: Sequence[LineageMapping]
+    ) -> Artifact:
         sources = dict.fromkeys(
-            self._inputs[role][artifact_id]
-            for role, artifact_ids in emission.sources.items()
-            for artifact_id in artifact_ids
+            self._address(item.source_role, item.source_output_index)
+            if item.source_output_index is not None
+            else self._inputs[item.source_role][cast(str, item.source_artifact_id)]
+            for item in lineage
         )
-        emission.artifact.origin_step_number = self._step_number
-        artifact = emission.artifact.finalize()
-        members = self._exports[emission.role]
-        address = OccurrenceAddress(
-            invocation_id=self._invocation_id, role=emission.role, index=len(members)
-        )
+        if draft.is_draft:
+            draft.origin_step_number = self._step_number
+        artifact = draft.finalize()
+        members = self._exports.setdefault(role, [])
+        address = self._address(role, len(members))
         members.append(address)
         self._produced.append(
             ProjectedOccurrence(

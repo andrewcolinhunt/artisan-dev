@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -14,7 +15,10 @@ from artisan.composites.base.compiled import CompiledPlan
 from artisan.execution.composition import PlanExecution
 from artisan.execution.exceptions import PassthroughValidationError
 from artisan.execution.executor import Executor
-from artisan.execution.lineage.stream import StreamedOccurrences
+from artisan.execution.lineage.stream import (
+    StreamedOccurrences,
+    validate_stream_outputs,
+)
 from artisan.execution.recording.durable import record_curator_metadata
 from artisan.execution.scientific_failure import scientific_phase
 from artisan.execution.utils import validate_passthrough_result
@@ -52,7 +56,7 @@ def execute_curator_unit(
 
     Returns:
         The input entries that a ``PassthroughResult`` selects, or the finished
-        files of an ``ArtifactStreamResult``. The executor owns those files.
+        files of the drafts that it made. The executor owns those files.
     """
     operation = plan.instantiate()
     assert isinstance(operation, OperationDefinition)
@@ -69,33 +73,57 @@ def execute_curator_unit(
     record = partial(
         record_curator_metadata, operation, sensitive_values=sensitive_values
     )
-    with executor.invocation() as paths, scientific_phase("execute"):
-        result = operation.execute_curator(
+    with (
+        executor.invocation() as paths,
+        scientific_phase("execute"),
+        _checked_files(artifact_store),
+    ):
+        result: object = operation.execute_curator(
             inputs=CuratorInput(frames),
             step_number=step_number,
             artifact_store=cast("ArtifactStore", artifact_store),
         )
-        if isinstance(result, ArtifactStreamResult):
-            assert paths.execute is not None
-            occurrences = StreamedOccurrences(
-                boundary,
-                operation.outputs,
-                invocation_id=f"{invocation_id}/curator",
-                step_number=step_number,
-            )
-            writer = StreamedResultWriter(occurrences, Path(paths.execute))
-            return _write_stream(result, writer, record)
-        result = _validated_selection(operation, result)
-        metadata = record(result.metadata)
-        declared = _declared_parents(result.lineage_edges or (), entries, boundary)
-        exports = tuple(
-            RoleOccurrences(
-                role=role,
-                occurrences=_select_entries(result.passthrough.get(role, ()), entries),
-            )
-            for role in operation.outputs
+        if isinstance(result, PassthroughResult):
+            _validate_selection(operation, result)
+            metadata = record(result.metadata)
+            projection = _project_selection(operation, result, entries, boundary)
+            return PlanExecution(ArtifactResult(), projection, {}, metadata)
+        assert paths.execute is not None
+        occurrences = StreamedOccurrences(
+            boundary,
+            operation.outputs,
+            invocation_id=f"{invocation_id}/curator",
+            step_number=step_number,
         )
-    projection = BoundaryProjection.model_validate(
+        writer = StreamedResultWriter(occurrences, Path(paths.execute))
+        return _write_drafts(operation, result, writer, record)
+
+
+@contextmanager
+def _checked_files(store: ArtifactStore | None) -> Iterator[None]:
+    """Fail if a file of an input changed while the curator had it open."""
+    try:
+        yield
+    finally:
+        if store is not None:
+            store._close_files()
+
+
+def _project_selection(
+    operation: OperationDefinition,
+    result: PassthroughResult,
+    entries: Mapping[str, Sequence[OccurrenceAddress]],
+    boundary: BoundaryProjection,
+) -> BoundaryProjection:
+    declared = _declared_parents(result.lineage_edges or (), entries, boundary)
+    exports = tuple(
+        RoleOccurrences(
+            role=role,
+            occurrences=_select_entries(result.passthrough.get(role, ()), entries),
+        )
+        for role in operation.outputs
+    )
+    return BoundaryProjection.model_validate(
         {
             **dict(boundary),
             "exports": exports,
@@ -103,16 +131,28 @@ def execute_curator_unit(
             "associations": declared,
         }
     )
-    return PlanExecution(ArtifactResult(), projection, {}, metadata)
 
 
-def _write_stream(
-    result: ArtifactStreamResult,
+def _write_drafts(
+    operation: OperationDefinition,
+    result: object,
     writer: StreamedResultWriter,
     record: Callable[[Mapping[str, object]], dict[str, JsonValue]],
 ) -> StreamedResult:
-    """Write every draft, and close the iterator even if one of them fails."""
+    """Write every draft, and close a stream even if one of them fails."""
+    if isinstance(result, ArtifactResult):
+        _require_success(result)
+        metadata = record(result.metadata)
+        writer.add_result(result)
+        return writer.finish(metadata)
+    if not isinstance(result, ArtifactStreamResult):
+        msg = (
+            f"{operation.name} must return a PassthroughResult, an ArtifactResult "
+            f"or an ArtifactStreamResult, not {type(result).__name__}"
+        )
+        raise PassthroughValidationError(msg)
     try:
+        validate_stream_outputs(operation.outputs)
         metadata = record(result.metadata)
         for emission in result.items:
             writer.add(emission)
@@ -122,22 +162,19 @@ def _write_stream(
     return writer.finish(metadata)
 
 
-def _validated_selection(
-    operation: OperationDefinition, result: object
-) -> PassthroughResult:
-    if not isinstance(result, PassthroughResult):
-        msg = (
-            f"{operation.name} must return a PassthroughResult or an "
-            f"ArtifactStreamResult, not {type(result).__name__}"
-        )
-        raise PassthroughValidationError(msg)
+def _require_success(result: ArtifactResult | PassthroughResult) -> None:
     if not result.success:
         raise RuntimeError(result.error or "Unknown error")
+
+
+def _validate_selection(
+    operation: OperationDefinition, result: PassthroughResult
+) -> None:
+    _require_success(result)
     if undeclared := result.passthrough.keys() - operation.outputs.keys():
         msg = f"{operation.name} returned undeclared output roles: {sorted(undeclared)}"
         raise PassthroughValidationError(msg)
     validate_passthrough_result(result, operation.outputs)
-    return result
 
 
 def _declared_parents(

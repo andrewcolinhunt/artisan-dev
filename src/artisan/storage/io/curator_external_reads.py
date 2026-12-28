@@ -105,14 +105,16 @@ def capture_curator_file(
     This captures supported filesystem reads; it does not confine arbitrary
     authored Python I/O. Recheck both the capture and original on normal close.
     """
-    assert artifact.artifact_id is not None
-    _verify_descriptor(view, artifact)
-    locations = (
-        view.scan(TablePath.ARTIFACT_LOCATIONS)
-        .filter(pl.col("artifact_id") == artifact.artifact_id)
-        .select("uri")
-        .collect()
-    )
+    artifact_id = artifact.artifact_id
+    assert artifact_id is not None
+    with view.about([artifact_id]):
+        _verify_descriptor(view, artifact)
+        locations = (
+            view.scan(TablePath.ARTIFACT_LOCATIONS)
+            .filter(pl.col("artifact_id") == artifact_id)
+            .select("uri")
+            .collect()
+        )
     with TemporaryDirectory(prefix="artisan-curator-read-") as directory:
         target = Path(directory) / "content"
         for uri in sorted(
@@ -122,10 +124,11 @@ def capture_curator_file(
                 item,
             ),
         ):
-            read = curator_carrier_read(view, artifact.artifact_id, uri)
+            with view.about([artifact_id]):
+                read = curator_carrier_read(view, artifact_id, uri)
             try:
                 copy_verified_file(
-                    artifact_id=artifact.artifact_id,
+                    artifact_id=artifact_id,
                     artifact_type=artifact.artifact_type,
                     uri=uri,
                     destination=str(target),
@@ -147,6 +150,28 @@ def capture_curator_file(
             return
     msg = "Curator file input has no readable verified managed carrier"
     raise ArtifactIntegrityError(msg)
+
+
+@contextmanager
+def capture_carrier(read: CuratorCarrierRead, fs: AbstractFileSystem) -> Iterator[Path]:
+    """Copy one file of an input, and check it against its record before and after.
+
+    Raises:
+        ArtifactIntegrityError: If the file is gone or its bytes are not those recorded.
+    """
+    with TemporaryDirectory(prefix="artisan-curator-read-") as directory:
+        target = Path(directory) / "content"
+        copy_verified_file(
+            artifact_id=read.artifact_id,
+            artifact_type="curator carrier",
+            uri=read.uri,
+            destination=str(target),
+            expected_digest=read.carrier.digest,
+            expected_size=read.carrier.size_bytes,
+            fs=fs,
+        )
+        yield target
+        _verify_bytes(read, read.uri, fs)
 
 
 def _verify_bytes(read: CuratorCarrierRead, uri: str, fs: AbstractFileSystem) -> None:

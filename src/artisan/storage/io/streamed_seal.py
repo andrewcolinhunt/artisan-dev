@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,6 +18,7 @@ from artisan.execution.lineage.stream import StreamedOccurrences
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.execution.assignment import SealedDelivery, SuccessfulDelivery
+from artisan.schemas.execution.curator_result import ArtifactResult
 from artisan.schemas.execution.retained_result import (
     ExternalBinding,
     ExternalCarrier,
@@ -89,31 +90,45 @@ class StreamedResultWriter:
 
     def add(self, emission: object) -> None:
         """Check one draft, then write its content if its ID is new."""
-        artifact = self._occurrences.record(emission)
-        artifact_id = cast(str, artifact.artifact_id)
-        digest = compute_content_digest(artifact._protected_state_bytes())
-        if artifact_id in self._digests:
-            if self._digests[artifact_id] != digest:
-                msg = "Equal artifact identities have conflicting retained content"
-                raise StoreIntegrityError(msg)
-            return
-        self._digests[artifact_id] = digest
-        definition = ArtifactTypeDef.get(artifact.artifact_type)
-        self._kinds[definition.key] = definition
-        if artifact.EXTERNALLY_BACKED:
-            with TemporaryDirectory(dir=self._scratch) as capture:
-                carriers, bindings = stage_external_carriers(
-                    [(artifact_id, artifact)],
-                    _files(self._scratch),
-                    Path(capture),
-                    LocalFileSystem(),
-                    None,
-                )
-            self._carriers.update((item.filename, item) for item in carriers)
-            self._bindings.update((item.artifact_id, item) for item in bindings)
-        self._rows.add(
-            definition.parquet_filename(), artifact.to_row(), definition.polars_schema()
-        )
+        self._write([self._occurrences.record(emission)])
+
+    def add_result(self, result: ArtifactResult) -> None:
+        """Check a complete result, then write its content.
+
+        Each external file is copied once, however many artifacts it holds.
+        """
+        self._write(self._occurrences.record_result(result))
+
+    def _write(self, artifacts: Iterable[Artifact]) -> None:
+        external = []
+        for artifact in artifacts:
+            artifact_id = cast(str, artifact.artifact_id)
+            digest = compute_content_digest(artifact._protected_state_bytes())
+            if artifact_id in self._digests:
+                if self._digests[artifact_id] != digest:
+                    msg = "Equal artifact identities have conflicting retained content"
+                    raise StoreIntegrityError(msg)
+                continue
+            self._digests[artifact_id] = digest
+            definition = ArtifactTypeDef.get(artifact.artifact_type)
+            self._kinds[definition.key] = definition
+            if artifact.EXTERNALLY_BACKED:
+                external.append((artifact_id, artifact))
+            self._rows.add(
+                definition.parquet_filename(),
+                artifact.to_row(),
+                definition.polars_schema(),
+            )
+        if external:
+            self._copy_files(external)
+
+    def _copy_files(self, content: Sequence[tuple[str, Artifact]]) -> None:
+        with TemporaryDirectory(dir=self._scratch) as capture:
+            carriers, bindings = stage_external_carriers(
+                content, _files(self._scratch), Path(capture), LocalFileSystem(), None
+            )
+        self._carriers.update((item.filename, item) for item in carriers)
+        self._bindings.update((item.artifact_id, item) for item in bindings)
 
     def finish(self, metadata: Mapping[str, JsonValue] | None = None) -> StreamedResult:
         """Complete the files and resolve what each produced artifact requires."""

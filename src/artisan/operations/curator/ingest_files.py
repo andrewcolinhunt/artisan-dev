@@ -16,6 +16,7 @@ import polars as pl
 
 from artisan.execution.recording.curator_read_filesystem import CuratorReadFileSystem
 from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.operations.base.store_access import store_view
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.file_ref import FileRefArtifact
 from artisan.schemas.artifact.types import ArtifactTypes
@@ -71,6 +72,7 @@ class IngestFiles(OperationDefinition):
             A draft artifact of the target type.
         """
 
+    @store_view
     def execute_curator(
         self,
         inputs: Mapping[str, pl.DataFrame],
@@ -148,8 +150,11 @@ class IngestFiles(OperationDefinition):
     def _convert_occurrence(
         self, file_ref: FileRefArtifact, step_number: int, fs: AbstractFileSystem
     ) -> Artifact:
-        """Confine read_content's cache to this conversion's disposable descriptor."""
-        disposable = file_ref.model_copy()
+        """Confine read_content's cache to this conversion's disposable descriptor.
+
+        It has no origin step, because reuse ignores which step made an input.
+        """
+        disposable = file_ref.model_copy(update={"origin_step_number": None})
         disposable._cached_content = None
         return self.convert_file(disposable, step_number, fs=fs)
 
@@ -180,5 +185,7 @@ def _conversion_input(
             yield captured.artifact, cast("AbstractFileSystem", adapter)
         finally:
             adapter.close()
-    if recorder is not None and adapter.read_observed:
+    if not adapter.read_observed:
+        view.note_wider_read()
+    elif recorder is not None:
         recorder.record_carrier_read(captured.witness)

@@ -181,6 +181,7 @@ def _in_a_thread(store: ArtifactStore) -> object:
 _ABOUT_INPUTS: dict[str, Callable[[ArtifactStore], object]] = {
     "nothing": lambda store: None,
     "provenance": lambda store: store.provenance.load_type_map(_own(store)),
+    "filesystem": lambda store: store.filesystem,
     "get_artifact": lambda store: store.get_artifact(_own(store)[0]),
     "get_artifacts_by_type": lambda store: _by_type(store, _own(store)),
     "artifact_exists": lambda store: store.artifact_exists(_own(store)[0]),
@@ -192,7 +193,6 @@ _ABOUT_INPUTS: dict[str, Callable[[ArtifactStore], object]] = {
 _WIDER: dict[str, Callable[[ArtifactStore], object]] = {
     "base_path": lambda store: store.base_path,
     "files_root": lambda store: store.files_root,
-    "filesystem": lambda store: store.filesystem,
     "capture_associated": lambda store: store.capture_associated(
         {_own(store)[0]: ("metric",)}
     ),

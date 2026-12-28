@@ -12,11 +12,10 @@ from pydantic import BaseModel, Field
 
 from artisan.operations.curator import IngestCSV
 from artisan.orchestration import PipelineManager
+from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.schemas import CSVArtifact, FileRefArtifact
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.storage import ArtifactStore
-from artisan.storage.core.curator_reader import CuratorReader
-from artisan.storage.io.curator_plan import read_curator_plan
 
 pytestmark = pytest.mark.integration
 
@@ -55,18 +54,13 @@ def test_hundred_csvs_publish_one_complete_curator_execution(
     with native_pipeline("ingest") as pipeline:
         result = pipeline.run(IngestCSV, inputs=files)
         assert result.status == StepStatus.SUCCEEDED, result.error
-        plan = read_curator_plan(
-            pipeline.config.delta_root,
-            result.step_run_id,
-            pipeline.config.storage.filesystem(),
+        (csvs,) = read_current_step_outputs(
+            pipeline_store(pipeline), result.step_run_id
         )
-        assert plan is not None
-        accepted = CuratorReader(pipeline_store(pipeline)).read_result(
-            result.step_run_id, plan.plan_digest
-        )
-        assert len(accepted.output("csv")) == 100
-        assert len(accepted.artifacts) == 200
-        assert accepted.result.total_count == accepted.result.succeeded_count == 1
+        assert [item.artifact.content for item in csvs.occurrences] == [
+            f"value\n{index}\n".encode() for index in range(100)
+        ]
+        assert result.total_count == result.succeeded_count == 1
 
 
 def test_late_conversion_failure_has_no_accepted_prefix(

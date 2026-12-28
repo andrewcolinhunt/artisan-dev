@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import io
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 
 from fsspec import AbstractFileSystem
+
+READ_MODES = frozenset({"r", "rb", "rt"})
+READ_OPTIONS = frozenset({"cache_type", "encoding", "errors", "newline"})
 
 
 class _ObservedReader(io.BufferedReader):
@@ -76,6 +79,53 @@ class _ObservedReader(io.BufferedReader):
         return super().fileno()
 
 
+class _CapturedReader(io.BufferedReader):
+    """Read a private copy under its original name, and report when it is closed."""
+
+    def __init__(self, path: Path, uri: str, closed: Callable[[], None]) -> None:
+        super().__init__(io.FileIO(path, "r"))
+        self._source_name, self._report = uri, closed
+
+    @property
+    def name(self) -> str:
+        return self._source_name
+
+    def close(self) -> None:
+        if not self.closed:
+            super().close()
+            self._report()
+
+
+def read_captured(
+    copy: Path,
+    uri: str,
+    mode: str,
+    options: Mapping[str, Any],
+    *,
+    closed: Callable[[], None],
+) -> BinaryIO | io.TextIOWrapper:
+    """Open a private copy of a file as ``fs.open(uri, mode, **options)`` would.
+
+    Args:
+        copy: The copy to read.
+        uri: Name that the stream shows.
+        mode: One of ``READ_MODES``.
+        options: Keywords from ``READ_OPTIONS``.
+        closed: Called once, after the stream has been closed.
+    """
+    stream = cast(BinaryIO, _CapturedReader(copy, uri, closed))
+    return stream if "b" in mode else _text(stream, options)
+
+
+def _text(stream: BinaryIO, options: Mapping[str, Any]) -> io.TextIOWrapper:
+    return io.TextIOWrapper(
+        stream,
+        encoding=options.get("encoding"),
+        errors=options.get("errors"),
+        newline=options.get("newline"),
+    )
+
+
 class CuratorReadFileSystem:
     """Route one URI's read opens to a complete capture; exclude other operations.
 
@@ -105,25 +155,18 @@ class CuratorReadFileSystem:
 
     def open(self, path: str, mode: str = "rb", **kwargs: Any) -> Any:
         """Keep the original URI visible and allow repeated reads of captured bytes."""
-        allowed = {"cache_type", "encoding", "errors", "newline"}
         if (
             path not in self._paths
-            or mode not in {"r", "rb", "rt"}
-            or (set(kwargs) - allowed)
+            or mode not in READ_MODES
+            or set(kwargs) - READ_OPTIONS
         ):
             self._exclude()
             return self._fs.open(path, mode, **kwargs)
-        stream = _ObservedReader(
-            self._capture, self._uri, self._observed, self._exclude
+        stream = cast(
+            BinaryIO,
+            _ObservedReader(self._capture, self._uri, self._observed, self._exclude),
         )
-        result: BinaryIO | io.TextIOWrapper = cast(BinaryIO, stream)
-        if "b" not in mode:
-            result = io.TextIOWrapper(
-                stream,
-                encoding=kwargs.get("encoding"),
-                errors=kwargs.get("errors"),
-                newline=kwargs.get("newline"),
-            )
+        result = stream if "b" in mode else _text(stream, kwargs)
         self._streams.append(result)
         return result
 

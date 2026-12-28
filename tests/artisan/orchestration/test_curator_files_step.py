@@ -1,0 +1,356 @@
+"""A curator's unit reads the files of its inputs, and only those can be reused."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator, Mapping
+from enum import StrEnum
+from pathlib import Path
+from typing import ClassVar, cast
+
+import polars as pl
+import pytest
+from fixtures.pipeline_store import pipeline_store
+from fixtures.retained_pipeline import NativePipelineRunner
+from fsspec import AbstractFileSystem
+from pydantic import BaseModel
+
+from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.operations.base.store_access import store_view
+from artisan.operations.curator import IngestCSV
+from artisan.orchestration.engine.current_outputs import read_current_step_outputs
+from artisan.orchestration.pipeline_manager import PipelineManager
+from artisan.schemas import ExecuteInput, InputSpec, OutputSpec, PostprocessInput
+from artisan.schemas.artifact.csv import CSVArtifact
+from artisan.schemas.artifact.file_ref import FileRefArtifact
+from artisan.schemas.execution.curator_result import ArtifactResult
+from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
+from artisan.schemas.orchestration.step_result import StepResult
+from artisan.storage.core.artifact_store import ArtifactStore
+from artisan.utils.hashing import compute_content_digest
+
+_READ: dict[str, Callable[[AbstractFileSystem, str], object]] = {}
+
+
+class _WriteFile(OperationDefinition):
+    """Write one file."""
+
+    name = "write_file"
+
+    class OutputRole(StrEnum):
+        file = "file"
+
+    class Params(BaseModel):
+        """Content of the file.
+
+        Attributes:
+            content: What the file holds.
+        """
+
+        content: str
+
+    outputs: ClassVar = {
+        "file": OutputSpec(artifact_type="file_ref", derives_from={"inputs": []})
+    }
+    params: Params
+
+    def execute_function(self, inputs: ExecuteInput) -> None:
+        """Leave the work to ``postprocess``."""
+
+    def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
+        """Write the file where the framework keeps an operation's files."""
+        assert inputs.files_dir is not None
+        path = Path(inputs.files_dir) / "lines.txt"
+        content = self.params.content.encode()
+        path.write_bytes(content)
+        file = FileRefArtifact.draft(
+            str(path), compute_content_digest(content), len(content), inputs.step_number
+        )
+        result = ArtifactResult()
+        result.add_artifact("file", file, sources={})
+        return result
+
+
+class _SplitLines(OperationDefinition):
+    """Make one artifact of every line of a file, read in the way of the test."""
+
+    name = "split_lines"
+
+    class InputRole(StrEnum):
+        file = "file"
+
+    class OutputRole(StrEnum):
+        line = "line"
+
+    inputs: ClassVar = {"file": InputSpec(artifact_type="file_ref")}
+    outputs: ClassVar = {
+        "line": OutputSpec(artifact_type="csv", derives_from={"inputs": ["file"]})
+    }
+    hydrate_inputs: ClassVar[bool] = False
+
+    @store_view
+    def execute_curator(
+        self,
+        inputs: Mapping[str, pl.DataFrame],
+        step_number: int,
+        artifact_store: ArtifactStore,
+    ) -> ArtifactResult:
+        result = ArtifactResult(metadata={"split": True})
+        files = artifact_store.get_artifacts_by_type(
+            inputs["file"]["artifact_id"].to_list(), "file_ref"
+        )
+        for artifact_id, file in files.items():
+            assert isinstance(file, FileRefArtifact)
+            assert file.path is not None
+            read = _READ["now"](artifact_store.filesystem, file.path)
+            assert isinstance(read, bytes)
+            for index, line in enumerate(read.splitlines()):
+                result.add_artifact(
+                    "line",
+                    CSVArtifact.draft(line, f"{index}.csv", step_number),
+                    sources={"file": [artifact_id]},
+                )
+        if not result.artifacts:
+            return ArtifactResult(success=False, error="the file has no lines")
+        return result
+
+
+@pytest.fixture
+def pipeline(tmp_path: Path) -> Iterator[PipelineManager]:
+    with _open(tmp_path) as opened:
+        yield opened
+
+
+def _open(root: Path) -> PipelineManager:
+    pipeline = PipelineManager.create(
+        "curator-files",
+        str(root / "store"),
+        str(root / "staging"),
+        working_root=str(root / "work"),
+    )
+    pipeline.runner = NativePipelineRunner(pipeline_store(pipeline))
+    return pipeline
+
+
+def _read(fs: AbstractFileSystem, path: str) -> bytes:
+    with fs.open(path) as stream:
+        return stream.read()
+
+
+def _split(
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: PipelineManager,
+    read: Callable[[AbstractFileSystem, str], object] = _read,
+    content: str = "one\ntwo\ntwo\n",
+) -> StepResult:
+    monkeypatch.setitem(_READ, "now", read)
+    files = pipeline.run(_WriteFile, params={"content": content})
+    return pipeline.run(_SplitLines, inputs={"file": files.output("file")})
+
+
+def _leave_open(fs: AbstractFileSystem, path: str) -> bytes:
+    return fs.open(path).read()
+
+
+def _read_text(fs: AbstractFileSystem, path: str) -> bytes:
+    with fs.open(Path(path).as_uri(), "r", encoding="utf-8") as stream:
+        assert stream.name == path
+        return stream.read().encode()
+
+
+def _look_first(fs: AbstractFileSystem, path: str) -> bytes:
+    assert fs.exists(path)
+    return _read(fs, path)
+
+
+def _read_neighbour(fs: AbstractFileSystem, path: str) -> bytes:
+    other = Path(path).with_name("neighbour")
+    other.write_bytes(b"other\n")
+    return _read(fs, str(other))
+
+
+def _cat(fs: AbstractFileSystem, path: str) -> object:
+    assert isinstance(fs, AbstractFileSystem)
+    return fs.cat_file(path)
+
+
+@pytest.mark.parametrize(
+    ("read", "reused"),
+    [
+        (_read, True),
+        (_leave_open, True),
+        (_read_text, True),
+        (_look_first, False),
+        (_read_neighbour, False),
+        (_cat, False),
+    ],
+)
+def test_reading_only_the_files_of_the_inputs_can_be_reused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    read: Callable[[AbstractFileSystem, str], object],
+    reused: bool,
+) -> None:
+    dispositions = []
+    for _ in range(2):
+        with _open(tmp_path) as pipeline:
+            step = _split(monkeypatch, pipeline, read)
+            assert step.status is StepStatus.SUCCEEDED, step.error
+            dispositions.append(step.disposition)
+    assert dispositions == [
+        StepDisposition.EXECUTED,
+        StepDisposition.CACHE_HIT if reused else StepDisposition.EXECUTED,
+    ]
+
+
+def test_a_complete_result_keeps_its_order_repeats_and_parents(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    step = _split(monkeypatch, pipeline)
+    assert step.status is StepStatus.SUCCEEDED, step.error
+    assert step.metadata["split"] is True
+    (lines,) = read_current_step_outputs(pipeline_store(pipeline), step.step_run_id)
+    assert [item.artifact.content for item in lines.occurrences] == [
+        b"one",
+        b"two",
+        b"two",
+    ]
+    store = ArtifactStore(pipeline.config.delta_root)
+    (file,) = store.provenance.load_artifact_ids_by_type("file_ref")
+    assert set(store.provenance.get_descendant_ids(file)) == {
+        item.artifact.artifact_id for item in lines.occurrences
+    }
+
+
+def test_a_failed_result_fails_the_step(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    step = _split(monkeypatch, pipeline, content="")
+    assert step.status is StepStatus.FAILED
+    assert "the file has no lines" in (step.error or "")
+
+
+def _change(path: str) -> None:
+    Path(path).write_bytes(b"changed\n")
+
+
+def _remove(path: str) -> None:
+    Path(path).unlink()
+
+
+_DAMAGE = {_change: "failed integrity", _remove: "No such file"}
+
+
+@pytest.mark.parametrize("damage", _DAMAGE)
+@pytest.mark.parametrize("when", ["before", "open", "ignored"])
+def test_a_file_that_is_not_as_recorded_fails_the_step(
+    pipeline: PipelineManager,
+    monkeypatch: pytest.MonkeyPatch,
+    damage: Callable[[str], None],
+    when: str,
+) -> None:
+    def read(fs: AbstractFileSystem, path: str) -> bytes:
+        if when == "open":
+            with fs.open(path) as stream:
+                damage(path)
+                return stream.read()
+        damage(path)
+        try:
+            return _read(fs, path)
+        except Exception:
+            if when == "ignored":
+                return b"nothing\n"
+            raise
+
+    step = _split(monkeypatch, pipeline, read)
+    assert step.status is StepStatus.FAILED
+    assert _DAMAGE[damage] in (step.error or "")
+    store = ArtifactStore(pipeline.config.delta_root)
+    assert not store.provenance.load_artifact_ids_by_type("csv")
+
+
+def _ingest(root: Path, source: Path) -> StepResult:
+    with _open(root) as pipeline:
+        return pipeline.run(IngestCSV, inputs=[str(source)])
+
+
+def test_an_ingested_file_is_registered_again_before_a_reuse(tmp_path: Path) -> None:
+    source = tmp_path / "source.csv"
+    source.write_bytes(b"value\n1\n")
+    assert _ingest(tmp_path, source).disposition is StepDisposition.EXECUTED
+    assert _ingest(tmp_path, source).disposition is StepDisposition.CACHE_HIT
+    source.write_bytes(b"value\n2\n")
+    assert _ingest(tmp_path, source).disposition is StepDisposition.EXECUTED
+    source.unlink()
+    assert _ingest(tmp_path, source).status is StepStatus.FAILED
+
+
+def test_a_damaged_stored_file_is_found_before_a_reuse(tmp_path: Path) -> None:
+    source = tmp_path / "source.csv"
+    source.write_bytes(b"value\n1\n")
+    assert _ingest(tmp_path, source).disposition is StepDisposition.EXECUTED
+    (stored,) = (tmp_path / "files").rglob("*.bin")
+    stored.unlink()
+    assert _ingest(tmp_path, source).disposition is StepDisposition.CACHE_HIT
+    assert stored.read_bytes() == source.read_bytes()
+    _change(str(stored))
+    assert _ingest(tmp_path, source).status is StepStatus.FAILED
+
+
+class _IngestLater(IngestCSV):
+    """Read the file after something else changed it."""
+
+    name = "ingest_later"
+
+    def convert_file(
+        self,
+        file_ref: FileRefArtifact,
+        step_number: int,
+        *,
+        fs: AbstractFileSystem | None = None,
+    ) -> CSVArtifact:
+        """Damage the stored file while it is being read."""
+        assert file_ref.path is not None
+        _READ["now"](cast("AbstractFileSystem", fs), file_ref.path)
+        return super().convert_file(file_ref, step_number, fs=fs)
+
+
+@pytest.mark.parametrize("damage", _DAMAGE)
+def test_an_ingest_fails_if_a_file_changes_while_it_runs(
+    pipeline: PipelineManager,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    damage: Callable[[str], None],
+) -> None:
+    source = tmp_path / "source.csv"
+    source.write_bytes(b"value\n1\n")
+    monkeypatch.setitem(_READ, "now", lambda fs, path: damage(path))
+    step = pipeline.run(_IngestLater, inputs=[str(source)])
+    assert step.status is StepStatus.FAILED
+    assert _DAMAGE[damage] in (step.error or "")
+
+
+class _OpenDirectly(IngestCSV):
+    """Read the file without the filesystem that it is given."""
+
+    name = "open_directly"
+
+    def convert_file(
+        self,
+        file_ref: FileRefArtifact,
+        step_number: int,
+        *,
+        fs: AbstractFileSystem | None = None,
+    ) -> CSVArtifact:
+        """Read the stored file with plain Python."""
+        assert file_ref.path is not None
+        assert file_ref.origin_step_number is None
+        return CSVArtifact.draft(Path(file_ref.path).read_bytes(), "a.csv", step_number)
+
+
+def test_an_ingest_that_bypasses_its_filesystem_is_not_reused(tmp_path: Path) -> None:
+    source = tmp_path / "source.csv"
+    source.write_bytes(b"value\n1\n")
+    for _ in range(2):
+        with _open(tmp_path) as pipeline:
+            step = pipeline.run(_OpenDirectly, inputs=[str(source)])
+            assert step.disposition is StepDisposition.EXECUTED, step.error

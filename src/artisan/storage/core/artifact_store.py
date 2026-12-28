@@ -23,6 +23,7 @@ from artisan.storage.core.store_read_scope import (
     scan_query_view,
     with_read_scope,
 )
+from artisan.storage.core.unit_filesystem import UnitFileSystem
 
 if TYPE_CHECKING:
     from artisan.storage.core.query_view import QueryScope, QueryView
@@ -67,6 +68,7 @@ class ArtifactStore:
         self._fs = fs
         self._storage_options = storage_options or {}
         self._provenance: ProvenanceStore | None = None
+        self._unit_fs: UnitFileSystem | None = None
         self._read_scope, self._files_root = bind_store_reads(
             base_path,
             fs,
@@ -128,10 +130,24 @@ class ArtifactStore:
 
     @property
     def filesystem(self) -> AbstractFileSystem:
-        """Return the configured filesystem used for artifact I/O."""
-        if isinstance(self._view, CuratorView):
-            self._view.exclude_cache("untracked_filesystem_access")
+        """Return the configured filesystem used for artifact I/O.
+
+        A curator's unit reads the files of its inputs through it from verified
+        copies. Any other use counts as a wider read.
+        """
+        view = self._view
+        if isinstance(view, CuratorView) and view.unit_inputs is not None:
+            if self._unit_fs is None:
+                self._unit_fs = UnitFileSystem(view, self._fs)
+            return cast("AbstractFileSystem", self._unit_fs)
+        if isinstance(view, CuratorView):
+            view.exclude_cache("untracked_filesystem_access")
         return self._fs
+
+    def _close_files(self) -> None:
+        """Finish the reads of a curator's unit, and fail if a file had changed."""
+        if self._unit_fs is not None:
+            self._unit_fs.close()
 
     @with_read_scope
     @about_artifacts
@@ -268,6 +284,7 @@ class ArtifactStore:
 
         return artifacts
 
+    @about_artifacts
     def _ingest_file_descriptors(self, artifact_ids: list[str]) -> dict[str, Artifact]:
         """Resolve framework ingestion inputs without exposing untracked carriers.
 
