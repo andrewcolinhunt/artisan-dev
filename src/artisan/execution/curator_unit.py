@@ -38,6 +38,7 @@ from artisan.schemas.provenance.projection import (
 )
 from artisan.schemas.specs.input_models import CuratorInput
 from artisan.storage.io.streamed_seal import StreamedResult, StreamedResultWriter
+from artisan.utils.timing import phase_timer
 
 if TYPE_CHECKING:
     from artisan.storage.core.artifact_store import ArtifactStore
@@ -74,31 +75,35 @@ def execute_curator_unit(
     record = partial(
         record_curator_metadata, operation, sensitive_values=sensitive_values
     )
+    curator_id = f"{invocation_id}/curator"
     with (
-        executor.invocation() as paths,
+        executor.observed_invocation(operation, curator_id) as (paths, timings),
         scientific_phase("execute"),
         curator_resources(paths.files, preserve_working=True),
         artifact_store._unit_files(cast(str, paths.files)),
     ):
-        result: object = operation.execute_curator(
-            inputs=CuratorInput(frames, _load_associated(boundary, artifact_store)),
-            step_number=step_number,
-            artifact_store=artifact_store,
-        )
-        if isinstance(result, PassthroughResult):
-            _validate_selection(operation, result)
-            metadata = record(result.metadata)
-            projection = _project_selection(operation, result, entries, boundary)
-            return PlanExecution(ArtifactResult(), projection, {}, metadata)
-        assert paths.execute is not None
-        occurrences = StreamedOccurrences(
-            boundary,
-            operation.outputs,
-            invocation_id=f"{invocation_id}/curator",
-            step_number=step_number,
-        )
-        writer = StreamedResultWriter(occurrences, Path(paths.execute))
-        return _write_drafts(operation, result, writer, record)
+        with phase_timer("setup", timings):
+            inputs = CuratorInput(frames, _load_associated(boundary, artifact_store))
+        with phase_timer("execute", timings):
+            result: object = operation.execute_curator(
+                inputs=inputs,
+                step_number=step_number,
+                artifact_store=artifact_store,
+            )
+            if isinstance(result, PassthroughResult):
+                _validate_selection(operation, result)
+                metadata = record(result.metadata)
+                projection = _project_selection(operation, result, entries, boundary)
+                return PlanExecution(ArtifactResult(), projection, {}, metadata)
+            assert paths.execute is not None
+            occurrences = StreamedOccurrences(
+                boundary,
+                operation.outputs,
+                invocation_id=curator_id,
+                step_number=step_number,
+            )
+            writer = StreamedResultWriter(occurrences, Path(paths.execute))
+            return _write_drafts(operation, result, writer, record)
 
 
 def _load_associated(

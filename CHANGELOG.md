@@ -378,6 +378,10 @@ User-facing changes are recorded here using
 - Native Pixi preparation honors an explicitly supplied `PIXI_OFFLINE` setting.
 - Prepared worker runtime checks respect Python metadata search order and
   verify wheel-installed scripts against their canonical interpreter paths.
+- `PipelineTimings.execution_timings()`, `execution_stats()`, and
+  `plot_execution_stats()` show the phases of every step. Before, they had none for
+  creator steps, which `artisan inspect` could already show. A step that lacks a phase
+  of another step, as a curator does, still gets its bar in the plot.
 
 ### Removed
 

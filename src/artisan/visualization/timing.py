@@ -27,6 +27,7 @@ from artisan.schemas.execution.command_record import CommandRecording
 
 if TYPE_CHECKING:
     from artisan.inspection.models import ExecutionCommands
+    from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 
 
 class PipelineTimings:
@@ -130,7 +131,8 @@ class PipelineTimings:
         Returns:
             One row per outer execution with its identity, nullable observed
             duration, diagnostic coverage and nested invocation observations,
-            plus any actually recorded outer timing phases.
+            plus one column per timing phase. A phase is the sum over the
+            invocations of the execution, and null where none recorded it.
 
         Raises:
             ValueError: If step_number not found.
@@ -277,7 +279,8 @@ class PipelineTimings:
     def plot_execution_stats(self, **kwargs: Any) -> Any:
         """Plot stacked horizontal bar chart of mean execution phase timings.
 
-        One bar per step, segments colored by mean execution phase time.
+        One bar per step, segments colored by mean execution phase time. A step
+        has no bar when a phase is missing for some of its executions.
         Requires matplotlib.
 
         Args:
@@ -296,13 +299,15 @@ class PipelineTimings:
         phase_data: dict[str, list[float | None]] = {p: [] for p in all_phases}
 
         for step in steps_with_execs:
-            stats_df = self.execution_stats(step["step_number"])
-            complete = stats_df.filter(
-                pl.col("observed_count") == pl.col("total_count")
-            )
-            stats_map = dict(zip(complete["phase"], complete["mean"], strict=False))
+            means = {
+                row["phase"]: row["mean"]
+                if row["observed_count"] == row["total_count"]
+                else None
+                for row in self.execution_stats(step["step_number"]).to_dicts()
+            }
+            absent = 0.0 if means else None
             for p in all_phases:
-                phase_data[p].append(stats_map.get(p))
+                phase_data[p].append(means.get(p, absent))
 
         return self._plot_stacked_phases(
             labels,
@@ -508,6 +513,19 @@ def _command_timing_entries(recording: CommandRecording) -> list[dict[str, Any]]
         )
     )
     return entries or [{"entry_type": "empty_recording"}]
+
+
+def _aggregate_invocation_timings(
+    diagnostic: DeliveryDiagnostics | None,
+) -> dict[str, float]:
+    """Sum each phase over the invocations of one execution."""
+    if diagnostic is None:
+        return {}
+    totals: dict[str, float] = {}
+    for invocation in diagnostic.invocations:
+        for phase, duration in invocation.timings.items():
+            totals[phase] = totals.get(phase, 0.0) + float(duration)
+    return totals
 
 
 def _timing_values(value: object) -> dict[str, float]:

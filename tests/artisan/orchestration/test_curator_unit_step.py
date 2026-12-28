@@ -5,13 +5,17 @@ from __future__ import annotations
 import json
 import math
 import re
+import sys
 from collections.abc import Callable, Iterator, Mapping
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar
 
 import polars as pl
 import pytest
+from fixtures import retained_execution
+from fixtures.commands import IdentityCommandEnvironment
 from fixtures.composition_operations import (
     Measure,
     PredictMeasure,
@@ -25,6 +29,8 @@ from fixtures.retained_pipeline import NativePipelineRunner
 from pydantic import BaseModel, Field
 
 from artisan.composites.base.compiler import compile_definition
+from artisan.execution.executor import Executor
+from artisan.execution.recording.delivery_diagnostics import DeliveryRecorder
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.operations.curator import Filter, Merge
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
@@ -49,6 +55,7 @@ from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReade
 from artisan.storage.io import delta_files
 from artisan.storage.io.admission import read_admission_record
 from artisan.storage.io.delta_files import DeltaSnapshot
+from artisan.utils.external_tools import run_command
 
 _TABLES = ("index", "csvs")
 _ANSWER: dict[str, Callable[[Mapping[str, list[str]]], Any]] = {}
@@ -310,6 +317,31 @@ def test_a_failure_in_the_curator_is_a_failed_unit(
     assert result.status == StepStatus.FAILED
     assert (result.total_count, result.failed_count) == (1, 1)
     assert re.search(message, result.error or "")
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_commands_and_phases_of_a_curator_are_recorded(
+    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch, fails: bool
+) -> None:
+    source = _source(pipeline, 1)
+    recorder = DeliveryRecorder(sensitive_values=())
+    monkeypatch.setattr(
+        retained_execution, "Executor", partial(Executor, diagnostics=recorder)
+    )
+
+    def answer(ids: Mapping[str, list[str]]) -> PassthroughResult:
+        run_command(IdentityCommandEnvironment(), [sys.executable, "-c", "pass"])
+        if fails:
+            msg = "the curator failed"
+            raise ValueError(msg)
+        return PassthroughResult(passthrough={"first": ids["a"]})
+
+    _select(monkeypatch, pipeline, {"a": source}, answer)
+    (invocation,) = recorder.invocations
+    assert invocation.succeeded is not fails
+    assert set(invocation.timings) == ({"setup"} if fails else {"setup", "execute"})
+    (command,) = invocation.command_recording.commands
+    assert command.outcome == "succeeded"
 
 
 def test_metadata_keeps_numbers_that_are_infinite_or_missing(

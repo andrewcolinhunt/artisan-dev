@@ -193,6 +193,26 @@ class Executor:
                 if observation is not None:
                     observation.cleanup = "closed" if closed else "unknown"
 
+    @contextmanager
+    def observed_invocation(
+        self,
+        operation: OperationDefinition,
+        invocation_id: str,
+        call_path: tuple[str, ...] = (),
+    ) -> Iterator[tuple[InvocationPaths, dict[str, float]]]:
+        """Open a child scope whose commands, log, and phase timings are recorded.
+
+        Yields the paths of the scope and the mapping that its phases fill.
+        """
+        observation = (
+            self._diagnostics.invocation(operation, invocation_id, call_path)
+            if self._diagnostics is not None
+            else nullcontext(InvocationObservation())
+        )
+        with observation as observed, self.invocation(observation=observed) as paths:
+            observed.log_path = paths.log
+            yield paths, observed.timings
+
     def invoke_creator_partition(
         self,
         operation: OperationDefinition,
@@ -206,14 +226,10 @@ class Executor:
         call_path: tuple[str, ...] = (),
     ) -> ArtifactResult:
         """Run one admitted creator partition and retain its temporary artifacts."""
-        observation = (
-            self._diagnostics.invocation(operation, context.invocation_id, call_path)
-            if self._diagnostics is not None
-            else nullcontext(None)
-        )
-        with observation as observed, self.invocation(observation=observed) as paths:
-            if observed is not None:
-                observed.log_path = paths.log
+        with self.observed_invocation(operation, context.invocation_id, call_path) as (
+            paths,
+            timings,
+        ):
             return invoke_operation(
                 operation,
                 context,
@@ -223,5 +239,5 @@ class Executor:
                 step_number=step_number,
                 materialization_references=materialization_references,
                 fs=fs,
-                timings=observed.timings if observed is not None else None,
+                timings=timings,
             )

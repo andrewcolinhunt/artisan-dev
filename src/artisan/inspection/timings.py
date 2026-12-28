@@ -20,7 +20,7 @@ from artisan.storage.core.step_history import read_step_history, select_current_
 from artisan.storage.io.retained_store import open_configured_store
 from artisan.visualization._read import select_step_attempt
 from artisan.visualization.retained_inspect import _scientific_diagnostics
-from artisan.visualization.timing import _timing_values
+from artisan.visualization.timing import _aggregate_invocation_timings, _timing_values
 
 
 def run_timings_payload(
@@ -153,16 +153,6 @@ def _execution_stats_rows(
                 }
             )
     return rows
-
-
-def _aggregate_invocation_timings(diagnostic: Any) -> dict[str, float]:
-    if diagnostic is None:
-        return {}
-    totals: dict[str, float] = {}
-    for invocation in diagnostic.invocations:
-        for phase, duration in invocation.timings.items():
-            totals[phase] = totals.get(phase, 0.0) + float(duration)
-    return totals
 
 
 def _execution_membership_rows(

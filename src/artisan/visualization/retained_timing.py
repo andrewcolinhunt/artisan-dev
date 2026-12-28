@@ -21,7 +21,11 @@ from artisan.visualization.retained_inspect import (
     _execution_commands,
     _scientific_diagnostics,
 )
-from artisan.visualization.timing import PipelineTimings, _timing_values
+from artisan.visualization.timing import (
+    PipelineTimings,
+    _aggregate_invocation_timings,
+    _timing_values,
+)
 
 
 def read_retained_timings(
@@ -31,7 +35,8 @@ def read_retained_timings(
 
     Reused executions contribute no historical worker time to the current run.
     Missing optional diagnostics leave the outer membership intact and its
-    measurements unavailable. Internal invocations remain nested observations.
+    measurements unavailable. The phases of an execution are the sums over its
+    invocations, which remain nested observations.
     """
     with committer._read_snapshot() as snapshot:
         _, attempts = read_step_history(snapshot)
@@ -110,7 +115,7 @@ def _observations(
         ]
         if diagnostic is not None
         else [],
-        "timings": {},
+        "timings": _aggregate_invocation_timings(diagnostic),
         "commands": _execution_commands(execution_id, diagnostic).model_dump(
             mode="json"
         ),
