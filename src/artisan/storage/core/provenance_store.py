@@ -34,9 +34,6 @@ class ProvenanceStore:
     tables. Use ``ArtifactStore.provenance`` for the standard access path.
     For a curator's unit, every query counts as a wider read than its inputs,
     except the types of the artifacts that it names.
-
-    Attributes:
-        base_path: Root URI/path for Delta Lake tables.
     """
 
     def __init__(
@@ -58,10 +55,10 @@ class ProvenanceStore:
             files_root: Managed carrier root. Local stores default to the sibling
                 ``files`` directory; nonlocal stores require an explicit root.
         """
-        self.base_path = base_path
+        self._base_path = base_path
         self._fs = fs
         self._storage_options = storage_options or {}
-        self._read_scope, self.files_root = bind_store_reads(
+        self._read_scope, self._files_root = bind_store_reads(
             base_path,
             fs,
             self._storage_options,
@@ -75,6 +72,22 @@ class ProvenanceStore:
     @property
     def _view(self) -> QueryView | None:
         return active_query_view(self._fixed_view, self._read_scope)
+
+    def _note_wider_read(self) -> None:
+        if isinstance(self._fixed_view, FixedStoreView):
+            self._fixed_view.note_wider_read()
+
+    @property
+    def base_path(self) -> str:
+        """Root URI/path for Delta Lake tables."""
+        self._note_wider_read()
+        return self._base_path
+
+    @property
+    def files_root(self) -> str | None:
+        """Root URI/path for Artisan-managed external files."""
+        self._note_wider_read()
+        return self._files_root
 
     def _scan(self, table: str | TablePath) -> pl.LazyFrame:
         return require_query_view(self._fixed_view, self._read_scope).scan(table)

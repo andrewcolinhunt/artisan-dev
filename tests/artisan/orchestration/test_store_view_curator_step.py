@@ -199,6 +199,8 @@ _WIDER: dict[str, Callable[[ArtifactStore], object]] = {
 
 
 _PROVENANCE: dict[str, Callable[[ProvenanceStore, list[str]], object]] = {
+    "base_path": lambda store, _: store.base_path,
+    "files_root": lambda store, _: store.files_root,
     "load_backward_map": lambda store, _: store.load_backward_map(),
     "load_forward_map": lambda store, _: store.load_forward_map(),
     "load_type_map": lambda store, _: store.load_type_map(),
@@ -237,6 +239,14 @@ def test_every_store_query_is_sorted_by_what_its_answer_depends_on() -> None:
     assert _PROVENANCE.keys() == {
         name for name in vars(ProvenanceStore) if not name.startswith("_")
     }
+
+
+def test_a_store_has_no_public_attribute_that_is_not_counted(
+    pipeline: PipelineManager,
+) -> None:
+    store = ArtifactStore(pipeline_store(pipeline).delta_root)
+    for item in (store, store.provenance):
+        assert [name for name in vars(item) if not name.startswith("_")] == []
 
 
 @pytest.mark.parametrize("query", _PROVENANCE.values(), ids=_PROVENANCE.keys())
