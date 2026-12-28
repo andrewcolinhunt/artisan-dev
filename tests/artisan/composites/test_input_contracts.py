@@ -14,13 +14,10 @@ from artisan.composites.base.compiler import (
     compile_definition,
 )
 from artisan.composites.base.root_selection import RootSelection
-from artisan.execution.recording.replay_snapshot import operation_behavior
-from artisan.operations.examples import CsvHead, DataGenerator
-from artisan.registry.resolve import operation_identity
+from artisan.operations.examples import DataGenerator
 from artisan.schemas import InputSpec
 from artisan.schemas.composites.plan import ExecutionRecipe, InvocationPolicy
 from artisan.schemas.enums import GroupByStrategy
-from artisan.schemas.execution.replay import ReplayOperation
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
 
 
@@ -51,19 +48,6 @@ def test_recipe_and_behavior_keep_canonical_shape() -> None:
     )
     assert recipe.digest == compute_content_digest(
         b"artisan.execution-recipe\0" + canonical
-    )
-    behavior = operation_behavior(DataGenerator())
-    assert behavior["shared_input_roles"] == []
-    assert all(
-        set(spec)
-        == {
-            "artifact_type",
-            "description",
-            "required",
-            "derives_from",
-            "optional_parent_roles",
-        }
-        for spec in behavior["outputs"].values()
     )
 
 
@@ -164,36 +148,6 @@ def test_canonical_generator_recipe_bytes_and_digest() -> None:
     assert canonical_json_bytes(recipe.model_dump(mode="json")) == encoded
     assert recipe.digest == "b1d7cf69b3923ceb4600e8828c375c72"
     assert compile_captured_definition(DataGenerator, recipe).recipe == recipe
-
-
-def test_canonical_operation_behavior_keeps_exact_bytes() -> None:
-    from pathlib import Path
-
-    encoded = (
-        Path(__file__).resolve().parents[2] / "fixtures/recipes/generator-behavior.json"
-    ).read_bytes()
-    recorded = ReplayOperation(
-        identity=operation_identity(DataGenerator),
-        configuration={},
-        behavior=json.loads(encoded),
-        artisan_version="0.0.0",
-    )
-    assert canonical_json_bytes(recorded.behavior) == encoded
-    assert canonical_json_bytes(operation_behavior(DataGenerator())) == encoded
-
-
-def test_python_command_records_replay_flag() -> None:
-    behavior = operation_behavior(CsvHead())
-    assert behavior["run_function_as_command"] is True
-    assert "execute_as_tool" not in behavior
-    shared_behavior = operation_behavior(SharedOffset())
-    recorded = ReplayOperation(
-        identity=operation_identity(SharedOffset),
-        configuration={},
-        behavior=shared_behavior,
-        artisan_version="0.0.0",
-    )
-    assert recorded.behavior["shared_input_roles"] == ["offset"]
 
 
 @pytest.mark.parametrize(

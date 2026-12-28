@@ -14,18 +14,11 @@ from artisan.execution.assignment_reply import (
 from artisan.execution.assignment_transport import (
     AdmittedAssignment,
     AssignmentDispatch,
-    CuratorDispatch,
+    PipelineDispatch,
     WorkerExecutionContext,
 )
 from artisan.execution.callback_router import IsolatedCallbackDispatcher
 from artisan.execution.composition import ExecuteAdapter
-from artisan.execution.curator_definition import capture_curator_definition
-from artisan.execution.curator_reply import CuratorReply, CuratorReplyContext
-from artisan.execution.curator_worker import (
-    AdmittedCurator,
-    PreparedCuratorSoftware,
-    execute_admitted_curator,
-)
 from artisan.execution.environments._wheel_builder import wheel_builder_digest
 from artisan.execution.environments.called_operations import (
     ClassifiedCalledOperation,
@@ -78,7 +71,6 @@ from artisan.execution.local_call import InertWorkerCall
 from artisan.execution.local_packing import LocalPackStartupError, launch_inert_calls
 from artisan.execution.local_profile import LocalLauncherIdentity, LocalWorkerProfile
 from artisan.execution.recording.commands import CommandRecorder
-from artisan.execution.recording.parquet_writer import StagingResult
 from artisan.execution.runtime_compatibility import (
     capture_runtime_compatibility,
     overlay_package_versions,
@@ -96,7 +88,7 @@ from artisan.orchestration.runners.assignment import (
     AssignmentLaunchError,
     AssignmentSoftware,
 )
-from artisan.orchestration.runners.curator import CuratorHandle, CuratorLaunchError
+from artisan.orchestration.runners.curator import CuratorRunner
 from artisan.orchestration.runners.local import LocalRunner
 from artisan.schemas.artifact.external_descriptor import PreparedExternalFiles
 from artisan.schemas.execution.assignment import AssignmentAttempt, SealedDelivery
@@ -112,7 +104,6 @@ from artisan.schemas.execution.container_environment import (
     ContainerLauncherIdentity,
     PreparedSIFEnvironment,
 )
-from artisan.schemas.execution.curator_admission import CuratorAdmissionReference
 from artisan.schemas.execution.external_access import ExternalAccessMount
 from artisan.schemas.execution.gpu import (
     GPUCompatibilityProfile,
@@ -145,7 +136,6 @@ from artisan.utils.command_supervisor import CommandOwnershipError
 
 __all__ = [
     "AdmittedAssignment",
-    "AdmittedCurator",
     "ApptainerRuntime",
     "Assignment",
     "AssignmentAttempt",
@@ -163,12 +153,7 @@ __all__ = [
     "CompiledPlan",
     "ContainerBuildInputs",
     "ContainerLauncherIdentity",
-    "CuratorAdmissionReference",
-    "CuratorDispatch",
-    "CuratorHandle",
-    "CuratorLaunchError",
-    "CuratorReply",
-    "CuratorReplyContext",
+    "CuratorRunner",
     "Definition",
     "DerivedWheel",
     "Environment",
@@ -193,11 +178,11 @@ __all__ = [
     "OperationDefinition",
     "OwnershipState",
     "Parameters",
+    "PipelineDispatch",
     "PreparedAssignmentSoftware",
     "PreparedCalledOperation",
     "PreparedCalleePayload",
     "PreparedCommandWitness",
-    "PreparedCuratorSoftware",
     "PreparedExternalFiles",
     "PreparedLocalBindings",
     "PreparedNativeEnvironment",
@@ -206,14 +191,12 @@ __all__ = [
     "RunnerResources",
     "RuntimeCompatibility",
     "SealedDelivery",
-    "StagingResult",
     "StorageConfig",
     "WorkerExecutionContext",
     "WorkerOwner",
     "WorkerTransportHeader",
     "callee_definitions",
     "capture_container_inputs",
-    "capture_curator_definition",
     "capture_native_gpu",
     "capture_runtime_compatibility",
     "classify_called_operations",
@@ -221,7 +204,6 @@ __all__ = [
     "contract_has_commands",
     "controller_definition_sources",
     "controller_worker_sources",
-    "execute_admitted_curator",
     "execute_inert_call",
     "execute_staged_assignment",
     "freeze_external_files",

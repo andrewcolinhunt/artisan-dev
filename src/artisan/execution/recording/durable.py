@@ -12,7 +12,6 @@ from pydantic_core import PydanticUndefined
 from artisan.execution.recording.commands import CommandRecorder, current_recorder
 from artisan.execution.utils import validate_curator_metadata
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.schemas.execution.replay import ReplaySnapshot
 from artisan.utils.json import artisan_json_default
 
 
@@ -75,27 +74,6 @@ def record_curator_metadata(
     recorder = configuration_recorder(operation)
     recorder.add_sensitive_data(sensitive_values)
     return sanitize_metadata(recorder, copied)
-
-
-def sanitize_replay_snapshot(
-    recorder: CommandRecorder, snapshot: ReplaySnapshot
-) -> ReplaySnapshot:
-    """Refuse earlier public evidence containing sensitivity discovered at seal."""
-    user_data: list[object] = [
-        snapshot.operation.configuration if snapshot.operation is not None else None,
-        snapshot.source.roots if snapshot.source is not None else None,
-    ]
-    if snapshot.diagnostic is not None:
-        user_data.extend(
-            [
-                snapshot.diagnostic.roots,
-                snapshot.diagnostic.errors,
-                snapshot.diagnostic.reproducibility_notes,
-            ]
-        )
-    if recorder.sanitize_json(user_data) != user_data:
-        return ReplaySnapshot.unavailable("sensitive_evidence_discovered_at_seal")
-    return snapshot
 
 
 def sanitize_error_envelope(

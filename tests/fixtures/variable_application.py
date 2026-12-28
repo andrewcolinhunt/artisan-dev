@@ -37,12 +37,6 @@ class SchedulerRunner(LocalRunner):
         )
         return super().launch(assignments, software=software, dispatch=dispatch)
 
-    def launch_curator(self, curator: Any, *, software: Any, dispatch: Any) -> Any:
-        dispatch = replace(
-            dispatch, runtime_env=SCHEDULER_ENV, public_runtime_env=PUBLIC_ENV
-        )
-        return super().launch_curator(curator, software=software, dispatch=dispatch)
-
 
 def message() -> str:
     """Combine numbers and a path with the only value that is private."""

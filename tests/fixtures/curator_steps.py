@@ -11,7 +11,7 @@ from typing import ClassVar
 import polars as pl
 from pydantic import BaseModel, ConfigDict
 
-from artisan.execution.assignment_transport import CuratorDispatch
+from artisan.execution.assignment_transport import PipelineDispatch
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.engine.pipeline_inputs import PipelineInputs
@@ -152,7 +152,7 @@ def run_curator(
         skip_cache=skip_cache,
         recover_staging=False,
     )
-    dispatch = CuratorDispatch(
+    dispatch = PipelineDispatch(
         config.delta_root,
         config.files_root,
         config.staging_root,

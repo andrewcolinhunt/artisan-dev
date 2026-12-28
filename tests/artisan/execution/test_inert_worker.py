@@ -18,21 +18,19 @@ from pydantic import ValidationError
 
 from artisan.execution import inert_worker
 from artisan.execution.admitted_worker import execute_staged_assignment
-from artisan.execution.curator_reply import CuratorReply, CuratorReplyContext
-from artisan.execution.curator_worker import execute_admitted_curator
+from artisan.execution.assignment_reply import AssignmentReply, AssignmentReplyContext
 from artisan.execution.inert_worker import (
     InertCallControl,
     InertCallResult,
     execute_inert_call,
 )
 from artisan.execution.local_call import InertWorkerCall
-from artisan.execution.recording.parquet_writer import StagingResult
 from artisan.execution.unit_command_gate import UnitCommandGate
 from artisan.execution.worker_directory import (
     resolve_worker_directory,
     worker_directory_scope,
 )
-from artisan.schemas.execution.curator_admission import CuratorAdmissionReference
+from artisan.schemas.execution.assignment import AssignmentAttempt, AssignmentIdentity
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.execution.worker_transport import (
     TRANSPORT_PACKAGES,
@@ -76,9 +74,14 @@ def inert() -> InertWorkerCall:
     header = WorkerTransportHeader(
         compatibility=compatibility, payload_sha256=hashlib.sha256(payload).hexdigest()
     )
-    context = CuratorReplyContext(
-        admission=CuratorAdmissionReference(
-            step_run_id="a" * 32, admission_digest="b" * 32
+    context = AssignmentReplyContext(
+        attempt=AssignmentAttempt(
+            assignment=AssignmentIdentity(step_run_id="a" * 32, unit_index=0),
+            attempt=0,
+            generation=0,
+            recipe_digest="b" * 32,
+            software_digest="c" * 64,
+            input_context_digest="d" * 32,
         ),
         payload_sha256=header.payload_sha256,
         sensitive_values=("synthetic-secret",),
@@ -87,13 +90,10 @@ def inert() -> InertWorkerCall:
 
 
 def reply(call: InertWorkerCall, *, unknown: bool = False) -> bytes:
-    context = CuratorReplyContext.model_validate_json(call.reply_context)
-    value = (
-        CuratorReply.failed(context, CommandOwnershipError())
-        if unknown
-        else CuratorReply.staged(
-            context, StagingResult(success=False, error="authored failure")
-        )
+    context = AssignmentReplyContext.model_validate_json(call.reply_context)
+    value = AssignmentReply.failed(
+        context.attempt,
+        CommandOwnershipError() if unknown else RuntimeError("authored failure"),
     )
     return value.model_dump_json().encode()
 
@@ -127,7 +127,7 @@ def science(
     seen = []
 
     def execute(directory: Path, *, attachment: UnitCommandGate) -> bytes:
-        context = CuratorReplyContext.model_validate_json(
+        context = AssignmentReplyContext.model_validate_json(
             (directory / "reply-context.json").read_bytes()
         )
         assert attachment.activate()["secret"] in context.sensitive_values
@@ -301,12 +301,11 @@ def test_overlapping_warm_entry_rejects_before_science(
     owner.finish.assert_not_called()
 
 
-def test_worker_directory_requires_scope_for_both_admitted_entries(
+def test_worker_directory_requires_scope_for_an_admitted_entry(
     tmp_path: Path,
 ) -> None:
-    for execute in (execute_staged_assignment, execute_admitted_curator):
-        with pytest.raises(RuntimeError, match="active worker-owned"):
-            execute(Mock(), Mock(), Mock())
+    with pytest.raises(RuntimeError, match="active worker-owned"):
+        execute_staged_assignment(Mock(), Mock(), Mock())
     with worker_directory_scope(tmp_path):
         assert resolve_worker_directory(None) == tmp_path
         assert resolve_worker_directory(tmp_path / "explicit") == tmp_path / "explicit"
@@ -388,24 +387,17 @@ def test_bootstrap_failure_is_bounded_infrastructure_after_closed_cleanup(
     assert execute_inert_call(inert, working_root=tmp_path).reply == reply(inert)
 
 
-@pytest.mark.parametrize("kind", ["assignment", "curator"])
 @pytest.mark.parametrize(
     ("outer", "inner"), [(False, True), (True, False), (True, True)]
 )
 def test_admitted_preservation_must_match_worker_scope_before_entry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    kind: str,
     outer: bool,
     inner: bool,
 ) -> None:
-    from artisan.execution.assignment_transport import (
-        CuratorDispatch,
-        WorkerExecutionContext,
-    )
-    from artisan.schemas.execution.storage_config import StorageConfig
+    from artisan.execution.assignment_transport import WorkerExecutionContext
 
-    context: WorkerExecutionContext | CuratorDispatch
     reached = []
 
     class EntryReached(Exception):
@@ -415,37 +407,22 @@ def test_admitted_preservation_must_match_worker_scope_before_entry(
         reached.append(resolve_worker_directory(None, preserve_working=inner))
         raise EntryReached
 
-    if kind == "assignment":
-        monkeypatch.setattr(
-            "artisan.execution.admitted_worker.verify_assignment", enter
-        )
-        context = WorkerExecutionContext(
-            tmp_path / "admission",
-            tmp_path / "files",
-            tmp_path / "staging",
-            tmp_path,
-            preserve_working=inner,
-        )
-        execute = execute_staged_assignment
-    else:
-        monkeypatch.setattr("artisan.execution.curator_worker._capture_entry", enter)
-        context = CuratorDispatch(
-            str(tmp_path / "delta"),
-            str(tmp_path / "files"),
-            str(tmp_path / "staging"),
-            StorageConfig(),
-            tmp_path,
-            preserve_working=inner,
-        )
-        execute = execute_admitted_curator
+    monkeypatch.setattr("artisan.execution.admitted_worker.verify_assignment", enter)
+    context = WorkerExecutionContext(
+        tmp_path / "admission",
+        tmp_path / "files",
+        tmp_path / "staging",
+        tmp_path,
+        preserve_working=inner,
+    )
     with worker_directory_scope(tmp_path / "worker", preserve_working=outer):
         if outer != inner:
             with pytest.raises(ValueError, match="preservation policy differs"):
-                execute(Mock(), Mock(), context)
+                execute_staged_assignment(Mock(), Mock(), context)
             assert not reached
         else:
             with pytest.raises(EntryReached):
-                execute(Mock(), Mock(), context)
+                execute_staged_assignment(Mock(), Mock(), context)
             assert reached == [tmp_path / "worker"]
 
 

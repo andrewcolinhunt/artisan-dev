@@ -28,7 +28,7 @@ from artisan.composites.base.snapshots import runtime_defined_outputs
 from artisan.errors import PersistenceIntegrityError
 from artisan.execution.assignment_transport import (
     AssignmentDispatch,
-    CuratorDispatch,
+    PipelineDispatch,
 )
 from artisan.orchestration._creator_step import CreatorStep
 from artisan.orchestration._run_display import StepProgress, run_footer
@@ -148,9 +148,6 @@ def _close_run_log(session: RunLogSession) -> None:
         session.close()
 
 
-type StepRunner = AssignmentRunner | CuratorRunner
-
-
 @dataclass(frozen=True)
 class _PipelineDefaults:
     name: str
@@ -181,7 +178,7 @@ class PipelineManager:
         inputs: PipelineInputs = None,
         params: Parameters = None,
         called_operations: Mapping[str, CalledOperation] | None = None,
-        step_runner: StepRunner | None = None,
+        step_runner: AssignmentRunner | None = None,
         runner_resources: RunnerResources | Mapping[str, object] | None = None,
         batch_strategy: BatchStrategy | Mapping[str, object] | None = None,
         group_by: GroupByStrategy | None = None,
@@ -233,7 +230,7 @@ class PipelineManager:
         inputs: PipelineInputs = None,
         params: Parameters = None,
         called_operations: Mapping[str, CalledOperation] | None = None,
-        step_runner: StepRunner | None = None,
+        step_runner: AssignmentRunner | None = None,
         runner_resources: RunnerResources | Mapping[str, object] | None = None,
         batch_strategy: BatchStrategy | Mapping[str, object] | None = None,
         group_by: GroupByStrategy | None = None,
@@ -316,12 +313,6 @@ class PipelineManager:
             if request.is_curator and not isinstance(runner, CuratorRunner):
                 msg = (
                     "Curator operations require a CuratorRunner; "
-                    f"got {type(runner).__name__}"
-                )
-                raise TypeError(msg)
-            if not isinstance(runner, AssignmentRunner):
-                msg = (
-                    "Pipeline steps require an AssignmentRunner; "
                     f"got {type(runner).__name__}"
                 )
                 raise TypeError(msg)
@@ -418,9 +409,9 @@ class PipelineManager:
     def _open_run(
         cls,
         committer: RetainedCommitter,
-        dispatch: CuratorDispatch,
+        dispatch: PipelineDispatch,
         config: PipelineConfig,
-        runner: StepRunner,
+        runner: AssignmentRunner,
         defaults: _PipelineDefaults | None = None,
         *,
         display: bool = True,
@@ -434,9 +425,9 @@ class PipelineManager:
     def _initialize_run(
         self,
         committer: RetainedCommitter,
-        dispatch: CuratorDispatch,
+        dispatch: PipelineDispatch,
         config: PipelineConfig,
-        runner: StepRunner,
+        runner: AssignmentRunner,
         defaults: _PipelineDefaults | None,
         *,
         display: bool,
@@ -540,7 +531,7 @@ class PipelineManager:
         *,
         working_root: str | None = None,
         files_root: str | None = None,
-        default_step_runner: StepRunner | Literal["local"] = "local",
+        default_step_runner: AssignmentRunner | Literal["local"] = "local",
         storage: StorageConfig | None = None,
         failure_policy: FailurePolicy = FailurePolicy.CONTINUE,
         cache_policy: CachePolicy = CachePolicy.ALL_SUCCEEDED,
@@ -610,7 +601,7 @@ class PipelineManager:
         name: str | None = None,
         working_root: str | None = None,
         files_root: str | None = None,
-        default_step_runner: StepRunner | Literal["local"] | None = None,
+        default_step_runner: AssignmentRunner | Literal["local"] | None = None,
         storage: StorageConfig | None = None,
         failure_policy: FailurePolicy = FailurePolicy.CONTINUE,
         cache_policy: CachePolicy = CachePolicy.ALL_SUCCEEDED,
@@ -1072,20 +1063,20 @@ def _writer_name(pipeline_run_id: str) -> str:
     return f"run {pipeline_run_id!r}"
 
 
-def _bare_local(runner: StepRunner) -> bool:
+def _bare_local(runner: AssignmentRunner) -> bool:
     return type(runner) is LocalRunner and runner == LocalRunner()
 
 
-def _resolve_runner(runner: StepRunner | Literal["local"]) -> StepRunner:
+def _resolve_runner(runner: AssignmentRunner | Literal["local"]) -> AssignmentRunner:
     selected: object = runner
     if isinstance(selected, str):
         if selected != "local":
             msg = "External runners require an explicit runtime instance"
             raise ValueError(msg)
         return LocalRunner()
-    if not isinstance(selected, (AssignmentRunner, CuratorRunner)):
+    if not isinstance(selected, AssignmentRunner):
         msg = (
-            "Pipeline runners must implement AssignmentRunner or CuratorRunner; "
+            "Pipeline runners must implement AssignmentRunner; "
             f"got {type(selected).__name__}"
         )
         raise TypeError(msg)
@@ -1096,7 +1087,7 @@ def _resolve_runner(runner: StepRunner | Literal["local"]) -> StepRunner:
     return selected
 
 
-def _factory_dispatch(config: PipelineConfig) -> CuratorDispatch:
+def _factory_dispatch(config: PipelineConfig) -> PipelineDispatch:
     if not config.name.strip():
         msg = "Pipeline name must be nonempty"
         raise ValueError(msg)
@@ -1121,7 +1112,7 @@ def _factory_dispatch(config: PipelineConfig) -> CuratorDispatch:
             msg = "Pipeline root protocol differs from the configured storage backend"
             raise ValueError(msg)
     assert config.files_root is not None
-    return CuratorDispatch(
+    return PipelineDispatch(
         config.delta_root,
         config.files_root,
         config.staging_root,
@@ -1169,8 +1160,8 @@ def _recorded_defaults(
 
 def _restore_runner(
     defaults: _PipelineDefaults,
-    supplied: StepRunner | Literal["local"] | None,
-) -> StepRunner:
+    supplied: AssignmentRunner | Literal["local"] | None,
+) -> AssignmentRunner:
     if defaults.requires_instance and (supplied is None or isinstance(supplied, str)):
         msg = "Resume requires an explicit matching configured runner instance"
         raise ValueError(msg)

@@ -1,19 +1,15 @@
 """Shared utility helpers for execution flows.
 
-Provides execution-run ID generation, artifact finalization, and
-curator result validation.
+Provides artifact finalization and curator result validation.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
 
 from artisan.execution.exceptions import PassthroughValidationError
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.execution.cache_reuse import CACHE_REUSE_KEY
-from artisan.schemas.execution.curator_cache import CURATOR_CACHE_PROOF_KEY
-from artisan.schemas.execution.curator_carriers import CURATOR_CARRIER_INVENTORY_KEY
 from artisan.schemas.execution.curator_result import PassthroughResult
 from artisan.schemas.execution.step_admission import ADMISSION_DIGEST
 from artisan.schemas.specs.output_spec import OutputSpec
@@ -24,31 +20,9 @@ _RESERVED_METADATA = {
     "status",
     "cancelled",
     "skipped",
-    CURATOR_CACHE_PROOF_KEY,
-    CURATOR_CARRIER_INVENTORY_KEY,
     CACHE_REUSE_KEY,
     ADMISSION_DIGEST,
 }
-
-
-def generate_execution_run_id(
-    spec_id: str,
-    timestamp: datetime,
-    worker_id: int = 0,
-) -> str:
-    """Generate a deterministic execution run ID from spec, timestamp, and worker.
-
-    Args:
-        spec_id: Identifier of the execution spec.
-        timestamp: Execution timestamp, ISO-formatted into the digest.
-        worker_id: Worker index, disambiguating parallel workers. Defaults to 0.
-
-    Returns:
-        32-character xxh3_128 hex digest.
-    """
-    from artisan.utils.hashing import digest_utf8
-
-    return digest_utf8(f"{spec_id}:{timestamp.isoformat()}:{worker_id}")
 
 
 def finalize_artifacts(

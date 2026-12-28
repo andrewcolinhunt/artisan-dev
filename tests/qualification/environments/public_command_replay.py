@@ -184,7 +184,7 @@ def qualify_failed_command(root: Path, runner: LocalRunner) -> dict[str, object]
     root.mkdir()
     source_file = root / "invalid-number.csv"
     source_file.write_text("id,x,y,z,score\n0,not-numeric,1,2,3\n")
-    runner.prepare_curator(IngestCSV())
+    runner.prepare(IngestCSV)
     with PipelineManager.create(
         "prepared-command-failure",
         str(root / "delta"),

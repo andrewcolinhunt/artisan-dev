@@ -174,7 +174,7 @@ def test_bare_local_reconstruction_never_prepares_or_resolves_software(
     def forbidden(*args: object, **kwargs: object) -> None:
         pytest.fail("Factory or empty-input handling attempted software resolution")
 
-    for method in ("prepare", "prepare_curator", "resolve", "resolve_curator"):
+    for method in ("prepare", "resolve"):
         monkeypatch.setattr(LocalRunner, method, forbidden)
     monkeypatch.setattr(module, "recover_pipeline_results", forbidden)
     with _create(tmp_path) as pipeline:

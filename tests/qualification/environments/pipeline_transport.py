@@ -18,7 +18,6 @@ from tempfile import mkdtemp
 
 from observed_launches import ObservedLaunches
 
-from artisan.execution.curator_worker import LocalCuratorHandle
 from artisan.execution.environments.observed_worker import ObservedWorker
 from artisan.execution.local_worker import LocalAssignmentHandle
 from artisan.execution.worker_requirements import observed_definition_sources
@@ -28,14 +27,13 @@ from artisan.operations.examples.data_transformer import DataTransformer
 from artisan.orchestration import PipelineManager
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
-from artisan.orchestration.runner_api import AssignmentHandle, CuratorHandle
+from artisan.orchestration.runner_api import AssignmentHandle
 from artisan.orchestration.runners.local import LocalRunner
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage.core.retained_reader import AcceptedArtifact
 from artisan.storage.io.admission import read_admission_record
-from artisan.storage.io.curator_admission import read_curator_admission
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import open_configured_store
 from artisan.utils.hashing import canonical_json_bytes
@@ -66,31 +64,16 @@ def _execution_report(
     store: RetainedCommitter,
     tracker: RetainedStepTracker,
     result: StepResult,
-    pack: tuple[AssignmentHandle | CuratorHandle, ...],
+    pack: tuple[AssignmentHandle, ...],
 ) -> dict[str, object]:
     (handle,) = pack
     assert result.step_run_id is not None
-    assert isinstance(handle, (LocalCuratorHandle, LocalAssignmentHandle))
+    assert isinstance(handle, LocalAssignmentHandle)
     assert handle.done()
     assert handle.ownership_state() == OwnershipState.CLOSED
     worker = handle._profile.worker
     assert isinstance(worker, ObservedWorker)
-    if isinstance(handle, LocalCuratorHandle):
-        admission = read_curator_admission(
-            handle.admission,
-            delta_root=store.delta_root,
-            fs=store.fs,
-        )
-        cacheable, digest = admission.software_cacheable, admission.software_digest
-        admission_digest = admission.digest
-    else:
-        assert isinstance(handle, LocalAssignmentHandle)
-        cacheable, digest = (
-            handle.attempt.software_cacheable,
-            handle.attempt.software_digest,
-        )
-        admission_digest = tracker.read_admission(result.step_run_id).digest
-    assert not cacheable
+    assert not handle.attempt.software_cacheable
     owner = handle.worker_owner
     if owner is not None:
         assert owner.ownership_state() == OwnershipState.CLOSED
@@ -102,9 +85,9 @@ def _execution_report(
         "disposition": state.disposition.value
         if state.disposition is not None
         else None,
-        "software_digest": digest,
-        "software_cacheable": cacheable,
-        "admission_digest": admission_digest,
+        "software_digest": handle.attempt.software_digest,
+        "software_cacheable": handle.attempt.software_cacheable,
+        "admission_digest": tracker.read_admission(state.step_run_id).digest,
         "worker_interpreter": str(worker.executable),
         "worker_executable_sha256": worker.executable_sha256,
         "worker_packages": [
@@ -193,7 +176,7 @@ def run() -> dict[str, object]:
                 store,
                 tracker,
                 transformed,
-                observed.packs[2][0],
+                merged,
                 imported[0],
                 outputs[0],
             )
@@ -246,33 +229,23 @@ def _verify_inputs(
     store: RetainedCommitter,
     tracker: RetainedStepTracker,
     result: StepResult,
-    handle: AssignmentHandle | CuratorHandle,
+    merged: StepResult,
     imported: AcceptedArtifact,
     transformed: AcceptedArtifact,
 ) -> None:
-    assert result.step_run_id is not None
-    admission = tracker.read_admission(result.step_run_id)
-    assert len(admission.assignments) == 1
-    record = read_admission_record(
-        admission.assignments[0],
-        delta_root=store.delta_root,
-        fs=store.fs,
-    )
-    assert [item.producer for item in record.boundary.input_attribution] == [
-        imported.reference
-    ]
-    assert isinstance(handle, LocalCuratorHandle)
-    selected = read_curator_admission(
-        handle.admission,
-        delta_root=store.delta_root,
-        fs=store.fs,
-    )
-    assert {
-        role.role: tuple(member.producers for member in role.members)
-        for role in selected.inputs
-    } == {
-        "original": ((imported.reference,),),
-        "transformed": ((transformed.reference,),),
+    producers = {}
+    for step in (result, merged):
+        assert step.step_run_id is not None
+        (reference,) = tracker.read_admission(step.step_run_id).assignments
+        record = read_admission_record(
+            reference, delta_root=store.delta_root, fs=store.fs
+        )
+        producers[step.step_name] = [
+            item.producer for item in record.boundary.input_attribution
+        ]
+    assert producers == {
+        DataTransformer.name: [imported.reference],
+        Merge.name: [imported.reference, transformed.reference],
     }
 
 

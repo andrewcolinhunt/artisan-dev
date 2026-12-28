@@ -100,8 +100,8 @@ class AssignmentDispatch:
 
 
 @dataclass(frozen=True)
-class CuratorDispatch:
-    """Store-bound transport roots and local worker scratch for curator execution.
+class PipelineDispatch:
+    """Store roots and local worker scratch that a pipeline launches its steps with.
 
     ``public_runtime_env`` has the same meaning as on ``AssignmentDispatch``.
     """

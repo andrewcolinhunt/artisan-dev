@@ -9,11 +9,15 @@ from unittest.mock import Mock
 
 import pytest
 
-from artisan.execution.curator_reply import CuratorReply, CuratorReplyContext
+from artisan.execution.assignment_reply import AssignmentReply, AssignmentReplyContext
 from artisan.execution.local_call import InertLocalCallHandle, InertWorkerCall
 from artisan.execution.local_profile import LocalWorkerProfile
-from artisan.execution.recording.parquet_writer import StagingResult
-from artisan.schemas.execution.curator_admission import CuratorAdmissionReference
+from artisan.schemas.execution.assignment import (
+    AssignmentAttempt,
+    AssignmentIdentity,
+    DeliveryIdentity,
+    SealedDelivery,
+)
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.execution.worker_transport import (
     TRANSPORT_PACKAGES,
@@ -46,9 +50,14 @@ def inert() -> InertWorkerCall:
     header = WorkerTransportHeader(
         compatibility=compatibility, payload_sha256=hashlib.sha256(payload).hexdigest()
     )
-    context = CuratorReplyContext(
-        admission=CuratorAdmissionReference(
-            step_run_id="a" * 32, admission_digest="b" * 32
+    context = AssignmentReplyContext(
+        attempt=AssignmentAttempt(
+            assignment=AssignmentIdentity(step_run_id="a" * 32, unit_index=0),
+            attempt=0,
+            generation=0,
+            recipe_digest="b" * 32,
+            software_digest="c" * 64,
+            input_context_digest="d" * 32,
         ),
         payload_sha256=header.payload_sha256,
         sensitive_values=(),
@@ -61,9 +70,9 @@ def test_inert_envelope_rejects_changed_payload_and_reply_context(
 ) -> None:
     with pytest.raises(ValueError, match="exact header"):
         InertWorkerCall(inert.header, b"changed", inert.reply_context)
-    changed = CuratorReplyContext.model_validate_json(inert.reply_context).model_copy(
-        update={"payload_sha256": "e" * 64}
-    )
+    changed = AssignmentReplyContext.model_validate_json(
+        inert.reply_context
+    ).model_copy(update={"payload_sha256": "e" * 64})
     with pytest.raises(ValueError, match="exact worker payload"):
         InertWorkerCall(inert.header, inert.payload, changed.model_dump_json().encode())
 
@@ -87,12 +96,17 @@ def test_inert_call_uses_shared_owner_and_never_exposes_unknown_success(
     def launch(handle: InertLocalCallHandle, directory: Path) -> bytes:
         (directory / "worker").mkdir()
         (directory / "worker" / "debug.txt").write_text("worker output")
-        context = CuratorReplyContext.model_validate_json(
+        context = AssignmentReplyContext.model_validate_json(
             (directory / "reply-context.json").read_bytes()
         )
         assert "synthetic-owner" in context.sensitive_values
-        reply = CuratorReply.staged(
-            context, StagingResult(success=False, error="synthetic failure")
+        receipt = SealedDelivery(
+            delivery=DeliveryIdentity.new(context.attempt),
+            seal_uri="synthetic-seal",
+            seal_digest="e" * 32,
+        )
+        reply = AssignmentReply(
+            attempt=context.attempt, kind="success", receipt=receipt
         )
         return handle._decode_reply(reply.model_dump_json().encode())
 
@@ -107,7 +121,7 @@ def test_inert_call_uses_shared_owner_and_never_exposes_unknown_success(
     )
     if closure == "closed":
         result = handle.result(timeout=5)
-        assert not CuratorReply.model_validate_json(result).staging.success
+        assert AssignmentReply.model_validate_json(result).kind == "success"
         assert bool(list(working_root.iterdir())) == preserve
         if preserve:
             directory = next(working_root.iterdir())
@@ -121,19 +135,9 @@ def test_inert_call_uses_shared_owner_and_never_exposes_unknown_success(
     profile.verify.assert_called_once()
 
 
-@pytest.mark.parametrize("kind", ["inert", "curator"])
 def test_nested_native_calls_reject_before_allocating_an_independent_owner(
-    inert: InertWorkerCall, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+    inert: InertWorkerCall, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from artisan.execution.assignment_transport import CuratorDispatch
-    from artisan.execution.curator_worker import (
-        AdmittedCurator,
-        LocalCuratorHandle,
-        execute_admitted_curator,
-    )
-    from artisan.execution.local_assignment import PreparedLocalBindings
-    from artisan.operations.curator.merge import Merge
-    from artisan.schemas.execution.storage_config import StorageConfig
     from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
 
     monkeypatch.setenv(COMMAND_ATTACHMENT_ENV[0], "ambient-parent-owner")
@@ -143,28 +147,9 @@ def test_nested_native_calls_reject_before_allocating_an_independent_owner(
         lambda: pytest.fail("Nested call created an independent owner"),
     )
     with pytest.raises(CommandOwnershipError, match="Nested native"):
-        if kind == "inert":
-            InertLocalCallHandle(
-                inert,
-                Mock(spec=LocalWorkerProfile),
-                working_root=tmp_path / "calls",
-                runtime_env={},
-            )
-        else:
-            curator = AdmittedCurator(
-                Merge(),
-                CuratorReplyContext.model_validate_json(inert.reply_context).admission,
-            )
-            dispatch = CuratorDispatch(
-                str(tmp_path / "delta"),
-                str(tmp_path / "files"),
-                str(tmp_path / "staging"),
-                StorageConfig(),
-                tmp_path / "calls",
-            )
-            LocalCuratorHandle(
-                curator,
-                Mock(spec=PreparedLocalBindings),
-                dispatch,
-                worker_entry=execute_admitted_curator,
-            )
+        InertLocalCallHandle(
+            inert,
+            Mock(spec=LocalWorkerProfile),
+            working_root=tmp_path / "calls",
+            runtime_env={},
+        )

@@ -125,7 +125,7 @@ def _without_preparation() -> Iterator[None]:
     """Fail if submission reaches preparation, installation or wheel building."""
     with ExitStack() as guards:
         for owner, names in (
-            (LocalRunner, ("prepare", "prepare_curator", "_prepare_tool")),
+            (LocalRunner, ("prepare", "_prepare_tool")),
             (local, ("prepare_native_environment", "prepare_worker_qualification")),
             (
                 native,

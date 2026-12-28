@@ -142,20 +142,6 @@ def test_standalone_validation_rejects_bad_shared_selection_before_runtime() -> 
         validate_local_inputs(plan, {"source": [], "offset": [metric(1), metric(1)]})
 
 
-def test_legacy_unit_counts_paired_rows_and_rejects_shared_only_work() -> None:
-    from artisan.execution.models.execution_unit import ExecutionUnit
-
-    unit = ExecutionUnit(
-        operation=SharedOffset(),
-        inputs={"offset": ["a" * 32], "source": ["b" * 32, "c" * 32]},
-    )
-    assert unit.get_batch_size() == 2
-    with pytest.raises(ValueError, match="no admitted work"):
-        ExecutionUnit(
-            operation=SharedOffset(), inputs={"offset": ["a" * 32], "source": []}
-        )
-
-
 @pytest.mark.parametrize(("source_count", "shared_count"), [(2, 0), (2, 2), (0, 1)])
 def test_admission_shape_rejects_invalid_shared_membership(
     source_count: int, shared_count: int

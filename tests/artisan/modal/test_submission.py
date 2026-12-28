@@ -21,8 +21,8 @@ from artisan.orchestration.runner_api import (
     AssignmentAttempt,
     AssignmentDispatch,
     AssignmentReplyContext,
-    CuratorDispatch,
     Environment,
+    PipelineDispatch,
     RunnerResources,
     StorageConfig,
     WorkerExecutionContext,
@@ -65,7 +65,7 @@ def test_validate_dispatch_accepts_local_roots_and_rejects_mismatches(
     with pytest.raises(ValueError, match="qualified application initializers"):
         validate_dispatch(wrong_modules, software)
 
-    curator_dispatch = CuratorDispatch(
+    pipeline_dispatch = PipelineDispatch(
         delta_root=str(tmp_path / "delta"),
         files_root=str(tmp_path / "files"),
         staging_root=str(tmp_path / "staging"),
@@ -73,7 +73,7 @@ def test_validate_dispatch_accepts_local_roots_and_rejects_mismatches(
         working_root=tmp_path / "work",
     )
     with pytest.raises(TypeError, match="AssignmentDispatch"):
-        validate_dispatch(curator_dispatch, software)  # type: ignore[arg-type]
+        validate_dispatch(pipeline_dispatch, software)  # type: ignore[arg-type]
 
     non_local = SimpleNamespace(
         admissions_root="s3://bucket/admissions",

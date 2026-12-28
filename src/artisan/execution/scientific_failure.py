@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
+from artisan.errors import ArtisanError
 from artisan.execution.exceptions import AssignmentExecutionError
 from artisan.execution.recording.commands import (
     CommandRecorder,
@@ -56,12 +57,19 @@ def scientific_phase(phase: str, *, call_path: tuple[str, ...] = ()) -> Iterator
 def _error_envelope(
     error: Exception, sensitive_values: tuple[str, ...]
 ) -> dict[str, Any] | None:
-    """Keep optional structured observations from replacing the authored error."""
-    from artisan.execution.recording.recorder import error_envelope_dict
+    """Keep optional structured observations from replacing the authored error.
 
+    The direct cause counts too, so a re-raised ``ExternalToolError`` keeps its code.
+    """
+    structured = next(
+        (item for item in (error, error.__cause__) if isinstance(item, ArtisanError)),
+        None,
+    )
     try:
         recorder = current_recorder() or CommandRecorder()
         recorder.add_sensitive_data(sensitive_values)
-        return sanitize_error_envelope(recorder, error_envelope_dict(error))
+        return sanitize_error_envelope(
+            recorder, structured.to_dict() if structured else None
+        )
     except Exception:
         return None

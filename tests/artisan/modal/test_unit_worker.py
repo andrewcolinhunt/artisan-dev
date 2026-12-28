@@ -23,8 +23,6 @@ from artisan.orchestration.runner_api import (
     AssignmentReply,
     AssignmentReplyContext,
     CommandOwnershipError,
-    CuratorAdmissionReference,
-    CuratorReplyContext,
     Environment,
     InertCallResult,
     NativeGPUAllocation,
@@ -223,46 +221,6 @@ def _make_attempt(recipe_digest: str, input_context_digest: str) -> AssignmentAt
             "input_context_digest": input_context_digest,
         }
     )
-
-
-def test_modal_unit_call_rejects_curator_reply_context(
-    prepared: tuple[PreparedModalImage, Environment, Environment],
-) -> None:
-    image, _, _ = prepared
-    payload = b"curator payload"
-    header = WorkerTransportHeader(
-        compatibility=image.startup.worker.compatibility,
-        payload_sha256=hashlib.sha256(payload).hexdigest(),
-    )
-    curator_context = CuratorReplyContext(
-        admission=CuratorAdmissionReference(
-            step_run_id="1" * 32, admission_digest="a" * 32
-        ),
-        payload_sha256=header.payload_sha256,
-        sensitive_values=(),
-    )
-    call = ModalCall(
-        function=ModalFunctionRuntime(
-            image_id="im-qualified",
-            milli_cpu=1000,
-            memory_mb=1024,
-            gpu_count=0,
-            gpu_type="",
-            max_inputs=1,
-            timeout_seconds=60,
-        ),
-        runtime=image.startup.runtime,
-        header=header,
-        payload=payload,
-        reply_context=curator_context.model_dump_json().encode(),
-    )
-    with pytest.raises(ValidationError):
-        ModalUnitCall(
-            nonce=uuid4(),
-            transfer_volume_id="vo-test",
-            unit_index=0,
-            call=call,
-        )
 
 
 @pytest.mark.usefixtures("unit_runtime")

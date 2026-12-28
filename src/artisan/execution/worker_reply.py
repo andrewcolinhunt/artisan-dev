@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -13,8 +12,6 @@ from artisan.execution.assignment_reply import (
     AssignmentReplyContext,
     matching_failure_diagnostics,
 )
-from artisan.execution.curator_reply import CuratorReply, CuratorReplyContext
-from artisan.execution.recording.parquet_writer import StagingResult
 from artisan.execution.worker_bootstrap import PreparedProcessCall, execute_worker_call
 from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
@@ -52,22 +49,13 @@ def record_worker_diagnostics(diagnostics: DeliveryDiagnostics) -> None:
         slot.append(validated)
 
 
-def parse_reply_context(encoded: bytes) -> AssignmentReplyContext | CuratorReplyContext:
-    """Parse only registered framework domains before any live object is loaded."""
-    domain = json.loads(encoded).get("domain")
-    if domain == "assignment":
-        return AssignmentReplyContext.model_validate_json(encoded)
-    if domain == "curator":
-        return CuratorReplyContext.model_validate_json(encoded)
-    msg = "Unknown worker reply domain"
-    raise ValueError(msg)
-
-
 def execute_call_directory(
     directory: Path, *, attachment: dict[str, str] | CommandGate | None = None
 ) -> bytes:
     """Verify context, attachment and header before loading an authorized live call."""
-    context = parse_reply_context((directory / "reply-context.json").read_bytes())
+    context = AssignmentReplyContext.model_validate_json(
+        (directory / "reply-context.json").read_bytes()
+    )
     with capture_delivery_diagnostics_slot() as diagnostic_slot:
         try:
             with (
@@ -85,36 +73,23 @@ def execute_call_directory(
                     ),
                 )
             captured_diagnostics = diagnostic_slot[0] if diagnostic_slot else None
-            reply: AssignmentReply | CuratorReply
-            if isinstance(context, AssignmentReplyContext):
-                receipt = SealedDelivery.model_validate(result)
-                reply = AssignmentReply(
-                    attempt=context.attempt,
-                    kind="success",
-                    receipt=receipt,
-                    diagnostics=_select_success_diagnostics(
-                        captured_diagnostics, receipt
-                    ),
-                )
-            else:
-                if not isinstance(result, StagingResult):
-                    msg = "Curator worker returned an invalid staging result"
-                    raise TypeError(msg)
-                reply = CuratorReply.staged(context, result)
+            receipt = SealedDelivery.model_validate(result)
+            reply = AssignmentReply(
+                attempt=context.attempt,
+                kind="success",
+                receipt=receipt,
+                diagnostics=_select_success_diagnostics(captured_diagnostics, receipt),
+            )
         except Exception as error:
-            reply = (
-                AssignmentReply.failed(
+            reply = AssignmentReply.failed(
+                context.attempt,
+                error,
+                sensitive_values=context.sensitive_values,
+                diagnostics=matching_failure_diagnostics(
+                    diagnostic_slot[0] if diagnostic_slot else None,
                     context.attempt,
                     error,
-                    sensitive_values=context.sensitive_values,
-                    diagnostics=matching_failure_diagnostics(
-                        diagnostic_slot[0] if diagnostic_slot else None,
-                        context.attempt,
-                        error,
-                    ),
-                )
-                if isinstance(context, AssignmentReplyContext)
-                else CuratorReply.failed(context, error)
+                ),
             )
     return reply.model_dump_json().encode()
 

@@ -182,8 +182,7 @@ class OperationDefinition(BaseModel):
     (zip semantics). Set to True for operations that union/concatenate inputs
     rather than pair them (e.g., MergeOp).
 
-    If False (default), ExecutionUnit validation enforces equal lengths across
-    all input roles.
+    If False (default), all input roles must have equal lengths.
 
     Example:
         class MergeOp(OperationDefinition):

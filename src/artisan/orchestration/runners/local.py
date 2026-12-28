@@ -1,4 +1,4 @@
-"""Local preparation and exact admitted assignment and curator dispatch."""
+"""Local preparation and exact admitted assignment dispatch."""
 
 from __future__ import annotations
 
@@ -17,14 +17,7 @@ from artisan.execution.assignment import verify_assignment
 from artisan.execution.assignment_transport import (
     AdmittedAssignment,
     AssignmentDispatch,
-    CuratorDispatch,
     WorkerExecutionContext,
-)
-from artisan.execution.curator_definition import capture_curator_definition
-from artisan.execution.curator_worker import (
-    AdmittedCurator,
-    LocalCuratorHandle,
-    execute_admitted_curator,
 )
 from artisan.execution.environments.cache_cleanup import remove_unused_environments
 from artisan.execution.environments.called_operations import (
@@ -38,7 +31,6 @@ from artisan.execution.environments.container_runtime import (
     ApptainerRuntime,
     DockerRuntime,
 )
-from artisan.execution.environments.curator_software import resolve_curator_software
 from artisan.execution.environments.native import (
     lookup_native_environment,
     prepare_native_environment,
@@ -62,7 +54,6 @@ from artisan.execution.local_assignment import (
     PreparedLocalBindings,
     bind_local_software,
 )
-from artisan.execution.local_call import LocalCallStartupError
 from artisan.execution.local_packing import (
     LocalPackStartupError,
     launch_local_assignments,
@@ -76,13 +67,11 @@ from artisan.execution.runtime_compatibility import (
 from artisan.execution.worker_requirements import (
     observed_controller_sources,
 )
-from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.orchestration.runners.assignment import (
     AssignmentHandle,
     AssignmentLaunchError,
     AssignmentSoftware,
 )
-from artisan.orchestration.runners.curator import CuratorHandle, CuratorLaunchError
 from artisan.registry import bootstrap_applications
 from artisan.schemas.artifact.external_descriptor import PreparedExternalFiles
 from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
@@ -116,6 +105,7 @@ class LocalRunner:
     base_image: str | None = None
     external_files: Mapping[str, PreparedExternalFiles] = field(default_factory=dict)
     name: ClassVar[str] = "local"
+    supports_curators: ClassVar[bool] = True
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -160,7 +150,10 @@ class LocalRunner:
         application_modules = validate_application_modules(application_modules)
         bootstrap_applications(application_modules, purpose="worker preparation")
         plan = compile_definition(
-            definition, params=params, called_operations=called_operations
+            definition,
+            params=params,
+            called_operations=called_operations,
+            allow_curator=True,
         )
         resources = merge_runner_resources(
             plan.instantiate().runner_resources, runner_resources
@@ -237,110 +230,6 @@ class LocalRunner:
             self._prepare_tool(declaration)
         self.resolve(plan, resources, application_modules=application_modules)
         remove_unused_environments(self.cache_root)
-
-    def prepare_curator(
-        self,
-        operation: OperationDefinition,
-        *,
-        runner_resources: RunnerResources | None = None,
-        application_modules: tuple[str, ...] = (),
-    ) -> None:
-        """Explicitly prepare only the worker needed by one trusted curator.
-
-        Unused environments are removed as in :meth:`prepare`.
-        """
-        resources = merge_runner_resources(operation.runner_resources, runner_resources)
-        _validate_resources(resources)
-        application_modules = validate_application_modules(application_modules)
-        bootstrap_applications(
-            application_modules, purpose="curator worker preparation"
-        )
-        capture_curator_definition(operation)
-        capture_native_gpu(resources.gpus)
-        if self.environment is not None:
-            worker = prepare_native_environment(
-                self.environment,
-                cache_root=self.cache_root,
-                pixi=self.pixi,
-                system_env=self.system_env,
-            )
-            names, _ = controller_definition_sources(
-                (type(operation),),
-                self._trusted_code_roots(),
-                self.environment,
-                worker,
-                application_modules=application_modules,
-            )
-            prepare_worker_qualification(
-                worker,
-                names,
-                pixi=self.pixi,
-                system_env=self.system_env,
-            )
-        self.resolve_curator(
-            operation, resources, application_modules=application_modules
-        )
-        remove_unused_environments(self.cache_root)
-
-    def resolve_curator(
-        self,
-        operation: OperationDefinition,
-        runner_resources: RunnerResources,
-        *,
-        application_modules: tuple[str, ...] = (),
-    ) -> AssignmentSoftware:
-        """Resolve curator worker coverage without compiling a creator plan."""
-        _validate_resources(runner_resources)
-        return resolve_curator_software(
-            operation,
-            self._trusted_code_roots(),
-            environment=self.environment,
-            cache_root=self.cache_root,
-            pixi=self.pixi,
-            system_env=self.system_env,
-            native_gpu=capture_native_gpu(runner_resources.gpus),
-            application_modules=validate_application_modules(application_modules),
-        )
-
-    def launch_curator(
-        self,
-        curator: AdmittedCurator,
-        *,
-        software: AssignmentSoftware,
-        dispatch: CuratorDispatch,
-    ) -> CuratorHandle:
-        """Launch one whole curator stream without fabricating a creator attempt."""
-        if not isinstance(software, PreparedLocalBindings):
-            msg = "Local curator dispatch requires resolved local software"
-            raise ValueError(msg)
-        overlay_packages = overlay_package_versions(getattr(software, "worker", None))
-        if overlay_packages:
-            verify_runtime_compatibility(
-                software.compatibility, overlay_packages=overlay_packages
-            )
-        else:
-            verify_runtime_compatibility(software.compatibility)
-        validate_worker_applications(
-            dispatch.application_modules,
-            qualified_modules=software.application_modules,
-        )
-        try:
-            return LocalCuratorHandle(
-                curator, software, dispatch, worker_entry=execute_admitted_curator
-            )
-        except LocalCallStartupError as error:
-            handle = cast(LocalCuratorHandle, error.handle)
-            msg = "Local curator startup failed"
-            raise CuratorLaunchError(
-                msg,
-                handles=(handle,),
-                cancellation=CancellationAcknowledgement(
-                    CancellationStatus.CONFIRMED
-                    if error.cleanup_outcome.state == "closed"
-                    else CancellationStatus.UNKNOWN,
-                    error.cleanup_outcome.reason,
-                ),
-            ) from error
 
     def _validate_container_preparation(self) -> None:
         if self.docker is None or self.base_image is None:

@@ -14,14 +14,14 @@ from fsspec.utils import get_protocol
 
 from artisan.composites.base.composite_definition import CompositeDefinition
 from artisan.errors import ArtisanError, ErrorCode, StoreIntegrityError
-from artisan.execution.assignment_transport import CuratorDispatch
+from artisan.execution.assignment_transport import PipelineDispatch
 from artisan.execution.recording.retained_replay import read_replay_diagnostic
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.orchestration._creator_step import CreatorStep
 from artisan.orchestration.engine.retained_execution_query import (
     read_retained_execution_membership,
 )
-from artisan.orchestration.pipeline_manager import PipelineManager, StepRunner
+from artisan.orchestration.pipeline_manager import PipelineManager
 from artisan.orchestration.retained_replay import Definition, prepare_retained_replay
 from artisan.orchestration.runners.assignment import AssignmentRunner
 from artisan.orchestration.runners.curator import CuratorRunner
@@ -59,7 +59,7 @@ def replay_execution(
     application_modules: Sequence[str] = (),
     files_root: str | None = None,
     storage: StorageConfig | None = None,
-    step_runner: StepRunner | None = None,
+    step_runner: AssignmentRunner | None = None,
     runtime_replacements: Mapping[str, str] | None = None,
     allow_code_change: bool = False,
     working_root: Path | None = None,
@@ -200,8 +200,8 @@ def replay_execution(
 def _open_manager(
     committer: RetainedCommitter,
     execution: CreatorStep,
-    dispatch: CuratorDispatch,
-    runner: StepRunner,
+    dispatch: PipelineDispatch,
+    runner: AssignmentRunner,
 ) -> PipelineManager:
     """Open the run that executes only this replay."""
     run_id = execution.tracker._pipeline_run_id
@@ -247,7 +247,7 @@ def _registered_definitions(
 def _select_runner(
     committer: RetainedCommitter,
     source: ExecutionSource,
-    supplied: StepRunner | None,
+    supplied: AssignmentRunner | None,
 ) -> AssignmentRunner:
     if supplied is not None:
         if isinstance(supplied, str):
@@ -283,7 +283,7 @@ def _diagnostic_dispatch(
     working_root: Path | None,
     staging_root: str | None,
     application_modules: tuple[str, ...],
-) -> CuratorDispatch:
+) -> PipelineDispatch:
     identity = f"replay-{uuid4().hex}"
     parent = (
         working_root if working_root is not None else Path(gettempdir()) / "artisan"
@@ -311,7 +311,7 @@ def _diagnostic_dispatch(
     if working.exists() or committer.fs.exists(staging):
         msg = "Replay diagnostics require fresh scratch and staging paths"
         raise ValueError(msg)
-    return CuratorDispatch(
+    return PipelineDispatch(
         committer.delta_root,
         committer.files_root,
         staging,

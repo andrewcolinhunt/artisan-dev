@@ -9,11 +9,11 @@ from artisan.orchestration import runner_api
 from artisan.orchestration.runner_api import (
     ApptainerRuntime,
     ContainerLauncherIdentity,
-    CuratorDispatch,
+    CuratorRunner,
     LocalRunner,
+    PipelineDispatch,
     PreparedSIFEnvironment,
     WorkerExecutionContext,
-    execute_admitted_curator,
     execute_inert_call,
     execute_staged_assignment,
     launch_inert_calls,
@@ -30,24 +30,18 @@ def test_worker_entry_points_keep_provider_signatures() -> None:
         "context",
         "working_root",
     ]
-    assert list(signature(execute_admitted_curator).parameters) == [
-        "curator",
-        "software",
-        "dispatch",
-        "working_root",
-    ]
     assert list(signature(load_staged_admission).parameters) == [
         "reference",
         "admission_dir",
         "carriers_root",
     ]
     assert {
-        "CuratorDispatch",
+        "PipelineDispatch",
         "WorkerExecutionContext",
         "execute_staged_assignment",
         "load_staged_admission",
     } <= set(runner_api.__all__)
-    assert CuratorDispatch is not None
+    assert PipelineDispatch is not None
     assert WorkerExecutionContext is not None
     assert "application_modules" in signature(serialize_worker_call).parameters
     assert "control" in signature(execute_inert_call).parameters
@@ -56,12 +50,10 @@ def test_worker_entry_points_keep_provider_signatures() -> None:
     ).parameters.keys()
 
 
-def test_local_provider_supports_both_scientific_and_curator_placement() -> None:
-    for name in ("resolve", "resolve_curator"):
-        assert "application_modules" in signature(getattr(LocalRunner, name)).parameters
-    for name in ("launch", "launch_curator"):
-        parameters = signature(getattr(LocalRunner, name)).parameters
-        assert {"software", "dispatch"} <= parameters.keys()
+def test_local_runner_supports_curators() -> None:
+    assert isinstance(LocalRunner(), CuratorRunner)
+    assert "application_modules" in signature(LocalRunner.resolve).parameters
+    assert {"software", "dispatch"} <= signature(LocalRunner.launch).parameters.keys()
 
 
 def test_sif_provider_contracts_keep_typed_verification_seam() -> None:

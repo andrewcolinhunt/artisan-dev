@@ -199,25 +199,16 @@ def test_invocation_preserves_phases_ordered_equal_content_and_exact_lineage(
     }
 
 
-def test_session_keeps_file_intermediate_without_store_or_recording(
+def test_session_keeps_file_intermediate_without_store(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def forbidden(*args: object, **kwargs: object) -> None:
-        msg = "Invocation accessed durable storage or recording"
+        msg = "Invocation accessed durable storage"
         raise AssertionError(msg)
 
     for name in ("get_artifact", "get_artifacts_by_type"):
         monkeypatch.setattr(ArtifactStore, name, forbidden)
-    monkeypatch.setattr(
-        "artisan.execution.recording.recorder.record_execution_success", forbidden
-    )
-    monkeypatch.setattr(
-        "artisan.execution.recording.recorder.record_execution_failure", forbidden
-    )
-    monkeypatch.setattr(
-        "artisan.execution.context.builder.build_execution_context", forbidden
-    )
     with Executor(working_root=tmp_path / "session") as executor:
         first = executor.invoke_creator_partition(
             _GenerateFile(),

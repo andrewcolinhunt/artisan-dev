@@ -20,7 +20,7 @@ import polars as pl
 import pytest
 from fixtures.csv import make_csv
 from fixtures.retained_execution import NativeSoftware
-from fixtures.retained_pipeline import NativeCuratorSoftware, NativePipelineRunner
+from fixtures.retained_pipeline import NativePipelineRunner
 from fsspec import AbstractFileSystem
 from pydantic import BaseModel, Field
 
@@ -633,12 +633,6 @@ class _DirectNativeSoftware(NativeSoftware):
         return lambda _operation, _path: command_router()
 
 
-class _DirectNativeCuratorSoftware(NativeCuratorSoftware):
-    @property
-    def compatibility(self) -> RuntimeCompatibility:
-        return _application_compatibility(self.application_modules)
-
-
 class _SerialNativePipelineRunner(NativePipelineRunner):
     """Keep the test process's command environment isolated across worker packs."""
 
@@ -654,19 +648,6 @@ class _SerialNativePipelineRunner(NativePipelineRunner):
         software = super().resolve(plan, runner_resources)
         return replace(
             software,
-            software_digest=_native_software_digest(application_modules),
-            application_modules=application_modules,
-        )
-
-    def resolve_curator(
-        self,
-        operation: OperationDefinition,
-        runner_resources: RunnerResources,
-        *,
-        application_modules: tuple[str, ...] = (),
-    ) -> NativeCuratorSoftware:
-        super().resolve_curator(operation, runner_resources)
-        return _DirectNativeCuratorSoftware(
             software_digest=_native_software_digest(application_modules),
             application_modules=application_modules,
         )
