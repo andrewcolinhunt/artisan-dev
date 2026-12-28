@@ -314,10 +314,14 @@ settings preserve evidence; they do not keep processes running after closure.
 
 ### Recovering from crashes
 
-Resume the selected run to recover its previously claimed results. Creating a
-new run does not scan orphan staging and claim arbitrary old output. Recovery
-can finish a result whose acceptance claim was already recorded; it cannot
-turn an unclaimed late result into success after cancellation.
+Resume the selected run to recover previously claimed results and, when this
+process holds the OS writer lock and the interrupted step was not cancelled,
+verify and adopt valid sealed worker results from `staging_root`. If every unit
+settles, `resume()` publishes the step with its recorded failure policy and
+closes strictly queued downstream `pending` steps as `skipped`
+(`skip_reason="controller_interrupted"`). Creating a new run never scans orphan
+staging or claims old output, and a cancelled step or unit never adopts an
+unclaimed late seal.
 
 Inspect the store before applying repair:
 
@@ -330,20 +334,22 @@ Supply `--files-root` for separately configured local external-file storage and
 `--storage-config` for an explicit local `StorageConfig` JSON file
 (`protocol="file"`; non-local protocols and store URIs are rejected). Report
 mode is read-only. Apply mode finishes eligible claimed publications and reports
-unresolved evidence; it does not invent missing claims. On an incompatible
-manifest, `artisan store repair` leaves files unchanged and exits with status 1
-(writing an error message to stderr, or an Artisan JSON error envelope to stdout
-with `--json`); in Python, `repair_store()` raises `IncompatibleStoreError`.
+unresolved evidence; it never chooses a new winner or invents missing claims. On
+an incompatible manifest, `artisan store repair` leaves files unchanged and
+exits with status 1 (writing an error message to stderr, or an Artisan JSON
+error envelope to stdout with `--json`); in Python, `repair_store()` raises
+`IncompatibleStoreError`.
 
 Apply repair before ingesting a raw file again if the previous run stopped while
 registering it. Until then the new run reports `Raw input overlaps an incomplete
 or unknown owner`.
 
-If a run still contains an unfinished `pending`/`running` step without a frozen
-terminal plan, or a terminal step with `cancellation_status=unknown`, verify
-that all local and remote worker processes have exited, run `artisan store
-repair --apply` to commit any already-selected winners, and then explicitly
-abandon or resolve the step before calling `PipelineManager.resume()`:
+If a run still contains an unfinished `pending`/`running` step whose units did
+not all seal, a `running` step without admission, or a terminal step with
+`cancellation_status=unknown`, verify that all local and remote worker processes
+have exited, run `artisan store repair --apply` if any already-selected winners
+need completion, and then explicitly abandon or resolve the step before calling
+`PipelineManager.resume()`:
 
 ```bash
 artisan store abandon-step \
@@ -357,9 +363,17 @@ artisan store abandon-step \
 When Modal dispatch receipts exist for the step, `abandon-step` checks Modal
 before mutating the store and refuses if any remote parent or callback call is
 still active (pass `--skip-remote-check` only when remote inspection is
-unavailable after independently confirming termination). Already-accepted unit
-winners remain committed and are automatically reused from cache when the
-resumed pipeline re-submits the step.
+unavailable after independently confirming termination). For a non-cancelled
+`running` step when this process holds the OS writer lock (without
+`--take-over`), `abandon-step` adopts valid staged seals first, reports any
+damaged or duplicate seals in `refused_seals`, fences only the remaining
+unsettled units, and preserves already-committed winning units and pre-crash
+unit failures. If every unit settles cleanly without abandonment fences (and not
+under whole-step reuse or cancellation), the step publishes with its recorded
+failure policy without setting `abandoned_by_operator` in `StepResult.metadata`,
+while keeping the abandonment audit under `_artisan/diagnostics/abandonment/`.
+Already-accepted unit winners remain committed and are automatically reused from
+cache when the resumed pipeline re-submits the step.
 
 ### A store that another process is writing
 
@@ -383,10 +397,10 @@ it first.
   above.
 - **You cannot reach it,** for example because its host is gone: confirm that the
   controller and the step's workers have stopped and can never continue, then add
-  `--take-over` to `abandon-step`. That command ignores the lock. Never use it for
-  a process that is only paused and may continue. If the old controller continues
-  anyway, the step stays abandoned. Other writes to the store stay refused until
-  the lock is released.
+  `--take-over` to `abandon-step`. That command ignores the lock and skips seal
+  adoption. Never use it for a process that is only paused and may continue. If
+  the old controller continues anyway, the step stays abandoned. Other writes to
+  the store stay refused until the lock is released.
 - **`abandon-step` asks for a repair:** the controller stopped while it was saving
   results, and `--take-over` cannot skip that. Stop the old process first, because
   `repair --apply` is refused while it holds the store. Then run
@@ -395,6 +409,7 @@ it first.
 Several pipelines in one process can use one store, one after another or at the
 same time.
 
-Some shared filesystems reject file locks. Artisan then warns once and continues
-without this protection. Others apply a lock only within one host, which Artisan
-cannot detect. In both cases, make sure yourself that only one process writes.
+Some shared filesystems reject file locks. Artisan then warns once, continues
+without this protection, and skips automatic seal adoption and `pending` step
+auto-close. Others apply a lock only within one host, which Artisan cannot
+detect. In both cases, make sure yourself that only one process writes.

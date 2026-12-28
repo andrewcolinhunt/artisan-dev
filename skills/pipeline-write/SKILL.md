@@ -176,13 +176,21 @@ must not be interpreted as accepted output or safe scratch removal.
 
 ## Resume and verify
 
-Use `create` for a new run, including rerunning a script against existing content.
-Use `resume` with an explicit run ID when appending to a particular run. Resume
-restores verified current results and rejects unresolved historical ownership;
-selected recovery does not invent success or abandon unknown work. Supply a
-matching instance again if the original run used a configured default runner,
-including a configured local runner. Set cache and failure policy for new
-submissions when resuming.
+Use `create` for a new run, including rerunning a script against existing content;
+`create` never adopts orphan staging. Use `resume` with an explicit run ID when
+appending to a particular run. When `recover_staging=True` (the default) and
+this process holds the OS writer lock, `resume` finishes previously claimed
+commits, verifies and adopts valid sealed results for an interrupted
+non-cancelled step, publishes the step if every unit settles, and closes
+strictly queued downstream `pending` steps as `skipped`
+(`skip_reason="controller_interrupted"`). Pass `recover_staging=False` to
+disable recovery and adoption. If any unit lacks a seal or ownership remains
+unresolved, `resume` keeps any adopted seals and raises
+`PersistenceIntegrityError` naming the unsettled units and
+`artisan store abandon-step --confirm-terminated`. Cancelled steps and units
+never adopt unclaimed seals. Supply a matching instance again if the original
+run used a configured default runner, including a configured local runner. Set
+cache and failure policy for new submissions when resuming.
 
 Use one process per store. An open pipeline holds its store until it is closed, so
 use a `with` block or call `finalize()`. A second writing process fails with
