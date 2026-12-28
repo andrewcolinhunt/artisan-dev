@@ -189,6 +189,9 @@ def test_projection_roundtrips_registered_parquet_and_delta(
         "missing-reference-parents",
         "missing-references",
         "wrong-reference-parent-owner",
+        "bad-address-json",
+        "bad-constant-json",
+        "bad-artifact-id",
     ],
 )
 def test_projection_rejects_changed_or_discarded_evidence(change: str) -> None:
@@ -239,9 +242,32 @@ def test_projection_rejects_changed_or_discarded_evidence(change: str) -> None:
         tables["roles"] = tables["roles"].with_columns(
             pl.lit(None, dtype=pl.Int64).alias("position")
         )
+    elif change == "bad-address-json":
+        tables["occurrences"] = tables["occurrences"].with_columns(
+            pl.lit("{broken").alias("occurrence_key")
+        )
+    elif change == "bad-constant-json":
+        bad_row = pl.DataFrame(
+            [
+                {
+                    "delivery_id": delivery.delivery_id,
+                    "kind": "constants",
+                    "position": 0,
+                    "primary_key": "{broken",
+                    "artifact_type": "",
+                    "members": [],
+                }
+            ],
+            schema=tables["context"].schema,
+        )
+        tables["context"] = pl.concat([tables["context"], bad_row])
+    elif change == "bad-artifact-id":
+        tables["occurrences"] = tables["occurrences"].with_columns(
+            pl.lit("not-a-digest").alias("artifact_id")
+        )
     else:
         tables["context"] = tables["context"].with_columns(
             pl.lit(True).alias("trusted")
         )
-    with pytest.raises((ValueError, StoreIntegrityError)):
+    with pytest.raises(StoreIntegrityError):
         decode_projection(tables, delivery=delivery)

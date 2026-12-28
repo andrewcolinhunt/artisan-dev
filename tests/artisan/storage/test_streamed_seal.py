@@ -280,7 +280,7 @@ def _tamper(receipt: SealedDelivery, change: str) -> SealedDelivery:
         ("extra", StoreIntegrityError, "must match retained content"),
         ("repeated", StoreIntegrityError, "repeat a content identity"),
         ("carrier", ArtifactIntegrityError, "failed integrity"),
-        ("occurrence", ValueError, "Duplicate producer occurrence"),
+        ("occurrence", StoreIntegrityError, "Duplicate producer occurrence"),
     ],
 )
 def test_capture_refuses_resealed_content(

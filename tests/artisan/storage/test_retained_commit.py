@@ -647,3 +647,18 @@ def test_producer_verifier_refuses_a_producer_it_was_not_given(
     committer.producer_verifier([producer])(producer, occurrence)
     with pytest.raises(StoreIntegrityError, match="absent or disagrees"):
         committer.producer_verifier([])(producer, occurrence)
+
+
+@pytest.mark.parametrize("payload", [b"{broken", b"{}"])
+def test_read_retained_plan_wraps_malformed_json_as_store_integrity_error(
+    tmp_path: Path, payload: bytes
+) -> None:
+    from fsspec.implementations.local import LocalFileSystem
+
+    assignment_id = "a" * 32
+    plan_path = tmp_path / "_artisan" / "retained-commits" / assignment_id / "plan.json"
+    plan_path.parent.mkdir(parents=True)
+    plan_path.write_bytes(payload)
+
+    with pytest.raises(StoreIntegrityError, match="Retained plan is malformed"):
+        read_retained_plan(str(tmp_path), assignment_id, LocalFileSystem())

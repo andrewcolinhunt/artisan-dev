@@ -1138,3 +1138,18 @@ def test_failed_source_duplicate_identity_across_completed_owners_rejects(
     )
     with pytest.raises(StoreIntegrityError, match="multiple completed source owners"):
         read_execution_source(committer, delivery.delivery_id)
+
+
+@pytest.mark.parametrize("payload", [b"{broken", b"{}"])
+def test_read_step_result_plan_wraps_malformed_json_as_store_integrity_error(
+    tmp_path: Path, payload: bytes
+) -> None:
+    from fsspec.implementations.local import LocalFileSystem
+
+    step_run_id = "a" * 32
+    plan_path = tmp_path / "_artisan" / "step-results" / step_run_id / "plan.json"
+    plan_path.parent.mkdir(parents=True)
+    plan_path.write_bytes(payload)
+
+    with pytest.raises(StoreIntegrityError, match="Step result plan is malformed"):
+        read_step_result_plan(str(tmp_path), step_run_id, LocalFileSystem())

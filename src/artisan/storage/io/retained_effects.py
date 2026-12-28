@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from fsspec import AbstractFileSystem
+from pydantic import ValidationError
 
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.artifact.base import Artifact
@@ -75,7 +77,11 @@ def read_retained_plan(
         return None
     with fs.open(path, "rb", cache_type="none") as stream:
         encoded = stream.read()
-    plan = RetainedCommitPlan.model_validate_json(encoded)
+    try:
+        plan = RetainedCommitPlan.model_validate_json(encoded)
+    except (ValidationError, json.JSONDecodeError) as exc:
+        msg = "Retained plan is malformed"
+        raise StoreIntegrityError(msg) from exc
     owner = plan.receipt.delivery.attempt.assignment
     identity = owner.assignment_id if isinstance(assignment, str) else owner
     if (

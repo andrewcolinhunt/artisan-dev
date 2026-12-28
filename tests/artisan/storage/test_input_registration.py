@@ -621,3 +621,15 @@ def test_cancellation_interrupts_source_capture_between_bounded_reads(
     assert reads == [STREAM_CHUNK_BYTES]
     assert committer._controls().is_empty()
     assert read_input_registration(committer.delta_root, OWNER, committer.fs) is None
+
+
+@pytest.mark.parametrize("payload", [b"{broken", b"{}"])
+def test_read_input_registration_wraps_malformed_json_as_store_integrity_error(
+    tmp_path: Path, payload: bytes
+) -> None:
+    plan_path = tmp_path / "_artisan" / "input-registrations" / OWNER / "plan.json"
+    plan_path.parent.mkdir(parents=True)
+    plan_path.write_bytes(payload)
+
+    with pytest.raises(StoreIntegrityError, match="Registration plan is malformed"):
+        read_input_registration(str(tmp_path), OWNER, LocalFileSystem())
