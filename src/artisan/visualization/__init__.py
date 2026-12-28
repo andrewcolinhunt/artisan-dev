@@ -34,7 +34,7 @@ from artisan.visualization.graph import (
     render_micro_graph,
     render_micro_graph_steps,
 )
-from artisan.visualization.history import read_history
+from artisan.visualization.history import StoreHistories, read_histories, read_history
 from artisan.visualization.inspect import (
     inspect_arrays,
     inspect_commands,
@@ -104,6 +104,7 @@ __all__ = [
     "ResolvedOutcomeSelection",
     "RunComparison",
     "SelectedMetadata",
+    "StoreHistories",
     "assess_outcomes",
     "build_macro_graph",
     "build_micro_graph",
@@ -120,6 +121,7 @@ __all__ = [
     "inspect_step",
     "inspect_worker_log",
     "project_lineage",
+    "read_histories",
     "read_history",
     "read_metric_observations",
     "read_metric_schema",

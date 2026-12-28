@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import shutil
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -45,13 +47,16 @@ from artisan.orchestration import (
 from artisan.orchestration.runners import LocalRunner
 from artisan.schemas.composites.plan import CalledOperationContract, ExecutionRecipe
 from artisan.schemas.enums import GroupByStrategy
+from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage import ArtifactStore
 from artisan.storage.io.retained_store import open_configured_store
 from artisan.visualization import (
     AncestorSpec,
     AnchorSpec,
+    StoreHistories,
     project_lineage,
+    read_histories,
     read_history,
 )
 
@@ -622,3 +627,326 @@ def test_read_history_parquet_opens_do_not_grow_with_runs_times_steps(
     many = opens(read_history) - opens(list_runs)
 
     assert 0 < many <= 3.5 * few, (few, many)
+
+
+@pytest.fixture(scope="module")
+def multi_stores(
+    tmp_path_factory: pytest.TempPathFactory, campaign: dict[str, Any]
+) -> dict[str, str]:
+    """Three distinct stores for multi-store history queries."""
+    root = tmp_path_factory.mktemp("multi_stores")
+
+    gen_env = {
+        name: str(root / "gen_only" / name)
+        for name in ("delta_root", "staging_root", "working_root")
+    }
+    with create_native_pipeline(name="gen_only_run", **gen_env) as pipeline:
+        gen = pipeline.run(DataGenerator, params={"count": 2, "seed": 1}, name="gen")
+        assert gen.status == StepStatus.SUCCEEDED, gen.error
+
+    scaled_root = root / "scaled"
+    scaled_env = {
+        "delta_root": str(scaled_root / "delta"),
+        "staging_root": str(scaled_root / "staging"),
+        "files_root": str(scaled_root / "files"),
+        "working_root": str(scaled_root / "work"),
+    }
+    with create_native_pipeline(name="scaled_run", **scaled_env) as pipeline:
+        gen = pipeline.run(DataGenerator, params={"count": 1, "seed": 10}, name="gen")
+        transformed = pipeline.run(
+            DataTransformer,
+            inputs={"dataset": gen.output("datasets")},
+            params={"scale_factor": 3.5, "seed": 11},
+            name="scale",
+        )
+        scored = pipeline.run(
+            MetricCalculator,
+            inputs={"dataset": transformed.output("dataset")},
+            name="score",
+        )
+        assert all(step.status == StepStatus.SUCCEEDED for step in pipeline), [
+            (step.step_name, step.error) for step in pipeline if step.error
+        ]
+        assert scored.status == StepStatus.SUCCEEDED
+
+    return {
+        "full": campaign["root"],
+        "gen_only": gen_env["delta_root"],
+        "scaled": scaled_env["delta_root"],
+        "scaled_files": scaled_env["files_root"],
+    }
+
+
+def test_read_histories_matches_three_separate_read_history_calls(
+    multi_stores: dict[str, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    ordered = [multi_stores["full"], multi_stores["gen_only"], multi_stores["scaled"]]
+    singles = {store: read_history(store) for store in ordered}
+
+    with caplog.at_level(logging.WARNING, logger="artisan.visualization.history"):
+        combined = read_histories(ordered)
+
+    assert isinstance(combined, StoreHistories)
+    assert combined.unreadable.is_empty()
+    assert combined.unreadable.schema == {
+        "store": pl.String,
+        "error_type": pl.String,
+        "message": pl.String,
+    }
+    assert combined.rows.schema == {
+        "store": pl.String,
+        **singles[ordered[0]].schema,
+    }
+    assert combined.rows["store"].unique(maintain_order=True).to_list() == ordered
+    for store, single in singles.items():
+        subset = combined.rows.filter(pl.col("store") == store).drop("store")
+        assert subset.equals(single)
+
+    # Reversing input store order reverses store order in rows.
+    reversed_order = list(reversed(ordered))
+    reversed_result = read_histories(reversed_order)
+    assert (
+        reversed_result.rows["store"].unique(maintain_order=True).to_list()
+        == reversed_order
+    )
+
+    # Equal content in two stores produces rows in both stores.
+    shared_ids = set(singles[multi_stores["gen_only"]]["artifact_id"])
+    shared_rows = combined.rows.filter(
+        pl.col("artifact_id").is_in(list(shared_ids)) & (pl.col("role") == "datasets")
+    )
+    assert set(shared_rows["store"]) == {
+        multi_stores["full"],
+        multi_stores["gen_only"],
+    }
+
+    # Filters combine identically to single-store calls, including generator artifact_ids.
+    target_id = singles[multi_stores["scaled"]]["artifact_id"][0]
+    filtered = read_histories(ordered, artifact_ids=(aid for aid in [target_id]))
+    assert filtered.rows["store"].to_list() == [multi_stores["scaled"]]
+    assert filtered.rows["artifact_id"].to_list() == [target_id]
+    assert not caplog.records
+
+
+def test_read_histories_deduplicates_stores_and_preserves_empty_schemas(
+    multi_stores: dict[str, str], tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    full = multi_stores["full"]
+    gen_only = multi_stores["gen_only"]
+    deduped = read_histories([Path(full), full, gen_only, Path(full)])
+    baseline = read_histories([full, gen_only])
+    assert deduped.rows.equals(baseline.rows)
+    assert deduped.unreadable.equals(baseline.unreadable)
+
+    empty = read_histories([])
+    assert empty.rows.is_empty()
+    assert empty.rows.schema == baseline.rows.schema
+    assert len(empty.rows.columns) == 16
+    assert empty.unreadable.is_empty()
+    assert empty.unreadable.schema == {
+        "store": pl.String,
+        "error_type": pl.String,
+        "message": pl.String,
+    }
+
+    missing_a = str(tmp_path / "missing_a")
+    missing_b = str(tmp_path / "missing_b")
+    with caplog.at_level(logging.WARNING, logger="artisan.visualization.history"):
+        all_bad = read_histories([missing_a, missing_b, Path(missing_a)])
+
+    assert all_bad.rows.is_empty()
+    assert all_bad.rows.schema == baseline.rows.schema
+    assert all_bad.unreadable["store"].to_list() == [missing_a, missing_b]
+    assert all_bad.unreadable["error_type"].to_list() == [
+        "IncompatibleStoreError",
+        "IncompatibleStoreError",
+    ]
+    assert len(caplog.records) == 1
+
+
+def test_read_histories_reports_all_damage_modes_alongside_healthy_stores(
+    multi_stores: dict[str, str], tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    source_delta = Path(multi_stores["scaled"])
+
+    def make_damaged(name: str, mutate: Callable[[Path], None]) -> str:
+        copy = tmp_path / name / "delta"
+        shutil.copytree(source_delta, copy)
+        mutate(copy)
+        return str(copy)
+
+    def first_match(root: Path, pattern: str) -> Path:
+        matches = sorted(root.glob(pattern))
+        assert matches, f"No files matched {pattern} under {root}"
+        return matches[0]
+
+    steps_logs = sorted(
+        (source_delta / "orchestration/steps/_delta_log").glob("*.json")
+    )
+    assert len(steps_logs) >= 3, "Need at least 3 commits to test a middle log file"
+
+    damaged: list[tuple[str, str]] = [
+        (
+            make_damaged(
+                "wrong_version",
+                lambda d: (d / "_artisan/store.json").write_text(
+                    '{"format":"artisan.store","version":2}', encoding="utf-8"
+                ),
+            ),
+            "IncompatibleStoreError",
+        ),
+        (str(tmp_path / "nonexistent/delta"), "IncompatibleStoreError"),
+        (
+            make_damaged(
+                "missing_first_log",
+                lambda d: (
+                    d / "orchestration/steps/_delta_log/00000000000000000000.json"
+                ).unlink(),
+            ),
+            "StoreIntegrityError",
+        ),
+        (
+            make_damaged(
+                "missing_middle_log",
+                lambda d: (
+                    d / "orchestration/steps/_delta_log/00000000000000000001.json"
+                ).unlink(),
+            ),
+            "DeltaError",
+        ),
+        (
+            make_damaged(
+                "corrupt_log",
+                lambda d: (
+                    d / "orchestration/steps/_delta_log/00000000000000000001.json"
+                ).write_text("{not valid json", encoding="utf-8"),
+            ),
+            "DeltaError",
+        ),
+        (
+            make_damaged(
+                "missing_steps_parquet",
+                lambda d: first_match(d, "orchestration/steps/**/*.parquet").unlink(),
+            ),
+            "StoreIntegrityError",
+        ),
+        (
+            make_damaged(
+                "missing_memberships_parquet",
+                lambda d: first_match(
+                    d, "provenance/retained_memberships/**/*.parquet"
+                ).unlink(),
+            ),
+            "StoreIntegrityError",
+        ),
+        (
+            make_damaged(
+                "corrupt_step_plan",
+                lambda d: first_match(
+                    d, "_artisan/step-results/*/plan.json"
+                ).write_bytes(b"{corrupt"),
+            ),
+            "StoreIntegrityError",
+        ),
+        (
+            make_damaged(
+                "corrupt_retained_plan",
+                lambda d: first_match(
+                    d, "_artisan/retained-commits/*/plan.json"
+                ).write_bytes(b"{corrupt"),
+            ),
+            "StoreIntegrityError",
+        ),
+    ]
+
+    healthy_a = multi_stores["gen_only"]
+    healthy_b = multi_stores["scaled"]
+    query_stores = [healthy_a, *(path for path, _ in damaged), healthy_b]
+
+    with caplog.at_level(logging.WARNING, logger="artisan.visualization.history"):
+        result = read_histories(query_stores)
+
+    assert result.rows["store"].unique(maintain_order=True).to_list() == [
+        healthy_a,
+        healthy_b,
+    ]
+    assert (
+        result.rows.filter(pl.col("store") == healthy_a)
+        .drop("store")
+        .equals(read_history(healthy_a))
+    )
+    assert (
+        result.rows.filter(pl.col("store") == healthy_b)
+        .drop("store")
+        .equals(read_history(healthy_b))
+    )
+    assert result.unreadable["store"].to_list() == [path for path, _ in damaged]
+    assert result.unreadable["error_type"].to_list() == [
+        err_type for _, err_type in damaged
+    ]
+    assert all(result.unreadable["message"].to_list())
+    assert len(caplog.records) == 1
+    assert f"{len(damaged)} of {len(query_stores)}" in caplog.records[0].getMessage()
+
+
+def test_read_histories_handles_params_across_stores(
+    multi_stores: dict[str, str], tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    gen_only = multi_stores["gen_only"]
+    scaled = multi_stores["scaled"]
+    missing = str(tmp_path / "missing_store")
+
+    # Parameter recorded by only some stores returns rows from those stores.
+    with caplog.at_level(logging.WARNING, logger="artisan.visualization.history"):
+        partial = read_histories([gen_only, scaled], params={"scale_factor": 3.5})
+    assert partial.unreadable.is_empty()
+    assert partial.rows["store"].unique().to_list() == [scaled]
+    assert partial.rows.drop("store").equals(
+        read_history(scaled, params={"scale_factor": 3.5})
+    )
+    assert not caplog.records
+
+    # Misspelled parameter raises ArtisanError when readable stores exist, with no warning.
+    with (
+        caplog.at_level(logging.WARNING, logger="artisan.visualization.history"),
+        pytest.raises(ArtisanError, match="'scale_facter'") as caught,
+    ):
+        read_histories([missing, gen_only, scaled], params={"scale_facter": 3.5})
+    assert "scale_factor" in caught.value.envelope.suggestions
+    assert not caplog.records
+
+    # With 0 readable stores, unknown params do not raise.
+    empty_res = read_histories([], params={"scale_facter": 3.5})
+    assert empty_res.rows.is_empty()
+    assert empty_res.unreadable.is_empty()
+
+    with caplog.at_level(logging.WARNING, logger="artisan.visualization.history"):
+        bad_res = read_histories([missing], params={"scale_facter": 3.5})
+    assert bad_res.rows.is_empty()
+    assert bad_res.unreadable["store"].to_list() == [missing]
+    assert len(caplog.records) == 1
+
+
+def test_read_histories_rejects_query_errors_and_applies_files_root(
+    multi_stores: dict[str, str], tmp_path: Path
+) -> None:
+    scaled = multi_stores["scaled"]
+    with pytest.raises(TypeError):
+        read_histories(scaled)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        read_history(scaled, artifact_ids="a" * 32)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        read_histories([scaled], artifact_ids="a" * 32)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Remote"):
+        read_histories([], storage=StorageConfig(protocol="s3"))
+    with pytest.raises(ValueError, match="Remote"):
+        read_histories([scaled, "s3://bucket/delta"])
+    with pytest.raises(ValueError, match="nonempty"):
+        read_histories([scaled], files_root="")
+
+    # Explicit files_root applies to every store; omitting it uses each store's sibling files.
+    default_files = read_histories([scaled])
+    explicit_files = read_histories([scaled], files_root=multi_stores["scaled_files"])
+    other_files = read_histories([scaled], files_root=str(tmp_path / "alt_files"))
+    assert default_files.rows.equals(explicit_files.rows)
+    assert default_files.rows.equals(other_files.rows)
