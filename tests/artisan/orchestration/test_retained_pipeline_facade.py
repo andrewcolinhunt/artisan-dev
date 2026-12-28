@@ -13,7 +13,7 @@ from uuid import uuid4
 import polars as pl
 import pytest
 from fixtures.composition_operations import Transform, coordinate, structure
-from fixtures.curator_cache import DynamicCurator
+from fixtures.curator_steps import DynamicCurator
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker, recorded_step
 from fixtures.retained_pipeline import NativePipelineRunner
 

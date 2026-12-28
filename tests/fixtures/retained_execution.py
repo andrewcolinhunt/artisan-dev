@@ -19,6 +19,7 @@ from artisan.execution.assignment_transport import (
 from artisan.execution.composition import PlanExecution, execute_compiled_plan
 from artisan.execution.compute.local import LocalExecuteRouter
 from artisan.execution.curator_unit import execute_curator_unit
+from artisan.execution.exceptions import AssignmentExecutionError
 from artisan.execution.executor import Executor
 from artisan.execution.scientific_failure import assignment_science
 from artisan.execution.worker_reply import capture_delivery_diagnostics_slot
@@ -151,6 +152,23 @@ class NativeRunner:
         self, assignment: AdmittedAssignment, dispatch: AssignmentDispatch
     ) -> SealedDelivery:
         delivery = DeliveryIdentity.new(assignment.admission.attempt)
+        try:
+            return self._deliver(assignment, dispatch, delivery)
+        except AssignmentExecutionError as error:
+            raise AssignmentExecutionError(
+                str(error),
+                phase=error.phase,
+                call_path=error.call_path,
+                delivery=delivery,
+                error_envelope=error.error_envelope,
+            ) from None
+
+    def _deliver(
+        self,
+        assignment: AdmittedAssignment,
+        dispatch: AssignmentDispatch,
+        delivery: DeliveryIdentity,
+    ) -> SealedDelivery:
         context = WorkerExecutionContext.from_dispatch(assignment, dispatch)
         fs = LocalFileSystem()
         with (

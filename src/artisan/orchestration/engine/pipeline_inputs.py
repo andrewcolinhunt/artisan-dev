@@ -225,31 +225,6 @@ def resolve_creator_inputs(
     return result
 
 
-def resolve_curator_inputs(
-    inputs: FrozenPipelineInputs,
-    *,
-    record: StepStartRecord,
-    committer: RetainedCommitter,
-    storage: StorageConfig,
-    check_cancelled: Callable[[], None],
-    input_specs: Mapping[str, InputSpec] | None = None,
-) -> dict[str, tuple[AcceptedArtifact | str, ...]]:
-    """Require existing registration for bare artifacts without reading carriers."""
-    roles = _resolve(inputs, record, committer, storage, check_cancelled, input_specs)
-    ids = {_artifact_id(value) for values in roles.values() for value in values}
-    if ids:
-        with committer._read_snapshot() as read:
-            content = _registered(committer, ids, _read=read)
-        result = {
-            role: tuple(_curator_member(value, content) for value in values)
-            for role, values in roles.items()
-        }
-    else:
-        result = dict.fromkeys(roles, ())
-    check_cancelled()
-    return result
-
-
 def resolve_stored_inputs(
     inputs: FrozenPipelineInputs,
     *,
@@ -285,7 +260,7 @@ def resolve_stored_inputs(
             ids = {_artifact_id(value) for value in supplied}
             content = _registered(committer, ids, _read=read)
             for value in supplied:
-                _curator_member(value, content)
+                _require_registered(value, content)
     check_cancelled()
     return {
         role: tuple(_stored_input(value, types) for value in values)
@@ -509,18 +484,14 @@ def _artifact_id(value: ResolvedMember) -> str:
     return artifact.artifact_id
 
 
-def _curator_member(
-    value: ResolvedMember, content: RegisteredContent
-) -> AcceptedArtifact | str:
+def _require_registered(
+    value: Artifact | AcceptedArtifact, content: RegisteredContent
+) -> None:
     artifact_id = _artifact_id(value)
     artifact = value.artifact if isinstance(value, AcceptedArtifact) else value
-    if (
-        isinstance(artifact, Artifact)
-        and artifact.to_row() != content.artifacts[artifact_id].to_row()
-    ):
-        msg = "Curator artifact input differs from its registered content"
+    if artifact.to_row() != content.artifacts[artifact_id].to_row():
+        msg = "Input artifact differs from its registered content"
         raise StoreIntegrityError(msg)
-    return value if isinstance(value, AcceptedArtifact) else artifact_id
 
 
 def _hydrate_external(content: RegisteredContent, ids: set[str]) -> None:

@@ -428,17 +428,20 @@ class PublicationExport:
                     raise StoreIntegrityError(msg)
             for source in manifest.sources:
                 boundary = source.projection.boundary_addresses()
-                inputs = {
-                    item.address: content[item.artifact_id]
-                    for item in source.projection.occurrences
-                    if item.address in boundary
+                inputs = None
+                if source.recipe.definition.kind != "curator":
+                    inputs = {
+                        item.address: content[item.artifact_id]
+                        for item in source.projection.occurrences
+                        if item.address in boundary
+                    }
+                supplied = {
+                    artifact.artifact_id for artifact in (inputs or {}).values()
                 }
                 staged = {
                     item.artifact_id: content[item.artifact_id]
                     for item in source.projection.occurrences
-                    if item.address not in boundary
-                    and item.artifact_id
-                    not in {artifact.artifact_id for artifact in inputs.values()}
+                    if item.address not in boundary and item.artifact_id not in supplied
                 }
                 validate_retained_membership(
                     source.projection, staged, inputs, artifact_fs=fs

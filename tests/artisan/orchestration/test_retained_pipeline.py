@@ -20,7 +20,7 @@ from fixtures.composition_operations import (
     coordinate,
     structure,
 )
-from fixtures.curator_cache import DynamicCurator, MeasureCSV
+from fixtures.curator_steps import DynamicCurator, MeasureCSV
 from fixtures.output_references import reused_by
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker, recorded_step
 from fixtures.retained_pipeline import NativePipelineRunner

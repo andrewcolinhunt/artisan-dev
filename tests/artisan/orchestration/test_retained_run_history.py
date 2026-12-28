@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import shutil
 from collections import Counter
 from pathlib import Path
@@ -10,17 +9,13 @@ from typing import Any
 
 import polars as pl
 import pytest
-from deltalake import DeltaTable
 from fixtures.candidate_outputs import external_case, prepare_scientific
-from fixtures.curator_cache import STAMPS, DynamicCurator, stage_observed
-from fixtures.retained_acceptance import admit_case
-from fixtures.retained_curators import admit_curator, stage_curator
+from fixtures.curator_steps import DynamicCurator, run_curator
 from fixtures.retained_inspection import commit_inspection_attempt
 from fixtures.retained_results import retained_case
 
 from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
 from artisan.inspection import inspect_evidence
-from artisan.operations.curator.merge import Merge
 from artisan.orchestration import list_runs
 from artisan.orchestration.engine.retained_run_status import (
     list_retained_runs,
@@ -37,11 +32,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
     StepStatus,
 )
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
-from artisan.storage.cache.curator_lookup import CuratorCacheHit, lookup_curator
 from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_PATH
-from artisan.storage.core.curator_reader import CuratorReader
-from artisan.storage.core.projection_schemas import PROJECTION_TABLES
-from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.delta_files import DeltaSnapshot, append_table_files
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_read import RetainedControlProof, RetainedReadSnapshot
@@ -191,72 +182,6 @@ def test_run_history_rejects_missing_active_control_file(
         inspect_evidence("list_runs", {}, delta_root=root)
 
 
-@pytest.mark.parametrize(
-    "required",
-    [TablePath.CACHE_REUSE, TablePath.ARTIFACT_INDEX, TablePath.EXECUTION_EDGES],
-)
-def test_dynamic_history_requires_only_its_summary_tables(
-    committer: RetainedCommitter, required: TablePath
-) -> None:
-    operation = DynamicCurator(params=DynamicCurator.Params(empty=True))
-    curator, admission, reference = admit_curator(
-        committer, operation, {}, step_run_id="a" * 32, **STAMPS
-    )
-    staged, terminal, _ = stage_observed(curator, admission, operation)
-    curator.finish(reference, staged.execution_run_id, terminal)
-    root = Path(committer.delta_root)
-    unrelated = root / "artifacts/metrics"
-    shutil.rmtree(unrelated)
-    pl.DataFrame(schema={"wrong": pl.String}).write_delta(unrelated)
-
-    assert list_runs(str(root))["last_status"].to_list() == ["succeeded"]
-    assert (
-        run_status(str(root), "synthetic-pipeline").last_status == StepStatus.SUCCEEDED
-    )
-
-    shutil.rmtree(root / required.value)
-    with pytest.raises(StoreIntegrityError, match="required Delta table"):
-        list_runs(str(root))
-    with pytest.raises(StoreIntegrityError, match="required Delta table"):
-        run_status(str(root), "synthetic-pipeline")
-
-
-def test_history_validates_curator_projection_at_its_admitted_version(
-    committer: RetainedCommitter, tmp_path: Path
-) -> None:
-    _, receipt = admit_case(committer, tmp_path, kind="alias")
-    committer.accept(receipt)
-    source = RetainedReader(committer).read(receipt).output("data")[0]
-    operation = Merge()
-    curator, admission, reference = admit_curator(
-        committer, operation, {"first": (source,)}, step_run_id="b" * 32
-    )
-    staged, terminal = stage_curator(curator, admission, operation)
-    curator.finish(reference, staged.execution_run_id, terminal)
-    path = PROJECTION_TABLES[0].table_path
-    admitted = admission.view.table(path)
-    assert admitted is not None
-    table = DeltaTable(str(Path(committer.delta_root, path)))
-    assert table.version() == admitted.version
-    table.alter.set_table_properties(
-        {"delta.deletedFileRetentionDuration": "interval 1 week"}
-    )
-    assert table.version() > admitted.version
-    assert list_runs(committer.delta_root)["last_status"].to_list() == ["succeeded"]
-
-    log = Path(committer.delta_root, path, "_delta_log")
-    new_actions = (log / f"{table.version():020d}.json").read_text().splitlines()
-    metadata = next(line for line in new_actions if "metaData" in json.loads(line))
-    admitted_log = log / f"{admitted.version:020d}.json"
-    admitted_log.write_text(
-        "\n".join([*admitted_log.read_text().splitlines(), metadata, ""])
-    )
-    with pytest.raises(StoreIntegrityError, match="Unsupported Delta protocol"):
-        list_runs(committer.delta_root)
-    with pytest.raises(StoreIntegrityError, match="Unsupported Delta protocol"):
-        run_status(committer.delta_root, "synthetic-pipeline")
-
-
 def test_history_keeps_latest_positions_start_times_and_unknown_ownership(
     committer: RetainedCommitter,
 ) -> None:
@@ -316,18 +241,8 @@ def test_completed_history_reads_each_active_steps_file_once(
     )
     plan = committer.accept(receipts[0])
     scientific.publish_step_result(admitted.step_run_id)
-    operation = DynamicCurator()
-    curator, admission, reference = admit_curator(
-        committer, operation, {}, step_run_id="b" * 32, **STAMPS
-    )
-    staged, terminal, _ = stage_observed(curator, admission, operation)
-    curator.finish(reference, staged.execution_run_id, terminal)
-    reused, _, reference = admit_curator(
-        committer, operation, {}, step_run_id="c" * 32, step_number=9, **STAMPS
-    )
-    hit = lookup_curator(reference, reader=CuratorReader(committer))
-    assert isinstance(hit, CuratorCacheHit)
-    reused.reuse(hit)
+    run_curator(committer, DynamicCurator)
+    run_curator(committer, DynamicCurator, step_number=9, skip_cache=False)
 
     fs = committer.fs
     active = {
@@ -399,48 +314,13 @@ def test_history_checks_terminal_membership_across_all_physical_rows(
         RetainedStepTracker(committer, "source-run").current_state(owner)
 
 
-@pytest.mark.parametrize(
-    "acknowledgement", [None, CancellationStatus.CONFIRMED, CancellationStatus.UNKNOWN]
-)
-def test_curator_without_execution_preserves_verified_terminal_history(
-    committer: RetainedCommitter, acknowledgement: CancellationStatus | None
-) -> None:
-    curator, _, reference = admit_curator(committer, Merge(), {}, step_run_id="a" * 32)
-    if acknowledgement is not None:
-        for status in (CancellationStatus.REQUESTED, acknowledgement):
-            curator.record_cancellation(
-                reference.step_run_id, CancellationAcknowledgement(status)
-            )
-    terminal = curator.finish_without_execution(
-        reference, error="worker ended before producing a result"
-    )
-    assert list_retained_runs(committer)["last_status"].to_list() == [
-        terminal.status.value
-    ]
-    status = retained_run_status(committer, "synthetic-pipeline")
-    assert status.steps[0].status == terminal.status
-    assert resolve_retained_step_number(committer, "synthetic-pipeline", "merge") == 8
-
-    path = uri_join(committer.delta_root, TablePath.STEPS.value)
-    pl.read_delta(path).filter(pl.col("status") != terminal.status.value).write_delta(
-        path, mode="overwrite"
-    )
-    with pytest.raises(StoreIntegrityError):
-        list_retained_runs(committer)
-
-
 @pytest.mark.parametrize("query", ["history", "status", "name"])
 def test_each_query_uses_one_global_proof_and_next_call_is_fresh(
     committer: RetainedCommitter,
     monkeypatch: pytest.MonkeyPatch,
     query: str,
 ) -> None:
-    operation = DynamicCurator()
-    curator, admission, reference = admit_curator(
-        committer, operation, {}, step_run_id="a" * 32, **STAMPS
-    )
-    staged, terminal, _ = stage_observed(curator, admission, operation)
-    curator.finish(reference, staged.execution_run_id, terminal)
+    run_curator(committer, DynamicCurator)
     calls = 0
     prove = committer._control_proof
 
@@ -455,7 +335,7 @@ def test_each_query_uses_one_global_proof_and_next_call_is_fresh(
         if query == "status":
             return retained_run_status(committer, "synthetic-pipeline")
         return resolve_retained_step_number(
-            committer, "synthetic-pipeline", operation.name
+            committer, "synthetic-pipeline", DynamicCurator.name
         )
 
     monkeypatch.setattr(committer, "_control_proof", counted)
@@ -548,24 +428,15 @@ def test_completed_history_verifies_the_captured_steps_version(
         list_runs(root)
 
 
-@pytest.mark.parametrize("kind", ["scientific", "curator"])
 @pytest.mark.parametrize("changed", ["timestamp", "counts", "removed"])
 def test_completed_terminal_requires_exact_effect_before_history_or_names(
-    committer: RetainedCommitter, tmp_path: Path, kind: str, changed: str
+    committer: RetainedCommitter, tmp_path: Path, changed: str
 ) -> None:
-    if kind == "scientific":
-        results, admitted, receipts = prepare_scientific(
-            committer, retained_case(tmp_path, kind="alias")
-        )
-        committer.accept(receipts[0])
-        results.publish_step_result(admitted.step_run_id)
-    else:
-        operation = DynamicCurator()
-        curator, admission, reference = admit_curator(
-            committer, operation, {}, step_run_id="a" * 32, **STAMPS
-        )
-        staged, terminal, _ = stage_observed(curator, admission, operation)
-        curator.finish(reference, staged.execution_run_id, terminal)
+    results, admitted, receipts = prepare_scientific(
+        committer, retained_case(tmp_path, kind="alias")
+    )
+    committer.accept(receipts[0])
+    results.publish_step_result(admitted.step_run_id)
     assert list_retained_runs(committer)["last_status"].to_list() == ["succeeded"]
     path = uri_join(committer.delta_root, TablePath.STEPS.value)
     rows = pl.read_delta(path)

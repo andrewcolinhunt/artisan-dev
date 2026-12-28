@@ -11,7 +11,7 @@ from uuid import uuid4
 import polars as pl
 import pytest
 from fixtures.composition_operations import PredictMeasure, Transform, structure
-from fixtures.curator_cache import MeasureCSV
+from fixtures.curator_steps import MeasureCSV
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker, recorded_step
 from fixtures.retained_pipeline import NativePipelineRunner
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
@@ -11,8 +10,8 @@ from typing import Any
 
 import polars as pl
 import pytest
+from fixtures.curator_steps import run_curator
 from fixtures.retained_acceptance import open_committer
-from fixtures.retained_curators import stage_curator
 from fixtures.retained_readers import Backend, admit_read_case
 from fixtures.retained_results import RetainedCase
 from fsspec.implementations.local import LocalFileSystem
@@ -22,15 +21,10 @@ from artisan.errors import ArtifactIntegrityError, StoreIntegrityError
 from artisan.execution.lineage.graph import OccurrenceGraph
 from artisan.operations.curator.ingest_csv import IngestCSV
 from artisan.operations.curator.merge import Merge
-from artisan.orchestration.engine.curator_inputs import prepare_curator_inputs
-from artisan.orchestration.engine.retained_curator import CuratorResults
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.artifact.file_ref import FileRefArtifact
 from artisan.schemas.enums import TablePath
-from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.curator_reader import CuratorReader
 from artisan.storage.core.curator_view import CuratorView, capture_curator_view
 from artisan.storage.core.table_schemas import get_physical_schema_for_path
 from artisan.storage.io.curator_external_reads import capture_curator_file
@@ -47,6 +41,7 @@ from artisan.storage.io.input_registration_plan import (
     registration_directory,
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_store import initialize_framework_tables
 from artisan.utils.hashing import STREAM_CHUNK_BYTES, compute_content_digest
 from artisan.utils.path import uri_join
 
@@ -461,64 +456,25 @@ def test_registration_plan_rejects_missing_exact_membership(
 
 
 @pytest.mark.parametrize("ingest", [True, False])
-def test_registered_inputs_support_curator_admission_execution_and_reading(
+def test_registered_inputs_are_read_by_a_curator(
     backend_fs: Backend, tmp_path: Path, ingest: bool
 ) -> None:
     committer = _open(backend_fs)
     source = _source(tmp_path)
     registered = _register(committer, backend_fs, [str(source)] * 2)
     source.unlink()
-    operation = IngestCSV() if ingest else Merge()
-    record = StepStartRecord(
-        step_run_id="b" * 32,
-        step_number=4,
-        step_name=operation.name,
-        operation_class=f"{type(operation).__module__}.{type(operation).__qualname__}",
-        params_json="{}",
-        input_refs_json="{}",
-        compute_backend="local",
-        compute_options_json=json.dumps(
-            {"dynamic_output_roles": not operation.outputs}
-        ),
-        output_roles_json=json.dumps(list(operation.outputs)),
-        output_types_json=json.dumps(
-            {role: spec.artifact_type for role, spec in operation.outputs.items()}
-        ),
-    )
-    coordinator = CuratorResults(
-        RetainedStepTracker(committer, "raw-input-test"),
-        f"{committer.delta_root}/curator-staging",
-    )
-    coordinator.initialize()
-    admission = prepare_curator_inputs(
-        operation,
-        record,
+    step = run_curator(
+        committer,
+        IngestCSV if ingest else Merge,
         {"file": [item.artifact_id for item in registered.inputs]},
-        software_digest="c" * 64,
-        software_cacheable=False,
-        committer=committer,
     )
-    assert len(admission.inputs[0].members) == 2
-    assert all(not member.producers for member in admission.inputs[0].members)
-    assert registered.logical_commit_id in {
-        control.logical_commit_id for control in admission.view.controls
-    }
-    reference = coordinator.admit(admission)
-    staged, terminal = stage_curator(coordinator, admission, operation)
-    assert staged.success, staged.error
-    assert staged.execution_run_id is not None
-    coordinator.finish(reference, staged.execution_run_id, terminal)
-    plan = coordinator._plan(record.step_run_id)
-    assert plan is not None
-    result = CuratorReader(committer).read_result(record.step_run_id, plan.plan_digest)
-    outputs = result.output("csv" if ingest else "merged")
-    assert len(outputs) == 1
+    outputs = step.outputs["csv" if ingest else "merged"]
     assert [
         item.artifact.read_content(fs=committer.fs)
         if isinstance(item.artifact, FileRefArtifact)
         else item.artifact.content
         for item in outputs
-    ] == [b"x\n1\n"]
+    ] == [b"x\n1\n"] * 2
 
 
 def test_registration_preserves_preexisting_standalone_origin(
@@ -603,9 +559,7 @@ def test_registration_cannot_own_scientific_edges_in_current_or_frozen_views(
 ) -> None:
     committer = _open(backend_fs)
     plan = _register(committer, backend_fs, [str(_source(tmp_path))])
-    CuratorResults(
-        RetainedStepTracker(committer, "raw-test"), f"{committer.delta_root}/staging"
-    ).initialize()
+    initialize_framework_tables(committer)
     path = uri_join(committer.delta_root, TablePath.ARTIFACT_EDGES.value)
     schema = get_physical_schema_for_path(TablePath.ARTIFACT_EDGES)
     row = {

@@ -21,7 +21,7 @@ from artisan.storage.core.curator_staging import read_staged_curator_result
 from artisan.storage.core.curator_view import capture_curator_view
 from artisan.storage.core.table_schemas import EXECUTION_EDGES_SCHEMA
 from artisan.utils.path import shard_uri
-from fixtures.curator_cache import DynamicCurator
+from fixtures.curator_steps import DynamicCurator
 from fixtures.retained_inspection import inspection_store
 
 

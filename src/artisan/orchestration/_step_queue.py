@@ -10,7 +10,6 @@ from contextlib import suppress
 from functools import partial
 
 from artisan.orchestration._creator_step import CreatorStep
-from artisan.orchestration._curator_step import CuratorStep
 from artisan.orchestration.engine.pipeline_inputs import FrozenPipelineInputs
 from artisan.orchestration.engine.pipeline_submission import CapturedStepRequest
 from artisan.orchestration.step_future import StepFuture
@@ -25,12 +24,12 @@ class RunSteps:
 
     def __init__(self) -> None:
         self.lock = threading.RLock()
-        self.attempts: dict[str, CreatorStep | CuratorStep] = {}
+        self.attempts: dict[str, CreatorStep] = {}
         self.futures: dict[str, StepFuture] = {}
         self.cancelled = threading.Event()
 
-    def submit(self, step: CreatorStep | CuratorStep, pool: Executor) -> StepFuture:
-        """Record pending, capture ordinary creator plans, and queue one attempt."""
+    def submit(self, step: CreatorStep, pool: Executor) -> StepFuture:
+        """Record pending, capture ordinary plans, and queue one attempt."""
         identity = step.record.step_run_id
         with self.lock, step.lock:
             if step.future is not None:
@@ -38,27 +37,18 @@ class RunSteps:
                 raise RuntimeError(msg)
             pending = step.tracker.create_attempt(step.record)
             try:
-                if isinstance(step, CreatorStep):
-                    source = step.source
-                    if isinstance(source, CapturedStepRequest):
-                        plan = (
-                            None if source.inputs.raw_paths == () else source.compile()
-                        )
-                    else:
-                        plan = source.plan
-                    execute = partial(step.execute, self, plan=plan)
+                source = step.source
+                if isinstance(source, CapturedStepRequest):
+                    plan = None if source.inputs.raw_paths == () else source.compile()
                 else:
-                    execute = partial(step.execute, self)
+                    plan = source.plan
+                execute = partial(step.execute, self, plan=plan)
                 step.future = pool.submit(
                     contextvars.copy_context().run, self._execute, step, execute
                 )
             except Exception as error:
                 step.future = Future()
-                failure = (
-                    step.fail_before_admission(error)
-                    if isinstance(step, CreatorStep)
-                    else step.finish_failure(error)
-                )
+                failure = step.fail_before_admission(error)
                 self._settled(step, failure)
                 step.future.set_result(failure)
             future = StepFuture(
@@ -71,18 +61,14 @@ class RunSteps:
                 source=StepSource(
                     store=step.tracker.committer.store_identity, step_run_id=identity
                 ),
-                attempts_reader=step.dispatched_attempts
-                if isinstance(step, CreatorStep)
-                else tuple,
+                attempts_reader=step.dispatched_attempts,
             )
             self.attempts[identity] = step
             self.futures[identity] = future
             return future
 
     @staticmethod
-    def _execute(
-        step: CreatorStep | CuratorStep, execute: Callable[[], StepResult]
-    ) -> StepResult:
+    def _execute(step: CreatorStep, execute: Callable[[], StepResult]) -> StepResult:
         if step.progress:
             step.progress.start()
         try:
@@ -95,20 +81,16 @@ class RunSteps:
         return result
 
     @staticmethod
-    def _settled(step: CreatorStep | CuratorStep, result: StepResult) -> None:
+    def _settled(step: CreatorStep, result: StepResult) -> None:
         if step.progress:
-            selected = None
-            if isinstance(step, CreatorStep):
-                selected, step.results.completed_source = (
-                    step.results.completed_source,
-                    None,
-                )
+            selected, step.results.completed_source = (
+                step.results.completed_source,
+                None,
+            )
             with suppress(Exception):
                 step.progress.settle(result, selected, step.tracker.committer)
 
-    def wait_to_start(
-        self, step: CreatorStep | CuratorStep, inputs: FrozenPipelineInputs
-    ) -> None:
+    def wait_to_start(self, step: CreatorStep, inputs: FrozenPipelineInputs) -> None:
         """Wait for dependencies and refuse to start beside an unresolved worker."""
         with self.lock:
             predecessors = tuple(
@@ -131,12 +113,12 @@ class RunSteps:
             msg = "An earlier pipeline worker still has unresolved ownership"
             raise CommandOwnershipError(msg)
 
-    def check_cancellation(self, step: CreatorStep | CuratorStep) -> None:
+    def check_cancellation(self, step: CreatorStep) -> None:
         if self.cancelled.is_set():
             step.cancel()
         step.check_cancelled()
 
-    def skip_empty_inputs(self, step: CreatorStep | CuratorStep) -> StepResult:
+    def skip_empty_inputs(self, step: CreatorStep) -> StepResult:
         """Skip one step whose inputs are all empty, unless cancellation came first."""
         with self.lock:
             self.check_cancellation(step)

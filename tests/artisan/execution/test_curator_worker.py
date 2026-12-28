@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import polars as pl
 import pytest
-from fixtures.curator_cache import DynamicCurator
+from fixtures.curator_steps import DynamicCurator
 from fixtures.public_environment import (
     MESSAGE,
     PUBLIC_RUNTIME_ENV,

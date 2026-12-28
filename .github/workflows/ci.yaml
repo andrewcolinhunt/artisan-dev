@@ -247,7 +247,7 @@ jobs:
             tests/artisan/execution/test_local_packing.py \
             tests/artisan/execution/test_local_pack_ownership.py \
             tests/artisan/orchestration/test_creator_step.py \
-            tests/artisan/orchestration/test_curator_step.py \
+            tests/artisan/orchestration/test_curator_unit_step.py \
             -k "not test_constructor_is_declaration_only_and_resource_rejection_precedes_lookup" \
             -q -ra --junitxml="$PROOF_RESULTS/production-junit.xml" \
             --basetemp="$PROOF_RESULTS/production-traces" \

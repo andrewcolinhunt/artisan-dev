@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import ClassVar
 
 import pytest
-from fixtures.curator_cache import DynamicCurator
+from fixtures.curator_steps import DynamicCurator
 from fixtures.retained_acceptance import open_committer
 from fixtures.retained_curators import admit_curator
 from fsspec.implementations.local import LocalFileSystem
