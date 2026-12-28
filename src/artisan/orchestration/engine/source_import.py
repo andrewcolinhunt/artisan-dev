@@ -71,7 +71,7 @@ def import_candidate_outputs(
     """Redraft sorted unique content with full source copies owned through sealing.
 
     The explicit source committer supplies its real files root and credentials.
-    External imports require the private resource scope of ``run_curator_flow``.
+    External imports require an active curator resource scope.
     """
     params = operation.params
     if source.delta_root != params.source_delta_root:

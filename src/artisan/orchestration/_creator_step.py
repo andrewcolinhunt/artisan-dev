@@ -372,7 +372,9 @@ class CreatorStep:
             params_json=recipe.params_json,
             input_refs_json="{}",
             compute_backend=runner.name,
-            compute_options_json="{}",
+            compute_options_json=json.dumps(
+                {"dynamic_output_roles": recipe.runtime_defined_outputs}
+            ),
             output_roles_json=json.dumps(sorted(item.role for item in recipe.outputs)),
             output_types_json=json.dumps(
                 {item.role: item.artifact_type for item in recipe.outputs}

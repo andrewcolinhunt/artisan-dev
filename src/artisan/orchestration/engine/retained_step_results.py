@@ -16,6 +16,7 @@ from artisan.orchestration.engine.retained_step_tracker import (
     _validate_identity,
     read_step_admission_for,
 )
+from artisan.schemas.artifact.types import ArtifactTypes
 from artisan.schemas.enums import CachePolicy, FailurePolicy, TablePath
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.step_admission import ADMISSION_DIGEST, StepAdmission
@@ -105,16 +106,16 @@ def read_scientific_outputs(
     return (
         tuple(
             AcceptedRole(
-                output.role,
+                role,
                 tuple(
                     artifact
                     for outputs in selected
                     for group in outputs
-                    if group.role == output.role
+                    if group.role == role
                     for artifact in group.occurrences
                 ),
             )
-            for output in plan.admission.recipe.outputs
+            for role in _output_roles(plan)
         )
         if selected
         else ()
@@ -179,6 +180,40 @@ def _verify_input_content(source: StepResultPlan, read: RetainedReadSnapshot) ->
         )
         if record.inputs_by_reference:
             read.require_stored_content(record.boundary)
+
+
+def _output_roles(plan: StepResultPlan) -> list[str]:
+    recipe = plan.admission.recipe
+    if recipe.runtime_defined_outputs:
+        return sorted(plan.result.output_roles)
+    return [output.role for output in recipe.outputs]
+
+
+def _output_types(
+    admission: StepAdmission,
+    units: tuple[StepUnitResolution, ...],
+    read: RetainedReadSnapshot,
+) -> dict[str, str | None]:
+    """Return the declared types, or the roles that hold results and their types."""
+    recipe = admission.recipe
+    if not recipe.runtime_defined_outputs:
+        return {item.role: item.artifact_type for item in recipe.outputs}
+    found: dict[str, set[str]] = {}
+    for unit in units:
+        if unit.receipt is not None:
+            projection = read.projection(unit.receipt)
+            types = {
+                item.address: item.artifact_type for item in projection.occurrences
+            }
+            for group in projection.exports:
+                if group.occurrences:
+                    found.setdefault(group.role, set()).update(
+                        types[address] for address in group.occurrences
+                    )
+    return {
+        role: next(iter(types)) if len(types) == 1 else ArtifactTypes.ANY
+        for role, types in sorted(found.items())
+    }
 
 
 def _unit_metadata(
@@ -452,6 +487,7 @@ class RetainedStepResults:
                 if state.cancellation_status == CancellationStatus.UNKNOWN:
                     error = error or "Assignment cleanup could not be confirmed"
                 cancelled = status == StepStatus.CANCELLED
+                output_types = _output_types(admission, units, read) if usable else {}
                 result = StepResult(
                     step_run_id=step_run_id,
                     step_number=state.step_number,
@@ -463,8 +499,8 @@ class RetainedStepResults:
                     total_count=0 if cancelled else len(units),
                     succeeded_count=0 if cancelled else succeeded,
                     failed_count=0 if cancelled else len(units) - succeeded,
-                    output_roles=state.output_roles if usable else frozenset(),
-                    output_types=state.output_types if usable else {},
+                    output_roles=frozenset(output_types),
+                    output_types=output_types,
                     duration_seconds=duration_seconds,
                     metadata={
                         **state.metadata,

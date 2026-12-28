@@ -24,6 +24,7 @@ from fsspec.utils import get_protocol
 
 from artisan.composites.base.called_operations import CalledOperation
 from artisan.composites.base.compiler import Definition, Parameters
+from artisan.composites.base.snapshots import runtime_defined_outputs
 from artisan.errors import PersistenceIntegrityError
 from artisan.execution.assignment_transport import (
     AssignmentDispatch,
@@ -1237,7 +1238,7 @@ def _start_record(
             {
                 **defaults.options(),
                 "application_modules": application_modules,
-                "dynamic_output_roles": request.reads_store and not definition.outputs,
+                "dynamic_output_roles": runtime_defined_outputs(definition),
                 "cache_policy": request.cache_policy.value,
                 "resources": recorder.sanitize_json(request.resources),
                 "execution": recorder.sanitize_json(request.batch_strategy),

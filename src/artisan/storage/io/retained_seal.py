@@ -365,4 +365,6 @@ def _validate_outputs(recipe: ExecutionRecipe, projection: BoundaryProjection) -
         group.role: [types[address] for address in group.occurrences]
         for group in projection.exports
     }
-    validate_types_match_specs(outputs, specs)
+    validate_types_match_specs(
+        outputs, specs, allow_dynamic_outputs=recipe.runtime_defined_outputs
+    )

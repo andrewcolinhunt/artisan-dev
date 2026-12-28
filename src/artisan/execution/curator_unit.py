@@ -13,6 +13,7 @@ from pydantic import JsonValue
 
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.execution.composition import PlanExecution
+from artisan.execution.curator_resources import curator_resources
 from artisan.execution.exceptions import PassthroughValidationError
 from artisan.execution.executor import Executor
 from artisan.execution.lineage.stream import (
@@ -76,6 +77,7 @@ def execute_curator_unit(
     with (
         executor.invocation() as paths,
         scientific_phase("execute"),
+        curator_resources(paths.files, preserve_working=True),
         _checked_files(artifact_store),
     ):
         result: object = operation.execute_curator(

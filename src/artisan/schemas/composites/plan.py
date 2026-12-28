@@ -177,6 +177,7 @@ class DefinitionContract(_RecipeModel):
     execution: ExecutionContract
     cacheable: bool
     runtime_defined_inputs: bool = False
+    runtime_defined_outputs: bool = False
 
     @model_validator(mode="after")
     def _validate_parameter_snapshot(self) -> DefinitionContract:

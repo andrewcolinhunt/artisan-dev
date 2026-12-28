@@ -180,16 +180,23 @@ def test_valid_raw_inputs_are_registered_and_curator_cache_keeps_source(
 ) -> None:
     source = tmp_path / "source.csv"
     source.write_text("value\n7\n")
-    pipeline, runner = _pipeline(tmp_path)
+    pipeline, _ = _pipeline(tmp_path)
     with pipeline:
         first = pipeline.run(IngestCSV, inputs=[str(source)])
         cached = pipeline.run(IngestCSV, inputs=[str(source)])
         assert first.status == cached.status == StepStatus.SUCCEEDED
         assert cached.disposition == StepDisposition.CACHE_HIT
         assert first.disposition == StepDisposition.EXECUTED
-        assert read_current_step_outputs(
-            pipeline_store(pipeline), cached.step_run_id
-        ) == read_current_step_outputs(pipeline_store(pipeline), first.step_run_id)
+        produced = [
+            (item.reference.delivery_id, item.reference.address)
+            for step in (first, cached)
+            for role in read_current_step_outputs(
+                pipeline_store(pipeline), step.step_run_id
+            )
+            for item in role.occurrences
+        ]
+        assert len(produced) == 2
+        assert produced[0] == produced[1]
 
 
 def test_invalid_creator_role_rejects_before_raw_input_registration(

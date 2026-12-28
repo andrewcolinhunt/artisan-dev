@@ -603,7 +603,9 @@ def read_step_admission_for(
 def _validate_identity(state: StepState, admission: StepAdmission) -> None:
     identity = admission.recipe.definition
     outputs = {item.role: item.artifact_type for item in admission.recipe.outputs}
-    has_output_contract = state.status not in {
+    runtime_defined = admission.recipe.runtime_defined_outputs
+    finished = state.status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
+    has_output_contract = not (runtime_defined and finished) and state.status not in {
         StepStatus.FAILED,
         StepStatus.CANCELLED,
         StepStatus.SKIPPED,
@@ -619,7 +621,7 @@ def _validate_identity(state: StepState, admission: StepAdmission) -> None:
                 or state.output_types != outputs
             )
         )
-        or dynamic_output_roles(state.compute_options_json)
+        or dynamic_output_roles(state.compute_options_json) != runtime_defined
         or any(
             reference.attempt.replay_of_execution_run_id
             != state.replay_of_execution_run_id

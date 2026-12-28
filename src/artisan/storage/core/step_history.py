@@ -13,6 +13,7 @@ from deltalake.exceptions import TableNotFoundError
 
 from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
 from artisan.schemas.enums import TablePath
+from artisan.schemas.execution.step_admission import ADMISSION_DIGEST
 from artisan.schemas.orchestration.step_lifecycle import (
     TERMINAL_STEP_STATUSES,
     CancellationStatus,
@@ -238,10 +239,11 @@ def _decode_live_attempt(
         msg = f"Step attempt {attempt} has no authoritative state"
         raise PersistenceIntegrityError(msg)
     state = decode_step_history(snapshots)
-    if dynamic_output_roles(state.compute_options_json) and state.status in {
-        StepStatus.SUCCEEDED,
-        StepStatus.PARTIAL,
-    }:
+    if (
+        dynamic_output_roles(state.compute_options_json)
+        and state.status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
+        and ADMISSION_DIGEST not in state.metadata
+    ):
         if curator_evidence is None:
             from artisan.storage.core.curator_evidence import (
                 read_curator_result_evidence,
