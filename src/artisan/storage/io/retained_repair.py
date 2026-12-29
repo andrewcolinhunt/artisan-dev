@@ -13,6 +13,7 @@ from artisan.errors import (
     StoreIntegrityError,
 )
 from artisan.schemas.enums import TablePath
+from artisan.schemas.execution.step_admission import StepInfrastructureError
 from artisan.schemas.orchestration.ownership_resolution import OwnershipResolution
 from artisan.schemas.orchestration.step_lifecycle import (
     TERMINAL_STEP_STATUSES,
@@ -50,6 +51,9 @@ from artisan.storage.io.retained_metadata import (
 from artisan.storage.io.retained_plan import RetainedCommitPlan, retained_table_paths
 from artisan.storage.io.retained_read import CandidatePlan, RetainedReadSnapshot
 from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
+from artisan.storage.io.step_infrastructure_error import (
+    read_all_step_infrastructure_errors,
+)
 from artisan.storage.io.step_result_plan import StepResultPlan, read_step_result_plan
 from artisan.utils.path import uri_join
 
@@ -120,7 +124,12 @@ def inspect_retained_store(
                 resolutions = read_all_ownership_resolutions(
                     committer.delta_root, committer.fs
                 )
-                items.extend(_lifecycle_items(snapshot, plans, resolutions))
+                step_errors = read_all_step_infrastructure_errors(
+                    committer.delta_root, committer.fs
+                )
+                items.extend(
+                    _lifecycle_items(snapshot, plans, resolutions, step_errors)
+                )
         except _EVIDENCE_ERRORS as error:
             items.append(_corrupt("retained-store", error))
         items.extend(_orphan_seals(committer, staging_root, selected_seals))
@@ -274,9 +283,11 @@ def _lifecycle_items(
     snapshot: RetainedReadSnapshot,
     plans: dict[str, CandidatePlan],
     resolutions: dict[str, OwnershipResolution] | None = None,
+    step_errors: dict[str, StepInfrastructureError] | None = None,
 ) -> Iterator[RepairItem]:
     _, states = read_step_history(snapshot)
     resolution_map = resolutions or {}
+    step_error_map = step_errors or {}
     states_by_id = {state.step_run_id: state for state in states}
     for step_run_id, record in sorted(resolution_map.items()):
         target = states_by_id.get(step_run_id)
@@ -285,6 +296,13 @@ def _lifecycle_items(
                 evidence_id=f"ownership_resolution:{step_run_id}",
                 classification="corrupt",
                 detail="Ownership resolution does not match a terminal unknown-cancellation step attempt",
+            )
+    for step_run_id in sorted(step_error_map):
+        if step_run_id not in states_by_id:
+            yield RepairItem(
+                evidence_id=f"step_infrastructure_error:{step_run_id}",
+                classification="corrupt",
+                detail="Step infrastructure error does not match any recorded step attempt",
             )
     for state in states:
         if state.cancellation_status == CancellationStatus.UNKNOWN:

@@ -549,7 +549,7 @@ def test_inspect_modal_run_handles_expired_call_graph_honestly(
     RetainedStepResults(tracker).publish_step_result(
         step_run_id,
         failures={0: StepUnitFailure(error="cleanup timed out")},
-        failure_policy=FailurePolicy.FAIL_FAST,
+        failure_policy=FailurePolicy.CONTINUE,
     )
     publish_ownership_resolution(
         OwnershipResolution(

@@ -23,7 +23,6 @@ from artisan.orchestration.engine.retained_step_tracker import (
     read_step_admission_for,
 )
 from artisan.schemas.artifact.external import validate_persistable_uri
-from artisan.schemas.enums import FailurePolicy
 from artisan.schemas.execution.step_admission import ADMISSION_DIGEST
 from artisan.schemas.orchestration.ownership_resolution import OwnershipResolution
 from artisan.schemas.orchestration.step_lifecycle import (
@@ -42,6 +41,11 @@ from artisan.storage.io.ownership_resolution import (
 )
 from artisan.storage.io.retained_repair import inspect_retained_store
 from artisan.storage.io.retained_store import bind_configured_store
+from artisan.storage.io.seal_adoption import (
+    adopt_step_seals,
+    reconstruct_infrastructure_error,
+    summarize_step_units,
+)
 from artisan.storage.io.step_result_plan import (
     StepUnitFailure,
     read_step_result_plan,
@@ -71,6 +75,8 @@ class AbandonStepResult(BaseModel):
     termination_evidence: Literal["provider_verified", "operator_confirmed"]
     fenced_units: int = Field(default=0, ge=0, strict=True)
     preserved_units: int = Field(default=0, ge=0, strict=True)
+    adopted_units: int = Field(default=0, ge=0, strict=True)
+    refused_seals: tuple[str, ...] = ()
     ownership_resolution_written: bool = False
     reason: str
 
@@ -90,10 +96,18 @@ def abandon_unfinished_step(
     """Finalize an interrupted step or resolve ``CancellationStatus.UNKNOWN`` offline.
 
     Requires explicit operator confirmation (``confirmed_terminated=True``) and a
-    non-empty ``reason``. Preserves already-accepted winning units for cache
-    reuse, fences unresolved assignments so late seals remain ineligible, never
-    mutates historical ``STEPS`` rows or terminal plans, and never fabricates
-    automated ``CancellationStatus.CONFIRMED`` proof.
+    non-empty ``reason``. When this process holds the OS writer lock and the step
+    has no recorded cancellation status or whole-step cancellation fences,
+    verifies and adopts valid staged seals before fencing remaining unsettled
+    units. Invalid or duplicate seals are refused without selecting a winner,
+    reported in ``refused_seals``, and their units are fenced. Preserves
+    already-accepted winning units and pre-crash unit failure reasons, fences
+    unresolved assignments so late seals remain ineligible, never mutates
+    historical ``STEPS`` rows or terminal plans, and never fabricates automated
+    ``CancellationStatus.CONFIRMED`` proof. If every unit settles cleanly
+    without abandonment fences, publishes with the step's recorded failure
+    policy and omits ``abandoned_by_operator`` from ``StepResult.metadata``
+    while keeping the abandonment audit under ``_artisan/diagnostics/abandonment/``.
 
     Args:
         delta_root: Root of the retained Artisan store.
@@ -149,10 +163,7 @@ def abandon_unfinished_step(
             msg = "Abandonment staging root must use the configured storage backend"
             raise ValueError(msg)
 
-        committer._verified_proof = None
-        committer._verified_steps = None
-        committer._table_indices.clear()
-        committer.journal._verified_journal = None
+        committer.clear_cached_proofs()
 
         report = inspect_retained_store(committer, staging_root=staging_root)
         if report.blocking:
@@ -269,29 +280,11 @@ def abandon_unfinished_step(
             "termination_evidence": termination_evidence,
         }
 
-        _write_abandonment_diagnostic(
-            committer.delta_root,
-            committer.fs,
-            {
-                "step_run_id": step_run_id,
-                "pipeline_run_id": state.pipeline_run_id,
-                "abandoned_at": iso_utc,
-                "prior_status": prior_status.value,
-                "prior_cancellation_status": (
-                    state.cancellation_status.value
-                    if state.cancellation_status is not None
-                    else None
-                ),
-                "termination_evidence": termination_evidence,
-                "verify_remote": verify_remote,
-                "reason": raw_reason,
-                "remote_calls": remote_records,
-            },
-        )
-
         tracker = RetainedStepTracker(committer, state.pipeline_run_id)
         fenced_units = 0
         preserved_units = 0
+        adopted_units = 0
+        refused_seals: tuple[str, ...] = ()
 
         if state.status == StepStatus.PENDING:
             final_state, fenced_units = _abandon_pending(
@@ -302,10 +295,17 @@ def abandon_unfinished_step(
                 extra_metadata=extra_metadata,
             )
         elif state.status == StepStatus.RUNNING and ADMISSION_DIGEST in state.metadata:
-            final_state, fenced_units, preserved_units = _abandon_running_step(
+            (
+                final_state,
+                fenced_units,
+                preserved_units,
+                adopted_units,
+                refused_seals,
+            ) = _abandon_running_step(
                 committer,
                 tracker,
                 history,
+                staging_root=staging_root,
                 now_utc=now_utc,
                 abandon_error=abandon_error,
                 extra_metadata=extra_metadata,
@@ -320,6 +320,31 @@ def abandon_unfinished_step(
             )
         else:
             final_state = state
+
+        _write_abandonment_diagnostic(
+            committer.delta_root,
+            committer.fs,
+            {
+                "step_run_id": step_run_id,
+                "pipeline_run_id": state.pipeline_run_id,
+                "abandoned_at": iso_utc,
+                "prior_status": prior_status.value,
+                "new_status": final_state.status.value,
+                "prior_cancellation_status": (
+                    state.cancellation_status.value
+                    if state.cancellation_status is not None
+                    else None
+                ),
+                "termination_evidence": termination_evidence,
+                "verify_remote": verify_remote,
+                "fenced_units": fenced_units,
+                "preserved_units": preserved_units,
+                "adopted_units": adopted_units,
+                "refused_seals": list(refused_seals),
+                "reason": raw_reason,
+                "remote_calls": remote_records,
+            },
+        )
 
         ownership_written = False
         if final_state.cancellation_status == CancellationStatus.UNKNOWN:
@@ -348,6 +373,8 @@ def abandon_unfinished_step(
             termination_evidence=termination_evidence,
             fenced_units=fenced_units,
             preserved_units=preserved_units,
+            adopted_units=adopted_units,
+            refused_seals=refused_seals,
             ownership_resolution_written=ownership_written,
             reason=sanitized_reason,
         )
@@ -368,16 +395,19 @@ def _abandon_pending(
             StepStatus.PENDING,
             CancellationAcknowledgement(CancellationStatus.UNKNOWN, abandon_error),
         )
-    fenced = 0
-    for unit_state in committer.journal.all_states():
-        if (
-            unit_state.attempt.assignment.step_run_id == step_run_id
-            and unit_state.winner is None
-            and unit_state.reuse is None
-            and not unit_state.cancelled
-        ):
-            committer.journal.cancel(unit_state.attempt)
-            fenced += 1
+    to_fence = [
+        unit_state.attempt
+        for unit_state in committer.journal.all_states()
+        if unit_state.attempt.assignment.step_run_id == step_run_id
+        and unit_state.winner is None
+        and unit_state.reuse is None
+        and not unit_state.cancelled
+    ]
+    if to_fence:
+        committer.journal.cancel_many(
+            to_fence, reason=abandon_error, kind="infrastructure"
+        )
+    fenced = len(to_fence)
     state = tracker.transition(step_run_id, StepStatus.PENDING, StepStatus.RUNNING)
     result = StepResult(
         step_run_id=step_run_id,
@@ -399,10 +429,11 @@ def _abandon_running_step(
     tracker: RetainedStepTracker,
     history: StepAttemptHistory,
     *,
+    staging_root: str,
     now_utc: datetime,
     abandon_error: str,
     extra_metadata: dict[str, Any],
-) -> tuple[StepState, int, int]:
+) -> tuple[StepState, int, int, int, tuple[str, ...]]:
     state = history.state
     step_run_id = state.step_run_id
     if state.cancellation_status == CancellationStatus.REQUESTED:
@@ -412,38 +443,81 @@ def _abandon_running_step(
             CancellationAcknowledgement(CancellationStatus.UNKNOWN, abandon_error),
         )
     admission = read_step_admission_for(committer, state)
-    fenced_failures: dict[int, StepUnitFailure] = {}
-    fenced_units = 0
-    preserved_units = 0
-    for index, reference in enumerate(admission.assignments):
-        unit_state = committer.journal.state(
-            reference.attempt.assignment, use_watermark=False
+    adopted_units = 0
+    refused_seals: tuple[str, ...] = ()
+    if state.cancellation_status is None and committer.holds_writer_lock:
+        adoption = adopt_step_seals(
+            committer, admission, staging_root, preserve_staging=False
         )
-        if unit_state is None:
-            msg = f"Step admission unit {index} is missing from the assignment journal"
-            raise StoreIntegrityError(msg)
-        if unit_state.winner is not None or unit_state.reuse is not None:
-            preserved_units += 1
-            continue
-        committer.journal.cancel(unit_state.attempt)
-        fenced_units += 1
-        fenced_failures[index] = StepUnitFailure(error=abandon_error)
+        adopted_units = adoption.adopted_units
+        refused_seals = adoption.refused_seals
 
-    started_at = _attempt_started_at(history)
-    duration_seconds = (
-        max(0.0, (now_utc - started_at).total_seconds())
-        if started_at is not None
-        else None
+    summary = summarize_step_units(committer, admission)
+    to_fence = [
+        summary.states[admission.assignments[index].attempt.assignment].attempt
+        for index in summary.unsettled_units
+    ]
+    if to_fence:
+        committer.journal.cancel_many(
+            to_fence, reason=abandon_error, kind="infrastructure"
+        )
+    fenced_units = len(to_fence)
+    preserved_units = summary.preserved_units
+
+    if summary.is_whole_step_reuse:
+        failures = {
+            index: StepUnitFailure(error=abandon_error)
+            for index, ref in enumerate(admission.assignments)
+            if summary.states[ref.attempt.assignment].winner is None
+            and summary.states[ref.attempt.assignment].reuse is None
+        }
+    else:
+        failures = dict(summary.failures)
+        for index in summary.unsettled_units:
+            failures[index] = StepUnitFailure(error=abandon_error)
+
+    cleanly_settled = (
+        fenced_units == 0
+        and not refused_seals
+        and not summary.is_whole_step_reuse
+        and not summary.has_step_cancel
+        and state.cancellation_status is None
     )
-    RetainedStepResults(tracker).publish_step_result(
-        step_run_id,
-        failures=fenced_failures,
-        duration_seconds=duration_seconds,
-        failure_policy=FailurePolicy.FAIL_FAST,
-        infrastructure_error=abandon_error,
-        extra_metadata=extra_metadata,
+    if cleanly_settled:
+        infrastructure_error = reconstruct_infrastructure_error(
+            committer, step_run_id, summary
+        )
+        RetainedStepResults(tracker).publish_step_result(
+            step_run_id,
+            failures=failures,
+            duration_seconds=None,
+            failure_policy=admission.failure_policy,
+            infrastructure_error=infrastructure_error,
+            extra_metadata=None,
+            verify_input_content=True,
+        )
+    else:
+        started_at = _attempt_started_at(history)
+        duration_seconds = (
+            max(0.0, (now_utc - started_at).total_seconds())
+            if started_at is not None
+            else None
+        )
+        RetainedStepResults(tracker).publish_step_result(
+            step_run_id,
+            failures=failures,
+            duration_seconds=duration_seconds,
+            failure_policy=admission.failure_policy,
+            infrastructure_error=abandon_error,
+            extra_metadata=extra_metadata,
+        )
+    return (
+        tracker.current_state(step_run_id),
+        fenced_units,
+        preserved_units,
+        adopted_units,
+        refused_seals,
     )
-    return tracker.current_state(step_run_id), fenced_units, preserved_units
 
 
 def _abandon_running_without_admission(

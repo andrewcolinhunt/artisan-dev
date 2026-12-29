@@ -486,13 +486,28 @@ pipeline = PipelineManager.resume(
 existing positions. Pass `pipeline_run_id="..."` to select a specific run.
 Omitting it selects the run with the latest step update. Pass `name="..."` to
 override the display name. Supply any custom cache or failure policy again for
-new submissions. Pending or running attempts and unknown worker ownership can
-prevent resume. Recovery can publish previously selected results. Use a new run
-to reuse eligible units from earlier attempts.
+new submissions.
 
-`resume(recover_staging=False)` disables selected-result recovery.
-`preserve_staging=True` retains staging after commitment. These controls are
-independent of cache policy. See
+When a previous controller stopped after workers sealed results in
+`staging_root`, `resume()` (with the default `recover_staging=True`) finishes
+previously selected publications and, when this process holds the OS writer
+lock and the interrupted step was not cancelled, verifies and adopts valid
+sealed results. If every unit of that step settles, `resume()` publishes the
+step with its recorded failure policy and closes strictly queued downstream
+`pending` steps as `skipped` (`skip_reason="controller_interrupted"`).
+Resubmitting those skipped steps after `resume()` assigns new step numbers
+starting after the highest existing step number (`max(step_number) + 1`). If
+any unit still lacks a seal, `resume()` keeps the seals it already adopted and
+raises `PersistenceIntegrityError` naming the unsettled units and
+`artisan store abandon-step --confirm-terminated`. Damaged seals, damaged
+referenced inputs, or duplicate seals raise `StoreIntegrityError`. On shared
+filesystems where OS file locks (`flock`) are only enforced within one host,
+confirm that any controller on another host has stopped before resuming. Use a
+new run to reuse eligible units from earlier attempts.
+
+`resume(recover_staging=False)` disables both selected-result recovery and seal
+adoption. `preserve_staging=True` retains staging after commitment. These
+controls are independent of cache policy. See
 [Staging preservation and recovery](../concepts/storage-and-delta-lake.md#staging-preservation)
 for the retention rules and interrupted-work example.
 

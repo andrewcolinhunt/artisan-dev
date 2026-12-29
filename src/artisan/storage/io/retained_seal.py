@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import posixpath
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
@@ -62,6 +63,48 @@ from artisan.utils.hashing import (
 from artisan.utils.path import uri_join
 
 RETAINED_SEAL_FILENAME = "retained-result.json"
+
+
+def normalize_local_staging_root(
+    staging_root: str | Path, fs: AbstractFileSystem
+) -> Path:
+    """Normalize a local staging root the same way worker dispatch does."""
+    if isinstance(staging_root, Path):
+        return Path(os.path.abspath(str(staging_root)))
+    return Path(os.path.abspath(str(fs._strip_protocol(staging_root))))
+
+
+def validate_staged_delivery_location(
+    receipt: SealedDelivery, staging_root: Path
+) -> None:
+    """Verify a local seal sits directly under ``staging_root`` without symlinks.
+
+    Args:
+        receipt: Sealed delivery locator and identity to check.
+        staging_root: Normalized absolute local staging root.
+
+    Raises:
+        ValueError: If the seal URI, folder name, or resolved path escapes
+            ``staging_root`` or traverses a symlink.
+    """
+    expected_seal_uri = uri_join(
+        str(staging_root),
+        receipt.delivery.delivery_id,
+        RETAINED_SEAL_FILENAME,
+    )
+    delivery_dir = staging_root / receipt.delivery.delivery_id
+    seal_path = delivery_dir / RETAINED_SEAL_FILENAME
+    resolved_expected = (
+        staging_root.resolve() / receipt.delivery.delivery_id / RETAINED_SEAL_FILENAME
+    )
+    if (
+        receipt.seal_uri != expected_seal_uri
+        or delivery_dir.is_symlink()
+        or seal_path.is_symlink()
+        or seal_path.resolve() != resolved_expected
+    ):
+        msg = "Runner returned a sealed delivery outside the configured staging root"
+        raise ValueError(msg)
 
 
 @dataclass(frozen=True)

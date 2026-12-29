@@ -74,12 +74,12 @@ def test_cancellation_and_claim_keep_their_durable_order(
         receipt, case.boundary, expected_recipe=case.recipe, fs=fs
     ) as captured:
         if cancel_first:
-            journal.cancel(attempt)
+            journal.cancel(attempt, reason="test cancellation", kind="failure")
             with pytest.raises(StoreIntegrityError, match="ineligible"):
                 journal.claim(receipt, captured)
         else:
             winner = journal.claim(receipt, captured)
-            journal.cancel(attempt)
+            journal.cancel(attempt, reason="test cancellation", kind="failure")
             assert journal.claim(receipt, captured) == winner
     resumed = AssignmentJournal(
         f"{root}/candidate", fs=fs, storage_options=storage.delta_storage_options()
@@ -114,7 +114,7 @@ def test_redeliveries_and_units_have_independent_owners(
                     journal.claim(receipt, captured)
             else:
                 journal.claim(receipt, captured)
-    journal.cancel(attempt)
+    journal.cancel(attempt, reason="test cancellation", kind="failure")
     assert journal.require_winner(receipts[2]).receipt == receipts[2]
 
 
@@ -130,7 +130,7 @@ def test_obsolete_attempts_and_changed_retries_are_rejected(
     journal.admit(next_attempt, admission_digest="d" * 32)
     assert journal.admit(next_attempt, admission_digest="d" * 32).sequence == 1
     with pytest.raises(StoreIntegrityError, match="obsolete"):
-        journal.cancel(attempt)
+        journal.cancel(attempt, reason="test cancellation", kind="failure")
     receipt = _stage(case, attempt, root, fs)
     with (
         capture_retained_delivery(
@@ -204,7 +204,7 @@ def test_claim_decided_before_another_process_cancelled_is_refused(
     write = paused._write
 
     def write_after_cancellation(snapshot, events):
-        _journal(backend_fs).cancel(attempt)
+        _journal(backend_fs).cancel(attempt, reason="test cancellation", kind="failure")
         write(snapshot, events)
 
     monkeypatch.setattr(paused, "_write", write_after_cancellation)
@@ -271,7 +271,7 @@ def test_claim_and_cancel_threads_share_one_decision_order(
 
         def cancel() -> None:
             barrier.wait()
-            journal.cancel(attempt)
+            journal.cancel(attempt, reason="test cancellation", kind="failure")
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             claimed = pool.submit(claim)
@@ -298,7 +298,12 @@ def test_malformed_durable_decision_history_fails_closed(
     row = next(snapshot.iter_located())[2].row(0, named=True)
     changes = {
         "duplicate": {},
-        "gap": {"sequence": 2, "action": "cancel"},
+        "gap": {
+            "sequence": 2,
+            "action": "cancel",
+            "cancel_reason": "gap",
+            "cancel_kind": "failure",
+        },
         "nullable": {"sequence": 1, "action": None},
         "invalid_winner": {"sequence": 1, "action": "claim"},
     }
@@ -331,7 +336,13 @@ def test_admission_record_digest_cannot_change_for_an_admitted_attempt(
         journal.admit(attempt, admission_digest="e" * 32)
     snapshot = journal._snapshot()
     row = next(snapshot.iter_located())[2].row(0, named=True)
-    row.update(sequence=1, action="cancel", admission_digest="e" * 32)
+    row.update(
+        sequence=1,
+        action="cancel",
+        admission_digest="e" * 32,
+        cancel_reason="changed",
+        cancel_kind="failure",
+    )
     append_table_files(
         snapshot,
         [pl.DataFrame([row], schema=ASSIGNMENT_DECISIONS_SCHEMA)],
@@ -386,3 +397,172 @@ def test_admit_many_admits_no_unit_when_one_record_changed(
     with pytest.raises(StoreIntegrityError, match="input record changed"):
         journal.admit_many([first, changed])
     assert journal.state(first.attempt.assignment) is None
+
+
+def test_cancel_metadata_validation_and_failed_delivery_column(
+    backend_fs, tmp_path: Path
+) -> None:
+    fs, _, root = backend_fs
+    case = retained_case(tmp_path, kind="empty")
+    attempt = case.completion().delivery.attempt
+    other = attempt.model_copy(
+        update={"assignment": AssignmentIdentity(step_run_id="a" * 32, unit_index=1)}
+    )
+    delivery = DeliveryIdentity.new(attempt)
+
+    # Validation constraints on AssignmentDecision.
+    with pytest.raises(ValidationError, match="reason and kind"):
+        AssignmentDecision(
+            sequence=1, action="cancel", attempt=attempt, admission_digest="d" * 32
+        )
+    with pytest.raises(ValidationError, match="Only cancellation"):
+        AssignmentDecision(
+            sequence=0,
+            action="admit",
+            attempt=attempt,
+            admission_digest="d" * 32,
+            cancel_reason="bad",
+            cancel_kind="failure",
+        )
+    with pytest.raises(ValidationError, match="cancel_kind='failure'"):
+        AssignmentDecision(
+            sequence=1,
+            action="cancel",
+            attempt=attempt,
+            admission_digest="d" * 32,
+            cancel_reason="infra boom",
+            cancel_kind="infrastructure",
+            failed_delivery=delivery,
+        )
+    with pytest.raises(ValidationError, match="name the cancelled attempt"):
+        AssignmentDecision(
+            sequence=1,
+            action="cancel",
+            attempt=other,
+            admission_digest="d" * 32,
+            cancel_reason="wrong unit",
+            cancel_kind="failure",
+            failed_delivery=delivery,
+        )
+
+    journal = _journal(backend_fs)
+    assert not journal.has_step_decisions(attempt.assignment.step_run_id)
+    journal.admit(attempt, admission_digest="d" * 32)
+    journal.admit(other, admission_digest="d" * 32)
+    assert journal.has_step_decisions(attempt.assignment.step_run_id)
+    assert not journal.has_step_decisions("f" * 32)
+
+    state = journal.cancel(
+        attempt,
+        reason="Call <root>: boom",
+        kind="failure",
+        failed_delivery=delivery,
+    )
+    assert state.cancelled
+    assert state.cancel_reason == "Call <root>: boom"
+    assert state.cancel_kind == "failure"
+    assert state.failed_delivery == delivery
+
+    # Verify failed_delivery_id is in its own column and never overloads delivery_id.
+    rows = pl.read_delta(journal._path).filter(pl.col("action") == "cancel")
+    assert rows["delivery_id"].to_list() == [None]
+    assert rows["failed_delivery_id"].to_list() == [delivery.delivery_id]
+    assert rows["cancel_reason"].to_list() == ["Call <root>: boom"]
+    assert rows["cancel_kind"].to_list() == ["failure"]
+
+    # Fresh cold read preserves cancellation metadata.
+    cold = journal.state(attempt.assignment, use_watermark=False)
+    assert cold == state
+
+    # Claiming a delivery already recorded as failed_delivery_id is rejected (watermark & cold).
+    reused_id_receipt = stage_retained_result(
+        f"{root}/staging",
+        SuccessfulDelivery(
+            delivery=DeliveryIdentity(attempt=other, delivery_id=delivery.delivery_id),
+            computation_complete=True,
+            cleanup_complete=True,
+            read_beyond_inputs=False,
+        ),
+        case.projection,
+        case.artifacts,
+        fs=fs,
+    )
+    with (
+        capture_retained_delivery(
+            reused_id_receipt, case.boundary, expected_recipe=case.recipe, fs=fs
+        ) as captured,
+        pytest.raises(StoreIntegrityError, match="failed delivery"),
+    ):
+        journal.claim(reused_id_receipt, captured)
+
+    # Cancelling with a delivery already claimed as a winner is rejected.
+    winner_receipt = _stage(case, other, root, fs)
+    with capture_retained_delivery(
+        winner_receipt, case.boundary, expected_recipe=case.recipe, fs=fs
+    ) as captured:
+        journal.claim(winner_receipt, captured)
+    third = attempt.model_copy(
+        update={"assignment": AssignmentIdentity(step_run_id="a" * 32, unit_index=2)}
+    )
+    journal.admit(third, admission_digest="d" * 32)
+    colliding_failed = DeliveryIdentity(
+        attempt=third, delivery_id=winner_receipt.delivery.delivery_id
+    )
+    with pytest.raises(StoreIntegrityError, match="already claimed as a winner"):
+        journal.cancel(
+            third,
+            reason="colliding failed delivery",
+            kind="failure",
+            failed_delivery=colliding_failed,
+        )
+
+    # Idempotent re-cancel of the same attempt with the same failed_delivery succeeds.
+    assert (
+        journal.cancel(
+            attempt,
+            reason="Call <root>: boom",
+            kind="failure",
+            failed_delivery=delivery,
+        )
+        == state
+    )
+
+    # Recording a second unit's cancellation with an already-used failed_delivery_id
+    # is rejected on BOTH watermarked and cold journal reads.
+    dup_failed = DeliveryIdentity(attempt=third, delivery_id=delivery.delivery_id)
+    with pytest.raises(StoreIntegrityError, match="already recorded for another"):
+        journal.cancel(
+            third,
+            reason="duplicate failed delivery watermarked",
+            kind="failure",
+            failed_delivery=dup_failed,
+        )
+    fresh_journal = _journal(backend_fs)
+    assert fresh_journal._verified_journal is None
+    with pytest.raises(StoreIntegrityError, match="already recorded for another"):
+        fresh_journal.cancel(
+            third,
+            reason="duplicate failed delivery cold",
+            kind="failure",
+            failed_delivery=dup_failed,
+        )
+
+    # Duplicate failed_delivery_id across two distinct attempts in one cancel_many batch
+    # is also rejected instead of silently collapsed.
+    fourth = attempt.model_copy(
+        update={"assignment": AssignmentIdentity(step_run_id="a" * 32, unit_index=3)}
+    )
+    journal.admit(fourth, admission_digest="d" * 32)
+    shared = DeliveryIdentity.new(third)
+    with pytest.raises(StoreIntegrityError, match="already recorded for another"):
+        journal.cancel_many(
+            (third, fourth),
+            reason="duplicate in batch",
+            kind="failure",
+            failed_deliveries={
+                third: shared,
+                fourth: DeliveryIdentity(
+                    attempt=fourth, delivery_id=shared.delivery_id
+                ),
+            },
+        )

@@ -201,7 +201,9 @@ def test_finite_admission_requires_exact_active_units(
     tracker, admission = _prepare(raw_backend_fs)
     reference = admission.assignments[0]
     if change == "cancelled":
-        tracker.committer.journal.cancel(reference.attempt)
+        tracker.committer.journal.cancel(
+            reference.attempt, reason="test cancellation", kind="failure"
+        )
     elif change == "generation":
         tracker.committer.journal.admit(
             reference.attempt.model_copy(update={"generation": 1}),

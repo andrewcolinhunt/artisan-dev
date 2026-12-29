@@ -204,6 +204,9 @@ class StepResultPlan(BaseModel):
     def _validate_current_result(self) -> None:
         selection = self.selection
         assert isinstance(selection, CurrentStepUnits)
+        if selection.failure_policy != self.admission.failure_policy:
+            msg = "Step result failure policy differs from its step admission"
+            raise ValueError(msg)
         count = len(selection.units)
         succeeded = sum(unit.receipt is not None for unit in selection.units)
         status = classify_step_status(
@@ -309,6 +312,7 @@ def verify_step_decisions(
                 or state.attempt != fence.admission.attempt
                 or state.admission_digest != fence.admission.record_digest
                 or not state.cancelled
+                or state.cancel_kind != "whole_step_reuse"
                 or state.winner is not None
                 or state.reuse is not None
                 or state.sequence != fence.decision_sequence

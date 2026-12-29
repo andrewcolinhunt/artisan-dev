@@ -13,6 +13,7 @@ import time
 import weakref
 from contextlib import suppress
 from datetime import UTC, datetime
+from typing import Literal
 
 from fsspec import AbstractFileSystem
 
@@ -57,6 +58,14 @@ class StoreWriter:
         """Whether this writer has given up its share."""
         return not self._release.alive
 
+    @property
+    def lock_held(self) -> bool:
+        """Whether this process holds the OS file lock on the store."""
+        hold = self._hold()
+        return (
+            hold is not None and hold.locked and hold.close.alive and not self.released
+        )
+
     def release(self) -> None:
         """Give up this share. Releasing again has no effect."""
         self._release()
@@ -82,7 +91,8 @@ def open_store_writer(
     with _GUARD:
         hold = _find_hold(path)
         if hold is None:
-            hold = _StoreHold(_open_locked(path))
+            descriptor, locked = _open_locked(path)
+            hold = _StoreHold(descriptor, locked=locked)
             _HOLDS[hold.identity] = hold
         return StoreWriter(hold, name)
 
@@ -90,9 +100,10 @@ def open_store_writer(
 class _StoreHold:
     """This process's lock on one store, which lasts as long as its writers."""
 
-    def __init__(self, descriptor: int) -> None:
+    def __init__(self, descriptor: int, *, locked: bool) -> None:
         self.commit_lock = threading.RLock()
         self.journal_lock = threading.RLock()
+        self.locked = locked
         self._descriptor = descriptor
         self.close = weakref.finalize(self, os.close, descriptor)
         self.identity = _file_identity(os.fstat(descriptor))
@@ -150,25 +161,27 @@ def _file_identity(status: os.stat_result) -> tuple[int, int]:
     return status.st_dev, status.st_ino
 
 
-def _open_locked(path: str) -> int:
+def _open_locked(path: str) -> tuple[int, bool]:
     descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
     try:
-        if not _try_lock(descriptor, path):
+        outcome = _try_lock(descriptor, path)
+        if outcome == "busy":
             # The holder writes its name just after it takes the lock.
             time.sleep(_NAMING_SECONDS)
-            if not _try_lock(descriptor, path):
+            outcome = _try_lock(descriptor, path)
+            if outcome == "busy":
                 raise StoreInUseError(_describe_holder(descriptor))
     except BaseException:
         os.close(descriptor)
         raise
-    return descriptor
+    return descriptor, outcome == "locked"
 
 
-def _try_lock(descriptor: int, path: str) -> bool:
+def _try_lock(descriptor: int, path: str) -> Literal["locked", "busy", "unsupported"]:
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        return False
+        return "busy"
     except OSError as error:
         if error.errno not in _LOCKING_UNSUPPORTED:
             raise
@@ -181,7 +194,8 @@ def _try_lock(descriptor: int, path: str) -> bool:
                 os.path.dirname(os.path.dirname(path)),
                 error.strerror,
             )
-    return True
+        return "unsupported"
+    return "locked"
 
 
 def _describe_holder(descriptor: int) -> str:

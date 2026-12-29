@@ -36,4 +36,7 @@ ASSIGNMENT_DECISIONS_SCHEMA = {
     "source_delivery_id": pl.String,
     "source_seal_uri": pl.String,
     "source_seal_digest": pl.String,
+    "cancel_reason": pl.String,
+    "cancel_kind": pl.String,
+    "failed_delivery_id": pl.String,
 }

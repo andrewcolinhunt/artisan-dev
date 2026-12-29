@@ -21,7 +21,10 @@ from artisan.schemas.execution.retained_replay import (
     RetainedReplayDiagnosticRecord,
 )
 from artisan.schemas.execution.retained_result import StagedResultManifest
-from artisan.schemas.execution.step_admission import StepAdmission
+from artisan.schemas.execution.step_admission import (
+    StepAdmission,
+    StepInfrastructureError,
+)
 from artisan.schemas.orchestration.ownership_resolution import OwnershipResolution
 from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.core.table_schemas import (
@@ -55,6 +58,7 @@ STORED_MODELS: tuple[type[BaseModel], ...] = (
     RetainedReplayDiagnosticRecord,
     StagedResultManifest,
     StepAdmission,
+    StepInfrastructureError,
     StepResultPlan,
     UnitProgress,
 )

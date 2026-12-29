@@ -762,7 +762,9 @@ def test_controller_acceptance_rejects_obsolete_attempt_from_store_blind_worker(
         admitted, _DirectSoftware(), context, working_root=dispatch.working_root
     )
     if change == "cancel":
-        committer.journal.cancel(admitted.attempt)
+        committer.journal.cancel(
+            admitted.attempt, reason="test cancellation", kind="failure"
+        )
     else:
         committer.journal.admit(
             admitted.attempt.model_copy(update={"generation": 1, "attempt": 1}),

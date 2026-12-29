@@ -178,7 +178,9 @@ def test_retained_commit_uses_same_winner_eligibility_for_cancelled_recovery(
         monkeypatch.setattr(committer, "_checkpoint", stop)
         with pytest.raises(RuntimeError, match="stopped after claim"):
             committer.accept(receipt)
-    committer.journal.cancel(receipt.delivery.attempt)
+    committer.journal.cancel(
+        receipt.delivery.attempt, reason="test cancellation", kind="failure"
+    )
     reopened = open_committer(committer.delta_root, fs, storage)
     if claim_first:
         reopened.recover(receipt.delivery.attempt.assignment)
