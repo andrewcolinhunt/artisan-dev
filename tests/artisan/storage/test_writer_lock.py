@@ -182,9 +182,12 @@ def test_children_do_not_keep_the_lock(root: str, start: str) -> None:
 
 def test_forked_child_leaves_the_parents_lock_and_name_in_place(root: str) -> None:
     writer = open_store_writer(root, "run 'a'", fs=FS)
+    assert writer.lock_held
     child = os.fork()
     if child == 0:
         with suppress(BaseException):
+            if writer.lock_held:
+                os._exit(2)
             writer.release()
             try:
                 open_store_writer(root, "run 'child'", fs=FS)
@@ -192,6 +195,7 @@ def test_forked_child_leaves_the_parents_lock_and_name_in_place(root: str) -> No
                 os._exit(0)
         os._exit(1)
     assert os.waitpid(child, 0)[1] == 0
+    assert writer.lock_held
     assert _is_locked(root)
     assert _holder(root)["writers"][0]["name"] == "run 'a'"
     writer.release()
@@ -341,5 +345,25 @@ def test_threads_open_one_store_at_the_same_time(root: str) -> None:
     assert failures == []
     assert len({id(committer._lock) for committer in committers}) == 1
     for committer in committers:
+        assert committer.holds_writer_lock
         committer.close()
+        assert not committer.holds_writer_lock
     assert not _is_locked(root)
+
+
+def test_lock_held_reports_whether_os_lock_was_acquired(
+    root: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer = open_store_writer(root, "run 'locked'", fs=FS)
+    assert writer.lock_held
+    writer.release()
+    assert not writer.lock_held
+
+    def reject(*_args: object) -> None:
+        raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+
+    monkeypatch.setattr(fcntl, "flock", reject)
+    unlocked = open_store_writer(root, "run 'no-flock'", fs=FS)
+    assert not unlocked.lock_held
+    unlocked.release()
+    assert not unlocked.lock_held

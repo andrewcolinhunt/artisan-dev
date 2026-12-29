@@ -11,7 +11,7 @@ records when the complete result is safe to read.
 Every Artisan store contains `_artisan/store.json` with the exact manifest:
 
 ```json
-{"format":"artisan.store","version":3}
+{"format":"artisan.store","version":4}
 ```
 
 The Artisan store records output occurrences, their lineage and associations,
@@ -68,6 +68,7 @@ delta_root/
 │   ├── store.json              Store format and version manifest
 │   ├── writer.lock             Locked by the process that writes to the store
 │   ├── ownership-resolutions/  Immutable operator confirmations for unknown cancellation states
+│   ├── step-errors/            Immutable step-level infrastructure failures
 │   ├── diagnostics/            Non-authoritative delivery, progress, dispatch, and abandonment diagnostics
 │   ├── ...                     Immutable admissions, seals, and commit plans
 │   └── worker_logs/            Provider logs keyed by execution run ID
@@ -385,26 +386,46 @@ may remain.
 (storage-crash-recovery)=
 ## Crash recovery
 
-Recovery finishes results that the controller already selected for acceptance.
 A worker seal proves that a staged result is complete; it does not authorize
-acceptance on its own. The controller first records the winning delivery for an
-exact execution unit, then publishes its table effects and completion record.
+acceptance on its own. Normally the controller records the winning delivery for
+an exact execution unit, then publishes its table effects and completion record.
+If the controller stops after recording that claim, resume or offline repair can
+finish the same result. A second delivery cannot replace it or supply different
+table rows. Repeated recovery converges on the same accepted membership. If
+cancellation wins before a claim, a later worker result remains unaccepted, even
+if sealed.
 
-If the controller stops after that claim, resume or offline repair can finish
-the same result. A second delivery cannot replace it or supply different table
-rows. Repeated recovery converges on the same accepted membership. If cancellation
-wins before a claim, a later worker result remains unaccepted, even if sealed.
+If the controller crashes after workers finish sealing results in `staging_root`
+and before those results are claimed, `PipelineManager.resume()` (with the
+default `recover_staging=True`) and `artisan store abandon-step` can verify and
+adopt valid seals for a non-cancelled interrupted step when this process holds
+the OS writer lock on `_artisan/writer.lock`. Adoption verifies each seal's
+exact delivery location, content digests, referenced stored inputs, and
+uniqueness (two seals naming one attempt are both rejected) before committing
+valid seals in groups.
+
+When every unit of that interrupted `running` step settles during `resume()`,
+Artisan publishes the step with its recorded `failure_policy`, pre-crash unit
+failures, and any step-level infrastructure error, and closes strictly queued
+downstream `pending` steps as `skipped` (`skip_reason="controller_interrupted"`).
+If any unit still lacks a seal, already-adopted units remain committed and
+`resume()` raises `PersistenceIntegrityError` naming the step, unsettled units,
+and `artisan store abandon-step --confirm-terminated`. Damaged seals, damaged
+referenced inputs, or duplicate seals raise `StoreIntegrityError` on `resume()`.
+On filesystems that reject `flock`, or when `abandon-step --take-over` bypasses
+the lock, seal adoption and `pending` auto-close are skipped.
 
 Another run can produce the same artifacts before the interrupted commit is
 recovered. Its later steps read the completed rows and ignore the unfinished ones.
 Recovery then deletes the interrupted commit's own rows for artifacts that a
 completed commit already supplies, after checking that their content is the same.
 
-`PipelineManager.resume()` can recover the selected run's recorded winners and
-restore its accepted state. Creating a new pipeline does not scan orphan staging
-and claim arbitrary prior output. Already accepted results may still be reused
-under ordinary cache rules. Recovery does not restart scientific computation,
-reconnect to a scheduler job, or infer that a recorded running worker has stopped.
+`PipelineManager.resume()` restores the selected run's accepted state after
+finishing claimed commits and adopting eligible seals. Creating a new pipeline
+never scans orphan staging or claims prior output. Already accepted results may
+still be reused under ordinary cache rules. Recovery does not restart scientific
+computation, reconnect to a scheduler job, or infer that a recorded running
+worker has stopped.
 
 Unclaimed, incomplete, or uncertain evidence remains available for diagnosis.
 When inspecting a recovered run, use the
@@ -421,25 +442,36 @@ abandon-step` take a lock on `_artisan/writer.lock`. A second process is refused
 with `StoreInUseError`, which names the run, process, host, and start time of the
 first. Pipelines in one process share the lock and can run at the same time.
 Readers never take it. The operating system releases the lock when the process
-ends, however it ends, so the file never needs to be removed. See
+ends, however it ends, so the file never needs to be removed. On shared
+filesystems where `flock` is only enforced within one host, confirm that any
+controller on another host has stopped before resuming. See
 [a store that another process is writing](../how-to-guides/configuring-execution.md#a-store-that-another-process-is-writing).
 
 Use
 [explicit store repair](../how-to-guides/configuring-execution.md#recovering-from-crashes)
-to inspect evidence read-only, then apply eligible recovery deliberately. The
-supported repair path does not modify incompatible store manifests or fabricate missing decisions.
+to inspect evidence read-only, then apply eligible recovery deliberately.
+`artisan store repair` only finishes already-selected publications; it never
+chooses a new winner, modifies incompatible store manifests, or fabricates
+missing decisions.
 
 When a driver crash leaves a step `pending` or `running` with no frozen terminal
 plan, or when mid-flight cancellation times out into `failed` with
 `cancellation_status=unknown`, `PipelineManager.resume()` blocks new
 submissions until the operator confirms worker termination and runs
 `artisan store abandon-step --confirm-terminated --reason ...` (or
-`abandon_unfinished_step()`). Abandonment fences unresolved assignments so late
-worker seals remain ineligible, publishes a terminal `failed` plan that
-preserves already-accepted winning units for cache reuse, and — when
-`cancellation_status` is `unknown` — writes an immutable `OwnershipResolution`
-record under `_artisan/ownership-resolutions/<step_run_id>.json` without
-mutating historical `steps` rows or fabricating `confirmed` cancellation proof.
+`abandon_unfinished_step()`). For a non-cancelled `running` step when the OS
+writer lock is held (without `--take-over`), abandonment adopts valid staged
+seals first, reports any damaged or duplicate seals in `refused_seals`, and
+fences only the remaining unsettled units so late worker seals remain ineligible.
+Pre-crash unit failure reasons and already-accepted winning units are preserved
+for cache reuse. If every unit settles cleanly without abandonment fences (and
+not under whole-step reuse or cancellation), the step publishes under its
+recorded failure policy without setting `abandoned_by_operator` in
+`StepResult.metadata`, while still recording the audit under
+`_artisan/diagnostics/abandonment/`. When `cancellation_status` is `unknown`,
+abandonment writes an immutable `OwnershipResolution` record under
+`_artisan/ownership-resolutions/<step_run_id>.json` without mutating historical
+`steps` rows or fabricating `confirmed` cancellation proof.
 `export_publication()` accepts validated ownership-resolution records, exporting
 a sanitized resolution summary while preserving historical
 `cancellation_status="unknown"` and omitting `_artisan/diagnostics/` (including

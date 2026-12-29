@@ -285,6 +285,19 @@ class RetainedCommitter:
         """Whether this committer had write access and gave it up."""
         return self.writer is not None and self.writer.released
 
+    @property
+    def holds_writer_lock(self) -> bool:
+        """Whether this committer holds the OS file lock on the store."""
+        return self.writer is not None and self.writer.lock_held
+
+    def clear_cached_proofs(self) -> None:
+        """Drop cached verification watermarks before reading after external writes."""
+        with self._lock, self.journal._lock:
+            self._verified_proof = None
+            self._verified_steps = None
+            self._table_indices.clear()
+            self.journal._verified_journal = None
+
     @contextmanager
     def close_on_failure(self) -> Iterator[None]:
         """Give up the store if the work that would own it fails to start."""

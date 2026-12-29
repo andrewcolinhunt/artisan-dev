@@ -66,6 +66,7 @@ from artisan.orchestration.runners.assignment import (
 from artisan.schemas.enums import CachePolicy, FailurePolicy
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import AssignmentAttempt, SealedDelivery
+from artisan.schemas.execution.assignment_decision import CancelKind
 from artisan.schemas.execution.batch_strategy import BatchStrategy
 from artisan.schemas.execution.cache_reuse import (
     CACHE_REUSE_KEY,
@@ -111,13 +112,15 @@ from artisan.storage.io.admission import (
 )
 from artisan.storage.io.retained_commit import RetainedCommitter, acceptance_groups
 from artisan.storage.io.retained_plan import RetainedCommitPlan
-from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
+from artisan.storage.io.retained_seal import validate_staged_delivery_location
+from artisan.storage.io.step_infrastructure_error import (
+    publish_step_infrastructure_error,
+)
 from artisan.storage.io.step_result_plan import StepUnitFailure
 from artisan.utils._command_supervisor import CLEANUP_SECONDS
 from artisan.utils.command_supervisor import CommandOwnershipError
 from artisan.utils.configuration_secrets import sensitive_environment
 from artisan.utils.external_tools import redact_values
-from artisan.utils.path import uri_join
 
 if TYPE_CHECKING:
     from artisan.orchestration._step_queue import RunSteps
@@ -211,6 +214,7 @@ class UnitStep:
                 assignments=admissions,
             )
             self.tracker.admit(admission)
+            self._step_admitted = True
             reason = ineligible_reason(
                 skip_cache=self.skip_cache,
                 cacheable=admission.recipe.cacheable,
@@ -341,6 +345,8 @@ class UnitStep:
         self._user_cancelled = False
         self._cancel_answered = threading.Event()
         self._closure_unknown = False
+        self._step_admitted = False
+        self._infrastructure_error_recorded = False
         self._worker_crashes_in_a_row = 0
         self._observed_failures: dict[
             int, tuple[AssignmentHandle, StepUnitFailure]
@@ -507,6 +513,7 @@ class UnitStep:
             recipe=plan.recipe,
             software_digest=software_digest,
             assignments=assignments,
+            failure_policy=self.failure_policy,
         )
 
     def _record_reuse_and_select_misses(
@@ -604,6 +611,7 @@ class UnitStep:
                         if unit_infra_error is not None:
                             if infrastructure_error is None:
                                 infrastructure_error = unit_infra_error
+                                self._record_infrastructure_error(infrastructure_error)
                             stop_reason = (
                                 "a unit infrastructure failure stopped dispatch"
                             )
@@ -618,6 +626,10 @@ class UnitStep:
                 ownership = self._pack_ownership(running.handles)
                 if ownership == OwnershipState.UNKNOWN:
                     self._closure_unknown = True
+                    self._record_infrastructure_error(
+                        "Assignment cleanup could not be confirmed",
+                        suppress_errors=True,
+                    )
                     self._stop.set()
                 if ownership != OwnershipState.CLOSED or any(
                     attempt not in observed for attempt in running.units
@@ -636,6 +648,7 @@ class UnitStep:
                 if self.failure_policy == FailurePolicy.FAIL_FAST:
                     if infrastructure_error is None and not running.exit_failed_unit:
                         infrastructure_error = running.exit_cause
+                        self._record_infrastructure_error(infrastructure_error)
                 elif (
                     stop_reason is None
                     and self._worker_crashes_in_a_row >= MAX_WORKER_CRASHES_IN_A_ROW
@@ -645,20 +658,55 @@ class UnitStep:
                         "stopped dispatch"
                     )
                     infrastructure_error = f"{stop_reason}. Last: {running.exit_cause}"
+                    self._record_infrastructure_error(infrastructure_error)
             active = retained
             if self._stop.is_set():
                 stop_reason = "execution stopped"
             if stop_reason is not None:
-                for unit in (unit for pack in pending for unit in pack):
-                    attempt = unit.admission.attempt
-                    failures[attempt.assignment.unit_index] = StepUnitFailure(
-                        error=_UNIT_CANCELLED
-                        if attempt in self._cancelled_units
-                        else f"not started: {stop_reason}"
+                dropped = [unit for pack in pending for unit in pack]
+                if dropped:
+                    drop_reason = f"not started: {stop_reason}"
+                    drop_kind: CancelKind = (
+                        "step_cancel"
+                        if self._user_cancelled
+                        else (
+                            "infrastructure"
+                            if infrastructure_error is not None
+                            else "failure"
+                        )
                     )
+                    to_cancel = [
+                        unit.admission.attempt
+                        for unit in dropped
+                        if unit.admission.attempt not in self._cancelled_units
+                    ]
+                    if to_cancel:
+                        self.tracker.committer.journal.cancel_many(
+                            to_cancel, reason=drop_reason, kind=drop_kind
+                        )
+                    for unit in dropped:
+                        attempt = unit.admission.attempt
+                        failures[attempt.assignment.unit_index] = StepUnitFailure(
+                            error=_UNIT_CANCELLED
+                            if attempt in self._cancelled_units
+                            else drop_reason
+                        )
                 pending.clear()
             if self._stop.is_set():
-                outcome = self._cancel_live()
+                cancel_kind: CancelKind
+                if self._user_cancelled:
+                    cancel_reason = "Step cancelled by user"
+                    cancel_kind = "step_cancel"
+                elif self._closure_unknown:
+                    cancel_reason = "Assignment cleanup could not be confirmed"
+                    cancel_kind = "infrastructure"
+                    self._record_infrastructure_error(
+                        cancel_reason, suppress_errors=True
+                    )
+                else:
+                    cancel_reason = "Stopped after sibling unit failed"
+                    cancel_kind = "failure"
+                outcome = self._cancel_live(reason=cancel_reason, kind=cancel_kind)
                 if outcome.status == CancellationStatus.UNKNOWN:
                     for running in active:
                         for attempt in running.units:
@@ -1022,7 +1070,9 @@ class UnitStep:
             index = handle.attempt.assignment.unit_index
             if self.progress:
                 self.progress.failure(diagnostic, index, None)
-            committer.journal.cancel(handle.attempt)
+            committer.journal.cancel(
+                handle.attempt, reason=diagnostic, kind="infrastructure"
+            )
             failures[index] = StepUnitFailure(error=diagnostic)
             return diagnostic
         except WorkerExitError as error:
@@ -1048,7 +1098,14 @@ class UnitStep:
                 if pack_aborted
                 else self._diagnostic(error)
             )
-            committer.journal.cancel(handle.attempt)
+            cancel_kind: CancelKind = (
+                "step_cancel"
+                if self._user_cancelled
+                else ("infrastructure" if pack_aborted else "failure")
+            )
+            committer.journal.cancel(
+                handle.attempt, reason=diagnostic, kind=cancel_kind
+            )
             failures[index] = StepUnitFailure(error=diagnostic)
             if self.failure_policy == FailurePolicy.FAIL_FAST:
                 self._stop.set()
@@ -1075,7 +1132,12 @@ class UnitStep:
             self._observed_failures[index] = handle, failure
             if self.progress:
                 self.progress.failure(failure.error, index, delivery)
-            committer.journal.cancel(handle.attempt)
+            committer.journal.cancel(
+                handle.attempt,
+                reason=failure.error,
+                kind="failure",
+                failed_delivery=delivery,
+            )
             failures[index] = StepUnitFailure(error=failure.error)
             if self.failure_policy == FailurePolicy.FAIL_FAST:
                 self._stop.set()
@@ -1086,28 +1148,7 @@ class UnitStep:
         if receipt.delivery.attempt != handle.attempt:
             msg = "Runner returned a delivery for another assignment attempt"
             raise ValueError(msg)
-        expected_seal_uri = uri_join(
-            str(self.dispatch.staging_root),
-            receipt.delivery.delivery_id,
-            RETAINED_SEAL_FILENAME,
-        )
-        delivery_dir = self.dispatch.staging_root / receipt.delivery.delivery_id
-        seal_path = delivery_dir / RETAINED_SEAL_FILENAME
-        resolved_expected = (
-            self.dispatch.staging_root.resolve()
-            / receipt.delivery.delivery_id
-            / RETAINED_SEAL_FILENAME
-        )
-        if (
-            receipt.seal_uri != expected_seal_uri
-            or delivery_dir.is_symlink()
-            or seal_path.is_symlink()
-            or seal_path.resolve() != resolved_expected
-        ):
-            msg = (
-                "Runner returned a sealed delivery outside the configured staging root"
-            )
-            raise ValueError(msg)
+        validate_staged_delivery_location(receipt, self.dispatch.staging_root)
         self._publish_handle_diagnostics(handle)
         if admission_ref is not None:
             record_replay_configuration(
@@ -1201,7 +1242,9 @@ class UnitStep:
     ) -> list[SealedDelivery]:
         """Fence units of a stopped group; return those already recorded as winners."""
         states = self.tracker.committer.journal.cancel_many(
-            [receipt.delivery.attempt for receipt in receipts]
+            [receipt.delivery.attempt for receipt in receipts],
+            reason="Assignment was fenced before controller acceptance",
+            kind="step_cancel",
         )
         claimed = []
         for receipt, state in zip(receipts, states, strict=True):
@@ -1244,7 +1287,9 @@ class UnitStep:
                 running.unstarted.append(running.units[attempt])
                 return
             self._publish_handle_diagnostics(handle)
-            self.tracker.committer.journal.cancel(attempt)
+            self.tracker.committer.journal.cancel(
+                attempt, reason=failure, kind="failure"
+            )
             failures[index] = StepUnitFailure(error=failure)
 
     @property
@@ -1314,7 +1359,7 @@ class UnitStep:
                 CancellationStatus.REJECTED,
                 "Step has already selected its terminal result",
             )
-        outcome = self._cancel_live()
+        outcome = self._cancel_live(reason="Step cancelled by user", kind="step_cancel")
         if time.monotonic() >= deadline:
             self._closure_unknown = True
             return CancellationAcknowledgement(
@@ -1344,7 +1389,9 @@ class UnitStep:
                 return prior
             if self._is_decided(attempt):
                 return _UNIT_DECIDED
-            self.tracker.committer.journal.cancel(attempt)
+            self.tracker.committer.journal.cancel(
+                attempt, reason=_UNIT_CANCELLED, kind="failure"
+            )
             handle = next(
                 item for item in reversed(self.handles) if item.attempt == attempt
             )
@@ -1388,16 +1435,21 @@ class UnitStep:
             or state.reuse is not None
         )
 
-    def _cancel_live(self) -> CancellationAcknowledgement:
+    def _cancel_live(
+        self, *, reason: str, kind: CancelKind
+    ) -> CancellationAcknowledgement:
         with self.lock:
             references = tuple(self._admissions)
             handles = tuple(self._handles)
             self._cancel_deadline = self._cancel_deadline or (
                 time.monotonic() + CLEANUP_SECONDS
             )
-        self.tracker.committer.journal.cancel_many(
-            [reference.attempt for reference in references]
-        )
+        if references:
+            self.tracker.committer.journal.cancel_many(
+                [reference.attempt for reference in references],
+                reason=reason,
+                kind=kind,
+            )
         outcomes = []
         for handle in handles:
             try:
@@ -1429,21 +1481,29 @@ class UnitStep:
             self._record_cancellation(CancellationStatus.REQUESTED)
             self._record_cancellation(CancellationStatus.UNKNOWN)
         elif self._user_cancelled:
+            self._record_cancellation(CancellationStatus.REQUESTED)
             self._record_cancellation(CancellationStatus.CONFIRMED)
 
     def _finish_error(self, error: Exception, started: float) -> StepResult:
+        diagnostic = self._diagnostic(error)
         if self.progress and not self._user_cancelled:
-            self.progress.failure(self._diagnostic(error), step_error=True)
+            self.progress.failure(diagnostic, step_error=True)
+        if not self._user_cancelled:
+            self._record_infrastructure_error(diagnostic, suppress_errors=True)
         self._stop.set()
+        cancel_reason = "Step cancelled by user" if self._user_cancelled else diagnostic
+        cancel_kind: CancelKind = (
+            "step_cancel" if self._user_cancelled else "infrastructure"
+        )
         while True:
-            outcome = self._cancel_live()
+            outcome = self._cancel_live(reason=cancel_reason, kind=cancel_kind)
             if outcome.status == CancellationStatus.UNKNOWN or self._handles_settled():
                 break
             time.sleep(0.02)
         failures = self._terminal_failures(
             {
                 reference.attempt.assignment.unit_index: StepUnitFailure(
-                    error=self._diagnostic(error)
+                    error=diagnostic
                 )
                 for reference in self._admissions
             }
@@ -1461,11 +1521,34 @@ class UnitStep:
             failures=failures,
             duration_seconds=time.monotonic() - started,
             failure_policy=self.failure_policy,
-            infrastructure_error=None
-            if self._user_cancelled
-            else self._diagnostic(error),
+            infrastructure_error=None if self._user_cancelled else diagnostic,
             extra_metadata=self._reuse_metadata(),
         )
+
+    def _record_infrastructure_error(
+        self, error: str, *, suppress_errors: bool = False
+    ) -> None:
+        if not self._step_admitted or self._infrastructure_error_recorded:
+            return
+        committer = self.tracker.committer
+        try:
+            with committer._lock:
+                publish_step_infrastructure_error(
+                    self.record.step_run_id,
+                    error,
+                    delta_root=committer.delta_root,
+                    fs=committer.fs,
+                )
+            self._infrastructure_error_recorded = True
+        except Exception:
+            if not suppress_errors:
+                raise
+            with suppress(Exception):
+                _LOGGER.warning(
+                    "Could not record step infrastructure error for %s",
+                    self.record.step_run_id,
+                    exc_info=True,
+                )
 
     def _terminal_failures(
         self, failures: dict[int, StepUnitFailure]
@@ -1529,7 +1612,10 @@ class UnitStep:
             raise CancelledError()
 
     def _cancel_unadmitted(self) -> StepResult:
-        self._cancel_live()
+        self._cancel_live(
+            reason="Step cancelled before its units were admitted",
+            kind="step_cancel",
+        )
         self._settle_cancellation()
         state = self.tracker.current_state(self.record.step_run_id)
         if self._closure_unknown and state.status == StepStatus.PENDING:
@@ -1557,8 +1643,12 @@ class UnitStep:
             return self._cancel_unadmitted()
         if self.progress:
             self.progress.failure(self._diagnostic(error), step_error=True)
-        for reference in self._admissions:
-            self.tracker.committer.journal.cancel(reference.attempt)
+        if self._admissions:
+            self.tracker.committer.journal.cancel_many(
+                [reference.attempt for reference in self._admissions],
+                reason=self._diagnostic(error),
+                kind="infrastructure",
+            )
         state = self.tracker.current_state(self.record.step_run_id)
         if state.status in TERMINAL_STEP_STATUSES:
             return state.to_step_result()

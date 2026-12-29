@@ -259,11 +259,18 @@ confirm cleanup locally and on a remote provider.
 
 ## Crash recovery
 
-Resume can finish publication of results the controller already selected before
-the interruption. Creating a new pipeline does not adopt orphan staging, and
-repair cannot turn an unclaimed worker result into success after cancellation.
-Incomplete evidence stays in place; unresolved ownership or integrity conflicts
-prevent unsafe continuation.
+When a controller stops after workers finish sealing results in staging,
+`PipelineManager.resume()` verifies and adopts valid seals for an interrupted
+non-cancelled step (when this process holds the OS writer lock), publishes the
+step if every unit settles, and closes strictly queued downstream `pending`
+steps as `skipped` (`skip_reason="controller_interrupted"`). If any unit still
+lacks a seal, `resume()` keeps the seals it adopted and blocks until you confirm
+worker termination and run `artisan store abandon-step`. Creating a new pipeline
+never adopts orphan staging, a cancelled step or unit never adopts an unclaimed
+late seal, and `artisan store repair` only finishes results the controller
+already selected before the interruption. Incomplete evidence stays in place;
+damaged seals, damaged referenced inputs, duplicate seals, or unresolved
+ownership prevent unsafe continuation.
 
 Confirm that the old orchestrator has stopped before reopening its roots. See
 [Crash recovery](storage-and-delta-lake.md#storage-crash-recovery) for the independent

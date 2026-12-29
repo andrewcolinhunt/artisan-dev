@@ -78,6 +78,29 @@ User-facing changes are recorded here using
 
 ### Changed
 
+- **Store format version 4.** `_artisan/store.json` now uses `"version":4`. Step
+  admissions record the step's `failure_policy`, assignment cancellation decisions
+  record `cancel_reason`, `cancel_kind`, and `failed_delivery_id`, and step-level
+  infrastructure failures persist under `_artisan/step-errors/` so crash recovery
+  reconstructs the same step outcome and failure details. Start a new store root
+  rather than editing `_artisan/store.json`.
+- **`PipelineManager.resume()` and `artisan store abandon-step` adopt verified
+  sealed results after a controller crash.** When the controller dies after
+  workers seal results in `staging_root` and before those results are committed,
+  `resume()` verifies and commits valid seals (including referenced stored inputs
+  and duplicate-seal detection) when this process holds the OS writer lock and the
+  step was not cancelled. If every unit settles, `resume()` publishes the step
+  with its recorded failure policy and closes strictly queued downstream `pending`
+  steps as `skipped` (`skip_reason="controller_interrupted"`). If any unit still
+  lacks a seal, `resume()` keeps the seals it already adopted and raises
+  `PersistenceIntegrityError` naming the step, unsettled units, and
+  `artisan store abandon-step --confirm-terminated`. `abandon-step` also adopts
+  valid seals before fencing missing or invalid units (unless `--take-over` is set
+  or OS file locks are unsupported), publishes cleanly without
+  `abandoned_by_operator` when every unit settles without abandonment fences, and
+  adds `adopted_units` and `refused_seals` to `AbandonStepResult`.
+  `artisan store repair` still never chooses a new winner. See
+  [Crash recovery](docs/concepts/storage-and-delta-lake.md#storage-crash-recovery).
 - **A step is reused when it receives equal content, whichever step produced it.**
   Before, a step ran again whenever an earlier step had run again, even with the same
   output. The settings, the software, and the content, names, roles and order of the

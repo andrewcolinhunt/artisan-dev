@@ -169,10 +169,11 @@ def _verify_terminal(
         raise StoreIntegrityError(msg)
 
 
-def _verify_input_content(source: StepResultPlan, read: RetainedReadSnapshot) -> None:
-    """Verify the content of inputs that the accepted units hold by reference."""
-    assert isinstance(source.selection, CurrentStepUnits)
-    for unit in source.selection.units:
+def _verify_units_input_content(
+    units: Sequence[StepUnitResolution], read: RetainedReadSnapshot
+) -> None:
+    """Verify the content of inputs that accepted units hold by reference."""
+    for unit in units:
         if unit.receipt is None:
             continue
         record = read_admission_record(
@@ -180,6 +181,12 @@ def _verify_input_content(source: StepResultPlan, read: RetainedReadSnapshot) ->
         )
         if record.inputs_by_reference:
             read.require_stored_content(record.boundary)
+
+
+def _verify_input_content(source: StepResultPlan, read: RetainedReadSnapshot) -> None:
+    """Verify the content of inputs that the accepted units hold by reference."""
+    assert isinstance(source.selection, CurrentStepUnits)
+    _verify_units_input_content(source.selection.units, read)
 
 
 def _output_roles(plan: StepResultPlan) -> list[str]:
@@ -361,14 +368,19 @@ class RetainedStepResults:
                 ):
                     msg = "Whole-step reuse cannot replace a current decision or fence"
                     raise StoreIntegrityError(msg)
+            fenced_states = self.committer.journal.cancel_many(
+                [reference.attempt for reference in admission.assignments],
+                reason="Step reused an earlier completed result",
+                kind="whole_step_reuse",
+            )
             fences = tuple(
                 StepUnitFence(
                     admission=reference,
-                    decision_sequence=self.committer.journal.cancel(
-                        reference.attempt
-                    ).sequence,
+                    decision_sequence=fenced.sequence,
                 )
-                for reference in admission.assignments
+                for reference, fenced in zip(
+                    admission.assignments, fenced_states, strict=True
+                )
             )
             self._checkpoint("reuse_fenced")
             selection = WholeStepReuse(
@@ -433,9 +445,10 @@ class RetainedStepResults:
         *,
         failures: Mapping[int, StepUnitFailure] | None = None,
         duration_seconds: float | None = None,
-        failure_policy: FailurePolicy = FailurePolicy.CONTINUE,
+        failure_policy: FailurePolicy | None = None,
         infrastructure_error: str | None = None,
         extra_metadata: Mapping[str, Any] | None = None,
+        verify_input_content: bool = False,
     ) -> StepResult:
         """Fence observed failures and publish one current, complete step summary."""
         with self.committer._lock, self.tracker._lock:
@@ -460,12 +473,17 @@ class RetainedStepResults:
                         "Step completion requires a final cancellation acknowledgement"
                     )
                     raise ValueError(msg)
+                resolved_policy = (
+                    admission.failure_policy
+                    if failure_policy is None
+                    else failure_policy
+                )
                 units, journal_mutated = self._resolve(admission, failures or {})
                 succeeded = sum(unit.receipt is not None for unit in units)
                 status = classify_step_status(
                     succeeded,
                     len(units) - succeeded,
-                    failure_policy,
+                    resolved_policy,
                     infrastructure_error=infrastructure_error is not None,
                     cancellation_status=state.cancellation_status,
                 )
@@ -512,14 +530,24 @@ class RetainedStepResults:
                 if not journal_mutated:
                     terminal, controls, control_state = (
                         self._capture_terminal_candidate(
-                            read, step_run_id, admission, units, result
+                            read,
+                            step_run_id,
+                            admission,
+                            units,
+                            result,
+                            verify_input_content=verify_input_content,
                         )
                     )
             if journal_mutated:
                 with self.committer._read_snapshot() as read:
                     terminal, controls, control_state = (
                         self._capture_terminal_candidate(
-                            read, step_run_id, admission, units, result
+                            read,
+                            step_run_id,
+                            admission,
+                            units,
+                            result,
+                            verify_input_content=verify_input_content,
                         )
                     )
             assert terminal is not None
@@ -529,7 +557,7 @@ class RetainedStepResults:
                 admission,
                 CurrentStepUnits(
                     units=units,
-                    failure_policy=failure_policy,
+                    failure_policy=resolved_policy,
                     infrastructure_error=infrastructure_error,
                 ),
                 result,
@@ -691,7 +719,12 @@ class RetainedStepResults:
                     raise StoreIntegrityError(msg)
                 if not state.cancelled:
                     journal_mutated = True
-                state = self.committer.journal.cancel(selected_admission.attempt)
+                state = self.committer.journal.cancel(
+                    selected_admission.attempt,
+                    reason=failures[index].error,
+                    kind="failure",
+                    failed_delivery=delivery,
+                )
             selected = state.reuse or state.winner
             if selected is not None:
                 resolutions.append(
@@ -723,6 +756,8 @@ class RetainedStepResults:
         admission: StepAdmission,
         units: tuple[StepUnitResolution, ...],
         result: StepResult,
+        *,
+        verify_input_content: bool = False,
     ) -> tuple[pl.DataFrame, pl.DataFrame, tuple[str, int]]:
         history = read_step_attempt(read, step_run_id)
         if read_step_admission_for(self.committer, history.state) != admission:
@@ -732,6 +767,8 @@ class RetainedStepResults:
             unit.receipt for unit in units if unit.receipt is not None
         ):
             read.verified_plan(receipt)
+        if verify_input_content:
+            _verify_units_input_content(units, read)
         terminal = self.tracker._terminal_candidate(
             step_run_id,
             StepStatus.RUNNING,

@@ -255,7 +255,10 @@ def test_failed_outer_step_still_lists_its_actual_successful_execution(
     committer: RetainedCommitter, tmp_path: Path
 ) -> None:
     results, admission, receipts = prepare_scientific(
-        committer, retained_case(tmp_path, kind="alias"), count=2
+        committer,
+        retained_case(tmp_path, kind="alias"),
+        count=2,
+        failure_policy=FailurePolicy.FAIL_FAST,
     )
     committer.accept(receipts[0])
     results.publish_step_result(

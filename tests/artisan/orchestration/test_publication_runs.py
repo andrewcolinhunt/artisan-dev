@@ -432,7 +432,9 @@ def test_unresolved_claim_is_not_inferred_complete_from_worker_seal(
         with pytest.raises(RuntimeError, match="durable claim"):
             committer.accept(receipt)
     if cancelled:
-        committer.journal.cancel(receipt.delivery.attempt)
+        committer.journal.cancel(
+            receipt.delivery.attempt, reason="test cancellation", kind="failure"
+        )
     with pytest.raises(StoreIntegrityError, match="unresolved"):
         _export(committer, tmp_path / "bundle")
     assert not (tmp_path / "bundle").exists()
@@ -444,7 +446,9 @@ def test_unit_without_a_result_blocks_export_only_until_it_is_fenced(
     _, receipt = admit_case(committer, tmp_path, kind="alias")
     with pytest.raises(StoreIntegrityError, match="unresolved"):
         _export(committer, tmp_path / "bundle")
-    committer.journal.cancel(receipt.delivery.attempt)
+    committer.journal.cancel(
+        receipt.delivery.attempt, reason="test cancellation", kind="failure"
+    )
     _export(committer, tmp_path / "bundle")
 
 

@@ -42,7 +42,9 @@ def test_both_retained_caches_preserve_current_order_without_claiming_reuse(
     _, second = admit_read_case(committer, _case(2), step_run_id="b" * 32)
     committer.accept(first)
     committer.accept(second)
-    committer.journal.cancel(first.delivery.attempt)
+    committer.journal.cancel(
+        first.delivery.attempt, reason="test cancellation", kind="failure"
+    )
     current = [
         admit_read_case(
             committer,
@@ -103,7 +105,9 @@ def test_both_retained_caches_reject_changed_or_ineligible_current_work(
         replay_of="e" * 32 if change == "diagnostic" else None,
     )
     if change == "cancelled":
-        committer.journal.cancel(current.attempt)
+        committer.journal.cancel(
+            current.attempt, reason="test cancellation", kind="failure"
+        )
     assert lookup_unit_hits([current], reader=reader) == ()
 
 

@@ -67,6 +67,7 @@ def _prepare(
     cacheable: bool = True,
     replay_of: str | None = None,
     software_digest: str = "c" * 64,
+    failure_policy: FailurePolicy = FailurePolicy.CONTINUE,
 ) -> tuple[RetainedStepResults, StepAdmission, tuple[SealedDelivery, ...]]:
     case = retained_case(scratch, kind=kind)
     if roles is not None:
@@ -138,6 +139,7 @@ def _prepare(
         recipe=recipe,
         software_digest=software_digest,
         assignments=tuple(item[0] for item in admitted),
+        failure_policy=failure_policy,
     )
     tracker.admit(admission)
     return RetainedStepResults(tracker), admission, tuple(item[1] for item in admitted)
@@ -194,6 +196,8 @@ def test_whole_partial_step_reuse_preserves_failed_slots_and_original_outputs(
         state = committer.journal.state(reference.attempt.assignment)
         assert state is not None
         assert state.cancelled
+        assert state.cancel_kind == "whole_step_reuse"
+        assert state.cancel_reason
         assert state.winner is None
         assert state.reuse is None
 
@@ -693,14 +697,13 @@ def test_failure_policy_preserves_units_but_withholds_failed_step_outputs(
     raw_backend_fs: Backend, tmp_path: Path, infrastructure: bool
 ) -> None:
     committer = _committer(raw_backend_fs)
-    results, admission, receipts = _prepare(committer, tmp_path)
+    policy = FailurePolicy.CONTINUE if infrastructure else FailurePolicy.FAIL_FAST
+    results, admission, receipts = _prepare(committer, tmp_path, failure_policy=policy)
     committer.accept(receipts[0])
     final = results.publish_step_result(
         admission.step_run_id,
         failures={1: StepUnitFailure(error="tool failed")},
-        failure_policy=FailurePolicy.CONTINUE
-        if infrastructure
-        else FailurePolicy.FAIL_FAST,
+        failure_policy=policy,
         infrastructure_error="provider transport failed" if infrastructure else None,
     )
     assert final.status == StepStatus.FAILED
@@ -1117,7 +1120,12 @@ def test_stale_failed_delivery_does_not_fence_current_admission(
 def test_failed_source_duplicate_identity_across_completed_owners_rejects(
     raw_backend_fs: Backend, tmp_path: Path
 ) -> None:
+    from artisan.schemas.orchestration.step_result import StepResult
     from artisan.storage.core.execution_source import read_execution_source
+    from artisan.storage.io.step_result_plan import (
+        StepUnitResolution,
+        publish_step_result_plan,
+    )
 
     committer = _committer(raw_backend_fs)
     first, admitted, _ = _prepare(committer, tmp_path / "first", count=1)
@@ -1130,11 +1138,64 @@ def test_failed_source_duplicate_identity_across_completed_owners_rejects(
         committer, tmp_path / "second", count=1, step_run_id="b" * 32
     )
     duplicate = delivery.model_copy(update={"attempt": admitted.assignments[0].attempt})
-    second.publish_step_result(
-        admitted.step_run_id,
-        failures={
-            0: StepUnitFailure(error="second failure", failed_delivery=duplicate)
-        },
+    # Journal enforces uniqueness of failed_delivery_id at write time.
+    with pytest.raises(StoreIntegrityError, match="already recorded for another"):
+        second.publish_step_result(
+            admitted.step_run_id,
+            failures={
+                0: StepUnitFailure(error="second failure", failed_delivery=duplicate)
+            },
+        )
+    # Reader defense-in-depth also rejects two completed plans sharing a delivery_id.
+    state = committer.journal.cancel(
+        admitted.assignments[0].attempt, reason="second failure", kind="failure"
     )
+    resolution = StepUnitResolution(
+        admission=admitted.assignments[0],
+        decision_sequence=state.sequence,
+        error="second failure",
+        failed_delivery=duplicate,
+    )
+    current_state = second.tracker.current_state(admitted.step_run_id)
+    result = StepResult(
+        step_run_id=admitted.step_run_id,
+        step_number=admitted.step_number,
+        step_name=current_state.step_name,
+        status=StepStatus.FAILED,
+        error="second failure",
+        total_count=1,
+        succeeded_count=0,
+        failed_count=1,
+        metadata={**current_state.metadata, "step_admission_digest": admitted.digest},
+    )
+    with committer._read_snapshot() as read:
+        terminal, _, _ = second._capture_terminal_candidate(
+            read, admitted.step_run_id, admitted, (resolution,), result
+        )
+    plan = publish_step_result_plan(
+        admitted,
+        CurrentStepUnits(units=(resolution,), failure_policy=admitted.failure_policy),
+        result,
+        terminal,
+        delta_root=committer.delta_root,
+        fs=committer.fs,
+    )
+    second._complete_published_plan(plan)
     with pytest.raises(StoreIntegrityError, match="multiple completed source owners"):
         read_execution_source(committer, delivery.delivery_id)
+
+
+def test_step_result_plan_rejects_failure_policy_mismatch(
+    raw_backend_fs: Backend, tmp_path: Path
+) -> None:
+    committer = _committer(raw_backend_fs)
+    results, admission, receipts = _prepare(
+        committer, tmp_path, count=2, failure_policy=FailurePolicy.FAIL_FAST
+    )
+    committer.accept(receipts[0])
+    with pytest.raises(ValueError, match="failure policy differs"):
+        results.publish_step_result(
+            admission.step_run_id,
+            failures={1: StepUnitFailure(error="boom")},
+            failure_policy=FailurePolicy.CONTINUE,
+        )

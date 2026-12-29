@@ -56,7 +56,7 @@ def test_states_scans_once_and_never_reuses_an_earlier_snapshot(
     first, second, missing = (_attempt(index) for index in range(3))
     journal.admit(first, admission_digest="e" * 32)
     journal.admit(second, admission_digest="f" * 32)
-    journal.cancel(first)
+    journal.cancel(first, reason="test cancellation", kind="failure")
     owners = [item.assignment for item in (first, second, missing, first)]
     expected = {owner: journal.state(owner) for owner in owners}
     scans = []
@@ -79,7 +79,7 @@ def test_states_scans_once_and_never_reuses_an_earlier_snapshot(
     assert len(scans) == 1
     with pytest.raises(TypeError):
         observed[first.assignment] = None
-    journal.cancel(second)
+    journal.cancel(second, reason="test cancellation", kind="failure")
     updated = journal.states(owners)
     assert updated[second.assignment].cancelled
     assert not observed[second.assignment].cancelled

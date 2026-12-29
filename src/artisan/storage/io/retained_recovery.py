@@ -50,10 +50,7 @@ def apply_retained_repair(
     Abandoned selections and uncertain worker ownership remain unchanged.
     """
     with committer._lock:
-        committer._verified_proof = None
-        committer._verified_steps = None
-        committer._table_indices.clear()
-        committer.journal._verified_journal = None
+        committer.clear_cached_proofs()
         before = inspect_retained_store(committer, staging_root=staging_root)
         if before.blocking:
             return before

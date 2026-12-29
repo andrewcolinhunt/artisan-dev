@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.schemas.composites.plan import ExecutionRecipe
+from artisan.schemas.enums import FailurePolicy
 from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import ContentDigest, SoftwareDigest
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
@@ -32,6 +33,7 @@ class StepAdmission(BaseModel):
     recipe: ExecutionRecipe
     software_digest: SoftwareDigest | None
     assignments: tuple[AdmissionReference, ...]
+    failure_policy: FailurePolicy = FailurePolicy.CONTINUE
 
     @model_validator(mode="after")
     def _validate_membership(self) -> StepAdmission:
@@ -67,3 +69,22 @@ class StepAdmission(BaseModel):
             b"artisan.step-admission\0"
             + canonical_json_bytes(self.model_dump(mode="json"))
         )
+
+
+class StepInfrastructureError(BaseModel):
+    """Durable step-level infrastructure failure recorded before terminal publication.
+
+    Stored immutably under ``_artisan/step-errors/<step_run_id>.json`` so recovery
+    preserves a step-level infrastructure error even when all failed units were
+    already cancelled before the step error occurred.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, revalidate_instances="always"
+    )
+
+    domain: Literal["artisan.step-infrastructure-error"] = (
+        "artisan.step-infrastructure-error"
+    )
+    step_run_id: ContentDigest
+    error: str = Field(min_length=1, strict=True)
