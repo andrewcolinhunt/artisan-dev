@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -15,8 +16,10 @@ import polars as pl
 
 from artisan.operations.curator import (
     ConsolidateAppendables,
+    DeclareLineage,
     Filter,
     IngestCSV,
+    IngestPipelineStep,
     Merge,
 )
 from artisan.operations.examples import (
@@ -29,6 +32,7 @@ from artisan.orchestration.engine.retained_step_results import RetainedStepResul
 from artisan.orchestration.runners import LocalRunner
 from artisan.orchestration.runners.assignment import AssignmentHandle
 from artisan.orchestration.step_future import StepFuture
+from artisan.schemas.enums import GroupByStrategy
 from artisan.storage.io.retained_commit import RetainedCommitter
 
 INTERRUPTED = 41
@@ -87,6 +91,34 @@ def submit_consolidation(pipeline: PipelineManager, source: StepFuture) -> StepF
     )
 
 
+def submit_declare_lineage(pipeline: PipelineManager, source: StepFuture) -> StepFuture:
+    """Submit a curator that declares explicit edges between existing artifacts."""
+    return pipeline.submit(
+        DeclareLineage,
+        inputs={
+            "parents": source.output("datasets"),
+            "children": source.output("metrics"),
+        },
+        params={"pairing": GroupByStrategy.ZIP},
+        name="selected",
+    )
+
+
+def submit_ingest_pipeline_step(
+    pipeline: PipelineManager, source_delta_root: str, source_run_id: str
+) -> StepFuture:
+    """Submit a curator that imports accepted outputs from another store."""
+    return pipeline.submit(
+        IngestPipelineStep,
+        params={
+            "source_delta_root": source_delta_root,
+            "source_run_id": source_run_id,
+            "source_step": 0,
+        },
+        name="selected",
+    )
+
+
 def submit_group(pipeline: PipelineManager, source: StepFuture) -> StepFuture:
     """Submit two units whose worker returns only when both can commit together."""
     launch = LocalRunner.launch
@@ -113,9 +145,16 @@ def submit_group(pipeline: PipelineManager, source: StepFuture) -> StepFuture:
 
 
 def interrupt_pipeline(
-    root: Path, operation: str, module: str | None, location: str
+    root: Path,
+    operation: str,
+    module: str | None,
+    location: str,
+    *,
+    queued_after: int = 0,
+    external_source: tuple[str, str] | None = None,
 ) -> tuple[str, str]:
     """Kill a run in its own process and return its run and step identities."""
+    root.mkdir(parents=True, exist_ok=True)
     (root / "source.csv").write_text("value\n1\n2\n")
     process = subprocess.run(
         [sys.executable, "-m", "fixtures.interrupted_pipeline"],
@@ -125,6 +164,8 @@ def interrupt_pipeline(
                 "operation": operation,
                 "module": module,
                 "location": location,
+                "queued_after": queued_after,
+                "external_source": list(external_source) if external_source else None,
             }
         ),
         text=True,
@@ -134,9 +175,13 @@ def interrupt_pipeline(
         env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
     )
     assert process.returncode == INTERRUPTED, process.stderr
+    target_name = (
+        "source"
+        if operation in {"generate", "ingest"}
+        else ("group" if operation == "group" else "selected")
+    )
     steps = pl.read_delta(str(root / "delta/orchestration/steps")).filter(
-        pl.col("step_name")
-        == ("source" if operation in {"generate", "ingest"} else "selected")
+        pl.col("step_name") == target_name
     )
     return steps["pipeline_run_id"][0], steps["step_run_id"][0]
 
@@ -154,13 +199,27 @@ def _exit_after_table(module_name: str, table_path: str) -> None:
     module.apply_table_effect = apply_then_exit
 
 
-def _exit_at_boundary(location: str) -> None:
+def _exit_at_boundary(location: str, *, ready: threading.Event | None = None) -> None:
+    if location == "before_accept":
+
+        def exit_before_accept(self: Any, receipts: Any, **kwargs: Any) -> Any:
+            if ready is not None:
+                ready.wait(timeout=30)
+            os._exit(INTERRUPTED)
+
+        RetainedCommitter.accept_group = exit_before_accept  # type: ignore[method-assign]
+        return
+
     def checkpoint(reached: str, _receipt: Any, table_path: str | None) -> None:
         if location in (reached, table_path):
+            if ready is not None:
+                ready.wait(timeout=30)
             os._exit(INTERRUPTED)
 
     def step_checkpoint(_results: RetainedStepResults, reached: str) -> None:
         if location == f"step_{reached}":
+            if ready is not None:
+                ready.wait(timeout=30)
             os._exit(INTERRUPTED)
 
     RetainedCommitter._checkpoint = staticmethod(checkpoint)
@@ -170,22 +229,58 @@ def _exit_at_boundary(location: str) -> None:
 def main() -> None:
     request = json.load(sys.stdin)
     root = Path(request["root"])
+    operation = request["operation"]
+    queued_after = int(request.get("queued_after", 0))
+    external_source = request.get("external_source")
+    ready = threading.Event()
+    if queued_after == 0:
+        ready.set()
     with open_pipeline(root, "interrupted") as pipeline:
-        if request["operation"] not in {"generate", "ingest"}:
-            source = submit_source(pipeline, request["operation"], root)
+        source: StepFuture | None = None
+        if operation not in {
+            "generate",
+            "ingest",
+            "ingest_pipeline_step",
+        }:
+            source = submit_source(pipeline, operation, root)
             source.result()
         if request["module"] is None:
-            _exit_at_boundary(request["location"])
+            _exit_at_boundary(request["location"], ready=ready)
         else:
             _exit_after_table(request["module"], request["location"])
-        if request["operation"] == "merge":
-            submit_merge(pipeline, source, "datasets").result()
-        elif request["operation"] == "filter":
-            submit_filter(pipeline, source).result()
-        elif request["operation"] == "consolidate":
-            submit_consolidation(pipeline, source).result()
+        if operation == "merge":
+            assert source is not None
+            selected = submit_merge(pipeline, source, "datasets")
+        elif operation == "filter":
+            assert source is not None
+            selected = submit_filter(pipeline, source)
+        elif operation == "consolidate":
+            assert source is not None
+            selected = submit_consolidation(pipeline, source)
+        elif operation == "declare_lineage":
+            assert source is not None
+            selected = submit_declare_lineage(pipeline, source)
+        elif operation == "ingest_pipeline_step":
+            assert external_source is not None
+            selected = submit_ingest_pipeline_step(
+                pipeline, external_source[0], external_source[1]
+            )
+        elif operation == "group":
+            assert source is not None
+            selected = submit_group(pipeline, source)
         else:
-            submit_source(pipeline, request["operation"], root).result()
+            selected = submit_source(pipeline, operation, root)
+        upstream = selected
+        for index in range(queued_after):
+            role = "dataset" if index > 0 or operation == "group" else "datasets"
+            upstream = pipeline.submit(
+                DataTransformer,
+                inputs={"dataset": upstream.output(role)},
+                params={"seed": 100 + index},
+                name=f"queued_{index}",
+            )
+        ready.set()
+        selected.result()
     msg = "Requested interruption was not reached"
     raise RuntimeError(msg)
 

@@ -51,7 +51,10 @@ from artisan.orchestration.engine.pipeline_submission import (
     freeze_submission,
 )
 from artisan.orchestration.engine.retained_run_status import list_retained_runs
-from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
+from artisan.orchestration.engine.retained_step_tracker import (
+    RetainedStepTracker,
+    read_step_admission_for,
+)
 from artisan.orchestration.engine.stored_settings import (
     parameter_settings,
     refuse_credentials,
@@ -66,6 +69,7 @@ from artisan.schemas.artifact.types import ArtifactTypes
 from artisan.schemas.enums import CachePolicy, FailurePolicy, GroupByStrategy
 from artisan.schemas.execution.assignment import AssignmentAttempt
 from artisan.schemas.execution.batch_strategy import BatchStrategy
+from artisan.schemas.execution.step_admission import ADMISSION_DIGEST
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.operation_config.runner_resources import RunnerResources
@@ -99,6 +103,7 @@ from artisan.storage.io.retained_store import (
     open_retained_store,
     require_local_storage,
 )
+from artisan.storage.io.seal_adoption import summarize_step_units
 from artisan.utils.application_modules import (
     require_application_modules,
     resolve_application_modules,
@@ -453,17 +458,30 @@ class PipelineManager:
             state for state in all_attempts if state.pipeline_run_id == pipeline_run_id
         ]
         resolutions = read_all_ownership_resolutions(committer.delta_root, committer.fs)
-        if any(
-            state.status in {StepStatus.PENDING, StepStatus.RUNNING}
+        unresolved = [
+            state
+            for state in sorted(
+                attempts, key=lambda item: (item.step_number, item.timestamp)
+            )
+            if state.status in {StepStatus.PENDING, StepStatus.RUNNING}
             or (
                 state.cancellation_status == CancellationStatus.UNKNOWN
                 and not is_valid_ownership_resolution(
                     resolutions.get(state.step_run_id), state
                 )
             )
-            for state in attempts
-        ):
-            msg = "Resolve unfinished pipeline ownership before resuming submissions"
+        ]
+        if unresolved:
+            msg = _unfinished_ownership_message(
+                committer,
+                unresolved,
+                staging_root=dispatch.staging_root,
+                adoption_skipped_no_lock=(
+                    config.recover_staging
+                    and committer.writer is not None
+                    and not committer.writer.lock_held
+                ),
+            )
             raise PersistenceIntegrityError(msg)
         states = latest_steps_by_position(attempts)
         self.runner = runner
@@ -612,17 +630,30 @@ class PipelineManager:
         application_modules: Sequence[str] | None = None,
         display: bool = True,
     ) -> PipelineManager:
-        """Restore exact run defaults and optionally finish already selected results.
+        """Restore exact run defaults and recover or adopt interrupted work.
 
         Resuming holds the store against other processes in the same way as
-        :meth:`create`.
+        :meth:`create`. When ``recover_staging=True`` and this process holds the
+        OS writer lock, unfinished running steps whose cancellation status is unset
+        have verified seals adopted from ``staging_root`` and publish once all
+        units settle; steps strictly queued behind a newly finished running step
+        are closed as ``SKIPPED`` (``skip_reason="controller_interrupted"``).
+        Resubmitted steps receive the next step numbers (``max(step_number) + 1``),
+        which :meth:`output` resolves to the highest position.
+
+        Note that ``flock`` protects against concurrent controllers only when the
+        store filesystem enforces locks across every node that accesses the store.
+        A filesystem that accepts ``flock`` locally on each machine cannot prevent
+        a controller on another node from still running; verify shared-filesystem
+        locking before resuming from a different host.
 
         Caller-authorized application modules are registered before schema checks;
         recorded names never grant import authority. Every historical attempt is
-        checked before recovery. Pending, running or UNKNOWN ownership prevents
-        new submissions, even when hidden by a newer attempt at the same position.
-        Set ``display=False`` to disable automatic run progress for this session.
-        A display-name override does not change the original durable pipeline name.
+        checked before recovery. Remaining pending, running or ``UNKNOWN``
+        ownership prevents new submissions, even when hidden by a newer attempt at
+        the same position. Set ``display=False`` to disable automatic run progress
+        for this session. A display-name override does not change the original
+        durable pipeline name.
         """
         config = PipelineConfig(
             name=name if name is not None else "resume",
@@ -678,6 +709,7 @@ class PipelineManager:
                 recover_pipeline_results(
                     committer,
                     pipeline_run_id=run_id,
+                    staging_root=config.staging_root,
                     preserve_staging=preserve_staging,
                 )
             return cls._open_run(
@@ -1060,6 +1092,52 @@ class PipelineManager:
 
 def _writer_name(pipeline_run_id: str) -> str:
     return f"run {pipeline_run_id!r}"
+
+
+def _unfinished_ownership_message(
+    committer: RetainedCommitter,
+    unresolved: Sequence[StepState],
+    *,
+    staging_root: str,
+    adoption_skipped_no_lock: bool,
+) -> str:
+    """Format an actionable PersistenceIntegrityError naming unfinished steps."""
+    parts: list[str] = []
+    commands: list[str] = []
+    for state in unresolved:
+        detail = f"step {state.step_number} '{state.step_name}' ({state.step_run_id}, status={state.status.value})"
+        if state.status == StepStatus.RUNNING and ADMISSION_DIGEST in state.metadata:
+            admission = read_step_admission_for(committer, state)
+            summary = summarize_step_units(committer, admission)
+            if summary.is_whole_step_reuse:
+                detail += " interrupted during whole-step reuse"
+            elif state.cancellation_status is not None or summary.has_step_cancel:
+                detail += " with unresolved cancellation"
+            elif summary.unsettled_units:
+                units = ", ".join(str(idx) for idx in summary.unsettled_units)
+                detail += f" with unsettled units [{units}]"
+        elif state.status == StepStatus.RUNNING:
+            detail += " without step admission"
+        elif state.cancellation_status == CancellationStatus.UNKNOWN:
+            detail += " with cancellation_status=unknown"
+        parts.append(detail)
+        commands.append(
+            f"artisan store abandon-step --delta-root {committer.delta_root} "
+            f"--staging-root {staging_root} --step-run-id {state.step_run_id} "
+            '--confirm-terminated --reason "<reason>"'
+        )
+    message = (
+        "Resolve unfinished pipeline ownership before resuming submissions: "
+        + "; ".join(parts)
+        + "."
+    )
+    if adoption_skipped_no_lock:
+        message += (
+            " Sealed results were not adopted because the store filesystem "
+            "does not support file locks."
+        )
+    message += " Confirm workers terminated, then run: " + " ; ".join(commands)
+    return message
 
 
 def _bare_local(runner: AssignmentRunner) -> bool:

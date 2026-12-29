@@ -202,7 +202,9 @@ def test_lookup_rechecks_current_cancellation_after_a_successful_hit(
     committer.accept(source)
     current, _ = admit_read_case(committer, case, step_run_id="b" * 32)
     assert lookup_unit_hits([current], reader=reader)
-    committer.journal.cancel(current.attempt)
+    committer.journal.cancel(
+        current.attempt, reason="test cancellation", kind="failure"
+    )
     assert lookup_unit_hits([current], reader=reader) == ()
 
 

@@ -25,7 +25,6 @@ from fsspec.implementations.local import LocalFileSystem
 
 from artisan import cli
 from artisan.errors import (
-    PersistenceIntegrityError,
     StoreIntegrityError,
     StoreInUseError,
 )
@@ -222,13 +221,12 @@ def test_resume_accepts_every_unit_of_a_killed_group_commit(tmp_path: Path) -> N
         process.kill()
         process.wait()
     step_run_id = _group_step(tmp_path)
-    with pytest.raises(PersistenceIntegrityError, match="Resolve unfinished"):
-        _resume(tmp_path, held["run_id"])
+    with _resume(tmp_path, held["run_id"]) as resumed:
+        assert resumed[-1].step_run_id == step_run_id
+        assert resumed[-1].status is StepStatus.SUCCEEDED
     assert pl.read_delta(f"{tmp_path}/delta/orchestration/logical_commits")[
         "state"
     ].unique().to_list() == ["complete"]
-    assert _abandon(tmp_path, step_run_id).preserved_units == 2
-    _resume(tmp_path, held["run_id"]).close()
     assert _winners(tmp_path, step_run_id) == 2
     assert not _repair(tmp_path).blocking
 

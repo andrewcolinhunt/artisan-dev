@@ -12,6 +12,7 @@ from artisan.orchestration.engine.retained_step_results import RetainedStepResul
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.artifact.appendable import AppendableArtifact
 from artisan.schemas.artifact.file_ref import FileRefArtifact
+from artisan.schemas.enums import FailurePolicy
 from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.execution.step_admission import StepAdmission
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
@@ -55,6 +56,7 @@ def prepare_scientific(
     count: int = 1,
     siblings: Sequence[RetainedCase] = (),
     admit: bool = True,
+    failure_policy: FailurePolicy = FailurePolicy.CONTINUE,
 ) -> tuple[RetainedStepResults, StepAdmission, tuple[SealedDelivery, ...]]:
     recipe = case.recipe
     tracker = RetainedStepTracker(committer, "synthetic-pipeline")
@@ -84,6 +86,7 @@ def prepare_scientific(
         recipe=recipe,
         software_digest="c" * 64 if admitted else None,
         assignments=tuple(item[0] for item in admitted),
+        failure_policy=failure_policy,
     )
     if admit:
         tracker.admit(admission)

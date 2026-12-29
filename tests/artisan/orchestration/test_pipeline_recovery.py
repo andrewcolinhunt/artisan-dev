@@ -119,7 +119,9 @@ def test_recover_claimed_delivery_leaves_unselected_step_and_orphan_untouched(
 ) -> None:
     results, receipts = _scientific_step(committer, tmp_path, count=2)
     if cancelled:
-        committer.journal.cancel(receipts[1].delivery.attempt)
+        committer.journal.cancel(
+            receipts[1].delivery.attempt, reason="test cancellation", kind="failure"
+        )
 
     def interrupt(event: str, _receipt: SealedDelivery, _table: str | None) -> None:
         if event == "claimed":

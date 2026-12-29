@@ -524,8 +524,11 @@ phase finishes; use recorded evidence to determine the outcome.
 ### Recovery and cache reuse
 
 Cancelled steps cannot provide whole-step cache hits. Recovery can finish a
-delivery whose acceptance claim was durably recorded before cancellation; it
-cannot adopt an unclaimed late result. Already accepted independent units may
+delivery whose acceptance claim was durably recorded before cancellation; a
+cancelled step or cancelled unit never adopts an unclaimed late seal. For a
+non-cancelled step interrupted by a controller crash, `PipelineManager.resume()`
+and `artisan store abandon-step` can verify and adopt valid seals when this
+process holds the OS writer lock. Already accepted independent units may
 remain eligible for ordinary per-unit reuse. Unknown cleanup and diagnostic
 replay do not create cache eligibility. See
 [Crash recovery](storage-and-delta-lake.md#storage-crash-recovery).

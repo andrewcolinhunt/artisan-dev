@@ -165,7 +165,9 @@ def test_repair_preserves_cancellation_order(
     _, receipt = admit_case(committer, tmp_path, kind="alias")
     if claim_first:
         _interrupt(committer, receipt, monkeypatch)
-    committer.journal.cancel(receipt.delivery.attempt)
+    committer.journal.cancel(
+        receipt.delivery.attempt, reason="test cancellation", kind="failure"
+    )
     report = apply_retained_repair(
         committer, staging_root=f"{committer.delta_root}/staging"
     )
