@@ -170,16 +170,21 @@ class PairByLineage(OperationDefinition):
 
     def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
         result = ArtifactResult()
-        for table, metric in zip(
-            inputs.input_artifacts["data"],
-            inputs.input_artifacts["metrics"],
-            strict=True,
+        for index, (table, metric) in enumerate(
+            zip(
+                inputs.input_artifacts["data"],
+                inputs.input_artifacts["metrics"],
+                strict=True,
+            )
         ):
             ids = [table.artifact_id, metric.artifact_id]
             result.add_artifact(
                 "pairs",
                 MetricArtifact.draft({"pair": ids}, "pair"),
-                sources={"data": ids[:1], "metrics": ids[1:]},
+                sources={
+                    "data": [inputs.ref("data", index=index)],
+                    "metrics": [inputs.ref("metrics", index=index)],
+                },
             )
         return result
 
@@ -212,33 +217,60 @@ class CollectMeasures(OperationDefinition):
 
     def postprocess(self, inputs: PostprocessInput) -> ArtifactResult:
         result = ArtifactResult()
-        for table in inputs.input_artifacts["data"]:
-            found = inputs.associated_artifacts(table, "metric")
+        for index in range(len(inputs.input_artifacts["data"])):
+            ref = inputs.ref("data", index=index)
+            found = inputs.associated_artifacts(ref, "metric")
             ids = [item.artifact_id for item in found]
             result.add_artifact(
                 "found",
                 MetricArtifact.draft({"found": ids}, "found"),
-                sources={"data": [table.artifact_id]},
+                sources={"data": [ref]},
             )
         return result
 
 
-def suppliers(run: PipelineManager, result: StepResult) -> list[list[object]]:
-    """Say for each unit where in the run each of its inputs was made.
+def suppliers(
+    run: PipelineManager,
+    result: StepResult,
+    *,
+    read: RetainedReadSnapshot | None = None,
+) -> list[dict[str, list[object]]]:
+    """Say for each unit where in the run each input and association was made.
 
     The answers of two runs of one script are equal if the runs relate the same
     outputs, whichever of them were reused.
     """
-    with pipeline_store(run)._read_snapshot() as read:
-        plan = read.completed_control_plan(f"step_result:{result.step_run_id}")
-        assert isinstance(plan, StepResultPlan)
-        return [
-            [
-                (address.role, address.index, _place(run, producer, read))
-                for address, producer in read.input_producers(unit).items()
-            ]
-            for unit in read.accepted_units(plan)
+    if read is not None:
+        return _suppliers(run, result, read)
+    with pipeline_store(run)._read_snapshot() as snapshot:
+        return _suppliers(run, result, snapshot)
+
+
+def _suppliers(
+    run: PipelineManager, result: StepResult, read: RetainedReadSnapshot
+) -> list[dict[str, list[object]]]:
+    plan = read.completed_control_plan(f"step_result:{result.step_run_id}")
+    assert isinstance(plan, StepResultPlan)
+    units: list[dict[str, list[object]]] = []
+    for unit in read.accepted_units(plan):
+        producers = read.input_producers(unit)
+        inputs: list[object] = [
+            (address.role, address.index, _place(run, producer, read))
+            for address, producer in producers.items()
         ]
+        associations: list[object] = [
+            (
+                assoc.primary.role,
+                assoc.primary.index,
+                assoc.artifact_type,
+                tuple(_place(run, producers[member], read) for member in assoc.members),
+            )
+            for assoc in read.projection_metadata(
+                unit.receipt
+            ).frozen_context.associations
+        ]
+        units.append({"inputs": inputs, "associations": associations})
+    return units
 
 
 def _place(

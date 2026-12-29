@@ -189,12 +189,11 @@ class _ScriptedUnitRunner(NativePipelineRunner):
 
     def __init__(
         self,
-        committer: RetainedCommitter,
         *,
         outcomes: dict[int, str],
         on_before_accept: Any = None,
     ) -> None:
-        super().__init__(committer)
+        super().__init__()
         self.outcomes = outcomes
         self.on_before_accept = on_before_accept
         self.sealed: dict[int, SealedDelivery] = {}
@@ -365,13 +364,11 @@ def test_mixed_states_resume_adopts_sealed_and_names_only_unsealed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run_id, pipeline = _seed_datasets(tmp_path, count=4)
-    committer = pipeline._committer
     # Unit 0: accepted before crash
     # Unit 1: raised AssignmentExecutionError (with failed_delivery) before crash
     # Unit 2: sealed on disk, uncollected
     # Unit 3: still running (unsealed)
     runner = _ScriptedUnitRunner(
-        committer,
         outcomes={0: "succeed", 1: "raise", 2: "seal_only", 3: "unsealed"},
     )
     run_id, step_run_id = _kill_after_step_loop(
@@ -449,12 +446,10 @@ def test_all_settled_with_sealed_units_matches_uninterrupted_status_and_reasons(
     via_abandon: bool,
 ) -> None:
     run_id, pipeline = _seed_datasets(tmp_path, count=3, failure_policy=policy)
-    committer = pipeline._committer
     # Unit 0: accepted before crash; Unit 1: raised before crash; Unit 2: sealed before crash.
     # Under FAIL_FAST, crash right before _cancel_live fences unit 2 so unit 2 stays
     # unsettled and gets adopted by resume/abandon-step (proving FAIL_FAST still publishes FAILED).
     runner = _ScriptedUnitRunner(
-        committer,
         outcomes={0: "succeed", 1: "raise", 2: "seal_only"},
     )
     if policy is FailurePolicy.FAIL_FAST:
@@ -521,11 +516,9 @@ def test_unit_infra_error_and_dropped_pending_under_continue_survive_crash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run_id, pipeline = _seed_datasets(tmp_path, count=4)
-    committer = pipeline._committer
     # max_workers=2: pack 0 has unit 0 (infra error) and pack 1 has unit 1 (seal_only);
     # units 2 and 3 stay in `pending` and are dropped durably when unit 0 fails!
     runner = _ScriptedUnitRunner(
-        committer,
         outcomes={0: "infra", 1: "seal_only", 2: "succeed", 3: "succeed"},
     )
     run_id, step_run_id = _kill_after_step_loop(
@@ -561,11 +554,9 @@ def test_three_consecutive_worker_crashes_under_continue_with_settled_sibling_fa
 ) -> None:
     """Even with NO pending units left, 3 crashes under CONTINUE must publish FAILED."""
     run_id, pipeline = _seed_datasets(tmp_path, count=4)
-    committer = pipeline._committer
     # All 4 units launch at once (no pending units left!):
     # units 0, 1, 2 crash; unit 3 seals cleanly on disk!
     runner = _ScriptedUnitRunner(
-        committer,
         outcomes={
             0: "worker_crash",
             1: "worker_crash",
@@ -594,9 +585,7 @@ def test_one_or_two_worker_crashes_under_continue_with_settled_sibling_publishes
 ) -> None:
     """Fewer than 3 consecutive worker crashes under CONTINUE publish PARTIAL."""
     run_id, pipeline = _seed_datasets(tmp_path, count=3)
-    committer = pipeline._committer
     runner = _ScriptedUnitRunner(
-        committer,
         outcomes={0: "worker_crash", 1: "worker_crash", 2: "seal_only"},
     )
     run_id, step_run_id = _kill_after_step_loop(
@@ -616,8 +605,7 @@ def test_crash_between_fence_unclaimed_and_cancellation_requested_does_not_adopt
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run_id, pipeline = _seed_datasets(tmp_path, count=2)
-    committer = pipeline._committer
-    runner = _ScriptedUnitRunner(committer, outcomes={0: "succeed", 1: "succeed"})
+    runner = _ScriptedUnitRunner(outcomes={0: "succeed", 1: "succeed"})
 
     orig_fence = UnitStep._fence_unclaimed
 

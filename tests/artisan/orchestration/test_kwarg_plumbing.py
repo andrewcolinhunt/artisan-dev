@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from fixtures.pipeline_store import pipeline_store, pipeline_tracker
+from fixtures.pipeline_store import pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.composites.examples import GenerateAndScore
@@ -77,7 +77,7 @@ def test_submission_freezes_overrides_for_actual_admission(tmp_path: Path) -> No
         str(tmp_path / "staging"),
         working_root=str(tmp_path / "working"),
     ) as pipeline:
-        runner = NativePipelineRunner(pipeline_store(pipeline))
+        runner = NativePipelineRunner()
         params, resources, batching = {"count": 1}, {"cpus": 3}, {"units_per_worker": 2}
         warm = pipeline.run(
             DataGenerator,

@@ -31,7 +31,7 @@ def test_a_store_with_a_broken_sequence_is_refused(
         "sequence", str(tmp_path / "store"), str(tmp_path / "staging")
     ) as pipeline:
         committer = pipeline_store(pipeline)
-        pipeline.runner = NativePipelineRunner(committer)
+        pipeline.runner = NativePipelineRunner()
         source = pipeline.run(
             Transform, inputs={"structure": [structure(1)]}, params={"add": 0}
         )

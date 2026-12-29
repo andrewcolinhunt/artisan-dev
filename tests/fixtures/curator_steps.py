@@ -160,7 +160,7 @@ def run_curator(
         Path(config.working_root),
     )
     with PipelineManager._open_run(
-        committer, dispatch, config, NativePipelineRunner(committer), display=False
+        committer, dispatch, config, NativePipelineRunner(), display=False
     ) as manager:
         manager._next_step = step_number
         result = manager.run(operation, inputs=inputs, params=params, name=name)

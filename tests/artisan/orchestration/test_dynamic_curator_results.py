@@ -106,9 +106,7 @@ def _run(
     operation: type[OperationDefinition] = DynamicCurator,
     **kwargs: Any,
 ) -> StepResult:
-    return pipeline.run(
-        operation, step_runner=NativePipelineRunner(pipeline_store(pipeline)), **kwargs
-    )
+    return pipeline.run(operation, step_runner=NativePipelineRunner(), **kwargs)
 
 
 def _resume(pipeline: PipelineManager) -> PipelineManager:
@@ -169,7 +167,7 @@ def test_dynamic_cache_preserves_metadata_and_exact_source(
     with _create(tmp_path) as pipeline:
         original = _run(pipeline, params={"empty": empty})
     with _create(tmp_path) as pipeline:
-        runner = NativePipelineRunner(pipeline_store(pipeline))
+        runner = NativePipelineRunner()
         reused = pipeline.run(
             DynamicCurator, params={"empty": empty}, step_runner=runner
         )
@@ -323,9 +321,7 @@ def test_a_step_row_with_a_changed_dynamic_marker_is_refused(
     monkeypatch.setattr(RetainedStepTracker, "_terminal_candidate", forge_marker)
     pipeline = _create(tmp_path)
     try:
-        future = pipeline.submit(
-            operation, step_runner=NativePipelineRunner(pipeline_store(pipeline))
-        )
+        future = pipeline.submit(operation, step_runner=NativePipelineRunner())
         with pytest.raises(PersistenceIntegrityError, match="changed owner metadata"):
             future.result()
         step_run_id = future.dispatched_attempts()[0].assignment.step_run_id

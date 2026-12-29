@@ -23,10 +23,8 @@ from artisan.orchestration import PipelineManager
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.schemas import CSVArtifact, InputSpec, OutputSpec
 from artisan.schemas.enums import CachePolicy
-from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
-from artisan.storage.io.retained_store import create_retained_store
 
 from .conftest import FailingTransformer
 
@@ -42,10 +40,7 @@ def _pipeline(
     resume: str | None = None,
 ) -> Iterator[tuple[PipelineManager, NativePipelineRunner]]:
     files = str(Path(roots["delta_root"]).parent / "files")
-    committer = create_retained_store(
-        roots["delta_root"], files, fs=StorageConfig().filesystem()
-    )
-    runner = NativePipelineRunner(committer)
+    runner = NativePipelineRunner()
     common = {
         **roots,
         "files_root": files,

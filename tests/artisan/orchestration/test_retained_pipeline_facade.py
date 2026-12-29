@@ -14,7 +14,7 @@ import polars as pl
 import pytest
 from fixtures.composition_operations import Transform, coordinate, structure
 from fixtures.curator_steps import DynamicCurator
-from fixtures.pipeline_store import pipeline_store, pipeline_tracker, recorded_step
+from fixtures.pipeline_store import pipeline_tracker, recorded_step
 from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
@@ -43,7 +43,7 @@ def _pipeline(tmp_path: Path, name: str = "example") -> PipelineManager:
         str(tmp_path / "staging"),
         working_root=str(tmp_path / "work"),
     )
-    pipeline.runner = NativePipelineRunner(pipeline_store(pipeline))
+    pipeline.runner = NativePipelineRunner()
     return pipeline
 
 
@@ -174,7 +174,7 @@ def test_explicit_falsey_step_runner_is_not_replaced_by_pipeline_default(
             return False
 
     with _pipeline(tmp_path) as pipeline:
-        selected = FalseyRunner(pipeline_store(pipeline))
+        selected = FalseyRunner()
 
         def forbidden(*args: object, **kwargs: object) -> None:
             pytest.fail("Explicit falsey runner was replaced by the default")

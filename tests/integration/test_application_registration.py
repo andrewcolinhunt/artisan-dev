@@ -42,7 +42,6 @@ def test_generic_curator_ingest_resume_and_standalone_repair(tmp_path: Path) -> 
         from pathlib import Path
         from artisan.operations.curator import IngestPipelineStep
         from artisan.orchestration import PipelineManager
-        from artisan.storage.io.retained_store import open_configured_store
         from integration.conftest import create_native_pipeline, _SerialNativePipelineRunner
         from artisan.schemas.orchestration.step_lifecycle import StepStatus
         assert {APPLICATION!r} not in sys.modules
@@ -50,8 +49,7 @@ def test_generic_curator_ingest_resume_and_standalone_repair(tmp_path: Path) -> 
         with create_native_pipeline(name="destination", delta_root=str(root / "destination" / "delta"), staging_root=str(root / "destination" / "staging"), working_root=str(root / "destination" / "work"), application_modules=({APPLICATION!r},)) as manager:
             step = manager.run(IngestPipelineStep, params={{"source_delta_root": str(root / "source" / "delta"), "source_run_id": {source_run!r}, "source_step": 0}})
             assert step.status == StepStatus.SUCCEEDED, step
-        source = open_configured_store(str(root / "source" / "delta"))
-        with PipelineManager.resume(delta_root=str(root / "source" / "delta"), staging_root=str(root / "source" / "staging"), default_step_runner=_SerialNativePipelineRunner(source), application_modules=({APPLICATION!r},)) as manager:
+        with PipelineManager.resume(delta_root=str(root / "source" / "delta"), staging_root=str(root / "source" / "staging"), default_step_runner=_SerialNativePipelineRunner(), application_modules=({APPLICATION!r},)) as manager:
             assert manager.config.application_modules == ({APPLICATION!r},)
     """,
         tmp_path,

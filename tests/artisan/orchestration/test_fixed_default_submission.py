@@ -41,7 +41,7 @@ def test_submit_captures_child_defaults_while_waiting_for_prior_step(
         staging_root=str(tmp_path / "staging"),
         working_root=str(tmp_path / "work"),
     ) as pipeline:
-        runner = NativePipelineRunner(pipeline_store(pipeline))
+        runner = NativePipelineRunner()
         runner.release.clear()
         predecessor = pipeline.submit(
             DataGenerator, params={"count": 1}, step_runner=runner
@@ -87,7 +87,7 @@ def test_pipeline_explicit_empty_suppresses_default_and_top_level_empty_skips(
         staging_root=str(tmp_path / "staging"),
         working_root=str(tmp_path / "work"),
     ) as pipeline:
-        runner = NativePipelineRunner(pipeline_store(pipeline))
+        runner = NativePipelineRunner()
         result = pipeline.run(
             DefaultOffset,
             inputs={"source": [metric(1)], "offset": []},
@@ -114,7 +114,7 @@ def test_empty_output_reference_suppresses_default_before_dispatch(
         staging_root=str(tmp_path / "staging"),
         working_root=str(tmp_path / "work"),
     ) as pipeline:
-        runner = NativePipelineRunner(pipeline_store(pipeline))
+        runner = NativePipelineRunner()
         produced = pipeline.run(
             _EmptyOffset, inputs={"source": [metric(1)]}, step_runner=runner
         )

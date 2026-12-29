@@ -73,9 +73,7 @@ def _create(root: Path) -> PipelineManager:
 
 def test_run_writes_exact_pending_running_terminal_history(tmp_path: Path) -> None:
     with _create(tmp_path) as pipeline:
-        result = pipeline.run(
-            RepeatableSource, step_runner=NativePipelineRunner(pipeline_store(pipeline))
-        )
+        result = pipeline.run(RepeatableSource, step_runner=NativePipelineRunner())
         assert result.status == StepStatus.SUCCEEDED, result.error
         persisted = (
             pipeline_tracker(pipeline)
@@ -103,14 +101,12 @@ def test_run_cache_hit_has_new_identity_and_original_accepted_outputs(
     tmp_path: Path,
 ) -> None:
     with _create(tmp_path) as original:
-        source = original.run(
-            RepeatableSource, step_runner=NativePipelineRunner(pipeline_store(original))
-        )
+        source = original.run(RepeatableSource, step_runner=NativePipelineRunner())
         accepted = read_current_step_outputs(
             pipeline_store(original), source.step_run_id
         )
     with _create(tmp_path) as current:
-        runner = NativePipelineRunner(pipeline_store(current))
+        runner = NativePipelineRunner()
         result = current.run(RepeatableSource, step_runner=runner)
         assert result.status == StepStatus.SUCCEEDED, result.error
         assert result.disposition == StepDisposition.CACHE_HIT
@@ -131,11 +127,11 @@ def test_merge_of_equal_content_from_a_changed_producer_is_reused(
     tmp_path: Path,
 ) -> None:
     with _create(tmp_path) as first:
-        runner = NativePipelineRunner(pipeline_store(first))
+        runner = NativePipelineRunner()
         source = first.run(RepeatableSource, step_runner=runner)
         first.run(Merge, inputs=[source.output("data")], step_runner=runner)
     with _create(tmp_path) as second:
-        runner = NativePipelineRunner(pipeline_store(second))
+        runner = NativePipelineRunner()
         changed = second.run(RepeatableSource, params={"seed": 99}, step_runner=runner)
         assert changed.disposition == StepDisposition.EXECUTED
         merged = second.run(Merge, inputs=[changed.output("data")], step_runner=runner)
@@ -150,9 +146,7 @@ def test_pipeline_run_ids_are_generated_and_distinct(tmp_path: Path) -> None:
 
 def test_finalize_collects_pending_future_and_closes_ownership(tmp_path: Path) -> None:
     with _create(tmp_path) as pipeline:
-        future = pipeline.submit(
-            RepeatableSource, step_runner=NativePipelineRunner(pipeline_store(pipeline))
-        )
+        future = pipeline.submit(RepeatableSource, step_runner=NativePipelineRunner())
         summary = pipeline.finalize()
         assert future.result().status == StepStatus.SUCCEEDED
         assert summary["total_steps"] == 1

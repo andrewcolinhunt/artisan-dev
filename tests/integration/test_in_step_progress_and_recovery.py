@@ -494,7 +494,7 @@ def test_abandon_every_blocking_case_unblock_resume_and_publication(
             str(delta2),
             str(staging2),
             pipeline_run_id=run2,
-            default_step_runner=_SerialNativePipelineRunner(comm2),
+            default_step_runner=_SerialNativePipelineRunner(),
             display=False,
         )
 
@@ -562,7 +562,7 @@ def test_abandon_every_blocking_case_unblock_resume_and_publication(
         str(delta2),
         str(clean_staging2),
         pipeline_run_id=run2,
-        default_step_runner=_SerialNativePipelineRunner(comm2),
+        default_step_runner=_SerialNativePipelineRunner(),
         display=False,
     ) as resumed2:
         rerun = resumed2.run(

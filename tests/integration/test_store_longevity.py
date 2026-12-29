@@ -15,7 +15,6 @@ from artisan.operations.examples import DataGenerator, MetricCalculator
 from artisan.orchestration import PipelineManager, list_runs
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.io.retained_store import open_configured_store
 from integration.conftest import _SerialNativePipelineRunner, create_native_pipeline
 
 pytestmark = pytest.mark.integration
@@ -93,7 +92,7 @@ def test_store_stays_usable_after_the_log_retention_period(
         pipeline_run_id=run,
         delta_root=delta,
         staging_root=str(tmp_path / "staging"),
-        default_step_runner=_SerialNativePipelineRunner(open_configured_store(delta)),
+        default_step_runner=_SerialNativePipelineRunner(),
     ) as manager:
         assert manager.get_step(1).status == StepStatus.SUCCEEDED
     assert not _start_of_log_deleted(tmp_path)

@@ -88,7 +88,7 @@ def _open(root: Path) -> PipelineManager:
         files_root=str(root / "files"),
         working_root=str(root / "work"),
     )
-    pipeline.runner = NativePipelineRunner(pipeline_store(pipeline))
+    pipeline.runner = NativePipelineRunner()
     return pipeline
 
 

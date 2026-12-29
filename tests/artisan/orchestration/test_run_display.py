@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 from fixtures.composition_operations import Transform, structure
-from fixtures.pipeline_store import pipeline_store
 from fixtures.retained_pipeline import NativePipelineRunner
 from rich.console import Console
 
@@ -114,7 +113,7 @@ def test_public_run_display_shows_selected_failure_and_cache(
     with PipelineManager.create(
         "measure", str(tmp_path / "delta"), str(tmp_path / "stage")
     ) as pipeline:
-        runner = NativePipelineRunner(pipeline_store(pipeline))
+        runner = NativePipelineRunner()
         inputs = {"structure": [structure(0)]}
         pipeline.run(Transform, inputs=inputs, step_runner=runner)
         cached = pipeline.submit(Transform, inputs=inputs, step_runner=runner).result()

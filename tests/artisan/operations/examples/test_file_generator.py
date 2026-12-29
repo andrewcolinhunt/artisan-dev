@@ -125,7 +125,7 @@ class TestFileGeneratorLifecycle:
             files_root=files_root,
             storage=storage,
         ) as pipeline:
-            pipeline.runner = NativePipelineRunner(pipeline_store(pipeline))
+            pipeline.runner = NativePipelineRunner()
             result = pipeline.run(
                 FileGenerator,
                 params=FileGenerator.Params(count=2, file_size_bytes=256, seed=0),

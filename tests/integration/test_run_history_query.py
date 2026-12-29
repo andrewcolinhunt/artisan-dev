@@ -47,7 +47,6 @@ from artisan.schemas.composites.plan import CalledOperationContract, ExecutionRe
 from artisan.schemas.enums import GroupByStrategy
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage import ArtifactStore
-from artisan.storage.io.retained_store import open_configured_store
 from artisan.visualization import (
     AncestorSpec,
     AnchorSpec,
@@ -514,13 +513,12 @@ def test_read_history_shows_only_the_latest_attempt_at_a_position(
         pipeline.run(DataGenerator, params={"seed": 1})
 
     def resume() -> PipelineManager:
-        committer = open_configured_store(pipeline_env["delta_root"])
         return PipelineManager.resume(
             pipeline_env["delta_root"],
             pipeline_env["staging_root"],
             pipeline_run_id=run_id,
             working_root=pipeline_env["working_root"],
-            default_step_runner=_SerialNativePipelineRunner(committer),
+            default_step_runner=_SerialNativePipelineRunner(),
         )
 
     # Two managers opened together give their next step the same position.

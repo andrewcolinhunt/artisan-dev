@@ -18,7 +18,6 @@ from uuid import uuid4
 
 import pytest
 from fixtures.composition_operations import PredictMeasure, Transform, structure
-from fixtures.pipeline_store import pipeline_store
 from fixtures.public_environment import PUBLIC_RUNTIME_ENV, RUNTIME_ENV
 from fixtures.retained_acceptance import open_committer
 from fixtures.retained_execution import NativeRunner, NativeSoftware
@@ -884,7 +883,7 @@ def test_only_a_curator_runner_accepts_curators(tmp_path: Path) -> None:
         str(tmp_path / "staging"),
         working_root=str(tmp_path / "work"),
     ) as pipeline:
-        native = NativePipelineRunner(pipeline_store(pipeline))
+        native = NativePipelineRunner()
         generated = pipeline.run(
             Transform, inputs={"structure": [structure(0)]}, step_runner=native
         )

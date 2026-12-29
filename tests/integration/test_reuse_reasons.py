@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, ClassVar
 
 import pytest
-from fixtures.retained_execution import NativeRunner, NativeSoftware
+from fixtures.retained_execution import BaseNativeRunner, NativeSoftware
 from fixtures.store_search import ReadLinks
 
 from artisan.inspection import inspect_evidence
@@ -259,7 +259,7 @@ def test_explanation_reports_a_software_change_alone(pipeline_env, monkeypatch):
     with _pipeline(pipeline_env) as (pipeline, _):
         first = run(pipeline)
     monkeypatch.setattr(
-        NativeRunner,
+        BaseNativeRunner,
         "resolve",
         lambda self, plan, *args, **kwargs: NativeSoftware(software_digest="d" * 64),
     )

@@ -86,7 +86,7 @@ def _pipeline(
         working_root=str(tmp_path / "work"),
         storage=storage,
     )
-    runner = NativePipelineRunner(pipeline_store(pipeline))
+    runner = NativePipelineRunner()
     pipeline.runner = runner
     return pipeline, runner
 

@@ -12,10 +12,8 @@ from fixtures.retained_pipeline import NativePipelineRunner
 from artisan.operations.examples import DataGenerator
 from artisan.orchestration import PipelineManager
 from artisan.schemas.execution.batch_strategy import BatchStrategy
-from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.operation_config.runner_resources import RunnerResources
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
-from artisan.storage.io.retained_store import create_retained_store
 
 pytestmark = pytest.mark.integration
 
@@ -37,20 +35,15 @@ def test_mapping_and_typed_patches_match_admission_and_reuse(
     mapping: dict[str, int],
     typed: RunnerResources | BatchStrategy,
 ) -> None:
-    committer = create_retained_store(
-        str(tmp_path / "delta"),
-        str(tmp_path / "files"),
-        fs=StorageConfig().filesystem(),
-    )
-    runner = NativePipelineRunner(committer)
+    runner = NativePipelineRunner()
     admissions = []
     configurations = []
     for index, patch in enumerate((mapping, typed)):
         with PipelineManager.create(
             f"patch-{index}",
-            committer.delta_root,
+            str(tmp_path / "delta"),
             str(tmp_path / "staging"),
-            files_root=committer.files_root,
+            files_root=str(tmp_path / "files"),
             working_root=str(tmp_path / "working"),
             default_step_runner=runner,
         ) as pipeline:

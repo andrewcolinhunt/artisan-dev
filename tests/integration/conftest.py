@@ -697,26 +697,16 @@ def create_native_pipeline(
     Inline topology definitions exercise admission, grouping and publication here;
     installed worker and software qualification have separate real-run gates.
     """
-    from artisan.orchestration import PipelineManager
-    from artisan.schemas.execution.storage_config import StorageConfig
-    from artisan.storage.io.retained_store import create_retained_store
-
     root = str(delta_root)
     files = files_root if files_root is not None else str(Path(root).parent / "files")
     selected_storage = storage if storage is not None else StorageConfig()
-    committer = create_retained_store(
-        root,
-        files,
-        fs=selected_storage.filesystem(),
-        storage_options=selected_storage.delta_storage_options(),
-    )
     return PipelineManager.create(
         name,
         root,
         str(staging_root),
         working_root=str(working_root),
         files_root=files,
-        default_step_runner=_SerialNativePipelineRunner(committer),
+        default_step_runner=_SerialNativePipelineRunner(),
         failure_policy=failure_policy,
         storage=selected_storage,
         application_modules=application_modules,
@@ -732,26 +722,18 @@ def native_pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """
     from fixtures import retained_execution
     from fixtures.commands import command_router
-    from fixtures.retained_pipeline import NativePipelineRunner
-
-    from artisan.orchestration import PipelineManager
-    from artisan.schemas.execution.storage_config import StorageConfig
-    from artisan.storage.io.retained_store import create_retained_store
 
     monkeypatch.setattr(retained_execution, "LocalExecuteRouter", command_router)
 
     def create(name: str = "pipeline") -> PipelineManager:
         root = tmp_path / name
-        committer = create_retained_store(
-            str(root / "delta"), str(root / "files"), fs=StorageConfig().filesystem()
-        )
         return PipelineManager.create(
             name,
-            committer.delta_root,
+            str(root / "delta"),
             str(root / "staging"),
-            files_root=committer.files_root,
+            files_root=str(root / "files"),
             working_root=str(root / "working"),
-            default_step_runner=NativePipelineRunner(committer),
+            default_step_runner=NativePipelineRunner(),
         )
 
     return create
