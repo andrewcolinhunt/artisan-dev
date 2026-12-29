@@ -1199,3 +1199,18 @@ def test_step_result_plan_rejects_failure_policy_mismatch(
             failures={1: StepUnitFailure(error="boom")},
             failure_policy=FailurePolicy.CONTINUE,
         )
+
+
+@pytest.mark.parametrize("payload", [b"{broken", b"{}"])
+def test_read_step_result_plan_wraps_malformed_json_as_store_integrity_error(
+    tmp_path: Path, payload: bytes
+) -> None:
+    from fsspec.implementations.local import LocalFileSystem
+
+    step_run_id = "a" * 32
+    plan_path = tmp_path / "_artisan" / "step-results" / step_run_id / "plan.json"
+    plan_path.parent.mkdir(parents=True)
+    plan_path.write_bytes(payload)
+
+    with pytest.raises(StoreIntegrityError, match="Step result plan is malformed"):
+        read_step_result_plan(str(tmp_path), step_run_id, LocalFileSystem())
