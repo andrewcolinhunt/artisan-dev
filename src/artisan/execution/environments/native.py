@@ -253,7 +253,8 @@ def _prepare_dependencies(
         _ensure_native_activation(dependencies, pixi=pixi, system_env=system_env)
     reject_activation_of_omitted_files(
         dependencies,
-        {record.path for record in source.files} - set(selected.paths),
+        ({record.path for record in source.files} | set(source.readme_placeholders))
+        - set(selected.paths),
     )
     return dependencies
 

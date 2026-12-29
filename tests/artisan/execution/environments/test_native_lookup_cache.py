@@ -499,3 +499,101 @@ def test_cached_lookup_marks_entries_in_use_before_checking_them(
     )
     assert lookup_native_environment(declaration, cache_root=cache_root) == target
     assert events == ["use", "check"]
+
+
+def test_lookup_cache_hits_warm_on_inplace_and_cold_on_atomic_readme_edit(
+    tmp_path: Path,
+) -> None:
+    _NATIVE_LOOKUP_CACHE.clear()
+    source_dir = tmp_path / "readme-pkg"
+    (source_dir / "src/probe").mkdir(parents=True)
+    (source_dir / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+    (source_dir / "src/probe/__init__.py").write_text("value = 1\n", encoding="utf-8")
+    readme = source_dir / "README.md"
+    readme.write_text("# Original README\n", encoding="utf-8")
+    (source_dir / "pyproject.toml").write_text(
+        '[project]\nname="probe"\nversion="0.1.0"\nreadme="README.md"\n'
+        'requires-python=">=3.12"\n'
+        '[build-system]\nrequires=["hatchling==1.31.0"]\nbuild-backend="hatchling.build"\n'
+        '[tool.hatch.build.targets.wheel]\npackages=["src/probe"]\n'
+        '[tool.pixi.workspace]\nname="probe"\nplatforms=["linux-64"]\n',
+        encoding="utf-8",
+    )
+    (source_dir / "pixi.lock").write_text(
+        json.dumps(
+            {
+                "version": 7,
+                "environments": {
+                    "default": {"packages": {"linux-64": [{"pypi": "./"}]}}
+                },
+                "packages": [
+                    {"pypi": "./", "name": "probe", "requires_python": ">=3.12"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    declaration = Environment.from_pixi(source_dir / "pyproject.toml")
+    inputs = read_environment_inputs(declaration, platform="linux-64")
+    pkg = LocalPackageSource(
+        root=".",
+        name="probe",
+        version="0.1.0",
+        files=(".gitignore", "src/probe/__init__.py"),
+        payloads=(
+            SourcePayload(path="probe/__init__.py", source="src/probe/__init__.py"),
+        ),
+        scan_roots=("src/probe",),
+        membership_sha256=compute_source_membership(source_dir, ("src/probe",)),
+        readme_placeholder="README.md",
+    )
+    captured = capture_environment_source(inputs, (pkg,))
+    cache_root = tmp_path / "cache"
+    target = write_prepared_environment(
+        cache_root,
+        inputs,
+        captured,
+        wheels=(
+            DerivedWheel(
+                name="probe",
+                version="0.1.0",
+                source_root=".",
+                source_digest="a" * 64,
+                builder_digest=wheel_builder_digest("linux-64"),
+                filename="probe.whl",
+                sha256=hashlib.sha256(b"synthetic wheel").hexdigest(),
+            ),
+        ),
+    )
+
+    # 1. Warm the in-process stat-validated lookup cache.
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
+
+    # 2. In-place README edit must hit the warm lookup cache without re-reading inputs.
+    readme.write_text("# In-place edited README with more lines\n\nStill cached!\n")
+    with (
+        patch.object(
+            native,
+            "read_environment_inputs",
+            side_effect=AssertionError("in-place README edit missed warm cache"),
+        ),
+        patch.object(
+            native,
+            "source_matches",
+            side_effect=AssertionError("in-place README edit ran source_matches"),
+        ),
+    ):
+        assert lookup_native_environment(declaration, cache_root=cache_root) == target
+
+    # 3. Atomic-rename README edit updates directory mtime (invalidating warm cache)
+    #    and must still match via cold lookup with identical target & digest.
+    tmp_readme = source_dir / "README.md.tmp"
+    tmp_readme.write_text("# Atomically replaced README\n", encoding="utf-8")
+    tmp_readme.replace(readme)
+    with patch.object(
+        native, "read_environment_inputs", wraps=read_environment_inputs
+    ) as spy_read:
+        resolved = lookup_native_environment(declaration, cache_root=cache_root)
+        assert resolved == target
+        assert resolved.digest == target.digest
+        assert spy_read.call_count == 1

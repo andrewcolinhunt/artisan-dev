@@ -162,11 +162,6 @@ def select_local_package(
     if not exclude_root_manifest:
         files.add("pyproject.toml")
     files.update(relative_path(value) for value in result["license_files"])
-    readme = document["project"].get("readme")
-    if isinstance(readme, str):
-        files.add(relative_path(readme))
-    elif readme is not None:
-        _unsupported("non-file README metadata")
     for ignore in (".gitignore", ".hgignore"):
         if (root / ignore).is_file():
             files.add(ignore)
@@ -177,6 +172,16 @@ def select_local_package(
                 "move the package outside the parent repository, or supply a built .whl"
             )
             raise ValueError(msg)
+    readme = document["project"].get("readme")
+    readme_placeholder: str | None = None
+    if isinstance(readme, str):
+        readme_rel = relative_path(readme)
+        if not source_entry(root, readme_rel).is_file():
+            _unsupported("non-file source input")
+        if readme_rel not in files:
+            readme_placeholder = readme_rel
+    elif readme is not None:
+        _unsupported("non-file README metadata")
     for name in files:
         if not source_entry(root, name).is_file():
             _unsupported("non-file source input")
@@ -194,6 +199,7 @@ def select_local_package(
             scan_roots=scan_roots,
             license_patterns=effective_license_patterns,
             membership_sha256=membership,
+            readme_placeholder=readme_placeholder,
         ),
     )
 

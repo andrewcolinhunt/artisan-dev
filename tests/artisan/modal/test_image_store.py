@@ -373,3 +373,119 @@ def test_builder_recipe_changes_require_new_image_without_overwriting_old_target
         lookup_image(worker, (), package_names=(), cache_root=tmp_path).image == second
     )
     assert PreparedModalImage.model_validate_json(old_record.read_bytes()) == first
+
+
+def test_lookup_image_hits_cached_modal_image_across_readme_edits(
+    prepared: tuple[PreparedModalImage, Environment, Environment],
+    tmp_path: Path,
+) -> None:
+    from artisan.execution.environments.source import (
+        capture_environment_source,
+        read_environment_inputs,
+    )
+    from artisan.execution.environments.source_membership import source_membership
+    from artisan.orchestration.runner_api import wheel_builder_digest
+    from artisan.schemas.execution.prepared_environment import (
+        LocalPackageSource,
+        SourcePayload,
+    )
+
+    image, _, _ = prepared
+    src = tmp_path / "modal-pkg"
+    (src / "src/demo").mkdir(parents=True)
+    (src / ".gitignore").write_text("__pycache__/\n")
+    (src / "src/demo/__init__.py").write_text("VALUE = 1\n")
+    (src / "README.md").write_text("# Modal package README v1\n")
+    (src / "pyproject.toml").write_text(
+        '[build-system]\nrequires=["hatchling==1.31.0"]\nbuild-backend="hatchling.build"\n'
+        '[project]\nname="demo"\nversion="0.1.0"\nreadme="README.md"\n'
+        'requires-python=">=3.12"\n'
+        '[tool.hatch.build.targets.wheel]\npackages=["src/demo"]\n'
+        '[tool.pixi.workspace]\nname="demo"\nplatforms=["linux-64"]\n'
+    )
+    (src / "pixi.lock").write_text(
+        json.dumps(
+            {
+                "version": 7,
+                "environments": {
+                    "default": {"packages": {"linux-64": [{"pypi": "./"}]}}
+                },
+                "packages": [
+                    {"pypi": "./", "name": "demo", "requires_python": ">=3.12"}
+                ],
+            }
+        )
+    )
+    worker = Environment.from_pixi(src / "pyproject.toml")
+    inputs = read_environment_inputs(worker, platform="linux-64")
+    pkg = LocalPackageSource(
+        root=".",
+        name="demo",
+        version="0.1.0",
+        files=(".gitignore", "src/demo/__init__.py"),
+        payloads=(
+            SourcePayload(path="demo/__init__.py", source="src/demo/__init__.py"),
+        ),
+        scan_roots=("src/demo",),
+        membership_sha256=source_membership(src, ("src/demo",)),
+        readme_placeholder="README.md",
+    )
+    source = capture_environment_source(inputs, (pkg,)).source
+    wheel = DerivedWheel(
+        name="demo",
+        version="0.1.0",
+        source_root=".",
+        source_digest="a" * 64,
+        builder_digest=wheel_builder_digest("linux-64"),
+        filename="demo-0.1.0-py3-none-any.whl",
+        sha256="b" * 64,
+    )
+    env = ImageEnvironment(source=source, wheels=(wheel,), is_worker=True)
+    layout = image.startup.layout.model_copy(
+        update={"worker_source": source.digest, "environments": (env,)}
+    )
+    target = PreparedNativeEnvironment(
+        source=source,
+        wheels=(wheel,),
+        platform="linux-64",
+        workspace=env.workspace,
+        prefix=env.prefix,
+        compatibility=image.startup.worker.compatibility,
+    )
+    modal_image = image.model_copy(
+        update={
+            "startup": ImageStartup(
+                layout=layout,
+                targets=(target,),
+                launcher=image.startup.launcher,
+                runtime=image.startup.runtime,
+                activation_sha256=hashlib.sha256(
+                    layout.activation_config()
+                ).hexdigest(),
+            )
+        }
+    )
+    cache_root = tmp_path / "modal-cache"
+    publish_image(modal_image, cache_root=cache_root)
+
+    assert (
+        lookup_image(worker, (), package_names=(), cache_root=cache_root).image
+        == modal_image
+    )
+    # In-place edit and atomic rename of README both hit the published Modal image.
+    (src / "README.md").write_text("# Modal package README v2\n")
+    assert (
+        lookup_image(worker, (), package_names=(), cache_root=cache_root).image
+        == modal_image
+    )
+    tmp_readme = src / "README.md.tmp"
+    tmp_readme.write_text("# Modal package README v3 atomic\n")
+    tmp_readme.replace(src / "README.md")
+    assert (
+        lookup_image(worker, (), package_names=(), cache_root=cache_root).image
+        == modal_image
+    )
+    # Editing packaged Python code invalidates Modal image lookup.
+    (src / "src/demo/__init__.py").write_text("VALUE = 2\n")
+    with pytest.raises(MissingPreparedImage, match="prepare explicitly"):
+        lookup_image(worker, (), package_names=(), cache_root=cache_root)

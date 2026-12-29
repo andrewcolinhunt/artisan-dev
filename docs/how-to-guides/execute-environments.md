@@ -230,11 +230,15 @@ because a program can be in either place.
 Software identity comes from `EnvironmentSource` sliced hashing: the selected
 environment and platform slices of the manifest and lockfile, referenced source
 files and build inputs, and narrowed `source_membership()` covering
-`pyproject.toml`, configured package scan roots, declared `project.readme`,
-`.gitignore`/`.hgignore`, and Hatch `license-files`. Edits to unrelated Pixi
+`pyproject.toml`, configured package scan roots, `.gitignore`/`.hgignore`, and
+Hatch `license-files`. Declared `project.readme` files are materialized as empty
+placeholders when building local wheels, so editing a README does not invalidate
+prepared targets unless that file is also packaged into the wheel (`packages`,
+`only-include`, `force-include`, or `license-files`) or listed in
+`[tool.dexterity-artisan.environment] assets`. Edits to unrelated Pixi
 environments, tasks, platforms, TOML comments, lint/docs/dev tool sections, or
 unrelated repository-root directories (such as `docs/`, `tests/`, or
-`scripts/`) do not invalidate prepared targets. Unselected local directory
+`scripts/`) also do not invalidate prepared targets. Unselected local directory
 packages in a shared lockfile still require static Hatch metadata for Pixi's
 whole-workspace lock check. Changes to tracked inputs require preparation of a
 new target. Submissions already resolved keep their selected target.

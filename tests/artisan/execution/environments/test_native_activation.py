@@ -768,6 +768,124 @@ def test_activation_of_local_package_source_is_rejected(
         reject_activation_of_omitted_files(target.dependencies, {"src/app/table.json"})
 
 
+@pytest.mark.parametrize(
+    ("readme_rel", "activation_value"),
+    [
+        ("README.md", "$PIXI_PROJECT_ROOT/README.md"),
+        ("docs/README.md", "$PIXI_PROJECT_ROOT/docs/README.md"),
+        ("docs/README.md", "$PIXI_PROJECT_ROOT/docs"),
+    ],
+)
+def test_activation_pointing_at_omitted_readme_fails_fast_unless_in_assets(
+    tmp_path: Path, readme_rel: str, activation_value: str
+) -> None:
+    from dataclasses import replace
+
+    from artisan.execution.environments import _wheel_builder, native
+    from artisan.execution.environments.local_packages import LocalPackageSelection
+    from artisan.execution.environments.source import (
+        EnvironmentInputs,
+        LocalPackageInput,
+    )
+    from artisan.schemas.execution.prepared_environment import (
+        DerivedWheel,
+        LocalPackageSource,
+        SourcePayload,
+    )
+
+    def _build_project(root: Path, *, include_asset: bool) -> Environment:
+        (root / "src/demo").mkdir(parents=True)
+        (root / ".gitignore").write_text("__pycache__/\n")
+        (root / "src/demo/__init__.py").write_text("X = 1\n")
+        readme_file = root / readme_rel
+        readme_file.parent.mkdir(parents=True, exist_ok=True)
+        readme_file.write_text("# Readme content\n")
+        (root / "pyproject.toml").write_text(
+            '[build-system]\nrequires=["hatchling==1.31.0"]\nbuild-backend="hatchling.build"\n'
+            f'[project]\nname="demo"\nversion="0.1.0"\nreadme="{readme_rel}"\n'
+            'requires-python=">=3.12"\n'
+            '[tool.hatch.build.targets.wheel]\npackages=["src/demo"]\n',
+            encoding="utf-8",
+        )
+        asset_block = (
+            f'\n[tool.dexterity-artisan.environment]\nassets = ["{readme_rel}"]\n'
+            if include_asset
+            else ""
+        )
+        manifest = root / "pixi.toml"
+        manifest.write_text(
+            '[workspace]\nname="demo"\nchannels=[]\n'
+            'platforms=["linux-64"]\nrequires-pixi="==0.83.0"\n'
+            f'[activation.env]\nREADME_REF = "{activation_value}"\n'
+            f"{asset_block}",
+            encoding="utf-8",
+        )
+        run_pixi(["lock", "--no-config"], manifest)
+        lock_path = root / "pixi.lock"
+        lock_doc = yaml.safe_load(lock_path.read_text(encoding="utf-8"))
+        for plat in lock_doc["platforms"]:
+            lock_doc["environments"]["default"]["packages"].setdefault(plat["name"], [])
+        lock_path.write_text(yaml.safe_dump(lock_doc), encoding="utf-8")
+        return Environment.from_pixi(manifest)
+
+    def _fake_capture(inputs: object, **_kwargs: object) -> _wheel_builder._BuildSource:
+        assert isinstance(inputs, EnvironmentInputs)
+        root = Path(inputs.declaration.manifest).parent
+        locked = LocalPackageInput(
+            root=".",
+            name="demo",
+            version="0.1.0",
+            requirements=(),
+            requires_python=">=3.12",
+        )
+        pkg = LocalPackageSource(
+            root=".",
+            name="demo",
+            version="0.1.0",
+            files=(".gitignore", "pyproject.toml", "src/demo/__init__.py"),
+            payloads=(
+                SourcePayload(path="demo/__init__.py", source="src/demo/__init__.py"),
+            ),
+            scan_roots=("src/demo",),
+            membership_sha256=source_membership(root, ("src/demo",)),
+            readme_placeholder=readme_rel,
+        )
+        selection = LocalPackageSelection(locked=locked, source=pkg)
+        captured = capture_environment_source(
+            replace(inputs, packages=(locked,)), (pkg,)
+        )
+        return _wheel_builder._BuildSource(captured, (selection,), None)
+
+    omitted_decl = _build_project(tmp_path / "omitted", include_asset=False)
+    with (
+        patch.object(_wheel_builder, "capture_build_source", side_effect=_fake_capture),
+        patch.object(native, "_install_local_packages", return_value=()),
+        pytest.raises(ValueError, match=r"README_REF refers to .* assets"),
+    ):
+        prepare_native_environment(omitted_decl, cache_root=tmp_path / "cache-omitted")
+
+    synthetic_wheel = DerivedWheel(
+        name="demo",
+        version="0.1.0",
+        source_root=".",
+        source_digest="a" * 64,
+        builder_digest="b" * 64,
+        filename="demo-0.1.0-py3-none-any.whl",
+        sha256="c" * 64,
+    )
+    asset_decl = _build_project(tmp_path / "asset", include_asset=True)
+    with (
+        patch.object(_wheel_builder, "capture_build_source", side_effect=_fake_capture),
+        patch.object(
+            native, "_install_local_packages", return_value=(synthetic_wheel,)
+        ),
+        patch.object(native, "verify_current_source"),
+        patch.object(native, "publish_native_environment"),
+        patch.object(native, "_verify_binding", return_value=SimpleNamespace()),
+    ):
+        prepare_native_environment(asset_decl, cache_root=tmp_path / "cache-asset")
+
+
 @pytest.mark.parametrize("script", ["", 'export DYN_VAL="pid-$$"\n'])
 @pytest.mark.parametrize("callbacks", [False, True])
 def test_local_programs_come_just_before_dependency_programs_in_every_launch(
