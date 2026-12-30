@@ -441,11 +441,10 @@ def test_command_manifest_matches_fixed_launcher_bounds_and_phase_order(
 ) -> None:
     path = QUALIFICATION / "final_commands.json"
     manifest = json.loads(path.read_bytes())
-    assert manifest["preparation"][0]["id"] == "builder-prepare"
-    wheel_builds = manifest["preparation"][1:-2]
+    wheel_builds = manifest["preparation"][:-2]
     assert [step["id"] for step in wheel_builds] == ["core-wheel", "application-wheel"]
     for step in wheel_builds:
-        assert step["argv"][:3] == ["${BUILDER_PYTHON}", "${BACKEND_SCRIPT}", "build"]
+        assert step["argv"][:3] == ["${UV}", "build", "--wheel"]
         assert step["timeout_seconds"] == 120
     assert [item["id"] for item in manifest["launches"]] == list(launcher.PHASES)
     assert manifest["outer_limits"]["work_seconds"] == launcher.WORK_SECONDS

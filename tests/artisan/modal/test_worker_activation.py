@@ -272,6 +272,8 @@ def test_image_builder_places_activation_before_sdk_command(
     monkeypatch.setattr(modal.Image, "from_registry", lambda *_args: image)
     pixi = tmp_path / "pixi"
     pixi.write_bytes(b"pixi")
+    uv = tmp_path / "uv"
+    uv.write_bytes(b"uv")
     tool_dir = tmp_path / "tool-dir"
     tool_dir.mkdir()
     deps_dir = tmp_path / "deps-dir"
@@ -296,7 +298,9 @@ def test_image_builder_places_activation_before_sdk_command(
         activation_file=activation_file,
         recipe_digest="a" * 64,
     )
-    preparation._image(prepared[0].startup.layout, staged, pixi, preparation.BASE_IMAGE)
+    preparation._image(
+        prepared[0].startup.layout, staged, pixi, uv, preparation.BASE_IMAGE
+    )
     selected = next(item for item in calls if item[0] == "entrypoint")
     assert selected[1] == (
         [
@@ -333,7 +337,7 @@ def test_image_builder_places_activation_before_sdk_command(
         recipe_digest="b" * 64,
     )
     preparation._image(
-        prepared[0].startup.layout, fast_staged, pixi, preparation.BASE_IMAGE
+        prepared[0].startup.layout, fast_staged, pixi, None, preparation.BASE_IMAGE
     )
     fast_runs = [item for item in calls if item[0] == "run_function"]
     assert len(fast_runs) == 1

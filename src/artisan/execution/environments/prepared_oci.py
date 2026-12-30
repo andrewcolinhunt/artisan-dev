@@ -7,24 +7,19 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from artisan.execution.environments._wheel_builder import wheel_builders_match
-from artisan.execution.environments.container_runtime import DockerRuntime, file_digest
+from artisan.execution.environments.container_runtime import DockerRuntime
 from artisan.execution.environments.container_source import (
     CONTAINER_WORKSPACE,
     capture_container_inputs,
     container_recipe_digest,
     write_container_recipe,
 )
-from artisan.execution.environments.pixi import (
-    native_platform,
-    pixi_executable,
-    pixi_version,
-)
-from artisan.execution.environments.source import read_environment_inputs
-from artisan.execution.environments.source_membership import (
+from artisan.execution.environments.local_packages import (
     source_matches,
     verify_current_source,
 )
+from artisan.execution.environments.pixi import native_platform, pixi_version
+from artisan.execution.environments.source import read_environment_inputs
 from artisan.schemas.execution.container_environment import (
     ContainerLauncherIdentity,
     PreparedOCIEnvironment,
@@ -46,9 +41,12 @@ def prepare_oci_environment(
     cache_root.mkdir(parents=True, exist_ok=True)
     runtime = docker.identity()
     base = docker.inspect_image(base_image)
-    expected_arch = {"linux-64": "amd64", "linux-aarch64": "arm64"}[native_platform()]
+    expected_arch = {"linux-64": "amd64", "linux-aarch64": "arm64"}.get(
+        native_platform()
+    )
     if (
-        base["Os"] != "linux"
+        expected_arch is None
+        or base["Os"] != "linux"
         or base["Architecture"] != expected_arch
         or base["Config"].get("Volumes")
         or base["Config"].get("OnBuild")
@@ -74,7 +72,6 @@ def prepare_oci_environment(
                     ],
                     "base": base["Id"],
                     "recipe": recipe,
-                    "pixi": inputs.pixi_sha256,
                     "runtime": runtime.model_dump(mode="json"),
                 }
             )
@@ -89,7 +86,6 @@ def prepare_oci_environment(
                 or target.native.platform != native_platform()
                 or target.base_image_id != base["Id"]
                 or target.recipe_sha256 != recipe
-                or target.pixi_sha256 != inputs.pixi_sha256
                 or target.build_runtime != runtime
             ):
                 msg = "Prepared OCI binding disagrees with requested preparation inputs"
@@ -122,6 +118,7 @@ def prepare_oci_environment(
         payload = PreparedNativeEnvironment(
             source=inputs.captured.source,
             platform=native_platform(),
+            pixi_version=inputs.pixi_version,
             wheels=inputs.wheels,
             workspace=CONTAINER_WORKSPACE,
             prefix=CONTAINER_WORKSPACE / ".pixi/envs" / inputs.captured.source.name,
@@ -132,7 +129,6 @@ def prepare_oci_environment(
             image_id=image,
             base_image_id=base["Id"],
             recipe_sha256=recipe,
-            pixi_sha256=inputs.pixi_sha256,
             build_runtime=runtime,
         )
         target = _seal_image_binding(target, docker=docker)
@@ -154,7 +150,6 @@ def lookup_oci_environment(
         if (
             target.native.platform != native_platform()
             or target.native.source.name != declaration.name
-            or not wheel_builders_match(target.native)
         ):
             continue
         if source_matches(inputs, target.native.source):
@@ -175,17 +170,14 @@ def _reuse_oci_environment(
 ) -> PreparedOCIEnvironment | None:
     """Reuse complete matching build inputs before invoking any package builder."""
     pixi_version()
-    pixi_digest = file_digest(Path(pixi_executable()))
     inputs = read_environment_inputs(declaration, platform=native_platform())
     for binding in sorted(cache_root.glob("oci/*/binding.json")):
         target = PreparedOCIEnvironment.model_validate_json(binding.read_bytes())
         if (
             target.native.platform != native_platform()
             or target.native.source.name != declaration.name
-            or not wheel_builders_match(target.native)
             or target.base_image_id != base_image_id
             or target.build_runtime != runtime
-            or target.pixi_sha256 != pixi_digest
         ):
             continue
         if not source_matches(inputs, target.native.source):

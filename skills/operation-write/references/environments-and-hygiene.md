@@ -32,18 +32,16 @@ environment: Environment = Environment.from_pixi(
 
 ### Three-tier dependency packaging policy
 
-1. **First-party adapters and Python wrappers (`{ path = "." }`):** keep a local
-   source package under the manifest root satisfying Artisan's static Hatch
-   profile (`hatchling` compatible with `1.31.0`, static `project.name` and
-   `project.version`, explicit `packages` or `only-include`, no `..` in
-   `force-include`, no `/` or `\` in `license-files`, an in-root `.gitignore`
-   when a parent has one, and no `[pypi-options] no-build = true`). Artisan
-   builds deterministic derived wheels on demand instead of committing prebuilt
-   `.whl` files.
+1. **First-party adapters and Python wrappers (`{ path = "." }`):** keep a
+   standard PEP 517 local source package (`hatchling`, `setuptools`, `flit`,
+   `maturin`, `scikit-build-core`, `uv_build`, etc.) under the manifest root
+   with static `project.name` and no `[pypi-options] no-build = true`. Artisan
+   builds local wheels on demand with `uv` and hashes their semantic contents
+   instead of committing prebuilt `.whl` files.
 2. **Third-party or patched wheels shared across independent operations:** use
    PyPI/conda-forge or publish immutable wheels to a static PEP 503 simple index
    and declare `{ version = "==...", index = "https://<host>/simple/<channel>/" }`.
-   Pixi 0.83.0 records and verifies a top-level `sha256:` in `pixi.lock` for
+   Pixi records and verifies a top-level `sha256:` in `pixi.lock` for
    index-resolved packages (including offline), whereas `#sha256=` fragments on
    `direct+https://` URLs are ignored during lock and install.
 3. **Coupled operation families sharing a local wheel:** share one `pixi.toml`
@@ -55,19 +53,16 @@ environment: Environment = Environment.from_pixi(
 ### Sliced hashing and preparation immutability
 
 - `EnvironmentSource` hashes only the selected environment and platform slices
-  (`selected_manifest_sha256`, `selected_lock_sha256`) plus narrowed
-  `source_membership()` (`pyproject.toml`, configured package scan roots,
-  `.gitignore`/`.hgignore`, and Hatch `license-files`).
-- Declared `project.readme` files are materialized as empty placeholders for
-  local wheel builds, so README edits do not invalidate prepared targets unless
-  the file is also packaged into the wheel (`packages`, `only-include`,
-  `force-include`, or `license-files`) or listed in
+  (`selected_manifest_sha256`, `selected_lock_sha256`), declared assets and
+  activation scripts, local package source fingerprints, and semantic wheel
+  digests (skipping `*.pyc`, `RECORD`, volatile `WHEEL` generator headers, and
+  `METADATA` long descriptions).
+- Editing an unpackaged `project.readme` does not invalidate prepared targets
+  or cached steps unless the file is also packaged into the built wheel (for
+  example as package data or a license file) or listed in
   `[tool.dexterity-artisan.environment] assets`.
-- Unselected environments, tasks, platforms, TOML comments, dev/lint/docs tool
-  sections, and unrelated repo directories (`docs/`, `tests/`, `scripts/`) do
-  not invalidate prepared targets.
-- Unselected local directory packages in a shared lockfile must still satisfy
-  static Hatch metadata so Pixi's workspace lock validation passes.
+- Unselected environments, tasks, platforms, TOML comments, and dev/lint/docs
+  tool sections do not invalidate prepared targets.
 - Custom Modal `base_image` overrides must pin an immutable `@sha256:...` digest
   and provide `git` when any locked environment has `git+` PyPI dependencies.
 - Prepare missing software explicitly with `runner.prepare(MyOp)` before running.

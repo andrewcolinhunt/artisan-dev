@@ -30,11 +30,14 @@ def write_prepared_environment(
     *,
     wheels: tuple[DerivedWheel, ...] = (),
     platform: str = "linux-64",
+    pixi_version: str = "unknown",
 ) -> PreparedNativeEnvironment:
     """Publish an empty dependency prefix and a target entry that refers to it."""
     source = captured.source
     selected = _select_dependency_inputs(inputs, source)
-    workspace = cache_root / "deps" / _dependency_key(source, selected, platform)
+    workspace = (
+        cache_root / "deps" / _dependency_key(source, selected, platform, pixi_version)
+    )
     captured.write(workspace, only=selected.paths, placeholders=selected.placeholders)
     prefix = workspace / ".pixi/envs" / source.name
     (prefix / "bin").mkdir(parents=True)
@@ -43,6 +46,7 @@ def write_prepared_environment(
     target = PreparedNativeEnvironment(
         source=source,
         platform=platform,
+        pixi_version=pixi_version,
         wheels=wheels,
         workspace=workspace,
         prefix=prefix,

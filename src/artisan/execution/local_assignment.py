@@ -37,7 +37,6 @@ from artisan.execution.environments.native_gpu import (
     capture_native_gpu,
     resolve_container_gpu_devices,
     verify_native_gpu,
-    verify_native_gpu_loader,
 )
 from artisan.execution.environments.native_target import verify_native_environment
 from artisan.execution.environments.observed_worker import (
@@ -431,8 +430,6 @@ class PreparedLocalBindings:
         execution_resources: ExecutionResourcesObservation | None = None,
     ) -> ExecuteAdapter:
         """Validate local carriers/binds once and freeze this assignment's routing."""
-        if self.native_gpu is not None:
-            verify_native_gpu_loader(self.native_gpu)
         inventory = (
             *(artifact for values in assignment.inputs.values() for artifact in values),
             *assignment.context_artifacts.values(),

@@ -99,14 +99,8 @@ def test_verification_measures_provider_before_trusted_local_science(
                 update={
                     "layout": image.startup.layout.model_copy(
                         update={
-                            "pixi_sha256": "9" * 64,
                             "worker_entrypoint_sha256": "8" * 64,
                         }
-                    ),
-                    "launcher": replace(
-                        image.startup.launcher,
-                        pixi_sha256="9" * 64,
-                        system_env_sha256="7" * 64,
                     ),
                 }
             ),

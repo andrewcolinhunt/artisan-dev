@@ -9,7 +9,6 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
-from artisan.schemas.execution.worker_transport import PayloadFile
 from artisan.utils.hashing import canonical_json_bytes
 
 
@@ -20,13 +19,11 @@ class _ContainerModel(BaseModel):
 
 
 class ContainerLauncherIdentity(_ContainerModel):
-    """Measured executable and local engine identity, separate from image contents."""
+    """Measured local engine identity, separate from image contents."""
 
     kind: Literal["docker", "apptainer"]
     version: str = Field(min_length=1, strict=True)
-    executable_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
     engine_id: str | None = None
-    helpers: tuple[PayloadFile, ...] = ()
 
 
 class PreparedOCIEnvironment(_ContainerModel):
@@ -36,7 +33,6 @@ class PreparedOCIEnvironment(_ContainerModel):
     image_id: str = Field(pattern=r"^sha256:[0-9a-f]{64}$", strict=True)
     base_image_id: str = Field(pattern=r"^sha256:[0-9a-f]{64}$", strict=True)
     recipe_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
-    pixi_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
     build_runtime: ContainerLauncherIdentity
 
     @model_validator(mode="after")

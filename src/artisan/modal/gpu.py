@@ -7,7 +7,6 @@ from artisan.orchestration.runner_api import (
     NativeGPUAllocation,
     ObservedGPUHost,
     capture_native_gpu,
-    verify_native_gpu_loader,
 )
 
 _MAX_GPU_MISMATCH_LENGTH = 512
@@ -75,5 +74,4 @@ def capture_worker_gpu(
                     _format_gpu_mismatch(canonical, allowed, actual.device_classes),
                     observed_host=allocation.observed_host(),
                 )
-    verify_native_gpu_loader(allocation)
     return allocation

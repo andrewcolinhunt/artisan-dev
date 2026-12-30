@@ -113,7 +113,9 @@ def test_prepare_once_reuses_target_across_declarations(
         prefix.mkdir(parents=True)
 
     with (
-        patch("artisan.execution.environments.native.pixi_version"),
+        patch(
+            "artisan.execution.environments.native.pixi_version", return_value="0.83.0"
+        ),
         patch("artisan.execution.environments.native._validate_manifest"),
         patch(
             "artisan.execution.environments.native.install_locked", side_effect=install
@@ -151,7 +153,9 @@ def test_bound_target_survives_authored_change_but_next_lookup_requires_preparat
         (manifest.parent / ".pixi/envs" / name).mkdir(parents=True)
 
     with (
-        patch("artisan.execution.environments.native.pixi_version"),
+        patch(
+            "artisan.execution.environments.native.pixi_version", return_value="0.83.0"
+        ),
         patch("artisan.execution.environments.native._validate_manifest"),
         patch(
             "artisan.execution.environments.native.install_locked", side_effect=install
@@ -294,7 +298,7 @@ def test_interrupted_installation_is_rebuilt_and_never_looks_complete(
 
     module = "artisan.execution.environments.native"
     with (
-        patch(f"{module}.pixi_version"),
+        patch(f"{module}.pixi_version", return_value="0.83.0"),
         patch(f"{module}._validate_manifest"),
         patch(f"{module}.capture_native_activation", side_effect=_dynamic_activation),
     ):
@@ -322,7 +326,7 @@ def test_missing_dependencies_are_installed_again(
 
     module = "artisan.execution.environments.native"
     with (
-        patch(f"{module}.pixi_version"),
+        patch(f"{module}.pixi_version", return_value="0.83.0"),
         patch(f"{module}._validate_manifest"),
         patch(f"{module}.capture_native_activation", side_effect=_dynamic_activation),
         patch(f"{module}.install_locked", side_effect=install) as installer,
@@ -436,6 +440,7 @@ def test_unused_wheel_inside_a_local_package_gets_a_placeholder(
             inputs,
             cache_root=tmp_path / "cache",
             selected_platform="linux-64",
+            current_pixi="0.83.0",
             pixi=None,
             system_env=None,
         )
@@ -461,7 +466,7 @@ def test_cleanup_during_preparation_never_removes_a_reused_entry(
         return run
 
     with (
-        patch.object(native, "pixi_version"),
+        patch.object(native, "pixi_version", return_value="0.83.0"),
         patch.object(native, "_validate_manifest"),
         patch.object(native, "install_locked", side_effect=install),
         patch.object(

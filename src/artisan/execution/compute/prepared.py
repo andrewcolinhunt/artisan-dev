@@ -21,10 +21,7 @@ from artisan.execution.environments.native_activation import (
     GPU_PASSTHROUGH_ENVIRONMENT as _GPU_ENVIRONMENT,
 )
 from artisan.execution.environments.native_activation import load_static_activation_env
-from artisan.execution.environments.native_gpu import (
-    native_gpu_environment,
-    native_gpu_library_env,
-)
+from artisan.execution.environments.native_gpu import native_gpu_environment
 from artisan.execution.environments.native_target import native_executable
 from artisan.execution.local_software import (
     LOCAL_SOFTWARE_ENV,
@@ -308,15 +305,10 @@ class PreparedCommandEnvironment:
                 **native_gpu_environment(self.gpu, self.env),
                 **(self.local_software.environment() if self.local_software else {}),
             }
-            env.update(
-                native_gpu_library_env(
-                    self.gpu, self.scratch, env.get("LD_LIBRARY_PATH")
-                )
-            )
             for key in (*CALLBACK_ENV, PROGRESS_FILE_ENV):
                 env.pop(key, None)
             return env
-        env = {
+        return {
             "PATH": os.defpath,
             "HOME": str(home),
             "TMPDIR": str(temporary),
@@ -325,8 +317,6 @@ class PreparedCommandEnvironment:
             **native_gpu_environment(self.gpu, self.env),
             **(self.local_software.environment() if self.local_software else {}),
         }
-        env.update(native_gpu_library_env(self.gpu, self.scratch))
-        return env
 
     def classify_exit(self, return_code: int) -> ExitClass:
         """Classify tool exit via direct execve (static) or exit marker (dynamic)."""

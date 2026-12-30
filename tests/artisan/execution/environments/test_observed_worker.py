@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -51,7 +50,6 @@ def worker() -> ObservedWorker:
         executable,
         Path(sys.prefix),
         Path(sys.base_prefix),
-        hashlib.sha256(executable.read_bytes()).hexdigest(),
         compatibility,
         {"PATH": "/observed/bin", "ACTIVATED": "literal $value"},
     )
@@ -112,7 +110,7 @@ def test_verification_is_read_only_and_rejects_interpreter_changes(
     worker.verify()
     assert verified == [worker.compatibility]
     with pytest.raises(ValueError, match="interpreter changed"):
-        replace(worker, executable_sha256="f" * 64).verify()
+        replace(worker, executable=Path("/other/python")).verify()
 
 
 def test_inherited_command_preserves_activation_without_fresh_path_fallback(

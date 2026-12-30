@@ -47,10 +47,6 @@ def test_inspect_executions_covers_succeeded_failed_cached_and_telemetry(
         device_count=1,
         driver_version="550.90.07",
         device_models=("NVIDIA H100-80GB",),
-        libcuda_sha256="1" * 64,
-        nvidia_smi_sha256="2" * 64,
-        ptxjit_sha256="3" * 64,
-        shell_sha256="4" * 64,
     )
     resources = ExecutionResourcesObservation(
         provider="modal",

@@ -12,12 +12,9 @@ from pathlib import Path
 import pytest
 from fixtures.wheels import write_wheel
 
-from artisan.execution.environments import _wheel_builder, code_layer
+from artisan.execution.environments import code_layer
 from artisan.execution.environments.code_layer import _link_programs, create_code_layer
-from artisan.execution.environments.native_target import native_executable
-from artisan.execution.environments.pixi import native_platform
 from artisan.execution.environments.preparation_lock import preparation_lock
-from artisan.orchestration.runners import LocalRunner
 
 PREFIX = Path(sys.prefix)
 
@@ -40,9 +37,6 @@ def _layer(
             **(extra_files or {}),
         },
     )
-    builder = _wheel_builder.prepare_wheel_builder(
-        LocalRunner().cache_root, native_platform()
-    )
     layer = root / "layer"
     with preparation_lock(layer) as lock:
         create_code_layer(
@@ -50,7 +44,6 @@ def _layer(
             prefix=PREFIX,
             wheels=(wheel,),
             package_names=("probe",),
-            builder_python=native_executable(builder, "python"),
             preparation_lock=lock,
         )
     return layer

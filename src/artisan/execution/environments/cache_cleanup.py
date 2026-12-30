@@ -46,8 +46,9 @@ _IMAGE_RECEIPTS = "oci"
 _IMAGE_REPOSITORY = "artisan-environment"
 # Dependencies follow targets, because a remaining target keeps its dependencies.
 _EXPIRING = (TARGET_ENTRIES, DEPENDENCY_ENTRIES, SIF_ENTRIES)
-_PERMANENT = ("builders", "modal", _IMAGE_RECEIPTS)
+_PERMANENT = ("modal", _IMAGE_RECEIPTS)
 _RETIRED = (
+    "builders",
     "builders-v2",
     "builders-v3",
     "command-witness",

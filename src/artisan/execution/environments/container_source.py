@@ -1,4 +1,4 @@
-"""Generate container packaging from captured canonical source and derived wheels."""
+"""Generate container packaging from captured canonical source and built wheels."""
 
 from __future__ import annotations
 
@@ -8,9 +8,12 @@ import json
 import shutil
 import tarfile
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
-from artisan.execution.environments import _wheel_builder
+from artisan.execution.environments.local_packages import (
+    build_local_packages,
+    verify_current_source,
+)
 from artisan.execution.environments.pixi import (
     native_platform,
     pixi_executable,
@@ -19,12 +22,14 @@ from artisan.execution.environments.pixi import (
 from artisan.execution.environments.source import (
     CapturedEnvironment,
     base_dependency_paths,
+    capture_environment_source,
     read_environment_inputs,
 )
-from artisan.execution.environments.source_membership import verify_current_source
+from artisan.execution.environments.wheels import uv_executable
 from artisan.schemas.execution.prepared_environment import (
     NATIVE_BINDING_FILENAME,
     NATIVE_PENDING_FILENAME,
+    NATIVE_WHEEL_DIRECTORY,
     DerivedWheel,
     EnvironmentSource,
     PreparedNativeEnvironment,
@@ -34,62 +39,65 @@ from artisan.schemas.operation_config.environment import Environment
 
 CONTAINER_WORKSPACE = Path("/opt/artisan/environment")
 CONTAINER_PIXI = Path("/usr/local/bin/artisan-pixi")
+CONTAINER_UV = Path("/usr/local/bin/artisan-uv")
 
 
 @dataclass(frozen=True)
 class ContainerBuildInputs:
-    """Captured packaging files, never a copied installed native prefix."""
+    """Captured packaging files and built wheels, never a copied native prefix."""
 
     captured: CapturedEnvironment
     wheels: tuple[DerivedWheel, ...]
     wheel_paths: tuple[Path, ...]
-    builder: PreparedNativeEnvironment | None
-    pixi_sha256: str
+    pixi_version: str
     base_paths: tuple[str, ...] = ()
 
 
 def capture_container_inputs(
     declaration: Environment, context: Path, *, cache_root: Path
 ) -> ContainerBuildInputs:
-    """Select static sources once and build ordinary wheels in the owned context."""
-    pixi_version()
+    """Build local wheels and capture canonical dependency inputs in the context."""
+    del cache_root
+    current_pixi = pixi_version()
     selected_platform = native_platform()
     inputs = read_environment_inputs(declaration, platform=selected_platform)
-    build_source = _wheel_builder.capture_build_source(
-        inputs, cache_root=cache_root, selected_platform=selected_platform
-    )
-    captured = build_source.captured
+    wheel_staging = context / "_wheels"
+    built = build_local_packages(inputs, output_dir=wheel_staging)
+    captured = capture_environment_source(inputs, built.sources)
     workspace = context / "workspace"
     captured.write(workspace)
-    wheels, paths = _wheel_builder.build_wheels(build_source, workspace)
+    final_paths: list[Path] = []
+    if built.wheel_paths:
+        wheel_dir = workspace / NATIVE_WHEEL_DIRECTORY
+        wheel_dir.mkdir()
+        for src_path in built.wheel_paths:
+            dst_path = wheel_dir / src_path.name
+            shutil.move(str(src_path), str(dst_path))
+            final_paths.append(dst_path)
+    shutil.rmtree(wheel_staging, ignore_errors=True)
     pixi = Path(pixi_executable())
     shutil.copyfile(pixi, context / "pixi")
     (context / "pixi").chmod(0o755)
-    with pixi.open("rb") as stream:
-        pixi_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    uv = uv_executable()
+    shutil.copyfile(uv, context / "uv")
+    (context / "uv").chmod(0o755)
     verify_current_source(declaration, captured.source, selected_platform)
     base_paths = base_dependency_paths(inputs.paths, captured.source)
     return ContainerBuildInputs(
-        captured, wheels, paths, build_source.builder, pixi_digest, base_paths
+        captured, built.wheels, tuple(final_paths), current_pixi, base_paths
     )
 
 
 def verify_container_source(
     declaration: Environment, expected: EnvironmentSource, platform: str | None = None
 ) -> None:
-    """Check canonical source bytes and membership without building or installing."""
+    """Check canonical source bytes and local fingerprints without building."""
     verify_current_source(declaration, expected, platform or native_platform())
 
 
-def _validate_workspaces(workspace: Path, builder_workspace: Path) -> None:
-    for location in (workspace, builder_workspace):
-        if not location.is_absolute() or ".." in location.parts:
-            msg = "Image installation locations must be absolute canonical paths"
-            raise ValueError(msg)
-    if workspace.is_relative_to(builder_workspace) or builder_workspace.is_relative_to(
-        workspace
-    ):
-        msg = "Worker/tool and builder workspaces must be disjoint"
+def _validate_workspace(workspace: Path) -> None:
+    if not workspace.is_absolute() or ".." in workspace.parts:
+        msg = "Image installation locations must be absolute canonical paths"
         raise ValueError(msg)
 
 
@@ -142,32 +150,11 @@ def _add_tree_deterministic(
         _add_tree_deterministic(archive, child, f"{arcname}/{child.name}")
 
 
-def _add_builder_files(
-    archive: tarfile.TarFile,
-    builder: PreparedNativeEnvironment | None,
-    builder_workspace: Path,
-) -> None:
-    if builder is None:
-        return
-    builder_paths = sorted(
-        {
-            builder.source.manifest_name,
-            "pixi.lock",
-            *(record.path for record in builder.source.files),
-        }
-    )
-    for rel_path in builder_paths:
-        _add_file_deterministic(
-            archive,
-            builder.workspace / rel_path,
-            str(builder_workspace / rel_path).lstrip("/"),
-        )
-
-
 def _target_binding_bytes(inputs: ContainerBuildInputs, workspace: Path) -> bytes:
     target = PreparedNativeEnvironment(
         source=inputs.captured.source,
         platform=native_platform(),
+        pixi_version=inputs.pixi_version,
         wheels=inputs.wheels,
         workspace=workspace,
         prefix=workspace / ".pixi/envs" / inputs.captured.source.name,
@@ -180,14 +167,13 @@ def write_container_payload(
     context: Path,
     *,
     workspace: Path,
-    builder_workspace: Path = Path("/opt/artisan/builder"),
 ) -> tuple[tuple[str, ...], ...]:
     """Archive canonical build inputs and return exact final-path install commands.
 
     Provider implementations select these internal locations. No installed prefix
     is copied, and the canonical dependency manifest and lock remain unchanged.
     """
-    _validate_workspaces(workspace, builder_workspace)
+    _validate_workspace(workspace)
     (context / "workspace" / NATIVE_PENDING_FILENAME).write_bytes(
         _target_binding_bytes(inputs, workspace)
     )
@@ -195,10 +181,7 @@ def write_container_payload(
         _add_tree_deterministic(
             archive, context / "workspace", str(workspace).lstrip("/")
         )
-        _add_builder_files(archive, inputs.builder, builder_workspace)
-    return _install_commands(
-        inputs.captured.source, inputs.wheels, workspace, builder_workspace
-    )
+    return _install_commands(inputs.captured.source, inputs.wheels, workspace)
 
 
 def write_worker_deps_payload(
@@ -206,7 +189,6 @@ def write_worker_deps_payload(
     context: Path,
     *,
     workspace: Path,
-    builder_workspace: Path = Path("/opt/artisan/builder"),
 ) -> tuple[tuple[str, ...], ...]:
     """Archive worker third-party Pixi inputs without local package source code.
 
@@ -214,25 +196,15 @@ def write_worker_deps_payload(
         inputs: Captured worker build inputs.
         context: Owned temporary directory where ``worker-deps.tar.xz`` is written.
         workspace: Final absolute worker workspace inside the container.
-        builder_workspace: Final absolute wheel-builder workspace inside the container.
 
     Returns:
-        Commands that install third-party Pixi dependencies and any wheel builder.
+        Commands that install third-party Pixi dependencies.
     """
-    _validate_workspaces(workspace, builder_workspace)
+    _validate_workspace(workspace)
     source = inputs.captured.source
-    if inputs.base_paths:
-        base_paths = inputs.base_paths
-    else:
-        package_files = {
-            name if pkg.root == "." else str(PurePosixPath(pkg.root) / name)
-            for pkg in source.packages
-            for name in pkg.files
-        }
-        inferred = tuple(
-            record.path for record in source.files if record.path not in package_files
-        )
-        base_paths = base_dependency_paths(inferred, source)
+    base_paths = inputs.base_paths or base_dependency_paths(
+        tuple(record.path for record in source.files), source
+    )
     with tarfile.open(context / "worker-deps.tar.xz", "w:xz", preset=3) as archive:
         for rel_path in base_paths:
             _add_file_deterministic(
@@ -244,8 +216,7 @@ def write_worker_deps_payload(
             _add_bytes_deterministic(
                 archive, str(workspace / placeholder).lstrip("/"), b""
             )
-        _add_builder_files(archive, inputs.builder, builder_workspace)
-    return _deps_install_commands(source, inputs.wheels, workspace, builder_workspace)
+    return _deps_install_commands(source, inputs.wheels, workspace)
 
 
 def write_worker_code_payload(
@@ -253,25 +224,14 @@ def write_worker_code_payload(
     context: Path,
     *,
     workspace: Path,
-    builder_workspace: Path = Path("/opt/artisan/builder"),
 ) -> tuple[tuple[str, ...], ...]:
     """Archive derived worker wheels and completion metadata for the top code layer.
 
     When no derived wheels exist, writes ``.artisan-native.json`` directly in
     ``context`` and returns an empty command tuple so callers can copy it without
     launching a container build step.
-
-    Args:
-        inputs: Captured worker build inputs.
-        context: Owned temporary directory for staged code-layer outputs.
-        workspace: Final absolute worker workspace inside the container.
-        builder_workspace: Final absolute wheel-builder workspace inside the container.
-
-    Returns:
-        Commands that install derived wheels and publish ``.artisan-native.json``,
-        or an empty tuple when no derived wheels are present.
     """
-    _validate_workspaces(workspace, builder_workspace)
+    _validate_workspace(workspace)
     binding_bytes = _target_binding_bytes(inputs, workspace)
     if not inputs.wheels:
         binding_path = context / NATIVE_BINDING_FILENAME
@@ -280,31 +240,28 @@ def write_worker_code_payload(
         return ()
     with tarfile.open(context / "worker-code.tar.xz", "w:xz", preset=3) as archive:
         for wheel in sorted(inputs.wheels, key=lambda item: item.filename):
-            wheel_file = context / "workspace" / ".artisan-wheels" / wheel.filename
+            wheel_file = context / "workspace" / NATIVE_WHEEL_DIRECTORY / wheel.filename
             _add_file_deterministic(
                 archive,
                 wheel_file,
-                str(workspace / ".artisan-wheels" / wheel.filename).lstrip("/"),
+                str(workspace / NATIVE_WHEEL_DIRECTORY / wheel.filename).lstrip("/"),
             )
         _add_bytes_deterministic(
             archive,
             str(workspace / NATIVE_PENDING_FILENAME).lstrip("/"),
             binding_bytes,
         )
-    return _code_install_commands(
-        inputs.captured.source, inputs.wheels, workspace, builder_workspace
-    )
+    return _code_install_commands(inputs.captured.source, inputs.wheels, workspace)
 
 
 def _deps_install_commands(
     source: EnvironmentSource,
     wheels: tuple[DerivedWheel, ...],
     workspace: Path,
-    builder_workspace: Path,
 ) -> tuple[tuple[str, ...], ...]:
     base_wheels = [wheel for wheel in wheels if not is_overlay_root(wheel.source_root)]
-    commands = [
-        [
+    return (
+        (
             str(CONTAINER_PIXI),
             "install",
             "--no-config",
@@ -314,51 +271,36 @@ def _deps_install_commands(
             "--environment",
             source.name,
             *[item for wheel in base_wheels for item in ("--skip", wheel.name)],
-        ]
-    ]
-    if wheels:
-        commands.append(
-            [
-                str(CONTAINER_PIXI),
-                "install",
-                "--no-config",
-                "--locked",
-                "--manifest-path",
-                str(builder_workspace / "pixi.toml"),
-            ]
-        )
-    return tuple(tuple(command) for command in commands)
+        ),
+    )
 
 
 def _code_install_commands(
     source: EnvironmentSource,
     wheels: tuple[DerivedWheel, ...],
     workspace: Path,
-    builder_workspace: Path,
     *,
     force_reinstall: bool = True,
 ) -> tuple[tuple[str, ...], ...]:
     commands: list[list[str]] = []
     if wheels:
         install = [
-            "/usr/bin/env",
-            "PIP_CONFIG_FILE=/dev/null",
-            str(builder_workspace / ".pixi/envs/default/bin/python"),
-            "-I",
-            "-m",
+            str(CONTAINER_UV),
             "pip",
-            "--isolated",
+            "install",
+            "--no-deps",
+            "--no-index",
+            "--offline",
+            "--no-cache",
+            "--no-config",
+            "--link-mode=copy",
             "--python",
             str(workspace / ".pixi/envs" / source.name / "bin/python"),
-            "install",
-            "--no-index",
-            "--no-deps",
-            "--no-compile",
         ]
         if force_reinstall:
-            install.append("--force-reinstall")
+            install.append("--reinstall")
         install.extend(
-            str(workspace / ".artisan-wheels" / wheel.filename) for wheel in wheels
+            str(workspace / NATIVE_WHEEL_DIRECTORY / wheel.filename) for wheel in wheels
         )
         commands.append(install)
     commands.append(
@@ -375,12 +317,9 @@ def _install_commands(
     source: EnvironmentSource,
     wheels: tuple[DerivedWheel, ...],
     workspace: Path,
-    builder_workspace: Path,
 ) -> tuple[tuple[str, ...], ...]:
-    return _deps_install_commands(
-        source, wheels, workspace, builder_workspace
-    ) + _code_install_commands(
-        source, wheels, workspace, builder_workspace, force_reinstall=False
+    return _deps_install_commands(source, wheels, workspace) + _code_install_commands(
+        source, wheels, workspace, force_reinstall=False
     )
 
 
@@ -404,16 +343,20 @@ def container_recipe_digest(
 def _container_recipe(
     source: EnvironmentSource, wheels: tuple[DerivedWheel, ...], base_image: str
 ) -> bytes:
-    commands = _install_commands(
-        source, wheels, CONTAINER_WORKSPACE, Path("/opt/artisan/builder")
-    )
+    commands = _install_commands(source, wheels, CONTAINER_WORKSPACE)
     lines = [
         f"FROM {base_image}",
         "USER 0",
         f"COPY --chmod=755 pixi {CONTAINER_PIXI}",
-        "ADD payload.tar.xz /",
-        *["RUN " + json.dumps(command) for command in commands],
-        'ENTRYPOINT ["/usr/bin/env"]',
-        "CMD []",
     ]
+    if wheels:
+        lines.append(f"COPY --chmod=755 uv {CONTAINER_UV}")
+    lines.extend(
+        [
+            "ADD payload.tar.xz /",
+            *["RUN " + json.dumps(command) for command in commands],
+            'ENTRYPOINT ["/usr/bin/env"]',
+            "CMD []",
+        ]
+    )
     return ("\n".join(lines) + "\n").encode()

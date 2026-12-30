@@ -20,7 +20,7 @@ from artisan.orchestration.runner_api import (
 from artisan.schemas.composites.plan import CalledOperationContract
 
 PIXI = Path("/usr/local/bin/artisan-pixi")
-BUILDER = Path("/opt/artisan/builder")
+UV = Path("/usr/local/bin/artisan-uv")
 LAYOUT_FILE = Path("/opt/artisan/modal-layout.json")
 
 
@@ -51,7 +51,6 @@ class ImageLayout(_ClosedModel):
 
     worker_source: str = Field(pattern=r"^[0-9a-f]{64}$")
     environments: tuple[ImageEnvironment, ...] = Field(min_length=1)
-    pixi_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     worker_entrypoint_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
     @model_validator(mode="after")
@@ -65,11 +64,8 @@ class ImageLayout(_ClosedModel):
             message = "Image layout requires exactly one worker matching worker_source"
             raise ValueError(message)
         workspaces = [item.workspace for item in self.environments]
-        if len(workspaces) != len(set(workspaces)) or any(
-            workspace.is_relative_to(BUILDER) or BUILDER.is_relative_to(workspace)
-            for workspace in workspaces
-        ):
-            message = "Image layout workspaces must be unique and disjoint from builder"
+        if len(workspaces) != len(set(workspaces)):
+            message = "Image layout workspaces must be unique"
             raise ValueError(message)
         return self
 
@@ -129,9 +125,6 @@ class ImageStartup(_ClosedModel):
             ):
                 message = "Startup target differs from its exact image layout"
                 raise ValueError(message)
-        if self.launcher.pixi_sha256 != self.layout.pixi_sha256:
-            message = "Startup Pixi binary differs from its captured build input"
-            raise ValueError(message)
         return self
 
     @property

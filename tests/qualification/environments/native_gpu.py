@@ -30,21 +30,9 @@ from artisan.utils.command_supervisor import managed_invocation
 from artisan.utils.external_tools import run_command
 
 PROGRAM = """
-import hashlib,json,runpy,sys
-from pathlib import Path
-if sys.argv[4]=='observed':
-    from artisan.execution.environments.native_gpu import verify_native_gpu_loader
-    from artisan.schemas.execution.gpu import NativeGPUAllocation
-    verify_native_gpu_loader(NativeGPUAllocation.model_validate_json(sys.argv[3]))
+import json,runpy,sys
 probe=runpy.run_path(sys.argv[1],run_name='qualified_gpu_probe')
 result=probe['run_kernel']()
-expected=json.loads(sys.argv[2])
-mapped={line.split(maxsplit=5)[5] for line in Path('/proc/self/maps').read_text().splitlines() if len(line.split(maxsplit=5))==6}
-for library in expected:
-    assert library['path'] in mapped
-    assert hashlib.sha256(Path(library['path']).read_bytes()).hexdigest()==library['sha256']
-result['driver_payload_verified']=True
-result['current_worker_preflight_verified']=sys.argv[4]=='observed'
 print('ARTISAN_GPU_PROBE='+json.dumps(result))
 """
 
@@ -64,9 +52,6 @@ def run(prepared_target: Path, scratch: Path, pixi: Path) -> dict[str, object]:
     launcher = LocalLauncherIdentity.capture(pixi, Path("/usr/bin/env"))
     scratch.mkdir(parents=True)
     probe = Path(__file__).parents[1] / "providers/gpu_probe.py"
-    expected = json.dumps(
-        [item.model_dump(mode="json") for item in allocation.libraries]
-    )
     injections = {
         "QUALIFICATION_SELECTED_CREDENTIAL": "synthetic-selected",
         "QUALIFICATION_OWNER": "gpu-qualification",
@@ -96,9 +81,6 @@ def run(prepared_target: Path, scratch: Path, pixi: Path) -> dict[str, object]:
                     "-c",
                     PROGRAM,
                     str(probe),
-                    expected,
-                    allocation.model_dump_json(),
-                    name,
                 ],
                 cwd=str(scratch),
             )
@@ -116,10 +98,6 @@ def run(prepared_target: Path, scratch: Path, pixi: Path) -> dict[str, object]:
             value["selected_credential"]
             == injections["QUALIFICATION_SELECTED_CREDENTIAL"]
         )
-        assert value["loader_path"].split(":")[0] == str(scratch / name / "gpu-driver")
-        assert {path.name for path in (scratch / name / "gpu-driver").iterdir()} == {
-            item.name for item in allocation.libraries
-        }
         results[name] = {
             "kernel": value,
             "commands": recorder.snapshot().model_dump(mode="json"),

@@ -19,7 +19,6 @@ from artisan.execution.assignment_transport import (
 )
 from artisan.execution.callback_router import IsolatedCallbackDispatcher
 from artisan.execution.composition import ExecuteAdapter
-from artisan.execution.environments._wheel_builder import wheel_builder_digest
 from artisan.execution.environments.called_operations import (
     ClassifiedCalledOperation,
     callee_definitions,
@@ -38,17 +37,13 @@ from artisan.execution.environments.container_source import (
     write_worker_code_payload,
     write_worker_deps_payload,
 )
-from artisan.execution.environments.native_gpu import (
-    capture_native_gpu,
-    verify_native_gpu_loader,
-)
+from artisan.execution.environments.native_gpu import capture_native_gpu
 from artisan.execution.environments.native_target import (
     native_executable,
     verify_native_environment,
 )
 from artisan.execution.environments.prepared_sif import verify_sif_environment
 from artisan.execution.environments.requirements import select_tool_environments
-from artisan.execution.environments.wheels import verify_wheel_installation
 from artisan.execution.environments.worker_qualification import (
     controller_definition_sources,
     controller_worker_sources,
@@ -217,11 +212,8 @@ __all__ = [
     "strip_isolated_called_operations",
     "verify_container_source",
     "verify_native_environment",
-    "verify_native_gpu_loader",
     "verify_runtime_compatibility",
     "verify_sif_environment",
-    "verify_wheel_installation",
-    "wheel_builder_digest",
     "write_container_payload",
     "write_worker_code_payload",
     "write_worker_deps_payload",

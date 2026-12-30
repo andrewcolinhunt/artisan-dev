@@ -183,8 +183,7 @@ Every executed local or remote unit writes bounded, redacted diagnostics to:
   Separate human-readable failure logs for closed scientific failures live under
   `<runs_dir>/logs/failures/...`.
 - **Observed GPU host (`gpu_host`):** `ObservedGPUHost` records `device_count`,
-  `driver_version`, sorted `device_models`, and SHA-256 digests of
-  `libcuda.so.1`, `nvidia-smi`, `libnvidia-ptxjitcompiler.so.1`, and the shell
+  `driver_version`, and sorted `device_models` reported by `nvidia-smi`,
   without exposing physical GPU UUIDs or host paths.
 - **Observed placement (`execution_resources`):** `ExecutionResourcesObservation`
   records provider placement (`provider`, `milli_cpu`, `memory_mb`,

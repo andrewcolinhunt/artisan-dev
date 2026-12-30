@@ -89,7 +89,6 @@ def _execution_report(
         "software_cacheable": handle.attempt.software_cacheable,
         "admission_digest": tracker.read_admission(state.step_run_id).digest,
         "worker_interpreter": str(worker.executable),
-        "worker_executable_sha256": worker.executable_sha256,
         "worker_packages": [
             {"name": package.name, "version": package.version, "digest": package.digest}
             for package in worker.compatibility.packages

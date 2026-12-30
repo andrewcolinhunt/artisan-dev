@@ -8,7 +8,6 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from artisan.execution.environments import _wheel_builder
 from artisan.execution.environments.cache_entries import (
     DEPENDENCY_ENTRIES,
     TARGET_ENTRIES,
@@ -16,6 +15,12 @@ from artisan.execution.environments.cache_entries import (
     use_entry,
 )
 from artisan.execution.environments.code_layer import create_code_layer
+from artisan.execution.environments.local_packages import (
+    FingerprintCache,
+    build_local_packages,
+    source_matches,
+    verify_current_source,
+)
 from artisan.execution.environments.native_activation import (
     capture_native_activation,
     load_native_activation,
@@ -24,7 +29,6 @@ from artisan.execution.environments.native_activation import (
 )
 from artisan.execution.environments.native_target import (
     NATIVE_ACTIVATION_FILENAME,
-    native_executable,
     publish_dependencies,
     publish_native_environment,
     read_native_binding,
@@ -32,7 +36,6 @@ from artisan.execution.environments.native_target import (
     verify_native_environment,
 )
 from artisan.execution.environments.pixi import (
-    PIXI_VERSION,
     install_locked,
     native_platform,
     pixi_version,
@@ -43,20 +46,16 @@ from artisan.execution.environments.source import (
     CapturedEnvironment,
     EnvironmentInputs,
     base_dependency_paths,
+    capture_environment_source,
     read_environment_inputs,
-)
-from artisan.execution.environments.source_membership import (
-    MembershipCache,
-    source_matches,
-    verify_current_source,
 )
 from artisan.schemas.execution.prepared_environment import (
     NATIVE_BINDING_FILENAME,
     NATIVE_DEPENDENCIES_FILENAME,
-    DerivedWheel,
     EnvironmentSource,
     PreparedDependencies,
     PreparedNativeEnvironment,
+    is_overlay_root,
 )
 from artisan.schemas.operation_config.environment import Environment
 from artisan.utils.hashing import canonical_json_bytes
@@ -84,47 +83,117 @@ def prepare_native_environment(
     """Install a bounded snapshot at its final paths, then publish evidence.
 
     Dependencies are installed once for every target that locks the same ones.
-    Local static Hatch packages are built from captured bytes and installed as
-    ordinary wheels in the target's own code layer. The authored manifest and lock
-    are never rewritten.
+    Local PEP 517 packages are built into wheels with ``uv`` and installed into
+    the target's own code layer. The authored manifest and lock are never
+    rewritten.
     """
     cache_root = cache_root.resolve()
+    cache_root.mkdir(parents=True, exist_ok=True)
     selected_platform = native_platform()
-    pixi_version()
+    current_pixi = pixi_version()
     inputs = read_environment_inputs(declaration, platform=selected_platform)
-    build_source = _wheel_builder.capture_build_source(
-        inputs, cache_root=cache_root, selected_platform=selected_platform
-    )
-    source = build_source.captured.source
-    dependencies = _prepare_dependencies(
-        build_source.captured,
+    reused = _reuse_native_environment(
         inputs,
         cache_root=cache_root,
         selected_platform=selected_platform,
+        current_pixi=current_pixi,
         pixi=pixi,
         system_env=system_env,
     )
-    code = _target_entry(cache_root, source, selected_platform)
-    with preparation_lock(code) as lock:
-        use_entry(code)
-        if not (code / BINDING_FILENAME).exists():
-            with new_entry(code):
-                code.mkdir()
-                wheels = _install_local_packages(
-                    build_source, dependencies, code, preparation_lock=lock
-                )
-                verify_current_source(declaration, source, selected_platform)
-                publish_native_environment(
-                    PreparedNativeEnvironment(
-                        source=source,
-                        platform=selected_platform,
-                        wheels=wheels,
-                        workspace=dependencies.workspace,
-                        prefix=dependencies.prefix,
-                        code=code,
+    if reused is not None:
+        return reused
+
+    with tempfile.TemporaryDirectory(
+        prefix="artisan-wheels-", dir=cache_root
+    ) as wheel_dir:
+        built = build_local_packages(inputs, output_dir=Path(wheel_dir))
+        captured = capture_environment_source(inputs, built.sources)
+        source = captured.source
+        dependencies = _prepare_dependencies(
+            captured,
+            inputs,
+            cache_root=cache_root,
+            selected_platform=selected_platform,
+            current_pixi=current_pixi,
+            pixi=pixi,
+            system_env=system_env,
+        )
+        code = _target_entry(cache_root, source, selected_platform)
+        with preparation_lock(code) as lock:
+            use_entry(code)
+            if not (code / BINDING_FILENAME).exists():
+                with new_entry(code):
+                    code.mkdir()
+                    if built.wheel_paths:
+                        create_code_layer(
+                            code,
+                            prefix=dependencies.prefix,
+                            wheels=built.wheel_paths,
+                            package_names=tuple(wheel.name for wheel in built.wheels),
+                            preparation_lock=lock,
+                        )
+                    verify_current_source(declaration, source, selected_platform)
+                    publish_native_environment(
+                        PreparedNativeEnvironment(
+                            source=source,
+                            platform=selected_platform,
+                            pixi_version=current_pixi,
+                            wheels=built.wheels,
+                            workspace=dependencies.workspace,
+                            prefix=dependencies.prefix,
+                            code=code,
+                        )
                     )
-                )
-        return _verify_binding(code, source, selected_platform)
+            return _verify_binding(code, source, selected_platform)
+
+
+def _reuse_native_environment(
+    inputs: EnvironmentInputs,
+    *,
+    cache_root: Path,
+    selected_platform: str,
+    current_pixi: str,
+    pixi: Path | None,
+    system_env: Path | None,
+) -> PreparedNativeEnvironment | None:
+    expected_package_roots = frozenset(package.root for package in inputs.packages)
+    fingerprint_cache: FingerprintCache = {}
+    root = cache_root / TARGET_ENTRIES
+    for path in _iter_binding_paths(root):
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            continue
+        target = PreparedNativeEnvironment.model_validate_json(raw)
+        if not _candidate_matches_header(
+            target,
+            declaration=inputs.declaration,
+            selected_platform=selected_platform,
+            selected_manifest_sha256=inputs.selected_manifest_sha256,
+            selected_lock_sha256=inputs.selected_lock_sha256,
+            expected_package_roots=expected_package_roots,
+        ):
+            continue
+        if target.pixi_version != current_pixi:
+            continue
+        if not source_matches(
+            inputs, target.source, _fingerprint_cache=fingerprint_cache
+        ):
+            continue
+        if not (target.workspace / NATIVE_DEPENDENCIES_FILENAME).is_file():
+            continue
+        with preparation_lock(path.parent):
+            use_entry(path.parent)
+            if not (target.workspace / NATIVE_DEPENDENCIES_FILENAME).is_file():
+                continue
+            use_entry(target.workspace)
+            verified = _verify_binding(path.parent, target.source, selected_platform)
+        with preparation_lock(verified.workspace):
+            _ensure_native_activation(
+                verified.dependencies, pixi=pixi, system_env=system_env
+            )
+        return verified
+    return None
 
 
 def _prepare_dependencies(
@@ -133,17 +202,19 @@ def _prepare_dependencies(
     *,
     cache_root: Path,
     selected_platform: str,
+    current_pixi: str,
     pixi: Path | None,
     system_env: Path | None,
 ) -> PreparedDependencies:
     source = captured.source
     selected = _select_dependency_inputs(inputs, source)
-    key = _dependency_key(source, selected, selected_platform)
+    key = _dependency_key(source, selected, selected_platform, current_pixi)
     entry = cache_root / DEPENDENCY_ENTRIES / key
     dependencies = PreparedDependencies(
         name=source.name,
         manifest_name=source.manifest_name,
         platform=selected_platform,
+        pixi_version=current_pixi,
         workspace=entry,
         prefix=entry / ".pixi/envs" / source.name,
     )
@@ -165,11 +236,22 @@ def _prepare_dependencies(
                 publish_dependencies(dependencies)
         verify_dependencies(dependencies)
         _ensure_native_activation(dependencies, pixi=pixi, system_env=system_env)
-    reject_activation_of_omitted_files(
-        dependencies,
-        ({record.path for record in source.files} | set(source.readme_placeholders))
-        - set(selected.paths),
-    )
+    omitted = ({record.path for record in source.files} - set(selected.paths)) | {
+        package.root
+        for package in source.packages
+        if package.root != "." and not is_overlay_root(package.root)
+    }
+    for package in source.packages:
+        if package.ignored_readme is None or is_overlay_root(package.root):
+            continue
+        readme_path = (
+            package.ignored_readme
+            if package.root == "."
+            else f"{package.root}/{package.ignored_readme}"
+        )
+        if readme_path not in selected.paths:
+            omitted.add(readme_path)
+    reject_activation_of_omitted_files(dependencies, omitted)
     return dependencies
 
 
@@ -186,7 +268,10 @@ def _select_dependency_inputs(
 
 
 def _dependency_key(
-    source: EnvironmentSource, selected: _DependencyInputs, selected_platform: str
+    source: EnvironmentSource,
+    selected: _DependencyInputs,
+    selected_platform: str,
+    pixi_ver: str = "unknown",
 ) -> str:
     """Identify what Pixi reads when it installs and activates the dependencies."""
     return hashlib.sha256(
@@ -197,7 +282,7 @@ def _dependency_key(
                 "name": source.name,
                 "manifest_name": source.manifest_name,
                 "platform": selected_platform,
-                "pixi_version": PIXI_VERSION,
+                "pixi_version": pixi_ver,
                 "selected_manifest_sha256": source.selected_manifest_sha256,
                 "selected_lock_sha256": source.selected_lock_sha256,
                 "files": [
@@ -211,30 +296,6 @@ def _dependency_key(
             }
         )
     ).hexdigest()
-
-
-def _install_local_packages(
-    build_source: _wheel_builder._BuildSource,
-    dependencies: PreparedDependencies,
-    code: Path,
-    *,
-    preparation_lock: int,
-) -> tuple[DerivedWheel, ...]:
-    if build_source.builder is None:
-        return ()
-    with tempfile.TemporaryDirectory(dir=code) as temporary:
-        workspace = Path(temporary).resolve() / "workspace"
-        build_source.captured.write(workspace)
-        wheels, paths = _wheel_builder.build_wheels(build_source, workspace)
-        create_code_layer(
-            code,
-            prefix=dependencies.prefix,
-            wheels=paths,
-            package_names=tuple(wheel.name for wheel in wheels),
-            builder_python=native_executable(build_source.builder, "python"),
-            preparation_lock=preparation_lock,
-        )
-    return wheels
 
 
 def _ensure_native_activation(
@@ -258,16 +319,15 @@ def lookup_native_environment(
 ) -> PreparedNativeEnvironment:
     """Find exact prepared software with no subprocess, build, solve or install.
 
-    Lookup checks captured files and a conservative bounded source membership
-    inventory. New excluded files also require preparation; ordinary Python
-    interpreter caches do not. No missing target falls back to host software.
+    Lookup checks captured files and fast local source-tree fingerprints.
+    Unpackaged README edits match the recorded fingerprint; code or packaged
+    file edits fail fast instructing the user to re-run prepare explicitly.
     """
     selected_platform = native_platform()
     resolved_cache = cache_root.resolve()
     inputs = read_environment_inputs(declaration, platform=selected_platform)
     expected_package_roots = frozenset(package.root for package in inputs.packages)
-    builder_digest = _wheel_builder.wheel_builder_digest(selected_platform)
-    membership_cache: MembershipCache = {}
+    fingerprint_cache: FingerprintCache = {}
     root = resolved_cache / TARGET_ENTRIES
     for path in _iter_binding_paths(root):
         try:
@@ -279,13 +339,12 @@ def lookup_native_environment(
             target,
             declaration=declaration,
             selected_platform=selected_platform,
-            builder_digest=builder_digest,
             selected_manifest_sha256=inputs.selected_manifest_sha256,
             selected_lock_sha256=inputs.selected_lock_sha256,
             expected_package_roots=expected_package_roots,
         ):
             continue
-        if source_matches(inputs, target.source, _membership_cache=membership_cache):
+        if source_matches(inputs, target.source, _fingerprint_cache=fingerprint_cache):
             return _verify_binding(path.parent, target.source, selected_platform)
     msg = "No compatible prepared native environment; call prepare explicitly"
     raise ValueError(msg)
@@ -307,7 +366,6 @@ def _candidate_matches_header(
     *,
     declaration: Environment,
     selected_platform: str,
-    builder_digest: str,
     selected_manifest_sha256: str,
     selected_lock_sha256: str,
     expected_package_roots: frozenset[str],
@@ -318,10 +376,6 @@ def _candidate_matches_header(
         or target.source.manifest_name != declaration.manifest.name
         or {package.root for package in target.source.packages}
         != expected_package_roots
-    ):
-        return False
-    if target.wheels and any(
-        wheel.builder_digest != builder_digest for wheel in target.wheels
     ):
         return False
     return not (
@@ -338,8 +392,6 @@ def _target_entry(
     cache_root: Path, source: EnvironmentSource, selected_platform: str
 ) -> Path:
     descriptor = f"{source.digest}\0{selected_platform}"
-    if source.packages:
-        descriptor += f"\0{_wheel_builder.wheel_builder_digest(selected_platform)}"
     key = hashlib.sha256(descriptor.encode()).hexdigest()
     return cache_root / TARGET_ENTRIES / key
 
@@ -348,9 +400,6 @@ def _verify_binding(
     code: Path, source: EnvironmentSource, selected_platform: str
 ) -> PreparedNativeEnvironment:
     target = read_native_binding(code, source, selected_platform)
-    if not _wheel_builder.wheel_builders_match(target):
-        msg = "Prepared native binding does not match its source or final location"
-        raise ValueError(msg)
     verify_native_environment(target)
     return target
 

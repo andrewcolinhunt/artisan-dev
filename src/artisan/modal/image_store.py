@@ -16,7 +16,6 @@ from artisan.orchestration.runner_api import (
     EnvironmentSource,
     PreparedNativeEnvironment,
     verify_container_source,
-    wheel_builder_digest,
 )
 
 
@@ -90,20 +89,6 @@ def _select_target(
     return matches[0]
 
 
-def _current_builders(binding: PreparedModalImage) -> bool:
-    builders = {
-        platform: wheel_builder_digest(platform)
-        for platform in {
-            target.platform for target in binding.startup.targets if target.wheels
-        }
-    }
-    return all(
-        wheel.builder_digest == builders[target.platform]
-        for target in binding.startup.targets
-        for wheel in target.wheels
-    )
-
-
 def _select_image(
     binding: PreparedModalImage,
     worker: Environment,
@@ -150,7 +135,7 @@ def lookup_image(
     matches = []
     for path in sorted(cache_root.glob("modal/images/*/binding.json")):
         binding = PreparedModalImage.model_validate_json(path.read_bytes())
-        if binding.base_image != base_image or not _current_builders(binding):
+        if binding.base_image != base_image:
             continue
         try:
             selected = _select_image(binding, worker, tools, package_names, observed)

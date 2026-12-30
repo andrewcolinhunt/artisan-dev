@@ -56,7 +56,7 @@ class NativeActivation(BaseModel):
     env_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
     workspace: Path
     prefix: Path
-    pixi_version: Literal["0.83.0"]
+    pixi_version: str = Field(min_length=1, strict=True)
 
     @model_validator(mode="after")
     def _validate_record(self) -> NativeActivation:
@@ -145,7 +145,7 @@ def _parse_probe_output(raw: bytes) -> dict[str, str]:
         if key in _GPU_ENV_KEYS:
             msg = f"Native activation cannot inject GPU visibility key {key!r}"
             raise ValueError(msg)
-        # Pixi 0.83.0 serializes PIXI_ENVIRONMENT_PLATFORMS from an unordered HashSet.
+        # Pixi serializes PIXI_ENVIRONMENT_PLATFORMS from an unordered HashSet.
         if key == "PIXI_ENVIRONMENT_PLATFORMS" and value:
             value = ",".join(sorted(value.split(",")))
         parsed[key] = value

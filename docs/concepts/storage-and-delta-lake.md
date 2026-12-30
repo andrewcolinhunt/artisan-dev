@@ -11,7 +11,7 @@ records when the complete result is safe to read.
 Every Artisan store contains `_artisan/store.json` with the exact manifest:
 
 ```json
-{"format":"artisan.store","version":5}
+{"format":"artisan.store","version":6}
 ```
 
 The Artisan store records output occurrences, their lineage and associations,

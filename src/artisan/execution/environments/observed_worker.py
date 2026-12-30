@@ -25,11 +25,6 @@ if TYPE_CHECKING:
     from artisan.schemas.execution.worker_transport import RuntimeCompatibility
 
 
-def _file_digest(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
 def _require_observed_worker_platform() -> None:
     system = platform.system()
     if system == "Linux" or (system == "Darwin" and platform.machine() == "arm64"):
@@ -45,7 +40,6 @@ class ObservedWorker:
     executable: Path
     prefix: Path
     base_prefix: Path
-    executable_sha256: str
     compatibility: RuntimeCompatibility
     environment: Mapping[str, str] = field(repr=False)
 
@@ -66,7 +60,6 @@ class ObservedWorker:
                     "executable": str(self.executable),
                     "prefix": str(self.prefix),
                     "base_prefix": str(self.base_prefix),
-                    "executable_sha256": self.executable_sha256,
                     "compatibility": self.compatibility.model_dump(mode="json"),
                     "environment_sha256": hashlib.sha256(
                         canonical_json_bytes(dict(self.environment))
@@ -83,7 +76,6 @@ class ObservedWorker:
             or Path(sys.prefix) != self.prefix
             or Path(sys.base_prefix) != self.base_prefix
             or not self.executable.is_file()
-            or _file_digest(self.executable) != self.executable_sha256
         ):
             msg = "Observed local interpreter changed"
             raise ValueError(msg)
@@ -120,7 +112,6 @@ def observe_current_worker(names: Sequence[str]) -> ObservedWorker:
         executable,
         Path(sys.prefix),
         Path(sys.base_prefix),
-        _file_digest(executable),
         capture_runtime_compatibility(names),
         {key: value for key, value in os.environ.items() if key not in excluded},
     )
@@ -183,10 +174,7 @@ class ObservedCommandEnvironment:
     def prepare_env(self) -> dict[str, str]:
         """Preserve observed activation while replacing owned scratch and injections."""
         from artisan.execution.callback_client import CALLBACK_ENV
-        from artisan.execution.environments.native_gpu import (
-            native_gpu_environment,
-            native_gpu_library_env,
-        )
+        from artisan.execution.environments.native_gpu import native_gpu_environment
         from artisan.execution.progress import PROGRESS_FILE_ENV
 
         home, temporary = self.scratch / "home", self.scratch / "tmp"
@@ -200,9 +188,6 @@ class ObservedCommandEnvironment:
             **native_gpu_environment(self.gpu, self.env),
             **(self.local_software.environment() if self.local_software else {}),
         }
-        env.update(
-            native_gpu_library_env(self.gpu, self.scratch, env.get("LD_LIBRARY_PATH"))
-        )
         for key in (*CALLBACK_ENV, PROGRESS_FILE_ENV):
             env.pop(key, None)
         return env

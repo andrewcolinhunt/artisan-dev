@@ -931,10 +931,6 @@ def test_modal_unit_result_round_trip_and_strict_validation() -> None:
         device_count=1,
         driver_version="570.133.20",
         device_models=("NVIDIA A100-SXM4-80GB",),
-        libcuda_sha256="a" * 64,
-        nvidia_smi_sha256="b" * 64,
-        ptxjit_sha256="c" * 64,
-        shell_sha256="d" * 64,
     )
     with_host = ModalUnitResult(
         outcome=outcome, task_id="ta-01ABC123XYZ", gpu_host=host
@@ -1000,22 +996,7 @@ def _gpu_allocation() -> NativeGPUAllocation:
             "driver": {
                 "driver_version": "550.90.07",
                 "device_models": ["NVIDIA A10G"],
-                "libcuda_sha256": "a" * 64,
-                "nvidia_smi_sha256": "b" * 64,
             },
-            "libraries": [
-                {
-                    "name": "libcuda.so.1",
-                    "path": "/driver/libcuda.so.1",
-                    "sha256": "a" * 64,
-                },
-                {
-                    "name": "libnvidia-ptxjitcompiler.so.1",
-                    "path": "/driver/libnvidia-ptxjitcompiler.so.1",
-                    "sha256": "c" * 64,
-                },
-            ],
-            "shell_sha256": "d" * 64,
         }
     )
 
@@ -1057,8 +1038,6 @@ def test_invoke_unit_gpu_profile_mismatch_returns_closed_infrastructure_without_
     ):
         monkeypatch.setattr(transport, name, Mock())
     monkeypatch.setattr(gpu, "capture_native_gpu", lambda _count: actual)
-    loader = Mock()
-    monkeypatch.setattr(gpu, "verify_native_gpu_loader", loader)
     execute_inert = Mock()
     monkeypatch.setattr(transport, "execute_inert_call", execute_inert)
     monkeypatch.setenv("MODAL_TASK_ID", "ta-01GPUMISMATCH")
@@ -1085,7 +1064,6 @@ def test_invoke_unit_gpu_profile_mismatch_returns_closed_infrastructure_without_
     assert "GPUProfileMismatchError" in reply.message
     assert "NVIDIA A10G" in reply.message
     assert "'L4'" in reply.message
-    loader.assert_not_called()
     execute_inert.assert_not_called()
     assert not unit_root.exists()
     exit_mock.assert_not_called()
@@ -1096,7 +1074,7 @@ def test_invoke_unit_gpu_profile_mismatch_returns_closed_infrastructure_without_
     "failure_kind",
     [
         "verify_modal_image_id",
-        "verify_native_gpu_loader",
+        "capture_native_gpu",
         "base_exception",
         "keyboard_interrupt",
     ],
@@ -1127,7 +1105,6 @@ def test_invoke_unit_non_profile_preflight_and_base_exceptions_exit_container(
     ):
         monkeypatch.setattr(transport, name, Mock())
     monkeypatch.setattr(gpu, "capture_native_gpu", lambda _count: actual)
-    monkeypatch.setattr(gpu, "verify_native_gpu_loader", Mock())
 
     expected_exc: type[BaseException]
     if failure_kind == "verify_modal_image_id":
@@ -1137,11 +1114,11 @@ def test_invoke_unit_non_profile_preflight_and_base_exceptions_exit_container(
             Mock(side_effect=ValueError("wrong image")),
         )
         expected_exc = ValueError
-    elif failure_kind == "verify_native_gpu_loader":
+    elif failure_kind == "capture_native_gpu":
         monkeypatch.setattr(
             gpu,
-            "verify_native_gpu_loader",
-            Mock(side_effect=ValueError("foreign libcuda")),
+            "capture_native_gpu",
+            Mock(side_effect=ValueError("nvidia-smi unavailable")),
         )
         expected_exc = ValueError
     elif failure_kind == "keyboard_interrupt":

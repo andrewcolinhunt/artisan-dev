@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.machinery
 import importlib.metadata
 import json
 import os
@@ -26,12 +27,12 @@ from artisan.execution.environments._distribution_index import (
 from artisan.execution.environments.called_operations import (
     in_process_called_definitions,
 )
+from artisan.execution.environments.local_packages import IGNORED_SOURCE_DIRS
 from artisan.execution.environments.observed_sources import (
     observed_editable_owners,
     observed_editable_sources,
 )
 from artisan.execution.environments.source import (
-    relative_path,
     resolve_overlay_roots,
     source_entry,
 )
@@ -195,17 +196,17 @@ def collect_definition_packages(
 def qualified_controller_sources(
     declaration: Environment, target: PreparedNativeEnvironment
 ) -> dict[str, dict[str, Path]]:
-    """Bind controller editables and overlays to the prepared worker's exact selection.
+    """Bind controller editables and overlays to the prepared worker's packages.
 
     Environment resolution has already checked the declared source fingerprint.
-    This maps that selection to the controller's import paths without hashing
-    the same source again. Ordinary installed wheels use metadata ownership.
+    This maps each package's built-wheel top-level modules to controller source
+    paths without hashing source bytes or assuming a specific build backend.
     """
     root = cast("Path | Traversable", getattr(declaration.manifest, "parent", None))
     overlay_roots = (
         resolve_overlay_roots(declaration) if declaration.extra_packages else {}
     )
-    sources = {}
+    sources: dict[str, dict[str, Path]] = {}
     for package in target.source.packages:
         if is_overlay_root(package.root):
             overlay_dir = overlay_roots.get(package.root)
@@ -215,14 +216,9 @@ def qualified_controller_sources(
                     "the worker environment"
                 )
                 raise ValueError(msg)
-            overlay_files: dict[str, Path] = {}
-            for payload in package.payloads:
-                entry = source_entry(overlay_dir, payload.source)
-                if not isinstance(entry, Path):
-                    msg = "Overlay worker code requires a filesystem source package"
-                    raise ValueError(msg)
-                overlay_files[payload.path] = entry
-            sources[package.name] = overlay_files
+            sources[package.name] = _package_module_files(
+                overlay_dir, package.top_level_modules
+            )
             continue
         try:
             distribution = importlib.metadata.distribution(package.name)
@@ -231,15 +227,57 @@ def qualified_controller_sources(
         metadata = json.loads(distribution.read_text("direct_url.json") or "{}")
         if not metadata.get("dir_info", {}).get("editable", False):
             continue
-        files = {}
-        for payload in package.payloads:
-            entry = source_entry(root, str(Path(package.root) / payload.source))
-            if not isinstance(entry, Path):
-                msg = "Editable worker code requires a filesystem source package"
-                raise ValueError(msg)
-            files[payload.path] = entry
-        sources[package.name] = files
+        pkg_root = root if package.root == "." else source_entry(root, package.root)
+        if not isinstance(pkg_root, Path):
+            msg = "Editable worker code requires a filesystem source package"
+            raise ValueError(msg)
+        sources[package.name] = _package_module_files(
+            pkg_root, package.top_level_modules
+        )
     return sources
+
+
+def _package_module_files(
+    pkg_root: Path, top_level_modules: tuple[str, ...]
+) -> dict[str, Path]:
+    """Locate controller source files for a package's wheel top-level modules."""
+    layout_roots: list[Path] = []
+    resolved_pkg_root = pkg_root.resolve()
+    for mod_name in top_level_modules:
+        loaded = sys.modules.get(mod_name)
+        filename = getattr(loaded, "__file__", None) if loaded is not None else None
+        if filename is None:
+            continue
+        file_path = Path(filename).resolve()
+        if not file_path.is_relative_to(resolved_pkg_root):
+            continue
+        parent = (
+            file_path.parent.parent
+            if file_path.stem == "__init__"
+            else file_path.parent
+        )
+        if parent.is_dir() and parent not in layout_roots:
+            layout_roots.append(parent)
+    for candidate in (pkg_root / "src", pkg_root):
+        if candidate.is_dir() and candidate not in layout_roots:
+            layout_roots.append(candidate)
+    files: dict[str, Path] = {}
+    suffixes = importlib.machinery.all_suffixes()
+    for mod_name in top_level_modules:
+        for layout_root in layout_roots:
+            mod_dir = layout_root / mod_name
+            if mod_dir.is_dir() and not mod_dir.is_symlink():
+                _scan_overlay_directory(mod_dir, mod_name, files)
+                break
+            matched_file = False
+            for suffix in suffixes:
+                mod_file = layout_root / f"{mod_name}{suffix}"
+                if mod_file.is_file() and not mod_file.is_symlink():
+                    files[f"{mod_name}{suffix}"] = mod_file
+                    matched_file = True
+            if matched_file:
+                break
+    return files
 
 
 def _declared_overlay_sources(
@@ -265,27 +303,8 @@ def _declared_overlay_sources(
         if canonical in sources:
             msg = f"Duplicate overlay package name: {canonical!r}"
             raise ValueError(msg)
-        wheel = (
-            document.get("tool", {})
-            .get("hatch", {})
-            .get("build", {})
-            .get("targets", {})
-            .get("wheel", {})
-        )
-        scan_roots = (
-            *wheel.get("packages", ()),
-            *wheel.get("only-include", ()),
-            *wheel.get("force-include", {}).keys(),
-        )
         files: dict[str, Path] = {}
-        for scan_root in scan_roots:
-            entry = source_entry(overlay_dir, relative_path(scan_root))
-            if not isinstance(entry, Path):
-                continue
-            if entry.is_file():
-                files[scan_root] = entry
-            elif entry.is_dir():
-                _scan_overlay_directory(entry, scan_root, files)
+        _scan_overlay_directory(overlay_dir, "", files)
         sources[canonical] = files
     return sources
 
@@ -296,12 +315,14 @@ def _scan_overlay_directory(
     with os.scandir(directory) as entries:
         ordered = sorted(entries, key=lambda item: item.name)
     for item in ordered:
-        if item.name == "__pycache__":
+        if item.name in IGNORED_SOURCE_DIRS or item.name.endswith(
+            (".egg-info", ".dist-info")
+        ):
             continue
         if item.is_symlink():
             msg = "Overlay package source trees cannot contain symbolic links"
             raise ValueError(msg)
-        rel = f"{prefix}/{item.name}"
+        rel = f"{prefix}/{item.name}" if prefix else item.name
         path = Path(item.path)
         if item.is_dir(follow_symlinks=False):
             _scan_overlay_directory(path, rel, files)

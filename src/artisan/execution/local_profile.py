@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import platform
 import subprocess
@@ -56,11 +55,9 @@ def _launcher_stat(path: Path) -> tuple[int, int, int, int, int, int]:
 
 @dataclass(frozen=True)
 class LocalLauncherIdentity:
-    """Qualified native activation binaries and host runtime observations."""
+    """Observed native activation runtime version and host libc."""
 
     pixi_version: str
-    pixi_sha256: str
-    system_env_sha256: str
     libc: tuple[str, str]
 
     @classmethod
@@ -95,12 +92,11 @@ class LocalLauncherIdentity:
         version = subprocess.check_output(
             [str(pixi), "--version"], text=True, timeout=5
         ).strip()
-        if version != "pixi 0.83.0":
-            msg = "Prepared local launch requires qualified Pixi 0.83.0"
+        prefix, sep, ver = version.partition(" ")
+        if prefix != "pixi" or not sep or not ver.strip():
+            msg = f"Prepared local launch requires a working Pixi executable; got {version!r}"
             raise ValueError(msg)
-        identity = cls(
-            version, _file_digest(pixi), _file_digest(system_env), platform.libc_ver()
-        )
+        identity = cls(version, platform.libc_ver())
         if cache_key is not None:
             with _LAUNCHER_CACHE_LOCK:
                 if len(_LAUNCHER_CACHE) >= _MAX_LAUNCHER_CACHE:
@@ -109,12 +105,10 @@ class LocalLauncherIdentity:
         return identity
 
     def descriptor(self) -> dict[str, object]:
-        """Describe only measured launcher identity, without physical locators."""
+        """Describe launcher identity without physical locators."""
         return {
             "kind": "local-native",
             "pixi_version": self.pixi_version,
-            "pixi_sha256": self.pixi_sha256,
-            "system_env_sha256": self.system_env_sha256,
             "libc": self.libc,
         }
 
@@ -140,7 +134,6 @@ class LocalWorkerProfile:
                     executable=worker.executable,
                     prefix=worker.prefix,
                     base_prefix=worker.base_prefix,
-                    executable_sha256=worker.executable_sha256,
                     compatibility=worker.compatibility,
                     environment=dict(worker.environment),
                 )
@@ -171,7 +164,6 @@ class LocalWorkerProfile:
                 worker.executable,
                 worker.prefix,
                 worker.base_prefix,
-                worker.executable_sha256,
                 worker.compatibility,
                 worker.environment,
             )
@@ -205,7 +197,7 @@ class LocalWorkerProfile:
         )
 
     def verify(self) -> None:
-        """Verify local launch bytes; the trusted call verifies full scientific software."""
+        """Verify local launch capability; the trusted call verifies scientific software."""
         if self.native_gpu is not None:
             verify_native_gpu(self.native_gpu)
         if isinstance(self.worker, ObservedWorker):
@@ -237,19 +229,12 @@ class LocalWorkerProfile:
         )
 
 
-def _file_digest(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
 class _ProfileModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
 
 class _LauncherPayload(_ProfileModel):
-    pixi_version: Literal["pixi 0.83.0"]
-    pixi_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    system_env_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    pixi_version: str = Field(min_length=1)
     libc: tuple[str, str]
 
 
@@ -257,7 +242,6 @@ class _ObservedPayload(_ProfileModel):
     executable: Path
     prefix: Path
     base_prefix: Path
-    executable_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     compatibility: RuntimeCompatibility
     environment: dict[str, str] = Field(repr=False)
 

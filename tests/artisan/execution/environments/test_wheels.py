@@ -1,4 +1,4 @@
-"""Derived wheel metadata and installed content must match their frozen source."""
+"""Wheel metadata verification, semantic hashing, and top-level module discovery."""
 
 from __future__ import annotations
 
@@ -6,12 +6,7 @@ import base64
 import csv
 import hashlib
 import io
-import json
-import os
-import sysconfig
-import venv
 from pathlib import Path
-from unittest.mock import patch
 from zipfile import ZipFile
 
 import pytest
@@ -19,10 +14,11 @@ from fixtures.wheels import write_wheel
 
 from artisan.execution.environments.source import LocalPackageInput
 from artisan.execution.environments.wheels import (
-    _installed_script_bytes,
-    verify_wheel_installation,
+    is_readme_packaged_in_wheel,
+    semantic_wheel_digest,
     verify_wheel_metadata,
     wheel_contents,
+    wheel_top_levels,
 )
 
 
@@ -37,11 +33,60 @@ def locked() -> LocalPackageInput:
     )
 
 
+def _rewrite_wheel(
+    path: Path,
+    *,
+    metadata_bytes: bytes | None = None,
+    wheel_bytes: bytes | None = None,
+    extra_files: dict[str, bytes] | None = None,
+) -> Path:
+    """Create a valid wheel with custom METADATA, WHEEL, and extra files."""
+    files: dict[str, bytes] = {
+        "probe/__init__.py": b"VALUE = 1\n",
+        "probe-0.1.0.dist-info/METADATA": metadata_bytes
+        if metadata_bytes is not None
+        else (
+            b"Metadata-Version: 2.1\n"
+            b"Name: probe\n"
+            b"Version: 0.1.0\n"
+            b"Requires-Python: >=3.12\n"
+            b"Requires-Dist: packaging>=24\n"
+        ),
+        "probe-0.1.0.dist-info/WHEEL": wheel_bytes
+        if wheel_bytes is not None
+        else (
+            b"Wheel-Version: 1.0\n"
+            b"Generator: hatchling 1.27.0\n"
+            b"Root-Is-Purelib: true\n"
+            b"Tag: py3-none-any\n"
+        ),
+    }
+    if extra_files:
+        files.update(extra_files)
+    rows: list[list[str]] = []
+    for name, content in sorted(files.items()):
+        digest = (
+            base64.urlsafe_b64encode(hashlib.sha256(content).digest())
+            .rstrip(b"=")
+            .decode()
+        )
+        rows.append([name, f"sha256={digest}", str(len(content))])
+    record_name = "probe-0.1.0.dist-info/RECORD"
+    rows.append([record_name, "", ""])
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="\n").writerows(rows)
+    files[record_name] = buf.getvalue().encode("utf-8")
+    with ZipFile(path, "w") as archive:
+        for name, content in sorted(files.items()):
+            archive.writestr(name, content)
+    return path
+
+
 def test_wheel_metadata_agrees_with_static_source_and_canonical_lock(
     tmp_path: Path, locked: LocalPackageInput
 ) -> None:
     wheel = write_wheel(tmp_path / "probe.whl")
-    verify_wheel_metadata(wheel, locked, source_version="0.1.0")
+    assert verify_wheel_metadata(wheel, locked) == "0.1.0"
     assert "probe/__init__.py" in wheel_contents(wheel)
 
 
@@ -49,7 +94,6 @@ def test_wheel_metadata_agrees_with_static_source_and_canonical_lock(
     ("field", "changed"),
     [
         ("name", "different"),
-        ("version", "0.2.0"),
         ("dependency", "packaging>=25"),
         ("python", ">=3.13"),
     ],
@@ -62,7 +106,22 @@ def test_wheel_metadata_rejects_divergence(
 ) -> None:
     wheel = write_wheel(tmp_path / "probe.whl", **{field: changed})
     with pytest.raises(ValueError, match="differs|differ"):
-        verify_wheel_metadata(wheel, locked, source_version="0.1.0")
+        verify_wheel_metadata(wheel, locked)
+
+
+def test_wheel_metadata_rejects_version_divergence_when_locked_version_set(
+    tmp_path: Path,
+) -> None:
+    locked_with_version = LocalPackageInput(
+        root=".",
+        name="probe",
+        version="0.1.0",
+        requirements=("packaging>=24",),
+        requires_python=">=3.12",
+    )
+    wheel = write_wheel(tmp_path / "probe.whl", version="0.2.0")
+    with pytest.raises(ValueError, match="version differs"):
+        verify_wheel_metadata(wheel, locked_with_version)
 
 
 def test_wheel_requirements_compare_normalized_names_specifiers_and_markers(
@@ -79,7 +138,7 @@ def test_wheel_requirements_compare_normalized_names_specifiers_and_markers(
         requirements=('example-name[extra]<3,>=1; python_version >= "3.12"',),
         requires_python=">=3.12",
     )
-    verify_wheel_metadata(wheel, locked, source_version="0.1.0")
+    assert verify_wheel_metadata(wheel, locked) == "0.1.0"
 
 
 def test_wheel_rejects_payload_not_covered_by_record(tmp_path: Path) -> None:
@@ -90,401 +149,162 @@ def test_wheel_rejects_payload_not_covered_by_record(tmp_path: Path) -> None:
         wheel_contents(wheel)
 
 
-@pytest.mark.parametrize("change", [None, "payload", "added", "wrapper", "editable"])
-@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
-def test_installed_wheel_checks_actual_payload_membership_wrapper_and_editability(
-    tmp_path: Path, change: str | None, platform: str
-) -> None:
-    wheel = write_wheel(tmp_path / "probe.whl")
-    prefix = tmp_path / "prefix"
-    site = prefix / "lib/python3.12/site-packages"
-    for name, content in wheel_contents(wheel).items():
-        path = site / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(content)
-    direct = site / "probe-0.1.0.dist-info/direct_url.json"
-    direct.write_text(json.dumps({"dir_info": {"editable": change == "editable"}}))
-    interpreter = prefix / "bin/python"
-    interpreter.parent.mkdir()
-    wrapper = interpreter.parent / "ProbeCLI"
-    wrapper.write_text(f"#!{interpreter}\nfrom probe import main\nmain()\n")
-    wrapper.chmod(0o755)
-    if change == "payload":
-        (site / "probe/__init__.py").write_text("changed")
-    elif change == "added":
-        (site / "probe/new.py").write_text("added")
-    elif change == "wrapper":
-        wrapper.write_text("#!/other/python\nfrom other import main\n")
-    with (
-        patch("subprocess.check_output", return_value=str(site)),
-        patch("artisan.execution.environments.wheels.sys.platform", platform),
-    ):
-        if change is None:
-            verify_wheel_installation((wheel,), interpreter=interpreter)
-        else:
-            with pytest.raises(ValueError, match="differs|does not bind|noneditably"):
-                verify_wheel_installation((wheel,), interpreter=interpreter)
-
-
-@pytest.mark.parametrize("change", [None, "changed", "missing"])
-def test_installed_wheel_verification_preserves_cold_prefix(
-    tmp_path: Path, change: str | None
-) -> None:
-    prefix = tmp_path / "prefix"
-    venv.EnvBuilder(with_pip=False, symlinks=True).create(prefix)
-    interpreter = prefix / "bin/python"
-    site = Path(
-        sysconfig.get_path(
-            "purelib", vars={"base": str(prefix), "platbase": str(prefix)}
-        )
-    )
-    wheel = write_wheel(tmp_path / "probe.whl")
-    for name, content in wheel_contents(wheel).items():
-        path = site / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(content)
-    (site / "probe-0.1.0.dist-info/direct_url.json").write_text("{}")
-    wrapper = interpreter.parent / "ProbeCLI"
-    wrapper.write_text(f"#!{interpreter}\nfrom probe import main\nmain()\n")
-    wrapper.chmod(0o755)
-    marker = tmp_path / "startup-ran"
-    (site / "_startup_probe.py").write_text(
-        f"with open({str(marker)!r}, 'w') as stream:\n    stream.write('started')\n"
-    )
-    (site / "startup.pth").write_text("import _startup_probe\n")
-    payload = site / "probe/__init__.py"
-    if change == "changed":
-        payload.write_text("changed")
-    elif change == "missing":
-        payload.unlink()
-    assert not list(prefix.rglob("__pycache__"))
-    before = _prefix_entries(prefix)
-
-    if change is None:
-        verify_wheel_installation((wheel,), interpreter=interpreter)
-    else:
-        with pytest.raises(ValueError, match="Installed wheel payload differs"):
-            verify_wheel_installation((wheel,), interpreter=interpreter)
-
-    assert marker.read_text() == "started"
-    assert _prefix_entries(prefix) == before
-    assert not list(prefix.rglob("__pycache__"))
-
-
-def _prefix_entries(prefix: Path) -> dict[str, tuple[int, int, int]]:
-    return {
-        path.relative_to(prefix).as_posix(): (
-            entry.st_mode,
-            entry.st_size,
-            entry.st_mtime_ns,
-        )
-        for path in prefix.rglob("*")
-        for entry in (path.lstat(),)
-    }
-
-
-def _install_script_wheel(
-    root: Path,
-    *,
-    script_name: str = "run-probe",
-    source: bytes = b"#!python\nprint('probe')\n",
-    prefix_name: str = "prefix",
-    script_python: str = "python",
-) -> tuple[Path, Path, Path, Path]:
-    member = f"probe-0.1.0.data/scripts/{script_name}"
-    wheel = write_wheel(root / "probe.whl", extra_files={member: source})
-    with ZipFile(wheel) as archive:
-        contents = {name: archive.read(name) for name in archive.namelist()}
-    prefix = root / prefix_name
-    interpreter = prefix / "bin/python"
-    interpreter.parent.mkdir(parents=True)
-    canonical = interpreter.with_name("python3.12")
-    canonical.write_bytes(b"synthetic interpreter")
-    canonical.chmod(0o755)
-    interpreter.symlink_to(canonical.name)
-    site = prefix / "lib/python3.12/site-packages"
-    for name, content in contents.items():
-        if name != member:
-            path = site / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(content)
-    (site / "probe-0.1.0.dist-info/direct_url.json").write_text("{}")
-    (interpreter.parent / "ProbeCLI").write_text(
-        f"#!{interpreter}\nfrom probe import main\nmain()\n"
-    )
-    (interpreter.parent / "ProbeCLI").chmod(0o755)
-    script = interpreter.parent / script_name
-    if source.startswith(b"#!python"):
-        executable = str(interpreter.parent / script_python)
-        if len(executable.encode()) + 3 > 127 or " " in executable:
-            header = f"#!/bin/sh\n'''exec' '{executable}' \"$0\" \"$@\"\n' '''\n"
-        else:
-            header = f"#!{executable}\n"
-        installed = header.encode() + b"print('probe')\n"
-    else:
-        installed = source
-    script.write_bytes(installed)
-    script.chmod(0o755)
-    record = "probe-0.1.0.dist-info/RECORD"
-    rows = list(csv.reader(io.StringIO(contents[record].decode())))
-    checksum = (
-        base64.urlsafe_b64encode(hashlib.sha256(installed).digest())
-        .rstrip(b"=")
-        .decode()
-    )
-    rows = [
-        [
-            Path(os.path.relpath(script, site)).as_posix(),
-            f"sha256={checksum}",
-            str(len(installed)),
-        ]
-        if row[0] == member
-        else row
-        for row in rows
-    ]
-    with (site / record).open("w", newline="") as stream:
-        csv.writer(stream).writerows(rows)
-    return wheel, site, interpreter, script
-
-
-def test_source_wheel_capture_still_rejects_script_data(
+def test_wheel_contents_accepts_data_scripts(
     tmp_path: Path, locked: LocalPackageInput
 ) -> None:
     wheel = write_wheel(
         tmp_path / "probe.whl",
         extra_files={"probe-0.1.0.data/scripts/probe": b"#!python\npass\n"},
     )
-    with pytest.raises(ValueError, match="data schemes are unsupported"):
-        wheel_contents(wheel)
-    with pytest.raises(ValueError, match="data schemes are unsupported"):
-        verify_wheel_metadata(wheel, locked, source_version="0.1.0")
+    contents = wheel_contents(wheel)
+    assert "probe-0.1.0.data/scripts/probe" in contents
+    assert verify_wheel_metadata(wheel, locked) == "0.1.0"
 
 
-@pytest.mark.parametrize("prefix_name", ["prefix", "with spaces", "long-" + "a" * 140])
-@pytest.mark.parametrize("script_python", ["python", "python3.12"])
-@pytest.mark.parametrize(
-    "source", [b"#!python\nprint('probe')\n", b"#!/bin/sh\necho probe\n"]
-)
-def test_installed_data_script_checks_relocated_or_unchanged_bytes(
-    tmp_path: Path, prefix_name: str, source: bytes, script_python: str
-) -> None:
-    wheel, site, interpreter, script = _install_script_wheel(
-        tmp_path, prefix_name=prefix_name, source=source, script_python=script_python
-    )
-    if source.startswith(b"#!python"):
-        assert script.read_bytes().startswith(b"#!/bin/sh\n") == (
-            prefix_name != "prefix"
-        )
-    before = _prefix_entries(interpreter.parent.parent)
-    with (
-        patch("subprocess.check_output", return_value=str(site)),
-        patch("artisan.execution.environments.wheels.sys.platform", "linux"),
-    ):
-        verify_wheel_installation((wheel,), interpreter=interpreter)
-    assert _prefix_entries(interpreter.parent.parent) == before
-
-
-@pytest.mark.parametrize("script_python", ["python", "python3.12"])
-@pytest.mark.parametrize(
-    "change",
-    [
-        "body",
-        "interpreter",
-        "mode",
-        "missing",
-        "symlink",
-        "record",
-        "duplicate-record",
-        "record-symlink",
-    ],
-)
-def test_installed_data_script_rejects_byte_identity_and_record_changes(
-    tmp_path: Path, change: str, script_python: str
-) -> None:
-    wheel, site, interpreter, script = _install_script_wheel(
-        tmp_path, script_python=script_python
-    )
-    record = site / "probe-0.1.0.dist-info/RECORD"
-    if change == "body":
-        script.write_bytes(script.read_bytes().replace(b"probe", b"other"))
-    elif change == "interpreter":
-        script.write_bytes(
-            script.read_bytes().replace(str(interpreter).encode(), b"/other/python")
-        )
-    elif change == "mode":
-        script.chmod(0o700)
-    elif change == "missing":
-        script.unlink()
-    elif change == "symlink":
-        elsewhere = tmp_path / "elsewhere"
-        script.rename(elsewhere)
-        script.symlink_to(elsewhere)
-    elif change == "record-symlink":
-        elsewhere = tmp_path / "RECORD"
-        record.rename(elsewhere)
-        record.symlink_to(elsewhere)
-    else:
-        rows = list(csv.reader(io.StringIO(record.read_text())))
-        selected = next(row for row in rows if row[0].endswith("/bin/run-probe"))
-        if change == "record":
-            selected[1] = "sha256=wrong"
-        else:
-            rows.append(selected)
-        with record.open("w", newline="") as stream:
-            csv.writer(stream).writerows(rows)
-    with (
-        patch("subprocess.check_output", return_value=str(site)),
-        patch("artisan.execution.environments.wheels.sys.platform", "linux"),
-        pytest.raises(ValueError, match="Installed wheel script"),
-    ):
-        verify_wheel_installation((wheel,), interpreter=interpreter)
-
-
-@pytest.mark.parametrize("nested", [False, True])
-@pytest.mark.parametrize("canonical_script", [False, True])
-def test_installed_data_script_keeps_selected_venv_interpreter(
-    tmp_path: Path, nested: bool, canonical_script: bool
-) -> None:
-    base = tmp_path / "prefix" if nested else tmp_path
-    canonical = base / "other-env/bin/python3.12"
-    wheel, site, interpreter, _ = _install_script_wheel(
-        tmp_path, script_python=str(canonical) if canonical_script else "python"
-    )
-    canonical.parent.mkdir(parents=True)
-    canonical.write_bytes(b"different installation")
-    canonical.chmod(0o755)
-    interpreter.unlink()
-    interpreter.symlink_to(canonical)
-    with (
-        patch("subprocess.check_output", return_value=str(site)),
-        patch("artisan.execution.environments.wheels.sys.platform", "linux"),
-    ):
-        if canonical_script:
-            with pytest.raises(ValueError, match="script differs from the archive"):
-                verify_wheel_installation((wheel,), interpreter=interpreter)
-        else:
-            verify_wheel_installation((wheel,), interpreter=interpreter)
-
-
-def test_installed_data_script_rejects_rebound_interpreter_alias(
+def test_semantic_wheel_digest_ignores_readme_generator_line_endings_and_pyc(
     tmp_path: Path,
 ) -> None:
-    wheel, site, interpreter, _ = _install_script_wheel(
-        tmp_path, script_python="python3.12"
+    base = _rewrite_wheel(
+        tmp_path / "base.whl",
+        metadata_bytes=(
+            b"Metadata-Version: 2.1\n"
+            b"Name: probe\n"
+            b"Version: 0.1.0\n"
+            b"Requires-Python: >=3.12\n"
+            b"Description-Content-Type: text/markdown\n"
+            b"\n"
+            b"# README v1\n\nOriginal prose.\n"
+        ),
+        wheel_bytes=(
+            b"Wheel-Version: 1.0\n"
+            b"Generator: hatchling 1.27.0\n"
+            b"Root-Is-Purelib: true\n"
+            b"Tag: py3-none-any\n"
+        ),
     )
-    replacement = interpreter.with_name("other-python")
-    replacement.write_bytes(b"different interpreter")
-    replacement.chmod(0o755)
-    interpreter.unlink()
-    interpreter.symlink_to(replacement.name)
-    with (
-        patch("subprocess.check_output", return_value=str(site)),
-        patch("artisan.execution.environments.wheels.sys.platform", "linux"),
-        pytest.raises(ValueError, match="script differs from the archive"),
-    ):
-        verify_wheel_installation((wheel,), interpreter=interpreter)
+    edited = _rewrite_wheel(
+        tmp_path / "edited.whl",
+        metadata_bytes=(
+            b"Metadata-Version: 2.1\r\n"
+            b"Version: 0.1.0\r\n"
+            b"Name: probe\r\n"
+            b"Requires-Python:\r\n >=3.12\r\n"
+            b"Description: Legacy inline description\r\n"
+            b"        folded continuation line\r\n"
+            b"Description-Content-Type: text/x-rst\r\n"
+            b"\r\n"
+            b"Title\r\n=====\r\n\r\nCompletely different README!\r\n"
+        ),
+        wheel_bytes=(
+            b"Wheel-Version: 1.1\r\n"
+            b"Generator: setuptools 78.1.0\r\n"
+            b"Tag: py3-none-any\r\n"
+            b"Root-Is-Purelib: true\r\n"
+        ),
+        extra_files={
+            "probe/__pycache__/__init__.cpython-312.pyc": b"bytecode",
+        },
+    )
+    assert semantic_wheel_digest(base) == semantic_wheel_digest(edited)
 
 
-def test_installed_data_script_keeps_selected_spelling_with_quoted_canonical_path(
+@pytest.mark.parametrize(
+    ("label", "kwargs"),
+    [
+        ("code", {"extra_files": {"probe/__init__.py": b"VALUE = 2\n"}}),
+        (
+            "license",
+            {"extra_files": {"probe-0.1.0.dist-info/licenses/LICENSE": b"MIT\n"}},
+        ),
+        (
+            "tag",
+            {
+                "wheel_bytes": (
+                    b"Wheel-Version: 1.0\n"
+                    b"Generator: hatchling 1.27.0\n"
+                    b"Root-Is-Purelib: false\n"
+                    b"Tag: cp312-cp312-manylinux_2_17_x86_64\n"
+                )
+            },
+        ),
+        (
+            "dependency",
+            {
+                "metadata_bytes": (
+                    b"Metadata-Version: 2.1\n"
+                    b"Name: probe\n"
+                    b"Version: 0.1.0\n"
+                    b"Requires-Python: >=3.12\n"
+                    b"Requires-Dist: packaging>=25\n"
+                )
+            },
+        ),
+    ],
+)
+def test_semantic_wheel_digest_changes_on_semantic_edits(
+    tmp_path: Path, label: str, kwargs: dict[str, object]
+) -> None:
+    base = _rewrite_wheel(tmp_path / "base.whl")
+    changed = _rewrite_wheel(tmp_path / f"changed-{label}.whl", **kwargs)  # type: ignore[arg-type]
+    assert semantic_wheel_digest(base) != semantic_wheel_digest(changed)
+
+
+def test_wheel_top_levels_prefers_top_level_txt_and_falls_back_to_archive_roots(
     tmp_path: Path,
 ) -> None:
-    wheel, site, interpreter, _ = _install_script_wheel(tmp_path)
-    canonical = interpreter.resolve().rename(interpreter.with_name("python'3.12"))
-    interpreter.unlink()
-    interpreter.symlink_to(canonical.name)
-    with (
-        patch("subprocess.check_output", return_value=str(site)),
-        patch("artisan.execution.environments.wheels.sys.platform", "linux"),
-    ):
-        verify_wheel_installation((wheel,), interpreter=interpreter)
+    with_txt = _rewrite_wheel(
+        tmp_path / "with_txt.whl",
+        extra_files={
+            "probe-0.1.0.dist-info/top_level.txt": b"alpha\nbeta\n",
+            "alpha/__init__.py": b"",
+            "beta.py": b"",
+        },
+    )
+    assert wheel_top_levels(wheel_contents(with_txt)) == ("alpha", "beta")
+
+    without_txt = _rewrite_wheel(
+        tmp_path / "without_txt.whl",
+        extra_files={
+            "probe/__init__.py": b"",
+            "single_mod.py": b"",
+            "native_ext.cpython-312-x86_64-linux-gnu.so": b"\x7fELF",
+            "probe-0.1.0.data/scripts/cli": b"#!/bin/sh\n",
+        },
+    )
+    assert wheel_top_levels(wheel_contents(without_txt)) == (
+        "native_ext",
+        "probe",
+        "single_mod",
+    )
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "probe-0.1.0.data/purelib/data.py",
-        "probe-0.1.0.data/headers/header.h",
-        "different-0.1.0.data/scripts/probe",
-        "probe-0.1.0.data/scripts/nested/probe",
-    ],
-)
-def test_installed_wheel_rejects_unsupported_data_layouts(
-    tmp_path: Path, name: str
+def test_is_readme_packaged_in_wheel_detects_matching_payload_or_license(
+    tmp_path: Path,
 ) -> None:
-    wheel = write_wheel(tmp_path / "probe.whl", extra_files={name: b"payload"})
-    prefix = tmp_path / "prefix"
-    with (
-        patch("subprocess.check_output", return_value=str(prefix / "site-packages")),
-        pytest.raises(ValueError, match="only flat .data/scripts"),
-    ):
-        verify_wheel_installation((wheel,), interpreter=prefix / "bin/python")
+    readme_bytes = b"# Unique packaged README content\n"
 
+    unpackaged = _rewrite_wheel(
+        tmp_path / "unpackaged.whl",
+        metadata_bytes=(
+            b"Metadata-Version: 2.1\nName: probe\nVersion: 0.1.0\n\n" + readme_bytes
+        ),
+    )
+    assert not is_readme_packaged_in_wheel(
+        "README.md", readme_bytes, wheel_contents(unpackaged)
+    )
 
-@pytest.mark.parametrize(
-    "name", ["ProbeCLI", "ProbeCLI.exe", "ProbeCLI-script.py", "ProbeCLI.pya"]
-)
-def test_installed_data_script_rejects_entrypoint_overlap(
-    tmp_path: Path, name: str
-) -> None:
-    wheel, site, interpreter, _ = _install_script_wheel(tmp_path, script_name=name)
-    with (
-        patch("subprocess.check_output", return_value=str(site)),
-        pytest.raises(ValueError, match="overlaps a declared entrypoint"),
-    ):
-        verify_wheel_installation((wheel,), interpreter=interpreter)
+    packaged_data = _rewrite_wheel(
+        tmp_path / "packaged_data.whl",
+        extra_files={"probe/README.md": readme_bytes},
+    )
+    assert is_readme_packaged_in_wheel(
+        "README.md", readme_bytes, wheel_contents(packaged_data)
+    )
 
-
-@pytest.mark.parametrize(
-    ("source", "body"),
-    [
-        (b"#!python\nbody\n", b"body\n"),
-        (b"#!pythonw ignored\r\nbody\r\n", b"body\r\n"),
-        (b"#!python suffix\rbody", b"body"),
-        (b"#!python suffix", b""),
-    ],
-)
-def test_script_relocation_replaces_the_complete_first_line(
-    source: bytes, body: bytes
-) -> None:
-    with patch("artisan.execution.environments.wheels.sys.platform", "linux"):
-        assert (
-            _installed_script_bytes(source, Path("/env/bin/python"))
-            == b"#!/env/bin/python\n" + body
-        )
-
-
-@pytest.mark.parametrize(("length", "wrapped"), [(124, False), (125, True)])
-def test_script_relocation_counts_the_newline_in_linux_shebang_limit(
-    length: int, wrapped: bool
-) -> None:
-    executable = "/" + "x" * (length - 1)
-    expected = (
-        f"#!/bin/sh\n'''exec' '{executable}' \"$0\" \"$@\"\n' '''\nbody"
-        if wrapped
-        else f"#!{executable}\nbody"
-    ).encode()
-    with patch("artisan.execution.environments.wheels.sys.platform", "linux"):
-        assert _installed_script_bytes(b"#!python\nbody", Path(executable)) == expected
-
-
-@pytest.mark.parametrize(
-    "executable",
-    ["/env'quote/bin/python", "/env\nline/bin/python", "/env\rline/bin/python"],
-)
-def test_script_relocation_rejects_unsupported_interpreter_quoting(
-    executable: str,
-) -> None:
-    with (
-        patch("artisan.execution.environments.wheels.sys.platform", "linux"),
-        pytest.raises(ValueError, match="Unsupported quoting"),
-    ):
-        _installed_script_bytes(b"#!python\nbody", Path(executable))
-
-
-@pytest.mark.parametrize("platform", ["darwin", "win32"])
-def test_script_relocation_rejects_unqualified_platform(platform: str) -> None:
-    with (
-        patch("artisan.execution.environments.wheels.sys.platform", platform),
-        pytest.raises(ValueError, match="only on Linux"),
-    ):
-        _installed_script_bytes(b"#!python\nbody", Path("/env/bin/python"))
+    packaged_license = _rewrite_wheel(
+        tmp_path / "packaged_license.whl",
+        extra_files={"probe-0.1.0.dist-info/licenses/README.md": readme_bytes},
+    )
+    assert is_readme_packaged_in_wheel(
+        "README.md", readme_bytes, wheel_contents(packaged_license)
+    )

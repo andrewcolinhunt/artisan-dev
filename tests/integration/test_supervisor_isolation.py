@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import signal
@@ -201,8 +200,6 @@ def test_controller_sigkill_removes_nested_docker_container(
 def observed_profile() -> LocalWorkerProfile:
     compatibility = capture_runtime_compatibility(TRANSPORT_PACKAGES)
     executable = Path(sys.executable).absolute()
-    with executable.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
     env = {
         key: value
         for key, value in os.environ.items()
@@ -212,7 +209,6 @@ def observed_profile() -> LocalWorkerProfile:
         executable,
         Path(sys.prefix),
         Path(sys.base_prefix),
-        digest,
         compatibility,
         env,
     )

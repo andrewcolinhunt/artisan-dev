@@ -16,6 +16,7 @@ from artisan.modal._worker_entrypoint import CONFIG, ENTRYPOINT
 from artisan.modal.bindings import (
     LAYOUT_FILE,
     PIXI,
+    UV,
     ImageEnvironment,
     ImageLayout,
     ImageStartup,
@@ -128,14 +129,10 @@ def _capture(
             )
             for digest, inputs in sorted(sources.items())
         ),
-        pixi_sha256=captured[0][1].pixi_sha256,
         worker_entrypoint_sha256=hashlib.sha256(
             Path(__file__).with_name("_worker_entrypoint.py").read_bytes()
         ).hexdigest(),
     )
-    if any(inputs.pixi_sha256 != layout.pixi_sha256 for _, inputs, _ in captured):
-        message = "Pixi changed while capturing image requirements"
-        raise ValueError(message)
     return layout, tuple(captured)
 
 
@@ -248,6 +245,7 @@ def _image(
     layout: ImageLayout,
     staged: _StagedLayers,
     pixi: Path,
+    uv: Path | None,
     base_image: str,
 ) -> modal.Image:
     import modal
@@ -256,6 +254,9 @@ def _image(
     image = modal.Image.from_registry(base_image).add_local_file(
         pixi, str(PIXI), copy=True
     )
+    if uv is not None and uv.is_file():
+        uv.chmod(0o755)
+        image = image.add_local_file(uv, str(UV), copy=True)
     for digest, tool_dir in staged.tool_dirs:
         tool_root = INPUT_ROOT / "tools" / digest
         image = image.add_local_dir(tool_dir, str(tool_root), copy=True)
@@ -324,7 +325,14 @@ def prepare_image(
         directory = Path(temporary)
         layout, captures = _capture(worker, tools, directory, cache_root)
         staged = _stage_layers(directory, layout, captures)
-        image = _image(layout, staged, captures[0][2] / "pixi", base_image)
+        uv_path = captures[0][2] / "uv"
+        image = _image(
+            layout,
+            staged,
+            captures[0][2] / "pixi",
+            uv_path if uv_path.is_file() else None,
+            base_image,
+        )
         app = modal.App()
         describe = app.function(
             image=image,

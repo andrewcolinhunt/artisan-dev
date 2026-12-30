@@ -39,11 +39,9 @@ def oci() -> PreparedOCIEnvironment:
         image_id="sha256:" + "d" * 64,
         base_image_id="sha256:" + "e" * 64,
         recipe_sha256="f" * 64,
-        pixi_sha256="1" * 64,
         build_runtime=ContainerLauncherIdentity(
             kind="docker",
             version="28.5.1/28.5.1",
-            executable_sha256="2" * 64,
             engine_id="synthetic-engine",
         ),
     )
@@ -75,7 +73,6 @@ def sif(tmp_path: Path, oci: PreparedOCIEnvironment) -> PreparedSIFEnvironment:
         build_runtime=ContainerLauncherIdentity(
             kind="apptainer",
             version="apptainer version 1.5.4",
-            executable_sha256="7" * 64,
         ),
     )
 

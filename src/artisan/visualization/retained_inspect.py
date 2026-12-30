@@ -63,10 +63,6 @@ _GPU_HOST_STRUCT = pl.Struct(
         "device_count": pl.Int64,
         "driver_version": pl.String,
         "device_models": pl.List(pl.String),
-        "libcuda_sha256": pl.String,
-        "nvidia_smi_sha256": pl.String,
-        "ptxjit_sha256": pl.String,
-        "shell_sha256": pl.String,
     }
 )
 

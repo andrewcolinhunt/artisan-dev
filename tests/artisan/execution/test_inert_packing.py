@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import signal
@@ -52,13 +51,10 @@ type ProbeMode = Literal["success", "science", "native", "command", "public"]
 def worker() -> LocalWorkerProfile:
     compatibility = capture_runtime_compatibility(TRANSPORT_PACKAGES)
     executable = Path(sys.executable).absolute()
-    with executable.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
     observed = ObservedWorker(
         executable,
         Path(sys.prefix),
         Path(sys.base_prefix),
-        digest,
         compatibility,
         dict(os.environ),
     )

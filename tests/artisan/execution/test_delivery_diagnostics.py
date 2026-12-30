@@ -723,8 +723,6 @@ def test_execute_assignment_records_and_persists_observed_gpu_host(
     monkeypatch: pytest.MonkeyPatch,
     science_failure: bool,
 ) -> None:
-    from unittest.mock import Mock
-
     from artisan.execution.local_assignment import PreparedLocalBindings
     from artisan.execution.local_profile import LocalLauncherIdentity
     from artisan.schemas.execution.gpu import NativeGPUAllocation, ObservedGPUHost
@@ -745,22 +743,7 @@ def test_execute_assignment_records_and_persists_observed_gpu_host(
             "driver": {
                 "driver_version": "570.133.20",
                 "device_models": ["NVIDIA A100-SXM4-80GB"],
-                "libcuda_sha256": "a" * 64,
-                "nvidia_smi_sha256": "b" * 64,
             },
-            "libraries": [
-                {
-                    "name": "libcuda.so.1",
-                    "path": "/driver/libcuda.so.1",
-                    "sha256": "a" * 64,
-                },
-                {
-                    "name": "libnvidia-ptxjitcompiler.so.1",
-                    "path": "/driver/libnvidia-ptxjitcompiler.so.1",
-                    "sha256": "c" * 64,
-                },
-            ],
-            "shell_sha256": "d" * 64,
         }
     )
     pixi = tmp_path / "pixi"
@@ -794,13 +777,8 @@ def test_execute_assignment_records_and_persists_observed_gpu_host(
         tools=(),
         pixi=pixi,
         system_env=Path("/usr/bin/env"),
-        launcher=LocalLauncherIdentity(
-            "pixi 0.83.0", "1" * 64, "2" * 64, ("glibc", "2.35")
-        ),
+        launcher=LocalLauncherIdentity("pixi 0.83.0", ("glibc", "2.35")),
         native_gpu=allocation,
-    )
-    monkeypatch.setattr(
-        "artisan.execution.local_assignment.verify_native_gpu_loader", Mock()
     )
     monkeypatch.setattr(PreparedLocalBindings, "verify", lambda *_a, **_kw: None)
     monkeypatch.setattr(

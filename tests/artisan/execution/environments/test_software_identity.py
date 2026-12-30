@@ -23,7 +23,6 @@ from artisan.schemas.execution.prepared_environment import (
     EnvironmentSource,
     LocalPackageSource,
     PreparedNativeEnvironment,
-    SourcePayload,
 )
 
 WORKSPACE = Path("/opt/artisan/environment")
@@ -43,10 +42,8 @@ def native() -> PreparedNativeEnvironment:
                 name="example",
                 version="1.0",
                 root=".",
-                files=(module,),
-                payloads=(SourcePayload(path="example/__init__.py", source=module),),
-                scan_roots=("src/example",),
-                membership_sha256="9" * 64,
+                top_level_modules=("example",),
+                source_fingerprint="9" * 64,
             ),
         ),
     )
@@ -54,14 +51,13 @@ def native() -> PreparedNativeEnvironment:
         name="example",
         version="1.0",
         source_root=".",
-        source_digest="4" * 64,
-        builder_digest="5" * 64,
         filename="example-1.0-py3-none-any.whl",
         sha256="6" * 64,
     )
     return PreparedNativeEnvironment(
         source=source,
         platform="linux-64",
+        pixi_version="0.83.0",
         wheels=(wheel,),
         workspace=WORKSPACE,
         prefix=WORKSPACE / ".pixi/envs/default",
@@ -75,16 +71,15 @@ def oci(native: PreparedNativeEnvironment) -> PreparedOCIEnvironment:
         image_id="sha256:" + "8" * 64,
         base_image_id="sha256:" + "9" * 64,
         recipe_sha256="a" * 64,
-        pixi_sha256="b" * 64,
         build_runtime=ContainerLauncherIdentity(
-            kind="docker", version="1", executable_sha256="7" * 64, engine_id="engine"
+            kind="docker", version="1", engine_id="engine"
         ),
     )
 
 
 def test_native_digest_is_fixed(native: PreparedNativeEnvironment) -> None:
     assert native.digest == (
-        "4f61d05b231f8a1be73f1ca1cbcc8a42a1ff4fba2345940ca44738f8490525e2"
+        "53dfa6b7a8c7f79ab22bbe299bd1f795cd271f721ae92ffb74d162755c8db902"
     )
 
 
@@ -108,18 +103,16 @@ def test_container_digests_are_fixed(oci: PreparedOCIEnvironment) -> None:
         ),
         sif=Path("/cache/sif/environment.sif"),
         sha256="0" * 64,
-        build_runtime=ContainerLauncherIdentity(
-            kind="apptainer", version="1", executable_sha256="7" * 64
-        ),
+        build_runtime=ContainerLauncherIdentity(kind="apptainer", version="1"),
     )
     assert oci.digest == (
-        "a34255b9d714359f5e378d29a723b0d213ddc8c07b4a38b6e737036ac86758af"
+        "c24f971123ff860d820fa91c5327d1607d0be8e5ba6ed599e89201918529f7dd"
     )
     assert oci.payload_digest == (
-        "a947b6d49357c7ed749207774bd069bc83d04e62dd1d6affb372534598161d3f"
+        "e6a099398e71c856d5437feb0df61cbf16a35d99f665bd744b47d9d06ede20be"
     )
     assert sif.digest == (
-        "cf64d5cdd4973fd05276d523d5ecbf08ea88be44c1ef508a4821e34c411ab413"
+        "def3cfce2f3ddc017893200c58a71068ac20e8002686de10db35c3f82c37dd01"
     )
 
 
@@ -141,15 +134,15 @@ def test_unset_code_location_is_not_serialized(
     assert restored.code == code
 
 
-def test_unset_readme_placeholder_is_not_serialized_and_set_value_binds_digests(
+def test_unset_ignored_readme_is_not_serialized_and_set_value_binds_digests(
     native: PreparedNativeEnvironment,
 ) -> None:
     package = native.source.packages[0]
-    assert "readme_placeholder" not in package.model_dump()
-    assert "readme_placeholder" not in package.model_dump(mode="json")
-    assert "readme_placeholder" not in native.model_dump_json()
+    assert "ignored_readme" not in package.model_dump()
+    assert "ignored_readme" not in package.model_dump(mode="json")
+    assert "ignored_readme" not in native.model_dump_json()
 
-    with_readme_pkg = package.model_copy(update={"readme_placeholder": "README.md"})
+    with_readme_pkg = package.model_copy(update={"ignored_readme": "README.md"})
     with_readme_source = native.source.model_copy(
         update={"packages": (with_readme_pkg,)}
     )
@@ -158,6 +151,6 @@ def test_unset_readme_placeholder_is_not_serialized_and_set_value_binds_digests(
         with_readme_native.model_dump_json()
     )
     assert restored == with_readme_native
-    assert restored.source.packages[0].readme_placeholder == "README.md"
+    assert restored.source.packages[0].ignored_readme == "README.md"
     assert with_readme_source.digest != native.source.digest
     assert with_readme_native.digest != native.digest

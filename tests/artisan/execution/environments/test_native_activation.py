@@ -21,6 +21,7 @@ from artisan.execution.compute.prepared import (
     PreparedCommandEnvironment,
     PreparedExecuteRouter,
 )
+from artisan.execution.environments.local_packages import source_tree_fingerprint
 from artisan.execution.environments.native import (
     lookup_native_environment,
     prepare_native_environment,
@@ -43,13 +44,11 @@ from artisan.execution.environments.source import (
     capture_environment_source,
     read_environment_inputs,
 )
-from artisan.execution.environments.source_membership import source_membership
 from artisan.execution.exceptions import AssignmentExecutionError
 from artisan.execution.local_software import LocalSoftware
 from artisan.execution.scientific_failure import assignment_science
 from artisan.schemas.execution.gpu import (
     GPUDriverIdentity,
-    GPUDriverLibrary,
     NativeGPUAllocation,
 )
 from artisan.schemas.execution.prepared_environment import (
@@ -207,13 +206,13 @@ def test_live_static_capture_and_full_env_parity_with_pythonless_prefix(
     )
     assert record.env["LD_LIBRARY_PATH"] == str(target.prefix / "lib")
 
-    # Sidecar must be excluded from EnvironmentSource and source_membership.
+    # Sidecar must be excluded from EnvironmentSource and source_tree_fingerprint.
     inputs = read_environment_inputs(declaration, platform=target.platform)
     captured = capture_environment_source(inputs)
     assert NATIVE_ACTIVATION_FILENAME not in {f.path for f in captured.source.files}
-    before_membership = source_membership(tmp_path / "source", ())
+    before_fp = source_tree_fingerprint(tmp_path / "source")
     (tmp_path / "source" / NATIVE_ACTIVATION_FILENAME).write_text("{}")
-    assert source_membership(tmp_path / "source", ()) == before_membership
+    assert source_tree_fingerprint(tmp_path / "source") == before_fp
     (tmp_path / "source" / NATIVE_ACTIVATION_FILENAME).unlink()
     assert lookup_native_environment(declaration, cache_root=cache_root) == target
 
@@ -579,30 +578,13 @@ def test_static_activation_keeps_redaction_direct_exec_gpu_and_subtree_reaping(
     assert "out:public-activation-token part 10" in str(exec_err.value)
     assert "super-secret-token" not in str(exec_err.value)
 
-    # 4. Native GPU env preserves activation LD_LIBRARY_PATH after <scratch>/gpu-driver with direct exec.
-    driver_dir = tmp_path / "host-gpu"
-    driver_dir.mkdir()
-    libs = []
-    for lib_name in ("libcuda.so.1", "libnvidia-ptxjitcompiler.so.1"):
-        lib = driver_dir / lib_name
-        lib.write_text(lib_name, encoding="utf-8")
-        libs.append(
-            GPUDriverLibrary(
-                name=lib_name,
-                path=lib,
-                sha256=hashlib.sha256(lib.read_bytes()).hexdigest(),
-            )
-        )
+    # 4. Native GPU env propagates CUDA_VISIBLE_DEVICES and keeps activation LD_LIBRARY_PATH.
     allocation = NativeGPUAllocation(
         devices=("GPU-00000000-0000-0000-0000-000000000001",),
         driver=GPUDriverIdentity(
             driver_version="synthetic",
             device_models=("synthetic",),
-            libcuda_sha256=libs[0].sha256,
-            nvidia_smi_sha256="e" * 64,
         ),
-        libraries=tuple(libs),
-        shell_sha256="f" * 64,
     )
     gpu_scratch = tmp_path / "gpu-scratch"
     gpu_adapter = PreparedCommandEnvironment(
@@ -619,9 +601,7 @@ def test_static_activation_keeps_redaction_direct_exec_gpu_and_subtree_reaping(
     )
     gpu_env = _parse_nul_env(gpu_proc.stdout)
     assert gpu_env["CUDA_VISIBLE_DEVICES"] == allocation.devices[0]
-    assert gpu_env["LD_LIBRARY_PATH"] == (
-        f"{gpu_scratch / 'gpu-driver'}:{target.prefix / 'lib'}"
-    )
+    assert gpu_env["LD_LIBRARY_PATH"] == str(target.prefix / "lib")
 
     # 5. CommandTree subtree reaping on cancellation under static activation.
     marker = tmp_path / "pids.json"
@@ -739,27 +719,26 @@ def test_activation_pointing_at_omitted_readme_fails_fast_unless_in_assets(
 ) -> None:
     from dataclasses import replace
 
-    from artisan.execution.environments import _wheel_builder, native
-    from artisan.execution.environments.local_packages import LocalPackageSelection
+    from artisan.execution.environments import native
+    from artisan.execution.environments.local_packages import BuiltLocalPackages
     from artisan.execution.environments.source import (
+        CapturedEnvironment,
         EnvironmentInputs,
         LocalPackageInput,
     )
     from artisan.schemas.execution.prepared_environment import (
         DerivedWheel,
         LocalPackageSource,
-        SourcePayload,
     )
 
     def _build_project(root: Path, *, include_asset: bool) -> Environment:
         (root / "src/demo").mkdir(parents=True)
-        (root / ".gitignore").write_text("__pycache__/\n")
         (root / "src/demo/__init__.py").write_text("X = 1\n")
         readme_file = root / readme_rel
         readme_file.parent.mkdir(parents=True, exist_ok=True)
         readme_file.write_text("# Readme content\n")
         (root / "pyproject.toml").write_text(
-            '[build-system]\nrequires=["hatchling==1.31.0"]\nbuild-backend="hatchling.build"\n'
+            '[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
             f'[project]\nname="demo"\nversion="0.1.0"\nreadme="{readme_rel}"\n'
             'requires-python=">=3.12"\n'
             '[tool.hatch.build.targets.wheel]\npackages=["src/demo"]\n',
@@ -773,7 +752,7 @@ def test_activation_pointing_at_omitted_readme_fails_fast_unless_in_assets(
         manifest = root / "pixi.toml"
         manifest.write_text(
             '[workspace]\nname="demo"\nchannels=[]\n'
-            'platforms=["linux-64"]\nrequires-pixi="==0.83.0"\n'
+            'platforms=["linux-64"]\n'
             f'[activation.env]\nREADME_REF = "{activation_value}"\n'
             f"{asset_block}",
             encoding="utf-8",
@@ -786,57 +765,60 @@ def test_activation_pointing_at_omitted_readme_fails_fast_unless_in_assets(
         lock_path.write_text(yaml.safe_dump(lock_doc), encoding="utf-8")
         return Environment.from_pixi(manifest)
 
-    def _fake_capture(inputs: object, **_kwargs: object) -> _wheel_builder._BuildSource:
-        assert isinstance(inputs, EnvironmentInputs)
+    def _fake_build(
+        inputs: EnvironmentInputs, output_dir: Path, **_kwargs: object
+    ) -> BuiltLocalPackages:
         root = Path(inputs.declaration.manifest).parent
-        locked = LocalPackageInput(
-            root=".",
-            name="demo",
-            version="0.1.0",
-            requirements=(),
-            requires_python=">=3.12",
-        )
         pkg = LocalPackageSource(
             root=".",
             name="demo",
             version="0.1.0",
-            files=(".gitignore", "pyproject.toml", "src/demo/__init__.py"),
-            payloads=(
-                SourcePayload(path="demo/__init__.py", source="src/demo/__init__.py"),
-            ),
-            scan_roots=("src/demo",),
-            membership_sha256=source_membership(root, ("src/demo",)),
-            readme_placeholder=readme_rel,
+            top_level_modules=("demo",),
+            source_fingerprint=source_tree_fingerprint(root, ignored_readme=readme_rel),
+            ignored_readme=readme_rel,
         )
-        selection = LocalPackageSelection(locked=locked, source=pkg)
-        captured = capture_environment_source(
-            replace(inputs, packages=(locked,)), (pkg,)
+        wheel = DerivedWheel(
+            name="demo",
+            version="0.1.0",
+            source_root=".",
+            filename="demo-0.1.0-py3-none-any.whl",
+            sha256="c" * 64,
         )
-        return _wheel_builder._BuildSource(captured, (selection,), None)
+        wheel_path = output_dir / wheel.filename
+        wheel_path.write_bytes(b"synthetic")
+        return BuiltLocalPackages(
+            sources=(pkg,), wheels=(wheel,), wheel_paths=(wheel_path,)
+        )
+
+    locked_demo = LocalPackageInput(
+        root=".",
+        name="demo",
+        version="0.1.0",
+        requirements=(),
+        requires_python=">=3.12",
+    )
+
+    def _fake_capture(
+        inputs: EnvironmentInputs, packages: tuple[LocalPackageSource, ...] = ()
+    ) -> CapturedEnvironment:
+        return capture_environment_source(
+            replace(inputs, packages=(locked_demo,)), packages
+        )
 
     omitted_decl = _build_project(tmp_path / "omitted", include_asset=False)
     with (
-        patch.object(_wheel_builder, "capture_build_source", side_effect=_fake_capture),
-        patch.object(native, "_install_local_packages", return_value=()),
+        patch.object(native, "build_local_packages", side_effect=_fake_build),
+        patch.object(native, "capture_environment_source", side_effect=_fake_capture),
+        patch.object(native, "create_code_layer"),
         pytest.raises(ValueError, match=r"README_REF refers to .* assets"),
     ):
         prepare_native_environment(omitted_decl, cache_root=tmp_path / "cache-omitted")
 
-    synthetic_wheel = DerivedWheel(
-        name="demo",
-        version="0.1.0",
-        source_root=".",
-        source_digest="a" * 64,
-        builder_digest="b" * 64,
-        filename="demo-0.1.0-py3-none-any.whl",
-        sha256="c" * 64,
-    )
     asset_decl = _build_project(tmp_path / "asset", include_asset=True)
     with (
-        patch.object(_wheel_builder, "capture_build_source", side_effect=_fake_capture),
-        patch.object(
-            native, "_install_local_packages", return_value=(synthetic_wheel,)
-        ),
+        patch.object(native, "build_local_packages", side_effect=_fake_build),
+        patch.object(native, "capture_environment_source", side_effect=_fake_capture),
+        patch.object(native, "create_code_layer"),
         patch.object(native, "verify_current_source"),
         patch.object(native, "publish_native_environment"),
         patch.object(native, "_verify_binding", return_value=SimpleNamespace()),

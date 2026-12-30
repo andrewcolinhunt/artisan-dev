@@ -213,7 +213,6 @@ def prepared(tmp_path: Path) -> tuple[PreparedModalImage, Environment, Environme
     layout = ImageLayout(
         worker_source=worker.source.digest,
         environments=environments,
-        pixi_sha256="a" * 64,
         worker_entrypoint_sha256="f" * 64,
     )
     compatibility = RuntimeCompatibility.model_validate(
@@ -251,9 +250,7 @@ def prepared(tmp_path: Path) -> tuple[PreparedModalImage, Environment, Environme
         layout=layout,
         activation_sha256=hashlib.sha256(layout.activation_config()).hexdigest(),
         targets=targets,
-        launcher=LocalLauncherIdentity(
-            "pixi 0.83.0", "a" * 64, "c" * 64, ("glibc", "2.36")
-        ),
+        launcher=LocalLauncherIdentity("pixi 0.83.0", ("glibc", "2.36")),
         runtime=ModalRuntimePayload(sdk_version="1.4.1"),
     )
     binding = PreparedModalImage(

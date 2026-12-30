@@ -14,7 +14,6 @@ from artisan.orchestration.runner_api import (
     capture_runtime_compatibility,
     select_runtime_compatibility,
     verify_native_environment,
-    verify_wheel_installation,
 )
 
 
@@ -24,24 +23,19 @@ def startup(package_names: tuple[str, ...] = ()) -> str:
     if not Path(sys.executable).resolve().is_relative_to(layout.worker.prefix):
         message = "Modal did not start the prepared worker interpreter"
         raise ValueError(message)
+    launcher = LocalLauncherIdentity.capture(PIXI, Path("/usr/bin/env"))
+    pixi_ver = launcher.pixi_version.removeprefix("pixi ").split()[0]
     targets = []
     for environment in layout.environments:
         target = PreparedNativeEnvironment(
             source=environment.source,
             wheels=environment.wheels,
             platform="linux-64",
+            pixi_version=pixi_ver,
             workspace=environment.workspace,
             prefix=environment.prefix,
         )
         verify_native_environment(target)
-        if target.wheels:
-            verify_wheel_installation(
-                tuple(
-                    target.workspace / ".artisan-wheels" / wheel.filename
-                    for wheel in target.wheels
-                ),
-                interpreter=target.prefix / "bin/python",
-            )
         if target.source.digest == layout.worker_source:
             compatibility = capture_runtime_compatibility()
             if package_names:
@@ -51,7 +45,7 @@ def startup(package_names: tuple[str, ...] = ()) -> str:
     return ImageStartup(
         layout=layout,
         targets=tuple(targets),
-        launcher=LocalLauncherIdentity.capture(PIXI, Path("/usr/bin/env")),
+        launcher=launcher,
         runtime=capture_modal_runtime(),
         activation_sha256=hashlib.sha256(layout.activation_config()).hexdigest(),
     ).model_dump_json()

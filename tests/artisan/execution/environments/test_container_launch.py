@@ -228,28 +228,16 @@ def test_container_exit_marker_can_fall_back_when_shell_wrapping_disabled(
 
 def test_gpu_driver_identity_excludes_placement_and_measures_actual_profile() -> None:
     observed = "0, GPU-synthetic, NVIDIA A10, 570.195.03\n"
-    with (
-        patch("subprocess.check_output", return_value=observed),
-        patch(
-            "artisan.execution.environments.container_runtime.file_digest",
-            return_value="a" * 64,
-        ),
-    ):
+    with patch("subprocess.check_output", return_value=observed):
         assert capture_gpu_driver(("0",)) == capture_gpu_driver(("GPU-synthetic",))
         for devices in (("1",), ("all",), ("0", "GPU-synthetic")):
             with pytest.raises(ValueError, match="GPU allocation"):
                 capture_gpu_driver(devices)
-    with (
-        patch(
-            "subprocess.check_output",
-            return_value=observed.replace("570.195.03", "0.0"),
-        ),
-        patch(
-            "artisan.execution.environments.container_runtime.file_digest",
-            return_value="b" * 64,
-        ),
+    with patch(
+        "subprocess.check_output",
+        return_value=observed.replace("570.195.03", "0.0"),
     ):
         measured = capture_gpu_driver(("0",))
         assert measured is not None
         assert measured.driver_version == "0.0"
-        assert measured.libcuda_sha256 == "b" * 64
+        assert measured.device_models == ("NVIDIA A10",)

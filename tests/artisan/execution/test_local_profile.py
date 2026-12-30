@@ -12,7 +12,6 @@ from artisan.execution.environments.observed_worker import ObservedWorker
 from artisan.execution.local_profile import LocalLauncherIdentity, LocalWorkerProfile
 from artisan.schemas.execution.gpu import (
     GPUDriverIdentity,
-    GPUDriverLibrary,
     NativeGPUAllocation,
 )
 from artisan.schemas.execution.prepared_environment import (
@@ -47,7 +46,6 @@ def profile(request: pytest.FixtureRequest, tmp_path: Path) -> LocalWorkerProfil
             tmp_path / "bin/python",
             tmp_path,
             tmp_path,
-            "a" * 64,
             compatibility,
             {"ACTIVATION": "literal $HOME ; value", "TOKEN": "synthetic-secret"},
         )
@@ -64,22 +62,13 @@ def profile(request: pytest.FixtureRequest, tmp_path: Path) -> LocalWorkerProfil
             workspace=tmp_path,
             prefix=tmp_path / ".pixi/envs/worker",
         )
-        launcher = LocalLauncherIdentity(
-            "pixi 0.83.0", "d" * 64, "e" * 64, ("glibc", "2.36")
-        )
+        launcher = LocalLauncherIdentity("pixi 0.83.0", ("glibc", "2.36"))
     gpu = NativeGPUAllocation(
         devices=("GPU-00000000-0000-0000-0000-000000000001",),
         driver=GPUDriverIdentity(
             driver_version="synthetic-driver",
             device_models=("synthetic-gpu",),
-            libcuda_sha256="f" * 64,
-            nvidia_smi_sha256="0" * 64,
         ),
-        libraries=tuple(
-            GPUDriverLibrary(name=name, path=tmp_path / name, sha256="f" * 64)
-            for name in ("libcuda.so.1", "libnvidia-ptxjitcompiler.so.1")
-        ),
-        shell_sha256="1" * 64,
     )
     return LocalWorkerProfile(
         worker, tmp_path / "pixi", Path("/usr/bin/env"), launcher, gpu
@@ -113,8 +102,8 @@ def test_profile_json_preserves_exact_activation_without_running_or_importing_co
         (("pixi",), "relative/pixi"),
         (("worker", "factory"), "arbitrary.import.name"),
         (("worker", "compatibility"), None),
-        (("native_gpu", "driver", "nvidia_smi_sha256"), "invalid"),
-        (("native_gpu", "libraries", 0, "path"), "relative/libcuda.so.1"),
+        (("native_gpu", "driver", "driver_version"), ""),
+        (("native_gpu", "devices"), []),
     ],
 )
 def test_profile_rejects_unknown_or_unqualified_wire_values(
@@ -140,8 +129,6 @@ def test_profile_rejects_mismatched_variant_and_launcher(
     payload["launcher"] = (
         {
             "pixi_version": "pixi 0.83.0",
-            "pixi_sha256": "d" * 64,
-            "system_env_sha256": "e" * 64,
             "libc": ["glibc", "2.36"],
         }
         if profile.observed
@@ -184,14 +171,15 @@ def test_launcher_identity_caches_by_stat_and_validates_guards_outside_cache(
     assert second == first
     assert len(counter.read_text(encoding="utf-8").splitlines()) == 1
 
-    # Editing the binary invalidates the stat-keyed cache and recomputes sha256.
+    # Editing the binary invalidates the stat-keyed cache and re-reads version.
     pixi.write_text(
-        f'#!/bin/sh\n# updated\necho x >> "{counter}"\necho "pixi 0.83.0"\n',
+        f'#!/bin/sh\n# updated\necho x >> "{counter}"\necho "pixi 0.84.0"\n',
         encoding="utf-8",
     )
     pixi.chmod(0o755)
     updated = LocalLauncherIdentity.capture(pixi, system_env)
-    assert updated.pixi_sha256 != first.pixi_sha256
+    assert updated.pixi_version == "pixi 0.84.0"
+    assert updated != first
     assert len(counter.read_text(encoding="utf-8").splitlines()) == 2
 
     # Platform and executable guards run outside the cache.

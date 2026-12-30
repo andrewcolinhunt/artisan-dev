@@ -229,10 +229,6 @@ def test_delivery_sidecar_preserves_observed_gpu_host_round_trip(
         device_count=1,
         driver_version="570.133.20",
         device_models=("NVIDIA A100-SXM4-80GB",),
-        libcuda_sha256="a" * 64,
-        nvidia_smi_sha256="b" * 64,
-        ptxjit_sha256="c" * 64,
-        shell_sha256="d" * 64,
     )
     diagnostic = _diagnostic(tmp_path).model_copy(update={"gpu_host": host})
     recording.publish_delivery_diagnostics(diagnostic, delta_root=root, fs=fs)

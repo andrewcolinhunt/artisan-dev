@@ -146,7 +146,7 @@ def bindings(tmp_path: Path) -> PreparedLocalBindings:
         (),
         tmp_path / "pixi",
         Path("/usr/bin/env"),
-        LocalLauncherIdentity("pixi 0.83.0", "1" * 64, "2" * 64, ("glibc", "2.35")),
+        LocalLauncherIdentity("pixi 0.83.0", ("glibc", "2.35")),
     )
 
 
@@ -1145,7 +1145,6 @@ def test_observed_credentials_reach_reply_redaction_before_json(
         Path(sys.executable),
         Path(sys.prefix),
         Path(sys.base_prefix),
-        "0" * 64,
         bindings.compatibility,
         {"APPLICATION_API_KEY": secret, "ORDINARY_SETTING": "visible"},
     )
@@ -1438,7 +1437,6 @@ def test_bind_local_software_derives_parent_gpu_count_from_native_gpu_allocation
     from artisan.schemas.execution.called_operations import InProcessCalledOperation
     from artisan.schemas.execution.gpu import (
         GPUDriverIdentity,
-        GPUDriverLibrary,
         NativeGPUAllocation,
     )
     from artisan.schemas.operation_config.runner_resources import RunnerResources
@@ -1456,14 +1454,7 @@ def test_bind_local_software_derives_parent_gpu_count_from_native_gpu_allocation
         driver=GPUDriverIdentity(
             driver_version="synthetic-driver",
             device_models=("synthetic-device",),
-            libcuda_sha256="a" * 64,
-            nvidia_smi_sha256="b" * 64,
         ),
-        libraries=tuple(
-            GPUDriverLibrary(name=name, path=tmp_path / name, sha256="a" * 64)
-            for name in ("libcuda.so.1", "libnvidia-ptxjitcompiler.so.1")
-        ),
-        shell_sha256="c" * 64,
     )
     monkeypatch.setattr(PreparedLocalBindings, "verify", lambda *_: None)
     plan = compile_definition(

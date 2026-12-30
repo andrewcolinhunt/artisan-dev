@@ -1172,10 +1172,6 @@ def test_owner_logging_propagates_gpu_host_across_unit_outcomes(
         device_count=1,
         driver_version="570.133.20",
         device_models=("NVIDIA A100-SXM4-80GB",),
-        libcuda_sha256="a" * 64,
-        nvidia_smi_sha256="b" * 64,
-        ptxjit_sha256="c" * 64,
-        shell_sha256="d" * 64,
     )
 
     admitted, software, dispatch, _ = _setup_group(

@@ -105,9 +105,9 @@ def test_manifest_round_trip_for_initialized_store(tmp_path: Path) -> None:
     create_retained_store(root, files, fs=fs)
     assert_retained_store(root, fs)
     assert STORE_FORMAT == "artisan.store"
-    assert STORE_VERSION == 5
+    assert STORE_VERSION == 6
     assert (tmp_path / "delta" / STORE_MANIFEST_PATH).read_bytes() == (
-        b'{"format":"artisan.store","version":5}'
+        b'{"format":"artisan.store","version":6}'
     )
     assert fs.exists(f"{root}/artifacts/file_refs")
     assert fs.exists(f"{root}/artifacts/csvs")
@@ -196,44 +196,44 @@ def test_manifest_alone_does_not_authorize_reading_missing_tables(
             r"Invalid Artisan store manifest \(_artisan/store\.json\); version must be an integer",
         ),
         (
-            b'{"format":"artisan.store","version":4}',
-            r"Unsupported Artisan store version 4 \(supported version: 5\)",
+            b'{"format":"artisan.store","version":5}',
+            r"Unsupported Artisan store version 5 \(supported version: 6\)",
         ),
         (
-            b'{"format":"artisan.store","version":6}',
-            r"Unsupported Artisan store version 6 \(supported version: 5\)",
+            b'{"format":"artisan.store","version":7}',
+            r"Unsupported Artisan store version 7 \(supported version: 6\)",
         ),
         (
-            b'{"format": "artisan.store", "version": 5}',
+            b'{"format": "artisan.store", "version": 6}',
             r"Artisan store manifest \(_artisan/store\.json\) is not canonically encoded",
         ),
         (
-            b'{"version":5,"format":"artisan.store"}',
+            b'{"version":6,"format":"artisan.store"}',
             r"Artisan store manifest \(_artisan/store\.json\) is not canonically encoded",
         ),
         (
-            b'{"format":"artisan.store","version":5}\n',
+            b'{"format":"artisan.store","version":6}\n',
             r"Artisan store manifest \(_artisan/store\.json\) is not canonically encoded",
         ),
         (
             b"{}",
-            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 5\)",
+            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 6\)",
         ),
         (
             b'{"format":"artisan.store"}',
-            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 5\)",
+            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 6\)",
         ),
         (
-            b'{"format":"artisan.store","version":5,"extra":true}',
-            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 5\)",
+            b'{"format":"artisan.store","version":6,"extra":true}',
+            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 6\)",
         ),
         (
-            b'{"format":"other.store","version":5}',
-            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 5\)",
+            b'{"format":"other.store","version":6}',
+            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 6\)",
         ),
         (
-            b'{"format":123,"version":5}',
-            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 5\)",
+            b'{"format":123,"version":6}',
+            r"Unsupported store manifest in _artisan/store\.json \(expected format 'artisan\.store' version 6\)",
         ),
     ],
 )
@@ -292,7 +292,7 @@ def test_previous_manifest_rejected_even_with_current_tables(
         ),
         (
             b'{"format":"artisan.store","version":1}',
-            r"Unsupported Artisan store version 1 \(supported version: 5\); "
+            r"Unsupported Artisan store version 1 \(supported version: 6\); "
             "open it with the Artisan version that wrote it",
         ),
     ],

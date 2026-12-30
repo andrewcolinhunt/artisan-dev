@@ -1,4 +1,4 @@
-"""Qualified Pixi platform, executable and preparation commands."""
+"""Pixi platform, executable, and preparation commands."""
 
 from __future__ import annotations
 
@@ -9,27 +9,26 @@ import subprocess
 import sys
 from pathlib import Path
 
-PIXI_VERSION = "0.83.0"
-
 
 def pixi_executable() -> str:
     """Locate Pixi independently of an activated project environment."""
     executable = shutil.which("pixi") or str(Path.home() / ".pixi/bin/pixi")
     if not Path(executable).is_file():
-        msg = "Pixi is required; install Pixi 0.83 before preparation"
+        msg = "Pixi is required; install Pixi before preparation"
         raise FileNotFoundError(msg)
     return executable
 
 
 def pixi_version() -> str:
-    """Read and qualify the executable used to activate prepared environments."""
-    version = subprocess.check_output(
+    """Read and return the installed Pixi version string."""
+    output = subprocess.check_output(
         [pixi_executable(), "--version"], text=True
     ).strip()
-    if version != f"pixi {PIXI_VERSION}":
-        msg = f"Managed Pixi environments require qualified Pixi {PIXI_VERSION}"
+    prefix, sep, version = output.partition(" ")
+    if prefix != "pixi" or not sep or not version.strip():
+        msg = f"Unexpected Pixi --version output: {output!r}"
         raise ValueError(msg)
-    return version
+    return version.strip().split()[0]
 
 
 def native_platform() -> str:
@@ -37,6 +36,7 @@ def native_platform() -> str:
     platforms = {
         ("linux", "x86_64"): "linux-64",
         ("linux", "aarch64"): "linux-aarch64",
+        ("darwin", "arm64"): "osx-arm64",
     }
     try:
         return platforms[sys.platform, platform.machine()]

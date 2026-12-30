@@ -18,7 +18,12 @@ from unittest.mock import patch
 
 from observed_launches import ObservedLaunches
 
-from artisan.execution.environments import _wheel_builder, native, worker_qualification
+from artisan.execution.environments import (
+    local_packages,
+    native,
+    wheels,
+    worker_qualification,
+)
 from artisan.execution.local_worker import LocalAssignmentHandle
 from artisan.operations.examples import DataGenerator, DataTransformer
 from artisan.orchestration import PipelineManager
@@ -132,10 +137,11 @@ def _without_preparation() -> Iterator[None]:
                 (
                     "prepare_native_environment",
                     "install_locked",
-                    "_install_local_packages",
+                    "create_code_layer",
                 ),
             ),
-            (_wheel_builder, ("prepare_wheel_builder", "build_wheels")),
+            (local_packages, ("build_local_packages", "build_wheel")),
+            (wheels, ("install_wheels",)),
             (worker_qualification, ("qualify_local_worker",)),
         ):
             for name in names:
