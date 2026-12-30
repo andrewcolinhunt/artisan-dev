@@ -453,7 +453,7 @@ def _load_provider_skills(
 def _builtin_artisan_provider() -> tuple[str, str, SkillProviderRoot]:
     """Return Artisan's own built-in skill provider root."""
     root = resolve_package_skills_root(
-        "artisan.inspection",
+        "artisan.skills",
         dist_name="dexterity-artisan",
         bundled_subdir="_skills",
         source_dirname="skills",

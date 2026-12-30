@@ -232,13 +232,18 @@ def test_guidance_archive_backed_resources(
 ) -> None:
     archive = tmp_path / "resources.zip"
     with zipfile.ZipFile(archive, "w") as bundle:
-        prefix = "artisan/inspection/_skills/pipeline-operate/"
+        prefix = "artisan/skills/_skills/pipeline-operate/"
         bundle.writestr(prefix + "SKILL.md", "# Skill\n")
         for resource in _RESOURCES.values():
             bundle.writestr(prefix + resource, "# Archive\r\nΩ\r\n")
     with zipfile.ZipFile(archive) as bundle:
-        directory = zipfile.Path(bundle, at="artisan/inspection/")
-        monkeypatch.setattr(guidance, "files", lambda _: directory)
+        directory = zipfile.Path(bundle, at="artisan/skills/")
+
+        def _files(package: str) -> zipfile.Path:
+            assert package == "artisan.skills"
+            return directory
+
+        monkeypatch.setattr(guidance, "files", _files)
         result = guidance.read_operating_guide()
         assert result.origin == "package"
         assert result.markdown == "# Archive\r\nΩ\r\n"

@@ -144,7 +144,7 @@ def _source_directory() -> Path:
 
 
 def _resource_directory() -> tuple[Traversable, _Origin]:
-    bundled = files("artisan.inspection").joinpath("_skills", "pipeline-operate")
+    bundled = files("artisan.skills").joinpath("_skills", "pipeline-operate")
     if bundled.is_dir():
         return bundled, "package"
     if bundled.is_file():

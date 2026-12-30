@@ -6,16 +6,12 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 
-from artisan import __version__
 from artisan.errors import ArtisanError, ErrorCode
-from artisan.inspection._evidence import MAX_PAYLOAD_BYTES, encode_json
 from artisan.skills._discovery import (
-    extract_markdown_title,
     parse_skill_frontmatter,
     validate_frontmatter_fields,
 )
 from artisan.skills._models import SkillValidationIssue, SkillValidationReport
-from artisan.utils.hashing import compute_content_digest
 
 MAX_SKILL_MD_LINES = 500
 _FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
@@ -57,33 +53,6 @@ def _extract_relative_markdown_links(text: str) -> Iterator[tuple[int, str]]:
             if path_part:
                 yield index + 1, path_part
         index += 1
-
-
-def _check_guide_json_budget(
-    *,
-    skill_name: str,
-    topic: str,
-    resource: str,
-    raw: bytes,
-    markdown: str,
-) -> int:
-    """Return encoded JSON byte count for one representative guide topic payload."""
-    payload = {
-        "guidance_format_version": "1",
-        "artisan_version": __version__,
-        "distribution": "dexterity-artisan",
-        "package_version": __version__,
-        "guide_id": skill_name,
-        "origin": "package",
-        "topic": topic,
-        "title": extract_markdown_title(markdown, topic),
-        "resource": resource,
-        "digest_algorithm": "xxh3_128",
-        "content_digest": compute_content_digest(raw),
-        "content_bytes": len(raw),
-        "markdown": markdown,
-    }
-    return len(encode_json(payload))
 
 
 def _check_markdown_links(
@@ -172,8 +141,7 @@ def _validate_one_skill(skill_dir: Path, issues: list[SkillValidationIssue]) -> 
         return
 
     try:
-        raw_skill_md = skill_md.read_bytes()
-        text_skill_md = raw_skill_md.decode("utf-8", errors="strict")
+        text_skill_md = skill_md.read_bytes().decode("utf-8", errors="strict")
     except (OSError, UnicodeError) as exc:
         issues.append(
             SkillValidationIssue(
@@ -220,26 +188,6 @@ def _validate_one_skill(skill_dir: Path, issues: list[SkillValidationIssue]) -> 
             )
         )
 
-    encoded_size = _check_guide_json_budget(
-        skill_name=skill_name,
-        topic="overview",
-        resource="SKILL.md",
-        raw=raw_skill_md,
-        markdown=text_skill_md,
-    )
-    if encoded_size > MAX_PAYLOAD_BYTES:
-        issues.append(
-            SkillValidationIssue(
-                skill=skill_name,
-                file="SKILL.md",
-                code="exceeds_guide_budget",
-                message=(
-                    f"SKILL.md JSON guide payload is {encoded_size} bytes "
-                    f"(maximum is {MAX_PAYLOAD_BYTES})"
-                ),
-            )
-        )
-
     _check_markdown_links(
         skill_name=skill_name,
         skill_root=skill_dir,
@@ -280,8 +228,7 @@ def _validate_one_skill(skill_dir: Path, issues: list[SkillValidationIssue]) -> 
             continue
 
         try:
-            raw_ref = child.read_bytes()
-            text_ref = raw_ref.decode("utf-8", errors="strict")
+            text_ref = child.read_bytes().decode("utf-8", errors="strict")
         except (OSError, UnicodeError) as exc:
             issues.append(
                 SkillValidationIssue(
@@ -303,26 +250,6 @@ def _validate_one_skill(skill_dir: Path, issues: list[SkillValidationIssue]) -> 
                 )
             )
             continue
-
-        ref_encoded_size = _check_guide_json_budget(
-            skill_name=skill_name,
-            topic=child.stem,
-            resource=rel,
-            raw=raw_ref,
-            markdown=text_ref,
-        )
-        if ref_encoded_size > MAX_PAYLOAD_BYTES:
-            issues.append(
-                SkillValidationIssue(
-                    skill=skill_name,
-                    file=rel,
-                    code="exceeds_guide_budget",
-                    message=(
-                        f"Reference JSON guide payload is {ref_encoded_size} bytes "
-                        f"(maximum is {MAX_PAYLOAD_BYTES})"
-                    ),
-                )
-            )
 
         _check_markdown_links(
             skill_name=skill_name,

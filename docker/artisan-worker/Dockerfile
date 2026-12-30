@@ -13,6 +13,6 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=build /app/.pixi/envs/default /app/.pixi/envs/default
 COPY --from=build /app/src /app/src
-COPY --from=build /app/skills /app/src/artisan/inspection/_skills
+COPY --from=build /app/skills /app/src/artisan/skills/_skills
 ENV PATH="/app/.pixi/envs/default/bin:$PATH"
 ENV CONDA_PREFIX="/app/.pixi/envs/default"

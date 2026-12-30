@@ -22,7 +22,6 @@ from artisan.inspection import (
     read_guide,
     read_operating_guide,
 )
-from artisan.inspection._evidence import MAX_PAYLOAD_BYTES
 from artisan.skills import (
     SKILL_ENTRY_POINT_GROUP,
     SkillProviderRoot,
@@ -243,16 +242,37 @@ def test_entry_point_accepts_plain_path_and_detects_collision(
     assert "pkg-b" in str(caught.value)
 
 
+def test_builtin_artisan_provider_uses_artisan_skills_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pkg_dir = tmp_path / "artisan_skills_pkg"
+    _write_skill_dir(pkg_dir / "_skills", "demo-skill")
+    seen_packages: list[str] = []
+
+    def _fake_files(package: str) -> Path:
+        seen_packages.append(package)
+        return pkg_dir
+
+    monkeypatch.setattr(importlib.resources, "files", _fake_files)
+    distribution, _, provider_root = discovery_mod._builtin_artisan_provider()
+    assert distribution == "dexterity-artisan"
+    assert seen_packages == ["artisan.skills"]
+    assert provider_root.origin == "package"
+    assert provider_root.root == pkg_dir / "_skills"
+
+
 def test_skills_discovery_avoids_heavy_imports(tmp_path: Path) -> None:
-    script = """
+    script = f"""
 import sys
-from artisan.skills import discover_skills
+from pathlib import Path
+from artisan.skills import discover_skills, validate_skills
 skills = discover_skills()
 assert len(skills) >= 5
-blocked = ('artisan.storage', 'artisan.orchestration', 'artisan.registry',
-           'artisan_mcp', 'fastmcp', 'polars', 'deltalake', 'modal')
+assert validate_skills(Path({str(_REPO_ROOT / "skills")!r})).valid is True
+blocked = ('artisan.inspection', 'artisan.storage', 'artisan.orchestration',
+           'artisan.registry', 'artisan_mcp', 'fastmcp', 'polars', 'deltalake', 'modal')
 loaded = [m for m in sys.modules if any(m == b or m.startswith(b + '.') for b in blocked)]
-assert not loaded, f'Unexpected heavy imports: {loaded}'
+assert not loaded, f'Unexpected heavy imports: {{loaded}}'
 """
     result = subprocess.run(
         [sys.executable, "-c", script],
@@ -446,9 +466,15 @@ def test_validate_skills_passes_builtin_and_catches_all_violations(
     )
     assert validate_skills(clean_root).valid is True
 
-    # Violations: bad name, escaping link, broken link, nested ref, >500 lines, budget.
+    # Large reference files (>48 KiB) pass without an RPC JSON guide budget check.
+    (clean_root / "code-example" / "references" / "large.md").write_text(
+        "# Large\n" + ("x" * 60_000), encoding="utf-8"
+    )
+    assert validate_skills(clean_root).valid is True
+
+    # Violations: bad name, escaping link, broken link, nested ref, >500 lines.
     bad_root = tmp_path / "bad"
-    bad_skill = _write_skill_dir(
+    _write_skill_dir(
         bad_root,
         "broken-skill",
         frontmatter_name="wrong-name",
@@ -459,9 +485,6 @@ def test_validate_skills_passes_builtin_and_catches_all_violations(
         ),
         references={"sub/nested.md": "# Nested\n"},
     )
-    (bad_skill / "references" / "huge.md").write_text(
-        "# Huge\n" + ("x" * MAX_PAYLOAD_BYTES), encoding="utf-8"
-    )
     report = validate_skills(bad_root)
     assert report.valid is False
     codes = {issue.code for issue in report.issues}
@@ -471,8 +494,8 @@ def test_validate_skills_passes_builtin_and_catches_all_violations(
         "escaping_link",
         "broken_link",
         "nested_references_dir",
-        "exceeds_guide_budget",
     }.issubset(codes)
+    assert "exceeds_guide_budget" not in codes
 
 
 def test_cli_skills_and_guide_end_to_end(
