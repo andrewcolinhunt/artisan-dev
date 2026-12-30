@@ -64,7 +64,7 @@ def test_verification_measures_provider_before_trusted_local_science(
         software, "verify_modal_runtime", lambda value: seen.append(value)
     )
     monkeypatch.setattr(
-        software, "verify_modal_function", lambda value: seen.append(value)
+        software, "verify_modal_image_id", lambda value: seen.append(value)
     )
     monkeypatch.setattr(
         PreparedLocalBindings, "verify", lambda self, _plan: seen.append(self)
@@ -73,7 +73,7 @@ def test_verification_measures_provider_before_trusted_local_science(
     selected.verify(plan)
     assert seen == [
         image.startup.runtime,
-        selected.function,
+        selected.function.image_id,
         selected.local,
     ]
     assert selected.software_cacheable
@@ -141,7 +141,7 @@ def test_actual_provider_mismatch_cannot_be_hidden_by_controller_digest(
     monkeypatch.setattr(software, "verify_modal_runtime", Mock())
     monkeypatch.setattr(
         software,
-        "verify_modal_function",
+        "verify_modal_image_id",
         Mock(side_effect=ValueError("actual image differs")),
     )
     entered = Mock()
@@ -271,7 +271,6 @@ def test_software_accepts_in_process_and_remote_callbacks_and_rejects_mismatches
         app_name="sample-cb-" + "0" * 20,
         image_digest=image.digest,
         base_image=image.base_image,
-        builder_version=image.builder_version,
         function=function,
         runtime=image.startup.runtime,
         callee_software_digest=callee_digest,

@@ -10764,7 +10764,7 @@ packages:
   - pyyaml>=6,<7
   - rich
   - xxhash
-  - modal==1.4.1 ; extra == 'modal'
+  - modal>=1.3,<2 ; extra == 'modal'
   requires_python: '>=3.12'
 - pypi: https://files.pythonhosted.org/packages/02/10/5da547df7a391dcde17f59520a231527b8571e6f46fc8efb02ccb370ab12/docutils-0.22.4-py3-none-any.whl
   name: docutils

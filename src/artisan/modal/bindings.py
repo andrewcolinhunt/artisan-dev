@@ -95,10 +95,9 @@ class ImageLayout(_ClosedModel):
 
 
 class ModalRuntimePayload(_ClosedModel):
-    """Supported SDK metadata at the platform-owned import location."""
+    """Observed Modal SDK version metadata."""
 
-    sdk_version: Literal["1.4.1"]
-    mount: Literal["/pkg"] = "/pkg"
+    sdk_version: str = Field(min_length=1, max_length=64)
 
 
 class ImageStartup(_ClosedModel):
@@ -151,7 +150,6 @@ class PreparedModalImage(_ClosedModel):
 
     image_id: str = Field(pattern=r"^im-[A-Za-z0-9]+$")
     base_image: str = Field(pattern=r"^.+@sha256:[0-9a-f]{64}$")
-    builder_version: Literal["2025.06"] = "2025.06"
     recipe_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     startup: ImageStartup
 
@@ -198,7 +196,6 @@ class RemoteModalCalledOperation(_ClosedModel):
     max_containers: int | None = Field(default=None, ge=1, strict=True)
     image_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     base_image: str = Field(pattern=r"^.+@sha256:[0-9a-f]{64}$")
-    builder_version: Literal["2025.06"] = "2025.06"
     function: ModalFunctionRuntime
     runtime: ModalRuntimePayload
     callee_software_digest: str = Field(pattern=r"^[0-9a-f]{64}$")

@@ -168,7 +168,6 @@ def _make_remote_callee(
         app_name="sample-cb-" + "a" * 20,
         image_digest=image.digest,
         base_image=image.base_image,
-        builder_version=image.builder_version,
         function=profile,
         runtime=image.startup.runtime,
         callee_software_digest=callee_bindings.scientific_software_digest(),
@@ -196,13 +195,15 @@ def test_worker_entrypoint_unconditionally_strips_callback_env(
 
     monkeypatch.setattr(
         _worker_entrypoint,
-        "_activated_bytes",
+        "_shell_hook_bytes",
         lambda _cfg, _orig: json.dumps(
             {
-                "PATH": "/opt/bin",
-                "ARTISAN_CALLBACK_SOCKET": "/tmp/from-activation.sock",
-                "ARTISAN_CALLBACK_TOKEN": "tok-activation",
-                "ARTISAN_CALLBACK_DIR": "/tmp/from-activation",
+                "environment_variables": {
+                    "PATH": "/opt/bin",
+                    "ARTISAN_CALLBACK_SOCKET": "/tmp/from-activation.sock",
+                    "ARTISAN_CALLBACK_TOKEN": "tok-activation",
+                    "ARTISAN_CALLBACK_DIR": "/tmp/from-activation",
+                }
             }
         ).encode(),
     )
@@ -228,13 +229,13 @@ def test_remote_modal_callback_roundtrip_over_shared_transfer_volume_and_composi
 ) -> None:
     image, _, _ = prepared
     volume = InMemoryVolume("vo-shared-unit-vol")
-    monkeypatch.setattr(callbacks, "_lease", threading.Lock())
+    exit_mock = Mock()
+    monkeypatch.setattr(callbacks.os, "_exit", exit_mock)
     monkeypatch.setattr(callbacks, "CALLBACK_WORKING_ROOT", tmp_path / "c2-work")
     monkeypatch.setattr(callbacks, "_open_transfer_volume", lambda _vid: volume)
-    monkeypatch.setattr(callbacks, "verify_worker_activation", lambda: None)
     monkeypatch.setattr(callbacks, "verify_modal_runtime", lambda _r: None)
-    monkeypatch.setattr(callbacks, "verify_modal_function", lambda _f: None)
-    monkeypatch.setattr(callbacks, "try_capture_modal_task_id", lambda _r: "ta-callee1")
+    monkeypatch.setattr(callbacks, "verify_modal_image_id", lambda _img: None)
+    monkeypatch.setattr(callbacks, "try_capture_modal_task_id", lambda: "ta-callee1")
 
     remote_callee = _make_remote_callee(
         image, CalledOperation(CompositeCallee), key="double_twice"
@@ -288,6 +289,7 @@ def test_remote_modal_callback_roundtrip_over_shared_transfer_volume_and_composi
     # Transfer volume prefix cleaned up per call.
     assert ("/callbacks/unit-0/call-abc", True) in volume.removed_paths
     assert volume.files == {}
+    exit_mock.assert_not_called()
 
 
 def test_zero_blob_remote_callback_makes_zero_volume_calls(
@@ -297,13 +299,13 @@ def test_zero_blob_remote_callback_makes_zero_volume_calls(
 ) -> None:
     image, _, _ = prepared
     open_vol = Mock(side_effect=AssertionError("Volume should not be opened"))
-    monkeypatch.setattr(callbacks, "_lease", threading.Lock())
+    exit_mock = Mock()
+    monkeypatch.setattr(callbacks.os, "_exit", exit_mock)
     monkeypatch.setattr(callbacks, "CALLBACK_WORKING_ROOT", tmp_path / "c2-work")
     monkeypatch.setattr(callbacks, "_open_transfer_volume", open_vol)
-    monkeypatch.setattr(callbacks, "verify_worker_activation", lambda: None)
     monkeypatch.setattr(callbacks, "verify_modal_runtime", lambda _r: None)
-    monkeypatch.setattr(callbacks, "verify_modal_function", lambda _f: None)
-    monkeypatch.setattr(callbacks, "try_capture_modal_task_id", lambda _r: "ta-callee2")
+    monkeypatch.setattr(callbacks, "verify_modal_image_id", lambda _img: None)
+    monkeypatch.setattr(callbacks, "try_capture_modal_task_id", lambda: "ta-callee2")
 
     remote_callee = _make_remote_callee(
         image, CalledOperation(ZeroBlobCallee), key="zero"
@@ -334,21 +336,21 @@ def test_zero_blob_remote_callback_makes_zero_volume_calls(
         )
     assert response.status == "ok"
     open_vol.assert_not_called()
+    exit_mock.assert_not_called()
 
 
-def test_cancel_hook_and_unknown_ownership_poison_lease(
+def test_cancel_hook_and_unknown_ownership_exit_dirty_container(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     image, _, _ = prepared
-    lease = threading.Lock()
-    monkeypatch.setattr(callbacks, "_lease", lease)
+    exit_mock = Mock()
+    monkeypatch.setattr(callbacks.os, "_exit", exit_mock)
     monkeypatch.setattr(callbacks, "CALLBACK_WORKING_ROOT", tmp_path / "c2-work")
-    monkeypatch.setattr(callbacks, "verify_worker_activation", lambda: None)
     monkeypatch.setattr(callbacks, "verify_modal_runtime", lambda _r: None)
-    monkeypatch.setattr(callbacks, "verify_modal_function", lambda _f: None)
-    monkeypatch.setattr(callbacks, "try_capture_modal_task_id", lambda _r: "ta-callee3")
+    monkeypatch.setattr(callbacks, "verify_modal_image_id", lambda _img: None)
+    monkeypatch.setattr(callbacks, "try_capture_modal_task_id", lambda: "ta-callee3")
     monkeypatch.setattr(
         callbacks,
         "execute_local_call",
@@ -396,13 +398,13 @@ def test_cancel_hook_and_unknown_ownership_poison_lease(
             "poison", req, call_dir=call_dir, cancel_callback=_capture_hook
         )
 
+    # UNKNOWN ownership forces container exit on worker and terminate_containers=True on caller.
+    exit_mock.assert_called_once_with(1)
+    assert cancelled == [True]
     # Cancel hook invokes call.cancel(terminate_containers=False).
     assert len(registered_hooks) == 1
     registered_hooks[0]()  # type: ignore[operator]
-    assert cancelled == [False]
-
-    # Container 2 lease stays permanently locked after OwnershipState.UNKNOWN!
-    assert lease.locked()
+    assert cancelled == [True, False]
 
 
 def test_remote_callback_dispatcher_retries_transient_poll_error_without_respawning(
@@ -414,12 +416,10 @@ def test_remote_callback_dispatcher_retries_transient_poll_error_without_respawn
     import modal.exception
 
     image, _, _ = prepared
-    monkeypatch.setattr(callbacks, "_lease", threading.Lock())
     monkeypatch.setattr(callbacks, "CALLBACK_WORKING_ROOT", tmp_path / "c2-retry")
-    monkeypatch.setattr(callbacks, "verify_worker_activation", lambda: None)
     monkeypatch.setattr(callbacks, "verify_modal_runtime", lambda _r: None)
-    monkeypatch.setattr(callbacks, "verify_modal_function", lambda _f: None)
-    monkeypatch.setattr(callbacks, "try_capture_modal_task_id", lambda _r: "ta-retry1")
+    monkeypatch.setattr(callbacks, "verify_modal_image_id", lambda _img: None)
+    monkeypatch.setattr(callbacks, "try_capture_modal_task_id", lambda: "ta-retry1")
     monkeypatch.setattr(callbacks, "_POLL_RETRY_BUDGET_SECONDS", 5.0)
     monkeypatch.setattr(callbacks, "_POLL_INITIAL_BACKOFF_SECONDS", 0.005)
     monkeypatch.setattr(callbacks, "_POLL_MAX_BACKOFF_SECONDS", 0.01)
@@ -474,7 +474,7 @@ def test_remote_callback_dispatcher_retries_transient_poll_error_without_respawn
 @pytest.mark.parametrize(
     "stage", ["pre_gate", "download_blobs", "execute", "upload_blobs"]
 )
-def test_invoke_callback_input_cancellation_releases_lease_on_closed_and_allows_reuse(
+def test_invoke_callback_input_cancellation_allows_warm_reuse_on_closed(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -487,17 +487,14 @@ def test_invoke_callback_input_cancellation_releases_lease_on_closed_and_allows_
     from artisan.modal.callbacks import ModalCallbackCall, ModalCallbackResult
 
     image, _, _ = prepared
-    lease = threading.Lock()
+    exit_mock = Mock()
     volume = InMemoryVolume("vo-cb-cancel")
-    monkeypatch.setattr(callbacks, "_lease", lease)
+    monkeypatch.setattr(callbacks.os, "_exit", exit_mock)
     monkeypatch.setattr(callbacks, "CALLBACK_WORKING_ROOT", tmp_path / "c2-cancel")
     monkeypatch.setattr(callbacks, "_open_transfer_volume", lambda _vid: volume)
-    monkeypatch.setattr(callbacks, "verify_worker_activation", lambda: None)
     monkeypatch.setattr(callbacks, "verify_modal_runtime", lambda _r: None)
-    monkeypatch.setattr(callbacks, "verify_modal_function", lambda _f: None)
-    monkeypatch.setattr(
-        callbacks, "try_capture_modal_task_id", lambda _r: "ta-cbcancel1"
-    )
+    monkeypatch.setattr(callbacks, "verify_modal_image_id", lambda _img: None)
+    monkeypatch.setattr(callbacks, "try_capture_modal_task_id", lambda: "ta-cbcancel1")
 
     remote_callee = _make_remote_callee(
         image, CalledOperation(MetricEchoCallee), key="echo"
@@ -579,7 +576,7 @@ def test_invoke_callback_input_cancellation_releases_lease_on_closed_and_allows_
         invoke_callback(modal_call.model_dump_json().encode())
 
     assert not (tmp_path / "c2-cancel" / f"call-{cancel_nonce}").exists()
-    assert not lease.locked()
+    exit_mock.assert_not_called()
 
     # Subsequent healthy callback on the same warm container succeeds cleanly.
     should_cancel = False
@@ -588,11 +585,13 @@ def test_invoke_callback_input_cancellation_releases_lease_on_closed_and_allows_
     result = ModalCallbackResult.model_validate_json(raw)
     assert result.ownership.value == "closed"
     assert result.response is not None
-    assert not lease.locked()
+    exit_mock.assert_not_called()
 
 
-@pytest.mark.parametrize("kind", ["unknown_gate_input_cancel", "keyboard_interrupt"])
-def test_invoke_callback_unknown_input_cancel_and_keyboard_interrupt_poison_lease(
+@pytest.mark.parametrize(
+    "kind", ["unknown_gate_input_cancel", "keyboard_interrupt", "rmtree_failure"]
+)
+def test_invoke_callback_failed_cleanup_and_keyboard_interrupt_exit_container(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -605,17 +604,12 @@ def test_invoke_callback_unknown_input_cancel_and_keyboard_interrupt_poison_leas
     from artisan.modal.callbacks import ModalCallbackCall
 
     image, _, _ = prepared
-    lease = threading.Lock()
-    retained: list[object] = []
-    monkeypatch.setattr(callbacks, "_lease", lease)
-    monkeypatch.setattr(callbacks, "_retained_gates", retained)
+    exit_mock = Mock()
+    monkeypatch.setattr(callbacks.os, "_exit", exit_mock)
     monkeypatch.setattr(callbacks, "CALLBACK_WORKING_ROOT", tmp_path / "c2-poison")
-    monkeypatch.setattr(callbacks, "verify_worker_activation", lambda: None)
     monkeypatch.setattr(callbacks, "verify_modal_runtime", lambda _r: None)
-    monkeypatch.setattr(callbacks, "verify_modal_function", lambda _f: None)
-    monkeypatch.setattr(
-        callbacks, "try_capture_modal_task_id", lambda _r: "ta-cbpoison1"
-    )
+    monkeypatch.setattr(callbacks, "verify_modal_image_id", lambda _img: None)
+    monkeypatch.setattr(callbacks, "try_capture_modal_task_id", lambda: "ta-cbpoison1")
 
     finish_calls: list[bool] = []
     if kind == "unknown_gate_input_cancel":
@@ -629,8 +623,8 @@ def test_invoke_callback_unknown_input_cancel_and_keyboard_interrupt_poison_leas
             "_finish_gate",
             lambda _gate, *, failed: finish_calls.append(failed) or False,
         )
-        expected_exc: type[BaseException] = InputCancellation
-    else:
+        expected_exc: type[BaseException] | None = InputCancellation
+    elif kind == "keyboard_interrupt":
         monkeypatch.setattr(
             callbacks,
             "execute_local_call",
@@ -642,6 +636,13 @@ def test_invoke_callback_unknown_input_cancel_and_keyboard_interrupt_poison_leas
             lambda _gate, *, failed: finish_calls.append(failed) or True,
         )
         expected_exc = KeyboardInterrupt
+    else:
+        monkeypatch.setattr(
+            callbacks.shutil,
+            "rmtree",
+            Mock(side_effect=OSError("scratch cleanup failed")),
+        )
+        expected_exc = None
 
     remote_callee = _make_remote_callee(
         image, CalledOperation(ZeroBlobCallee), key="zero"
@@ -658,13 +659,17 @@ def test_invoke_callback_unknown_input_cancel_and_keyboard_interrupt_poison_leas
         request=CalleeInvocationRequest(call_id="call-poison2", selection_key="zero"),
     )
 
-    with pytest.raises(expected_exc):
+    if expected_exc is not None:
+        with pytest.raises(expected_exc):
+            invoke_callback(modal_call.model_dump_json().encode())
+        assert finish_calls == [True]
+    else:
         invoke_callback(modal_call.model_dump_json().encode())
 
-    assert finish_calls == [True]
     assert (tmp_path / "c2-poison" / f"call-{nonce}").exists()
-    assert lease.locked()
-    assert len(retained) == (1 if kind == "unknown_gate_input_cancel" else 0)
+    exit_mock.assert_called_once_with(1)
+    assert not hasattr(callbacks, "_lease")
+    assert not hasattr(callbacks, "_retained_gates")
 
 
 def test_callback_preemption_retry_after_output_upload_uses_fresh_attempt_prefix(
@@ -676,15 +681,11 @@ def test_callback_preemption_retry_after_output_upload_uses_fresh_attempt_prefix
 
     image, _, _ = prepared
     volume = InMemoryVolume("vo-preempt-retry")
-    monkeypatch.setattr(callbacks, "_lease", threading.Lock())
     monkeypatch.setattr(callbacks, "CALLBACK_WORKING_ROOT", tmp_path / "c2-preempt")
     monkeypatch.setattr(callbacks, "_open_transfer_volume", lambda _vid: volume)
-    monkeypatch.setattr(callbacks, "verify_worker_activation", lambda: None)
     monkeypatch.setattr(callbacks, "verify_modal_runtime", lambda _r: None)
-    monkeypatch.setattr(callbacks, "verify_modal_function", lambda _f: None)
-    monkeypatch.setattr(
-        callbacks, "try_capture_modal_task_id", lambda _r: "ta-preempt1"
-    )
+    monkeypatch.setattr(callbacks, "verify_modal_image_id", lambda _img: None)
+    monkeypatch.setattr(callbacks, "try_capture_modal_task_id", lambda: "ta-preempt1")
 
     remote_callee = _make_remote_callee(
         image, CalledOperation(MetricEchoCallee), key="echo"
@@ -795,13 +796,11 @@ def test_callback_result_rejects_invalid_or_missing_output_attempt_id(
     # Missing output_attempt_id when output blobs exist fails fast on caller side.
     image, _, _ = prepared
     volume = InMemoryVolume("vo-missing-attempt")
-    monkeypatch.setattr(callbacks, "_lease", threading.Lock())
     monkeypatch.setattr(callbacks, "CALLBACK_WORKING_ROOT", tmp_path / "c2-missing")
     monkeypatch.setattr(callbacks, "_open_transfer_volume", lambda _vid: volume)
-    monkeypatch.setattr(callbacks, "verify_worker_activation", lambda: None)
     monkeypatch.setattr(callbacks, "verify_modal_runtime", lambda _r: None)
-    monkeypatch.setattr(callbacks, "verify_modal_function", lambda _f: None)
-    monkeypatch.setattr(callbacks, "try_capture_modal_task_id", lambda _r: None)
+    monkeypatch.setattr(callbacks, "verify_modal_image_id", lambda _img: None)
+    monkeypatch.setattr(callbacks, "try_capture_modal_task_id", lambda: None)
 
     remote_callee = _make_remote_callee(
         image, CalledOperation(MetricEchoCallee), key="echo"
@@ -915,13 +914,12 @@ def test_callback_error_keeps_public_variables_readable(
 
     from artisan.modal.callbacks import ModalCallbackCall, ModalCallbackResult
 
-    def fail() -> None:
+    def fail(_runtime: object) -> None:
         raise ValueError(MESSAGE)
 
-    monkeypatch.setattr(callbacks, "_lease", threading.Lock())
     monkeypatch.setattr(callbacks, "CALLBACK_WORKING_ROOT", tmp_path / "callbacks")
-    monkeypatch.setattr(callbacks, "verify_worker_activation", fail)
-    monkeypatch.setattr(callbacks, "try_capture_modal_task_id", lambda _r: "ta-public1")
+    monkeypatch.setattr(callbacks, "verify_modal_runtime", fail)
+    monkeypatch.setattr(callbacks, "try_capture_modal_task_id", lambda: "ta-public1")
     callee = _make_remote_callee(
         prepared[0], CalledOperation(ZeroBlobCallee), key="zero"
     )
@@ -962,17 +960,12 @@ def test_invoke_callback_respects_uncertain_invocation_even_when_gate_closes(
     from artisan.orchestration.runner_api import OwnershipState
 
     image, _, _ = prepared
-    lease = threading.Lock()
-    retained: list[object] = []
-    monkeypatch.setattr(callbacks, "_lease", lease)
-    monkeypatch.setattr(callbacks, "_retained_gates", retained)
+    exit_mock = Mock()
+    monkeypatch.setattr(callbacks.os, "_exit", exit_mock)
     monkeypatch.setattr(callbacks, "CALLBACK_WORKING_ROOT", tmp_path / "c2-uncertain")
-    monkeypatch.setattr(callbacks, "verify_worker_activation", lambda: None)
     monkeypatch.setattr(callbacks, "verify_modal_runtime", lambda _r: None)
-    monkeypatch.setattr(callbacks, "verify_modal_function", lambda _f: None)
-    monkeypatch.setattr(
-        callbacks, "try_capture_modal_task_id", lambda _r: "ta-cbuncert1"
-    )
+    monkeypatch.setattr(callbacks, "verify_modal_image_id", lambda _img: None)
+    monkeypatch.setattr(callbacks, "try_capture_modal_task_id", lambda: "ta-cbuncert1")
 
     def uncertain_execute(*_args: object, **_kwargs: object) -> object:
         callbacks.mark_active_invocation_uncertain()
@@ -1008,8 +1001,7 @@ def test_invoke_callback_respects_uncertain_invocation_even_when_gate_closes(
         assert result.response is None
 
     assert (tmp_path / "c2-uncertain" / f"call-{nonce}").exists()
-    assert lease.locked()
-    assert len(retained) == 1
+    exit_mock.assert_called_once_with(1)
 
 
 def test_remote_callback_dispatcher_cancel_hook_wakes_poll_backoff_and_deduplicates_cancel(

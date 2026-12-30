@@ -22,30 +22,17 @@ def probe(encoded: str) -> dict[str, object]:
     import tempfile
     from pathlib import Path
 
-    from modal._runtime.container_io_manager import _ContainerIOManager
-
     from artisan.modal.bindings import PIXI, PreparedModalImage
-    from artisan.modal.runtime import verify_modal_runtime
+    from artisan.modal.runtime import verify_modal_image_id, verify_modal_runtime
     from artisan.orchestration.runner_api import LocalWorkerProfile
 
     binding = PreparedModalImage.model_validate_json(encoded)
     verify_modal_runtime(binding.startup.runtime)
-    manager = _ContainerIOManager._singleton
-    assert manager is not None
-    definition = manager.function_def
-    runtime = {
-        "image_id": definition.image_id,
-        "milli_cpu": definition.resources.milli_cpu,
-        "memory_mb": definition.resources.memory_mb,
-        "max_inputs": definition.max_concurrent_inputs or 1,
-        "timeout_seconds": definition.timeout_secs,
+    verify_modal_image_id(binding.image_id)
+    observed_runtime = {
+        "image_id": os.environ.get("MODAL_IMAGE_ID"),
+        "task_id": os.environ.get("MODAL_TASK_ID"),
     }
-    assert runtime["image_id"] == binding.image_id
-    assert runtime["milli_cpu"] == 1000
-    assert runtime["memory_mb"] == 1024
-    assert runtime["max_inputs"] == 1
-    assert runtime["timeout_seconds"] == 90
-    observed_runtime = runtime
     scratch = Path(tempfile.mkdtemp(prefix="artisan-modal-activation-"))
     closed = False
     original = dict(os.environ)

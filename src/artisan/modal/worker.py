@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import sys
 from pathlib import Path
 
-from artisan.modal._worker_entrypoint import verify_activation
 from artisan.modal.bindings import LAYOUT_FILE, PIXI, ImageLayout, ImageStartup
 from artisan.modal.runtime import capture_modal_runtime
 from artisan.orchestration.runner_api import (
@@ -21,7 +21,7 @@ from artisan.orchestration.runner_api import (
 
 def startup(package_names: tuple[str, ...] = ()) -> str:
     """Record completed image targets and environment-wide worker metadata."""
-    layout, activation = verify_worker_activation()
+    layout = ImageLayout.model_validate_json(LAYOUT_FILE.read_bytes())
     if not Path(sys.executable).resolve().is_relative_to(layout.worker.prefix):
         message = "Modal did not start the prepared worker interpreter"
         raise ValueError(message)
@@ -56,11 +56,5 @@ def startup(package_names: tuple[str, ...] = ()) -> str:
         targets=tuple(targets),
         launcher=LocalLauncherIdentity.capture(PIXI, Path("/usr/bin/env")),
         runtime=capture_modal_runtime(),
-        activation_sha256=activation,
+        activation_sha256=hashlib.sha256(layout.activation_config()).hexdigest(),
     ).model_dump_json()
-
-
-def verify_worker_activation() -> tuple[ImageLayout, str]:
-    """Verify the actual startup before preparation measurement or live decode."""
-    layout = ImageLayout.model_validate_json(LAYOUT_FILE.read_bytes())
-    return layout, verify_activation(layout.activation_config())

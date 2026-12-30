@@ -61,7 +61,6 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
     ),
     "artisan.modal": (
         "CANONICAL_MODAL_GPU_TYPES",
-        "CallObservation",
         "ModalCancelResult",
         "ModalRunInspection",
         "ModalRunner",
@@ -71,7 +70,6 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
         "ModalVolumeBinding",
         "cancel_modal_run",
         "inspect_modal_run",
-        "modal_owner_observations",
     ),
     "artisan.operations.base": (
         "OperationDefinition",

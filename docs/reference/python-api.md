@@ -39,19 +39,16 @@ signature and docstring for arguments, defaults, return values, and exceptions.
 | Implement a runner provider | `artisan.orchestration.runner_api` | `LocalRunner`, `AssignmentAttempt`, `AssignmentHandle`, `CuratorHandle`, `WorkerOwner`, `PreparedCalledOperation` |
 | Emit single-unit in-flight diagnostic progress | `artisan.execution.progress` | `report_progress`, `PROGRESS_FILE_ENV` |
 | Prepare and run workers on Modal | `artisan.modal` | `ModalRunner`, `ModalVolumeBinding`, `CANONICAL_MODAL_GPU_TYPES` |
-| Inspect a Modal worker boundary or live calls | `artisan.modal` | `ModalSoftware`, `CallObservation`, `modal_owner_observations`, `inspect_modal_run`, `cancel_modal_run`, `ModalRunInspection`, `ModalCancelResult` |
+| Inspect a Modal worker boundary or live calls | `artisan.modal` | `ModalSoftware`, `inspect_modal_run`, `cancel_modal_run`, `ModalRunInspection`, `ModalCancelResult` |
 
 For structured error definitions, see `artisan.errors`: `ArtisanError`,
 `ArtisanErrorEnvelope`, and `ErrorCode`. See
 [error handling](../concepts/error-handling.md#structured-failure-identity) for
 how these relate to failed steps and execution records.
 
-For a Modal worker handle, use `modal_owner_observations(handle.worker_owner)`
-to read its bounded, redacted diagnostic snapshot. The frozen observations do
-not prove cleanup: require `handle.worker_owner.ownership_state()` to be
-`OwnershipState.CLOSED` separately. An audit of one provider call must also
-verify its single SDK call ID, SDK call graph, and exact `ModalSoftware` identity;
-the snapshot alone does not establish those matches.
+For a Modal worker handle, require `handle.worker_owner.ownership_state()` to be
+`OwnershipState.CLOSED` to confirm cleanup, and use `inspect_modal_run()` /
+`cancel_modal_run()` to inspect or cancel live remote calls.
 
 ## PipelineManager access conventions
 

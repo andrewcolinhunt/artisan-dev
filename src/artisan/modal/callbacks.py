@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import threading
 import time
@@ -59,10 +60,9 @@ from artisan.modal.gpu import capture_worker_gpu
 from artisan.modal.runtime import (
     is_modal_input_cancellation,
     try_capture_modal_task_id,
-    verify_modal_function,
+    verify_modal_image_id,
     verify_modal_runtime,
 )
-from artisan.modal.worker import verify_worker_activation
 from artisan.orchestration.runner_api import (
     CommandOwnershipError,
     OwnershipState,
@@ -90,8 +90,6 @@ CALLBACK_WORKING_ROOT = Path("/tmp/artisan-modal-callbacks")
 _POLL_RETRY_BUDGET_SECONDS = POLL_RETRY_BUDGET_SECONDS
 _POLL_INITIAL_BACKOFF_SECONDS = POLL_INITIAL_BACKOFF_SECONDS
 _POLL_MAX_BACKOFF_SECONDS = POLL_MAX_BACKOFF_SECONDS
-_lease = threading.Lock()
-_retained_gates: list[tuple[UnitCommandGate, Path | None]] = []
 
 
 @dataclass(frozen=True)
@@ -249,18 +247,15 @@ _CallbackPhase = Literal[
 
 
 def invoke_callback(encoded: bytes) -> bytes:
-    """Execute one remote Modal callback under an exclusive lease.
+    """Execute one remote Modal callback and discard dirty warm containers on failure.
 
-    If command cleanup cannot be confirmed, the container lease remains locked
-    and local scratch is retained so the warm container is never reused after an
-    unresolved invocation. Cooperative Modal ``InputCancellation`` releases the
-    lease and scratch only when gate cleanup is confirmed ``CLOSED``, then
-    re-raises so Modal's container I/O manager completes cancellation natively.
+    If command or scratch cleanup cannot be confirmed, the worker exits via
+    ``os._exit(1)`` so Modal discards the warm container instead of reusing it.
+    Cooperative Modal ``InputCancellation`` cleans scratch and re-raises only
+    when gate cleanup is confirmed ``CLOSED``, so Modal's container I/O manager
+    completes cancellation natively.
     """
     request = ModalCallbackCall.model_validate_json(encoded)
-    if not _lease.acquire(blocking=False):
-        msg = "Modal callback worker already has an active or unresolved call"
-        raise CommandOwnershipError(msg)
     closed = False
     call_dir: Path | None = None
     preserve_working = False
@@ -288,9 +283,8 @@ def invoke_callback(encoded: bytes) -> bytes:
         )
 
         try:
-            verify_worker_activation()
             verify_modal_runtime(request.runtime)
-            verify_modal_function(request.function)
+            verify_modal_image_id(request.function.image_id)
             gpu_alloc = capture_worker_gpu(
                 request.function.gpu_count,
                 expected_gpu_type=request.function.gpu_type,
@@ -415,10 +409,8 @@ def invoke_callback(encoded: bytes) -> bytes:
             if not gate_closed:
                 unknown = True
             phase = "post_gate_unknown" if unknown else "post_gate_closed"
-            if unknown:
-                _retained_gates.append((gate, call_dir))
 
-        task_id = try_capture_modal_task_id(request.runtime)
+        task_id = try_capture_modal_task_id()
         if unknown:
             return (
                 ModalCallbackResult(
@@ -462,9 +454,8 @@ def invoke_callback(encoded: bytes) -> bytes:
                     shutil.rmtree(call_dir)
             except BaseException:
                 closed = False
-                raise
-        if closed:
-            _lease.release()
+        if not closed:
+            os._exit(1)
 
 
 class RemoteModalCallbackDispatcher:
@@ -585,6 +576,8 @@ class RemoteModalCallbackDispatcher:
                 raise ValueError(msg)
             if result.ownership == OwnershipState.UNKNOWN:
                 mark_active_invocation_uncertain()
+                with suppress(BaseException):
+                    call.cancel(terminate_containers=True)
                 detail = (
                     result.error.message
                     if result.error is not None
@@ -594,6 +587,8 @@ class RemoteModalCallbackDispatcher:
             if result.error is not None:
                 if result.error.error_type == "CommandOwnershipError":
                     mark_active_invocation_uncertain()
+                    with suppress(BaseException):
+                        call.cancel(terminate_containers=True)
                     raise CommandOwnershipError(result.error.message)
                 raise CallbackExecutionError(
                     error_type=result.error.error_type,

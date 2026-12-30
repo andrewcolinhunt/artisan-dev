@@ -306,7 +306,6 @@ def bind_remote_callee(
         max_containers=max_containers,
         image_digest=image.digest,
         base_image=image.base_image,
-        builder_version=image.builder_version,
         function=profile,
         runtime=image.startup.runtime,
         callee_software_digest=callee_bindings.scientific_software_digest(),

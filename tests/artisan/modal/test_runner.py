@@ -306,7 +306,7 @@ def test_resolve_and_bind_in_process_and_remote_callbacks(
     assert custom.software_digest != inherited.software_digest
 
     monkeypatch.setattr("artisan.modal.software.verify_modal_runtime", Mock())
-    monkeypatch.setattr("artisan.modal.software.verify_modal_function", Mock())
+    monkeypatch.setattr("artisan.modal.software.verify_modal_image_id", Mock())
     monkeypatch.setattr(
         "artisan.execution.local_assignment.LocalLauncherIdentity.capture",
         lambda *_args: worker_image.startup.launcher,

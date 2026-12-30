@@ -251,8 +251,6 @@ def test_pipeline_body_and_cleanup_failures_remain_separate(
     handle = Mock()
     handle.done.return_value = True
     handle.ownership_state.return_value = OwnershipState.UNKNOWN
-    handle.worker_owner.observations = ()
-    handle.worker_owner.diagnostic_write_error = None
     runner = Mock()
     runner.launch.return_value = (handle,)
     dispatch = AssignmentDispatch(

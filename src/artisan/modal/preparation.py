@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -23,6 +22,7 @@ from artisan.modal.bindings import (
     ImageStartup,
     PreparedModalImage,
 )
+from artisan.modal.runtime import capture_modal_runtime
 from artisan.orchestration.runner_api import (
     ContainerBuildInputs,
     Environment,
@@ -76,18 +76,8 @@ class _StagedLayers:
     recipe_digest: str
 
 
-def _require_sdk(*, configure_builder: bool = False) -> None:
-    import modal
-
-    if modal.__version__ != "1.4.1":
-        message = "Modal preparation requires SDK 1.4.1"
-        raise ValueError(message)
-    configured = os.environ.get("MODAL_IMAGE_BUILDER_VERSION")
-    if configured not in (None, "2025.06"):
-        message = "Modal preparation requires image builder 2025.06"
-        raise ValueError(message)
-    if configure_builder:
-        os.environ["MODAL_IMAGE_BUILDER_VERSION"] = "2025.06"
+def _require_sdk() -> None:
+    capture_modal_runtime()
 
 
 def _write_layer_dir(
@@ -337,7 +327,7 @@ def prepare_image(
 
     from artisan.modal.worker import startup
 
-    _require_sdk(configure_builder=True)
+    _require_sdk()
     if re.fullmatch(r".+@sha256:[0-9a-f]{64}", base_image) is None:
         message = "Modal base image must use an immutable registry digest"
         raise ValueError(message)

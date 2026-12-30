@@ -13,7 +13,7 @@ import pytest
 from conftest import InMemoryVolume
 from pydantic import ValidationError
 
-from artisan.modal import gpu, runtime, transport, unit_worker
+from artisan.modal import gpu, transport, unit_worker
 from artisan.modal.bindings import ModalFunctionRuntime, PreparedModalImage
 from artisan.modal.transport import ModalCall
 from artisan.modal.unit_worker import ModalUnitCall, ModalUnitResult, invoke_unit
@@ -22,7 +22,6 @@ from artisan.orchestration.runner_api import (
     AssignmentAttempt,
     AssignmentReply,
     AssignmentReplyContext,
-    CommandOwnershipError,
     Environment,
     InertCallResult,
     NativeGPUAllocation,
@@ -332,10 +331,9 @@ def test_invoke_unit_downloads_inputs_uploads_outputs_and_manages_unit_root(
     for name, content in expected_outputs.items():
         assert volume.files[f"/outputs/unit-2/{delivery_id}/{name}"] == content
 
-    # Verify unit_root cleanup policy and lease release
+    # Verify unit_root cleanup policy without exiting healthy warm container
     assert unit_root.exists() is preserve_working
-    assert unit_worker._lease.acquire(blocking=False)
-    unit_worker._lease.release()
+    assert not hasattr(unit_worker, "_lease")
 
 
 @pytest.mark.usefixtures("unit_runtime")
@@ -458,7 +456,7 @@ def test_invoke_unit_downloads_sharded_carriers_and_external_access(
 
 
 @pytest.mark.usefixtures("unit_runtime")
-def test_invoke_unit_enforces_single_lease_and_poisons_on_unknown(
+def test_invoke_unit_exits_dirty_container_on_unknown_ownership_or_rmtree_failure(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -469,12 +467,10 @@ def test_invoke_unit_enforces_single_lease_and_poisons_on_unknown(
     _seed_empty_admission(volume, attempt)
     monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
 
-    entered = threading.Event()
-    release = threading.Event()
+    exit_mock = Mock()
+    monkeypatch.setattr(unit_worker.os, "_exit", exit_mock)
 
-    def slow_unknown(_call: ModalCall, _control: object) -> InertCallResult:
-        entered.set()
-        assert release.wait(3)
+    def unknown_execute(_call: ModalCall, _control: object) -> InertCallResult:
         return InertCallResult(
             entry_id=uuid4(),
             ownership=OwnershipState.UNKNOWN,
@@ -482,7 +478,7 @@ def test_invoke_unit_enforces_single_lease_and_poisons_on_unknown(
             retained_working=True,
         )
 
-    monkeypatch.setattr(unit_worker, "execute_call", slow_unknown)
+    monkeypatch.setattr(unit_worker, "execute_call", unknown_execute)
 
     nonce_1 = uuid4()
     request_1 = ModalUnitCall(
@@ -491,36 +487,40 @@ def test_invoke_unit_enforces_single_lease_and_poisons_on_unknown(
         unit_index=0,
         call=_make_call(image, attempt),
     )
-    results: list[bytes] = []
-    worker_thread = threading.Thread(
-        target=lambda: results.append(
-            invoke_unit(request_1.model_dump_json().encode())
-        ),
-        daemon=True,
-    )
-    worker_thread.start()
-    try:
-        assert entered.wait(2)
-        # Concurrent call while first is active MUST fail immediately with CommandOwnershipError
-        request_2 = ModalUnitCall(
-            nonce=uuid4(),
-            transfer_volume_id=volume.object_id,
-            unit_index=0,
-            call=_make_call(image, attempt),
-        )
-        with pytest.raises(CommandOwnershipError, match="active or unresolved"):
-            invoke_unit(request_2.model_dump_json().encode())
-    finally:
-        release.set()
-        worker_thread.join(2)
-
-    outcome = ModalUnitResult.model_validate_json(results[0]).outcome
+    raw = invoke_unit(request_1.model_dump_json().encode())
+    outcome = ModalUnitResult.model_validate_json(raw).outcome
     assert outcome.ownership == OwnershipState.UNKNOWN
-    # unit_root retained on UNKNOWN
+    # unit_root retained and warm container exited with os._exit(1)
     assert (transport.WORKING_ROOT / f"unit-{nonce_1}").exists()
-    # Container stays permanently poisoned after UNKNOWN
-    with pytest.raises(CommandOwnershipError, match="active or unresolved"):
-        invoke_unit(request_1.model_dump_json().encode())
+    exit_mock.assert_called_once_with(1)
+
+    # Scratch cleanup failure on an otherwise CLOSED unit also exits the dirty container.
+    exit_mock.reset_mock()
+
+    def closed_execute(_call: ModalCall, _control: object) -> InertCallResult:
+        reply = AssignmentReply(attempt=attempt, kind="infrastructure", message="done")
+        return InertCallResult(
+            entry_id=uuid4(),
+            ownership=OwnershipState.CLOSED,
+            reply=reply.model_dump_json().encode(),
+            retained_working=False,
+        )
+
+    monkeypatch.setattr(unit_worker, "execute_call", closed_execute)
+    monkeypatch.setattr(
+        unit_worker.shutil,
+        "rmtree",
+        Mock(side_effect=OSError("cannot remove scratch")),
+    )
+    nonce_2 = uuid4()
+    request_2 = ModalUnitCall(
+        nonce=nonce_2,
+        transfer_volume_id=volume.object_id,
+        unit_index=0,
+        call=_make_call(image, attempt),
+    )
+    invoke_unit(request_2.model_dump_json().encode())
+    exit_mock.assert_called_once_with(1)
 
 
 @pytest.mark.usefixtures("unit_runtime")
@@ -578,8 +578,6 @@ def test_invoke_unit_converts_upload_failure_into_closed_infrastructure_reply(
     assert "Modal output upload failed" in reply.message
     assert "secret-token" not in reply.message
     assert not unit_root.exists()
-    assert unit_worker._lease.acquire(blocking=False)
-    unit_worker._lease.release()
 
 
 @pytest.mark.usefixtures("unit_runtime")
@@ -690,8 +688,6 @@ def test_invoke_unit_detects_tampered_inputs_before_science(
     assert reply.kind == "infrastructure"
     science_entered.assert_not_called()
     assert not unit_root.exists()
-    assert unit_worker._lease.acquire(blocking=False)
-    unit_worker._lease.release()
 
 
 @pytest.mark.usefixtures("unit_runtime")
@@ -862,8 +858,6 @@ def test_invoke_unit_detects_tampered_external_access_and_carrier_before_science
         assert "carrier bytes changed" in reply.message.lower()
     science_entered.assert_not_called()
     assert not unit_root.exists()
-    assert unit_worker._lease.acquire(blocking=False)
-    unit_worker._lease.release()
 
 
 @pytest.mark.parametrize(
@@ -997,8 +991,6 @@ def test_invoke_unit_input_staging_failure_wraps_in_modal_unit_result_without_ta
     assert "Modal input staging failed" in reply.message
     capture.assert_not_called()
     assert not unit_root.exists()
-    assert unit_worker._lease.acquire(blocking=False)
-    unit_worker._lease.release()
 
 
 def _gpu_allocation() -> NativeGPUAllocation:
@@ -1043,14 +1035,10 @@ def _make_gpu_call(
 
 
 @pytest.mark.usefixtures("unit_runtime")
-def test_invoke_unit_gpu_profile_mismatch_returns_closed_infrastructure_and_releases_lease(
+def test_invoke_unit_gpu_profile_mismatch_returns_closed_infrastructure_without_exiting(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from types import SimpleNamespace
-
-    from modal._runtime.container_io_manager import _ContainerIOManager
-
     image, _, _ = prepared
     plan = compile_definition(DataGenerator, params={"count": 1})
     attempt = _make_attempt(plan.recipe.digest, _empty_boundary().input_context_digest)
@@ -1058,11 +1046,13 @@ def test_invoke_unit_gpu_profile_mismatch_returns_closed_infrastructure_and_rele
     _seed_empty_admission(volume, attempt)
     monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
 
+    exit_mock = Mock()
+    monkeypatch.setattr(unit_worker.os, "_exit", exit_mock)
+
     actual = _gpu_allocation()
     for name in (
-        "verify_worker_activation",
         "verify_modal_runtime",
-        "verify_modal_function",
+        "verify_modal_image_id",
         "verify_runtime_compatibility",
     ):
         monkeypatch.setattr(transport, name, Mock())
@@ -1071,12 +1061,7 @@ def test_invoke_unit_gpu_profile_mismatch_returns_closed_infrastructure_and_rele
     monkeypatch.setattr(gpu, "verify_native_gpu_loader", loader)
     execute_inert = Mock()
     monkeypatch.setattr(transport, "execute_inert_call", execute_inert)
-    monkeypatch.setattr(runtime, "verify_modal_runtime", lambda _exp: None)
-    monkeypatch.setattr(
-        _ContainerIOManager,
-        "_singleton",
-        SimpleNamespace(task_id="ta-01GPUMISMATCH"),
-    )
+    monkeypatch.setenv("MODAL_TASK_ID", "ta-01GPUMISMATCH")
 
     nonce = uuid4()
     unit_root = transport.WORKING_ROOT / f"unit-{nonce}"
@@ -1103,21 +1088,20 @@ def test_invoke_unit_gpu_profile_mismatch_returns_closed_infrastructure_and_rele
     loader.assert_not_called()
     execute_inert.assert_not_called()
     assert not unit_root.exists()
-    assert unit_worker._lease.acquire(blocking=False)
-    unit_worker._lease.release()
+    exit_mock.assert_not_called()
 
 
 @pytest.mark.usefixtures("unit_runtime")
 @pytest.mark.parametrize(
     "failure_kind",
     [
-        "verify_modal_function",
+        "verify_modal_image_id",
         "verify_native_gpu_loader",
         "base_exception",
         "keyboard_interrupt",
     ],
 )
-def test_invoke_unit_non_profile_preflight_and_base_exceptions_poison_lease(
+def test_invoke_unit_non_profile_preflight_and_base_exceptions_exit_container(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     monkeypatch: pytest.MonkeyPatch,
     failure_kind: str,
@@ -1132,11 +1116,13 @@ def test_invoke_unit_non_profile_preflight_and_base_exceptions_poison_lease(
     _seed_empty_admission(volume, attempt)
     monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
 
+    exit_mock = Mock()
+    monkeypatch.setattr(unit_worker.os, "_exit", exit_mock)
+
     actual = _gpu_allocation()
     for name in (
-        "verify_worker_activation",
         "verify_modal_runtime",
-        "verify_modal_function",
+        "verify_modal_image_id",
         "verify_runtime_compatibility",
     ):
         monkeypatch.setattr(transport, name, Mock())
@@ -1144,11 +1130,11 @@ def test_invoke_unit_non_profile_preflight_and_base_exceptions_poison_lease(
     monkeypatch.setattr(gpu, "verify_native_gpu_loader", Mock())
 
     expected_exc: type[BaseException]
-    if failure_kind == "verify_modal_function":
+    if failure_kind == "verify_modal_image_id":
         monkeypatch.setattr(
             transport,
-            "verify_modal_function",
-            Mock(side_effect=ValueError("wrong function")),
+            "verify_modal_image_id",
+            Mock(side_effect=ValueError("wrong image")),
         )
         expected_exc = ValueError
     elif failure_kind == "verify_native_gpu_loader":
@@ -1184,12 +1170,12 @@ def test_invoke_unit_non_profile_preflight_and_base_exceptions_poison_lease(
     with pytest.raises(expected_exc):
         invoke_unit(request.model_dump_json().encode())
     assert unit_root.exists()
-    assert not unit_worker._lease.acquire(blocking=False)
+    exit_mock.assert_called_once_with(1)
 
 
 @pytest.mark.usefixtures("unit_runtime")
 @pytest.mark.parametrize("phase", ["pre_execute", "executing_closed", "upload_outputs"])
-def test_invoke_unit_input_cancellation_releases_lease_when_closed_and_allows_reuse(
+def test_invoke_unit_input_cancellation_allows_warm_reuse_when_closed(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     monkeypatch: pytest.MonkeyPatch,
     phase: str,
@@ -1199,6 +1185,8 @@ def test_invoke_unit_input_cancellation_releases_lease_when_closed_and_allows_re
     from artisan.execution import inert_worker
 
     image, _, _ = prepared
+    exit_mock = Mock()
+    monkeypatch.setattr(unit_worker.os, "_exit", exit_mock)
     monkeypatch.setattr(inert_worker, "_lease", threading.Lock())
     monkeypatch.setattr(inert_worker, "_retained", [])
     plan = compile_definition(DataGenerator, params={"count": 1})
@@ -1206,11 +1194,9 @@ def test_invoke_unit_input_cancellation_releases_lease_when_closed_and_allows_re
     volume = InMemoryVolume()
     _seed_empty_admission(volume, attempt)
     monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
-    monkeypatch.setattr(runtime, "verify_modal_runtime", lambda _exp: None)
     for name in (
-        "verify_worker_activation",
         "verify_modal_runtime",
-        "verify_modal_function",
+        "verify_modal_image_id",
     ):
         monkeypatch.setattr(transport, name, Mock())
 
@@ -1277,7 +1263,7 @@ def test_invoke_unit_input_cancellation_releases_lease_when_closed_and_allows_re
         invoke_unit(cancelled_request.model_dump_json().encode())
 
     assert not cancelled_root.exists()
-    assert not unit_worker._lease.locked()
+    exit_mock.assert_not_called()
     assert not inert_worker._lease.locked()
 
     # A subsequent healthy unit on the same warm worker succeeds cleanly.
@@ -1313,11 +1299,11 @@ def test_invoke_unit_input_cancellation_releases_lease_when_closed_and_allows_re
     assert result.outcome.reply is not None
     assert AssignmentReply.model_validate_json(result.outcome.reply).kind == "success"
     assert not healthy_root.exists()
-    assert not unit_worker._lease.locked()
+    exit_mock.assert_not_called()
 
 
 @pytest.mark.usefixtures("unit_runtime")
-def test_invoke_unit_input_cancellation_retains_lease_and_scratch_when_unknown(
+def test_invoke_unit_input_cancellation_exits_container_and_retains_scratch_when_unknown(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1326,6 +1312,8 @@ def test_invoke_unit_input_cancellation_retains_lease_and_scratch_when_unknown(
     from artisan.execution import inert_worker
 
     image, _, _ = prepared
+    exit_mock = Mock()
+    monkeypatch.setattr(unit_worker.os, "_exit", exit_mock)
     monkeypatch.setattr(inert_worker, "_lease", threading.Lock())
     monkeypatch.setattr(inert_worker, "_retained", [])
     plan = compile_definition(DataGenerator, params={"count": 1})
@@ -1334,9 +1322,8 @@ def test_invoke_unit_input_cancellation_retains_lease_and_scratch_when_unknown(
     _seed_empty_admission(volume, attempt)
     monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
     for name in (
-        "verify_worker_activation",
         "verify_modal_runtime",
-        "verify_modal_function",
+        "verify_modal_image_id",
     ):
         monkeypatch.setattr(transport, name, Mock())
     monkeypatch.setattr(
@@ -1362,9 +1349,7 @@ def test_invoke_unit_input_cancellation_retains_lease_and_scratch_when_unknown(
         invoke_unit(request.model_dump_json().encode())
 
     assert unit_root.exists()
-    assert unit_worker._lease.locked()
-    with pytest.raises(CommandOwnershipError, match="active or unresolved"):
-        invoke_unit(request.model_dump_json().encode())
+    exit_mock.assert_called_once_with(1)
 
 
 @pytest.mark.usefixtures("unit_runtime")
@@ -1383,22 +1368,16 @@ def test_invoke_unit_captures_valid_task_id_and_ignores_malformed_without_failin
     raw_task_id: str | None,
     expected_task_id: str | None,
 ) -> None:
-    from types import SimpleNamespace
-
-    from modal._runtime.container_io_manager import _ContainerIOManager
-
     image, _, _ = prepared
     plan = compile_definition(DataGenerator, params={"count": 1})
     attempt = _make_attempt(plan.recipe.digest, _empty_boundary().input_context_digest)
     volume = InMemoryVolume()
     _seed_empty_admission(volume, attempt)
     monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
-    monkeypatch.setattr(runtime, "verify_modal_runtime", lambda _exp: None)
-    monkeypatch.setattr(
-        _ContainerIOManager,
-        "_singleton",
-        SimpleNamespace(task_id=raw_task_id),
-    )
+    if raw_task_id is None:
+        monkeypatch.delenv("MODAL_TASK_ID", raising=False)
+    else:
+        monkeypatch.setenv("MODAL_TASK_ID", raw_task_id)
 
     nonce = uuid4()
     unit_root = transport.WORKING_ROOT / f"unit-{nonce}"
@@ -1431,8 +1410,6 @@ def test_invoke_unit_captures_valid_task_id_and_ignores_malformed_without_failin
     assert result.outcome.reply is not None
     assert AssignmentReply.model_validate_json(result.outcome.reply).kind == "success"
     assert not unit_root.exists()
-    assert unit_worker._lease.acquire(blocking=False)
-    unit_worker._lease.release()
 
 
 @pytest.mark.usefixtures("unit_runtime")
@@ -1443,12 +1420,13 @@ def test_invoke_unit_preserves_observed_gpu_host_across_outcomes(
     case: str,
 ) -> None:
     image, _, _ = prepared
+    exit_mock = Mock()
+    monkeypatch.setattr(unit_worker.os, "_exit", exit_mock)
     plan = compile_definition(DataGenerator, params={"count": 1})
     attempt = _make_attempt(plan.recipe.digest, _empty_boundary().input_context_digest)
     volume = InMemoryVolume()
     _seed_empty_admission(volume, attempt)
     monkeypatch.setattr(unit_worker, "_open_transfer_volume", lambda _vid: volume)
-    monkeypatch.setattr(runtime, "verify_modal_runtime", lambda _exp: None)
 
     host = _gpu_allocation().observed_host()
     nonce = uuid4()
@@ -1508,11 +1486,9 @@ def test_invoke_unit_preserves_observed_gpu_host_across_outcomes(
         reply = AssignmentReply.model_validate_json(result.outcome.reply)
         assert reply.kind == "infrastructure"
         assert reply.diagnostics is None
-        assert unit_worker._lease.acquire(blocking=False)
-        unit_worker._lease.release()
+        exit_mock.assert_not_called()
     elif case == "unknown_ownership":
         assert result.outcome.ownership == OwnershipState.UNKNOWN
-        assert not unit_worker._lease.acquire(blocking=False)
+        exit_mock.assert_called_once_with(1)
     else:
-        assert unit_worker._lease.acquire(blocking=False)
-        unit_worker._lease.release()
+        exit_mock.assert_not_called()

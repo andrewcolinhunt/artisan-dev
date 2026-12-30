@@ -35,7 +35,7 @@ class ModalVolumeBinding(BaseModel):
 
 
 class ModalVolumeMount(BaseModel):
-    """Observed read-only mount fields emitted by the pinned Modal SDK."""
+    """Read-only Modal volume mount metadata."""
 
     model_config = ConfigDict(
         extra="forbid", frozen=True, revalidate_instances="always"

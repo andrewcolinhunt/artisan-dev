@@ -151,10 +151,10 @@ def test_invoke_unit_watcher_uploads_redacted_progress_and_survives_upload_error
             cancelled=False,
         )
 
+    exit_mock = Mock()
+    monkeypatch.setattr(unit_runtime.os, "_exit", exit_mock)
     monkeypatch.setattr(unit_runtime, "execute_call", _fake_execute_call)
-    monkeypatch.setattr(
-        unit_runtime, "try_capture_modal_task_id", lambda _r: "ta-ok123"
-    )
+    monkeypatch.setattr(unit_runtime, "try_capture_modal_task_id", lambda: "ta-ok123")
 
     request = ModalUnitCall(
         nonce=uuid4(),
@@ -165,9 +165,8 @@ def test_invoke_unit_watcher_uploads_redacted_progress_and_survives_upload_error
     raw = unit_runtime.invoke_unit(request.model_dump_json().encode())
     result = ModalUnitResult.model_validate_json(raw)
     assert result.outcome.ownership == OwnershipState.CLOSED
-    # Process lease must be released despite the first transient upload failure.
-    assert unit_runtime._lease.acquire(blocking=False)
-    unit_runtime._lease.release()
+    # Healthy warm container must not exit despite the first transient upload failure.
+    exit_mock.assert_not_called()
 
     assert "/progress/unit-0.json" in volume.files
     uploaded = json.loads(volume.files["/progress/unit-0.json"].decode("utf-8"))
@@ -176,7 +175,7 @@ def test_invoke_unit_watcher_uploads_redacted_progress_and_survives_upload_error
     assert "<redacted>" in uploaded["message"]
 
 
-def test_invoke_unit_input_cancellation_joins_watcher_and_releases_lease(
+def test_invoke_unit_input_cancellation_joins_watcher_without_exiting(
     unit_runtime: ModuleType,
     modal_call: ModalCall,
     monkeypatch: pytest.MonkeyPatch,
@@ -186,6 +185,8 @@ def test_invoke_unit_input_cancellation_joins_watcher_and_releases_lease(
 
     volume = InMemoryVolume()
     prepared_call, _ = _seed_empty_admission(volume, modal_call)
+    exit_mock = Mock()
+    monkeypatch.setattr(unit_runtime.os, "_exit", exit_mock)
 
     monkeypatch.setattr(unit_runtime, "_open_transfer_volume", lambda _vid: volume)
     monkeypatch.setattr(unit_runtime, "_PROGRESS_CHECK_INTERVAL_SECONDS", 0.02)
@@ -212,8 +213,7 @@ def test_invoke_unit_input_cancellation_joins_watcher_and_releases_lease(
     )
     with pytest.raises(_FakeInputCancellation):
         unit_runtime.invoke_unit(request.model_dump_json().encode())
-    assert unit_runtime._lease.acquire(blocking=False)
-    unit_runtime._lease.release()
+    exit_mock.assert_not_called()
 
 
 def test_modal_group_owner_emits_dispatch_receipts_and_observes_progress(

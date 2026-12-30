@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 import threading
 import time
 from concurrent.futures import CancelledError
@@ -14,14 +16,13 @@ from uuid import uuid4
 
 import pytest
 from conftest import InMemoryVolume
-from pydantic import ValidationError
 
 from artisan.errors import StoreIntegrityError
 from artisan.execution.exceptions import (
     AssignmentExecutionError,
     AssignmentInfrastructureError,
 )
-from artisan.modal import CallObservation, modal_owner_observations, unit_owner
+from artisan.modal import unit_owner
 from artisan.modal.bindings import ModalFunctionRuntime, PreparedModalImage
 from artisan.modal.handles import ModalAssignmentHandle
 from artisan.modal.image_store import ImageSelection
@@ -317,7 +318,9 @@ def test_sequential_two_unit_group_deduplicates_carriers_resolves_in_order_and_c
     prepared: tuple[PreparedModalImage, Environment, Environment],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.INFO, logger="artisan.modal.call_owner")
     admitted, software, dispatch, carrier_digest = _setup_group(
         prepared, tmp_path, monkeypatch, count=2, shared_carrier=b"shared-input-bytes"
     )
@@ -396,18 +399,23 @@ def test_sequential_two_unit_group_deduplicates_carriers_resolves_in_order_and_c
             assert (local_dir / name).read_bytes() == expected_bytes
         assert handle.delivery_diagnostics() == expected_diags[index]
 
-    # Each ModalUnitOwner has strictly 1 call_id, task_id, and distinct observations
+    # Each ModalUnitOwner logs its distinct call_id and task_id via Python logging
     assert handles[0].worker_owner is not handles[1].worker_owner
+    events_by_owner: dict[str, list[dict[str, object]]] = {}
+    for record in caplog.records:
+        event = getattr(record, "modal_event", None)
+        if isinstance(event, dict):
+            events_by_owner.setdefault(str(event["owner_id"]), []).append(event)
     for index, handle in enumerate(handles):
-        obs = modal_owner_observations(handle.worker_owner)
-        call_ids = {event.call_id for event in obs if event.call_id is not None}
+        obs = events_by_owner[str(handle.worker_owner._owner_id)]
+        call_ids = {event["call_id"] for event in obs if event.get("call_id")}
         assert call_ids == {f"fc-unit{index}call"}
-        task_ids = {event.task_id for event in obs if event.task_id is not None}
+        task_ids = {event["task_id"] for event in obs if event.get("task_id")}
         assert task_ids == {f"ta-unit{index}task"}
-        by_phase = {event.phase: event for event in obs}
-        assert by_phase["decode"].task_id is None
-        assert by_phase["core_result"].task_id == f"ta-unit{index}task"
-        assert by_phase["complete"].task_id == f"ta-unit{index}task"
+        by_phase = {event["phase"]: event for event in obs}
+        assert by_phase["decode"].get("task_id") is None
+        assert by_phase["core_result"]["task_id"] == f"ta-unit{index}task"
+        assert by_phase["complete"]["task_id"] == f"ta-unit{index}task"
 
     # Volume /inputs and /outputs cleared BEFORE volume __exit__ on CLOSED group
     assert group.ownership_state() == OwnershipState.CLOSED
@@ -1109,55 +1117,57 @@ def test_cancel_queued_unit_after_unknown_returns_unknown_and_ownership_error(
         handles[1].result(timeout=0)
 
 
-def test_call_observation_task_id_validation_and_owner_propagation(
+def test_owner_logs_task_id_and_redacts_sensitive_values(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    valid = CallObservation(
-        owner_id=uuid4(),
-        sequence=0,
-        phase="core_result",
-        elapsed_seconds=0.1,
-        call_id="fc-01ABC",
-        task_id="ta-01XYZ",
-    )
-    assert valid.task_id == "ta-01XYZ"
-
-    for invalid_task_id in ("", "fc-01ABC", "ta-bad_id!", "ta-" + "x" * 126):
-        with pytest.raises(ValidationError):
-            CallObservation(
-                owner_id=uuid4(),
-                sequence=0,
-                phase="core_result",
-                elapsed_seconds=0.1,
-                task_id=invalid_task_id,
-            )
-
+    caplog.set_level(logging.INFO, logger="artisan.modal.call_owner")
+    secret = "quoted ' value \\ token"
     admitted, software, dispatch, _ = _setup_group(
-        prepared, tmp_path, monkeypatch, count=1
+        prepared, tmp_path, monkeypatch, count=1, runtime_env={"SECRET": secret}
     )
     group = ModalGroupOwner(admitted, software, dispatch, Mock())
     owner = group.units[0]
+    owner._set_call_id("fc-01OWNER")
     owner._set_task_id(None)
     owner._set_task_id("not-a-task-id")
     owner._observe("decode")
     owner._set_task_id("ta-01OWNER99")
-    owner._observe("core_result")
-    obs = modal_owner_observations(owner)
-    assert [event.task_id for event in obs] == [None, "ta-01OWNER99"]
+    owner._observe(
+        "failed",
+        error=ValueError(
+            f"failure {secret} escaped {json.dumps(secret)} "
+            "https://user:uri-secret@example.test/path?token=capability"
+        ),
+    )
+    events = [
+        getattr(record, "modal_event", None)
+        for record in caplog.records
+        if isinstance(getattr(record, "modal_event", None), dict)
+    ]
+    assert [event.get("task_id") for event in events] == [None, "ta-01OWNER99"]
+    assert events[1]["call_id"] == "fc-01OWNER"
+    assert events[1]["error_type"] == "ValueError"
+    logged = json.dumps(events[1]) + " " + caplog.records[-1].getMessage()
+    assert not any(
+        value in logged for value in (secret, "quoted", "uri-secret", "capability")
+    )
 
 
 @pytest.mark.usefixtures("unit_runtime")
 @pytest.mark.parametrize(
     "case", ["success", "upload_failure", "unknown_ownership", "gpu_mismatch"]
 )
-def test_call_observation_propagates_gpu_host_across_unit_outcomes(
+def test_owner_logging_propagates_gpu_host_across_unit_outcomes(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     case: str,
 ) -> None:
+    caplog.set_level(logging.INFO, logger="artisan.modal.call_owner")
     host = ObservedGPUHost(
         device_count=1,
         driver_version="570.133.20",
@@ -1167,23 +1177,6 @@ def test_call_observation_propagates_gpu_host_across_unit_outcomes(
         ptxjit_sha256="c" * 64,
         shell_sha256="d" * 64,
     )
-    plain = CallObservation(
-        owner_id=uuid4(),
-        sequence=0,
-        phase="start",
-        elapsed_seconds=0.0,
-    )
-    assert "gpu_host" not in plain.model_dump(mode="json", exclude_none=True)
-    with_host = CallObservation(
-        owner_id=uuid4(),
-        sequence=0,
-        phase="core_result",
-        elapsed_seconds=0.1,
-        gpu_host=host,
-    )
-    assert with_host.model_dump(mode="json", exclude_none=True)[
-        "gpu_host"
-    ] == host.model_dump(mode="json")
 
     admitted, software, dispatch, _ = _setup_group(
         prepared, tmp_path, monkeypatch, count=1
@@ -1282,18 +1275,27 @@ def test_call_observation_propagates_gpu_host_across_unit_outcomes(
             handle.result(timeout=5)
     group._thread.join(timeout=5)
 
-    obs = modal_owner_observations(handle.worker_owner)
+    obs = [
+        getattr(record, "modal_event", None)
+        for record in caplog.records
+        if isinstance(getattr(record, "modal_event", None), dict)
+    ]
     core_and_after = [
-        event for event in obs if event.phase in {"core_result", "complete", "failed"}
+        event
+        for event in obs
+        if event["phase"] in {"core_result", "complete", "failed"}
     ]
     assert core_and_after
-    assert all(event.gpu_host == host for event in core_and_after)
-    assert all(event.task_id == "ta-01GPUHOST99" for event in core_and_after)
+    assert all(
+        event.get("gpu_host") == host.model_dump(mode="json")
+        for event in core_and_after
+    )
+    assert all(event.get("task_id") == "ta-01GPUHOST99" for event in core_and_after)
     if case in {"success", "unknown_ownership"}:
         diag = handle.delivery_diagnostics()
         assert diag is not None
         assert diag.gpu_host == host
-    encoded_obs = "\n".join(event.model_dump_json() for event in obs)
+    encoded_obs = json.dumps(obs)
     assert "GPU-" not in encoded_obs
     assert "/driver/" not in encoded_obs
 
@@ -1317,12 +1319,14 @@ def test_call_observation_propagates_gpu_host_across_unit_outcomes(
     ],
     ids=["connection", "service", "internal", "stream_terminated"],
 )
-def test_transient_poll_errors_retry_without_respawning_and_emit_observations(
+def test_transient_poll_errors_retry_without_respawning_and_log_retries(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     error_factory: object,
 ) -> None:
+    caplog.set_level(logging.INFO, logger="artisan.modal.call_owner")
     admitted, software, dispatch, _ = _setup_group(
         prepared, tmp_path, monkeypatch, count=1
     )
@@ -1379,11 +1383,12 @@ def test_transient_poll_errors_retry_without_respawning_and_emit_observations(
     assert group.ownership_state() == OwnershipState.CLOSED
     retries = [
         event
-        for event in modal_owner_observations(handle.worker_owner)
-        if event.phase == "receive_retry"
+        for record in caplog.records
+        if isinstance((event := getattr(record, "modal_event", None)), dict)
+        and event["phase"] == "receive_retry"
     ]
     assert len(retries) == 2
-    assert all(event.error_type is not None for event in retries)
+    assert all(event.get("error_type") is not None for event in retries)
 
 
 @pytest.mark.usefixtures("unit_runtime")
@@ -1391,8 +1396,11 @@ def test_transient_poll_backoff_wakes_immediately_on_cancel_and_honors_close_dea
     prepared: tuple[PreparedModalImage, Environment, Environment],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     import modal.exception
+
+    caplog.set_level(logging.INFO, logger="artisan.modal.call_owner")
 
     admitted, software, dispatch, _ = _setup_group(
         prepared, tmp_path, monkeypatch, count=1
@@ -1430,8 +1438,9 @@ def test_transient_poll_backoff_wakes_immediately_on_cancel_and_honors_close_dea
     wait_until = time.monotonic() + 5
     while time.monotonic() < wait_until:
         if any(
-            event.phase == "receive_retry"
-            for event in modal_owner_observations(handle.worker_owner)
+            isinstance((event := getattr(record, "modal_event", None)), dict)
+            and event["phase"] == "receive_retry"
+            for record in list(caplog.records)
         ):
             break
         time.sleep(0.005)
@@ -1451,8 +1460,11 @@ def test_transient_poll_budget_exhaustion_settles_unknown_and_retains_volume(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     import modal.exception
+
+    caplog.set_level(logging.INFO, logger="artisan.modal.call_owner")
 
     admitted, software, dispatch, _ = _setup_group(
         prepared, tmp_path, monkeypatch, count=1
@@ -1494,7 +1506,11 @@ def test_transient_poll_budget_exhaustion_settles_unknown_and_retains_volume(
     assert get_count >= 2
     assert group.ownership_state() == OwnershipState.UNKNOWN
     assert volume.removed_paths == []
-    phases = [event.phase for event in modal_owner_observations(handle.worker_owner)]
+    phases = [
+        event["phase"]
+        for record in caplog.records
+        if isinstance((event := getattr(record, "modal_event", None)), dict)
+    ]
     assert "receive_retry" in phases
     assert "failed" in phases
 
@@ -1516,8 +1532,10 @@ def test_non_transient_poll_error_does_not_retry(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     error_factory: object,
 ) -> None:
+    caplog.set_level(logging.INFO, logger="artisan.modal.call_owner")
     admitted, software, dispatch, _ = _setup_group(
         prepared, tmp_path, monkeypatch, count=1
     )
@@ -1552,8 +1570,9 @@ def test_non_transient_poll_error_does_not_retry(
     assert get_count == 1
     assert group.ownership_state() == OwnershipState.UNKNOWN
     assert not any(
-        event.phase == "receive_retry"
-        for event in modal_owner_observations(handle.worker_owner)
+        isinstance((event := getattr(record, "modal_event", None)), dict)
+        and event["phase"] == "receive_retry"
+        for record in caplog.records
     )
 
 

@@ -37,7 +37,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-modal = ["modal==1.4.1"]
+modal = ["modal>=1.3,<2"]
 
 [project.scripts]
 artisan = "artisan.cli:main"
@@ -108,7 +108,7 @@ pyarrow = ">=26.0.0"    # Bounded Parquet row-group reading and writing
 graphviz = "*"          # Python bindings for Graphviz (provenance graph visualization)
 
 # Cloud compute routing
-modal = "*"             # Modal SDK for remote compute routing
+modal = ">=1.3,<2"      # Modal SDK for remote compute routing
 python-dotenv = "*"     # Read local environment configuration
 
 # =============================================================================

@@ -1,8 +1,9 @@
-"""Single-unit Modal worker with ephemeral volume transfer and process lease."""
+"""Single-unit Modal worker with ephemeral volume transfer and warm-container disposal."""
 
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import threading
 import time
@@ -35,7 +36,6 @@ from artisan.modal.transport import ModalCall, execute_call
 from artisan.orchestration.runner_api import (
     AssignmentReply,
     AssignmentReplyContext,
-    CommandOwnershipError,
     InertCallControl,
     InertCallResult,
     ObservedGPUHost,
@@ -44,7 +44,6 @@ from artisan.orchestration.runner_api import (
 from artisan.schemas.execution.admission import AdmissionRecord
 from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
 
-_lease = threading.Lock()
 _PROGRESS_CHECK_INTERVAL_SECONDS = 2.0
 _PROGRESS_UPLOAD_MIN_INTERVAL_SECONDS = 10.0
 _PROGRESS_PHASE_UPLOAD_MIN_INTERVAL_SECONDS = 5.0
@@ -291,18 +290,15 @@ def _input_cancellation_closed(phase: _UnitPhase, control: InertCallControl) -> 
 
 
 def invoke_unit(encoded: bytes) -> bytes:
-    """Execute one Modal assignment unit under an exclusive container lease.
+    """Execute one Modal assignment unit and discard dirty warm containers on failure.
 
-    If execution ends without confirmed cleanup, the process lease stays locked and
-    container-local scratch is retained so a warm container is never reused after an
-    unresolved call. Cooperative Modal ``InputCancellation`` releases the lease and
-    scratch only when cleanup is confirmed ``CLOSED``, then re-raises so Modal's
-    container I/O manager completes input cancellation natively.
+    If execution or local scratch cleanup ends without confirmed ``CLOSED``
+    cleanup, the worker exits via ``os._exit(1)`` so Modal discards the warm
+    container instead of reusing it. Cooperative Modal ``InputCancellation``
+    cleans scratch and re-raises only when cleanup is confirmed ``CLOSED``, so
+    Modal's container I/O manager completes input cancellation natively.
     """
     request = ModalUnitCall.model_validate_json(encoded)
-    if not _lease.acquire(blocking=False):
-        msg = "Modal worker already has an active or unresolved unit"
-        raise CommandOwnershipError(msg)
     closed = False
     unit_root: Path | None = None
     preserve_working = False
@@ -364,7 +360,7 @@ def invoke_unit(encoded: bytes) -> bytes:
             )
             phase = "post_execute_closed"
             closed = True
-            task_id = try_capture_modal_task_id(request.call.runtime)
+            task_id = try_capture_modal_task_id()
             return (
                 ModalUnitResult(
                     outcome=outcome,
@@ -407,7 +403,7 @@ def invoke_unit(encoded: bytes) -> bytes:
                         retained_working=outcome.retained_working,
                     )
         closed = outcome.ownership == OwnershipState.CLOSED
-        task_id = try_capture_modal_task_id(request.call.runtime)
+        task_id = try_capture_modal_task_id()
         return (
             ModalUnitResult(
                 outcome=outcome,
@@ -428,6 +424,5 @@ def invoke_unit(encoded: bytes) -> bytes:
                     shutil.rmtree(unit_root)
             except BaseException:
                 closed = False
-                raise
-        if closed:
-            _lease.release()
+        if not closed:
+            os._exit(1)

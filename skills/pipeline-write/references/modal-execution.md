@@ -118,9 +118,9 @@ Validation runs locally before importing the Modal SDK or building images:
 `ModalRunner.resolve()` launches zero containers. It checks the local prepared
 image binding, hydrates `Cls.from_name(...)` for both `AssignmentWorker` and
 `CallbackWorker`, and checks `App.lookup(...).get_tags()` against the expected
-`artisan_image_id`. Inside the live container, the worker runs
-`verify_modal_function()` and `capture_worker_gpu()` (checking `nvidia-smi`
-hardware class, device count, and CUDA loader) before unpickling the assignment.
+`artisan_image_id`. Inside the live container, the worker checks `MODAL_IMAGE_ID`
+and runs `capture_worker_gpu()` (checking `nvidia-smi` hardware class and device
+count) before unpickling the assignment.
 
 ## Remote callbacks (`called_operations`, `callback_app_names`, `callback_max_containers`)
 

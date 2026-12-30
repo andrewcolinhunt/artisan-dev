@@ -71,23 +71,27 @@ def test_prepared_activation_does_not_reread_captured_inputs(
     assert entry._configuration(encoded)["environment"] == "worker"
 
 
-def test_reserved_settings_preserve_presence_values_and_ordinary_activation(
+def test_reserved_settings_preserve_container_precedence_and_ordinary_activation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     original = {
         "MODAL_CONTAINER_ARGUMENTS_PATH": "sdk-path",
         "MODAL_TOKEN_SECRET": "secret sentinel",
+        "MODAL_TASK_ID": "ta-container123",
+        "MODAL_IMAGE_ID": "im-container456",
         "_ARTISAN_COMMAND_SECRET": "owner sentinel",
-        "CUDA_VISIBLE_DEVICES": "",
+        "CUDA_VISIBLE_DEVICES": "0",
+        "NVIDIA_DRIVER_CAPABILITIES": "compute,utility",
         "PATH": "/old",
         "PYTHONPATH": "/old-python",
         "SDK_UNRELATED": "keep",
     }
-    changes = dict.fromkeys(original, "authored replacement")
-    changes.update(
+    hook_vars = dict.fromkeys(original, "authored replacement")
+    hook_vars.update(
         {
             "MODAL_NEW_AUTH": "introduced",
             "CUDA_DEVICE_ORDER": "introduced",
+            "CUDA_HOME": "/worker/cuda",
             "NVIDIA_VISIBLE_DEVICES": "all",
             "_ARTISAN_PARENT_COMMAND": "introduced",
             "PATH": "/worker/bin",
@@ -96,7 +100,9 @@ def test_reserved_settings_preserve_presence_values_and_ordinary_activation(
         }
     )
     monkeypatch.setattr(
-        entry, "_activated_bytes", lambda *_args: json.dumps(changes).encode()
+        entry,
+        "_shell_hook_bytes",
+        lambda *_args: json.dumps({"environment_variables": hook_vars}).encode(),
     )
     config = {
         "workspace": "/worker",
@@ -107,8 +113,11 @@ def test_reserved_settings_preserve_presence_values_and_ordinary_activation(
     for key in (
         "MODAL_CONTAINER_ARGUMENTS_PATH",
         "MODAL_TOKEN_SECRET",
+        "MODAL_TASK_ID",
+        "MODAL_IMAGE_ID",
         "_ARTISAN_COMMAND_SECRET",
         "CUDA_VISIBLE_DEVICES",
+        "NVIDIA_DRIVER_CAPABILITIES",
     ):
         assert result[key] == original[key]
     for key in (
@@ -118,20 +127,21 @@ def test_reserved_settings_preserve_presence_values_and_ordinary_activation(
         "_ARTISAN_PARENT_COMMAND",
     ):
         assert key not in result
+    assert result["CUDA_HOME"] == "/worker/cuda"
     assert result["PATH"] == "/worker/bin"
     assert result["PYTHONPATH"] == "/worker/packages"
     assert result["WORKER_SETTING"] == "literal $(not a command)"
-    command = entry._activation_command(config, 7)
+    assert result["SDK_UNRELATED"] == "authored replacement"
+    command = entry._shell_hook_command(config)
     assert command[1:7] == [
-        "run",
+        "shell-hook",
+        "--json",
         "--as-is",
         "--offline",
         "--no-config",
-        "--executable",
-        "--manifest-path",
+        "-m",
     ]
     assert "secret sentinel" not in " ".join(command)
-    assert command[-2:] == ["--capture-environment", "7"]
 
 
 def test_activation_failure_does_not_include_sensitive_stdout_or_stderr(
@@ -162,13 +172,15 @@ def test_activation_failure_does_not_include_sensitive_stdout_or_stderr(
     [
         b"secret malformed",
         b"[]",
-        b'{"X":42}',
+        b"{}",
+        b'{"environment_variables": []}',
+        b'{"environment_variables": {"X": 42}}',
     ],
 )
 def test_malformed_activation_rejects_without_echoing_response(
     response: bytes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(entry, "_activated_bytes", lambda *_args: response)
+    monkeypatch.setattr(entry, "_shell_hook_bytes", lambda *_args: response)
     with pytest.raises(ValueError, match=r"^Invalid Pixi activation") as failure:
         entry._environment(
             {
@@ -181,20 +193,11 @@ def test_malformed_activation_rejects_without_echoing_response(
     assert "secret" not in str(failure.value)
 
 
-def test_startup_requires_exact_marker_and_config(
-    activation: tuple[Path, bytes],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config, encoded = activation
-    monkeypatch.delenv(entry.ACTIVATION_MARKER, raising=False)
-    with pytest.raises(ValueError, match="not established"):
-        entry.verify_activation(encoded)
-    expected = hashlib.sha256(encoded).hexdigest()
-    monkeypatch.setenv(entry.ACTIVATION_MARKER, expected)
-    assert entry.verify_activation(encoded) == expected
-    config.write_bytes(encoded + b" ")
-    with pytest.raises(ValueError, match="not established"):
-        entry.verify_activation(encoded)
+def test_activation_marker_and_memfd_helpers_are_removed() -> None:
+    assert not hasattr(entry, "ACTIVATION_MARKER")
+    assert not hasattr(entry, "verify_activation")
+    assert not hasattr(entry, "_anonymous_descriptor")
+    assert not hasattr(worker, "verify_worker_activation")
 
 
 def test_sdk_argv_and_activated_interpreter_are_exact(
@@ -216,10 +219,7 @@ def test_sdk_argv_and_activated_interpreter_are_exact(
     executable, forwarded, environment = observed[0]
     assert executable == str(interpreter)
     assert forwarded == argv
-    assert (
-        environment[entry.ACTIVATION_MARKER]
-        == hashlib.sha256(config.read_bytes()).hexdigest()
-    )
+    assert environment == {"PATH": str(interpreter.parent)}
     monkeypatch.setattr(
         entry.shutil, "which", lambda *_args, **_kwargs: "/other/python"
     )
@@ -228,13 +228,11 @@ def test_sdk_argv_and_activated_interpreter_are_exact(
     assert len(observed) == 1
 
 
-def test_pinned_sdk_serializes_exact_fixed_entrypoint(
+def test_sdk_serializes_exact_fixed_entrypoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import modal
     from modal.image import _Image
 
-    assert modal.__version__ == "1.4.1"
     commands = []
     monkeypatch.setattr(
         _Image, "dockerfile_commands", lambda _self, command: commands.append(command)
@@ -350,7 +348,7 @@ def test_image_builder_places_activation_before_sdk_command(
     )
 
 
-def test_missing_startup_activation_rejects_before_package_measurement(
+def test_startup_rejects_non_worker_interpreter_before_package_measurement(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -358,19 +356,23 @@ def test_missing_startup_activation_rejects_before_package_measurement(
     layout = tmp_path / "layout.json"
     layout.write_text(prepared[0].startup.layout.model_dump_json())
     monkeypatch.setattr(worker, "LAYOUT_FILE", layout)
-
-    def missing(_expected: bytes) -> str:
-        msg = "activation missing"
-        raise ValueError(msg)
-
-    monkeypatch.setattr(worker, "verify_activation", missing)
     monkeypatch.setattr(
         worker,
         "capture_runtime_compatibility",
         lambda *_args: pytest.fail("metadata capture ran"),
     )
-    with pytest.raises(ValueError, match="activation missing"):
+    with pytest.raises(ValueError, match="prepared worker interpreter"):
         worker.startup()
+
+
+def _find_pixi() -> Path:
+    env_pixi = os.environ.get("PIXI_EXE")
+    if env_pixi and Path(env_pixi).is_file():
+        return Path(env_pixi)
+    candidate = Path.home() / ".pixi/bin/pixi"
+    if candidate.is_file():
+        return candidate
+    pytest.skip("requires a local Pixi executable")
 
 
 def test_real_pixi_existing_prefix_activates_before_fresh_application_import(
@@ -383,7 +385,7 @@ def test_real_pixi_existing_prefix_activates_before_fresh_application_import(
     )
     if prefix.parent.name != "envs" or not (workspace / manifest_name).is_file():
         pytest.skip("requires this checkout's existing Pixi prefix")
-    pixi = Path(os.environ["PIXI_EXE"])
+    pixi = _find_pixi()
     resource = Path(entry.__file__)
     encoded = _config(workspace, prefix.name, manifest_name=manifest_name)
     config = tmp_path / "worker-activation.json"
@@ -396,9 +398,11 @@ def test_real_pixi_existing_prefix_activates_before_fresh_application_import(
         "assert os.environ['CONDA_PREFIX'] == sys.prefix\n"
         "assert os.environ['PIXI_ENVIRONMENT_NAME'] == Path(sys.prefix).name\n"
         "assert os.environ['MODAL_TOKEN_SECRET'] == 'synthetic runtime $(literal) value'\n"
+        "assert os.environ['MODAL_TASK_ID'] == 'ta-realpixi01'\n"
+        "assert os.environ['MODAL_IMAGE_ID'] == 'im-realpixi01'\n"
         "assert os.environ['CUDA_VISIBLE_DEVICES'] == ''\n"
         "Path(sys.argv[1]).write_text(json.dumps({'argv':sys.argv[2:],"
-        "'activated_before_import':True,'marker':os.environ['_ARTISAN_MODAL_ACTIVATION']}))\n"
+        "'activated_before_import':True}))\n"
     )
     bootstrap = """
 import runpy,sys
@@ -413,6 +417,8 @@ scope['main']([sys.argv[2], sys.executable, '-c', 'import activation_canary', sy
         PATH="/usr/bin:/bin",
         PYTHONPATH=str(tmp_path),
         MODAL_TOKEN_SECRET="synthetic runtime $(literal) value",
+        MODAL_TASK_ID="ta-realpixi01",
+        MODAL_IMAGE_ID="im-realpixi01",
         CUDA_VISIBLE_DEVICES="",
     )
     before = {
@@ -439,18 +445,17 @@ scope['main']([sys.argv[2], sys.executable, '-c', 'import activation_canary', sy
     assert observed == {
         "argv": ["literal spaces;colon"],
         "activated_before_import": True,
-        "marker": hashlib.sha256(encoded).hexdigest(),
     }
     assert b"synthetic runtime $(literal) value" not in process.stdout + process.stderr
     assert process.stdout == b""
     assert before == {name: (workspace / name).read_bytes() for name in before}
 
 
-def test_real_pixi_preserves_pinned_run_activation_semantics_without_install(
+def test_real_pixi_shell_hook_activation_with_scripts_preserves_modal_and_cuda_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    pixi = Path(os.environ["PIXI_EXE"])
+    pixi = _find_pixi()
     manifest = tmp_path / "pixi.toml"
     manifest.write_text(
         '[workspace]\nname="activation-only"\nchannels=[]\nplatforms=["linux-64"]\n'
@@ -460,26 +465,34 @@ def test_real_pixi_preserves_pinned_run_activation_semantics_without_install(
     (tmp_path / "pixi.lock").write_text("version: 7\nenvironments: {}\npackages: []\n")
     script = tmp_path / "activate.sh"
     script.write_text(
-        'unset WORKER_REMOVE\nexport WORKER_SCRIPT="script literal"\nprintf "ordinary activation output\\n"\n'
+        "unset WORKER_REMOVE\n"
+        'export WORKER_SCRIPT="script literal"\n'
+        'export MODAL_TASK_ID="ta-overridden"\n'
+        'export CUDA_VISIBLE_DEVICES="99"\n'
+        'printf "ordinary activation output\\n"\n'
     )
     config = {
         "workspace": str(tmp_path),
         "manifest_name": "pixi.toml",
         "environment": "default",
     }
-    monkeypatch.setattr(entry, "ENTRYPOINT", Path(entry.__file__))
-    original_pixi = entry.PIXI
-    try:
-        entry.PIXI = pixi
-        activated = entry._environment(
-            config, {"PATH": "/usr/bin:/bin", "WORKER_REMOVE": "remove me"}
-        )
-    finally:
-        entry.PIXI = original_pixi
+    monkeypatch.setattr(entry, "PIXI", pixi)
+    activated = entry._environment(
+        config,
+        {
+            "PATH": "/usr/bin:/bin",
+            "WORKER_REMOVE": "remove me",
+            "MODAL_TASK_ID": "ta-container99",
+            "MODAL_IMAGE_ID": "im-container99",
+            "CUDA_VISIBLE_DEVICES": "0",
+        },
+    )
     assert activated["WORKER_LITERAL"] == "spaces;colon"
     assert activated["WORKER_SCRIPT"] == "script literal"
-    # Pixi 0.83 run retains incoming values removed by its activation script.
     assert activated["WORKER_REMOVE"] == "remove me"
+    assert activated["MODAL_TASK_ID"] == "ta-container99"
+    assert activated["MODAL_IMAGE_ID"] == "im-container99"
+    assert activated["CUDA_VISIBLE_DEVICES"] == "0"
     assert not (tmp_path / ".pixi/envs/default").exists()
     assert manifest.read_text().startswith('[workspace]\nname="activation-only"')
 
@@ -550,69 +563,49 @@ def test_payload_binds_wrapper_and_derived_config(
     assert staged.recipe_digest == expected_digest
 
 
-@pytest.mark.parametrize("fail", [False, True])
-def test_anonymous_capture_closes_descriptor_on_success_and_failure(
-    monkeypatch: pytest.MonkeyPatch, fail: bool
+def test_shell_hook_oversized_output_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    create = entry._anonymous_descriptor
-    observed = []
-
-    def descriptor() -> int:
-        value = create()
-        observed.append(value)
-        assert not os.get_inheritable(value)
-        assert os.readlink(f"/proc/self/fd/{value}").startswith("/memfd:")
-        return value
-
-    monkeypatch.setattr(entry, "_anonymous_descriptor", descriptor)
-
-    def run(command: list[str], **options: object) -> SimpleNamespace:
-        fd = observed[0]
-        assert command[-1] == str(fd)
-        assert options["pass_fds"] == (fd,)
-        assert options["stdout"] == options["stderr"] == subprocess.DEVNULL
-        assert options["timeout"] == 30
-        if fail:
-            raise subprocess.TimeoutExpired(command, 30)
-        os.write(fd, b'{"CAPTURED":"complete"}')
-        return SimpleNamespace(returncode=0)
-
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=0,
+            stdout=b"x" * (entry.MAX_ACTIVATION_BYTES + 1),
+        ),
+    )
     config = {
         "workspace": "/worker",
         "manifest_name": "pixi.toml",
         "environment": "worker",
     }
-    if fail:
-        with pytest.raises(subprocess.TimeoutExpired):
-            entry._activated_bytes(config, {})
-    else:
-        assert entry._activated_bytes(config, {}) == b'{"CAPTURED":"complete"}'
-    with pytest.raises(OSError, match="Bad file descriptor"):
-        os.fstat(observed[0])
+    with pytest.raises(ValueError, match="startup bound"):
+        entry._shell_hook_bytes(config, {})
 
 
-def test_activation_removal_restores_only_reserved_originals(
+def test_activation_merges_hook_delta_and_preserves_reserved_container_values(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     original = dict.fromkeys(entry.CONTROL_NAMES, "literal;$(not executed)")
     original.update(
         MODAL_CONTAINER_ARGUMENTS_PATH="original",
-        ORDINARY_REMOVED="old",
+        ORDINARY_KEPT="old",
         LD_LIBRARY_PATH="/original/lib",
     )
-    activated = {
+    hook_vars = {
         "PATH": "/worker/bin",
         "PYTHONPATH": "/worker/packages",
         "LD_LIBRARY_PATH": "/canonical/lib",
         "MODAL_INJECTED": "new",
     }
     monkeypatch.setattr(
-        entry, "_activated_bytes", lambda *_args: json.dumps(activated).encode()
+        entry,
+        "_shell_hook_bytes",
+        lambda *_args: json.dumps({"environment_variables": hook_vars}).encode(),
     )
     result = entry._environment({}, original)
     assert all(result[key] == original[key] for key in entry.CONTROL_NAMES)
     assert result["MODAL_CONTAINER_ARGUMENTS_PATH"] == "original"
     assert "MODAL_INJECTED" not in result
-    assert "ORDINARY_REMOVED" not in result
+    assert result["ORDINARY_KEPT"] == "old"
     assert result["LD_LIBRARY_PATH"] == "/canonical/lib"

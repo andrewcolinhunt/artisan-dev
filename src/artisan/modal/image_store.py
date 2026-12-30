@@ -39,7 +39,6 @@ def publish_image(binding: PreparedModalImage, *, cache_root: Path) -> Path:
         "worker": layout.worker_source,
         "targets": [target.digest for target in binding.startup.targets],
         "base": binding.base_image,
-        "builder": binding.builder_version,
     }
     digest = hashlib.sha256(
         json.dumps(request, sort_keys=True, separators=(",", ":")).encode()

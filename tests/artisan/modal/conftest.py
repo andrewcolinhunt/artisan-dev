@@ -324,6 +324,5 @@ def modal_call(
 
 @pytest.fixture
 def unit_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-    monkeypatch.setattr(unit_worker, "_lease", threading.Lock())
     monkeypatch.setattr(transport, "WORKING_ROOT", tmp_path / "modal-calls")
     return unit_worker

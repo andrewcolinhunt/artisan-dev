@@ -9,7 +9,7 @@ import threading
 import time
 from pathlib import Path
 
-from artisan.modal.diagnostics import CallObservation, redacted_message
+from artisan.modal.diagnostics import redacted_message
 
 
 class Progress(logging.Handler):
@@ -53,16 +53,16 @@ class Progress(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         event = getattr(record, "modal_event", None)
-        if not isinstance(event, CallObservation):
+        if not isinstance(event, dict):
             return
         with self._guard:
             owners = self._data["owners"]
             assert isinstance(owners, dict)
-            owner_id = str(event.owner_id)
+            owner_id = str(event["owner_id"])
             if owner_id not in owners and len(owners) >= 8:
                 return
             events = owners.setdefault(owner_id, {})
-            events[event.sequence] = event.model_dump(mode="json")
+            events[event["sequence"]] = dict(event)
             self._write()
 
     def _write(self) -> None:

@@ -172,7 +172,6 @@ def test_resolve_performs_zero_gpu_probes_and_caches_by_canonical_gpu(
     expected_cpu_payload = json.dumps(
         {
             "base_image": cpu.image.base_image,
-            "builder_version": cpu.image.builder_version,
             "runtime": cpu.image.startup.runtime.model_dump(mode="json"),
             "selection": cpu.local.scientific_software_digest(),
         },
@@ -227,9 +226,8 @@ def test_gpu_preflight_rejects_before_any_unpickle(
         }
     )
     for name in (
-        "verify_worker_activation",
         "verify_modal_runtime",
-        "verify_modal_function",
+        "verify_modal_image_id",
     ):
         monkeypatch.setattr(transport, name, Mock())
     code = Mock(side_effect=ValueError("changed code") if phase == "code" else None)
@@ -252,7 +250,7 @@ def test_gpu_software_rechecks_actual_driver_before_creator(
 ) -> None:
     selected_software = selected(prepared[0])
     monkeypatch.setattr(software, "verify_modal_runtime", Mock())
-    monkeypatch.setattr(software, "verify_modal_function", Mock())
+    monkeypatch.setattr(software, "verify_modal_image_id", Mock())
     monkeypatch.setattr(
         software,
         "capture_worker_gpu",
