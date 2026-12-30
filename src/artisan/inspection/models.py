@@ -11,7 +11,6 @@ from pydantic import (
     Field,
     JsonValue,
     TypeAdapter,
-    model_validator,
 )
 
 from artisan.inspection._boundary import CommitErrorPayload, ErrorPayload
@@ -34,10 +33,16 @@ from artisan.registry.retention import (
     PersistedOutputRetention,
 )
 from artisan.schemas.execution.cache_reuse import CacheReuse
-from artisan.schemas.execution.command_record import CommandRecording
 from artisan.schemas.execution.delivery_diagnostics import ExecutionResourcesObservation
 from artisan.schemas.execution.gpu import ObservedGPUHost
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
+from artisan.visualization._models import (
+    ExecutionCommands,  # noqa: F401
+    FailureIdentity,
+    FailureRow,
+    InvocationCommands,
+    _command_coverage,  # noqa: F401
+)
 from artisan.visualization.comparison import (
     ComparisonCoverage,
     ComparisonDiagnostic,
@@ -360,88 +365,6 @@ class ProvenanceResponse(Response):
     depth: int
     traversal_truncated: bool
     edges: Page[Edge]
-
-
-class FailureIdentity(Projection):
-    """Failure reference without potentially large diagnostics.
-
-    ``execution_run_id`` is set only for ``execution`` scope and ``units`` only
-    for ``unit`` scope.
-    """
-
-    step: int
-    operation: str
-    scope: Literal["execution", "unit", "step"]
-    execution_run_id: str | None
-    timestamp_start: datetime | None
-    code: str | None
-    recovery_hint: str | None
-    field: str | None
-    units: str | None
-    log: str | None
-
-
-class FailureRow(FailureIdentity):
-    """Failure identity plus its diagnostics.
-
-    A long ``error`` of a unit or step row is cut short and says so at its end.
-    """
-
-    suggestions: list[str] | None
-    error: str | None
-
-
-class InvocationCommands(Projection):
-    """One observed invocation's unchanged command indices and coverage."""
-
-    invocation_id: str = Field(min_length=1, strict=True)
-    call_path: tuple[str, ...]
-    operation_name: str = Field(min_length=1, strict=True)
-    operation_version: str = Field(min_length=1, strict=True)
-    recording: CommandRecording
-
-
-class ExecutionCommands(Projection):
-    """Command observations under one original execution, without new child nodes.
-
-    A null omission count denotes absent diagnostics. A present zero count keeps
-    an observed empty invocation collection distinct from unavailable evidence.
-    """
-
-    execution_run_id: str = Field(min_length=1, strict=True)
-    status: Literal["complete", "partial", "unavailable"]
-    invocations: tuple[InvocationCommands, ...]
-    omitted_invocations: int | None = Field(strict=True, ge=0)
-
-    @model_validator(mode="after")
-    def _validate_coverage(self) -> ExecutionCommands:
-        if self.omitted_invocations is None and self.invocations:
-            msg = "Absent diagnostics cannot contain invocation observations"
-            raise ValueError(msg)
-        ids = [item.invocation_id for item in self.invocations]
-        if len(ids) != len(set(ids)):
-            msg = "Command observations repeat an invocation identity"
-            raise ValueError(msg)
-        if self.status != _command_coverage(self.invocations, self.omitted_invocations):
-            msg = "Command coverage differs from its available observations"
-            raise ValueError(msg)
-        return self
-
-
-def _command_coverage(
-    invocations: tuple[InvocationCommands, ...],
-    omitted: int | None,
-) -> Literal["complete", "partial", "unavailable"]:
-    if omitted is None:
-        return "unavailable"
-    statuses = [item.recording.status for item in invocations]
-    if omitted == 0 and all(status == "complete" for status in statuses):
-        return "complete"
-    return (
-        "partial"
-        if any(status != "unavailable" for status in statuses)
-        else "unavailable"
-    )
 
 
 class DiagnosisHeader(Response):

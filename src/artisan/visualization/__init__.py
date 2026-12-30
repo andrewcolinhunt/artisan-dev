@@ -40,10 +40,13 @@ from artisan.visualization.inspect import (
     inspect_commands,
     inspect_csv,
     inspect_delivery_diagnostics,
+    inspect_executions,
     inspect_failures,
+    inspect_membership,
     inspect_metrics,
     inspect_pipeline,
     inspect_step,
+    inspect_step_logs,
     inspect_worker_log,
 )
 from artisan.visualization.outcomes import (
@@ -67,6 +70,7 @@ from artisan.visualization.outcomes import (
     read_metric_observations,
     read_metric_schema,
 )
+from artisan.visualization.reuse import ReuseExplanation, explain_reuse
 from artisan.visualization.timing import PipelineTimings
 
 __all__ = [
@@ -102,6 +106,7 @@ __all__ = [
     "OutcomeSelection",
     "PipelineTimings",
     "ResolvedOutcomeSelection",
+    "ReuseExplanation",
     "RunComparison",
     "SelectedMetadata",
     "assess_outcomes",
@@ -109,15 +114,19 @@ __all__ = [
     "build_micro_graph",
     "compare_runs",
     "display_provenance_stepper",
+    "explain_reuse",
     "get_max_step_number",
     "inspect_arrays",
     "inspect_commands",
     "inspect_csv",
     "inspect_delivery_diagnostics",
+    "inspect_executions",
     "inspect_failures",
+    "inspect_membership",
     "inspect_metrics",
     "inspect_pipeline",
     "inspect_step",
+    "inspect_step_logs",
     "inspect_worker_log",
     "project_lineage",
     "read_history",

@@ -778,19 +778,119 @@ def test_inspect_arrays_names_artifacts_of_an_unregistered_type(
     assert inspect_arrays(root, step_number=1).is_empty()
 
 
-def test_inspect_metrics_round_digits_none_preserves_unrounded_floats(
+def test_inspect_metrics_defaults_to_unrounded_exact_values_and_identity_columns(
     root: Path,
 ) -> None:
     precise = 0.123456789012345
+    metric = _metric({"score": precise}, step=0, name="item_metrics.json")
     commit_inspection_attempt(
         root,
         number=0,
-        outputs={"metrics": [_metric({"score": precise}, name="item_metrics.json")]},
+        name="score",
+        outputs={"metrics": [metric]},
     )
-    rounded = inspect_metrics(root, pipeline_run_id="source-run")
-    assert rounded["score"].to_list() == [0.123]
-    assert rounded.columns == ["name", "step", "score"]
 
-    unrounded = inspect_metrics(root, pipeline_run_id="source-run", round_digits=None)
-    assert unrounded.columns == ["name", "step", "score"]
-    assert abs(unrounded["score"][0] - precise) < 1e-15
+    unrounded = inspect_metrics(root, pipeline_run_id="source-run")
+    assert unrounded.columns == [
+        "name",
+        "step",
+        "role",
+        "artifact_id",
+        "origin_step_number",
+        "score",
+    ]
+    assert unrounded.schema["name"] == pl.String
+    assert unrounded.schema["step"] == pl.Int32
+    assert unrounded.schema["role"] == pl.String
+    assert unrounded.schema["artifact_id"] == pl.String
+    assert unrounded.schema["origin_step_number"] == pl.Int32
+    row = unrounded.row(0, named=True)
+    assert row["name"] == "item"
+    assert row["step"] == 0
+    assert row["role"] == "metrics"
+    assert row["artifact_id"] == metric.artifact_id
+    assert row["origin_step_number"] == 0
+    assert abs(row["score"] - precise) < 1e-15
+
+    rounded = inspect_metrics(root, pipeline_run_id="source-run", round_digits=3)
+    assert rounded["score"].to_list() == [0.123]
+    assert rounded.columns == unrounded.columns
+
+
+def test_inspect_metrics_empty_schema_and_unscoped_vs_run_scoped(
+    root: Path, empty_root: Path
+) -> None:
+    empty = inspect_metrics(empty_root)
+    assert empty.is_empty()
+    assert dict(empty.schema) == {
+        "name": pl.String,
+        "step": pl.Int32,
+        "role": pl.String,
+        "artifact_id": pl.String,
+        "origin_step_number": pl.Int32,
+    }
+
+    m1 = _metric({"score": 0.9}, step=0, name="b_metrics.json")
+    m2 = _metric({"score": 0.4}, step=0, name="a_metrics.json")
+    attempt_id, _ = commit_inspection_attempt(
+        root,
+        run_id="run-1",
+        number=0,
+        name="eval_step",
+        outputs={"primary": [m1], "aux": [m2, m1]},
+    )
+
+    # Unscoped scan preserves origin step and null String role
+    unscoped = inspect_metrics(root)
+    assert unscoped.schema["role"] == pl.String
+    assert unscoped.schema["step"] == pl.Int32
+    assert unscoped.schema["origin_step_number"] == pl.Int32
+    assert unscoped["role"].to_list() == [None, None]
+    assert unscoped["name"].to_list() == ["a", "b"]
+    assert unscoped["artifact_id"].to_list() == [m2.artifact_id, m1.artifact_id]
+
+    # step_name / role require pipeline_run_id or step_run_id
+    with pytest.raises(ValueError, match="pipeline_run_id or step_run_id"):
+        inspect_metrics(root, step_name="eval_step")
+    with pytest.raises(ValueError, match="pipeline_run_id or step_run_id"):
+        inspect_metrics(root, role="primary")
+
+    # Run-scoped preserves distinct roles and sorts by (step, name, role, artifact_id)
+    scoped = inspect_metrics(root, pipeline_run_id="run-1")
+    assert scoped.select("step", "name", "role", "artifact_id").rows() == [
+        (0, "a", "aux", m2.artifact_id),
+        (0, "b", "aux", m1.artifact_id),
+        (0, "b", "primary", m1.artifact_id),
+    ]
+    assert inspect_metrics(root, pipeline_run_id="run-1", role="primary")[
+        "artifact_id"
+    ].to_list() == [m1.artifact_id]
+    assert (
+        inspect_metrics(
+            root, pipeline_run_id="run-1", step_name="eval_step", role="aux"
+        ).height
+        == 2
+    )
+    assert inspect_metrics(root, step_run_id=attempt_id, role="primary")[
+        "role"
+    ].to_list() == ["primary"]
+    with pytest.raises(ValueError, match="step name"):
+        inspect_metrics(root, step_run_id=attempt_id, step_name="wrong")
+
+
+@pytest.mark.parametrize(
+    "reserved_key",
+    ["name", "step", "role", "artifact_id", "origin_step_number"],
+)
+def test_inspect_metrics_rejects_reserved_column_collision(
+    root: Path, reserved_key: str
+) -> None:
+    commit_inspection_attempt(
+        root,
+        number=0,
+        outputs={"metrics": [_metric({reserved_key: 42, "ok": 1.0})]},
+    )
+    with pytest.raises(
+        ValueError, match=r"read_metric_observations\(\.\.\., layout='tidy'\)"
+    ):
+        inspect_metrics(root, pipeline_run_id="source-run")

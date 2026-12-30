@@ -16,16 +16,24 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
+from contextlib import nullcontext
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
 from fsspec import AbstractFileSystem
+from fsspec.implementations.local import LocalFileSystem
 from pydantic import BaseModel
 
+from artisan.errors import OutcomeSelectionError, StoreIntegrityError
 from artisan.schemas.artifact.array import ArrayArtifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.artifact.types import ArtifactTypes
+from artisan.schemas.enums import TablePath
+from artisan.schemas.orchestration.step_lifecycle import StepStatus
+from artisan.storage.core.accepted_membership import ACCEPTED_MEMBERSHIP_SCHEMA
 from artisan.utils.dicts import flatten_dict
 from artisan.utils.log_paths import worker_log_path
 
@@ -34,10 +42,19 @@ if TYPE_CHECKING:
 
     from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
     from artisan.schemas.execution.storage_config import StorageConfig
+    from artisan.storage._retained_publication import PublicationExport
+    from artisan.storage.core.artifact_store import ArtifactStore
     from artisan.storage.core.fixed_store_view import FixedStoreView
     from artisan.storage.io.retained_commit import RetainedCommitter
+    from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.storage.io.retained_store import open_configured_store
-from artisan.visualization._read import artifact_membership, read_view, registered_rows
+from artisan.visualization._read import (
+    artifact_membership,
+    read_view,
+    registered_rows,
+    select_attempts,
+    select_step_attempt,
+)
 
 
 def inspect_worker_log(
@@ -138,6 +155,359 @@ def inspect_delivery_diagnostics(
             delta_root, files_root=files_root, fs=fs, storage_options=storage_options
         ),
         execution_run_id,
+    )
+
+
+def inspect_membership(
+    store_or_root: ArtifactStore | PublicationExport | str | os.PathLike[str],
+    *,
+    pipeline_run_id: str | None = None,
+    step_name: str | None = None,
+    step_number: int | None = None,
+    step_run_id: str | None = None,
+    role: str | None = None,
+    artifact_type: str | None = None,
+    include_metadata: bool = False,
+    files_root: str | None = None,
+    storage: StorageConfig | None = None,
+) -> pl.DataFrame:
+    """Return run-scoped accepted step exports with optional artifact metadata.
+
+    Works transparently across an open ``ArtifactStore``, a ``PublicationExport``,
+    a path to a publication export directory, or a live store root. When both
+    ``pipeline_run_id`` and ``step_run_id`` are None, defaults to the latest
+    run (matching ``ArtifactStore.provenance.load_accepted_membership_df``).
+
+    Args:
+        store_or_root: Open ``ArtifactStore``, ``PublicationExport``, or store
+            root path.
+        pipeline_run_id: Exact pipeline run to query. Latest run when omitted
+            and ``step_run_id`` is None.
+        step_name: Optional step name filter.
+        step_number: Optional logical step number filter.
+        step_run_id: Optional exact step attempt ID (resolves historical
+            attempts on live stores and current attempts on publication
+            exports).
+        role: Optional output role filter.
+        artifact_type: Optional artifact type filter.
+        include_metadata: When True, left-join raw JSON ``metadata`` (``pl.String``)
+            from ``artifact_index``.
+        files_root: Managed carrier root when opening a live store path.
+        storage: Storage configuration when opening a live store path.
+
+    Returns:
+        DataFrame with columns ``[pipeline_run_id, step_number, step_name,
+        step_run_id, role, artifact_type, artifact_id, origin_step_number]``
+        (plus ``metadata`` when ``include_metadata=True``), sorted by
+        ``(step_number, role, artifact_id)``.
+
+    Raises:
+        OutcomeSelectionError: If an explicit ``step_run_id`` is unknown,
+            mismatched, or unavailable in a ``PublicationExport``.
+        ValueError: If ``files_root`` or ``storage`` is supplied with an
+            already-open ``ArtifactStore``, or if a remote store root is passed.
+    """
+    store = _open_membership_store(
+        store_or_root, files_root=files_root, storage=storage
+    )
+    if step_run_id is not None:
+        return _membership_for_step_run(
+            store,
+            pipeline_run_id=pipeline_run_id,
+            step_name=step_name,
+            step_number=step_number,
+            step_run_id=step_run_id,
+            role=role,
+            artifact_type=artifact_type,
+            include_metadata=include_metadata,
+        )
+    scope_ctx = (
+        store._read_scope.activate() if store._read_scope is not None else nullcontext()
+    )
+    with scope_ctx:
+        df = store.provenance.load_accepted_membership_df(
+            pipeline_run_id=pipeline_run_id,
+            step_numbers=[step_number] if step_number is not None else None,
+            step_names=[step_name] if step_name is not None else None,
+            artifact_type=artifact_type,
+            role=role,
+        )
+        if include_metadata:
+            df = _attach_artifact_metadata(store, df)
+    return df
+
+
+def _open_membership_store(
+    store_or_root: ArtifactStore | PublicationExport | str | os.PathLike[str],
+    *,
+    files_root: str | None,
+    storage: StorageConfig | None,
+) -> ArtifactStore:
+    from artisan.storage._retained_publication import PublicationExport
+    from artisan.storage.core.artifact_store import ArtifactStore
+    from artisan.storage.io.retained_store import require_local_storage
+    from artisan.storage.publication import is_publication_export
+
+    if isinstance(store_or_root, ArtifactStore):
+        if files_root is not None or storage is not None:
+            msg = "files_root and storage cannot be combined with an open ArtifactStore"
+            raise ValueError(msg)
+        return store_or_root
+    if isinstance(store_or_root, PublicationExport):
+        return store_or_root.open_store()
+    root = os.fspath(store_or_root)
+    require_local_storage(
+        storage,
+        roots=(root,) if files_root is None else (root, str(files_root)),
+    )
+    if is_publication_export(root):
+        local_path = Path(LocalFileSystem._strip_protocol(root))
+        return PublicationExport(local_path).open_store()
+    return ArtifactStore(
+        root,
+        fs=storage.filesystem() if storage is not None else None,
+        storage_options=storage.delta_storage_options()
+        if storage is not None
+        else None,
+        files_root=files_root,
+    )
+
+
+def _attach_artifact_metadata(store: ArtifactStore, df: pl.DataFrame) -> pl.DataFrame:
+    if df.is_empty():
+        return df.with_columns(pl.lit(None, dtype=pl.String).alias("metadata"))
+    ids = df["artifact_id"].unique().to_list()
+    meta_df = (
+        store._scan(TablePath.ARTIFACT_INDEX)
+        .filter(pl.col("artifact_id").is_in(ids))
+        .select("artifact_id", "metadata")
+        .collect()
+    )
+    return df.join(meta_df, on="artifact_id", how="left")
+
+
+def _membership_for_step_run(
+    store: ArtifactStore,
+    *,
+    pipeline_run_id: str | None,
+    step_name: str | None,
+    step_number: int | None,
+    step_run_id: str,
+    role: str | None,
+    artifact_type: str | None,
+    include_metadata: bool,
+) -> pl.DataFrame:
+    from artisan.orchestration.engine.publication_runs import _validate_run_rows
+    from artisan.orchestration.engine.retained_artifact_query import (
+        query_step_artifacts,
+    )
+    from artisan.storage.core.publication_view import PublicationReadScope
+    from artisan.storage.core.step_history import (
+        read_step_history,
+        select_current_steps,
+    )
+    from artisan.storage.core.store_read_scope import RetainedStoreReadScope
+
+    scope = store._read_scope
+    if isinstance(scope, RetainedStoreReadScope):
+        committer = scope.committer
+        resolved_run_id = pipeline_run_id
+        if resolved_run_id is None:
+            with committer._read_snapshot() as snapshot:
+                _, attempts = read_step_history(snapshot)
+            matched = next(
+                (item for item in attempts if item.step_run_id == step_run_id), None
+            )
+            if matched is None:
+                msg = "No attempt matches the supplied step_run_id"
+                raise OutcomeSelectionError(msg, field="step_run_id")
+            resolved_run_id = matched.pipeline_run_id
+        result = query_step_artifacts(
+            committer,
+            pipeline_run_id=resolved_run_id,
+            step_name=step_name,
+            step_number=step_number,
+            step_run_id=step_run_id,
+            role=role,
+            artifact_type=artifact_type,
+        )
+        if not result.items or result.state is None:
+            df = pl.DataFrame(schema=ACCEPTED_MEMBERSHIP_SCHEMA)
+        else:
+            rows = [
+                (
+                    result.state.pipeline_run_id,
+                    result.state.step_number,
+                    result.state.step_name,
+                    result.state.step_run_id,
+                    export_role,
+                    ref.artifact_type,
+                    ref.artifact_id,
+                    ref.origin_step_number,
+                )
+                for export_role, ref in result.items
+            ]
+            df = pl.DataFrame(rows, schema=ACCEPTED_MEMBERSHIP_SCHEMA, orient="row")
+        if include_metadata:
+            with scope.activate():
+                df = _attach_artifact_metadata(store, df)
+        return df
+
+    if isinstance(scope, PublicationReadScope):
+        with scope.activate():
+            view = scope.view
+            assert view is not None
+            attempts = _validate_run_rows(view.manifest, view._lifecycle().collect())
+            matched = next(
+                (item for item in attempts if item.step_run_id == step_run_id), None
+            )
+            if matched is None:
+                msg = "No attempt matches the supplied step_run_id"
+                raise OutcomeSelectionError(msg, field="step_run_id")
+            state = select_step_attempt(
+                attempts,
+                pipeline_run_id=pipeline_run_id or matched.pipeline_run_id,
+                step_name=step_name,
+                step_number=step_number,
+                step_run_id=step_run_id,
+            )
+            assert state is not None
+            current_ids = {
+                item.step_run_id
+                for item in select_current_steps(attempts, state.pipeline_run_id)
+            }
+            if state.step_run_id not in current_ids:
+                msg = (
+                    f"Historical step attempt {step_run_id!r} is not available in "
+                    "a PublicationExport; inspect the live store instead"
+                )
+                raise OutcomeSelectionError(msg, field="step_run_id")
+            df = store.provenance.load_accepted_membership_df(
+                pipeline_run_id=state.pipeline_run_id,
+                step_numbers=[state.step_number],
+                artifact_type=artifact_type,
+                role=role,
+            ).filter(pl.col("step_run_id") == step_run_id)
+            if include_metadata:
+                df = _attach_artifact_metadata(store, df)
+            return df
+
+    df = store.provenance.load_accepted_membership_df(
+        pipeline_run_id=pipeline_run_id,
+        step_numbers=[step_number] if step_number is not None else None,
+        step_names=[step_name] if step_name is not None else None,
+        artifact_type=artifact_type,
+        role=role,
+    ).filter(pl.col("step_run_id") == step_run_id)
+    if include_metadata:
+        df = _attach_artifact_metadata(store, df)
+    return df
+
+
+def inspect_executions(
+    delta_root: str | os.PathLike[str],
+    *,
+    pipeline_run_id: str | None = None,
+    step_name: str | None = None,
+    step_number: int | None = None,
+    step_run_id: str | None = None,
+    files_root: str | None = None,
+    storage: StorageConfig | None = None,
+) -> pl.DataFrame:
+    """List outer executions for a run or step, including succeeded, failed, and cached units.
+
+    Args:
+        delta_root: Root path for Delta Lake tables.
+        pipeline_run_id: Exact pipeline run to inspect. Defaults to the latest
+            run when omitted and ``step_run_id`` is None.
+        step_name: Optional step name selector.
+        step_number: Optional step number selector.
+        step_run_id: Optional exact step attempt ID (including historical
+            attempts).
+        files_root: Managed carrier root; required for nonlocal/custom storage.
+        storage: Storage configuration for the store.
+
+    Returns:
+        DataFrame with columns ``pipeline_run_id``, ``step_number``,
+        ``step_name``, ``step_run_id``, ``execution_run_id``,
+        ``operation_name``, ``unit_index``, ``status`` (``"succeeded"`` or
+        ``"failed"``), ``cache_hit``, ``outcome``, ``duration_seconds``,
+        ``diagnostics_status``, ``gpu_host``, and ``execution_resources``.
+
+    Raises:
+        OutcomeSelectionError: If an explicit ``step_run_id`` is unknown,
+            mismatched, or selects a diagnostic replay.
+        ValueError: If ``pipeline_run_id`` is empty.
+    """
+    from artisan.visualization.retained_inspect import retained_executions
+
+    return retained_executions(
+        open_configured_store(
+            os.fspath(delta_root), files_root=files_root, storage=storage
+        ),
+        pipeline_run_id=pipeline_run_id,
+        step_name=step_name,
+        step_number=step_number,
+        step_run_id=step_run_id,
+    )
+
+
+def inspect_step_logs(
+    delta_root: str | os.PathLike[str],
+    pipeline_run_id: str,
+    *,
+    step_name: str | None = None,
+    step_number: int | None = None,
+    step_run_id: str | None = None,
+    tail_lines: int | None = None,
+    files_root: str | None = None,
+    storage: StorageConfig | None = None,
+) -> dict[str, str]:
+    """Read failure logs for one selected step attempt in oldest-first execution order.
+
+    Args:
+        delta_root: Root path for Delta Lake tables.
+        pipeline_run_id: Pipeline run containing the step to inspect.
+        step_name: Optional step name selector.
+        step_number: Optional step number selector.
+        step_run_id: Optional exact step attempt ID.
+        tail_lines: Optional positive line limit keeping the last ``tail_lines``
+            lines of each failure log. None returns full untruncated text.
+        files_root: Managed carrier root; required for nonlocal/custom storage.
+        storage: Storage configuration for the store.
+
+    Returns:
+        Dict mapping relative failure-log path (``row["log"]``) to log text in
+        oldest-first execution order. Empty dict when no failure logs exist.
+
+    Raises:
+        OutcomeSelectionError: If ``pipeline_run_id`` is empty, none of
+            ``step_name``/``step_number``/``step_run_id`` is supplied, or an
+            explicit ``step_run_id`` is invalid or mismatched.
+        ValueError: If ``tail_lines`` is not an integer >= 1.
+    """
+    from artisan.visualization.retained_inspect import retained_step_logs
+
+    if tail_lines is not None and (type(tail_lines) is not int or tail_lines < 1):
+        msg = "tail_lines must be an integer >= 1"
+        raise ValueError(msg)
+    if not pipeline_run_id or not pipeline_run_id.strip():
+        msg = "Provide a nonempty pipeline_run_id"
+        raise OutcomeSelectionError(msg, field="pipeline_run_id")
+    if step_name is None and step_number is None and step_run_id is None:
+        msg = "Provide at least one of step_name, step_number, or step_run_id"
+        raise OutcomeSelectionError(msg)
+
+    committer = open_configured_store(
+        os.fspath(delta_root), files_root=files_root, storage=storage
+    )
+    return retained_step_logs(
+        committer,
+        pipeline_run_id=pipeline_run_id,
+        step_name=step_name,
+        step_number=step_number,
+        step_run_id=step_run_id,
+        tail_lines=tail_lines,
     )
 
 
@@ -644,24 +1014,37 @@ def inspect_step(
     return pl.DataFrame(all_rows).sort("name")
 
 
+_METRICS_IDENTITY_SCHEMA: dict[str, DataType | DataTypeClass] = {
+    "name": pl.String,
+    "step": pl.Int32,
+    "role": pl.String,
+    "artifact_id": pl.String,
+    "origin_step_number": pl.Int32,
+}
+_METRICS_RESERVED_COLUMNS = frozenset(_METRICS_IDENTITY_SCHEMA)
+
+
 def inspect_metrics(
-    delta_root: str,
+    delta_root: str | os.PathLike[str],
     step_number: int | None = None,
     *,
     pipeline_run_id: str | None = None,
+    step_name: str | None = None,
     step_run_id: str | None = None,
-    round_digits: int | None = 3,
+    role: str | None = None,
+    round_digits: int | None = None,
     storage_options: dict[str, str] | None = None,
     fs: AbstractFileSystem | None = None,
     files_root: str | None = None,
 ) -> pl.DataFrame:
-    """Parse metric artifacts into a human-readable display table.
+    """Parse metric artifacts into a Polars DataFrame with identity and values.
 
-    This display helper omits ``artifact_id``, ``role``,
-    ``origin_step_number``, and artifact metadata, trims trailing
-    ``_metrics`` from names, and rounds floats by default. For exact
-    unrounded analysis tables with full identity and lineage, use
-    ``read_metric_observations(...).to_dataframe()`` or ``project_lineage``.
+    Returns exact unrounded metric values by default alongside leading identity
+    columns ``name``, ``step``, ``role``, ``artifact_id``, and
+    ``origin_step_number``, trimming trailing ``_metrics`` from ``name``. When
+    run-scoped (``pipeline_run_id`` or ``step_run_id`` provided), populates
+    exact output ``role`` and logical ``step``. When unscoped, scans all metric
+    artifacts at their origin steps with ``role=None``.
 
     Args:
         delta_root: Path to Delta Lake root.
@@ -669,75 +1052,74 @@ def inspect_metrics(
             run is selected. None includes all steps in the selected scope.
         pipeline_run_id: Exact run whose accepted metric outputs to inspect.
             None includes metrics across all runs at their origin steps.
+        step_name: Optional step name filter (requires ``pipeline_run_id`` or
+            ``step_run_id``).
         step_run_id: Exact attempt, including history. Must match any supplied
-            run or step; omitted positions are inferred from this attempt.
-        round_digits: Decimal places for float rounding, or None to disable
-            rounding while keeping the display schema.
+            run, step name, or step number.
+        role: Optional output role filter (requires ``pipeline_run_id`` or
+            ``step_run_id``).
+        round_digits: Decimal places for float rounding, or None (default) to
+            preserve exact unrounded values.
         storage_options: Delta-rs storage options for cloud backends.
         fs: Filesystem for existence checks. Local if None.
         files_root: Managed carrier root; required for nonlocal/custom storage.
 
     Returns:
-        DataFrame with columns: name, step, {metric_key_1}, {metric_key_2}, ...
+        DataFrame with leading columns ``name``, ``step``, ``role``,
+        ``artifact_id``, ``origin_step_number``, followed by flattened metric
+        keys, sorted by ``("step", "name", "role", "artifact_id")``.
 
     Raises:
         FileNotFoundError: If metrics table doesn't exist.
-        ValueError: An explicit attempt is unknown or conflicts with run/step.
+        ValueError: If ``step_name`` or ``role`` is passed without
+            ``pipeline_run_id`` or ``step_run_id``, if an explicit attempt is
+            unknown or conflicts with run/step/name, or if a flattened metric
+            key collides with a reserved identity column.
     """
+    if (step_name is not None or role is not None) and (
+        pipeline_run_id is None and step_run_id is None
+    ):
+        msg = (
+            "Filtering inspect_metrics by step_name or role requires "
+            "pipeline_run_id or step_run_id"
+        )
+        raise ValueError(msg)
+
     committer = open_configured_store(
-        delta_root, files_root=files_root, fs=fs, storage_options=storage_options
+        os.fspath(delta_root),
+        files_root=files_root,
+        fs=fs,
+        storage_options=storage_options,
     )
     with read_view(committer) as (snapshot, view):
-        membership = artifact_membership(
+        membership = _metric_membership(
             snapshot,
             view,
             pipeline_run_id=pipeline_run_id,
-            step_run_id=step_run_id,
+            step_name=step_name,
             step_number=step_number,
-            artifact_type="metric",
+            step_run_id=step_run_id,
+            role=role,
         )
         rows = registered_rows(
             snapshot,
             ArtifactTypeDef.get_table_path("metric"),
             set(membership["artifact_id"]),
         )
-        df = membership.select("artifact_id", "current_step_number").join(
-            rows, on="artifact_id"
-        )
+        df = membership.join(rows, on="artifact_id")
 
     if df.is_empty():
-        return pl.DataFrame(schema={"name": pl.String, "step": pl.Int32})
+        return pl.DataFrame(schema=_METRICS_IDENTITY_SCHEMA)
 
-    parsed_rows: list[dict[str, Any]] = []
-
-    for row in df.iter_rows(named=True):
-        name = row.get("original_name") or row["artifact_id"][:16]
-        current_step = row.get("current_step_number")
-        display_step = (
-            current_step if current_step is not None else row["origin_step_number"]
-        )
-        if name.endswith("_metrics"):
-            name = name[: -len("_metrics")]
-
-        content = row.get("content")
-        if content is None:
-            parsed_rows.append({"name": name, "step": display_step})
-            continue
-
-        values = json.loads(
-            content.decode("utf-8") if isinstance(content, bytes) else content
-        )
-        flat = flatten_dict(values)
-
-        entry: dict[str, Any] = {"name": name, "step": display_step}
-        for k, v in flat.items():
-            if round_digits is not None and isinstance(v, float):
-                entry[k] = round(v, round_digits)
-            else:
-                entry[k] = v
-        parsed_rows.append(entry)
-
-    result = pl.DataFrame(parsed_rows)
+    parsed_rows = [
+        _parse_metric_row(row, round_digits=round_digits)
+        for row in df.iter_rows(named=True)
+    ]
+    result = pl.DataFrame(
+        parsed_rows,
+        infer_schema_length=None,
+        schema_overrides=_METRICS_IDENTITY_SCHEMA,
+    )
 
     if round_digits is not None:
         float_cols = [
@@ -748,7 +1130,125 @@ def inspect_metrics(
                 [pl.col(c).round(round_digits) for c in float_cols]
             )
 
-    return result.sort("step", "name")
+    return result.sort("step", "name", "role", "artifact_id")
+
+
+def _metric_membership(
+    snapshot: RetainedReadSnapshot,
+    view: FixedStoreView,
+    *,
+    pipeline_run_id: str | None,
+    step_name: str | None,
+    step_number: int | None,
+    step_run_id: str | None,
+    role: str | None,
+) -> pl.DataFrame:
+    membership_schema: dict[str, DataType | DataTypeClass] = {
+        "artifact_id": pl.String,
+        "current_step_number": pl.Int32,
+        "role": pl.String,
+    }
+    if pipeline_run_id is None and step_run_id is None:
+        base = artifact_membership(
+            snapshot,
+            view,
+            pipeline_run_id=None,
+            step_run_id=None,
+            step_number=step_number,
+            artifact_type="metric",
+        )
+        return base.select(
+            "artifact_id",
+            pl.col("current_step_number").cast(pl.Int32),
+            pl.lit(None, dtype=pl.String).alias("role"),
+        )
+
+    from artisan.orchestration.engine.retained_artifact_query import _step_role_exports
+    from artisan.storage.core.step_history import read_step_history
+
+    _, attempts = read_step_history(snapshot)
+    states = select_attempts(
+        attempts,
+        pipeline_run_id=pipeline_run_id,
+        step_run_id=step_run_id,
+        step_number=step_number,
+    )
+    if step_name is not None:
+        if step_run_id is not None and states and states[0].step_name != step_name:
+            msg = "Step attempt does not match the selected step name"
+            raise ValueError(msg)
+        states = [state for state in states if state.step_name == step_name]
+
+    selected: dict[tuple[int, str, str], str] = {}
+    for state in states:
+        if state.status not in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:
+            continue
+        for export_role, item in _step_role_exports(snapshot, state, role=role):
+            if item.artifact_type != "metric":
+                continue
+            key = (state.step_number, export_role, item.artifact_id)
+            if key in selected and selected[key] != item.artifact_type:
+                msg = "Exported content has conflicting artifact types"
+                raise StoreIntegrityError(msg)
+            selected[key] = item.artifact_type
+
+    if not selected:
+        return pl.DataFrame(schema=membership_schema)
+    return pl.DataFrame(
+        [
+            {
+                "artifact_id": artifact_id,
+                "current_step_number": current_step,
+                "role": export_role,
+            }
+            for current_step, export_role, artifact_id in sorted(selected)
+        ],
+        schema=membership_schema,
+    )
+
+
+def _parse_metric_row(
+    row: dict[str, Any], *, round_digits: int | None
+) -> dict[str, Any]:
+    name = row.get("original_name") or row["artifact_id"][:16]
+    current_step = row.get("current_step_number")
+    display_step = (
+        current_step if current_step is not None else row["origin_step_number"]
+    )
+    if name.endswith("_metrics"):
+        name = name[: -len("_metrics")]
+
+    entry: dict[str, Any] = {
+        "name": name,
+        "step": display_step,
+        "role": row.get("role"),
+        "artifact_id": row["artifact_id"],
+        "origin_step_number": row["origin_step_number"],
+    }
+    content = row.get("content")
+    if content is None:
+        return entry
+
+    values = json.loads(
+        content.decode("utf-8") if isinstance(content, bytes) else content
+    )
+    flat = flatten_dict(values)
+    collisions = sorted(_METRICS_RESERVED_COLUMNS.intersection(flat))
+    if collisions:
+        cols = ", ".join(repr(col) for col in collisions)
+        msg = (
+            f"Metric key(s) {cols} collide with reserved columns "
+            f"{sorted(_METRICS_RESERVED_COLUMNS)!r}; "
+            "use read_metric_observations(..., layout='tidy')"
+        )
+        raise ValueError(msg)
+
+    for key, value in flat.items():
+        if round_digits is not None and isinstance(value, float):
+            entry[key] = round(value, round_digits)
+        else:
+            entry[key] = value
+    return entry
 
 
 def inspect_csv(

@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
+import logging
+import os
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Literal
 
 import polars as pl
+from fsspec.implementations.local import LocalFileSystem
+from polars.datatypes import DataType, DataTypeClass
 
-from artisan.errors import ArtisanErrorEnvelope, StoreIntegrityError
-from artisan.execution.recording.delivery_diagnostics import read_delivery_diagnostics
-from artisan.inspection.models import (
-    ExecutionCommands,
-    FailureRow,
-    InvocationCommands,
-    _command_coverage,
+from artisan.errors import (
+    ArtisanErrorEnvelope,
+    OutcomeSelectionError,
+    StoreIntegrityError,
 )
+from artisan.execution.recording.delivery_diagnostics import read_delivery_diagnostics
 from artisan.orchestration.engine.retained_execution_query import (
     ExecutionMembership,
     _execution_membership,
@@ -43,10 +45,59 @@ from artisan.storage.io.step_result_plan import (
 )
 from artisan.utils.log_paths import failure_log_relative_path
 from artisan.utils.path import uri_join, uri_parent
+from artisan.visualization._models import (
+    ExecutionCommands,
+    FailureRow,
+    InvocationCommands,
+    _command_coverage,
+)
 from artisan.visualization._read import select_step_attempt
 from artisan.visualization.inspect import _FAILURES_SCHEMA
 
+logger = logging.getLogger(__name__)
+
 MAX_UNIT_RANGES = 20
+
+_GPU_HOST_STRUCT = pl.Struct(
+    {
+        "device_count": pl.Int64,
+        "driver_version": pl.String,
+        "device_models": pl.List(pl.String),
+        "libcuda_sha256": pl.String,
+        "nvidia_smi_sha256": pl.String,
+        "ptxjit_sha256": pl.String,
+        "shell_sha256": pl.String,
+    }
+)
+
+_EXECUTION_RESOURCES_STRUCT = pl.Struct(
+    {
+        "provider": pl.String,
+        "milli_cpu": pl.Int64,
+        "memory_mb": pl.Int64,
+        "gpu_count": pl.Int64,
+        "gpu_type": pl.String,
+        "timeout_seconds": pl.Int64,
+        "image_id": pl.String,
+    }
+)
+
+_EXECUTIONS_SCHEMA: dict[str, DataType | DataTypeClass] = {
+    "pipeline_run_id": pl.String,
+    "step_number": pl.Int32,
+    "step_name": pl.String,
+    "step_run_id": pl.String,
+    "execution_run_id": pl.String,
+    "operation_name": pl.String,
+    "unit_index": pl.Int32,
+    "status": pl.String,
+    "cache_hit": pl.Boolean,
+    "outcome": pl.String,
+    "duration_seconds": pl.Float64,
+    "diagnostics_status": pl.String,
+    "gpu_host": _GPU_HOST_STRUCT,
+    "execution_resources": _EXECUTION_RESOURCES_STRUCT,
+}
 
 
 def retained_failures(
@@ -100,6 +151,173 @@ def retained_step_failures(
             out_attempt["step_number"] = state.step_number
             out_attempt["step_run_id"] = state.step_run_id
         return _failure_rows(snapshot, lifecycle, [state] if state is not None else [])
+
+
+def retained_executions(
+    committer: RetainedCommitter,
+    *,
+    pipeline_run_id: str | None = None,
+    step_name: str | None = None,
+    step_number: int | None = None,
+    step_run_id: str | None = None,
+) -> pl.DataFrame:
+    """List outer executions for a selected run or step, including failed and cached units."""
+    if pipeline_run_id is not None and not pipeline_run_id.strip():
+        msg = "Execution inspection requires an explicit nonempty run identity or None"
+        raise ValueError(msg)
+    with committer._read_snapshot() as snapshot:
+        _, attempts = read_step_history(snapshot)
+        states = _select_execution_states(
+            attempts,
+            pipeline_run_id=pipeline_run_id,
+            step_name=step_name,
+            step_number=step_number,
+            step_run_id=step_run_id,
+        )
+        rows = [
+            _execution_row(committer, member)
+            for member in _execution_membership(snapshot, states)
+        ]
+    return pl.DataFrame(rows, schema=_EXECUTIONS_SCHEMA)
+
+
+def _select_execution_states(
+    attempts: list[StepState],
+    *,
+    pipeline_run_id: str | None,
+    step_name: str | None,
+    step_number: int | None,
+    step_run_id: str | None,
+) -> list[StepState]:
+    if step_run_id is not None:
+        resolved_run_id = pipeline_run_id
+        if resolved_run_id is None:
+            matched = next(
+                (item for item in attempts if item.step_run_id == step_run_id), None
+            )
+            if matched is None:
+                msg = "No attempt matches the supplied step_run_id"
+                raise OutcomeSelectionError(msg, field="step_run_id")
+            resolved_run_id = matched.pipeline_run_id
+        state = select_step_attempt(
+            attempts,
+            pipeline_run_id=resolved_run_id,
+            step_name=step_name,
+            step_number=step_number,
+            step_run_id=step_run_id,
+        )
+        return [state] if state is not None else []
+    if step_name is not None or step_number is not None:
+        target_run_id = pipeline_run_id
+        if target_run_id is None:
+            current = select_current_steps(attempts, None)
+            if not current:
+                return []
+            target_run_id = current[0].pipeline_run_id
+        state = select_step_attempt(
+            attempts,
+            pipeline_run_id=target_run_id,
+            step_name=step_name,
+            step_number=step_number,
+            allow_missing=True,
+        )
+        return [state] if state is not None else []
+    return select_current_steps(attempts, pipeline_run_id)
+
+
+def _execution_row(
+    committer: RetainedCommitter, member: ExecutionMembership
+) -> dict[str, Any]:
+    source = member.source
+    diagnostic = _scientific_diagnostics(committer, source)
+    if isinstance(source, ScientificExecutionSource):
+        execution_run_id = source.plan.receipt.delivery.delivery_id
+        status = "succeeded"
+        fallback_outcome = "success"
+    else:
+        assert source.unit.failed_delivery is not None
+        execution_run_id = source.unit.failed_delivery.delivery_id
+        status = "failed"
+        fallback_outcome = "science"
+    diag_status = (
+        "unavailable"
+        if diagnostic is None
+        else "partial"
+        if diagnostic.omitted_invocations
+        else "complete"
+    )
+    return {
+        "pipeline_run_id": member.state.pipeline_run_id,
+        "step_number": member.state.step_number,
+        "step_name": member.state.step_name,
+        "step_run_id": member.state.step_run_id,
+        "execution_run_id": execution_run_id,
+        "operation_name": source.admission.recipe.definition.name,
+        "unit_index": member.unit_index,
+        "status": status,
+        "cache_hit": member.cache_hit,
+        "outcome": diagnostic.outcome if diagnostic is not None else fallback_outcome,
+        "duration_seconds": diagnostic.duration_seconds
+        if diagnostic is not None
+        else None,
+        "diagnostics_status": diag_status,
+        "gpu_host": (
+            diagnostic.gpu_host.model_dump(mode="json")
+            if diagnostic is not None and diagnostic.gpu_host is not None
+            else None
+        ),
+        "execution_resources": (
+            diagnostic.execution_resources.model_dump(mode="json")
+            if diagnostic is not None and diagnostic.execution_resources is not None
+            else None
+        ),
+    }
+
+
+def _contained_log_path(logs_root: str, relative_path: str) -> str:
+    """Resolve a persisted log reference without allowing path traversal."""
+    resolved_root = os.path.realpath(logs_root)
+    resolved_path = os.path.realpath(os.path.join(resolved_root, relative_path))
+    if os.path.commonpath([resolved_root, resolved_path]) != resolved_root:
+        logger.warning("Ignoring failure-log path outside the configured log root")
+        return ""
+    return resolved_path
+
+
+def retained_step_logs(
+    committer: RetainedCommitter,
+    *,
+    pipeline_run_id: str,
+    step_name: str | None = None,
+    step_number: int | None = None,
+    step_run_id: str | None = None,
+    tail_lines: int | None = None,
+) -> dict[str, str]:
+    """Read untruncated or tailed failure logs for one step attempt in execution order."""
+    failures = retained_step_failures(
+        committer,
+        pipeline_run_id=pipeline_run_id,
+        step_name=step_name,
+        step_number=step_number,
+        step_run_id=step_run_id,
+    )
+    logs_root = LocalFileSystem._strip_protocol(
+        uri_join(uri_parent(committer.delta_root.rstrip("/")), "logs", "failures")
+    )
+    result: dict[str, str] = {}
+    for row in failures.iter_rows(named=True):
+        relative = row["log"]
+        if relative is None:
+            continue
+        resolved = _contained_log_path(logs_root, relative)
+        if not resolved or not committer.fs.exists(resolved):
+            continue
+        with committer.fs.open(resolved, "rb") as stream:
+            text = bytes(stream.read()).decode("utf-8", errors="replace")
+        if tail_lines is not None:
+            text = "".join(text.splitlines(keepends=True)[-tail_lines:])
+        result[relative] = text
+    return result
 
 
 def retained_delivery_diagnostics(

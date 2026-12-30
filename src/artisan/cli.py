@@ -143,13 +143,38 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     provenance.set_defaults(func=_provenance)
 
+    reuse = sub.add_parser(
+        "reuse",
+        help="Explain why a step's units ran instead of reusing an earlier attempt",
+    )
+    reuse.add_argument("pipeline_run_id", metavar="RUN_ID", help="Pipeline run id")
+    _add_store_args(reuse)
+    reuse.add_argument(
+        "--step",
+        default=None,
+        help="Step name or step number (defaults to the most recent step in the run)",
+    )
+    reuse.add_argument("--step-name", default=None, help="Filter by exact step name")
+    reuse.add_argument(
+        "--step-number", type=int, default=None, help="Filter by step number"
+    )
+    reuse.add_argument(
+        "--step-run-id", default=None, help="Filter by exact step attempt id"
+    )
+    reuse.set_defaults(func=_reuse)
+
     execution = sub.add_parser("execution", help="Execution diagnostics")
     execution_sub = execution.add_subparsers(dest="execution_command", required=True)
     replay = execution_sub.add_parser(
         "replay", help="Replay one committed execution unit"
     )
     replay.add_argument("execution_run_id")
-    replay.add_argument("--operation", required=True, metavar="MODULE:CLASS")
+    replay.add_argument(
+        "--operation",
+        default=None,
+        metavar="MODULE:CLASS",
+        help="Explicit operation or composite class (defaults to the recorded definition)",
+    )
     replay.add_argument(
         "--definition", action="append", default=[], metavar="MODULE:CLASS"
     )
@@ -748,6 +773,42 @@ def _provenance(args: argparse.Namespace) -> int:
     return _emit(args, payload)
 
 
+def _reuse(args: argparse.Namespace) -> int:
+    """Explain why a step's units did not reuse an earlier attempt."""
+
+    def payload() -> Any:
+        from artisan.errors import ArtisanError, ErrorCode
+        from artisan.visualization.reuse import explain_reuse
+
+        step_name = args.step_name
+        step_number = args.step_number
+        if args.step is not None:
+            if step_name is not None or step_number is not None:
+                raise ArtisanError(
+                    ErrorCode.PARAM_TYPE_MISMATCH,
+                    "Pass either --step or --step-name/--step-number, not both",
+                    error_type="validation",
+                    field="step",
+                    recovery_hint="CHECK_INPUT",
+                )
+            if args.step.isdigit():
+                step_number = int(args.step)
+            else:
+                step_name = args.step
+        storage = _storage_config(args)
+        return explain_reuse(
+            _require_delta_root(args),
+            args.pipeline_run_id,
+            step_name=step_name,
+            step_number=step_number,
+            step_run_id=args.step_run_id,
+            files_root=args.files_root,
+            storage=storage,
+        )
+
+    return _emit(args, payload)
+
+
 def _execution_replay(args: argparse.Namespace) -> int:
     """Emit one diagnostic boundary result using explicit trusted definitions."""
     from artisan.errors import ArtisanError, ErrorCode
@@ -763,7 +824,11 @@ def _execution_replay(args: argparse.Namespace) -> int:
         storage = _storage_config(args)
         runtime = _runtime_replacements(args.runtime)
         try:
-            operation = resolve_definition(args.operation)
+            operation = (
+                resolve_definition(args.operation)
+                if args.operation is not None
+                else None
+            )
             definitions = tuple(resolve_definition(item) for item in args.definition)
         except (ImportError, AttributeError, TypeError, ValueError):
             raise ArtisanError(
