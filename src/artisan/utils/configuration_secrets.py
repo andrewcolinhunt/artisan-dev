@@ -7,35 +7,19 @@ import re
 import unicodedata
 from collections.abc import Mapping, Sequence, Set
 from enum import Enum
-from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, SecretBytes, SecretStr
 
-from artisan.utils._attachment_env import COMMAND_ATTACHMENT_ENV
-
 __all__ = [
-    "COMMAND_ATTACHMENT_ENV",
     "credential_url",
     "guessed_credential",
     "possible_credential",
     "safe_text",
     "safe_uri_display",
     "sensitive_environment",
-    "strip_command_attachment",
     "validate_public_env",
 ]
-
-
-def strip_command_attachment(value: Any) -> Any:
-    """Exclude transient command metadata from an authored environment mapping."""
-    if isinstance(value, Mapping):
-        return {
-            key: item
-            for key, item in value.items()
-            if key not in COMMAND_ATTACHMENT_ENV
-        }
-    return value
 
 
 _CREDENTIAL = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_KEY", re.I)

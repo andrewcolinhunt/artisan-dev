@@ -79,15 +79,13 @@ from artisan.schemas.execution.command_witness import PreparedCommandWitness
 from artisan.schemas.execution.gpu import NativeGPUAllocation
 from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
 from artisan.schemas.specs.input_models import FrozenInputContext
-from artisan.utils._command_supervisor import CLEANUP_SECONDS
 from artisan.utils.command_supervisor import (
+    CLEANUP_SECONDS,
     CommandOwnershipError,
-    ManagedCommand,
-    _Connection,
-    _Invocation,
-    attachment_sensitive_values,
+    CommandScope,
+    ManagedProcess,
     check_command_scope,
-    command_attachment,
+    command_scope,
     has_command_scope,
     managed_invocation,
     mark_active_invocation_uncertain,
@@ -355,14 +353,14 @@ class IsolatedLocalCallbackDispatcher:
             env.pop(key, None)
 
         try:
-            with command_attachment() as attachment:
-                command = ManagedCommand(
-                    attachment,
+            with command_scope() as scope:
+                command = ManagedProcess(
                     argv,
                     env,
                     str(call_dir),
                     merged=False,
                     external=False,
+                    scope=scope,
                 )
                 try:
                     stdout, stderr = command.communicate()
@@ -392,7 +390,7 @@ class IsolatedLocalCallbackDispatcher:
                     )
             detail = redact_values(
                 stderr.strip() or stdout.strip() or "no output",
-                (*self.sensitive_values, *attachment_sensitive_values()),
+                self.sensitive_values,
             )
             msg = (
                 f"Isolated local callback worker exited with code "
@@ -779,7 +777,7 @@ class CallbackServer:
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._state_lock = threading.Lock()
-        self._active_child: _Invocation | None = None
+        self._active_child: CommandScope | None = None
         self._cancel_hook: Callable[[], None] | None = None
         self._uncertain = False
 
@@ -885,7 +883,6 @@ class CallbackServer:
         sensitive = (
             *self.router.sensitive_values,
             self.token,
-            *attachment_sensitive_values(),
         )
         if isinstance(error, CallbackExecutionError):
             return CallbackError(
@@ -924,8 +921,8 @@ class CallbackServer:
             except BaseException:
                 with self._state_lock:
                     self._uncertain = True
-        if active_child is not None and active_child._attachment is not None:
-            self._cancel_child_scope(active_child._attachment)
+        if active_child is not None:
+            active_child.request_close(time.monotonic() + CLEANUP_SECONDS)
         if self._thread is not None:
             self._thread.join(timeout=CLEANUP_SECONDS)
             if self._thread.is_alive():
@@ -940,25 +937,6 @@ class CallbackServer:
             mark_active_invocation_uncertain()
             msg = "Callback server cleanup could not be confirmed; workspace retained"
             raise CommandOwnershipError(msg)
-
-    @staticmethod
-    def _cancel_child_scope(attachment: dict[str, str]) -> None:
-        deadline = time.monotonic() + CLEANUP_SECONDS
-        connection = None
-        try:
-            connection = _Connection(attachment, expires_at=deadline)
-            connection.request(
-                "close",
-                deadline=deadline,
-                expires_at=deadline,
-                cancelled=True,
-                uncertain=False,
-            )
-        except CommandOwnershipError:
-            pass
-        finally:
-            if connection is not None:
-                connection.close()
 
     def __enter__(self) -> CallbackServer:
         return self.start()

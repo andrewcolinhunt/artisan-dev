@@ -110,7 +110,7 @@ from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
 from artisan.storage.io.retained_store import create_retained_store
 from artisan.utils.command_supervisor import (
     CommandOwnershipError,
-    CommandSupervisor,
+    CommandScope,
     OwnershipOutcome,
 )
 from artisan.utils.hashing import compute_content_digest
@@ -480,15 +480,9 @@ def test_inert_call_result_preserves_ownership_diagnostics_without_exposing_repl
 ) -> None:
     monkeypatch.setattr(inert_worker, "_lease", threading.Lock())
     monkeypatch.setattr(inert_worker, "_retained", [])
-    owner = Mock(spec=CommandSupervisor)
-    owner.attachment = {
-        "socket": "owned",
-        "secret": "synthetic-owner",
-        "scope": "root",
-        "parent": "",
-    }
+    owner = Mock(spec=CommandScope)
     owner.finish.return_value = OwnershipOutcome("closed")
-    monkeypatch.setattr(CommandSupervisor, "start", lambda *, secret: owner)
+    monkeypatch.setattr(inert_worker, "CommandScope", lambda: owner)
 
     plan = compile_definition(Transform)
     attempt = _attempt(plan)
@@ -1074,7 +1068,7 @@ def test_execute_call_directory_drops_stale_success_diagnostics_on_post_science_
 
     encoded = worker_reply.execute_call_directory(
         call_dir,
-        attachment={"socket": "owned"} if post_error == "ownership_exit" else None,
+        scope=CommandScope() if post_error == "ownership_exit" else None,
     )
     decoded = AssignmentReply.model_validate_json(encoded)
     assert decoded.kind == (

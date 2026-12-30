@@ -28,9 +28,9 @@ def serialize_process_call[**P, ResultT](
 
 def execute_process_call[ResultT](call: SerializedProcessCall[ResultT]) -> ResultT:
     """Deserialize and execute a trusted worker-process call."""
-    from artisan.utils.command_supervisor import validate_worker_attachment
+    from artisan.utils.command_supervisor import check_command_scope
 
-    validate_worker_attachment()
+    check_command_scope()
     function, args, kwargs = cast(
         tuple[Callable[..., ResultT], tuple[Any, ...], dict[str, Any]],
         cloudpickle.loads(call.payload),

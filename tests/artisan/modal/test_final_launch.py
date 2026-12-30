@@ -495,22 +495,20 @@ def test_command_manifest_matches_fixed_launcher_bounds_and_phase_order(
 def test_supervised_command_keeps_caches_owned_and_records_collector_closure(
     launcher, monkeypatch, tmp_path
 ) -> None:
-    owner = Mock()
-    owner.process.pid = 321
-    owner.process.poll.return_value = 0
-    owner.finish.return_value.state = "closed"
-    monkeypatch.setattr(launcher.CommandSupervisor, "start", Mock(return_value=owner))
-    command = Mock(returncode=0, collection_complete=True)
+    scope = Mock()
+    scope.finish.return_value.state = "closed"
+    monkeypatch.setattr(launcher, "CommandScope", Mock(return_value=scope))
+    command = Mock(returncode=0, collection_complete=True, helper_pid=321)
     command.communicate.return_value = ("bounded reply", "")
     constructor = Mock(return_value=command)
-    monkeypatch.setattr(launcher, "ManagedCommand", constructor)
+    monkeypatch.setattr(launcher, "ManagedProcess", constructor)
     monkeypatch.setenv("PIXI_CACHE_DIR", "/outside-cache")
     monkeypatch.setenv("PYTHONPATH", "/unqualified-source")
     monkeypatch.setenv("MODAL_TOKEN_SECRET", "transient-selected-value")
     result, output = launcher.supervised(
         ["fixed-program"], tmp_path / "runtime", seconds=1, guard_root=tmp_path
     )
-    environment = constructor.call_args.args[2]
+    environment = constructor.call_args.args[1]
     assert environment["PIXI_CACHE_DIR"] == str(tmp_path / "cache/pixi")
     assert environment["XDG_CACHE_HOME"] == str(tmp_path / "cache/xdg")
     assert environment["MODAL_TOKEN_SECRET"] == "transient-selected-value"

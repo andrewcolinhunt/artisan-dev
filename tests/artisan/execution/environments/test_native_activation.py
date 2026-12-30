@@ -60,10 +60,9 @@ from artisan.schemas.execution.prepared_environment import (
 )
 from artisan.schemas.operation_config.environment import Environment
 from artisan.schemas.specs.input_models import ExecuteInput
-from artisan.utils._command_supervisor import FRAME_LIMIT
 from artisan.utils.command_supervisor import (
-    CommandSupervisor,
-    ManagedCommand,
+    CommandScope,
+    ManagedProcess,
     managed_invocation,
 )
 from artisan.utils.external_tools import ExternalToolError, run_command
@@ -199,7 +198,7 @@ def test_live_static_capture_and_full_env_parity_with_pythonless_prefix(
     assert record.activation_mode == "static"
     assert record.workspace == target.workspace
     assert record.prefix == target.prefix
-    assert len(activation_path.read_bytes()) < FRAME_LIMIT // 4
+    assert len(activation_path.read_bytes()) < _MAX_STATIC_ENV_BYTES // 2
     assert record.env["PROBE_ACTIVATION"] == "qualified"
     assert record.env["PYTHONUNBUFFERED"] == "1"
     assert record.env["MPLBACKEND"] == "Agg"
@@ -663,16 +662,16 @@ def test_static_activation_keeps_redaction_witness_gpu_and_subtree_reaping(
     tree_adapter = PreparedCommandEnvironment(
         target, pixi, system_env, tmp_path / "tree-scratch"
     )
-    owner = CommandSupervisor.start()
-    cmd: ManagedCommand | None = None
+    scope = CommandScope()
+    cmd: ManagedProcess | None = None
     try:
-        cmd = ManagedCommand(
-            owner.attachment,
+        cmd = ManagedProcess(
             tree_adapter.wrap_command(["spawn-tree"]),
             tree_adapter.prepare_env(),
             str(tmp_path),
             merged=False,
             external=False,
+            scope=scope,
         )
         deadline = time.monotonic() + 10
         while not marker.exists() and time.monotonic() < deadline:
@@ -681,13 +680,12 @@ def test_static_activation_keeps_redaction_witness_gpu_and_subtree_reaping(
         pids = json.loads(marker.read_text(encoding="utf-8"))
         cmd.interrupt(RuntimeError("requested cancellation"))
         assert cmd.state == "closed"
-        cmd.communicate()
-        assert owner.finish(time.monotonic() + 3).state == "closed"
+        assert scope.finish(time.monotonic() + 3).state == "closed"
     finally:
-        owner.request_close(time.monotonic() + 3)
+        scope.request_close(time.monotonic() + 3)
         if cmd is not None:
             cmd.dispose()
-        owner.finish(time.monotonic() + 3)
+        scope.finish(time.monotonic() + 3)
     for pid in pids:
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)

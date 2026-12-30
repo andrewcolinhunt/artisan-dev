@@ -784,17 +784,19 @@ def test_final_supervisor_unknown_keeps_session_ownership(
 ) -> None:
     from artisan.utils.command_supervisor import (
         CommandOwnershipError,
-        CommandSupervisor,
+        CommandScope,
         OwnershipOutcome,
     )
 
-    original_finish = CommandSupervisor.finish
+    original_finish = CommandScope.finish
 
-    def unknown(owner: CommandSupervisor, deadline: float) -> OwnershipOutcome:
-        assert original_finish(owner, deadline).state == "closed"
+    def unknown(
+        scope: CommandScope, deadline: float | None = None, *, cancelled: bool = False
+    ) -> OwnershipOutcome:
+        assert original_finish(scope, deadline, cancelled=cancelled).state == "closed"
         return OwnershipOutcome("unknown", False, "injected final collection loss")
 
-    monkeypatch.setattr(CommandSupervisor, "finish", unknown)
+    monkeypatch.setattr(CommandScope, "finish", unknown)
     executor = Executor(working_root=tmp_path)
     failure = ValueError("authored failure")
     with (

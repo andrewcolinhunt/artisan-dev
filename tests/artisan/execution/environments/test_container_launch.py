@@ -187,7 +187,7 @@ def test_container_rejects_ownership_and_software_injections(
     oci: PreparedOCIEnvironment,
     docker: DockerRuntime,
 ) -> None:
-    for key in ("PYTHONPATH", "LD_LIBRARY_PATH", "PATH", "_ARTISAN_COMMAND_SECRET"):
+    for key in ("PYTHONPATH", "LD_LIBRARY_PATH", "PATH", "_ARTISAN_LOCAL_SOFTWARE"):
         with pytest.raises(ValueError, match="cannot replace"):
             PreparedContainerCommandEnvironment(
                 oci, docker, tmp_path, {key: "untrusted"}

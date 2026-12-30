@@ -620,7 +620,7 @@ def test_invoke_callback_failed_cleanup_and_keyboard_interrupt_exit_container(
         )
         monkeypatch.setattr(
             callbacks,
-            "_finish_gate",
+            "_finish_scope",
             lambda _gate, *, failed: finish_calls.append(failed) or False,
         )
         expected_exc: type[BaseException] | None = InputCancellation
@@ -632,7 +632,7 @@ def test_invoke_callback_failed_cleanup_and_keyboard_interrupt_exit_container(
         )
         monkeypatch.setattr(
             callbacks,
-            "_finish_gate",
+            "_finish_scope",
             lambda _gate, *, failed: finish_calls.append(failed) or True,
         )
         expected_exc = KeyboardInterrupt

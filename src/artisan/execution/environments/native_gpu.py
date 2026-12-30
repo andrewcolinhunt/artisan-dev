@@ -22,7 +22,6 @@ from artisan.schemas.execution.gpu import (
     GPUDriverLibraryName,
     NativeGPUAllocation,
 )
-from artisan.utils.command_supervisor import strip_internal_attachment
 
 _DRIVER_LIBRARIES: tuple[GPUDriverLibraryName, ...] = (
     "libcuda.so.1",
@@ -81,7 +80,7 @@ def capture_native_gpu(count: int) -> NativeGPUAllocation | None:
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         msg = "Native GPU driver exposure currently requires Linux x86_64"
         raise ValueError(msg)
-    environment = strip_internal_attachment(os.environ)
+    environment = dict(os.environ)
     visibility = environment.get("CUDA_VISIBLE_DEVICES")
     devices = (
         None

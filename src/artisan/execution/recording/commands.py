@@ -25,12 +25,10 @@ from artisan.schemas.execution.command_record import (
 from artisan.utils.command_supervisor import (
     _diagnostic_invocation,
     _diagnostic_tool,
-    attachment_sensitive_values,
     bind_scope_diagnostics,
     bind_scope_observer,
     scope_command_diagnostics,
     scope_command_observer,
-    strip_internal_attachment,
 )
 from artisan.utils.configuration_secrets import (
     credential_url,
@@ -75,7 +73,6 @@ class CommandRecorder:
         self._omitted_missing = 0
         self._values: set[str] = set()
         self._environment: dict[str, str] = {}
-        self.add_sensitive_data(attachment_sensitive_values())
         self.add_environment(
             {k: v for k, v in os.environ.items() if guessed_credential(k, v)}
         )
@@ -88,11 +85,7 @@ class CommandRecorder:
                 if value:
                     self._values.add(value)
             self._environment.update(
-                {
-                    name: value
-                    for name, value in strip_internal_attachment(values).items()
-                    if value
-                }
+                {name: value for name, value in values.items() if value}
             )
 
     def environment_names(self, value: Any) -> list[str]:
@@ -213,7 +206,6 @@ class CommandRecorder:
         if "://" in text:
             text = _URI.sub(safe, text)
         with self._lock:
-            self._values.update(attachment_sensitive_values())
             return redact_values(text, tuple(self._values))
 
     def sanitize_data(self, value: Any, *, sanitize_keys: bool = False) -> Any:
@@ -372,7 +364,6 @@ class CommandRecorder:
                 )
             )
             self._values.update(value for value in sensitive_values if value)
-            self._values.update(attachment_sensitive_values())
             self._learn_arguments(requested)
 
     def begin(
@@ -424,9 +415,7 @@ class CommandRecorder:
                         )
                         if isinstance(val := getattr(environment, key, None), str)
                     },
-                    "variable_names": sorted(
-                        strip_internal_attachment(getattr(environment, "env", {}))
-                    ),
+                    "variable_names": sorted(getattr(environment, "env", {})),
                 },
             }
             clean = self.sanitize_data(raw)
@@ -639,8 +628,6 @@ def command_snapshot() -> CommandRecording:
 def sanitize_diagnostic[Diagnostic](value: Diagnostic) -> Diagnostic:
     """Sanitize a diagnostic copy with the current execution's known values."""
     recorder = current_recorder()
-    if recorder is None and attachment_sensitive_values():
-        recorder = CommandRecorder()
     return (
         cast(Diagnostic, recorder.sanitize_data(value))
         if recorder is not None

@@ -42,7 +42,6 @@ from artisan.execution.inputs.local_context import capture_local_context
 from artisan.execution.local_assignment import PreparedLocalBindings
 from artisan.execution.local_execution import execute_local_call, local_inputs
 from artisan.execution.progress import report_progress
-from artisan.execution.unit_command_gate import UnitCommandGate
 from artisan.execution.worker_bootstrap import PreparedProcessCall, execute_worker_call
 from artisan.modal._polling import (
     POLL_INITIAL_BACKOFF_SECONDS,
@@ -74,10 +73,10 @@ from artisan.schemas.execution.callback_wire import (
     CalleeInvocationRequest,
 )
 from artisan.schemas.specs.input_models import FrozenInputContext
-from artisan.utils._command_supervisor import CLEANUP_SECONDS
 from artisan.utils.command_supervisor import (
+    CLEANUP_SECONDS,
+    CommandScope,
     attached_worker_unit,
-    attachment_sensitive_values,
     close_command_scope,
     managed_invocation,
     mark_active_invocation_uncertain,
@@ -225,15 +224,15 @@ def _upload_blobs(
             batch.put_file(str(local_path), remote_path)
 
 
-def _finish_gate(gate: UnitCommandGate, *, failed: bool) -> bool:
+def _finish_scope(scope: CommandScope, *, failed: bool) -> bool:
     deadline = time.monotonic() + CLEANUP_SECONDS
     if failed:
         try:
-            gate.request_close(deadline)
+            scope.request_close(deadline)
         except BaseException:
             return False
     try:
-        return gate.finish(deadline).state == "closed"
+        return scope.finish(deadline).state == "closed"
     except BaseException:
         return False
 
@@ -259,7 +258,7 @@ def invoke_callback(encoded: bytes) -> bytes:
     closed = False
     call_dir: Path | None = None
     preserve_working = False
-    gate: UnitCommandGate | None = None
+    gate: CommandScope | None = None
     phase: _CallbackPhase = "pre_gate"
     try:
         reject_nested_native_scope()
@@ -267,7 +266,7 @@ def invoke_callback(encoded: bytes) -> bytes:
         call_dir = CALLBACK_WORKING_ROOT / f"call-{request.nonce}"
         call_dir.mkdir(parents=True, exist_ok=True)
         work_root = call_dir / "work"
-        gate = UnitCommandGate()
+        gate = CommandScope()
         phase = "in_gate"
         unknown = False
         failed_for_gate = False
@@ -275,11 +274,10 @@ def invoke_callback(encoded: bytes) -> bytes:
         response: CallbackResponse | None = None
         error_payload: CallbackError | None = None
         output_attempt_id: UUID | None = None
-        sensitive = (
-            *sensitive_environment(
+        sensitive = tuple(
+            sensitive_environment(
                 request.request.runtime_env, request.request.public_runtime_env
-            ).values(),
-            gate.secret,
+            ).values()
         )
 
         try:
@@ -387,7 +385,7 @@ def invoke_callback(encoded: bytes) -> bytes:
                 unknown = True
             if not isinstance(exc, Exception):
                 raise
-            all_sensitive = (*sensitive, *attachment_sensitive_values())
+            all_sensitive = sensitive
             error_code = exc.code if isinstance(exc, ArtisanError) else None
             error_payload = CallbackError(
                 call_id=request.call_id,
@@ -405,7 +403,7 @@ def invoke_callback(encoded: bytes) -> bytes:
         finally:
             if invocation is not None and invocation.uncertain:
                 unknown = True
-            gate_closed = _finish_gate(gate, failed=failed_for_gate or unknown)
+            gate_closed = _finish_scope(gate, failed=failed_for_gate or unknown)
             if not gate_closed:
                 unknown = True
             phase = "post_gate_unknown" if unknown else "post_gate_closed"

@@ -15,7 +15,7 @@ from artisan.schemas.execution.worker_ownership import OwnershipState, WorkerOwn
 from artisan.schemas.orchestration.step_lifecycle import CancellationStatus
 from artisan.utils.command_supervisor import (
     CommandOwnershipError,
-    CommandSupervisor,
+    CommandScope,
     OwnershipOutcome,
 )
 
@@ -26,9 +26,9 @@ def test_failed_future_preserves_actual_cleanup_outcome(
     monkeypatch: pytest.MonkeyPatch,
     closure: Literal["closed", "unknown"],
 ) -> None:
-    owner = Mock(spec=CommandSupervisor)
+    owner = Mock(spec=CommandScope)
     owner.finish.return_value = OwnershipOutcome(closure)
-    monkeypatch.setattr(CommandSupervisor, "start", lambda: owner)
+    monkeypatch.setattr("artisan.execution.local_call.CommandScope", lambda: owner)
     monkeypatch.setattr(
         "artisan.execution.assignment.verify_assignment", lambda *_: None
     )
@@ -66,9 +66,9 @@ def test_failed_future_preserves_actual_cleanup_outcome(
 def test_completed_unit_retains_shared_transport_ownership(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: OwnershipState
 ) -> None:
-    owner = Mock(spec=CommandSupervisor)
+    owner = Mock(spec=CommandScope)
     owner.finish.return_value = OwnershipOutcome("closed")
-    monkeypatch.setattr(CommandSupervisor, "start", lambda: owner)
+    monkeypatch.setattr("artisan.execution.local_call.CommandScope", lambda: owner)
     monkeypatch.setattr(
         "artisan.execution.assignment.verify_assignment", lambda *_: None
     )
@@ -97,9 +97,9 @@ def test_completed_unit_retains_shared_transport_ownership(
 def test_scratch_cleanup_failure_remains_unknown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    owner = Mock(spec=CommandSupervisor)
+    owner = Mock(spec=CommandScope)
     owner.finish.return_value = OwnershipOutcome("closed")
-    monkeypatch.setattr(CommandSupervisor, "start", lambda: owner)
+    monkeypatch.setattr("artisan.execution.local_call.CommandScope", lambda: owner)
     monkeypatch.setattr(
         "artisan.execution.assignment.verify_assignment", lambda *_: None
     )

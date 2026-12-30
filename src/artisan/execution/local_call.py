@@ -14,9 +14,9 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 from artisan.execution.local_profile import LocalWorkerProfile
-from artisan.execution.unit_command_gate import PackedUnitGate
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.worker_ownership import OwnershipState, WorkerOwner
 from artisan.schemas.execution.worker_transport import WorkerTransportHeader
@@ -24,19 +24,24 @@ from artisan.schemas.orchestration.step_lifecycle import (
     CancellationAcknowledgement,
     CancellationStatus,
 )
-from artisan.utils._command_supervisor import CLEANUP_SECONDS
 from artisan.utils.command_supervisor import (
+    CLEANUP_SECONDS,
     CommandOwnershipError,
-    CommandSupervisor,
-    ManagedCommand,
+    CommandScope,
+    ManagedProcess,
     OwnershipOutcome,
     reject_nested_native_scope,
 )
-from artisan.utils.configuration_secrets import (
-    COMMAND_ATTACHMENT_ENV,
-    sensitive_environment,
-)
+from artisan.utils.configuration_secrets import sensitive_environment
 from artisan.utils.external_tools import redact_values
+
+
+class CallCommandOwner(Protocol):
+    """Minimal ownership contract shared by standalone scopes and packed unit handles."""
+
+    def request_close(self, deadline: float) -> None: ...
+
+    def finish(self, deadline: float) -> OwnershipOutcome: ...
 
 
 class LocalCallStartupError[ResultT](CommandOwnershipError):
@@ -63,7 +68,7 @@ class LocalCallHandle[ResultT](ABC):
         preserve_working: bool = False,
         dispatch: Callable[[LocalCallHandle[ResultT], Path], ResultT] | None = None,
         worker_owner: WorkerOwner | None = None,
-        gate: PackedUnitGate | None = None,
+        unit_owner: CallCommandOwner | None = None,
     ) -> None:
         reject_nested_native_scope()
         self._sensitive_runtime_values = tuple(
@@ -83,8 +88,9 @@ class LocalCallHandle[ResultT](ABC):
         self._outcome: OwnershipOutcome | None = None
         self._call_directory: Path | None = None
         self._diagnostics: DeliveryDiagnostics | None = None
-        self.gate = gate
-        self._owner = gate if gate is not None else CommandSupervisor.start()
+        self._owner: CallCommandOwner = (
+            unit_owner if unit_owner is not None else CommandScope()
+        )
         self._thread = threading.Thread(target=self._run, name="artisan-local-call")
         try:
             self._thread.start()
@@ -272,14 +278,14 @@ class LocalCallHandle[ResultT](ABC):
             ]
         )
         self._check_cancelled()
-        assert isinstance(self._owner, CommandSupervisor)
-        process = ManagedCommand(
-            self._owner.attachment,
+        assert isinstance(self._owner, CommandScope)
+        process = ManagedProcess(
             command,
             environment.prepare_env(),
             str(directory),
             merged=False,
             external=False,
+            scope=self._owner,
         )
         try:
             stdout, stderr = process.communicate()
@@ -297,20 +303,11 @@ class LocalCallHandle[ResultT](ABC):
 
     @property
     def sensitive_values(self) -> tuple[str, ...]:
-        """Redact the same captured runtime and ownership values in every reply."""
+        """Redact the same captured runtime values in every reply."""
         return (
             *self._profile.sensitive_values,
             *self._sensitive_runtime_values,
-            *self.owner_sensitive_values,
         )
-
-    @property
-    def owner_sensitive_values(self) -> tuple[str, ...]:
-        """Return the ownership secrets; scope names and socket paths are not secret."""
-        if isinstance(self._owner, CommandSupervisor):
-            return (self._owner.attachment["secret"],)
-        assert self.gate is not None
-        return (self.gate.attachment["secret"], self._owner.secret)
 
     @abstractmethod
     def _preflight(self) -> None:
@@ -344,7 +341,7 @@ class InertWorkerCall:
             raise ValueError(msg)
 
     def write(self, directory: Path, *, sensitive_values: tuple[str, ...] = ()) -> None:
-        """Add local ownership redaction without changing the submitted call bytes."""
+        """Add local redaction values without changing the submitted call bytes."""
         from artisan.execution.assignment_reply import AssignmentReplyContext
 
         context = AssignmentReplyContext.model_validate_json(self.reply_context)
@@ -378,7 +375,7 @@ class InertLocalCallHandle(LocalCallHandle[bytes]):
         preserve_working: bool = False,
         dispatch: Callable[[LocalCallHandle[bytes], Path], bytes] | None = None,
         worker_owner: WorkerOwner | None = None,
-        gate: PackedUnitGate | None = None,
+        unit_owner: CallCommandOwner | None = None,
     ) -> None:
         from artisan.execution.compute.prepared import freeze_runtime_injections
 
@@ -392,7 +389,7 @@ class InertLocalCallHandle(LocalCallHandle[bytes]):
             preserve_working=preserve_working,
             dispatch=dispatch,
             worker_owner=worker_owner,
-            gate=gate,
+            unit_owner=unit_owner,
         )
 
     def _preflight(self) -> None:
@@ -431,9 +428,6 @@ def main() -> None:
     parser.add_argument("payload", type=Path)
     parser.add_argument("result", type=Path)
     args = parser.parse_args()
-    if not all(key in os.environ for key in COMMAND_ATTACHMENT_ENV):
-        msg = "Local worker requires its call ownership attachment"
-        raise ValueError(msg)
     encoded = execute_call_directory(args.header.parent)
     temporary = args.result.with_suffix(".pending")
     _write_private(temporary, encoded)

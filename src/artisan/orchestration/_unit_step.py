@@ -117,8 +117,7 @@ from artisan.storage.io.step_infrastructure_error import (
     publish_step_infrastructure_error,
 )
 from artisan.storage.io.step_result_plan import StepUnitFailure
-from artisan.utils._command_supervisor import CLEANUP_SECONDS
-from artisan.utils.command_supervisor import CommandOwnershipError
+from artisan.utils.command_supervisor import CLEANUP_SECONDS, CommandOwnershipError
 from artisan.utils.configuration_secrets import sensitive_environment
 from artisan.utils.external_tools import redact_values
 

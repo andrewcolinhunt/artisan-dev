@@ -33,8 +33,7 @@ from artisan.schemas.execution.container_environment import (
 )
 from artisan.schemas.operation_config.environment import Environment
 from artisan.utils.command_supervisor import (
-    CommandSupervisor,
-    initialize_native_worker,
+    CommandScope,
     managed_invocation,
 )
 from artisan.utils.external_tools import run_command
@@ -67,12 +66,10 @@ def _worker(
     target: PreparedOCIEnvironment | PreparedSIFEnvironment,
     runtime: DockerRuntime | ApptainerRuntime,
     sandbox: Path,
-    attachment: dict[str, str],
     hold: float,
     token: str,
     witness: PreparedCommandWitness,
 ) -> None:
-    initialize_native_worker(attachment)
     environment = PreparedContainerCommandEnvironment(
         target,
         runtime,
@@ -111,15 +108,15 @@ def _start(
     hold: float,
     token: str,
     witness: PreparedCommandWitness,
-) -> tuple[CommandSupervisor, Any, Path]:
+) -> tuple[CommandScope, Any, Path]:
     sandbox = root / "invocation"
     for name in ("preprocess", "execute"):
         (sandbox / name).mkdir(parents=True)
     (sandbox / "preprocess/input.json").write_text('{"value":6}')
-    owner = CommandSupervisor.start()
+    owner = CommandScope()
     process = multiprocessing.get_context("spawn").Process(
         target=_worker,
-        args=(target, runtime, sandbox, owner.attachment, hold, token, witness),
+        args=(target, runtime, sandbox, hold, token, witness),
     )
     process.start()
     return owner, process, sandbox

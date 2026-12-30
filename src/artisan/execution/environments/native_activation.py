@@ -21,8 +21,6 @@ from artisan.execution.environments.native_target import (
 from artisan.execution.environments.pixi import pixi_executable
 from artisan.execution.local_software import LOCAL_SOFTWARE_ENV
 from artisan.schemas.execution.prepared_environment import PreparedDependencies
-from artisan.utils._command_supervisor import FRAME_LIMIT
-from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
 from artisan.utils.hashing import canonical_json_bytes
 
 GPU_PASSTHROUGH_ENVIRONMENT: tuple[str, ...] = (
@@ -41,12 +39,11 @@ _STRIPPED_PROBE_KEYS = frozenset(
         "SHLVL",
         "_",
         "INIT_CWD",
-        *COMMAND_ATTACHMENT_ENV,
         LOCAL_SOFTWARE_ENV,
     }
 )
 _GPU_ENV_KEYS = frozenset(GPU_PASSTHROUGH_ENVIRONMENT)
-_MAX_STATIC_ENV_BYTES = FRAME_LIMIT // 2
+_MAX_STATIC_ENV_BYTES = 32768
 
 
 class NativeActivation(BaseModel):

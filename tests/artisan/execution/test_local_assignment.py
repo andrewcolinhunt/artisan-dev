@@ -431,7 +431,7 @@ def test_unsupported_process_packing_rejects_before_owner_start(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        "artisan.execution.local_call.CommandSupervisor.start",
+        "artisan.execution.local_call.CommandScope",
         lambda: pytest.fail("Packing started a worker owner"),
     )
     with pytest.raises(ValueError, match="units_per_worker=1"):
@@ -461,7 +461,7 @@ def test_cancel_during_serialization_prevents_late_worker_launch(
         "artisan.execution.local_worker.serialize_worker_call", serialize
     )
     monkeypatch.setattr(
-        "artisan.execution.local_call.ManagedCommand",
+        "artisan.execution.local_call.ManagedProcess",
         lambda *args, **kwargs: pytest.fail(
             "Cancelled serialization launched a worker"
         ),
@@ -589,10 +589,10 @@ def test_thread_start_failure_closes_created_owner(
         LocalAssignmentRequest,
     )
     from artisan.schemas.execution.worker_ownership import OwnershipState
-    from artisan.utils.command_supervisor import CommandSupervisor
+    from artisan.utils.command_supervisor import CommandScope
 
-    owner = CommandSupervisor.start()
-    monkeypatch.setattr(CommandSupervisor, "start", lambda: owner)
+    owner = CommandScope()
+    monkeypatch.setattr("artisan.execution.local_call.CommandScope", lambda: owner)
 
     def fail_start(_thread: threading.Thread) -> None:
         msg = "thread creation failed"
@@ -610,8 +610,7 @@ def test_thread_start_failure_closes_created_owner(
     assert caught.value.cleanup_outcome.state == "closed"
     with pytest.raises(RuntimeError, match="thread creation failed"):
         caught.value.handle.result(timeout=0)
-    assert owner.poll().state == "closed"
-    assert owner.process.poll() is not None
+    assert owner.closed
 
 
 def test_sealer_cannot_return_different_delivery(
@@ -713,7 +712,7 @@ def test_incompatible_packed_workers_reject_before_owner_creation(
         worker=bindings.worker.model_copy(update={"platform": "linux-aarch64"}),
     )
     monkeypatch.setattr(
-        "artisan.execution.local_packing.CommandSupervisor.start",
+        "artisan.execution.local_packing.CommandScope",
         lambda: pytest.fail("Incompatible pack created an owner"),
     )
     with pytest.raises(ValueError, match="one worker"):
@@ -1208,8 +1207,8 @@ def test_swapped_payload_pair_rejects_before_worker_call(
     monkeypatch: pytest.MonkeyPatch,
     packed: bool,
 ) -> None:
-    import contextlib
     import json
+    import socket
     import sys
 
     from artisan.execution import local_call, local_packing, worker_reply
@@ -1218,7 +1217,6 @@ def test_swapped_payload_pair_rejects_before_worker_call(
         AssignmentReplyContext,
     )
     from artisan.schemas.execution.worker_transport import WorkerTransportHeader
-    from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
 
     attempt = _assignment(bindings).attempt
     context = AssignmentReplyContext(
@@ -1230,30 +1228,22 @@ def test_swapped_payload_pair_rejects_before_worker_call(
     (tmp_path / "reply-context.json").write_text(context.model_dump_json())
     (tmp_path / "header.json").write_text(header.model_dump_json())
     (tmp_path / "payload.bin").write_bytes(b"another admitted unit")
-    for key in COMMAND_ATTACHMENT_ENV:
-        monkeypatch.setenv(key, "synthetic")
     module = local_packing if packed else local_call
     monkeypatch.setattr(
         worker_reply,
         "execute_worker_call",
         lambda *_: pytest.fail("Swapped payload reached unpickle/science"),
     )
+    ctrl_sock: socket.socket | None = None
     if packed:
-        monkeypatch.setattr(module, "validate_worker_attachment", lambda: None)
-        monkeypatch.setattr(
-            worker_reply, "attached_worker_unit", lambda *_: contextlib.nullcontext()
-        )
         index = tmp_path / "units.json"
-        attachment = {
-            "socket": str(tmp_path / "units.sock"),
-            "secret": "example",
-            "parent": "",
-            "scope": "root",
-        }
-        index.write_text(
-            json.dumps([{"directory": str(tmp_path), "attachment": attachment}])
+        index.write_text(json.dumps([{"unit_index": 0, "directory": str(tmp_path)}]))
+        ctrl_sock, worker_sock = socket.socketpair()
+        ctrl_sock.sendall(b'{"allow": true, "unit": 0}\n')
+        worker_fd = worker_sock.detach()
+        monkeypatch.setattr(
+            sys, "argv", ["worker", str(index), "--control-fd", str(worker_fd)]
         )
-        monkeypatch.setattr(sys, "argv", ["worker", str(index)])
         output = tmp_path / "reply.json"
     else:
         output = tmp_path / "result.json"
@@ -1267,7 +1257,11 @@ def test_swapped_payload_pair_rejects_before_worker_call(
                 str(output),
             ],
         )
-    module.main()
+    try:
+        module.main()
+    finally:
+        if ctrl_sock is not None:
+            ctrl_sock.close()
     reply = AssignmentReply.model_validate_json(output.read_bytes())
     assert reply.kind == "infrastructure"
     with pytest.raises(RuntimeError, match="exact worker payload"):

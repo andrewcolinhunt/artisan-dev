@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import tempfile
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -16,17 +15,17 @@ from artisan.execution.local_assignment import PreparedLocalBindings
 from artisan.execution.local_packing import (
     LocalPackStartupError,
     _LocalPack,
+    _PackedUnitOwner,
     launch_local_assignments,
 )
 from artisan.execution.local_profile import LocalWorkerProfile
 from artisan.execution.local_worker import LocalAssignmentHandle, LocalAssignmentRequest
-from artisan.execution.unit_command_gate import PackedUnitGate
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.orchestration.step_lifecycle import (
     CancellationAcknowledgement,
     CancellationStatus,
 )
-from artisan.utils.command_supervisor import CommandSupervisor, OwnershipOutcome
+from artisan.utils.command_supervisor import CommandScope, OwnershipOutcome
 
 
 @pytest.fixture
@@ -41,6 +40,8 @@ def assignment_request(monkeypatch: pytest.MonkeyPatch) -> LocalAssignmentReques
     bindings.worker_is_observed = False
     bindings.worker_profile = Mock(spec=LocalWorkerProfile)
     bindings.worker_profile.observed = False
+    bindings.worker_profile.sensitive_values = ()
+    bindings.time_limit_seconds = None
     monkeypatch.setattr(
         "artisan.execution.assignment.verify_assignment", lambda *_: None
     )
@@ -50,12 +51,10 @@ def assignment_request(monkeypatch: pytest.MonkeyPatch) -> LocalAssignmentReques
     )
 
 
-def _owner(root: Path, closure: Literal["closed", "unknown"] = "closed") -> Mock:
-    owner = Mock(spec=CommandSupervisor)
-    owner.root = str(root)
-    owner.attachment = {"socket": "owned", "secret": "synthetic", "scope": "root"}
-    owner.finish.return_value = OwnershipOutcome(closure)
-    return owner
+def _mock_scope(closure: Literal["closed", "unknown"] = "closed") -> Mock:
+    scope = Mock(spec=CommandScope)
+    scope.finish.return_value = OwnershipOutcome(closure)
+    return scope
 
 
 def test_later_startup_failure_retains_paused_transport_until_thread_finishes(
@@ -87,16 +86,8 @@ def test_later_startup_failure_retains_paused_transport_until_thread_finishes(
     monkeypatch.setattr(threading.Thread, "start", start)
     monkeypatch.setattr("artisan.execution.local_packing.CLEANUP_SECONDS", 0.1)
     launch = Mock(side_effect=AssertionError("Stopped pack attempted a new launch"))
-    monkeypatch.setattr("artisan.execution.local_packing.ManagedCommand", launch)
-    with (
-        tempfile.TemporaryDirectory(dir="/tmp") as socket_root,
-        ThreadPoolExecutor(max_workers=1) as pool,
-    ):
-        monkeypatch.setattr(
-            CommandSupervisor,
-            "start",
-            lambda: _owner(Path(tempfile.mkdtemp(dir=socket_root))),
-        )
+    monkeypatch.setattr("artisan.execution.local_packing.ManagedProcess", launch)
+    with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(
             launch_local_assignments,
             [assignment_request, assignment_request],
@@ -152,7 +143,6 @@ def test_pack_abort_preserves_all_handles_when_one_cancellation_is_unresolved(
             raise RuntimeError(msg)
         original_start(thread)
 
-    monkeypatch.setattr(CommandSupervisor, "start", lambda: _owner(tmp_path))
     monkeypatch.setattr(LocalAssignmentHandle, "cancel", cancel)
     monkeypatch.setattr(threading.Thread, "start", start)
     with pytest.raises(LocalPackStartupError) as caught:
@@ -177,14 +167,15 @@ def test_failed_unit_thread_start_retains_its_distinct_cleanup_authority(
     monkeypatch: pytest.MonkeyPatch,
     cleanup: str,
 ) -> None:
-    pack_owner = _owner(tmp_path)
-    unit_owner = Mock(spec=PackedUnitGate)
+    unit_owner = Mock(spec=_PackedUnitOwner)
+    unit_owner.done_event = threading.Event()
+    unit_owner.done_event.set()
     unit_owner.finish.return_value = OwnershipOutcome("unknown")
     if cleanup == "raises":
         unit_owner.finish.side_effect = OSError("Unit owner collection failed")
-    monkeypatch.setattr(CommandSupervisor, "start", Mock(return_value=pack_owner))
     monkeypatch.setattr(
-        "artisan.execution.local_packing.PackedUnitGate", Mock(return_value=unit_owner)
+        "artisan.execution.local_packing._PackedUnitOwner",
+        Mock(return_value=unit_owner),
     )
     original_start = threading.Thread.start
 
@@ -230,21 +221,22 @@ def test_time_out_closes_only_an_overdue_or_finished_worker(
     closes: bool,
     timed_out: bool,
 ) -> None:
-    owner = _owner(tmp_path)
-    monkeypatch.setattr(CommandSupervisor, "start", lambda: owner)
+    scope = _mock_scope()
+    monkeypatch.setattr("artisan.execution.local_packing.CommandScope", lambda: scope)
     pack: _LocalPack[int] = _LocalPack(Mock(), (), tmp_path, {}, 600)
     assert pack._finished.wait(5)
-    owner.request_close.reset_mock()
+    scope.request_close.reset_mock()
     pack.handles = [Mock(), Mock()]
+    pack.unit_owners = [_PackedUnitOwner(pack, 0), _PackedUnitOwner(pack, 1)]
     pack.ready = {handle: (tmp_path, Future()) for handle in pack.handles}
     for index in replied:
         pack.ready[pack.handles[index]][1].set_result(index)
-    for handle in pack.handles[:started]:
-        pack.start_unit(handle.gate)
+    for index in range(started):
+        assert pack.start_unit(index)
     first_timer = pack.unit_timer
     try:
         pack.time_out(pack.handles[timer_of])
-        assert owner.request_close.called == closes
+        assert scope.request_close.called == closes
         assert pack.timed_out == timed_out
         checks_again = pack.unit_timer is not first_timer
         assert checks_again == (replied == (0,) and started == 1)

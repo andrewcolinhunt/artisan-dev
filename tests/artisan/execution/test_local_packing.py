@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import CancelledError
 
 import pytest
 
 from artisan.execution.local_packing import _exit_cause
 from artisan.utils.command_supervisor import (
     CommandOwnershipError,
-    CommandSupervisor,
+    CommandScope,
     attached_worker_unit,
     check_command_scope,
     managed_invocation,
@@ -18,41 +19,46 @@ from artisan.utils.command_supervisor import (
 
 
 def test_attached_units_cover_joined_threads_and_restore_scope() -> None:
-    owners = [CommandSupervisor.start(), CommandSupervisor.start()]
-    observed = []
+    scopes = [CommandScope(), CommandScope()]
+    observed: list[CommandScope] = []
     try:
-        for owner in owners:
-            with attached_worker_unit(owner.attachment):
+        for scope in scopes:
+            with attached_worker_unit(scope):
                 with (
                     pytest.raises(CommandOwnershipError, match="already active"),
-                    attached_worker_unit(owner.attachment),
+                    attached_worker_unit(scope),
                 ):
                     pytest.fail("Nested packed unit entered")
                 with managed_invocation():
 
-                    def joined(selected_owner: CommandSupervisor = owner) -> None:
+                    def joined(selected: CommandScope = scope) -> None:
                         check_command_scope()
-                        observed.append(selected_owner.attachment["secret"])
+                        observed.append(selected)
 
                     thread = threading.Thread(target=joined)
                     thread.start()
                     thread.join(timeout=5)
                     assert not thread.is_alive()
-            assert owner.finish(time.monotonic() + 10).state == "closed"
-        assert observed == [owner.attachment["secret"] for owner in owners]
+            assert scope.finish(time.monotonic() + 10).state == "closed"
+        assert observed == scopes
         with managed_invocation():
             check_command_scope()
     finally:
-        for owner in owners:
-            owner.request_close(time.monotonic() + 10)
-            owner.finish(time.monotonic() + 10)
+        for scope in scopes:
+            scope.request_close(time.monotonic() + 10)
+            scope.finish(time.monotonic() + 10)
 
 
-def test_closed_unit_attachment_rejects_before_body() -> None:
-    owner = CommandSupervisor.start()
-    owner.request_close(time.monotonic() + 10)
-    assert owner.finish(time.monotonic() + 10).state == "closed"
-    with pytest.raises(CommandOwnershipError), attached_worker_unit(owner.attachment):
+def test_cancelled_and_closed_unit_scope_rejects_before_body() -> None:
+    cancelled_scope = CommandScope()
+    cancelled_scope.request_close(time.monotonic() + 10)
+    with pytest.raises(CancelledError), attached_worker_unit(cancelled_scope):
+        pytest.fail("Cancelled unit reached live payload loading")
+    assert cancelled_scope.finish(time.monotonic() + 10).state == "closed"
+
+    closed_scope = CommandScope()
+    assert closed_scope.finish(time.monotonic() + 10).state == "closed"
+    with pytest.raises(CommandOwnershipError), attached_worker_unit(closed_scope):
         pytest.fail("Closed unit reached live payload loading")
 
 

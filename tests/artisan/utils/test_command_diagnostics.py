@@ -1,81 +1,29 @@
-"""Verify attachment rejection and diagnostic attribution at caller boundaries."""
+"""Verify scope rejection and diagnostic attribution at caller boundaries."""
 
 from __future__ import annotations
 
-import argparse
 import os
 import signal
 import subprocess
 import sys
 import time
-from collections import UserDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
-from types import MappingProxyType, SimpleNamespace
-from typing import Any
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from fixtures.commands import IdentityCommandEnvironment
 
-from artisan import cli
-from artisan.execution.compute.prepared import freeze_runtime_injections
 from artisan.execution.recording.commands import capture_commands, invocation_scope
-from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.utils import command_supervisor
 from artisan.utils.command_supervisor import (
     CommandOwnershipError,
-    CommandSupervisor,
     close_command_scope,
     managed_invocation,
 )
-from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
 from artisan.utils.external_tools import run_command
 from artisan.utils.process_call import execute_process_call, serialize_process_call
-
-
-@pytest.mark.parametrize("mapping_type", [dict, UserDict, MappingProxyType])
-def test_runtime_environment_rejects_injected_ownership_without_mutation(
-    mapping_type: Any,
-) -> None:
-    values = dict.fromkeys(COMMAND_ATTACHMENT_ENV, "synthetic-runtime-capability")
-    values["FORMAT"] = "json"
-    supplied = mapping_type(values)
-    with pytest.raises(ValueError, match="ownership controls"):
-        freeze_runtime_injections(supplied)
-    assert dict(supplied) == values
-
-
-@pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("invalid", ["partial", "stale", "malformed"])
-def test_invalid_attachment_rejected_before_environment_hooks_or_log_open(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    streaming: bool,
-    invalid: str,
-) -> None:
-    values = (str(tmp_path / "missing.sock"), "synthetic-secret", "root", "")
-    for name, value in zip(COMMAND_ATTACHMENT_ENV, values, strict=True):
-        monkeypatch.setenv(name, value)
-    if invalid == "partial":
-        monkeypatch.delenv(COMMAND_ATTACHMENT_ENV[2])
-    elif invalid == "malformed":
-        monkeypatch.setenv(COMMAND_ATTACHMENT_ENV[0], "")
-    environment = Mock(env={}, public_env=())
-    environment.wrap_command.return_value = ["not-launched"]
-    environment.prepare_env.return_value = None
-    log = tmp_path / "retained.log"
-    log.write_text("existing evidence")
-
-    with pytest.raises(CommandOwnershipError):
-        run_command(
-            environment, ["not-launched"], stream_output=streaming, log_path=str(log)
-        )
-
-    environment.wrap_command.assert_not_called()
-    environment.prepare_env.assert_not_called()
-    assert log.read_text() == "existing evidence"
 
 
 def test_revoked_invocation_rejected_before_environment_hooks() -> None:
@@ -90,112 +38,18 @@ def test_revoked_invocation_rejected_before_environment_hooks() -> None:
     environment.prepare_env.assert_not_called()
 
 
-def test_unknown_parent_command_rejected_before_environment_hooks(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    owner = CommandSupervisor.start()
-    try:
-        attachment = {**owner.attachment, "parent": "missing-command"}
-        for name, key in zip(
-            COMMAND_ATTACHMENT_ENV, ("socket", "secret", "scope", "parent"), strict=True
-        ):
-            monkeypatch.setenv(name, attachment[key])
-        environment = Mock(env={}, public_env=())
-        with pytest.raises(CommandOwnershipError):
-            run_command(environment, ["not-launched"])
-        environment.wrap_command.assert_not_called()
-    finally:
-        owner.finish(time.monotonic() + 5)
-
-
-def test_cli_invalid_target_redacts_attachment_value(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    secret = "synthetic-cli-capability"
-    monkeypatch.setattr(
-        command_supervisor, "attachment_sensitive_values", lambda: (secret,)
-    )
-
-    assert cli._op_run_managed(argparse.Namespace(target=secret)) == 1
-
-    assert secret not in capsys.readouterr().err
-
-
-@pytest.mark.parametrize("inherited", [False, True])
-@pytest.mark.parametrize("phase", ["bootstrap", "execute"])
-def test_cli_runtime_failure_redacts_active_capability(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    inherited: bool,
-    phase: str,
-) -> None:
-    sensitive: set[str] = set()
-    original_values = command_supervisor.attachment_sensitive_values
-
-    def capture_values() -> tuple[str, ...]:
-        values = original_values()
-        sensitive.update(values)
-        return values
-
-    monkeypatch.setattr(
-        command_supervisor, "attachment_sensitive_values", capture_values
-    )
-    monkeypatch.setattr(OperationDefinition, "_registry", {})
-    monkeypatch.setattr(OperationDefinition, "_name_collisions", [])
-    module_name = "cli_capability_failure"
-    failure = (
-        f'raise RuntimeError("{phase} failed " '
-        '+ " ".join(attachment_sensitive_values()))'
-    )
-    source = (
-        "from artisan.utils.command_supervisor import attachment_sensitive_values\n"
-    )
-    if phase == "bootstrap":
-        source += failure + "\n"
-    else:
-        source += (
-            "from artisan.operations.examples.data_generator import DataGenerator\n"
-            "class FailingOperation(DataGenerator):\n"
-            "    def execute_function(self, inputs):\n"
-            f"        {failure}\n"
-        )
-    (tmp_path / f"{module_name}.py").write_text(source)
-    monkeypatch.syspath_prepend(str(tmp_path))
-    args = argparse.Namespace(
-        target=f"{module_name}:FailingOperation",
-        inputs="{}",
-        params="{}",
-        execute_dir=str(tmp_path),
-    )
-    try:
-        with ExitStack() as stack:
-            if inherited:
-                stack.enter_context(managed_invocation())
-            assert cli._op_run(args) == 1
-    finally:
-        sys.modules.pop(module_name, None)
-
-    stderr = capsys.readouterr().err
-    assert sensitive
-    assert all(value not in stderr for value in sensitive)
-    assert f"RuntimeError: {phase} failed" in stderr
-    assert "<redacted>" in stderr
-
-
-def test_invalid_worker_attachment_prevents_payload_deserialization(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_closed_scope_prevents_payload_deserialization(tmp_path: Path) -> None:
     marker = tmp_path / "deserialized"
 
     class Payload:
-        def __reduce__(self) -> tuple[Any, tuple[str]]:
+        def __reduce__(self) -> tuple[object, tuple[str]]:
             return marker.write_text, ("user code ran",)
 
     call = serialize_process_call(lambda value: value, Payload())
-    monkeypatch.setenv(COMMAND_ATTACHMENT_ENV[1], "synthetic-worker-capability")
-    with pytest.raises(CommandOwnershipError):
-        execute_process_call(call)
+    with managed_invocation():
+        close_command_scope()
+        with pytest.raises(CommandOwnershipError):
+            execute_process_call(call)
     assert not marker.exists()
 
 

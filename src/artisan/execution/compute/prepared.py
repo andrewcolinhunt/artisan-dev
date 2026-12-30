@@ -44,7 +44,6 @@ from artisan.schemas.execution.command_witness import PreparedCommandWitness
 from artisan.schemas.execution.gpu import NativeGPUAllocation
 from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
 from artisan.schemas.specs.input_models import ExecuteInput
-from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
 from artisan.utils.external_tools import (
     ExternalToolError,
     _ContainerCommandEnvironment,
@@ -73,7 +72,6 @@ def freeze_runtime_injections(environment: Mapping[str, str]) -> Mapping[str, st
         "VIRTUAL_ENV",
         LOCAL_SOFTWARE_ENV,
         PROGRESS_FILE_ENV,
-        *COMMAND_ATTACHMENT_ENV,
         *CALLBACK_ENV,
     }
     if reserved & injections.keys() or any(
@@ -98,7 +96,6 @@ class PreparedCommandEnvironment:
     """Activate an admitted prefix with explicit runtime values applied last.
 
     Ambient Python, loader, executable and credential paths are never copied.
-    The command supervisor injects its transient ownership capability separately.
     """
 
     target: PreparedNativeEnvironment

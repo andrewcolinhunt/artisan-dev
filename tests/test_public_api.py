@@ -601,8 +601,8 @@ def test_removed_execution_contracts_have_no_compatibility_exports(
 @pytest.mark.parametrize(
     "module_name",
     [
-        "artisan.utils._command_supervisor",
         "artisan.utils._command_tree",
+        "artisan.utils._docker_supervisor",
         "artisan.execution.environments.observed_worker",
     ],
 )
@@ -617,10 +617,3 @@ def test_subprocess_entry_modules_avoid_eager_heavy_imports(module_name: str) ->
         "assert not loaded, f'Unexpectedly imported: {sorted(loaded)}'"
     )
     subprocess.run([sys.executable, "-I", "-c", program], check=True, timeout=20)
-
-
-def test_command_attachment_env_reexported_from_configuration_secrets() -> None:
-    from artisan.utils._attachment_env import COMMAND_ATTACHMENT_ENV as internal_env
-    from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
-
-    assert COMMAND_ATTACHMENT_ENV is internal_env

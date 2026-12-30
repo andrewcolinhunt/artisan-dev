@@ -12,7 +12,6 @@ import pytest
 from fixtures.commands import IdentityCommandEnvironment
 from pydantic import ValidationError
 
-from artisan.execution.recording import commands as commands_mod
 from artisan.execution.recording.commands import (
     CommandRecorder,
     capture_commands,
@@ -25,7 +24,6 @@ from artisan.schemas.execution.command_record import (
     CommandRecording,
 )
 from artisan.utils.command_supervisor import managed_invocation
-from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV as ATTACHMENT_ENV
 from artisan.utils.external_tools import ExternalToolError, run_command
 
 
@@ -60,61 +58,6 @@ def _recording(*commands: CommandRecord, omitted: int = 0) -> CommandRecording:
         omitted_missing_invocations=0,
         unavailable_reason=None,
     )
-
-
-def test_partial_inherited_attachment_is_sensitive_without_environment_hints(
-    monkeypatch,
-):
-    secret = "opaque-owner-capability"
-    for name in ATTACHMENT_ENV:
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv(ATTACHMENT_ENV[1], secret)
-    recorder = CommandRecorder()
-    environment = IdentityCommandEnvironment(env={ATTACHMENT_ENV[1]: secret})
-    attempt = recorder.begin(environment, ["tool", secret], ["tool", secret], None, ())
-    attempt.finish("succeeded", 0)
-    record = recorder.snapshot().commands[0]
-    assert secret not in recorder.snapshot().model_dump_json()
-    assert record.required_environment == []
-    assert record.environment.variable_names == []
-    assert sanitize_diagnostic({"message": [secret]}) == {"message": ["<redacted>"]}
-
-
-def test_recorder_learns_new_scope_capability_even_through_public_alias(monkeypatch):
-    monkeypatch.setattr(commands_mod, "attachment_sensitive_values", lambda: ())
-    recorder = CommandRecorder()
-    secret = "new-scope-capability"
-    monkeypatch.setattr(commands_mod, "attachment_sensitive_values", lambda: (secret,))
-    assert recorder.sanitize(f"failure: {secret}") == "failure: <redacted>"
-    environment = IdentityCommandEnvironment(
-        env={"PUBLIC_ALIAS": secret}, public_env=("PUBLIC_ALIAS",)
-    )
-    argv = ["tool", secret]
-    attempt = recorder.begin(environment, argv, argv, None, ())
-    attempt.finish("succeeded", 0)
-    assert secret not in recorder.snapshot().model_dump_json()
-    assert recorder.snapshot().commands[0].argv == ["tool", "<redacted>"]
-    assert environment.env["PUBLIC_ALIAS"] == secret
-    assert argv[-1] == secret
-
-
-def test_configuration_diagnostics_inherit_scope_secret_policy(monkeypatch):
-    from artisan.execution.recording.durable import (
-        configuration_recorder,
-        sanitize_error_envelope,
-        sanitize_metadata,
-    )
-
-    secret = "durable-owner-capability"
-    monkeypatch.setattr(commands_mod, "attachment_sensitive_values", lambda: (secret,))
-    params = {"public_alias": secret}
-    recorder = configuration_recorder(params=params)
-    assert recorder.sanitize_json(params) == {"public_alias": "<redacted>"}
-    assert sanitize_metadata(recorder, {"message": secret}) == {"message": "<redacted>"}
-    assert sanitize_error_envelope(recorder, {"message": secret}) == {
-        "message": "<redacted>"
-    }
-    assert params == {"public_alias": secret}
 
 
 @pytest.mark.parametrize("capture_first", [False, True])
@@ -209,10 +152,10 @@ def test_interruption_finalizes_and_preserves_cleanup(stream):
     process.communicate.side_effect = KeyboardInterrupt
     with (
         capture_commands() as recorder,
-        patch("artisan.utils.external_tools.ManagedCommand", return_value=process),
+        patch("artisan.utils.external_tools.ManagedProcess", return_value=process),
         patch(
-            "artisan.utils.external_tools.command_attachment",
-            return_value=nullcontext({"secret": "mock-owner-capability"}),
+            "artisan.utils.external_tools.command_scope",
+            return_value=nullcontext(Mock()),
         ),
         pytest.raises(KeyboardInterrupt),
     ):
@@ -286,11 +229,11 @@ def test_environment_wrapping_records_exact_adapter_argv():
     with (
         capture_commands() as recorder,
         patch(
-            "artisan.utils.external_tools.ManagedCommand", return_value=process
+            "artisan.utils.external_tools.ManagedProcess", return_value=process
         ) as launch,
         patch(
-            "artisan.utils.external_tools.command_attachment",
-            return_value=nullcontext({"secret": "mock-owner-capability"}),
+            "artisan.utils.external_tools.command_scope",
+            return_value=nullcontext(Mock()),
         ),
     ):
         run_command(environment, ["tool", "input"], cwd="/work")
@@ -298,7 +241,7 @@ def test_environment_wrapping_records_exact_adapter_argv():
     assert command.environment.identity == {}
     assert command.environment.type == "WrappedCommand"
     assert command.requested_argv == ["tool", "input"]
-    assert launch.call_args.args[1] == [
+    assert launch.call_args.args[0] == [
         "test-launcher",
         "CONFIG=container-secret",
         "tool",
@@ -458,8 +401,6 @@ def test_missing_markers_reach_the_real_one_mib_limit():
 
 
 def test_wrapper_failure_does_not_claim_an_attempt_and_scrubs_diagnostics(monkeypatch):
-    from artisan.execution.recording.commands import sanitize_diagnostic
-
     def fail(*args):
         msg = "wrapping failed for opaque-value"
         raise ValueError(msg)
@@ -504,11 +445,11 @@ def test_prepared_router_records_its_actual_generated_command(tmp_path):
     with (
         capture_commands(operation) as recorder,
         patch(
-            "artisan.utils.external_tools.ManagedCommand", return_value=process
+            "artisan.utils.external_tools.ManagedProcess", return_value=process
         ) as launch,
         patch(
-            "artisan.utils.external_tools.command_attachment",
-            return_value=nullcontext({"secret": "mock-owner-capability"}),
+            "artisan.utils.external_tools.command_scope",
+            return_value=nullcontext(Mock()),
         ),
     ):
         router.route_execute(
@@ -521,7 +462,7 @@ def test_prepared_router_records_its_actual_generated_command(tmp_path):
             str(tmp_path),
         )
     command = recorder.snapshot().commands[0]
-    assert command.argv == launch.call_args.args[1]
+    assert command.argv == launch.call_args.args[0]
     assert command.argv[:3] == ["artisan", "op", "run"]
     assert command.argv[-1] == '{"dataset": ["input.csv"]}'
 

@@ -254,11 +254,11 @@ def test_command_reaches_owner_with_explicit_environment():
     command = MagicMock(returncode=0, launch_seconds=0.01)
     command.communicate.return_value = ("ok", "")
     with patch(
-        "artisan.utils.external_tools.ManagedCommand", return_value=command
+        "artisan.utils.external_tools.ManagedProcess", return_value=command
     ) as launch:
         run_command(ExternalCommandEnvironment(env={"FOO": "bar"}), ["tool"])
-    assert launch.call_args.args[1] == ["tool"]
-    assert launch.call_args.args[2]["FOO"] == "bar"
+    assert launch.call_args.args[0] == ["tool"]
+    assert launch.call_args.args[1]["FOO"] == "bar"
     assert launch.call_args.kwargs["external"] is True
     command.dispose.assert_called_once()
 
@@ -285,7 +285,7 @@ def test_owner_launch_duration_and_single_final_outcome(streaming, outcome, tmp_
     with (
         capture_commands() as recorder,
         patch(
-            "artisan.utils.external_tools.ManagedCommand", return_value=command
+            "artisan.utils.external_tools.ManagedProcess", return_value=command
         ) as launch,
     ):
         if outcome == "launch_failed":
@@ -314,7 +314,7 @@ def test_primary_interruption_preserved_when_cleanup_is_unknown(streaming):
     command.communicate.side_effect = interruption
     command.interrupt.side_effect = lambda error: error.add_note("cleanup unconfirmed")
     with (
-        patch("artisan.utils.external_tools.ManagedCommand", return_value=command),
+        patch("artisan.utils.external_tools.ManagedProcess", return_value=command),
         pytest.raises(KeyboardInterrupt) as caught,
     ):
         run_command(IdentityCommandEnvironment(), ["tool"], stream_output=streaming)
@@ -332,7 +332,7 @@ def test_delayed_launch_failure_keeps_original_error_and_one_record(streaming):
     command.communicate.side_effect = failure
     with (
         capture_commands() as recorder,
-        patch("artisan.utils.external_tools.ManagedCommand", return_value=command),
+        patch("artisan.utils.external_tools.ManagedProcess", return_value=command),
         pytest.raises(FileNotFoundError) as caught,
     ):
         run_command(IdentityCommandEnvironment(), ["missing"], stream_output=streaming)
@@ -355,7 +355,7 @@ def test_interruption_record_survives_cleanup_error():
     command.interrupt.side_effect = failure
     with (
         capture_commands() as recorder,
-        patch("artisan.utils.external_tools.ManagedCommand", return_value=command),
+        patch("artisan.utils.external_tools.ManagedProcess", return_value=command),
         pytest.raises(CommandOwnershipError) as caught,
     ):
         run_command(IdentityCommandEnvironment(), ["tool"])
@@ -531,7 +531,7 @@ def test_post_launch_log_open_failure_interrupts_and_disposes_command(
     command = MagicMock(state="running", returncode=-15, launch_seconds=0.02)
     with (
         capture_commands() as recorder,
-        patch("artisan.utils.external_tools.ManagedCommand", return_value=command),
+        patch("artisan.utils.external_tools.ManagedProcess", return_value=command),
         pytest.raises(FileNotFoundError),
     ):
         run_command(
@@ -550,11 +550,10 @@ def test_post_launch_log_open_failure_interrupts_and_disposes_command(
 
 
 def test_managed_command_separate_pipe_line_buffers_and_callback_error():
-    from artisan.utils.command_supervisor import ManagedCommand, command_attachment
+    from artisan.utils.command_supervisor import ManagedProcess, command_scope
 
-    with command_attachment() as attachment:
-        command = ManagedCommand(
-            attachment,
+    with command_scope() as scope:
+        command = ManagedProcess(
             [
                 sys.executable,
                 "-c",
@@ -569,6 +568,7 @@ def test_managed_command_separate_pipe_line_buffers_and_callback_error():
             None,
             merged=False,
             external=False,
+            scope=scope,
         )
         lines: list[str] = []
         try:
@@ -588,10 +588,9 @@ def test_managed_command_separate_pipe_line_buffers_and_callback_error():
 
     with (
         pytest.raises(RuntimeError, match="callback failed"),
-        command_attachment() as attachment,
+        command_scope() as scope,
     ):
-        failing = ManagedCommand(
-            attachment,
+        failing = ManagedProcess(
             [
                 sys.executable,
                 "-c",
@@ -601,6 +600,7 @@ def test_managed_command_separate_pipe_line_buffers_and_callback_error():
             None,
             merged=False,
             external=False,
+            scope=scope,
         )
         try:
             failing.communicate(fail_on_first)

@@ -27,8 +27,9 @@ from artisan.schemas.execution.worker_transport import (
 )
 from artisan.utils.command_supervisor import (
     CommandOwnershipError,
-    CommandSupervisor,
+    CommandScope,
     OwnershipOutcome,
+    managed_invocation,
 )
 
 
@@ -86,12 +87,11 @@ def test_inert_call_uses_shared_owner_and_never_exposes_unknown_success(
     closure: Literal["closed", "unknown"],
     preserve: bool,
 ) -> None:
-    owner = Mock(spec=CommandSupervisor)
-    owner.attachment = {"secret": "synthetic-owner"}
+    owner = Mock(spec=CommandScope)
     owner.finish.return_value = OwnershipOutcome(closure)
     profile = Mock(spec=LocalWorkerProfile)
     profile.sensitive_values = ()
-    monkeypatch.setattr(CommandSupervisor, "start", lambda: owner)
+    monkeypatch.setattr("artisan.execution.local_call.CommandScope", lambda: owner)
 
     def launch(handle: InertLocalCallHandle, directory: Path) -> bytes:
         (directory / "worker").mkdir()
@@ -99,7 +99,6 @@ def test_inert_call_uses_shared_owner_and_never_exposes_unknown_success(
         context = AssignmentReplyContext.model_validate_json(
             (directory / "reply-context.json").read_bytes()
         )
-        assert "synthetic-owner" in context.sensitive_values
         receipt = SealedDelivery(
             delivery=DeliveryIdentity.new(context.attempt),
             seal_uri="synthetic-seal",
@@ -138,15 +137,14 @@ def test_inert_call_uses_shared_owner_and_never_exposes_unknown_success(
 def test_nested_native_calls_reject_before_allocating_an_independent_owner(
     inert: InertWorkerCall, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
-
-    monkeypatch.setenv(COMMAND_ATTACHMENT_ENV[0], "ambient-parent-owner")
     monkeypatch.setattr(
-        CommandSupervisor,
-        "start",
+        "artisan.execution.local_call.CommandScope",
         lambda: pytest.fail("Nested call created an independent owner"),
     )
-    with pytest.raises(CommandOwnershipError, match="Nested native"):
+    with (
+        managed_invocation(),
+        pytest.raises(CommandOwnershipError, match="Nested native"),
+    ):
         InertLocalCallHandle(
             inert,
             Mock(spec=LocalWorkerProfile),

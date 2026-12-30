@@ -1,29 +1,32 @@
-"""Pack sequential calls into one qualified interpreter with separate unit owners."""
+"""Pack sequential calls into one qualified interpreter with a JSON-lines socketpair."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
 import signal
-import sys
+import socket
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError, Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict
 
+from artisan.execution.assignment_reply import AssignmentReply
 from artisan.execution.compute.prepared import freeze_runtime_injections
 from artisan.execution.exceptions import WorkerExitError
 from artisan.execution.local_call import (
+    CallCommandOwner,
     InertLocalCallHandle,
     InertWorkerCall,
     LocalCallHandle,
@@ -32,28 +35,19 @@ from artisan.execution.local_call import (
 )
 from artisan.execution.local_profile import LocalWorkerProfile
 from artisan.execution.local_worker import LocalAssignmentHandle, LocalAssignmentRequest
-from artisan.execution.unit_command_gate import (
-    PackedUnitGate,
-    PackGateServer,
-    RemoteUnitGate,
-)
 from artisan.execution.worker_reply import execute_call_directory
 from artisan.schemas.execution.assignment import SealedDelivery
 from artisan.schemas.execution.worker_ownership import OwnershipState, WorkerOwner
 from artisan.schemas.orchestration.step_lifecycle import CancellationStatus
-from artisan.utils._command_supervisor import CLEANUP_SECONDS
 from artisan.utils.command_supervisor import (
+    CLEANUP_SECONDS,
     CommandOwnershipError,
-    CommandSupervisor,
-    ManagedCommand,
+    CommandScope,
+    ManagedProcess,
     OwnershipOutcome,
     reject_nested_native_scope,
-    validate_worker_attachment,
 )
-from artisan.utils.configuration_secrets import (
-    COMMAND_ATTACHMENT_ENV,
-    validate_public_env,
-)
+from artisan.utils.configuration_secrets import validate_public_env
 from artisan.utils.external_tools import redact_values
 
 _OUTPUT_LINES = 20
@@ -62,8 +56,8 @@ _OUTPUT_CHARACTERS = 2000
 
 class _UnitEntry(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+    unit_index: int
     directory: Path
-    attachment: dict[str, str]
 
 
 class LocalPackStartupError[ResultT](RuntimeError):
@@ -89,12 +83,71 @@ class _CallFactory[ResultT](Protocol):
         *,
         dispatch: Callable[[LocalCallHandle[ResultT], Path], ResultT],
         worker_owner: WorkerOwner,
-        gate: PackedUnitGate,
+        unit_owner: CallCommandOwner,
     ) -> LocalCallHandle[ResultT]: ...
 
 
+class _PackedUnitOwner:
+    """Per-unit lifecycle and cancellation state coordinated over the pack socketpair."""
+
+    def __init__(self, pack: _LocalPack[Any], unit_index: int) -> None:
+        self._pack = pack
+        self.unit_index = unit_index
+        self.started = False
+        self.cancelled = False
+        self.external = False
+        self.deadline: float | None = None
+        self.outcome: OwnershipOutcome | None = None
+        self.done_event = threading.Event()
+
+    def request_close(self, deadline: float) -> None:
+        self._pack.cancel_unit(self.unit_index, deadline)
+
+    def finish(self, deadline: float) -> OwnershipOutcome:
+        effective = (
+            min(self.deadline, deadline) if self.deadline is not None else deadline
+        )
+        self.done_event.wait(timeout=max(0.0, effective - time.monotonic()))
+        if self.done_event.is_set() and self.outcome is not None:
+            return self.outcome
+        return OwnershipOutcome("unknown", reason="Packed unit cleanup timed out")
+
+
+def _send_json_line(
+    sock: socket.socket, lock: threading.Lock, message: dict[str, Any]
+) -> bool:
+    payload = (json.dumps(message) + "\n").encode("utf-8")
+    with lock:
+        try:
+            sock.sendall(payload)
+        except OSError:
+            return False
+        return True
+
+
+def _iter_json_lines(sock: socket.socket) -> Iterator[dict[str, Any]]:
+    buf = bytearray()
+    while True:
+        try:
+            chunk = sock.recv(65536)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
+        while (idx := buf.find(b"\n")) != -1:
+            raw = bytes(buf[:idx])
+            del buf[: idx + 1]
+            if not raw:
+                continue
+            with contextlib.suppress(UnicodeDecodeError, json.JSONDecodeError):
+                msg = json.loads(raw.decode("utf-8"))
+                if isinstance(msg, dict):
+                    yield msg
+
+
 class _LocalPack[ResultT]:
-    """Own only the shared transport; each handle owns one unit's commands."""
+    """Own the shared packed worker transport; each handle owns one unit's lifecycle."""
 
     def __init__(
         self,
@@ -110,15 +163,15 @@ class _LocalPack[ResultT]:
         self.directory = Path(
             tempfile.mkdtemp(prefix="artisan-pack-", dir=working_root)
         )
-        try:
-            self.owner = CommandSupervisor.start()
-        except BaseException:
-            shutil.rmtree(self.directory)
-            raise
+        self._scope = CommandScope()
         self.ready: dict[LocalCallHandle[ResultT], tuple[Path, Future[ResultT]]] = {}
         self.condition = threading.Condition()
         self.cleanup_lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._control_sock: socket.socket | None = None
         self.handles: list[LocalCallHandle[ResultT]] = []
+        self._handles_by_index: dict[int, LocalCallHandle[ResultT]] = {}
+        self.unit_owners: list[_PackedUnitOwner] = []
         self.failed: BaseException | None = None
         self.outcome: OwnershipOutcome | None = None
         self.current_unit: LocalCallHandle[ResultT] | None = None
@@ -127,21 +180,28 @@ class _LocalPack[ResultT]:
         self._thread: threading.Thread | None = None
         self._finished = threading.Event()
         self._stop = threading.Event()
-        self.gate_endpoint = str(Path(self.owner.root) / "units.sock")
         try:
-            for factory in factories:
-                self.handles.append(
-                    factory(
-                        dispatch=self.dispatch,
-                        worker_owner=self,
-                        gate=PackedUnitGate(self.gate_endpoint, self.start_unit),
-                    )
+            for unit_index, factory in enumerate(factories):
+                owner = _PackedUnitOwner(self, unit_index)
+                with self.condition:
+                    self.unit_owners.append(owner)
+                handle = factory(
+                    dispatch=self.dispatch,
+                    worker_owner=self,
+                    unit_owner=owner,
                 )
+                with self.condition:
+                    self._handles_by_index[unit_index] = handle
+                    self.handles.append(handle)
             self._thread = threading.Thread(target=self.run, name="artisan-local-pack")
             self._thread.start()
         except BaseException as error:
             if isinstance(error, LocalCallStartupError):
-                self.handles.append(cast(LocalCallHandle[ResultT], error.handle))
+                failed_handle = cast(LocalCallHandle[ResultT], error.handle)
+                with self.condition:
+                    if failed_handle not in self.handles:
+                        self._handles_by_index[len(self.handles)] = failed_handle
+                        self.handles.append(failed_handle)
             outcome = self.abort(error, time.monotonic() + CLEANUP_SECONDS)
             outcomes: tuple[OwnershipOutcome, ...] = (outcome,)
             if isinstance(error, CommandOwnershipError):
@@ -173,7 +233,42 @@ class _LocalPack[ResultT]:
         """Close the whole worker only when its controller cancels the pack."""
         self._stop.set()
         if self.ownership_state() != OwnershipState.CLOSED:
-            self.owner.request_close(deadline)
+            self._scope.request_close(deadline)
+
+    def cancel_unit(self, unit_index: int, deadline: float) -> None:
+        """Cancel one unit: skip queued units immediately, or notify active worker."""
+        sock: socket.socket | None = None
+        with self.condition:
+            unit_owner = self.unit_owners[unit_index]
+            unit_owner.cancelled = True
+            unit_owner.deadline = (
+                min(unit_owner.deadline, deadline)
+                if unit_owner.deadline is not None
+                else deadline
+            )
+            if unit_owner.done_event.is_set():
+                return
+            if not unit_owner.started:
+                unit_owner.outcome = OwnershipOutcome("closed")
+                unit_owner.done_event.set()
+                handle = self._handles_by_index.get(unit_index)
+                if handle is None and unit_index < len(self.handles):
+                    handle = self.handles[unit_index]
+                if handle is not None and handle in self.ready:
+                    _dir, reply = self.ready[handle]
+                    if not reply.done():
+                        reply.set_exception(CancelledError())
+                return
+            sock = self._control_sock
+        if sock is not None:
+            _send_json_line(
+                sock,
+                self._send_lock,
+                {
+                    "cancel": unit_index,
+                    "timeout": max(0.0, deadline - time.monotonic()),
+                },
+            )
 
     def abort(self, error: BaseException, deadline: float) -> OwnershipOutcome:
         """Close owned work within one deadline, retaining unsettled unit handles."""
@@ -186,10 +281,11 @@ class _LocalPack[ResultT]:
                 failed = True
         self.fail_pending(error)
         try:
-            self.owner.request_close(deadline)
-            outcome = self.owner.finish(deadline)
+            self._scope.request_close(deadline)
+            outcome = self._scope.finish(deadline, cancelled=True)
         except BaseException:
             outcome = OwnershipOutcome("unknown", reason="Pack startup cleanup failed")
+        self._resolve_remaining_units(outcome)
         for handle in self.handles:
             try:
                 handle.result(timeout=max(0, deadline - time.monotonic()))
@@ -216,6 +312,13 @@ class _LocalPack[ResultT]:
             self._finished.set()
         return outcome
 
+    def _resolve_remaining_units(self, outcome: OwnershipOutcome) -> None:
+        with self.condition:
+            for owner in self.unit_owners:
+                if not owner.done_event.is_set():
+                    owner.outcome = outcome
+                    owner.done_event.set()
+
     def remove_directory(self) -> None:
         with self.cleanup_lock:
             if self.directory.exists():
@@ -226,6 +329,11 @@ class _LocalPack[ResultT]:
         with self.condition:
             if self.failed is not None:
                 raise self.failed
+            owner = handle._owner
+            if isinstance(owner, _PackedUnitOwner):
+                self._handles_by_index.setdefault(owner.unit_index, handle)
+                if owner.cancelled:
+                    raise CancelledError()
             self.ready[handle] = directory, reply
             self.condition.notify_all()
         return reply.result()
@@ -238,13 +346,21 @@ class _LocalPack[ResultT]:
                     reply.set_exception(error)
             self.condition.notify_all()
 
-    def start_unit(self, gate: PackedUnitGate) -> None:
-        """Time the unit that the worker is about to load."""
+    def start_unit(self, unit_index: int) -> Literal["allow", "skip_cancelled", "stop"]:
+        """Admit a unit before the worker loads it, starting its per-unit timer."""
         with self.condition:
-            if self.timed_out:
-                raise CancelledError()
-            self.current_unit = next(item for item in self.handles if item.gate is gate)
+            owner = self.unit_owners[unit_index]
+            if self.timed_out or self._stop.is_set():
+                return "stop"
+            if owner.cancelled:
+                if not owner.done_event.is_set():
+                    owner.outcome = OwnershipOutcome("closed")
+                    owner.done_event.set()
+                return "skip_cancelled"
+            owner.started = True
+            self.current_unit = self.handles[unit_index]
             self.start_timer(self.current_unit)
+            return "allow"
 
     def start_timer(self, handle: LocalCallHandle[ResultT]) -> None:
         self.stop_timer()
@@ -260,12 +376,7 @@ class _LocalPack[ResultT]:
                 self.unit_timer.cancel()
 
     def time_out(self, handle: LocalCallHandle[ResultT]) -> None:
-        """Close a worker whose unit is over the limit, or that outlives its last unit.
-
-        An operation can leave a thread behind that keeps the worker alive after every
-        unit has replied. Those units keep their results. A worker that is between two
-        units continues, and is checked again if it does not start the next one.
-        """
+        """Close a worker whose unit is over the limit, or that outlives its last unit."""
         with self.condition:
             if handle is not self.current_unit:
                 return
@@ -279,7 +390,54 @@ class _LocalPack[ResultT]:
                 self.start_timer(handle)
                 return
             self.timed_out = bool(waiting)
-        self.owner.request_close(time.monotonic() + CLEANUP_SECONDS)
+        self._scope.request_close(time.monotonic() + CLEANUP_SECONDS)
+
+    def _serve_control(self, sock: socket.socket) -> None:
+        for msg in _iter_json_lines(sock):
+            if "start" in msg:
+                unit = int(msg["start"])
+                decision = self.start_unit(unit)
+                if decision == "allow":
+                    reply_msg: dict[str, Any] = {"allow": True, "unit": unit}
+                elif decision == "skip_cancelled":
+                    reply_msg = {"skip_cancelled": True, "unit": unit}
+                else:
+                    reply_msg = {"stop": True, "unit": unit}
+                _send_json_line(sock, self._send_lock, reply_msg)
+            elif "external" in msg:
+                unit = int(msg["external"])
+                with self.condition:
+                    self.unit_owners[unit].external = True
+            elif "done" in msg:
+                unit = int(msg["done"])
+                state = "closed" if msg.get("state") == "closed" else "unknown"
+                self._complete_unit(unit, state, cancelled=bool(msg.get("cancelled")))
+
+    def _complete_unit(self, unit_index: int, state: str, *, cancelled: bool) -> None:
+        with self.condition:
+            handle = self.handles[unit_index]
+            owner = self.unit_owners[unit_index]
+            if not self.timed_out:
+                self.collect()
+            if handle in self.ready:
+                _dir, reply = self.ready[handle]
+                if not reply.done():
+                    if state != "closed":
+                        reply.set_exception(CommandOwnershipError())
+                    elif owner.cancelled:
+                        reply.set_exception(CancelledError())
+            owner.outcome = OwnershipOutcome(
+                "closed" if state == "closed" else "unknown",
+                external=owner.external,
+            )
+            owner.done_event.set()
+
+    def _has_lost_external_unit(self) -> bool:
+        with self.condition:
+            return any(
+                owner.external and not owner.done_event.is_set()
+                for owner in self.unit_owners
+            )
 
     def fail_lost_units(self, returncode: int, error_output: str) -> None:
         """Tell each unit without a reply why, and whether its work had begun."""
@@ -288,19 +446,20 @@ class _LocalPack[ResultT]:
             if self.timed_out and self.time_limit_seconds is not None
             else _exit_cause(returncode)
         )
-        sensitive_values = (
-            self.owner.attachment["secret"],
-            *(value for handle in self.handles for value in handle.sensitive_values),
+        sensitive_values = tuple(
+            value for handle in self.handles for value in handle.sensitive_values
         )
         lines = redact_values(error_output, sensitive_values).splitlines()
         output = "\n".join(lines[-_OUTPUT_LINES:])[-_OUTPUT_CHARACTERS:]
         with self.condition:
-            for handle, (_directory, reply) in self.ready.items():
+            for idx, handle in enumerate(self.handles):
+                if handle not in self.ready:
+                    continue
+                _directory, reply = self.ready[handle]
                 if not reply.done():
-                    assert handle.gate is not None
                     reply.set_exception(
                         WorkerExitError(
-                            cause, output=output, started=handle.gate.started
+                            cause, output=output, started=self.unit_owners[idx].started
                         )
                     )
 
@@ -319,8 +478,11 @@ class _LocalPack[ResultT]:
                     reply.set_exception(error)
 
     def run(self) -> None:
-        process: ManagedCommand | None = None
-        gates: PackGateServer | None = None
+        process: ManagedProcess | None = None
+        ctrl_sock: socket.socket | None = None
+        worker_sock: socket.socket | None = None
+        control_thread: threading.Thread | None = None
+        stderr = ""
         try:
             with self.condition:
                 while any(
@@ -328,8 +490,8 @@ class _LocalPack[ResultT]:
                     for handle in self.handles
                 ):
                     self.condition.wait(0.05)
-            entries = []
-            for handle in self.handles:
+            entries: list[_UnitEntry] = []
+            for idx, handle in enumerate(self.handles):
                 if handle not in self.ready:
                     continue
                 directory, reply = self.ready[handle]
@@ -337,16 +499,12 @@ class _LocalPack[ResultT]:
                     handle._check_cancelled()
                 except CancelledError as error:
                     reply.set_exception(error)
+                    self.unit_owners[idx].outcome = OwnershipOutcome("closed")
+                    self.unit_owners[idx].done_event.set()
                     continue
-                assert handle.gate is not None
-                entries.append(
-                    _UnitEntry(directory=directory, attachment=handle.gate.attachment)
-                )
+                entries.append(_UnitEntry(unit_index=idx, directory=directory))
             if not entries:
                 return
-            gates = PackGateServer(
-                self.gate_endpoint, [h.gate for h in self.handles if h.gate is not None]
-            )
             index = self.directory / "units.json"
             _write_private(
                 index,
@@ -357,6 +515,10 @@ class _LocalPack[ResultT]:
             environment = self.profile.environment(
                 self.directory / "launcher", self.runtime_env
             )
+            if self._stop.is_set():
+                raise CancelledError()
+            ctrl_sock, worker_sock = socket.socketpair()
+            os.set_inheritable(worker_sock.fileno(), True)
             command = environment.wrap_command(
                 [
                     "python",
@@ -364,48 +526,76 @@ class _LocalPack[ResultT]:
                     "-m",
                     __name__,
                     str(index),
+                    "--control-fd",
+                    str(worker_sock.fileno()),
                 ]
             )
             variables = environment.prepare_env()
             if self._stop.is_set():
                 raise CancelledError()
-            process = ManagedCommand(
-                self.owner.attachment,
-                command,
-                variables,
-                str(self.directory),
-                merged=False,
-                external=False,
+            with self.condition:
+                self._control_sock = ctrl_sock
+            control_thread = threading.Thread(
+                target=self._serve_control,
+                args=(ctrl_sock,),
+                name="artisan-pack-control",
+                daemon=True,
             )
-            _stdout, stderr = process.communicate(
-                on_line=self.collect, decode_errors="replace"
-            )
+            control_thread.start()
+            try:
+                process = ManagedProcess(
+                    command,
+                    variables,
+                    str(self.directory),
+                    merged=False,
+                    external=False,
+                    scope=self._scope,
+                    extra_fds=(worker_sock.fileno(),),
+                )
+            finally:
+                worker_sock.close()
+                worker_sock = None
+            try:
+                _stdout, stderr = process.communicate(decode_errors="replace")
+            except CancelledError:
+                if not self.timed_out and not all(
+                    reply.done() for _dir, reply in self.ready.values()
+                ):
+                    raise
+            if control_thread is not None:
+                control_thread.join(timeout=CLEANUP_SECONDS)
             self.collect()
-            assert process.returncode is not None
             if not all(reply.done() for _directory, reply in self.ready.values()):
-                self.owner.request_close(time.monotonic() + CLEANUP_SECONDS)
-                self.fail_lost_units(process.returncode, stderr)
+                self._scope.request_close(time.monotonic() + CLEANUP_SECONDS)
+                self.fail_lost_units(process.returncode or 0, stderr)
         except BaseException as error:
-            self.owner.request_close(time.monotonic() + CLEANUP_SECONDS)
+            self._scope.request_close(time.monotonic() + CLEANUP_SECONDS)
             if process is not None:
                 process.interrupt(error)
             self.fail_pending(error)
         finally:
             try:
-                try:
-                    if gates is not None:
-                        gates.close()
-                finally:
-                    self.stop_timer()
-                    self.finish_transport(process)
+                with self.condition:
+                    self._control_sock = None
+                if worker_sock is not None:
+                    with contextlib.suppress(OSError):
+                        worker_sock.close()
+                if ctrl_sock is not None:
+                    with contextlib.suppress(OSError):
+                        ctrl_sock.close()
+                if control_thread is not None and control_thread.is_alive():
+                    control_thread.join(timeout=1.0)
+                self.stop_timer()
+                self.finish_transport(process)
             finally:
                 self.fail_pending(
                     CommandOwnershipError("Packed worker did not complete this unit")
                 )
                 self._finished.set()
 
-    def finish_transport(self, process: ManagedCommand | None) -> None:
+    def finish_transport(self, process: ManagedProcess | None) -> None:
         """Publish closure only after transport collection and scratch removal."""
+        lost_external = self._has_lost_external_unit()
         failed = False
         try:
             if process is not None:
@@ -413,7 +603,13 @@ class _LocalPack[ResultT]:
         except BaseException:
             failed = True
         try:
-            outcome = self.owner.finish(time.monotonic() + CLEANUP_SECONDS)
+            outcome = self._scope.finish(time.monotonic() + CLEANUP_SECONDS)
+            if lost_external:
+                outcome = OwnershipOutcome(
+                    "unknown",
+                    external=True,
+                    reason="External command cleanup could not be confirmed after worker exit",
+                )
             with self.condition:
                 if outcome.state == "closed" and (
                     self.outcome is None or self.outcome.state != "unknown"
@@ -425,7 +621,8 @@ class _LocalPack[ResultT]:
             outcome = OwnershipOutcome(
                 "unknown", reason="Pack transport cleanup failed"
             )
-        self.record_outcome(outcome)
+        recorded = self.record_outcome(outcome)
+        self._resolve_remaining_units(recorded)
 
 
 def _exit_cause(returncode: int) -> str:
@@ -514,11 +711,6 @@ def launch_inert_calls(
     payload decoding happens in this launcher. Native Python cannot be forcibly
     cancelled per unit while sharing an interpreter; whole-worker closure is
     available through each handle's retained worker owner.
-
-    Providers may supply selected literal allocation variables. These are launch
-    observations, not software identity; import/loader/ownership overrides reject
-    before any owner starts. Every value is redacted from replies unless
-    ``public_runtime_env`` names it.
     """
     reject_nested_native_scope()
     injections = freeze_runtime_injections(runtime_env or {})
@@ -584,28 +776,134 @@ def _launch_packs[ResultT](
     return tuple(handle for pack in packs for handle in pack.handles)
 
 
+def _reply_is_ownership_error(encoded: bytes) -> bool:
+    try:
+        return AssignmentReply.model_validate_json(encoded).kind == "ownership"
+    except ValueError:
+        return False
+
+
 def main() -> None:
-    """Validate each unit attachment and header before loading its live payload."""
+    """Run sequential packed units coordinated over a bidirectional JSON-lines socketpair."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("index", type=Path)
+    parser.add_argument("--control-fd", type=int, required=True)
     args = parser.parse_args()
-    if not all(key in os.environ for key in COMMAND_ATTACHMENT_ENV):
-        msg = "Packed worker requires transport ownership"
-        raise ValueError(msg)
-    validate_worker_attachment()
+
     entries = [
         _UnitEntry.model_validate(value)
         for value in json.loads(args.index.read_bytes())
     ]
-    for entry in entries:
-        encoded = execute_call_directory(
-            entry.directory, attachment=RemoteUnitGate(entry.attachment)
-        )
-        temporary = entry.directory / "reply.pending"
-        _write_private(temporary, encoded)
-        temporary.replace(entry.directory / "reply.json")
-        sys.stdout.write("Packed unit completed\n")
-        sys.stdout.flush()
+    sock = socket.socket(fileno=args.control_fd)
+    os.set_inheritable(sock.fileno(), False)
+
+    scopes = {entry.unit_index: CommandScope() for entry in entries}
+    start_events = {entry.unit_index: threading.Event() for entry in entries}
+    start_decisions: dict[int, Literal["allow", "skip", "stop"]] = {}
+    send_lock = threading.Lock()
+    closed = threading.Event()
+
+    def _make_external_hook(idx: int) -> Callable[[], None]:
+        def _notify() -> None:
+            _send_json_line(sock, send_lock, {"external": idx})
+
+        return _notify
+
+    for unit_index, scope in scopes.items():
+        scope._on_external = _make_external_hook(unit_index)
+
+    def _read_control() -> None:
+        try:
+            for msg in _iter_json_lines(sock):
+                if msg.get("allow") and "unit" in msg:
+                    unit = int(msg["unit"])
+                    start_decisions[unit] = "allow"
+                    if unit in start_events:
+                        start_events[unit].set()
+                elif msg.get("skip_cancelled") and "unit" in msg:
+                    unit = int(msg["unit"])
+                    start_decisions[unit] = "skip"
+                    if unit in start_events:
+                        start_events[unit].set()
+                elif msg.get("stop") and "unit" in msg:
+                    unit = int(msg["unit"])
+                    start_decisions[unit] = "stop"
+                    if unit in start_events:
+                        start_events[unit].set()
+                elif "cancel" in msg:
+                    unit = int(msg["cancel"])
+                    timeout = float(msg.get("timeout", CLEANUP_SECONDS))
+                    if unit in scopes:
+                        scopes[unit].request_close(time.monotonic() + timeout)
+        finally:
+            closed.set()
+            for unit, event in start_events.items():
+                start_decisions.setdefault(unit, "stop")
+                event.set()
+            deadline = time.monotonic() + CLEANUP_SECONDS
+            for scope in scopes.values():
+                scope.request_close(deadline)
+
+    reader = threading.Thread(
+        target=_read_control, name="artisan-pack-worker-control", daemon=True
+    )
+    reader.start()
+    try:
+        for entry in entries:
+            unit = entry.unit_index
+            if not _send_json_line(sock, send_lock, {"start": unit}):
+                break
+            start_events[unit].wait()
+            decision = start_decisions.get(unit, "stop")
+            if closed.is_set() or decision == "stop":
+                break
+            if decision == "skip":
+                scopes[unit].finish(time.monotonic() + CLEANUP_SECONDS, cancelled=True)
+                _send_json_line(
+                    sock,
+                    send_lock,
+                    {"done": unit, "state": "closed", "cancelled": True},
+                )
+                continue
+
+            unit_scope = scopes[unit]
+            encoded: bytes | None = None
+            unknown = False
+            try:
+                encoded = execute_call_directory(entry.directory, scope=unit_scope)
+                if _reply_is_ownership_error(encoded):
+                    unknown = True
+            except CancelledError:
+                pass
+            except CommandOwnershipError:
+                unknown = True
+            finally:
+                outcome = unit_scope.finish(
+                    unit_scope.deadline or time.monotonic() + CLEANUP_SECONDS,
+                    cancelled=unit_scope.cancelled,
+                )
+                if outcome.state != "closed":
+                    unknown = True
+
+            if encoded is not None and not unit_scope.cancelled:
+                temporary = entry.directory / "reply.pending"
+                _write_private(temporary, encoded)
+                temporary.replace(entry.directory / "reply.json")
+            _send_json_line(
+                sock,
+                send_lock,
+                {
+                    "done": unit,
+                    "state": "unknown" if unknown else "closed",
+                    "cancelled": unit_scope.cancelled,
+                },
+            )
+    finally:
+        with contextlib.suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            sock.close()
+        reader.join(timeout=1.0)
 
 
 if __name__ == "__main__":

@@ -1217,8 +1217,8 @@ def test_invoke_unit_input_cancellation_allows_warm_reuse_when_closed(
         monkeypatch.setattr(unit_worker, "_download_inputs", cancel_download)
     elif phase == "executing_closed":
 
-        def cancel_inner_dir(_directory: Path, *, attachment: object) -> bytes:
-            del attachment
+        def cancel_inner_dir(_directory: Path, *, scope: object) -> bytes:
+            del scope
             raise InputCancellation()
 
         monkeypatch.setattr(inert_worker, "execute_call_directory", cancel_inner_dir)

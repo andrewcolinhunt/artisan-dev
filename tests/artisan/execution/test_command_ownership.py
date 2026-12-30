@@ -59,15 +59,12 @@ class _OwnedCreator(OperationDefinition):
 
 
 def _lose_owner(executor: Executor | None = None) -> None:
-    """Destroy this test's exact supervisor while it has no active commands."""
+    """Mark this test's active scope uncertain without active commands."""
     scope = (
         executor._invocation if executor is not None else command_supervisor._current
     )
     assert scope is not None
-    assert scope.owner is not None
-    assert scope.owner.process.poll() is None
-    scope.owner.process.kill()
-    scope.owner.process.wait(timeout=5)
+    scope.mark_uncertain()
     with pytest.raises(command_supervisor.CommandOwnershipError):
         command_supervisor.check_command_scope()
 
@@ -177,7 +174,7 @@ def test_creator_phases_share_supervisor_and_record_subtree_success(
 ) -> None:
     diagnostics = DeliveryRecorder(sensitive_values=())
     executor = Executor(working_root=tmp_path / "owned-work", diagnostics=diagnostics)
-    attachments: list[str] = []
+    scopes: list[object] = []
     for method in ("preprocess", "execute_function", "postprocess"):
         original = getattr(_OwnedCreator, method)
 
@@ -186,7 +183,7 @@ def test_creator_phases_share_supervisor_and_record_subtree_success(
         ) -> Any:
             scope = command_supervisor._current
             assert scope is not None
-            attachments.append(scope.attachment["socket"])
+            scopes.append(scope._parent)
 
             def command() -> None:
                 result = run_command(
@@ -209,8 +206,8 @@ def test_creator_phases_share_supervisor_and_record_subtree_success(
         result = _creator(executor)
         assert len(result.result.artifacts["metrics"]) == 1
     assert executor.cleanup_complete
-    assert len(attachments) == 3
-    assert len(set(attachments)) == 1
+    assert len(scopes) == 3
+    assert len(set(scopes)) == 1
     recording = diagnostics.invocations[0].command_recording
     assert len(recording.commands) == (6 if joined_threads else 3)
     assert all(command.outcome == "succeeded" for command in recording.commands)

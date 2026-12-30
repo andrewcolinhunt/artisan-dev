@@ -43,7 +43,6 @@ from artisan.schemas.specs.input_models import (
     PreprocessInput,
 )
 from artisan.utils import command_supervisor
-from artisan.utils.configuration_secrets import COMMAND_ATTACHMENT_ENV
 from artisan.utils.external_tools import ExternalToolError, run_command
 from artisan.utils.hashing import compute_content_digest
 
@@ -253,7 +252,7 @@ def test_run_operation_fileless_native_and_composite_have_no_runtime_setup(
 ) -> None:
     monkeypatch.setattr(tempfile, "mkdtemp", _forbid_setup)
     monkeypatch.setattr(invocation, "create_sandbox", _forbid_setup)
-    monkeypatch.setattr(command_supervisor.CommandSupervisor, "start", _forbid_setup)
+    monkeypatch.setattr(command_supervisor.ManagedProcess, "__init__", _forbid_setup)
     _FilelessTransform.processes.clear()
     source = structure(3)
     result = run_operation(definition, inputs={"structure": [source, source]})
@@ -513,7 +512,7 @@ def test_run_operation_nested_fileless_calls_have_distinct_occurrences(
                 "values": PerArtifact([coordinate(child.artifacts["structure"][0])])
             }
 
-    monkeypatch.setattr(command_supervisor.CommandSupervisor, "start", _forbid_setup)
+    monkeypatch.setattr(command_supervisor.ManagedProcess, "__init__", _forbid_setup)
     monkeypatch.setattr(invocation.InvocationPaths, "create", _forbid_setup)
     source = structure(1)
     result = run_operation(Parent, inputs={"structure": [source]})
@@ -780,36 +779,24 @@ def test_run_operation_caught_child_cleanup_failure_prevents_success(
 
     error_type = command_supervisor.CommandOwnershipError
     unknown = "cleanup could not be confirmed"
-    if managed:
-        request = command_supervisor._Connection.request
-        injected = False
+    finish = command_supervisor.CommandScope.finish
+    injected = False
 
-        def unconfirmed_close(
-            connection: command_supervisor._Connection, kind: str, **kwargs: Any
-        ) -> dict[str, Any]:
-            nonlocal injected
-            response = request(connection, kind, **kwargs)
-            if kind == "close" and not injected:
-                assert response["state"] == "closed"
-                injected = True
-                return response | {"state": "unknown"}
-            return response
-
-        monkeypatch.setattr(
-            command_supervisor._Connection, "request", unconfirmed_close
-        )
-    else:
-        finish = command_supervisor.CommandSupervisor.finish
-
-        def unconfirmed_finish(
-            owner: command_supervisor.CommandSupervisor, deadline: float
-        ) -> command_supervisor.OwnershipOutcome:
-            assert finish(owner, deadline).state == "closed"
+    def unconfirmed_finish(
+        scope: command_supervisor.CommandScope,
+        deadline: float | None = None,
+        *,
+        cancelled: bool = False,
+    ) -> command_supervisor.OwnershipOutcome:
+        nonlocal injected
+        outcome = finish(scope, deadline, cancelled=cancelled)
+        if not injected:
+            assert outcome.state == "closed"
+            injected = True
             return command_supervisor.OwnershipOutcome("unknown")
+        return outcome
 
-        monkeypatch.setattr(
-            command_supervisor.CommandSupervisor, "finish", unconfirmed_finish
-        )
+    monkeypatch.setattr(command_supervisor.CommandScope, "finish", unconfirmed_finish)
 
     class Child(_Generate):
         name = "direct_unconfirmed_cleanup_child"
@@ -848,28 +835,22 @@ def test_run_operation_caught_child_cleanup_failure_prevents_success(
     assert run_operation(_Generate).success
 
 
-def test_run_operation_lazy_owner_uncertainty_blocks_later_children() -> None:
+def test_run_operation_uncertain_unit_scope_blocks_later_children() -> None:
     error_type = command_supervisor.CommandOwnershipError
     rejected = False
-
-    class UncertainGate:
-        def check(self) -> None:
-            pass
-
-        def activate(self) -> command_supervisor.Attachment:
-            msg = "Could not confirm command owner activation"
-            raise error_type(msg)
 
     class Child(_Generate):
         name = "direct_lazy_owner_child"
 
         def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
-            run_command(IdentityCommandEnvironment(), [sys.executable, "-c", "pass"])
-            return super().execute_function(inputs)
+            command_supervisor.mark_active_invocation_uncertain()
+            msg = "Could not confirm command owner activation"
+            raise error_type(msg)
 
+    scope = command_supervisor.CommandScope()
     with (
         pytest.raises(error_type, match="cleanup could not be confirmed"),
-        command_supervisor.attached_worker_unit(UncertainGate()),
+        command_supervisor.attached_worker_unit(scope),
         command_supervisor.managed_invocation(),
     ):
         with pytest.raises(error_type, match="confirm command owner activation"):
@@ -926,20 +907,21 @@ def test_run_operation_owner_cancellation_stops_nested_command(tmp_path: Path) -
             run_operation(Child)
             pytest.fail("The cancelled child returned success")
 
-    def cancel(owner: command_supervisor.CommandSupervisor) -> None:
+    def cancel(scope: command_supervisor.CommandScope) -> None:
         deadline = time.monotonic() + 10
         while not ready.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         assert ready.exists()
-        owner.request_close(time.monotonic() + 5)
+        scope.request_close(time.monotonic() + 5)
 
     with (
         ThreadPoolExecutor(max_workers=1) as pool,
-        pytest.raises((ExecuteFailure, command_supervisor.CommandOwnershipError)),
-        command_supervisor.managed_invocation() as invocation,
+        pytest.raises(
+            (ExecuteFailure, command_supervisor.CommandOwnershipError, CancelledError)
+        ),
+        command_supervisor.managed_invocation() as scope,
     ):
-        assert invocation.owner is not None
-        pending = pool.submit(cancel, invocation.owner)
+        pending = pool.submit(cancel, scope)
         try:
             run_operation(Parent)
         finally:
@@ -964,15 +946,12 @@ def test_run_operation_uncertain_cleanup_prevents_finalization(
         run_operation(_Generate)
 
 
-def test_run_operation_invalid_inherited_ownership_fails_before_phases(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    for key in COMMAND_ATTACHMENT_ENV:
-        monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv(COMMAND_ATTACHMENT_ENV[0], "invalid-attachment")
+def test_run_operation_closed_scope_fails_before_phases() -> None:
     Transform.phase_sizes.clear()
-    with pytest.raises(command_supervisor.CommandOwnershipError):
-        run_operation(Transform, inputs={"structure": [structure(1)]})
+    with command_supervisor.managed_invocation():
+        command_supervisor.close_command_scope()
+        with pytest.raises(command_supervisor.CommandOwnershipError):
+            run_operation(Transform, inputs={"structure": [structure(1)]})
     assert Transform.phase_sizes == []
 
 
@@ -998,7 +977,7 @@ def test_run_operation_empty_command_needs_no_software_or_directory(
 
     monkeypatch.setattr(local_execution, "observe_current_worker", _forbid_setup)
     monkeypatch.setattr(tempfile, "mkdtemp", _forbid_setup)
-    monkeypatch.setattr(command_supervisor.CommandSupervisor, "start", _forbid_setup)
+    monkeypatch.setattr(command_supervisor.ManagedProcess, "__init__", _forbid_setup)
     result = run_operation(EmptyCommand, inputs={"structure": []})
     assert result.artifacts == {"metrics": []}
     assert result.lineage == {"metrics": []}

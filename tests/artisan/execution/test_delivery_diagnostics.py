@@ -1049,24 +1049,37 @@ def test_delivery_captures_exit_zero_stderr_truncates_redacts_and_omits_from_pub
 def test_interrupted_command_retains_prior_stdout_and_stderr_in_closed_diagnostics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from artisan.utils.command_supervisor import ManagedCommand
+    from artisan.utils.command_supervisor import ManagedProcess
     from artisan.utils.external_tools import run_command
 
     log = tmp_path / "tool_output.log"
-    original_poll = ManagedCommand.poll
+    original_communicate = ManagedProcess.communicate
     triggered = False
 
-    def cancel_once_logged(self: ManagedCommand) -> None:
-        nonlocal triggered
-        original_poll(self)
-        if not triggered and log.exists():
-            text = log.read_text()
-            if "before-cancel-out\n" in text and "before-cancel-err\n" in text:
-                triggered = True
-                msg = "cancelled mid-command"
-                raise CancelledError(msg)
+    def cancel_once_logged(
+        self: ManagedProcess,
+        on_line: Any = None,
+        *,
+        decode_errors: str = "strict",
+    ) -> tuple[str, str]:
+        def wrapped_line(line: str) -> None:
+            nonlocal triggered
+            if on_line is not None:
+                on_line(line)
+            if not triggered and log.exists():
+                text = log.read_text()
+                if "before-cancel-out\n" in text and "before-cancel-err\n" in text:
+                    triggered = True
+                    msg = "cancelled mid-command"
+                    raise CancelledError(msg)
 
-    monkeypatch.setattr(ManagedCommand, "poll", cancel_once_logged)
+        return original_communicate(
+            self,
+            wrapped_line,
+            decode_errors=decode_errors,  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(ManagedProcess, "communicate", cancel_once_logged)
     recorder = recording.DeliveryRecorder(sensitive_values=())
     command = [
         sys.executable,

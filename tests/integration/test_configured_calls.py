@@ -128,9 +128,7 @@ def test_caught_nested_cleanup_failure_cannot_publish(tmp_path: Path) -> None:
         name = "nested_uncertain_child"
 
         def execute_function(self, inputs: ExecuteInput) -> dict[str, list[int]]:
-            scope = command_supervisor._current
-            assert scope is not None
-            command_supervisor._record_uncertainty(scope.attachment, ownership_error())
+            command_supervisor.mark_active_invocation_uncertain()
             msg = "Child failed after reporting uncertain cleanup"
             raise ValueError(msg)
 

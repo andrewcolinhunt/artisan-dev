@@ -109,7 +109,6 @@ def observe_current_worker(names: Sequence[str]) -> ObservedWorker:
     from artisan.execution.callback_client import CALLBACK_ENV
     from artisan.execution.local_software import LOCAL_SOFTWARE_ENV
     from artisan.execution.progress import PROGRESS_FILE_ENV
-    from artisan.utils.command_supervisor import strip_internal_attachment
 
     _require_observed_worker_platform()
     executable = Path(sys.executable).absolute()
@@ -123,11 +122,7 @@ def observe_current_worker(names: Sequence[str]) -> ObservedWorker:
         Path(sys.base_prefix),
         _file_digest(executable),
         capture_runtime_compatibility(names),
-        {
-            key: value
-            for key, value in strip_internal_attachment(os.environ).items()
-            if key not in excluded
-        },
+        {key: value for key, value in os.environ.items() if key not in excluded},
     )
     worker.verify()
     return worker
