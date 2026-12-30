@@ -252,7 +252,7 @@ src/artisan/                # Framework (domain-agnostic)
 ├── storage/                # Artifact storage and persistence
 │   ├── cache/              # Cache lookup
 │   ├── core/               # Artifact store, provenance store, fixed store view, table schemas
-│   ├── io/                 # Sealed deliveries, selected terminal plans, verification + repair
+│   ├── io/                 # Bottom-up Delta commits, staged done.json adoption, abandonment, verification + GC/repair
 │   ├── external_access.py  # External artifact descriptor and mount verification
 │   └── publication.py      # Portable read-only publication store export
 ├── utils/                  # Hashing, paths, filenames, external tools, dotenv, logging
@@ -262,7 +262,7 @@ src/artisan/                # Framework (domain-agnostic)
 │   ├── outcomes.py         # Metric schema and unrounded observation readers
 │   ├── reuse.py            # Cache hit/miss explanation (explain_reuse)
 │   └── timing.py           # Timing analytics
-├── cli.py                  # Operation commands, run/status/failure/provenance/reuse inspection, skills, replay + store repair, environment cleanup
+├── cli.py                  # Operation commands, run/status/failure/provenance/reuse inspection, skills, replay + store GC/repair, environment cleanup
 └── errors.py               # ArtisanError base + domain exception hierarchy
 ```
 

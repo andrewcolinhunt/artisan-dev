@@ -279,21 +279,22 @@ direct relations and frozen dependency context supply associated inputs.
 
 ## Storage layout
 
-Provenance and result ownership span several evidence tables:
+Provenance and unit settlement live in four flat Delta tables:
 
 | Table | Path | Contents |
 |-------|------|----------|
-| Retained occurrences and relations | `provenance/retained_*` | Ordered role membership, exact producer attribution, direct relations, collapsed ancestry, and frozen context |
-| Assignment decisions | `provenance/assignment_decisions` | Admission, winning delivery, cancellation, and selected cache sources |
+| Provenance edges | `provenance/edges` | Parent, association, and reference edges per settled unit |
+| Provenance occurrences | `provenance/occurrences` | Ordered input, output, support, and boundary occurrences per settled unit |
+| Provenance context | `provenance/context` | Frozen association, reference, and constant context per settled unit |
+| Orchestration units | `orchestration/units` | Settled unit status, cache match key, and reuse lineage |
 
 All provenance data is written through the
 [staging-commit pattern](storage-and-delta-lake.md#the-staging-commit-pattern):
-workers stage Parquet files, and the orchestrator includes them in a logical
-commit with its artifacts. Edges between artifact IDs are not stored. Readers compute
-them from the accepted relations. Supported readers validate selected ownership,
-membership, and completion. Auditing unrelated historical evidence requires an
-explicit store audit.
-Raw Delta reads bypass that boundary and can show incomplete physical writes.
+workers stage flat provenance Parquet files alongside their artifacts and write
+`done.json` last, and the orchestrator commits them bottom-up before settling
+the unit in `orchestration/units`. Supported readers pin table versions
+top-down and filter by settled units; raw Delta reads bypass that filter and
+can show rows left by an interrupted commit.
 
 ---
 

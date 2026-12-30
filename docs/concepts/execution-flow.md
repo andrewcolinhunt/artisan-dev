@@ -325,43 +325,43 @@ See [Provenance System](provenance-system.md) for the declaration contract.
 
 ## Staging: the contract between workers and orchestrator
 
-Workers never write to shared Delta tables. A worker stages selected
-output content, occurrence membership, lineage, and required external files,
-then writes the `StagedResultManifest` to `retained-result.json` as its final
-write. The receipt identifies the delivery and gives the manifest location and
-digest. The controller verifies the
-admitted owner and file inventory before acceptance.
+Workers never write to shared Delta tables. A worker stages selected output
+content, flat provenance Parquet files, and required external carrier files into
+`staging_root/<pipeline_run_id>/<step_run_id>/unit_<idx>/`, then atomically
+writes `done.json` as its final write. The receipt carries the delivery identity
+and `done_uri`. The controller validates the staged inventory before committing.
 
 This [staging-commit pattern](storage-and-delta-lake.md#the-staging-commit-pattern)
-isolates worker writes and preserves evidence for verification and recovery.
+isolates worker writes and preserves evidence for crash adoption and recovery.
 See the storage page for the full directory layout, sharding strategy, and NFS
 consistency handling.
 
 ### Staging verification
 
-The controller checks the seal, content digests, complete file inventory, and
-output contract before acceptance. Missing, changed, or incomplete evidence
-cannot become an empty successful result. Creator workers are store-blind:
-local and shared-filesystem providers stage deliveries into the configured
-local `staging_root`, while `ModalRunner` downloads sealed deliveries from the
-ephemeral transfer volume into local `staging_root` before controller
-verification. A scheduler completion message alone is insufficient.
+The controller checks `done.json`, staged Parquet schemas and row counts,
+carrier sizes, and output contracts before committing. Missing, changed, or
+incomplete staged files cannot become an empty successful result. Creator
+workers are store-blind: local and shared-filesystem providers stage deliveries
+into the configured local `staging_root`, while `ModalRunner` downloads staged
+deliveries from the ephemeral transfer volume into local `staging_root` before
+controller commit. A scheduler completion message alone is insufficient.
 
 ---
 
 ## Commit: making results visible
 
-The controller records which complete delivery won an admitted unit, seals its
-exact commit plan, and writes the planned effects. Completion follows effect
-verification. The step's terminal plan selects those accepted results, including
-cache reuse. Supported readers validate the selected ownership and completion;
-raw Delta reads can expose unfinished physical writes.
+The controller commits completed unit batches bottom-up: external carriers to
+`files_root`, deduplicated artifact content and index rows, flat provenance
+rows, and finally settled unit rows in `orchestration/units`, followed by
+staging cleanup and a terminal row in `orchestration/steps`. Supported readers
+pin table versions top-down and filter by settled units; raw Delta reads can
+expose uncommitted physical writes from an interrupted commit.
 The authoritative sequence is in
 [Commit ordering](storage-and-delta-lake.md#commit-ordering).
 
-Commit verification reuses identical artifact content and rejects conflicting
-rows under the same ID. Content deduplication preserves distinct occurrences:
-new attempts and cache reuse retain their own recorded membership.
+Commit deduplication reuses identical artifact content by `artifact_id` while
+preserving distinct occurrences: new attempts and cache reuse each record their
+own settled unit and provenance rows.
 
 ### Worker log capture
 
