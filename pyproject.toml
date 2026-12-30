@@ -33,6 +33,7 @@ dependencies = [
     "python-dotenv",
     "PyYAML>=6,<7",
     "rich",
+    "uv>=0.5",
     "xxhash",
 ]
 
@@ -95,6 +96,7 @@ dexterity-artisan = { path = ".", editable = true }
 rich = "*"
 pydantic = "*"
 fsspec = "*"
+uv = ">=0.5"
 
 # Lineage tracking dependencies
 xxhash = "*"           # Fast hashing for file tracking
