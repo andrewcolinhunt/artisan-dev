@@ -1,10 +1,11 @@
-"""Private retained diagnostic projections; optional observations grant no authority."""
+"""Private retained diagnostic projections over flat orchestration/units and steps."""
 
 from __future__ import annotations
 
 import logging
 import os
 from collections.abc import Mapping
+from contextlib import suppress
 from datetime import datetime
 from typing import Any, Literal
 
@@ -17,32 +18,28 @@ from artisan.errors import (
     OutcomeSelectionError,
     StoreIntegrityError,
 )
-from artisan.execution.recording.delivery_diagnostics import read_delivery_diagnostics
+from artisan.execution.recording.delivery_diagnostics import read_unit_diagnostics
 from artisan.orchestration.engine.retained_execution_query import (
     ExecutionMembership,
     _execution_membership,
 )
 from artisan.orchestration.engine.retained_run_status import started_at_by_attempt
+from artisan.schemas.composites.plan import ExecutionRecipe
+from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_state import StepState
 from artisan.storage.core.execution_source import (
-    ExecutionSource,
-    FailedScientificExecutionSource,
-    ScientificExecutionSource,
+    UnitExecutionSource,
     read_execution_source,
 )
+from artisan.storage.core.fixed_store_view import FixedStoreView
 from artisan.storage.core.step_history import (
     read_step_history,
     select_current_steps,
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_read import CandidatePlan, RetainedReadSnapshot
-from artisan.storage.io.step_result_plan import (
-    CurrentStepUnits,
-    StepResultPlan,
-    WholeStepReuse,
-)
+from artisan.storage.io.step_infrastructure_error import read_step_infrastructure_error
 from artisan.utils.log_paths import failure_log_relative_path
 from artisan.utils.path import uri_join, uri_parent
 from artisan.visualization._models import (
@@ -99,27 +96,20 @@ _EXECUTIONS_SCHEMA: dict[str, DataType | DataTypeClass] = {
 def retained_failures(
     committer: RetainedCommitter, *, pipeline_run_id: str | None = None
 ) -> pl.DataFrame:
-    """Preserve every selected failure even when optional observations are absent.
-
-    Current step and ordered unit membership come from the completed selection.
-    Source delivery identities survive reuse. Missing execution timestamps/logs
-    remain null, and failures without an execution acquire no execution ID.
-    """
+    """Report every failure and its reason from orchestration/steps and units."""
     if pipeline_run_id is not None and not pipeline_run_id.strip():
         msg = "Failure inspection needs an explicit nonempty run identity or None"
         raise ValueError(msg)
-    with committer._read_snapshot() as snapshot:
-        lifecycle, attempts = read_step_history(snapshot)
-        states = (
-            select_current_steps(attempts, pipeline_run_id)
-            if pipeline_run_id is not None
-            else [
-                state for state in attempts if state.replay_of_execution_run_id is None
-            ]
-        )
-        return _failure_rows(
-            snapshot, lifecycle, states, original_origins=pipeline_run_id is None
-        )
+    view = FixedStoreView(committer, committer.capture_snapshot())
+    lifecycle, attempts = read_step_history(view)
+    states = (
+        select_current_steps(attempts, pipeline_run_id)
+        if pipeline_run_id is not None
+        else [state for state in attempts if state.replay_of_execution_run_id is None]
+    )
+    return _failure_rows(
+        committer, view, lifecycle, states, original_origins=pipeline_run_id is None
+    )
 
 
 def retained_step_failures(
@@ -132,21 +122,23 @@ def retained_step_failures(
     out_attempt: dict[str, Any] | None = None,
 ) -> pl.DataFrame:
     """Read failure-log membership for one selected step attempt."""
-    with committer._read_snapshot() as snapshot:
-        lifecycle, attempts = read_step_history(snapshot)
-        state = select_step_attempt(
-            attempts,
-            pipeline_run_id=pipeline_run_id,
-            step_name=step_name,
-            step_number=step_number,
-            step_run_id=step_run_id,
-            allow_missing=True,
-        )
-        if state is not None and out_attempt is not None:
-            out_attempt["step_name"] = state.step_name
-            out_attempt["step_number"] = state.step_number
-            out_attempt["step_run_id"] = state.step_run_id
-        return _failure_rows(snapshot, lifecycle, [state] if state is not None else [])
+    view = FixedStoreView(committer, committer.capture_snapshot())
+    lifecycle, attempts = read_step_history(view)
+    state = select_step_attempt(
+        attempts,
+        pipeline_run_id=pipeline_run_id,
+        step_name=step_name,
+        step_number=step_number,
+        step_run_id=step_run_id,
+        allow_missing=True,
+    )
+    if state is not None and out_attempt is not None:
+        out_attempt["step_name"] = state.step_name
+        out_attempt["step_number"] = state.step_number
+        out_attempt["step_run_id"] = state.step_run_id
+    return _failure_rows(
+        committer, view, lifecycle, [state] if state is not None else []
+    )
 
 
 def retained_executions(
@@ -161,19 +153,19 @@ def retained_executions(
     if pipeline_run_id is not None and not pipeline_run_id.strip():
         msg = "Execution inspection requires an explicit nonempty run identity or None"
         raise ValueError(msg)
-    with committer._read_snapshot() as snapshot:
-        _, attempts = read_step_history(snapshot)
-        states = _select_execution_states(
-            attempts,
-            pipeline_run_id=pipeline_run_id,
-            step_name=step_name,
-            step_number=step_number,
-            step_run_id=step_run_id,
-        )
-        rows = [
-            _execution_row(committer, member)
-            for member in _execution_membership(snapshot, states)
-        ]
+    view = FixedStoreView(committer, committer.capture_snapshot())
+    _, attempts = read_step_history(view)
+    states = _select_execution_states(
+        attempts,
+        pipeline_run_id=pipeline_run_id,
+        step_name=step_name,
+        step_number=step_number,
+        step_run_id=step_run_id,
+    )
+    rows = [
+        _execution_row(committer, member)
+        for member in _execution_membership(committer, view, states)
+    ]
     return pl.DataFrame(rows, schema=_EXECUTIONS_SCHEMA)
 
 
@@ -226,15 +218,12 @@ def _execution_row(
 ) -> dict[str, Any]:
     source = member.source
     diagnostic = _scientific_diagnostics(committer, source)
-    if isinstance(source, ScientificExecutionSource):
-        execution_run_id = source.plan.receipt.delivery.delivery_id
-        status = "succeeded"
-        fallback_outcome = "success"
-    else:
-        assert source.unit.failed_delivery is not None
-        execution_run_id = source.unit.failed_delivery.delivery_id
+    if source.is_failed:
         status = "failed"
         fallback_outcome = "science"
+    else:
+        status = "succeeded"
+        fallback_outcome = "success"
     diag_status = (
         "unavailable"
         if diagnostic is None
@@ -247,15 +236,17 @@ def _execution_row(
         "step_number": member.state.step_number,
         "step_name": member.state.step_name,
         "step_run_id": member.state.step_run_id,
-        "execution_run_id": execution_run_id,
-        "operation_name": source.admission.recipe.definition.name,
+        "execution_run_id": source.unit_id,
+        "operation_name": source.recipe.definition.name,
         "unit_index": member.unit_index,
         "status": status,
         "cache_hit": member.cache_hit,
         "outcome": diagnostic.outcome if diagnostic is not None else fallback_outcome,
-        "duration_seconds": diagnostic.duration_seconds
-        if diagnostic is not None
-        else None,
+        "duration_seconds": (
+            diagnostic.duration_seconds
+            if diagnostic is not None
+            else source.duration_seconds
+        ),
         "diagnostics_status": diag_status,
         "gpu_host": (
             diagnostic.gpu_host.model_dump(mode="json")
@@ -319,12 +310,7 @@ def retained_step_logs(
 def retained_delivery_diagnostics(
     committer: RetainedCommitter, execution_run_id: str
 ) -> DeliveryDiagnostics | None:
-    """Read validated ``DeliveryDiagnostics`` for one completed execution.
-
-    Returns None when optional diagnostics are absent.
-    Raises ``FileNotFoundError`` for an unknown execution and
-    ``StoreIntegrityError`` on seal or diagnostic-contract mismatch.
-    """
+    """Read validated ``DeliveryDiagnostics`` for one completed or failed execution."""
     source = read_execution_source(committer, execution_run_id)
     if source is None:
         msg = f"Completed execution {execution_run_id!r} not found"
@@ -333,7 +319,8 @@ def retained_delivery_diagnostics(
 
 
 def _failure_rows(
-    snapshot: RetainedReadSnapshot,
+    committer: RetainedCommitter,
+    view: FixedStoreView,
     lifecycle: pl.DataFrame,
     states: list[StepState],
     *,
@@ -341,15 +328,15 @@ def _failure_rows(
 ) -> pl.DataFrame:
     """Report each failure of the selected attempts once, at its narrowest scope."""
     rows = _execution_failures(
-        snapshot.committer,
-        _execution_membership(snapshot, states),
+        committer,
+        _execution_membership(committer, view, states),
         original_origins=original_origins,
     )
     started_at = started_at_by_attempt(lifecycle)
     for state in states:
         rows.extend(
             _failures_without_execution(
-                snapshot, state, started_at, original_origins=original_origins
+                committer, view, state, started_at, original_origins=original_origins
             )
         )
     return pl.DataFrame(
@@ -358,31 +345,81 @@ def _failure_rows(
 
 
 def _failures_without_execution(
-    snapshot: RetainedReadSnapshot,
+    committer: RetainedCommitter,
+    view: FixedStoreView,
     state: StepState,
     started_at: Mapping[str, datetime],
     *,
     original_origins: bool,
 ) -> list[FailureRow]:
-    """Report one attempt's failed units without an execution, then the step itself."""
+    """Report failed/cancelled units without an execution, then the step itself."""
     if state.status not in {
         StepStatus.PARTIAL,
         StepStatus.FAILED,
         StepStatus.CANCELLED,
     }:
         return []
-    step_run_id, operation = state.step_run_id, state.step_name
+    operation = state.step_name
+    if state.recipe_json:
+        with suppress(ValueError):
+            operation = ExecutionRecipe.model_validate_json(
+                state.recipe_json
+            ).definition.name
+
+    units_df = (
+        view.scan_raw(TablePath.UNITS)
+        .filter(pl.col("step_run_id") == state.step_run_id)
+        .sort("unit_index")
+        .select("unit_index", "status", "error", "reused_from_unit_id")
+        .collect()
+    )
+    # Whole-step cache hit of a PARTIAL step: skip duplicate unit errors when unscoped.
+    if (
+        original_origins
+        and not units_df.is_empty()
+        and all(
+            r["reused_from_unit_id"] is not None
+            for r in units_df.iter_rows(named=True)
+            if r["status"] in {"reused", "failed"}
+        )
+        and state.disposition is not None
+        and state.disposition.value == "cache_hit"
+    ):
+        return []
+
+    unit_errors: set[str] = set()
     units_by_error: dict[str, list[int]] = {}
-    step_error = state.error
-    plan = _completed_step_plan(snapshot, step_run_id)
-    if isinstance(plan, StepResultPlan) and isinstance(plan.selection, WholeStepReuse):
-        if original_origins:
-            return []
-        step_run_id = plan.selection.source_step_run_id
-        plan = _completed_step_plan(snapshot, step_run_id)
-    if isinstance(plan, StepResultPlan):
-        operation = plan.admission.recipe.definition.name
-        units_by_error, step_error = _unit_and_step_errors(plan)
+    for unit_index, status, error, _reused in units_df.iter_rows():
+        if error is None:
+            continue
+        unit_errors.add(error)
+        if status == "cancelled":
+            units_by_error.setdefault(error, []).append(int(unit_index))
+
+    source_step_run_id = state.step_run_id
+    if state.disposition is not None and state.disposition.value == "cache_hit":
+        reused_ids = [
+            uid for uid in units_df["reused_from_unit_id"].to_list() if uid is not None
+        ]
+        if reused_ids:
+            src_rows = (
+                view.scan_raw(TablePath.UNITS)
+                .filter(pl.col("unit_id").is_in(reused_ids))
+                .select("step_run_id")
+                .unique()
+                .collect()
+            )
+            if src_rows.height == 1:
+                source_step_run_id = str(src_rows["step_run_id"][0])
+
+    infra_record = read_step_infrastructure_error(
+        committer.delta_root, source_step_run_id, committer.fs
+    )
+    if not unit_errors:
+        step_error = state.error
+    else:
+        infra_error = infra_record.error if infra_record is not None else None
+        step_error = None if infra_error in unit_errors else infra_error
 
     failures: list[tuple[Literal["unit", "step"], str | None, str]] = [
         ("unit", _unit_ranges(indexes), error)
@@ -396,7 +433,7 @@ def _failures_without_execution(
             operation=operation,
             scope=scope,
             execution_run_id=None,
-            timestamp_start=started_at[step_run_id],
+            timestamp_start=started_at.get(source_step_run_id, state.timestamp),
             code=None,
             field=None,
             suggestions=None,
@@ -406,39 +443,6 @@ def _failures_without_execution(
         )
         for scope, units, error in failures
     ]
-
-
-def _unit_and_step_errors(
-    plan: StepResultPlan,
-) -> tuple[dict[str, list[int]], str | None]:
-    """Group failed units without an execution by error, and find the step's own.
-
-    The step has its own error only when no failed unit already states it.
-    """
-    assert isinstance(plan.selection, CurrentStepUnits)
-    unit_errors = set()
-    units_by_error: dict[str, list[int]] = {}
-    for index, unit in enumerate(plan.selection.units):
-        if unit.error is None:
-            continue
-        unit_errors.add(unit.error)
-        if unit.failed_delivery is None:
-            units_by_error.setdefault(unit.error, []).append(index)
-    if not unit_errors:
-        return {}, plan.result.error
-    step_error = plan.selection.infrastructure_error
-    return units_by_error, None if step_error in unit_errors else step_error
-
-
-def _completed_step_plan(
-    snapshot: RetainedReadSnapshot, step_run_id: str
-) -> CandidatePlan | None:
-    """Return the attempt's published result, or None when it failed without one."""
-    owner = f"step_result:{step_run_id}"
-    completed = snapshot.controls.filter(
-        (pl.col("logical_commit_id") == owner) & (pl.col("state") == "complete")
-    )
-    return None if completed.is_empty() else snapshot.completed_control_plan(owner)
 
 
 def _unit_ranges(indexes: list[int]) -> str:
@@ -464,23 +468,22 @@ def _execution_failures(
     *,
     original_origins: bool,
 ) -> list[FailureRow]:
-    """Project already selected failures without reopening their source authority."""
+    """Project failed execution sources into FailureRows."""
     rows: list[FailureRow] = []
     origins: dict[str | None, int] = {}
     for member in members:
         source = member.source
-        if isinstance(source, FailedScientificExecutionSource):
+        if source.is_failed:
             diagnostic = _scientific_diagnostics(committer, source)
             envelope = (
                 ArtisanErrorEnvelope.model_validate(diagnostic.error_envelope)
                 if diagnostic is not None and diagnostic.error_envelope is not None
                 else None
             )
-            assert source.unit.failed_delivery is not None
             log = None
             if diagnostic is not None:
                 relative = failure_log_relative_path(
-                    source.unit.failed_delivery.delivery_id, diagnostic.timestamp_start
+                    source.unit_id, diagnostic.timestamp_start
                 )
                 path = uri_join(
                     uri_parent(committer.delta_root), "logs", "failures", relative
@@ -490,21 +493,21 @@ def _execution_failures(
             rows.append(
                 FailureRow(
                     step=member.state.step_number,
-                    operation=source.admission.recipe.definition.name,
+                    operation=source.recipe.definition.name,
                     scope="execution",
-                    execution_run_id=source.unit.failed_delivery.delivery_id,
-                    timestamp_start=diagnostic.timestamp_start
-                    if diagnostic is not None
-                    else None,
+                    execution_run_id=source.unit_id,
+                    timestamp_start=(
+                        diagnostic.timestamp_start if diagnostic is not None else None
+                    ),
                     code=envelope.code if envelope else None,
                     field=envelope.field if envelope else None,
                     suggestions=envelope.suggestions if envelope else None,
                     units=None,
-                    error=source.unit.error,
+                    error=source.error or "",
                     log=log,
                 )
             )
-            origins[rows[-1].execution_run_id] = source.admission.step_number
+            origins[rows[-1].execution_run_id] = source.step_number
     if original_origins:
         rows = list(
             {
@@ -557,28 +560,17 @@ def _execution_commands(
 
 def _scientific_diagnostics(
     committer: RetainedCommitter,
-    source: ExecutionSource,
+    source: UnitExecutionSource,
 ) -> DeliveryDiagnostics | None:
-    if isinstance(source, ScientificExecutionSource):
-        delivery = source.plan.receipt.delivery
-        seal = source.plan.receipt.seal_digest
-    else:
-        assert source.unit.failed_delivery is not None
-        delivery = source.unit.failed_delivery
-        seal = None
-    diagnostic = read_delivery_diagnostics(
-        delivery,
+    diagnostic = read_unit_diagnostics(
+        source.unit_id,
+        source.assignment.assignment_id,
         delta_root=committer.delta_root,
         fs=committer.fs,
-        expected_seal_digest=seal,
     )
-    if diagnostic is None or isinstance(source, ScientificExecutionSource):
+    if diagnostic is None or not source.is_failed:
         return diagnostic
-    if (
-        diagnostic.seal_digest is not None
-        or diagnostic.outcome != "science"
-        or diagnostic.cleanup != "closed"
-    ):
+    if diagnostic.outcome != "science" or diagnostic.cleanup != "closed":
         msg = "Diagnostic outcome contradicts its selected closed scientific failure"
         raise StoreIntegrityError(msg)
     return diagnostic

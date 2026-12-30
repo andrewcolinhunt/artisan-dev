@@ -12,7 +12,12 @@ from typing import Any, BinaryIO
 
 import polars as pl
 import pytest
-from fixtures.candidate_outputs import external_case, prepare_scientific
+from fixtures.candidate_outputs import (
+    external_case,
+    prepare_scientific,
+    publish_prepared_step,
+)
+from fixtures.retained_acceptance import commit_receipt
 from fixtures.retained_results import (
     RetainedCase,
     _derive,
@@ -41,7 +46,7 @@ from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.publication_view import PublicationReadScope
 from artisan.storage.io.retained_store import create_retained_store
 from artisan.storage.publication import export_publication
-from artisan.utils.hashing import canonical_json_bytes, compute_stream_digest
+from artisan.utils.hashing import canonical_json_bytes
 
 
 def _publish(tmp_path: Path, case: RetainedCase) -> PublicationExport:
@@ -51,8 +56,8 @@ def _publish(tmp_path: Path, case: RetainedCase) -> PublicationExport:
         fs=StorageConfig().filesystem(),
     )
     results, admitted, receipts = prepare_scientific(committer, case)
-    committer.accept(receipts[0])
-    results.publish_step_result(admitted.step_run_id)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, admitted)
     publication = export_publication(
         ArtifactStore(committer.delta_root, files_root=committer.files_root),
         tmp_path / "bundle",
@@ -162,7 +167,7 @@ def test_long_lived_store_rejects_coherent_manifest_replacement(
     publication, case = published
     store = publication.open_store()
     payload = json.loads((publication.directory / "inspection.json").read_bytes())
-    payload["runs"]["lifecycle"]["digest"] = "f" * 32
+    payload["steps"]["row_count"] = 999
     payload.pop("inspection_digest")
     payload["inspection_digest"] = _inspection_digest(payload)
     (publication.directory / "inspection.json").write_bytes(
@@ -170,7 +175,7 @@ def test_long_lived_store_rejects_coherent_manifest_replacement(
     )
     publication.metadata()
     with pytest.raises(StoreIntegrityError, match="identity changed"):
-        store.get_artifact_type(_id(next(iter(case.boundary.values()))))
+        store.get_artifact_type(_id(next(iter(case.artifacts.values()))))
 
 
 def test_later_content_and_index_changes_are_detected(
@@ -201,27 +206,27 @@ def test_scope_captures_once_per_nested_query_and_releases_on_error(
     publication, case = published
     scope = PublicationReadScope(publication)
     store = scope.open_store()
-    captures: list[Path] = []
+    captures: list[tuple[str, Path]] = []
     capture = publication_view.capture_table_payload
 
     def observe(item: Any, **kwargs: Any) -> Any:
         result = capture(item, **kwargs)
-        captures.append(Path(result.path))
+        captures.append((item.table_path, Path(kwargs["scratch"])))
         return result
 
     monkeypatch.setattr(publication_view, "capture_table_payload", observe)
     primary = _id(next(iter(case.boundary.values())))
     assert store.get_artifact(primary) is not None
     assert len(captures) == 2
-    assert len({item.parent for item in captures}) == 1
-    assert all(not item.exists() for item in captures)
+    assert len({scratch for _, scratch in captures}) == 1
+    assert all(not scratch.exists() for _, scratch in captures)
     assert scope.view is None
     with pytest.raises(RuntimeError, match="injected"), scope.activate():
         assert store.get_artifact(primary) is not None
         msg = "injected"
         raise RuntimeError(msg)
     assert scope.view is None
-    assert all(not item.exists() for item in captures)
+    assert all(not scratch.exists() for _, scratch in captures)
 
 
 def test_concurrent_queries_do_not_share_capture_lifetimes(
@@ -236,7 +241,7 @@ def test_concurrent_queries_do_not_share_capture_lifetimes(
 
     def observe(item: Any, **kwargs: Any) -> Any:
         result = capture(item, **kwargs)
-        scratch.append(Path(result.path).parent)
+        scratch.append(Path(kwargs["scratch"]))
         barrier.wait(timeout=5)
         return result
 
@@ -314,8 +319,7 @@ def test_selected_content_compares_all_protected_index_fields(
     pl.read_parquet(path).with_columns(
         (pl.col("origin_step_number") + 1).alias("origin_step_number")
     ).write_parquet(path)
-    with path.open("rb") as stream:
-        table["digest"], table["size_bytes"] = compute_stream_digest(stream)
+    table["size_bytes"] = path.stat().st_size
     payload.pop("inspection_digest")
     payload["inspection_digest"] = _inspection_digest(payload)
     (publication.directory / "inspection.json").write_bytes(
@@ -439,8 +443,8 @@ def test_publication_store_membership_and_batch_traversal_parity(
         fs=StorageConfig().filesystem(),
     )
     results, admitted, receipts = prepare_scientific(committer, case)
-    committer.accept(receipts[0])
-    results.publish_step_result(admitted.step_run_id)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, admitted)
 
     live_store = ArtifactStore(committer.delta_root, files_root=committer.files_root)
     publication = export_publication(live_store, tmp_path / "bundle", redact=())
@@ -471,10 +475,7 @@ def test_publication_store_membership_and_batch_traversal_parity(
         live_store.provenance.trace_descendants_df(all_ids, include_self=True)
     )
 
-    # Manifests with zero ownership resolutions omit the optional key so
-    # pre-existing schema_version=1 publication archives verify unchanged.
     manifest_json = json.loads((publication.directory / "inspection.json").read_bytes())
-    assert manifest_json["runs"] is not None
-    assert "ownership_resolutions" not in manifest_json["runs"]
-    assert publication.metadata().runs is not None
-    assert publication.metadata().runs.ownership_resolutions == ()
+    assert manifest_json["schema_version"] == 2
+    assert manifest_json["ownership_resolutions"] == []
+    assert publication.metadata().ownership_resolutions == ()

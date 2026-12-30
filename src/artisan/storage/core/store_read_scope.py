@@ -1,4 +1,4 @@
-"""One fresh retained visibility boundary per ordinary store query."""
+"""One fresh top-down snapshot boundary per ordinary store query."""
 
 from __future__ import annotations
 
@@ -11,9 +11,8 @@ from typing import Concatenate, Literal, Protocol
 from fsspec import AbstractFileSystem
 
 from artisan.errors import ArtifactIntegrityError, StoreIntegrityError
-from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
+from artisan.storage.core.fixed_store_view import FixedStoreView
 from artisan.storage.core.query_view import QueryScope, QueryView
-from artisan.storage.core.step_history import read_step_history, select_current_steps
 from artisan.storage.core.store_format import assert_retained_store
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import (
@@ -23,11 +22,7 @@ from artisan.storage.io.retained_store import (
 
 
 class RetainedStoreReadScope:
-    """Share one finite proof across nested artifact and provenance queries.
-
-    The scope holds no snapshot between calls. Concurrent callers receive their
-    own view; a curator instead supplies its existing fixed view directly.
-    """
+    """Share one top-down pinned snapshot across nested artifact/provenance queries."""
 
     def __init__(self, committer: RetainedCommitter) -> None:
         self.committer = committer
@@ -54,39 +49,22 @@ class RetainedStoreReadScope:
             or fs is not self.committer.fs
             or storage_options != self.committer.storage_options
         ):
-            msg = "Retained query scope belongs to another store binding"
+            msg = "Store query scope belongs to another store binding"
             raise StoreIntegrityError(msg)
         assert_retained_store(root, fs)
 
     @contextmanager
     def activate(self) -> Iterator[None]:
-        """Keep nested calls on this query's proof, releasing it on every exit."""
+        """Pin a fresh top-down snapshot for the duration of this query."""
         if self.view is not None:
             yield
             return
-        with self.committer._read_snapshot() as read:
-            view = _RetainedQueryView(
-                self.committer,
-                capture_store_snapshot(self.committer, _read=read),
-                _read=read,
-            )
-            token = self._current.set(view)
-            try:
-                yield
-            finally:
-                self._current.reset(token)
-
-
-class _RetainedQueryView(FixedStoreView):
-    """Use the current query's complete lifecycle proof for ordinary names."""
-
-    def step_names(self, pipeline_run_id: str | None) -> dict[int, str]:
-        assert self._read is not None
-        _, attempts = read_step_history(self._read)
-        return {
-            state.step_number: state.step_name
-            for state in select_current_steps(attempts, pipeline_run_id)
-        }
+        view = FixedStoreView(self.committer, self.committer.capture_snapshot())
+        token = self._current.set(view)
+        try:
+            yield
+        finally:
+            self._current.reset(token)
 
 
 def bind_store_reads(
@@ -101,7 +79,7 @@ def bind_store_reads(
 ) -> tuple[QueryScope | None, str | None]:
     """Bind a reader to supplied visibility or create its ordinary read scope."""
     if view is not None and scope is not None:
-        msg = "A store cannot combine fixed and fresh retained visibility"
+        msg = "A store cannot combine fixed and fresh store visibility"
         raise ValueError(msg)
     source = view if view is not None else scope
     if source is None:
@@ -136,7 +114,7 @@ def active_query_view(
 def require_query_view(
     fixed_view: QueryView | None, scope: QueryScope | None
 ) -> QueryView:
-    """Resolve this caller's view, which a table or edge read cannot do without."""
+    """Resolve this caller's active view."""
     view = active_query_view(fixed_view, scope)
     if view is None:
         msg = "Table reads require an active query scope"
@@ -151,7 +129,7 @@ class _ScopedStore(Protocol):
 def with_read_scope[T: _ScopedStore, **P, R](
     method: Callable[Concatenate[T, P], R],
 ) -> Callable[Concatenate[T, P], R]:
-    """Bind ordinary retained queries while preserving fixed reads."""
+    """Bind ordinary queries to a top-down snapshot while preserving fixed reads."""
 
     @wraps(method)
     def read(self: T, /, *args: P.args, **kwargs: P.kwargs) -> R:

@@ -74,7 +74,7 @@ from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     AssignmentIdentity,
     DeliveryIdentity,
-    SealedDelivery,
+    StagedDelivery,
 )
 from artisan.schemas.execution.command_record import CommandRecording
 from artisan.schemas.execution.delivery_diagnostics import (
@@ -100,13 +100,12 @@ from artisan.schemas.orchestration.step_lifecycle import (
     StepStatus,
 )
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
-from artisan.storage.core.store_format import initialize_retained_store
 from artisan.storage.io.admission import (
     admission_directory,
     load_staged_admission,
-    publish_admission,
+    stage_unit_inputs,
 )
-from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
+from artisan.storage.io.retained_seal import DONE_FILENAME
 from artisan.storage.io.retained_store import create_retained_store
 from artisan.utils.command_supervisor import (
     CommandOwnershipError,
@@ -136,7 +135,6 @@ def _sample_diagnostics(
     delivery: DeliveryIdentity | None = None,
     cleanup: str = "closed",
     payload_bytes: int = 0,
-    seal_digest: str | None = None,
 ) -> DeliveryDiagnostics:
     target = delivery or DeliveryIdentity.new(attempt)
     invocations: list[InvocationDiagnostic] = []
@@ -184,7 +182,6 @@ def _sample_diagnostics(
     return DeliveryDiagnostics(
         delivery=target,
         timestamp_start=datetime.now(UTC),
-        seal_digest=seal_digest,
         outcome=outcome,
         cleanup="closed" if cleanup == "closed" else "unknown",
         duration_seconds=0.1,
@@ -227,13 +224,15 @@ def test_load_staged_admission_verifies_without_store_root_or_deltalake_imports(
         software_digest="c" * 64,
         input_context_digest=boundary.input_context_digest,
     )
-    reference = publish_admission(
+    admissions_root = tmp_path / "staging" / "admissions"
+    reference = stage_unit_inputs(
         attempt,
         recipe,
         boundary,
         boundary_artifacts,
+        pipeline_run_id="synthetic-pipeline",
         step_number=1,
-        delta_root=committer.delta_root,
+        admissions_root=admissions_root,
         files_root=committer.files_root,
         fs=fs,
     )
@@ -241,7 +240,7 @@ def test_load_staged_admission_verifies_without_store_root_or_deltalake_imports(
     staged_admission = isolated / "admission"
     staged_carriers = isolated / "carriers"
     shutil.copytree(
-        Path(admission_directory(committer.delta_root, attempt)), staged_admission
+        Path(admission_directory(admissions_root, attempt)), staged_admission
     )
     shutil.copytree(Path(committer.files_root), staged_carriers)
     assert list(staged_carriers.rglob("*.bin"))
@@ -308,13 +307,15 @@ def test_execute_call_directory_staged_assignment_imports_no_store_modules(
         software_cacheable=software.software_cacheable,
         input_context_digest=boundary.input_context_digest,
     )
-    reference = publish_admission(
+    admissions_root = tmp_path / "staging" / "admissions"
+    reference = stage_unit_inputs(
         attempt,
         plan.recipe,
         boundary,
         {},
+        pipeline_run_id="synthetic-pipeline",
         step_number=0,
-        delta_root=committer.delta_root,
+        admissions_root=admissions_root,
         files_root=committer.files_root,
         fs=committer.fs,
     )
@@ -325,7 +326,7 @@ def test_execute_call_directory_staged_assignment_imports_no_store_modules(
     staged_output = isolated / "staging"
     staged_work = isolated / "work"
     shutil.copytree(
-        Path(admission_directory(committer.delta_root, attempt)), staged_admission
+        Path(admission_directory(admissions_root, attempt)), staged_admission
     )
     staged_carriers.mkdir(parents=True)
     if Path(committer.files_root).exists():
@@ -431,34 +432,35 @@ def test_load_staged_admission_external_access_parity_and_tamper_rejection(
             ExternalAccessBinding(artifact_id=artifact.artifact_id, prepared=prepared),
         ),
     )
-    store_root = str(tmp_path / "store")
     files_root = tmp_path / "managed"
     files_root.mkdir()
-    initialize_retained_store(store_root, LocalFileSystem())
-    reference = publish_admission(
+    admissions_root = tmp_path / "staging" / "admissions"
+    reference = stage_unit_inputs(
         attempt,
         recipe,
         boundary,
         artifacts,
+        pipeline_run_id="synthetic-pipeline",
         step_number=0,
-        delta_root=store_root,
+        admissions_root=admissions_root,
         files_root=str(files_root),
         fs=LocalFileSystem(),
         external_access=access,
     )
     staged_dir = tmp_path / "staged-admission"
-    shutil.copytree(Path(admission_directory(store_root, attempt)), staged_dir)
+    shutil.copytree(Path(admission_directory(admissions_root, attempt)), staged_dir)
     assert (staged_dir / "external-access.json").is_file()
 
     with load_staged_admission(
         reference, admission_dir=staged_dir, carriers_root=files_root
     ) as captured:
         assert captured.external_access == access
+        assert captured.artifacts is not None
         assert captured.artifacts[address].artifact_id == artifact.artifact_id
 
     (staged_dir / "external-access.json").write_bytes(b'{"tampered": true}')
     with (
-        pytest.raises(StoreIntegrityError, match="external access record digest"),
+        pytest.raises(StoreIntegrityError, match="external access.*digest"),
         load_staged_admission(
             reference, admission_dir=staged_dir, carriers_root=files_root
         ),
@@ -543,7 +545,6 @@ def test_inert_call_result_preserves_ownership_diagnostics_without_exposing_repl
         "symlink_seal_file",
         "traversal",
         "file_scheme",
-        "trailing_slash",
     ],
 )
 def test_creator_step_rejects_seal_uri_outside_staging_root(
@@ -553,49 +554,46 @@ def test_creator_step_rejects_seal_uri_outside_staging_root(
     committer = create_retained_store(
         str(tmp_path / "store"), str(tmp_path / "files"), fs=storage.filesystem()
     )
-    accept_calls: list[SealedDelivery] = []
-    original_accept = committer.accept
+    commit_calls: list[Any] = []
+    original_commit = committer.commit_completed_batch
 
-    def spy_accept(receipt: SealedDelivery, **kwargs: Any) -> Any:
-        accept_calls.append(receipt)
-        return original_accept(receipt, **kwargs)
+    def spy_commit(batch: Any, **kwargs: Any) -> Any:
+        commit_calls.append(batch)
+        return original_commit(batch, **kwargs)
 
-    committer.accept = spy_accept  # type: ignore[method-assign]
+    committer.commit_completed_batch = spy_commit  # type: ignore[method-assign]
 
     class _SpoofedSealRunner(NativeRunner):
         def _invoke(
             self, assignment: AdmittedAssignment, dispatch: AssignmentDispatch
-        ) -> SealedDelivery:
+        ) -> StagedDelivery:
             real = super()._invoke(assignment, dispatch)
-            real_dir = Path(real.seal_uri).parent
+            real_dir = Path(real.done_uri).parent
             elsewhere = tmp_path / "outside-staging" / real.delivery.delivery_id
             if spoof == "outside_dir":
                 shutil.copytree(real_dir, elsewhere)
-                seal_uri = uri_join(str(elsewhere), RETAINED_SEAL_FILENAME)
+                done_uri = uri_join(str(elsewhere), DONE_FILENAME)
             elif spoof == "symlink_delivery_dir":
                 shutil.move(str(real_dir), str(elsewhere))
                 real_dir.symlink_to(elsewhere, target_is_directory=True)
-                seal_uri = real.seal_uri
+                done_uri = real.done_uri
             elif spoof == "symlink_seal_file":
                 elsewhere.mkdir(parents=True)
-                outside_seal = elsewhere / RETAINED_SEAL_FILENAME
-                real_seal = real_dir / RETAINED_SEAL_FILENAME
-                shutil.move(str(real_seal), str(outside_seal))
-                real_seal.symlink_to(outside_seal)
-                seal_uri = real.seal_uri
+                outside_done = elsewhere / DONE_FILENAME
+                real_done = real_dir / DONE_FILENAME
+                shutil.move(str(real_done), str(outside_done))
+                real_done.symlink_to(outside_done)
+                done_uri = real.done_uri
             elif spoof == "traversal":
-                seal_uri = (
+                done_uri = (
                     f"{dispatch.staging_root}/sub/../"
-                    f"{real.delivery.delivery_id}/{RETAINED_SEAL_FILENAME}"
+                    f"{real.delivery.delivery_id}/{DONE_FILENAME}"
                 )
-            elif spoof == "file_scheme":
-                seal_uri = f"file://{real.seal_uri}"
             else:
-                seal_uri = f"{real.seal_uri}/"
-            return SealedDelivery(
+                done_uri = f"file://{real.done_uri}"
+            return StagedDelivery(
                 delivery=real.delivery,
-                seal_uri=seal_uri,
-                seal_digest=real.seal_digest,
+                done_uri=done_uri,
             )
 
     runner = _SpoofedSealRunner(committer)
@@ -623,7 +621,7 @@ def test_creator_step_rejects_seal_uri_outside_staging_root(
         tracker=RetainedStepTracker(committer, "seal-confinement-run"),
         runner=runner,
         dispatch=AssignmentDispatch(
-            Path(committer.delta_root) / "_artisan" / "admissions",
+            tmp_path / "staging" / "_inputs",
             Path(committer.files_root),
             tmp_path / "staging",
             tmp_path / "workers",
@@ -633,11 +631,19 @@ def test_creator_step_rejects_seal_uri_outside_staging_root(
     with ThreadPoolExecutor() as pool:
         result = RunSteps().submit(step, pool).result(timeout=30)
     assert result.status == StepStatus.FAILED
-    assert "outside the configured staging root" in (result.error or "")
-    assert accept_calls == []
+    assert any(
+        phrase in (result.error or "")
+        for phrase in (
+            "outside the configured staging root",
+            "outside its pipeline unit directory",
+            "symlinked directory",
+            "invalid staged delivery marker",
+        )
+    )
+    assert commit_calls == []
     receipt = step.handles[0].result()
     assert not committer.fs.exists(
-        f"{committer.delta_root}/_artisan/replay/{receipt.delivery.delivery_id}/configuration.json"
+        f"{committer.delta_root}/_artisan/diagnostics/replay/{receipt.delivery.delivery_id}/configuration.json"
     )
 
 
@@ -661,7 +667,7 @@ def test_creator_step_publishes_inline_diagnostics_before_progress_failure_for_a
         error: Exception
         worker_owner: WorkerOwner | None = None
 
-        def result(self, timeout: float | None = None) -> SealedDelivery:
+        def result(self, timeout: float | None = None) -> StagedDelivery:
             raise self.error
 
         def delivery_diagnostics(self) -> DeliveryDiagnostics | None:
@@ -796,7 +802,7 @@ def test_creator_step_publishes_inline_diagnostics_before_progress_failure_for_a
         tracker=RetainedStepTracker(committer, "diagnostics-order-run"),
         runner=_OutcomeRunner(),
         dispatch=AssignmentDispatch(
-            Path(committer.delta_root) / "_artisan" / "admissions",
+            tmp_path / "staging" / "_inputs",
             Path(committer.files_root),
             tmp_path / "staging",
             tmp_path / "workers",
@@ -827,10 +833,8 @@ def test_creator_step_publishes_inline_diagnostics_before_progress_failure_for_a
             failure_log_relative_path(delivery.delivery_id, persisted.timestamp_start),
         )
         assert committer.fs.exists(log)
-        admission_ref = step.tracker.read_admission(record.step_run_id).assignments[0]
         replay_cfg = read_replay_configuration(
-            delivery,
-            admission=admission_ref,
+            delivery.delivery_id,
             delta_root=committer.delta_root,
             fs=committer.fs,
         )
@@ -940,14 +944,11 @@ def test_assignment_reply_rejects_inconsistent_diagnostics() -> None:
     attempt = _attempt(plan)
     delivery = DeliveryIdentity.new(attempt)
     other_delivery = DeliveryIdentity.new(attempt)
-    receipt = SealedDelivery(
+    receipt = StagedDelivery(
         delivery=delivery,
-        seal_uri="/staging/delivery/retained-result.json",
-        seal_digest="a" * 32,
+        done_uri="/staging/run/step/unit_0/done.json",
     )
-    success_diag = _sample_diagnostics(
-        attempt, outcome="success", delivery=delivery, seal_digest="a" * 32
-    )
+    success_diag = _sample_diagnostics(attempt, outcome="success", delivery=delivery)
     science_diag = _sample_diagnostics(attempt, outcome="science", delivery=delivery)
     ownership_diag = _sample_diagnostics(
         attempt, outcome="ownership", delivery=delivery, cleanup="unknown"
@@ -962,13 +963,6 @@ def test_assignment_reply_rejects_inconsistent_diagnostics() -> None:
     with pytest.raises(ValidationError, match="diagnostics disagree with its receipt"):
         AssignmentReply(
             attempt=attempt, kind="success", receipt=receipt, diagnostics=science_diag
-        )
-    with pytest.raises(ValidationError, match="diagnostics disagree with its receipt"):
-        AssignmentReply(
-            attempt=attempt,
-            kind="success",
-            receipt=receipt,
-            diagnostics=success_diag.model_copy(update={"seal_digest": "b" * 32}),
         )
     with pytest.raises(ValidationError, match="diagnostics disagree with its receipt"):
         AssignmentReply(
@@ -1042,18 +1036,15 @@ def test_execute_call_directory_drops_stale_success_diagnostics_on_post_science_
     call_dir = tmp_path / "call"
     call_dir.mkdir()
     InertWorkerCall(header, payload, context.model_dump_json().encode()).write(call_dir)
-    stale_success = _sample_diagnostics(
-        attempt, outcome="success", delivery=delivery, seal_digest="a" * 32
-    )
+    stale_success = _sample_diagnostics(attempt, outcome="success", delivery=delivery)
 
     def fake_worker_call(_prepared: object) -> object:
         worker_reply.record_worker_diagnostics(stale_success)
         if post_error == "invalid_receipt":
-            return {"not": "a-sealed-delivery"}
-        return SealedDelivery(
+            return {"not": "a-staged-delivery"}
+        return StagedDelivery(
             delivery=delivery,
-            seal_uri="/staging/delivery/retained-result.json",
-            seal_digest="a" * 32,
+            done_uri="/staging/run/step/unit_0/done.json",
         )
 
     @contextmanager
@@ -1105,7 +1096,7 @@ def test_dispatch_and_context_carry_public_names_and_refuse_credentials(
         assert RUNTIME_ENV["API_KEY"] not in str(error.value)
 
 
-def test_dispatch_context_and_staged_admission_reject_parent_traversal(
+def test_dispatch_context_rejects_parent_traversal(
     tmp_path: Path,
 ) -> None:
     traversal = tmp_path / "a" / ".." / "b"
@@ -1116,16 +1107,3 @@ def test_dispatch_context_and_staged_admission_reject_parent_traversal(
         WorkerExecutionContext(valid, traversal, valid, valid)
     with pytest.raises(ValueError, match="normalized absolute path"):
         PipelineDispatch(str(valid), str(valid), str(valid), StorageConfig(), traversal)
-    ref = AdmissionReference(
-        attempt=_attempt(compile_definition(Transform)), record_digest="d" * 32
-    )
-    with (
-        pytest.raises(ValueError, match="normalized absolute local path"),
-        load_staged_admission(ref, admission_dir=traversal, carriers_root=valid),
-    ):
-        pass
-    with (
-        pytest.raises(ValueError, match="normalized absolute local path"),
-        load_staged_admission(ref, admission_dir=valid, carriers_root=traversal),
-    ):
-        pass

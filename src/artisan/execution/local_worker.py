@@ -17,7 +17,7 @@ from artisan.execution.local_call import (
 )
 from artisan.execution.runtime_compatibility import overlay_package_versions
 from artisan.execution.worker_bootstrap import serialize_worker_call
-from artisan.schemas.execution.assignment import AssignmentAttempt, SealedDelivery
+from artisan.schemas.execution.assignment import AssignmentAttempt, StagedDelivery
 from artisan.schemas.execution.worker_ownership import WorkerOwner
 from artisan.utils.command_supervisor import reject_nested_native_scope
 
@@ -32,7 +32,7 @@ class LocalAssignmentRequest:
 
     assignment: Assignment | AdmittedAssignment
     bindings: PreparedLocalBindings
-    worker_call: partial[SealedDelivery] = field(repr=False)
+    worker_call: partial[StagedDelivery] = field(repr=False)
     runtime_env: Mapping[str, str] = field(repr=False)
     public_runtime_env: tuple[str, ...] = ()
     preserve_working: bool = False
@@ -66,7 +66,7 @@ class LocalAssignmentRequest:
         )
 
 
-class LocalAssignmentHandle(LocalCallHandle[SealedDelivery]):
+class LocalAssignmentHandle(LocalCallHandle[StagedDelivery]):
     """Bind one admitted creator attempt to its shared supervised call owner."""
 
     def __init__(
@@ -74,7 +74,7 @@ class LocalAssignmentHandle(LocalCallHandle[SealedDelivery]):
         request: LocalAssignmentRequest,
         *,
         working_root: Path,
-        dispatch: Callable[[LocalCallHandle[SealedDelivery], Path], SealedDelivery]
+        dispatch: Callable[[LocalCallHandle[StagedDelivery], Path], StagedDelivery]
         | None = None,
         worker_owner: WorkerOwner | None = None,
         unit_owner: CallCommandOwner | None = None,
@@ -109,7 +109,7 @@ class LocalAssignmentHandle(LocalCallHandle[SealedDelivery]):
 
         verify_assignment(self._request.assignment, self._request.bindings)
 
-    def _decode_reply(self, encoded: bytes) -> SealedDelivery:
+    def _decode_reply(self, encoded: bytes) -> StagedDelivery:
         reply = AssignmentReply.model_validate_json(encoded)
         if reply.attempt == self.attempt:
             self._diagnostics = reply.diagnostics

@@ -22,13 +22,14 @@ from artisan.schemas import (
     PostprocessInput,
     PreprocessInput,
 )
+from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.provenance.projection import (
     AcceptedOccurrence,
 )
+from artisan.storage.core.fixed_store_view import FixedStoreView
+from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.core.step_history import read_step_attempt
-from artisan.storage.io.retained_read import RetainedReadSnapshot
-from artisan.storage.io.step_result_plan import StepResultPlan
 from fixtures.pipeline_store import pipeline_store
 
 
@@ -233,29 +234,34 @@ def suppliers(
     run: PipelineManager,
     result: StepResult,
     *,
-    read: RetainedReadSnapshot | None = None,
+    view: FixedStoreView | None = None,
 ) -> list[dict[str, list[object]]]:
     """Say for each unit where in the run each input and association was made.
 
     The answers of two runs of one script are equal if the runs relate the same
     outputs, whichever of them were reused.
     """
-    if read is not None:
-        return _suppliers(run, result, read)
-    with pipeline_store(run)._read_snapshot() as snapshot:
-        return _suppliers(run, result, snapshot)
-
-
-def _suppliers(
-    run: PipelineManager, result: StepResult, read: RetainedReadSnapshot
-) -> list[dict[str, list[object]]]:
-    plan = read.completed_control_plan(f"step_result:{result.step_run_id}")
-    assert isinstance(plan, StepResultPlan)
+    committer = pipeline_store(run)
+    if view is None:
+        view = FixedStoreView(committer, committer.capture_snapshot())
+    unit_ids = (
+        view.scan_raw(TablePath.UNITS)
+        .filter(
+            (pl.col("step_run_id") == result.step_run_id)
+            & pl.col("status").is_in(["completed", "reused"])
+        )
+        .sort("unit_index")
+        .select("unit_id")
+        .collect()["unit_id"]
+        .to_list()
+    )
+    reader = RetainedReader(committer)
     units: list[dict[str, list[object]]] = []
-    for unit in read.accepted_units(plan):
-        producers = read.input_producers(unit)
+    for accepted in reader.read_units(unit_ids, view=view, recorded=True):
+        proj = accepted.projection
+        producers = {item.boundary: item.producer for item in proj.input_attribution}
         inputs: list[object] = [
-            (address.role, address.index, _place(run, producer, read))
+            (address.role, address.index, _place(run, producer, view))
             for address, producer in producers.items()
         ]
         associations: list[object] = [
@@ -263,11 +269,9 @@ def _suppliers(
                 assoc.primary.role,
                 assoc.primary.index,
                 assoc.artifact_type,
-                tuple(_place(run, producers[member], read) for member in assoc.members),
+                tuple(_place(run, producers[member], view) for member in assoc.members),
             )
-            for assoc in read.projection_metadata(
-                unit.receipt
-            ).frozen_context.associations
+            for assoc in proj.frozen_context.associations
         ]
         units.append({"inputs": inputs, "associations": associations})
     return units
@@ -276,12 +280,12 @@ def _suppliers(
 def _place(
     run: PipelineManager,
     producer: AcceptedOccurrence | None,
-    read: RetainedReadSnapshot,
+    view: FixedStoreView,
 ) -> object:
     if producer is None:
         return None
     step_run_id = producer.accepted_by.step_run_id
     unit = producer.accepted_by.unit_index
-    state = read_step_attempt(read, step_run_id).state
+    state = read_step_attempt(view, step_run_id).state
     assert state.pipeline_run_id == run.config.pipeline_run_id
     return state.step_number, unit, producer.address.role, producer.address.index

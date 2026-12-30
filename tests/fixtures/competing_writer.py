@@ -9,17 +9,12 @@ import select
 import subprocess
 import sys
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from deltalake import DeltaTable
-
 from artisan.operations.examples import Wait
-from artisan.schemas.execution.assignment_decision import AssignmentDecision
-from artisan.storage.io.assignment_journal import AssignmentJournal
-from artisan.storage.io.delta_files import DeltaSnapshot
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.writer_lock import WRITER_LOCK_PATH
 from fixtures.interrupted_pipeline import (
@@ -74,51 +69,55 @@ def _pause(run_id: str) -> None:
 
 
 def _pause_before_writing_artifacts(run_id: str) -> None:
-    def checkpoint(reached: str, _receipt: Any, _table_path: str | None) -> None:
-        if reached == "planned":
+    paused = False
+
+    def checkpoint(stage: str, _table_path: str | None) -> None:
+        nonlocal paused
+        if stage == "phase1_files" and not paused:
+            paused = True
             _pause(run_id)
 
     RetainedCommitter._checkpoint = staticmethod(checkpoint)
 
 
 def _pause_before_group_claim(run_id: str) -> None:
-    write = AssignmentJournal._write
+    calls = 0
 
-    def pausing_write(
-        snapshot: DeltaSnapshot, events: Sequence[AssignmentDecision]
-    ) -> None:
-        if [event.action for event in events] == ["claim", "claim"]:
-            _pause(run_id)
-        write(snapshot, events)
+    def checkpoint(stage: str, _table_path: str | None) -> None:
+        nonlocal calls
+        if stage == "phase3_provenance":
+            calls += 1
+            if calls == 2:
+                _pause(run_id)
 
-    AssignmentJournal._write = staticmethod(pausing_write)
+    RetainedCommitter._checkpoint = staticmethod(checkpoint)
 
 
 def _pause_after_group_claim(run_id: str) -> None:
-    claimed = 0
+    calls = 0
 
-    def checkpoint(reached: str, _receipt: Any, _table_path: str | None) -> None:
-        nonlocal claimed
-        claimed += reached == "claimed"
-        if claimed == 3:
-            _pause(run_id)
+    def checkpoint(stage: str, _table_path: str | None) -> None:
+        nonlocal calls
+        if stage == "phase4_units":
+            calls += 1
+            if calls == 2:
+                _pause(run_id)
 
     RetainedCommitter._checkpoint = staticmethod(checkpoint)
 
 
 def _pause_before_second_step_row(run_id: str) -> None:
-    append = DeltaTable.create_write_transaction
+    append_step = RetainedCommitter.append_step_row
     reached = 0
 
-    def pausing_append(table: DeltaTable, *args: Any, **kwargs: Any) -> None:
+    def pausing_append(self: RetainedCommitter, row: dict[str, Any]) -> None:
         nonlocal reached
-        if table.table_uri.rstrip("/").endswith("orchestration/steps"):
-            reached += 1
-            if reached == 2:
-                _pause(run_id)
-        append(table, *args, **kwargs)
+        reached += 1
+        if reached == 2:
+            _pause(run_id)
+        append_step(self, row)
 
-    DeltaTable.create_write_transaction = pausing_append
+    RetainedCommitter.append_step_row = pausing_append  # type: ignore[method-assign]
 
 
 def main() -> None:

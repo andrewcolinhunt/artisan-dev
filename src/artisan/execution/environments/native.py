@@ -8,6 +8,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from artisan.execution.environments.cache_entries import (
     DEPENDENCY_ENTRIES,
     TARGET_ENTRIES,
@@ -162,9 +164,9 @@ def _reuse_native_environment(
     for path in _iter_binding_paths(root):
         try:
             raw = path.read_bytes()
-        except FileNotFoundError:
+            target = PreparedNativeEnvironment.model_validate_json(raw)
+        except (FileNotFoundError, ValidationError):
             continue
-        target = PreparedNativeEnvironment.model_validate_json(raw)
         if not _candidate_matches_header(
             target,
             declaration=inputs.declaration,
@@ -332,9 +334,9 @@ def lookup_native_environment(
     for path in _iter_binding_paths(root):
         try:
             raw = path.read_bytes()
-        except FileNotFoundError:
+            target = PreparedNativeEnvironment.model_validate_json(raw)
+        except (FileNotFoundError, ValidationError):
             continue
-        target = PreparedNativeEnvironment.model_validate_json(raw)
         if not _candidate_matches_header(
             target,
             declaration=declaration,

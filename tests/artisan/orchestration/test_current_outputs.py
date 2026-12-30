@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-from functools import partial
 from pathlib import Path
+from uuid import uuid4
 
 import polars as pl
 import pytest
-from fixtures.candidate_outputs import prepare_scientific
+from fixtures.candidate_outputs import prepare_scientific, publish_prepared_step
 from fixtures.curator_steps import DynamicCurator, run_curator
-from fixtures.output_references import reused_by
-from fixtures.retained_acceptance import open_committer
+from fixtures.retained_acceptance import commit_receipt, open_committer
 from fixtures.retained_results import retained_case
 
 from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
@@ -19,16 +18,15 @@ from artisan.orchestration.engine.current_outputs import (
     read_current_step_outputs,
     read_source_run_outputs,
 )
+from artisan.orchestration.engine.retained_step_results import StepUnitFailure
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.storage.cache.retained_reuse import verify_cache_source
-from artisan.storage.core.retained_reader import RetainedReader
-from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_read import RetainedReadSnapshot
-from artisan.storage.io.step_result_plan import StepUnitFailure
+from artisan.storage.core.fixed_store_view import FixedStoreView
+from artisan.storage.io.retained_commit import RetainedCommitter, ReusedUnitCommit
+from artisan.utils.path import uri_join
 
 
 @pytest.fixture
@@ -43,28 +41,59 @@ def test_scientific_direct_and_reuse_preserve_order_and_duplicate_occurrences(
     committer: RetainedCommitter, tmp_path: Path
 ) -> None:
     case = retained_case(tmp_path, kind="alias")
-    results, admission, receipts = prepare_scientific(committer, case, count=2)
+    results, prepared, receipts = prepare_scientific(committer, case, count=2)
     for receipt in receipts:
-        committer.accept(receipt)
-    results.publish_step_result(admission.step_run_id)
-    direct = read_current_step_outputs(committer, admission.step_run_id)
-    assert [item.reference.delivery_id for item in direct[0].occurrences] == [
+        commit_receipt(committer, receipt)
+    publish_prepared_step(results, prepared)
+    direct = read_current_step_outputs(committer, prepared.step_run_id)
+    assert [item.reference.unit_id for item in direct[0].occurrences] == [
         receipt.delivery.delivery_id for receipt in receipts for _ in range(2)
     ]
     reused, current, _ = prepare_scientific(committer, case, step_run_id="b" * 32)
-    committer.journal.reuse(
-        current.assignments[0],
-        receipts[0],
-        verify_source=partial(verify_cache_source, reader=RetainedReader(committer)),
+    attempt = current.assignments[0].attempt
+    unit = current.units[0]
+    committer.commit_reused_batch(
+        [
+            ReusedUnitCommit(
+                unit_id=uuid4().hex,
+                pipeline_run_id=current.pipeline_run_id,
+                step_run_id=current.step_run_id,
+                step_number=current.step_number,
+                unit_index=0,
+                match_key=attempt.match_key,
+                recipe_digest=attempt.recipe_digest,
+                software_digest=attempt.software_digest,
+                software_cacheable=attempt.software_cacheable,
+                source_unit_id=receipts[0].delivery.delivery_id,
+                target_boundary=unit.boundary,
+                assignment_id=attempt.assignment.assignment_id,
+                input_roles=tuple(g.role for g in unit.boundary.boundary_inputs),
+                output_roles=tuple(item.role for item in current.recipe.outputs),
+            )
+        ]
     )
-    reused.publish_step_result(current.step_run_id)
+    publish_prepared_step(reused, current)
     selected = read_source_run_outputs(
         committer, pipeline_run_id="synthetic-pipeline", step_number=7
     )
     assert len(selected) == 1
     assert selected[0].state.step_run_id == current.step_run_id
-    (expected,) = reused_by(current.step_run_id, direct)
-    assert selected[0].outputs[0].occurrences == expected.occurrences[:2]
+    reused_occs = selected[0].outputs[0].occurrences
+    assert [item.artifact for item in reused_occs] == [
+        item.artifact for item in direct[0].occurrences[:2]
+    ]
+    assert all(
+        item.reference.accepted_by.step_run_id == current.step_run_id
+        for item in reused_occs
+    )
+    unit_rows = (
+        committer.scan_table(TablePath.UNITS)
+        .filter(pl.col("step_run_id") == current.step_run_id)
+        .collect()
+    )
+    assert unit_rows["reused_from_unit_id"].to_list() == [
+        receipts[0].delivery.delivery_id
+    ]
 
 
 @pytest.mark.parametrize("empty", [False, True])
@@ -91,9 +120,12 @@ def test_curator_direct_and_reuse_keep_original_producer(
     )
     assert len(first) == (0 if empty else 1)
     assert [item.artifact for item in second] == [item.artifact for item in first]
-    assert [item.reference.delivery_id for item in (*first, *second)] == [
-        direct.execution_run_id
-    ] * (2 * len(first))
+    reused_units = (
+        committer.scan_table(TablePath.UNITS)
+        .filter(pl.col("step_run_id") == reused.step_run_id)
+        .collect()
+    )
+    assert reused_units["reused_from_unit_id"].to_list() == [direct.execution_run_id]
 
 
 @pytest.mark.parametrize("latest", ["failed", "skipped", "pending", "running"])
@@ -102,18 +134,20 @@ def test_latest_attempt_never_falls_back_to_old_success(
 ) -> None:
     case = retained_case(tmp_path, kind="alias")
     results, old, receipts = prepare_scientific(committer, case)
-    committer.accept(receipts[0])
-    results.publish_step_result(old.step_run_id)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, old)
     results, current, _ = prepare_scientific(
         committer,
         case,
         step_run_id="b" * 32,
         count=0 if latest == "skipped" else 1,
-        admit=latest != "pending",
+        admit=latest not in {"pending", "skipped"},
     )
+    if latest == "skipped":
+        results.tracker.skip_pending(current.step_run_id)
     if latest == "failed":
-        results.publish_step_result(
-            current.step_run_id, failures={0: StepUnitFailure(error="science failed")}
+        publish_prepared_step(
+            results, current, failures={0: StepUnitFailure(error="science failed")}
         )
     if latest in {"running", "pending"}:
         with pytest.raises(StoreIntegrityError, match="not terminal"):
@@ -131,12 +165,12 @@ def test_latest_attempt_never_falls_back_to_old_success(
 def test_successful_empty_membership_is_distinct_from_unknown_step(
     committer: RetainedCommitter, tmp_path: Path
 ) -> None:
-    results, admission, receipts = prepare_scientific(
+    results, prepared, receipts = prepare_scientific(
         committer, retained_case(tmp_path, kind="empty")
     )
-    committer.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
-    outputs = read_current_step_outputs(committer, admission.step_run_id)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, prepared)
+    outputs = read_current_step_outputs(committer, prepared.step_run_id)
     assert [(role.role, role.occurrences) for role in outputs] == [("optional", ())]
     with pytest.raises(PersistenceIntegrityError, match="Unknown step"):
         read_current_step_outputs(committer, "f" * 32)
@@ -144,53 +178,45 @@ def test_successful_empty_membership_is_distinct_from_unknown_step(
         read_source_run_outputs(committer, pipeline_run_id="unknown", step_number=7)
 
 
-def test_incomplete_terminal_plan_is_not_recovered_by_read(
+def test_incomplete_running_step_is_not_recovered_by_read(
     committer: RetainedCommitter, tmp_path: Path
 ) -> None:
-    results, admission, receipts = prepare_scientific(
+    results, prepared, receipts = prepare_scientific(
         committer, retained_case(tmp_path, kind="alias")
     )
-    committer.accept(receipts[0])
-
-    def interrupt(event: str) -> None:
-        if event == "planned":
-            raise InterruptedError(event)
-
-    results.checkpoint = interrupt
-    with pytest.raises(InterruptedError):
-        results.publish_step_result(admission.step_run_id)
+    commit_receipt(committer, receipts[0])
     with pytest.raises(StoreIntegrityError, match="not terminal"):
-        read_current_step_outputs(committer, admission.step_run_id)
+        read_current_step_outputs(committer, prepared.step_run_id)
     assert (
-        results.tracker.current_state(admission.step_run_id).status
-        == StepStatus.RUNNING
+        results.tracker.current_state(prepared.step_run_id).status == StepStatus.RUNNING
     )
 
 
 def test_source_run_selection_and_hydration_share_captured_steps_version(
     committer: RetainedCommitter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    results, admission, receipts = prepare_scientific(
+    results, prepared, receipts = prepare_scientific(
         committer, retained_case(tmp_path, kind="alias"), count=2
     )
     for receipt in receipts:
-        committer.accept(receipt)
-    results.publish_step_result(admission.step_run_id)
-    expected = read_current_step_outputs(committer, admission.step_run_id)
+        commit_receipt(committer, receipt)
+    publish_prepared_step(results, prepared)
+    expected = read_current_step_outputs(committer, prepared.step_run_id)
     read_history = current_outputs.read_step_history
     changed = False
 
     def remove_terminal_after_capture(
-        read: RetainedReadSnapshot,
+        source: FixedStoreView | RetainedCommitter,
     ) -> tuple[pl.DataFrame, list[StepState]]:
         nonlocal changed
-        rows, states = read_history(read)
+        rows, states = read_history(source)
         if not changed:
             changed = True
-            path = read.snapshot(TablePath.STEPS.value).path
-            rows.filter(pl.col("logical_commit_id").is_null()).write_delta(
-                path, mode="overwrite"
+            steps_path = uri_join(committer.delta_root, TablePath.STEPS.value)
+            rows.filter(pl.col("status") != "succeeded").write_delta(
+                steps_path, mode="overwrite"
             )
+            committer.invalidate_handles()
         return rows, states
 
     monkeypatch.setattr(
@@ -202,14 +228,14 @@ def test_source_run_selection_and_hydration_share_captured_steps_version(
         raise AssertionError(msg)
 
     monkeypatch.setattr(RetainedStepTracker, "__init__", unexpected_tracker)
-    assert read_current_step_outputs(committer, admission.step_run_id) == expected
+    assert read_current_step_outputs(committer, prepared.step_run_id) == expected
     (selected,) = read_source_run_outputs(
         committer, pipeline_run_id="synthetic-pipeline", step_number=7
     )
     assert changed
-    assert selected.state.step_run_id == admission.step_run_id
+    assert selected.state.step_run_id == prepared.step_run_id
     assert selected.outputs == expected
-    with pytest.raises(StoreIntegrityError, match="missing"):
+    with pytest.raises(StoreIntegrityError, match="not terminal"):
         read_source_run_outputs(
             committer, pipeline_run_id="synthetic-pipeline", step_number=7
         )

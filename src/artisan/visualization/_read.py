@@ -11,31 +11,20 @@ from artisan.errors import OutcomeSelectionError, StoreIntegrityError
 from artisan.orchestration.engine.retained_artifact_query import _references_for_states
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.storage.core.committed_scan import filter_committed_rows
-from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
+from artisan.storage.core.fixed_store_view import FixedStoreView
 from artisan.storage.core.step_history import (
     read_step_history,
     select_current_steps,
     select_named_step,
 )
+from artisan.storage.core.table_schemas import get_physical_schema_for_path
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_read import RetainedReadSnapshot
 
 
 @contextmanager
-def read_view(
-    committer: RetainedCommitter,
-) -> Iterator[tuple[RetainedReadSnapshot, FixedStoreView]]:
-    """Bind table visibility and finite source proofs to the same fresh read."""
-    with committer._read_snapshot() as snapshot:
-        yield (
-            snapshot,
-            FixedStoreView(
-                committer,
-                capture_store_snapshot(committer, _read=snapshot),
-                _read=snapshot,
-            ),
-        )
+def read_view(committer: RetainedCommitter) -> Iterator[FixedStoreView]:
+    """Capture one top-down pinned store view for a single inspection call."""
+    yield FixedStoreView(committer, committer.capture_snapshot())
 
 
 def select_attempts(
@@ -76,26 +65,7 @@ def select_step_attempt(
     step_run_id: str | None = None,
     allow_missing: bool = False,
 ) -> StepState | None:
-    """Resolve one step attempt from run plus name, number, and/or exact attempt ID.
-
-    Args:
-        attempts: Complete committed step-attempt history.
-        pipeline_run_id: Required pipeline run identifier.
-        step_name: Optional step name; selects the highest current position with
-            that name when ``step_number`` and ``step_run_id`` are omitted.
-        step_number: Optional current step position (or assertion on ``step_run_id``).
-        step_run_id: Optional exact attempt ID (current or historical). Explicit
-            unknown IDs and mismatches always raise ``OutcomeSelectionError``.
-        allow_missing: When True and ``step_run_id`` is None, return None when
-            no current step matches instead of raising ``OutcomeSelectionError``.
-
-    Returns:
-        Matched ``StepState``, or None if ``allow_missing=True`` and unmatched.
-
-    Raises:
-        OutcomeSelectionError: Selectors are empty, ambiguous, mismatched, or
-            select a diagnostic replay attempt.
-    """
+    """Resolve one step attempt from run plus name, number, and/or exact attempt ID."""
     if step_name is None and step_number is None and step_run_id is None:
         msg = "Provide at least one of step_name, step_number, or step_run_id"
         raise OutcomeSelectionError(msg)
@@ -138,37 +108,31 @@ def select_step_attempt(
 
 
 def registered_rows(
-    snapshot: RetainedReadSnapshot,
+    view: FixedStoreView,
     table: str,
     artifact_ids: set[str],
     *,
     columns: list[str] | None = None,
 ) -> pl.DataFrame:
-    """Verify selected physical rows without hydrating artifacts or carriers."""
-    physical = snapshot.snapshot(table)
+    """Read selected rows from a pinned table version without hydrating carriers."""
+    schema = get_physical_schema_for_path(table)
     if not artifact_ids:
-        return pl.DataFrame(schema=physical.schema).drop("logical_commit_id")
-    selected_columns = (
-        list(dict.fromkeys(["artifact_id", "logical_commit_id", *columns]))
-        if columns is not None
-        else None
-    )
-    frames = [
-        frame.filter(pl.col("artifact_id").is_in(artifact_ids))
-        for frame in physical.iter_frames(columns=selected_columns)
-    ]
-    rows = pl.concat(frames) if frames else pl.DataFrame(schema=physical.schema)
-    rows = filter_committed_rows(rows, table, snapshot.controls)
+        if columns is not None:
+            selected = list(dict.fromkeys(["artifact_id", *columns]))
+            return pl.DataFrame(schema={c: schema[c] for c in selected})
+        return pl.DataFrame(schema=schema)
+    scan = view.scan(table).filter(pl.col("artifact_id").is_in(sorted(artifact_ids)))
+    if columns is not None:
+        selected = list(dict.fromkeys(["artifact_id", *columns]))
+        scan = scan.select(selected)
+    rows = scan.collect()
     if rows.height != len(artifact_ids) or set(rows["artifact_id"]) != artifact_ids:
         msg = "Selected artifacts have missing or duplicate registered rows"
         raise StoreIntegrityError(msg)
-    for owner in rows["logical_commit_id"].unique():
-        snapshot.verify_effect(snapshot.completed_control_plan(owner), table)
-    return rows.drop("logical_commit_id")
+    return rows
 
 
 def artifact_membership(
-    snapshot: RetainedReadSnapshot,
     view: FixedStoreView,
     *,
     pipeline_run_id: str | None = None,
@@ -176,22 +140,20 @@ def artifact_membership(
     step_number: int | None = None,
     artifact_type: str | None = None,
 ) -> pl.DataFrame:
-    """Select output metadata or global protected origins without content reads."""
+    """Select output metadata or global committed origins without content reads."""
     if pipeline_run_id is None and step_run_id is None:
         index = view.scan(TablePath.ARTIFACT_INDEX)
         if step_number is not None:
             index = index.filter(pl.col("origin_step_number") == step_number)
         if artifact_type is not None:
             index = index.filter(pl.col("artifact_type") == artifact_type)
-        ids = set(index.select("artifact_id").collect()["artifact_id"])
-        rows = registered_rows(snapshot, TablePath.ARTIFACT_INDEX.value, ids)
-        return rows.select(
+        return index.select(
             "artifact_id",
             "artifact_type",
             "origin_step_number",
             pl.col("origin_step_number").alias("current_step_number"),
-        )
-    _, attempts = read_step_history(snapshot)
+        ).collect()
+    _, attempts = read_step_history(view)
     states = select_attempts(
         attempts,
         pipeline_run_id=pipeline_run_id,
@@ -199,7 +161,7 @@ def artifact_membership(
         step_number=step_number,
     )
     references = _references_for_states(
-        snapshot,
+        view,
         states,
         pipeline_run_id=pipeline_run_id
         or (states[0].pipeline_run_id if states else ""),

@@ -22,7 +22,7 @@ from artisan.execution.recording.durable import (
 )
 from artisan.execution.recording.tool_output import _read_tool_output
 from artisan.operations.base.operation_definition import OperationDefinition
-from artisan.schemas.execution.assignment import DeliveryIdentity, SealedDelivery
+from artisan.schemas.execution.assignment import DeliveryIdentity, StagedDelivery
 from artisan.schemas.execution.command_record import CommandRecording
 from artisan.schemas.execution.delivery_diagnostics import (
     MAX_DIAGNOSTIC_BYTES,
@@ -77,7 +77,7 @@ class DeliveryRecorder:
         self.gpu_host = gpu_host
         self.execution_resources = execution_resources
         self.invocations: list[InvocationDiagnostic] = []
-        self.receipt: SealedDelivery | None = None
+        self.receipt: StagedDelivery | None = None
         self.cleanup: Literal["closed", "unknown"] = "unknown"
         self.omitted = 0
         self._bytes = 0
@@ -220,7 +220,6 @@ class DeliveryRecorder:
         return DeliveryDiagnostics(
             delivery=delivery,
             timestamp_start=self.timestamp_start,
-            seal_digest=self.receipt.seal_digest if self.receipt is not None else None,
             outcome=outcome,
             cleanup=self.cleanup,
             duration_seconds=time.perf_counter() - started,
@@ -357,7 +356,6 @@ def read_delivery_diagnostics(
     *,
     delta_root: str,
     fs: AbstractFileSystem,
-    expected_seal_digest: str | None = None,
 ) -> DeliveryDiagnostics | None:
     """Read exact diagnostic ownership; absent evidence is not command-free success."""
     assert_retained_store(delta_root, fs)
@@ -376,10 +374,56 @@ def read_delivery_diagnostics(
         raise StoreIntegrityError(msg) from None
     if (
         diagnostic.delivery != delivery
-        or (
-            expected_seal_digest is not None
-            and diagnostic.seal_digest != expected_seal_digest
-        )
+        or canonical_json_bytes(diagnostic.model_dump(mode="json")) != encoded
+    ):
+        msg = "Delivery diagnostics differ from their exact owner or canonical encoding"
+        raise StoreIntegrityError(msg)
+    return diagnostic
+
+
+def read_unit_diagnostics(
+    unit_id: str,
+    assignment_id: str,
+    *,
+    delta_root: str,
+    fs: AbstractFileSystem,
+) -> DeliveryDiagnostics | None:
+    """Read DeliveryDiagnostics for one unit_id / assignment_id, or None if absent."""
+    assert_retained_store(delta_root, fs)
+    fast = uri_join(
+        delta_root,
+        "_artisan",
+        "diagnostics",
+        assignment_id,
+        "0",
+        "0",
+        unit_id,
+        "execution.json",
+    )
+    path: str | None = fast if fs.exists(fast) else None
+    if path is None:
+        base = uri_join(delta_root, "_artisan", "diagnostics", assignment_id)
+        if fs.exists(base):
+            matches = sorted(
+                fs.glob(uri_join(base, "*", "*", unit_id, "execution.json"))
+            )
+            if matches:
+                path = matches[-1]
+    if path is None:
+        return None
+    with fs.open(path, "rb", cache_type="none") as stream:
+        encoded = stream.read(MAX_DIAGNOSTIC_BYTES + 1)
+    if len(encoded) > MAX_DIAGNOSTIC_BYTES:
+        msg = "Delivery diagnostics exceed their byte limit"
+        raise StoreIntegrityError(msg)
+    try:
+        diagnostic = DeliveryDiagnostics.model_validate_json(encoded)
+    except ValueError:
+        msg = "Delivery diagnostics are malformed"
+        raise StoreIntegrityError(msg) from None
+    if (
+        diagnostic.delivery.delivery_id != unit_id
+        or diagnostic.delivery.attempt.assignment.assignment_id != assignment_id
         or canonical_json_bytes(diagnostic.model_dump(mode="json")) != encoded
     ):
         msg = "Delivery diagnostics differ from their exact owner or canonical encoding"

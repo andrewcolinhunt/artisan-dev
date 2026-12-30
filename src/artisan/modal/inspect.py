@@ -15,11 +15,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from artisan.execution.recording.dispatch_receipts import read_all_dispatch_receipts
 from artisan.execution.recording.progress_diagnostics import read_unit_progress
-from artisan.orchestration.engine.retained_step_tracker import read_step_admission_for
 from artisan.schemas.execution.dispatch_receipt import DispatchReceipt
 from artisan.schemas.execution.progress import ActiveUnitProgress
-from artisan.schemas.execution.step_admission import ADMISSION_DIGEST
 from artisan.schemas.orchestration.step_lifecycle import (
+    TERMINAL_STEP_STATUSES,
     CancellationStatus,
     StepStatus,
 )
@@ -30,7 +29,7 @@ from artisan.storage.io.ownership_resolution import (
     read_all_ownership_resolutions,
 )
 from artisan.storage.io.retained_store import bind_configured_store
-from artisan.storage.io.step_result_plan import read_step_result_plan
+from artisan.storage.io.seal_adoption import summarize_step_units
 
 if TYPE_CHECKING:
     from artisan.schemas.execution.storage_config import StorageConfig
@@ -387,8 +386,7 @@ def inspect_modal_run(
     committer = bind_configured_store(
         delta_root, files_root=files_root, storage=storage
     )
-    with committer._read_snapshot() as read:
-        _, attempts = read_step_history(read)
+    _, attempts = read_step_history(committer)
     resolutions = read_all_ownership_resolutions(committer.delta_root, committer.fs)
     all_receipts = [
         receipt
@@ -442,10 +440,7 @@ def inspect_modal_run(
         ):
             continue
         counts = _durable_step_counts(committer, state)
-        has_plan = (
-            read_step_result_plan(committer.delta_root, state.step_run_id, committer.fs)
-            is not None
-        )
+        has_plan = state.status in TERMINAL_STEP_STATUSES
         resolved = is_valid_ownership_resolution(
             resolutions.get(state.step_run_id), state
         )
@@ -679,30 +674,29 @@ def verify_step_modal_calls_terminated(
 def _durable_step_counts(
     committer: Any, state: StepState
 ) -> tuple[int | None, int | None, int | None, int | None, int | None]:
-    if state.status == StepStatus.RUNNING and ADMISSION_DIGEST in state.metadata:
-        admission = read_step_admission_for(committer, state)
-        assignments = tuple(item.attempt.assignment for item in admission.assignments)
-        unit_states = committer.journal.states(assignments)
-        total = len(assignments)
-        accepted = sum(
-            1 for s in unit_states.values() if s is not None and s.winner is not None
-        )
-        reused = sum(
-            1 for s in unit_states.values() if s is not None and s.reuse is not None
-        )
-        failed = sum(
-            1
-            for s in unit_states.values()
-            if s is not None and s.cancelled and s.winner is None and s.reuse is None
-        )
-        return total, accepted, reused, failed, total - accepted - reused - failed
     if state.status == StepStatus.RUNNING:
-        return 1, 0, 0, 0, 1
+        summary = summarize_step_units(committer, state)
+        total = summary.total_units or 1
+        settled = (
+            summary.completed_count
+            + summary.reused_count
+            + summary.failed_count
+            + summary.cancelled_count
+        )
+        return (
+            total,
+            summary.completed_count,
+            summary.reused_count,
+            summary.failed_count + summary.cancelled_count,
+            max(0, total - settled),
+        )
     if state.total_count is not None:
+        reused = state.reused_count or 0
+        succeeded = state.succeeded_count or 0
         return (
             state.total_count,
-            state.succeeded_count or 0,
-            0,
+            max(0, succeeded - reused),
+            reused,
             state.failed_count or 0,
             0,
         )

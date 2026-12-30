@@ -113,15 +113,12 @@ def import_candidate_outputs(
             ),
         )
     drafts: dict[str, list[Artifact]] = {}
-    with source._read_snapshot() as read:
-        view = FixedStoreView(
-            source, capture_store_snapshot(source, _read=read), _read=read
+    view = FixedStoreView(source, capture_store_snapshot(source))
+    for (artifact_type, _), artifact in sorted(content.items()):
+        localized = _localize(view, artifact)
+        drafts.setdefault(artifact_type, []).append(
+            operation._to_draft(localized, step_number)
         )
-        for (artifact_type, _), artifact in sorted(content.items()):
-            localized = _localize(view, artifact)
-            drafts.setdefault(artifact_type, []).append(
-                operation._to_draft(localized, step_number)
-            )
     return ArtifactResult(
         artifacts=drafts,
         lineage={role: [] for role in drafts},

@@ -1,4 +1,4 @@
-"""Capture raw acquisitions before publishing managed registration evidence."""
+"""Capture raw file acquisitions before persisting managed carriers and rows."""
 
 from __future__ import annotations
 
@@ -19,9 +19,16 @@ from artisan.schemas.artifact.file_ref import FileRefArtifact
 from artisan.schemas.execution.admission import ManagedCarrier
 from artisan.schemas.execution.fs import resolve_fs
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.storage.io.input_registration_plan import RegisteredInput
 from artisan.utils.filename import strip_extensions
 from artisan.utils.hashing import compute_stream_digest
+
+
+@dataclass(frozen=True)
+class RegisteredInput:
+    """One ordered raw input URI bound to its finalized FileRefArtifact ID."""
+
+    uri: str
+    artifact_id: str
 
 
 @dataclass(frozen=True)
@@ -131,8 +138,8 @@ def _copy_source(
             )
     except CancelledError:
         raise
-    except Exception as error:
-        msg = f"Cannot capture raw input {sanitized_uri(source.uri)} ({type(error).__name__})"
+    except Exception:
+        msg = f"Cannot capture raw input {sanitized_uri(source.uri)}"
         raise ArtifactIntegrityError(msg) from None
     return ManagedCarrier(digest=digest, size_bytes=size)
 

@@ -1,4 +1,4 @@
-"""Fixed completion-aware table views for queries of one store."""
+"""Top-down pinned table views with shared committed_index() visibility."""
 
 from __future__ import annotations
 
@@ -16,11 +16,7 @@ from fsspec import AbstractFileSystem
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.admission import AdmissionRecord
-from artisan.schemas.execution.store_snapshot import (
-    CompletedControl,
-    StoreSnapshot,
-    TableVersion,
-)
+from artisan.schemas.execution.store_snapshot import StoreSnapshot
 from artisan.schemas.execution.store_view import StoreView
 from artisan.schemas.provenance.projection import AcceptedOccurrence
 from artisan.storage.core.accepted_lineage import AcceptedLineage, accepted_lineage
@@ -31,135 +27,37 @@ from artisan.storage.core.accepted_membership import (
     current_states,
     owning_pipeline_run,
 )
-from artisan.storage.core.committed_scan import _visibility_expression
 from artisan.storage.core.projected_edges import (
-    RetainedProjections,
-    artifact_edges,
-    capture_retained_projections,
-    execution_edges,
+    artifact_edges_from_view,
+    execution_edges_from_view,
 )
 from artisan.storage.core.store_format import assert_retained_store
 from artisan.storage.core.table_schemas import (
-    FRAMEWORK_SCHEMAS,
-    NATURAL_KEYS,
     get_physical_schema_for_path,
+    is_content_table_path,
 )
-from artisan.storage.io.delta_files import table_exists
-from artisan.storage.io.input_registration_plan import REGISTRATION_TABLES
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_plan import retained_table_paths
-from artisan.storage.io.retained_read import RetainedReadSnapshot
-from artisan.storage.io.table_effect_encoding import encode_table_row
-from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
 from artisan.utils.path import uri_join
 
 if TYPE_CHECKING:
     from artisan.schemas.orchestration.step_state import StepState
-    from artisan.schemas.provenance.projection import BoundaryProjection
     from artisan.storage.core.artifact_store import ArtifactStore
     from artisan.storage.core.provenance_store import ProvenanceStore
 
 
-def capture_store_view(read: RetainedReadSnapshot) -> StoreView:
-    """Name everything that the store shows during this read."""
-    sequence = read.committer.last_sequence()
-    return StoreView(sequence=sequence, digest=_view_digest(read, sequence))
+def capture_store_snapshot(committer: RetainedCommitter) -> StoreSnapshot:
+    """Pin Delta table versions strictly top-down (steps -> units -> provenance -> artifacts)."""
+    return committer.capture_snapshot()
 
 
-def open_store_view(
-    committer: RetainedCommitter,
-    view: StoreView,
-    *,
-    _read: RetainedReadSnapshot | None = None,
-) -> FixedStoreView:
-    """Show the store as it was when the view was taken, from its current tables.
-
-    Raises:
-        StoreIntegrityError: If a commit or step row that the view covers is missing
-            or changed, or if one was added to it.
-    """
-    if _read is None:
-        with committer._read_snapshot() as read:
-            snapshot = open_store_view(committer, view, _read=read).snapshot
-        return FixedStoreView(committer, snapshot, sequence=view.sequence)
-    if _view_digest(_read, view.sequence) != view.digest:
-        msg = (
-            "A commit or step row that this step could see when it was admitted is "
-            "missing from the store or has changed"
-        )
-        raise StoreIntegrityError(msg)
-    snapshot = capture_store_snapshot(committer, sequence=view.sequence, _read=_read)
-    return FixedStoreView(committer, snapshot, sequence=view.sequence, _read=_read)
+def capture_store_view(committer: RetainedCommitter) -> StoreView:
+    """Capture a pinned top-down StoreView for a curator admission."""
+    return StoreView(snapshot=committer.capture_snapshot())
 
 
-def _view_digest(read: RetainedReadSnapshot, sequence: int) -> str:
-    """Hash the commits up to a number, and every step row that they make visible."""
-    table = TablePath.STEPS
-    controls = read.controls.filter(pl.col("store_sequence") <= sequence)
-    commits = controls.sort("store_sequence").select(
-        "store_sequence", "logical_commit_id", "plan_digest"
-    )
-    steps = (
-        pl.scan_delta(read.snapshot(table.value).delta)
-        .filter(_visibility_expression(table.value, controls, sequence))
-        .sort(NATURAL_KEYS[table])
-        .collect()
-    )
-    rows = [
-        encode_table_row(row, steps.columns).decode()
-        for row in steps.iter_rows(named=True)
-    ]
-    return compute_content_digest(canonical_json_bytes([commits.rows(), rows]))
-
-
-def capture_store_snapshot(
-    committer: RetainedCommitter,
-    *,
-    sequence: int | None = None,
-    _read: RetainedReadSnapshot | None = None,
-) -> StoreSnapshot:
-    """Freeze complete owners and registered versions under the controller lock.
-
-    Only the owners up to ``sequence`` are included, if it is given.
-    """
-    if _read is None:
-        with committer._read_snapshot() as read:
-            return capture_store_snapshot(committer, sequence=sequence, _read=read)
-    _read.require_committer(committer)
-    paths = set(retained_table_paths()) | {table.value for table in FRAMEWORK_SCHEMAS}
-    return capture_table_versions(
-        _read,
-        (
-            path
-            for path in paths
-            if table_exists(uri_join(committer.delta_root, path), fs=committer.fs)
-        ),
-        sequence=sequence,
-    )
-
-
-def capture_table_versions(
-    read: RetainedReadSnapshot,
-    table_paths: Iterable[str],
-    *,
-    sequence: int | None = None,
-) -> StoreSnapshot:
-    """Capture the required table versions and their visible owners for this read."""
-    controls = read.controls.filter(pl.col("state") == "complete")
-    if sequence is not None:
-        controls = controls.filter(pl.col("store_sequence") <= sequence)
-    return StoreSnapshot(
-        tables=tuple(
-            TableVersion(table_path=path, version=read.snapshot(path).version)
-            for path in sorted(table_paths)
-        ),
-        controls=tuple(
-            CompletedControl.model_validate(
-                {name: row[name] for name in CompletedControl.model_fields}
-            )
-            for row in controls.sort("logical_commit_id").iter_rows(named=True)
-        ),
-    )
+def open_store_view(committer: RetainedCommitter, view: StoreView) -> FixedStoreView:
+    """Open a FixedStoreView at the exact pinned table versions in ``view``."""
+    return FixedStoreView(committer, view.snapshot)
 
 
 def about_artifacts[S: ArtifactStore | ProvenanceStore, **P, R](
@@ -211,44 +109,20 @@ class ViewOwner:
 
 
 class FixedStoreView:
-    """Read a fixed visible row set without hydrating unrelated artifact content."""
+    """Snapshot-isolated store view pinned top-down across Delta tables.
+
+    All unscoped ``ARTIFACT_INDEX`` reads flow through ``committed_index()``,
+    semi-joining against settled ``orchestration/units`` (``completed`` and
+    ``reused``) so Phase-2 rows left behind by a crash remain invisible.
+    """
 
     def __init__(
         self,
         committer: RetainedCommitter,
         snapshot: StoreSnapshot,
-        *,
-        sequence: int | None = None,
-        _read: RetainedReadSnapshot | None = None,
     ) -> None:
         self.committer = committer
-        self.sequence = sequence
         self.snapshot = StoreSnapshot.model_validate(snapshot)
-        if _read is not None:
-            _read.require_committer(committer)
-        self._read = _read
-        current = committer._controls() if _read is None else _read.controls
-        by_id: dict[str, list[dict[str, object]]] = {}
-        for row in current.iter_rows(named=True):
-            by_id.setdefault(row["logical_commit_id"], []).append(row)
-        for owner in self.snapshot.controls:
-            found = by_id.get(owner.logical_commit_id, ())
-            if len(found) != 1:
-                msg = "A commit in this store view is no longer present"
-                raise StoreIntegrityError(msg)
-            row = found[0]
-            if row["state"] != "complete" or any(
-                row[name] != value for name, value in owner.model_dump().items()
-            ):
-                msg = "A commit in this store view differs from its completed plan"
-                raise StoreIntegrityError(msg)
-        self.controls = current.filter(
-            pl.col("logical_commit_id").is_in(
-                [owner.logical_commit_id for owner in self.snapshot.controls]
-            )
-        )
-        self._projections: RetainedProjections | None = None
-        self._metadata_read: RetainedReadSnapshot | None = None
         self._step_states: list[StepState] | None = None
         self._owner: ViewOwner | None = None
         self._pipeline_run_id: str | None = None
@@ -261,7 +135,7 @@ class FixedStoreView:
         return self.committer.files_root
 
     def bind_unit(self, record: AdmissionRecord) -> None:
-        """Answer queries for the run of the step that admitted this unit."""
+        """Bind a curator unit's owning step and pre-staged input IDs."""
         boundary = record.boundary
         items = {item.address: item for item in boundary.occurrences}
         producers = {
@@ -283,10 +157,41 @@ class FixedStoreView:
         )
         self.unit_inputs = frozenset(item.artifact_id for item in boundary.occurrences)
 
+    def committed_index(self) -> pl.LazyFrame:
+        """Shared committed artifact index excluding uncommitted and failed-only rows.
+
+        Semi-joins ``artifacts/index`` against ``orchestration/units``
+        (``status in {"completed", "reused"}``) through ``provenance/occurrences``,
+        plus ``self.unit_inputs`` for an executing curator reading its own
+        pre-staged ``raw_paths`` inputs.
+        """
+        settled_units = (
+            self.scan_raw(TablePath.UNITS)
+            .filter(pl.col("status").is_in(["completed", "reused"]))
+            .select("unit_id")
+        )
+        committed_ids = (
+            self.scan_raw(TablePath.PROVENANCE_OCCURRENCES)
+            .join(settled_units, on="unit_id", how="semi")
+            .select("artifact_id")
+            .unique()
+        )
+        if self.unit_inputs:
+            extra = pl.LazyFrame(
+                {"artifact_id": sorted(self.unit_inputs)},
+                schema={"artifact_id": pl.String},
+            )
+            committed_ids = pl.concat([committed_ids, extra]).unique()
+        return (
+            self.scan_raw(TablePath.ARTIFACT_INDEX)
+            .join(committed_ids, on="artifact_id", how="semi")
+            .unique(subset=["artifact_id"], keep="first")
+        )
+
     def accepted_artifact_ids_by_step(
         self, artifact_type: str, *, pipeline_run_id: str | None = None
     ) -> dict[int, set[str]]:
-        """Return accepted exports in the selected run, preserving repeated membership."""
+        """Return accepted exports in the selected run, grouped by step number."""
         if pipeline_run_id is None:
             frame = self.scan(ACCEPTED_STEP_VIEW)
         else:
@@ -319,9 +224,11 @@ class FixedStoreView:
             )
         if base.is_empty():
             return pl.DataFrame(schema=ACCEPTED_MEMBERSHIP_SCHEMA)
+        # Base rows are already scoped to accepted settled units, so scan_raw is safe.
         index = (
-            self.scan(TablePath.ARTIFACT_INDEX)
+            self.scan_raw(TablePath.ARTIFACT_INDEX)
             .select("artifact_id", "origin_step_number")
+            .unique(subset=["artifact_id"], keep="first")
             .collect()
         )
         return (
@@ -342,12 +249,7 @@ class FixedStoreView:
 
     @contextmanager
     def about(self, artifact_ids: Iterable[str]) -> Iterator[None]:
-        """Read only the content, type, name and location of these artifacts.
-
-        That depends on nothing but the unit's inputs if it names no others. Every
-        read outside this scope sets ``read_beyond_inputs``, so a new kind of query
-        prevents reuse until its author puts it here.
-        """
+        """Mark a query restricted to ``artifact_ids``; other reads disable reuse."""
         own = (self.unit_inputs or frozenset()).issuperset(artifact_ids)
         token = _own_inputs_only.set(own)
         try:
@@ -356,14 +258,14 @@ class FixedStoreView:
             _own_inputs_only.reset(token)
 
     def note_wider_read(self) -> None:
-        """Record that the unit can depend on more of the store than its inputs."""
+        """Record that the unit read beyond its own inputs."""
         if not _own_inputs_only.get():
             self.read_beyond_inputs = True
 
     def validate_binding(
         self, root: str, fs: AbstractFileSystem, storage_options: dict[str, str]
     ) -> None:
-        """Reject a facade that would combine this visibility with another store."""
+        """Reject a facade that combines this view with a different store."""
         if (
             root != self.committer.delta_root
             or fs is not self.committer.fs
@@ -374,7 +276,7 @@ class FixedStoreView:
         assert_retained_store(root, fs)
 
     def step_names(self, pipeline_run_id: str | None) -> dict[int, str]:
-        """Read current names only from the captured lifecycle table version."""
+        """Read current step names from the pinned steps version."""
         if pipeline_run_id is None and self._owner is not None:
             rows = (
                 self.scan(ACCEPTED_STEP_VIEW)
@@ -391,85 +293,50 @@ class FixedStoreView:
         }
 
     def scan(self, table: str | TablePath) -> pl.LazyFrame:
-        """Scan registered rows at the captured version and completion boundary."""
+        """Scan visible rows at this view's pinned table versions.
+
+        ``TablePath.ARTIFACT_INDEX`` always routes through ``committed_index()``.
+        """
         table_path = table.value if isinstance(table, TablePath) else table
         self.note_wider_read()
         if table_path == ACCEPTED_STEP_VIEW:
             self._bind_owning_run()
             return accepted_step_frame(self).lazy()
-        if table_path == TablePath.LOGICAL_COMMITS.value:
-            return self.controls.lazy()
-        return self._visible(table_path)
+        if table_path == TablePath.ARTIFACT_INDEX.value:
+            return self.committed_index()
+        if table_path == TablePath.ARTIFACT_LOCATIONS.value:
+            return self.scan_raw(table_path).unique(
+                subset=["artifact_id", "uri"], keep="first"
+            )
+        if is_content_table_path(table_path):
+            return self.scan_raw(table_path).unique(
+                subset=["artifact_id"], keep="first"
+            )
+        return self.scan_raw(table_path)
 
-    def projections(self) -> RetainedProjections:
-        """Capture immutable metadata once for this invocation's fixed query view."""
-        if self._projections is None:
-            self._projections = capture_retained_projections(self)
-        return self._projections
-
-    def artifact_edges(self, *, direct: bool) -> pl.LazyFrame:
-        """Keep original direct links distinct from collapsed ancestry shortcuts."""
-        self.note_wider_read()
-        return artifact_edges(self._boundaries(), direct=direct).lazy()
-
-    def execution_edges(self) -> pl.LazyFrame:
-        """Read what each accepted execution consumed and produced."""
-        self.note_wider_read()
-        return execution_edges(self._boundaries()).lazy()
-
-    def _boundaries(self) -> dict[str, BoundaryProjection]:
-        return {key: projection for key, (_, projection) in self.projections().items()}
-
-    def _visible(self, table_path: str) -> pl.LazyFrame:
-        physical = self.physical(table_path)
-        if (
-            table_path not in REGISTRATION_TABLES
-            and "logical_commit_id" in physical.collect_schema()
-        ):
-            registrations = self.controls.filter(
-                pl.col("commit_kind") == "input_registration"
-            )["logical_commit_id"]
-            if (
-                physical.filter(
-                    pl.col("logical_commit_id").is_in(registrations.implode())
-                )
-                .select(pl.len())
-                .collect()
-                .item()
-            ):
-                msg = "An input registration owns undeclared rows in another table"
-                raise StoreIntegrityError(msg)
-        visible = self.committed(table_path)
-        return (
-            visible.drop("logical_commit_id")
-            if "logical_commit_id" in physical.collect_schema()
-            else visible
-        )
-
-    def committed(self, table_path: str) -> pl.LazyFrame:
-        """Read rows with their owners, ignoring those outside this view."""
-        return self.physical(table_path).filter(
-            _visibility_expression(table_path, self.controls, self.sequence)
-        )
-
-    def physical(self, table_path: str) -> pl.LazyFrame:
-        """Read registered physical metadata or content at its captured version."""
+    def scan_raw(self, table: str | TablePath) -> pl.LazyFrame:
+        """Scan the pinned Delta table version directly without visibility filtering."""
+        table_path = table.value if isinstance(table, TablePath) else table
         schema = get_physical_schema_for_path(table_path)
         captured = self.snapshot.table(table_path)
         if captured is None:
             return pl.DataFrame(schema=schema).lazy()
-        scan = (
-            pl.scan_delta(
-                uri_join(self.committer.delta_root, table_path),
-                version=captured.version,
-                storage_options=self.committer.storage_options,
-            )
-            if self._read is None
-            else pl.scan_delta(
-                self._read.snapshot(table_path, version=captured.version).delta,
-            )
+        scan = pl.scan_delta(
+            uri_join(self.committer.delta_root, table_path),
+            version=captured.version,
+            storage_options=self.committer.storage_options,
         )
         if dict(scan.collect_schema()) != schema:
-            msg = "A table in this store view has an unexpected registered schema"
+            msg = f"Table {table_path!r} in store view has an unexpected schema"
             raise StoreIntegrityError(msg)
         return scan
+
+    def artifact_edges(self, *, direct: bool) -> pl.LazyFrame:
+        """Return content-ID edges from settled non-replay units."""
+        self.note_wider_read()
+        return artifact_edges_from_view(self, direct=direct)
+
+    def execution_edges(self) -> pl.LazyFrame:
+        """Return input/output content membership from settled non-replay units."""
+        self.note_wider_read()
+        return execution_edges_from_view(self)

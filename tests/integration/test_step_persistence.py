@@ -30,8 +30,10 @@ from artisan.orchestration.engine.retained_execution_query import (
     read_retained_execution_membership,
 )
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
-from artisan.storage.core.execution_source import ScientificExecutionSource
-from artisan.storage.core.retained_reader import RetainedReader
+from artisan.storage.core.execution_source import (
+    UnitExecutionSource,
+    reconstruct_unit_input_boundary,
+)
 
 from .conftest import create_native_pipeline, read_table
 
@@ -91,8 +93,8 @@ def test_cache_hit(pipeline_env: dict[str, str]) -> None:
         pipeline_store(p1), pipeline_run_id=p1.config.pipeline_run_id
     )
     assert len(members) == 1
-    assert isinstance(members[0].source, ScientificExecutionSource)
-    source_execution_ids = {members[0].source.plan.receipt.delivery.delivery_id}
+    assert isinstance(members[0].source, UnitExecutionSource)
+    source_execution_ids = {members[0].source.unit_id}
     reused = read_retained_execution_membership(
         pipeline_store(p2), pipeline_run_id=p2.config.pipeline_run_id
     )
@@ -128,30 +130,34 @@ def test_cached_step_output_preserves_downstream_producer(
     assert reused.source == original.source
     assert consumed.state.step_run_id == downstream.step_run_id
 
+    store = pipeline_store(pipeline)
     source = next(
         group.occurrences[0]
-        for group in read_current_step_outputs(
-            pipeline_store(pipeline), first.step_run_id
-        )
+        for group in read_current_step_outputs(store, first.step_run_id)
+        if group.role == "structure"
+    )
+    cached_output = next(
+        group.occurrences[0]
+        for group in read_current_step_outputs(store, cached.step_run_id)
         if group.role == "structure"
     )
     assert isinstance(source.reference, AcceptedOccurrence)
+    assert isinstance(cached_output.reference, AcceptedOccurrence)
+    assert cached_output.artifact.artifact_id == source.artifact.artifact_id
     assert reused.state.step_run_id is not None
     received = AssignmentIdentity(step_run_id=reused.state.step_run_id, unit_index=0)
+    assert cached_output.reference.accepted_by == received
     output = next(
         group.occurrences[0]
-        for group in read_current_step_outputs(
-            pipeline_store(pipeline), downstream.step_run_id
-        )
+        for group in read_current_step_outputs(store, downstream.step_run_id)
         if group.role == "structure"
     )
     assert coordinate(output.artifact) == 2
 
-    assert isinstance(consumed.source, ScientificExecutionSource)
-    reader = RetainedReader(pipeline_store(pipeline))
-    with reader.capture_inputs(consumed.source.plan.receipt) as captured:
-        producer = captured.record.boundary.input_attribution[0].producer
-    assert producer == source.reference.model_copy(update={"accepted_by": received})
+    assert isinstance(consumed.source, UnitExecutionSource)
+    boundary = reconstruct_unit_input_boundary(store, consumed.source)
+    producer = boundary.input_attribution[0].producer
+    assert producer == cached_output.reference
 
 
 def test_cache_only_run_can_resume_and_extend(

@@ -9,14 +9,19 @@ from unittest.mock import patch
 
 import polars as pl
 import pytest
-from fixtures.candidate_outputs import prepare_scientific
+from fixtures.candidate_outputs import (
+    lookup_prepared_step_hit,
+    prepare_scientific,
+    publish_prepared_step,
+    reuse_prepared_step,
+)
+from fixtures.retained_acceptance import commit_receipt
 from fixtures.retained_cache_isolation_store import build_cache_isolation_store
 from fixtures.retained_inspection import (
     commit_inspection_attempt,
     commit_observed_execution,
     inspection_store,
 )
-from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 from fsspec.implementations.local import LocalFileSystem
 
@@ -24,6 +29,7 @@ from artisan.errors import (
     ApplicationRegistrationError,
     ArtisanError,
 )
+from artisan.orchestration.engine.retained_step_results import StepUnitFailure
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas import (
     ArrayArtifact,
@@ -41,7 +47,9 @@ from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.storage.io.publication import publish_immutable_bytes
 from artisan.storage.io.retained_store import open_configured_store
-from artisan.storage.io.step_result_plan import StepUnitFailure
+from artisan.storage.io.step_infrastructure_error import (
+    publish_step_infrastructure_error,
+)
 from artisan.utils.hashing import compute_content_digest
 from artisan.utils.log_paths import worker_log_path
 from artisan.visualization.inspect import (
@@ -97,10 +105,11 @@ def test_public_failures_preserve_whole_partial_reuse_and_global_original_identi
     committer = inspection_store(root)
     case = retained_case(tmp_path, kind="alias")
     source, admission, receipts = prepare_scientific(committer, case, count=3)
-    committer.accept(receipts[0])
+    commit_receipt(committer, receipts[0])
     failed = DeliveryIdentity.new(admission.assignments[1].attempt)
-    source.publish_step_result(
-        admission.step_run_id,
+    publish_prepared_step(
+        source,
+        admission,
         failures={
             1: StepUnitFailure(error="scientific failure", failed_delivery=failed),
             2: StepUnitFailure(error="infrastructure without a delivery"),
@@ -111,9 +120,9 @@ def test_public_failures_preserve_whole_partial_reuse_and_global_original_identi
     current, selected, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=3
     )
-    hit = lookup_step_hit(current, selected.step_run_id, CachePolicy.STEP_COMPLETED)
+    hit = lookup_prepared_step_hit(current, selected, CachePolicy.STEP_COMPLETED)
     assert hit is not None
-    current.reuse(hit)
+    reuse_prepared_step(current, selected, hit)
     assert inspect_failures(root, pipeline_run_id="synthetic-pipeline").equals(original)
     assert inspect_failures(root).equals(original)
     execution, unit = original.sort("scope").to_dicts()
@@ -384,8 +393,15 @@ def test_units_sharing_an_error_share_a_row_and_no_failure_repeats(
         committer, retained_case(tmp_path, kind="alias"), count=6
     )
     failed = DeliveryIdentity.new(admission.assignments[3].attempt)
-    results.publish_step_result(
+    publish_step_infrastructure_error(
         admission.step_run_id,
+        infrastructure_error,
+        delta_root=committer.delta_root,
+        fs=committer.fs,
+    )
+    publish_prepared_step(
+        results,
+        admission,
         failures={
             **{index: StepUnitFailure(error="worker exited") for index in (0, 1, 2, 5)},
             3: StepUnitFailure(error="bad value", failed_delivery=failed),
@@ -410,9 +426,9 @@ def test_reason_stored_only_in_the_result_reports_the_step(
     results, admission, receipts = prepare_scientific(
         inspection_store(root), retained_case(tmp_path, kind="alias")
     )
-    results.committer.accept(receipts[0])
-    results.publish_step_result(
-        admission.step_run_id, infrastructure_error="cleanup unconfirmed"
+    commit_receipt(results.committer, receipts[0])
+    publish_prepared_step(
+        results, admission, infrastructure_error="cleanup unconfirmed"
     )
     rows = inspect_failures(root).to_dicts()
     assert [(row["scope"], row["error"]) for row in rows] == [

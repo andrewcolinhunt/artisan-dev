@@ -1,21 +1,25 @@
-"""Both cache layers require identical admitted science and complete winners."""
+"""Unit cache lookup requires identical admitted science and settled winners."""
 
 from __future__ import annotations
 
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
-from fixtures.output_references import reused_by
-from fixtures.retained_acceptance import open_committer
+from fixtures.retained_acceptance import (
+    boundary_projection,
+    commit_receipt,
+    open_committer,
+)
 from fixtures.retained_readers import Backend, admit_read_case, lookup_unit_hits
-from fixtures.retained_results import RetainedCase, _derive, retained_case
+from fixtures.retained_results import RetainedCase, _derive
 
-from artisan.errors import StoreIntegrityError
 from artisan.execution.lineage.graph import OccurrenceGraph
 from artisan.schemas.artifact.csv import CSVArtifact
 from artisan.schemas.specs.output_spec import OutputSpec
-from artisan.storage.cache.retained_reuse import verify_cache_source
+from artisan.storage.cache.retained_lookup import lookup_units
 from artisan.storage.core.retained_reader import RetainedReader
+from artisan.storage.io.retained_commit import FailedUnitCommit
 
 
 def _case(value: int = 1, *, owner: str = "boundary") -> RetainedCase:
@@ -31,7 +35,7 @@ def _case(value: int = 1, *, owner: str = "boundary") -> RetainedCase:
     )
 
 
-def test_both_retained_caches_preserve_current_order_without_claiming_reuse(
+def test_unit_cache_lookup_preserves_current_order_and_skips_misses(
     raw_backend_fs: Backend, tmp_path: Path
 ) -> None:
     fs, storage, root = raw_backend_fs
@@ -40,11 +44,8 @@ def test_both_retained_caches_preserve_current_order_without_claiming_reuse(
     _, first = admit_read_case(committer, _case(1), step_run_id="a" * 32)
     admit_read_case(committer, _case(9), step_run_id="a" * 32, unit_index=1)
     _, second = admit_read_case(committer, _case(2), step_run_id="b" * 32)
-    committer.accept(first)
-    committer.accept(second)
-    committer.journal.cancel(
-        first.delivery.attempt, reason="test cancellation", kind="failure"
-    )
+    commit_receipt(committer, first)
+    commit_receipt(committer, second)
     current = [
         admit_read_case(
             committer,
@@ -55,23 +56,19 @@ def test_both_retained_caches_preserve_current_order_without_claiming_reuse(
         for index, value in enumerate((2, 1))
     ]
     hits = lookup_unit_hits(current, reader=reader)
-    assert tuple(hit.receipt for hit in hits) == (second, first)
+    assert tuple(hit.source_unit_id for hit in hits) == (
+        second.delivery.delivery_id,
+        first.delivery.delivery_id,
+    )
     assert lookup_unit_hits(current[:1], reader=reader) == hits[:1]
-    outputs = reader.step_outputs([hit.selection for hit in hits])
-    assert len(outputs) == 1
-    assert len(outputs[0].occurrences) == 6
-    for index, source in enumerate((second, first)):
-        expected = reader.read(source).output("data")
-        (named,) = reused_by("c" * 32, reader.read(source).outputs, unit_index=index)
-        assert outputs[0].occurrences[index * 3 : (index + 1) * 3] == named.occurrences
+    for source in (second, first):
+        expected = next(
+            group.occurrences
+            for group in reader.read_unit(source.delivery.delivery_id).outputs
+            if group.role == "data"
+        )
         assert expected[0].reference == expected[2].reference
         assert expected[0].reference != expected[1].reference
-    assert all(
-        committer.journal.state(item.attempt.assignment).winner is None
-        for item in current
-    )
-    with pytest.raises(ValueError, match="complete ordered units"):
-        lookup_unit_hits(list(reversed(current)), reader=reader)
 
     missing = admit_read_case(committer, _case(3), step_run_id="c" * 32, unit_index=2)[
         0
@@ -80,9 +77,9 @@ def test_both_retained_caches_preserve_current_order_without_claiming_reuse(
 
 
 @pytest.mark.parametrize(
-    "change", ["parameters", "software", "noncacheable", "diagnostic", "cancelled"]
+    "change", ["parameters", "software", "noncacheable", "diagnostic"]
 )
-def test_both_retained_caches_reject_changed_or_ineligible_current_work(
+def test_unit_cache_lookup_rejects_changed_or_ineligible_current_work(
     raw_backend_fs: Backend, change: str
 ) -> None:
     fs, storage, root = raw_backend_fs
@@ -90,7 +87,7 @@ def test_both_retained_caches_reject_changed_or_ineligible_current_work(
     reader = RetainedReader(committer)
     case = _case()
     _, source = admit_read_case(committer, case, step_run_id="a" * 32)
-    committer.accept(source)
+    commit_receipt(committer, source)
     recipe = case.recipe
     if change == "parameters":
         recipe = recipe.model_copy(update={"params_json": '{"scale":2}'})
@@ -104,22 +101,20 @@ def test_both_retained_caches_reject_changed_or_ineligible_current_work(
         software_digest=("d" if change == "software" else "c") * 64,
         replay_of="e" * 32 if change == "diagnostic" else None,
     )
-    if change == "cancelled":
-        committer.journal.cancel(
-            current.attempt, reason="test cancellation", kind="failure"
-        )
     assert lookup_unit_hits([current], reader=reader) == ()
 
 
-@pytest.mark.parametrize("source_kind", ["unclaimed", "diagnostic", "noncacheable"])
-def test_both_retained_caches_exclude_non_success_sources(
+@pytest.mark.parametrize(
+    "source_kind", ["uncommitted", "failed", "cancelled", "diagnostic", "noncacheable"]
+)
+def test_unit_cache_lookup_excludes_non_success_sources(
     raw_backend_fs: Backend, source_kind: str
 ) -> None:
     fs, storage, root = raw_backend_fs
     committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
     reader = RetainedReader(committer)
     case = _case()
-    _, source = admit_read_case(
+    ref, source = admit_read_case(
         committer,
         case,
         step_run_id="a" * 32,
@@ -128,12 +123,37 @@ def test_both_retained_caches_exclude_non_success_sources(
         else None,
         replay_of="e" * 32 if source_kind == "diagnostic" else None,
     )
-    if source_kind != "unclaimed":
-        committer.accept(source)
-    if source_kind == "diagnostic":
-        assert reader.read(source).receipt == source
-        with reader.capture_inputs(source) as captured:
-            assert captured.reference.attempt.replay_of_execution_run_id == "e" * 32
+    if source_kind in {"failed", "cancelled"}:
+        attempt = ref.attempt
+        committer.commit_failed_or_cancelled_units(
+            [
+                FailedUnitCommit(
+                    unit_id=uuid4().hex,
+                    pipeline_run_id="synthetic-pipeline",
+                    step_run_id="a" * 32,
+                    step_number=7,
+                    unit_index=0,
+                    status=source_kind,
+                    match_key=attempt.match_key,
+                    recipe_digest=attempt.recipe_digest,
+                    software_digest=attempt.software_digest,
+                    software_cacheable=True,
+                    read_beyond_inputs=False,
+                    input_roles=("data",),
+                    output_roles=(),
+                    error="synthetic failure",
+                    boundary=boundary_projection(case)
+                    if source_kind == "failed"
+                    else None,
+                    assignment_id=attempt.assignment.assignment_id
+                    if source_kind == "failed"
+                    else None,
+                    artifacts=case.boundary if source_kind == "failed" else None,
+                )
+            ]
+        )
+    elif source_kind != "uncommitted":
+        commit_receipt(committer, source)
     current, _ = admit_read_case(committer, case, step_run_id="b" * 32)
     assert lookup_unit_hits([current], reader=reader) == ()
 
@@ -148,44 +168,17 @@ def test_a_result_that_depends_on_the_rest_of_the_store_is_not_reused(
     _, source = admit_read_case(
         committer, case, step_run_id="a" * 32, read_beyond_inputs=True
     )
-    assert committer.accept(source).read_beyond_inputs
+    commit_receipt(committer, source)
     current, _ = admit_read_case(committer, case, step_run_id="b" * 32)
-    assert lookup_unit_hits([current], reader=reader) == ()
-    with pytest.raises(StoreIntegrityError, match="rest of the store"):
-        verify_cache_source(current, source, reader=reader)
+    lookup = lookup_units(
+        [current.attempt],
+        [current.attempt.match_key],
+        committer=committer,
+        check_cancelled=lambda: None,
+    )
+    assert lookup.hits == ()
+    assert lookup.searched_store == 1
     _, narrow = admit_read_case(committer, case, step_run_id="c" * 32)
-    committer.accept(narrow)
+    commit_receipt(committer, narrow)
     (hit,) = lookup_unit_hits([current], reader=reader)
-    assert hit.receipt == narrow
-
-
-def test_retained_cache_requires_current_journal_bound_snapshot(
-    raw_backend_fs: Backend,
-) -> None:
-    fs, storage, root = raw_backend_fs
-    committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
-    current, _ = admit_read_case(committer, _case(), step_run_id="a" * 32)
-    changed = current.model_copy(update={"record_digest": "0" * 32})
-    with pytest.raises(StoreIntegrityError, match="journal-bound"):
-        lookup_unit_hits(
-            [changed], reader=RetainedReader(committer), recipe=_case().recipe
-        )
-
-
-def test_both_retained_caches_recheck_accepted_managed_carriers(
-    raw_backend_fs: Backend, tmp_path: Path
-) -> None:
-    fs, storage, root = raw_backend_fs
-    committer = open_committer(f"{root}/candidate", fs, storage, initialize=True)
-    reader = RetainedReader(committer)
-    case = retained_case(tmp_path / "worker", kind="file")
-    _, receipt = admit_read_case(committer, case, step_run_id="a" * 32)
-    plan = committer.accept(receipt)
-    current, _ = admit_read_case(committer, case, step_run_id="b" * 32)
-    assert lookup_unit_hits([current], reader=reader)
-    with fs.open(
-        f"{committer.files_root}/{plan.carriers[0].relative_path}", "wb"
-    ) as stream:
-        stream.write(b"changed")
-    with pytest.raises(StoreIntegrityError, match="carrier"):
-        lookup_unit_hits([current], reader=reader)
+    assert hit.source_unit_id == narrow.delivery.delivery_id

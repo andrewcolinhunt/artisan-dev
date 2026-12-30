@@ -199,23 +199,30 @@ def test_cancel_after_terminal_selection_preserves_completed_result(
     pipeline_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Late cancellation finishes the exact selected result before replying."""
-    from artisan.orchestration.engine.retained_step_results import RetainedStepResults
+    import polars as pl
+
+    from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
+    from artisan.schemas.enums import TablePath
     from artisan.schemas.execution.worker_ownership import OwnershipState
     from artisan.schemas.orchestration.step_lifecycle import CancellationStatus
     from artisan.storage.core.execution_source import (
-        ScientificExecutionSource,
+        UnitExecutionSource,
         read_execution_source,
     )
 
     pipeline = PipelineManager.create(name="test_late_cancel", **pipeline_env)
     observations: list[StepStatus] = []
+    orig_publish_terminal = RetainedStepTracker.publish_terminal
 
-    def cancel_after_selection(results: RetainedStepResults, event: str) -> None:
-        if event == "plan":
-            pipeline.cancel()
-            observations.append(pipeline.get_step(0).status)
+    def cancel_after_selection(
+        self: RetainedStepTracker, step_run_id: str, **kwargs: object
+    ):
+        state = orig_publish_terminal(self, step_run_id, **kwargs)
+        pipeline.cancel()
+        observations.append(pipeline.get_step(0).status)
+        return state
 
-    monkeypatch.setattr(RetainedStepResults, "_checkpoint", cancel_after_selection)
+    monkeypatch.setattr(RetainedStepTracker, "publish_terminal", cancel_after_selection)
     future = pipeline.submit(DataGenerator, params={"count": 2, "seed": 42})
     result = future.result()
     pipeline.finalize()
@@ -226,13 +233,20 @@ def test_cancel_after_terminal_selection_preserves_completed_result(
     (attempt,) = future.dispatched_attempts()
     assert pipeline.cancel_unit(attempt).status is CancellationStatus.REJECTED
     store = pipeline_store(pipeline)
-    decision = store.journal.state(attempt.assignment)
-    assert decision is not None
-    assert decision.winner is not None
-    receipt = decision.winner.receipt
-    source = read_execution_source(store, receipt.delivery.delivery_id)
-    assert isinstance(source, ScientificExecutionSource)
-    assert source.plan.receipt == receipt
+    units = (
+        store.scan_table(TablePath.UNITS)
+        .filter(
+            (pl.col("step_run_id") == attempt.assignment.step_run_id)
+            & (pl.col("unit_index") == attempt.assignment.unit_index)
+        )
+        .collect()
+    )
+    assert units["status"].to_list() == ["completed"]
+    unit_id = units["unit_id"][0]
+    source = read_execution_source(store, unit_id)
+    assert isinstance(source, UnitExecutionSource)
+    assert not source.is_failed
+    assert source.unit_id == unit_id
 
 
 def test_finalize_terminalizes_running_and_queued_cancellations(

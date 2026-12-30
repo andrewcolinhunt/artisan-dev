@@ -15,10 +15,10 @@ from artisan.operations.examples import (
 )
 from artisan.orchestration import PipelineManager, run_status
 from artisan.orchestration._run_display import software_notices
-from artisan.schemas.enums import CachePolicy
+from artisan.schemas.enums import CachePolicy, FailurePolicy
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
-from artisan.storage.io.assignment_journal import AssignmentJournal
+from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.visualization import explain_reuse
 
 from .test_cache_policies import _generate, _pipeline, _PolicyNested, _transform
@@ -132,26 +132,21 @@ def test_unrecorded_software_is_counted_and_reported(pipeline_env):
 def test_counts_add_up_when_recording_reuse_fails(pipeline_env, monkeypatch):
     with _pipeline(pipeline_env) as (pipeline, _):
         _transform(pipeline, _generate(pipeline))
-    original = AssignmentJournal.reuse
-    calls = []
 
-    def fail_second(self, admission, receipt, **kwargs):
-        calls.append(admission)
-        if len(calls) == 2:
-            msg = "injected"
-            raise OSError(msg)
-        return original(self, admission, receipt, **kwargs)
+    def fail_reuse(self, reuses, **kwargs):
+        msg = "injected"
+        raise OSError(msg)
 
-    monkeypatch.setattr(AssignmentJournal, "reuse", fail_second)
     with _pipeline(pipeline_env) as (pipeline, _):
         source = pipeline.run(
             DataGenerator,
             params={"count": 3, "seed": 42},
             cache_policy=CachePolicy.STEP_COMPLETED,
         )
-        result = _transform(pipeline, source, failure_policy="continue")
+        monkeypatch.setattr(RetainedCommitter, "commit_reused_batch", fail_reuse)
+        result = _transform(pipeline, source, failure_policy=FailurePolicy.CONTINUE)
         counts = _counts(result)
-        assert counts == {"reused": 1, "stopped_before_reuse": 1, "no_match": 1}
+        assert counts == {"stopped_before_reuse": 2, "no_match": 1}
 
 
 @pytest.mark.parametrize(

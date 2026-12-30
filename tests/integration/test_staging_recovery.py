@@ -7,18 +7,20 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import polars as pl
 import pytest
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 
 from artisan.operations.examples import DataGenerator
 from artisan.orchestration import PipelineManager, StepStatus
-from artisan.schemas.execution.assignment import SealedDelivery
+from artisan.orchestration._unit_step import UnitStep
+from artisan.schemas.enums import TablePath
+from artisan.schemas.execution.assignment import StagedDelivery
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.storage.core.execution_source import read_execution_source
 from artisan.storage.io.repair import repair_store
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_plan import RetainedCommitPlan
 
 pytestmark = pytest.mark.integration
 
@@ -42,20 +44,21 @@ def _cancel_before_selection(
         storage=storage,
         preserve_staging=preserve,
     )
-    receipts: list[SealedDelivery] = []
-    accept = RetainedCommitter.accept_group
+    receipts: list[StagedDelivery] = []
+    original_commit = UnitStep._commit_staged_batch
 
     def cancel(
-        owner: RetainedCommitter,
-        group: Sequence[SealedDelivery],
-        **options: Any,
-    ) -> tuple[RetainedCommitPlan | Exception, ...]:
-        receipts.extend(group)
+        step: UnitStep,
+        batch: Sequence[tuple[StagedDelivery, Any]],
+        failures: Any,
+        unit_metadata: Any,
+    ) -> None:
+        receipts.extend(receipt for receipt, _ in batch)
         manager.cancel()
-        return accept(owner, group, **options)
+        original_commit(step, batch, failures, unit_metadata)
 
     with monkeypatch.context() as patch, manager:
-        patch.setattr(RetainedCommitter, "accept_group", cancel)
+        patch.setattr(UnitStep, "_commit_staged_batch", cancel)
         result = manager.run(DataGenerator, params={"count": 1, "seed": 91})
     assert result.status is StepStatus.CANCELLED, result.error
     assert manager.ownership_state() is OwnershipState.CLOSED
@@ -63,11 +66,20 @@ def _cancel_before_selection(
     receipt = receipts[0]
     committer = pipeline_store(manager)
     assignment = receipt.delivery.attempt.assignment
-    decision = committer.journal.state(assignment)
-    assert decision is not None
-    assert decision.cancelled
-    assert decision.winner is None
-    assert committer.fs.exists(receipt.seal_uri)
+
+    def unit_statuses(store: RetainedCommitter) -> list[str]:
+        return (
+            store.scan_table(TablePath.UNITS)
+            .filter(
+                (pl.col("step_run_id") == assignment.step_run_id)
+                & (pl.col("unit_index") == assignment.unit_index)
+            )
+            .collect()["status"]
+            .to_list()
+        )
+
+    assert unit_statuses(committer) == ["cancelled"]
+    assert committer.fs.exists(receipt.done_uri)
     assert read_execution_source(committer, receipt.delivery.delivery_id) is None
     evidence = _inventory(committer, staging_root)
     assert evidence
@@ -81,7 +93,7 @@ def _cancel_before_selection(
         preserve_staging=preserve,
     )
     assert not report.blocking
-    assert committer.journal.state(assignment) == decision
+    assert unit_statuses(committer) == ["cancelled"]
     assert _inventory(committer, staging_root) == evidence
     with PipelineManager.create(
         "reopened",
@@ -91,7 +103,7 @@ def _cancel_before_selection(
         files_root=files_root,
         storage=storage,
     ) as reopened:
-        assert pipeline_store(reopened).journal.state(assignment) == decision
+        assert unit_statuses(pipeline_store(reopened)) == ["cancelled"]
         assert (
             read_execution_source(
                 pipeline_store(reopened), receipt.delivery.delivery_id

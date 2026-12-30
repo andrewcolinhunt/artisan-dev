@@ -1,20 +1,22 @@
-"""Retained history shares existing lifecycle rules and one fresh metadata proof."""
+"""Retained history shares existing lifecycle rules and one fresh snapshot."""
 
 from __future__ import annotations
 
 import shutil
-from collections import Counter
 from pathlib import Path
-from typing import Any
 
 import polars as pl
 import pytest
-from fixtures.candidate_outputs import external_case, prepare_scientific
+from fixtures.candidate_outputs import (
+    external_case,
+    prepare_scientific,
+    publish_prepared_step,
+)
 from fixtures.curator_steps import DynamicCurator, run_curator
-from fixtures.retained_inspection import commit_inspection_attempt
+from fixtures.retained_acceptance import commit_receipt
 from fixtures.retained_results import retained_case
 
-from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
+from artisan.errors import StoreIntegrityError
 from artisan.orchestration import list_runs
 from artisan.orchestration.engine.retained_run_status import (
     list_retained_runs,
@@ -25,16 +27,14 @@ from artisan.orchestration.engine.retained_step_tracker import RetainedStepTrack
 from artisan.orchestration.run_status import run_status
 from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.storage_config import StorageConfig
+from artisan.schemas.execution.store_snapshot import StoreSnapshot
 from artisan.schemas.orchestration.step_lifecycle import (
     CancellationAcknowledgement,
     CancellationStatus,
     StepStatus,
 )
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
-from artisan.storage.core.assignment_schema import ASSIGNMENT_DECISIONS_PATH
-from artisan.storage.io.delta_files import DeltaSnapshot, append_table_files
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_read import RetainedControlProof, RetainedReadSnapshot
 from artisan.storage.io.retained_store import (
     create_retained_store,
     open_configured_store,
@@ -85,35 +85,6 @@ def test_empty_history_preserves_existing_columns_and_dtypes(
     }
 
 
-@pytest.mark.parametrize("reader", ["list_runs", "run_status"])
-def test_public_run_history_opens_only_proof_tables(
-    committer: RetainedCommitter, monkeypatch: pytest.MonkeyPatch, reader: str
-) -> None:
-    tracker = RetainedStepTracker(committer, "run")
-    attempt = _pending(tracker, "a")
-    tracker.transition(attempt.step_run_id, StepStatus.PENDING, StepStatus.RUNNING)
-    opened: Counter[str] = Counter()
-    init = DeltaSnapshot.__init__
-
-    def track(self: DeltaSnapshot, path: str, *args: Any, **kwargs: Any) -> None:
-        opened[Path(path).relative_to(committer.delta_root).as_posix()] += 1
-        init(self, path, *args, **kwargs)
-
-    monkeypatch.setattr(DeltaSnapshot, "__init__", track)
-    if reader == "list_runs":
-        runs = list_runs(committer.delta_root)
-        assert runs.row(0, named=True)["last_status"] == "running"
-    else:
-        status = run_status(committer.delta_root, "run")
-        assert status.last_status == "running"
-    assert set(opened) == {
-        ASSIGNMENT_DECISIONS_PATH,
-        TablePath.LOGICAL_COMMITS.value,
-        TablePath.STEPS.value,
-    }
-    assert opened[TablePath.LOGICAL_COMMITS.value] == opened[TablePath.STEPS.value] == 1
-
-
 @pytest.mark.parametrize("malformed", [False, True])
 def test_history_and_full_open_validate_their_required_tables(
     committer: RetainedCommitter, malformed: bool
@@ -131,55 +102,18 @@ def test_history_and_full_open_validate_their_required_tables(
     assert path.exists() == malformed
 
 
-@pytest.mark.parametrize(
-    "table",
-    [TablePath.STEPS.value, TablePath.LOGICAL_COMMITS.value, ASSIGNMENT_DECISIONS_PATH],
-)
-@pytest.mark.parametrize("malformed", [False, True])
-def test_public_run_history_rejects_missing_or_malformed_proof_tables(
-    committer: RetainedCommitter, table: str, malformed: bool
-) -> None:
-    root = committer.delta_root
-    path = Path(root, table)
-    shutil.rmtree(path)
-    if malformed:
-        pl.DataFrame(schema={"wrong": pl.String}).write_delta(path)
-
-    message = "unexpected schema" if malformed else "required Delta table"
-    with pytest.raises(StoreIntegrityError, match=message):
-        list_runs(root)
-    with pytest.raises(StoreIntegrityError, match=message):
-        run_status(root, "run")
-    assert path.exists() == malformed
-
-
-def test_run_status_requires_index_for_selected_output_counts(
-    committer: RetainedCommitter, tmp_path: Path
-) -> None:
-    results, admission, receipts = prepare_scientific(
-        committer, retained_case(tmp_path, kind="alias")
-    )
-    committer.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
-    root = committer.delta_root
-    path = Path(root, TablePath.ARTIFACT_INDEX.value)
-    shutil.rmtree(path)
-
-    assert list_runs(root)["last_status"].to_list() == ["succeeded"]
-    with pytest.raises(StoreIntegrityError, match="required Delta table"):
-        run_status(root, "synthetic-pipeline")
-
-
-def test_run_history_rejects_missing_active_control_file(
+def test_public_run_history_rejects_malformed_steps_table(
     committer: RetainedCommitter,
 ) -> None:
     root = committer.delta_root
-    commit_inspection_attempt(root, committer=committer)
-    controls = committer._snapshot(TablePath.LOGICAL_COMMITS.value)
-    committer.fs.rm(controls.delta.file_uris()[0])
+    path = Path(root, TablePath.STEPS.value)
+    shutil.rmtree(path)
+    pl.DataFrame(schema={"wrong": pl.String}).write_delta(path)
 
-    with pytest.raises(StoreIntegrityError, match="required Delta table"):
+    with pytest.raises(StoreIntegrityError, match="unexpected schema"):
         list_runs(root)
+    with pytest.raises(StoreIntegrityError, match="unexpected schema"):
+        run_status(root, "run")
 
 
 def test_history_keeps_latest_positions_start_times_and_unknown_ownership(
@@ -194,7 +128,6 @@ def test_history_keeps_latest_positions_start_times_and_unknown_ownership(
     for status in (CancellationStatus.REQUESTED, CancellationStatus.UNKNOWN):
         first.record_cancellation(
             replacement.step_run_id,
-            StepStatus.RUNNING,
             CancellationAcknowledgement(status),
         )
     second = RetainedStepTracker(committer, "second")
@@ -223,6 +156,7 @@ def test_equal_timestamps_preserve_distinct_logical_positions(
     pl.read_delta(path).with_columns(pl.lit(timestamp).alias("timestamp")).write_delta(
         path, mode="overwrite"
     )
+    committer.invalidate_handles()
     history = list_retained_runs(committer)
     assert history["step_count"].to_list() == [2]
     assert history["started_at"][0] == timestamp
@@ -233,235 +167,80 @@ def test_equal_timestamps_preserve_distinct_logical_positions(
     ]
 
 
-def test_completed_history_reads_each_active_steps_file_once(
-    committer: RetainedCommitter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_completed_history_ignores_missing_carriers(
+    committer: RetainedCommitter, tmp_path: Path
 ) -> None:
     scientific, admitted, receipts = prepare_scientific(
         committer, external_case(tmp_path)
     )
-    plan = committer.accept(receipts[0])
-    scientific.publish_step_result(admitted.step_run_id)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(scientific, admitted)
     run_curator(committer, DynamicCurator)
     run_curator(committer, DynamicCurator, step_number=9, skip_cache=False)
 
-    fs = committer.fs
-    active = {
-        fs._strip_protocol(path)
-        for path in committer._snapshot(TablePath.STEPS.value).delta.file_uris()
-    }
-    assert len(active) > 1
-    opened: Counter[str] = Counter()
-    fs_type = type(fs)
-    open_file = fs_type.open
-
-    def track(self: Any, path: str, *args: Any, **kwargs: Any) -> Any:
-        normalized = self._strip_protocol(path)
-        if normalized in active:
-            opened[normalized] += 1
-        return open_file(self, path, *args, **kwargs)
-
-    monkeypatch.setattr(fs_type, "open", track)
     expected = list_runs(committer.delta_root)
-    assert opened == Counter(dict.fromkeys(active, 1))
     assert expected["step_count"].to_list() == [3]
     assert expected["last_status"].to_list() == ["succeeded"]
     assert expected["ended_at"][0] is not None
-    committer.fs.rm(uri_join(committer.files_root, plan.carriers[0].relative_path))
-    opened.clear()
+    carrier = committer.scan_table(TablePath.ARTIFACT_LOCATIONS).collect()["uri"][0]
+    committer.fs.rm(carrier)
     assert list_runs(committer.delta_root).equals(expected)
-    assert opened == Counter(dict.fromkeys(active, 1))
 
 
-@pytest.mark.parametrize(
-    ("changed", "message"),
-    [
-        ("missing", "is missing"),
-        ("extra", "owns unplanned"),
-        ("duplicate", "Duplicate natural key"),
-        ("foreign", "belongs to another commit"),
-        ("unowned", "contains unowned rows"),
-    ],
-)
-def test_history_checks_terminal_membership_across_all_physical_rows(
-    committer: RetainedCommitter, changed: str, message: str
-) -> None:
-    root = committer.delta_root
-    owner, _ = commit_inspection_attempt(root, committer=committer)
-    assert list_runs(root)["last_status"].to_list() == ["succeeded"]
-    snapshot = committer._snapshot(TablePath.STEPS.value)
-    rows = pl.read_delta(snapshot.path)
-    if changed == "missing":
-        rows.head(0).write_delta(snapshot.path, mode="overwrite")
-    else:
-        terminal = rows.filter(pl.col("logical_commit_id").is_not_null())
-        if changed == "extra":
-            terminal = terminal.with_columns(pl.lit("f" * 32).alias("step_run_id"))
-        elif changed == "foreign":
-            terminal = terminal.with_columns(
-                pl.lit(f"step_result:{'f' * 32}").alias("logical_commit_id")
-            )
-        elif changed == "unowned":
-            terminal = terminal.with_columns(
-                pl.lit(None, dtype=pl.String).alias("logical_commit_id"),
-                pl.lit(99, dtype=pl.Int64).alias("store_sequence"),
-            )
-        append_table_files(
-            snapshot, [terminal], step_number=0, statistics_columns=["step_run_id"]
-        )
-    with pytest.raises(StoreIntegrityError, match=message):
-        list_runs(root)
-    with pytest.raises(StoreIntegrityError, match=message):
-        RetainedStepTracker(committer, "source-run").current_state(owner)
-
-
-@pytest.mark.parametrize("query", ["history", "status", "name"])
-def test_each_query_uses_one_global_proof_and_next_call_is_fresh(
+@pytest.mark.parametrize("query", ["history", "status"])
+def test_each_query_uses_one_snapshot_and_next_call_is_fresh(
     committer: RetainedCommitter,
     monkeypatch: pytest.MonkeyPatch,
     query: str,
 ) -> None:
     run_curator(committer, DynamicCurator)
     calls = 0
-    prove = committer._control_proof
+    capture = committer.capture_snapshot
 
-    def counted() -> RetainedControlProof:
+    def counted() -> StoreSnapshot:
         nonlocal calls
         calls += 1
-        return prove()
+        return capture()
 
     def inspect() -> object:
         if query == "history":
             return list_retained_runs(committer)
-        if query == "status":
-            return retained_run_status(committer, "synthetic-pipeline")
-        return resolve_retained_step_number(
-            committer, "synthetic-pipeline", DynamicCurator.name
-        )
+        return retained_run_status(committer, "synthetic-pipeline")
 
-    monkeypatch.setattr(committer, "_control_proof", counted)
+    monkeypatch.setattr(committer, "capture_snapshot", counted)
     inspect()
     assert calls == 1
     inspect()
     assert calls == 2
 
 
-@pytest.mark.parametrize("query", ["history", "name"])
 def test_captured_lifecycle_does_not_splice_a_new_attempt(
-    committer: RetainedCommitter, monkeypatch: pytest.MonkeyPatch, query: str
+    committer: RetainedCommitter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tracker = RetainedStepTracker(committer, "run")
     first = _pending(tracker, "a")
     tracker.skip_pending(first.step_run_id)
-    snapshot = RetainedReadSnapshot.snapshot
+    capture = committer.capture_snapshot
     inserted = False
 
-    def capture_then_submit(
-        read: RetainedReadSnapshot, table: str, *, version: int | None = None
-    ) -> DeltaSnapshot:
+    def capture_then_submit() -> StoreSnapshot:
         nonlocal inserted
-        physical = snapshot(read, table, version=version)
-        if table == TablePath.STEPS.value and not inserted:
+        snapshot = capture()
+        if not inserted:
             inserted = True
             _pending(tracker, "b")
-        return physical
+        return snapshot
 
-    monkeypatch.setattr(RetainedReadSnapshot, "snapshot", capture_then_submit)
-    if query == "history":
-        old = list_retained_runs(committer)
-        current = list_retained_runs(committer)
-        assert old["last_status"].to_list() == ["skipped"]
-        assert old["ended_at"][0] is not None
-        assert current["last_status"].to_list() == ["pending"]
-        assert current["ended_at"][0] is None
-    else:
-        assert resolve_retained_step_number(committer, "run", "step-a") == 1
-        assert resolve_retained_step_number(committer, "run", "step-a") is None
-        assert resolve_retained_step_number(committer, "run", "step-b") == 1
+    monkeypatch.setattr(committer, "capture_snapshot", capture_then_submit)
+    old = list_retained_runs(committer)
+    current = list_retained_runs(committer)
     assert inserted
-
-
-def test_lifecycle_tamper_is_rejected_by_the_next_history_read(
-    committer: RetainedCommitter,
-) -> None:
-    tracker = RetainedStepTracker(committer, "run")
-    record = _pending(tracker, "a")
-    tracker.skip_pending(record.step_run_id)
-    assert list_retained_runs(committer)["last_status"].to_list() == ["skipped"]
-    path = uri_join(committer.delta_root, TablePath.STEPS.value)
-    pl.read_delta(path).with_columns(
-        pl.when(pl.col("status") == "skipped")
-        .then(pl.lit("different-owner-name"))
-        .otherwise(pl.col("step_name"))
-        .alias("step_name")
-    ).write_delta(path, mode="overwrite")
-    with pytest.raises(PersistenceIntegrityError, match="changed owner"):
-        list_retained_runs(committer)
-
-
-def test_completed_history_verifies_the_captured_steps_version(
-    committer: RetainedCommitter, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = committer.delta_root
-    commit_inspection_attempt(root, committer=committer)
-    snapshot = RetainedReadSnapshot.snapshot
-    replaced = False
-
-    def capture_then_replace(
-        read: RetainedReadSnapshot, table: str, *, version: int | None = None
-    ) -> DeltaSnapshot:
-        nonlocal replaced
-        physical = snapshot(read, table, version=version)
-        if table == TablePath.STEPS.value and not replaced:
-            replaced = True
-            pl.read_delta(physical.delta).with_columns(
-                pl.when(pl.col("logical_commit_id").is_not_null())
-                .then(pl.col("timestamp") + pl.duration(days=1))
-                .otherwise(pl.col("timestamp"))
-                .alias("timestamp")
-            ).write_delta(physical.path, mode="overwrite")
-        return physical
-
-    monkeypatch.setattr(RetainedReadSnapshot, "snapshot", capture_then_replace)
-    assert list_runs(root)["last_status"].to_list() == ["succeeded"]
-    assert replaced
-    with pytest.raises(StoreIntegrityError, match="has conflicting"):
-        list_runs(root)
-
-
-@pytest.mark.parametrize("changed", ["timestamp", "counts", "removed"])
-def test_completed_terminal_requires_exact_effect_before_history_or_names(
-    committer: RetainedCommitter, tmp_path: Path, changed: str
-) -> None:
-    results, admitted, receipts = prepare_scientific(
-        committer, retained_case(tmp_path, kind="alias")
-    )
-    committer.accept(receipts[0])
-    results.publish_step_result(admitted.step_run_id)
-    assert list_retained_runs(committer)["last_status"].to_list() == ["succeeded"]
-    path = uri_join(committer.delta_root, TablePath.STEPS.value)
-    rows = pl.read_delta(path)
-    if changed == "removed":
-        rows = rows.filter(pl.col("status") != "succeeded")
-    elif changed == "timestamp":
-        rows = rows.with_columns(
-            pl.when(pl.col("status") == "succeeded")
-            .then(pl.col("timestamp") + pl.duration(days=1))
-            .otherwise(pl.col("timestamp"))
-            .alias("timestamp")
-        )
-    else:
-        rows = rows.with_columns(
-            pl.when(pl.col("status") == "succeeded")
-            .then(pl.col(column) + 1)
-            .otherwise(pl.col(column))
-            .alias(column)
-            for column in ("total_count", "succeeded_count")
-        )
-    rows.write_delta(path, mode="overwrite")
-    with pytest.raises(StoreIntegrityError):
-        list_retained_runs(committer)
-    with pytest.raises(StoreIntegrityError):
-        resolve_retained_step_number(committer, "synthetic-pipeline", "irrelevant")
+    assert old["last_status"].to_list() == ["skipped"]
+    assert old["ended_at"][0] is not None
+    assert current["last_status"].to_list() == ["pending"]
+    assert current["ended_at"][0] is None
+    assert resolve_retained_step_number(committer, "run", "step-b") == 1
+    assert resolve_retained_step_number(committer, "run", "step-a") is None
 
 
 def test_public_inspection_refreshes_retry_membership_and_keeps_protected_origins(
@@ -472,14 +251,14 @@ def test_public_inspection_refreshes_retry_membership_and_keeps_protected_origin
     from artisan.storage.core.artifact_query import query_artifacts
 
     case = retained_case(tmp_path, kind="alias")
-    results, admission, receipts = prepare_scientific(committer, case)
-    committer.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
+    results, prepared, receipts = prepare_scientific(committer, case)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, prepared)
     root = committer.delta_root
     run_id = "synthetic-pipeline"
     assert list_runs(root)["pipeline_run_id"].to_list() == [run_id]
     assert run_status(root, run_id).last_status == StepStatus.SUCCEEDED
-    name = results.tracker.current_state(admission.step_run_id).step_name
+    name = results.tracker.current_state(prepared.step_run_id).step_name
     assert resolve_step_number(root, run_id, name) == 7
     selected = query_artifacts(root, pipeline_run_id=run_id)
     assert len(selected) == 1
@@ -489,7 +268,7 @@ def test_public_inspection_refreshes_retry_membership_and_keeps_protected_origin
     assert global_before
     assert all(item.current_step_number is None for item in global_before)
 
-    previous = results.tracker.current_state(admission.step_run_id)
+    previous = results.tracker.current_state(prepared.step_run_id)
     retry = StepStartRecord(
         step_run_id="b" * 32,
         step_number=7,

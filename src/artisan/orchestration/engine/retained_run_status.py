@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import polars as pl
 from deltalake.exceptions import (
@@ -25,18 +24,16 @@ from artisan.execution.recording.progress_diagnostics import (
 from artisan.orchestration.engine.retained_artifact_query import (
     _references_for_states,
 )
-from artisan.orchestration.engine.retained_step_tracker import read_step_admission_for
 from artisan.orchestration.run_status import (
     RunStatus,
     RunStepStatus,
     _iso,
     _step_status,
 )
-from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.progress import ActiveUnitProgress
-from artisan.schemas.execution.step_admission import ADMISSION_DIGEST
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_state import StepState
+from artisan.storage.core.fixed_store_view import FixedStoreView
 from artisan.storage.core.step_history import (
     latest_steps_by_position,
     read_named_current_step,
@@ -48,66 +45,50 @@ from artisan.storage.io.ownership_resolution import (
     read_all_ownership_resolutions,
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.step_result_plan import (
-    CurrentStepUnits,
-    StepResultPlan,
-    WholeStepReuse,
-)
-from artisan.storage.io.terminal_plan import selected_terminal_plan
-
-if TYPE_CHECKING:
-    from artisan.storage.io.retained_read import RetainedReadSnapshot
+from artisan.storage.io.seal_adoption import summarize_step_units
 
 
 def retained_run_status(
     committer: RetainedCommitter, pipeline_run_id: str
 ) -> RunStatus:
-    """Preserve current status, timing and summaries using metadata-only counts.
-
-    The existing lifecycle reader owns rollup and attempt selection. Pending and
-    running attempts remain visible, including unresolved cancellation. Inspection
-    neither recovers a selected plan nor establishes artifact availability.
-    """
+    """Return status, timing, unit progress, and artifact counts for one run."""
     _require_run(pipeline_run_id)
-    with _read_run_history(committer) as (snapshot, lifecycle, attempts):
-        states = select_current_steps(attempts, pipeline_run_id)
-        if not states:
-            return RunStatus(
-                pipeline_run_id=pipeline_run_id,
-                last_status=None,
-                step_count=0,
-                started_at=None,
-                ended_at=None,
-                steps=[],
-            )
-        counts: dict[int, Counter[str]] = {}
-        for reference in _references_for_states(
-            snapshot, states, pipeline_run_id=pipeline_run_id
-        ):
-            assert reference.current_step_number is not None
-            counts.setdefault(reference.current_step_number, Counter())[
-                reference.artifact_type
-            ] += 1
-        rollup = _summarize_runs(lifecycle, attempts).filter(
-            pl.col("pipeline_run_id") == pipeline_run_id
-        )
-        row = rollup.row(0, named=True)
-        steps = build_retained_step_statuses(
-            committer, snapshot, lifecycle, states, counts
-        )
+    view, lifecycle, attempts = _read_run_history(committer)
+    states = select_current_steps(attempts, pipeline_run_id)
+    if not states:
         return RunStatus(
             pipeline_run_id=pipeline_run_id,
-            last_status=row["last_status"],
-            step_count=int(row["step_count"]),
-            started_at=_iso(row["started_at"]),
-            ended_at=_iso(row["ended_at"]),
-            steps=steps,
+            last_status=None,
+            step_count=0,
+            started_at=None,
+            ended_at=None,
+            steps=[],
         )
+    counts: dict[int, Counter[str]] = {}
+    for reference in _references_for_states(
+        view, states, pipeline_run_id=pipeline_run_id
+    ):
+        assert reference.current_step_number is not None
+        counts.setdefault(reference.current_step_number, Counter())[
+            reference.artifact_type
+        ] += 1
+    rollup = _summarize_runs(lifecycle, attempts).filter(
+        pl.col("pipeline_run_id") == pipeline_run_id
+    )
+    row = rollup.row(0, named=True)
+    steps = build_retained_step_statuses(committer, lifecycle, states, counts)
+    return RunStatus(
+        pipeline_run_id=pipeline_run_id,
+        last_status=row["last_status"],
+        step_count=int(row["step_count"]),
+        started_at=_iso(row["started_at"]),
+        ended_at=_iso(row["ended_at"]),
+        steps=steps,
+    )
 
 
 def build_retained_step_statuses(
     committer: RetainedCommitter,
-    snapshot: RetainedReadSnapshot,
     lifecycle: pl.DataFrame,
     states: list[StepState],
     counts: Mapping[int, Mapping[str, int]],
@@ -134,30 +115,14 @@ def build_retained_step_statuses(
         active_progress_omitted = 0
 
         if state.status == StepStatus.RUNNING:
-            if ADMISSION_DIGEST in state.metadata:
-                admission = read_step_admission_for(committer, state)
-                assignments = tuple(
-                    item.attempt.assignment for item in admission.assignments
-                )
-                unit_states = committer.journal.states(assignments, use_watermark=True)
-                total_units = len(assignments)
-                accepted_units = 0
-                reused_units = 0
-                failed_units = 0
-                unsettled: set[int] = set()
-                for ref in admission.assignments:
-                    unit_state = unit_states[ref.attempt.assignment]
-                    if unit_state is not None and unit_state.winner is not None:
-                        accepted_units += 1
-                    elif unit_state is not None and unit_state.reuse is not None:
-                        reused_units += 1
-                    elif unit_state is not None and unit_state.cancelled:
-                        failed_units += 1
-                    else:
-                        unsettled.add(ref.attempt.assignment.unit_index)
-                running_units = (
-                    total_units - accepted_units - reused_units - failed_units
-                )
+            if state.total_units is not None:
+                summary = summarize_step_units(committer, state)
+                total_units = summary.total_units
+                accepted_units = summary.completed_count
+                reused_units = summary.reused_count
+                failed_units = summary.failed_count + summary.cancelled_count
+                unsettled = set(summary.unsettled_indices)
+                running_units = len(unsettled)
                 receipts = read_step_dispatch_receipts(
                     committer.delta_root, state.step_run_id, fs=committer.fs
                 )
@@ -189,7 +154,7 @@ def build_retained_step_statuses(
                 running_units = 1
         elif state.status != StepStatus.PENDING:
             total_units, accepted_units, reused_units, failed_units, running_units = (
-                _terminal_unit_counts(snapshot, state)
+                _terminal_unit_counts(state)
             )
 
         summaries.append(
@@ -213,37 +178,18 @@ def build_retained_step_statuses(
 
 
 def _terminal_unit_counts(
-    snapshot: RetainedReadSnapshot, state: StepState
+    state: StepState,
 ) -> tuple[int | None, int | None, int | None, int | None, int | None]:
-    plan = selected_terminal_plan(snapshot, state.step_run_id)
-    if isinstance(plan, StepResultPlan):
-        if isinstance(plan.selection, WholeStepReuse):
-            total = (
-                state.total_count
-                if state.total_count is not None
-                else len(plan.decision_admissions)
-            )
-            reused = state.succeeded_count or 0
-            failed = state.failed_count or 0
-            return total, 0, reused, failed, 0
-        assert isinstance(plan.selection, CurrentStepUnits)
-        units = plan.selection.units
-        total = len(units)
-        reused = sum(1 for u in units if u.receipt is not None and u.reused)
-        accepted = sum(1 for u in units if u.receipt is not None and not u.reused)
-        failed = sum(1 for u in units if u.receipt is None)
-        return total, accepted, reused, failed, 0
-    if state.total_count is not None:
-        succeeded = state.succeeded_count or 0
-        is_cache_hit = state.disposition == StepDisposition.CACHE_HIT
-        return (
-            state.total_count,
-            0 if is_cache_hit else succeeded,
-            succeeded if is_cache_hit else 0,
-            state.failed_count or 0,
-            0,
-        )
-    return None, None, None, None, None
+    if state.total_count is None:
+        return None, None, None, None, None
+    succeeded = state.succeeded_count or 0
+    if state.reused_count is not None:
+        reused = state.reused_count
+    else:
+        reused = succeeded if state.disposition == StepDisposition.CACHE_HIT else 0
+    accepted = max(0, succeeded - reused)
+    failed = state.failed_count or 0
+    return state.total_count, accepted, reused, failed, 0
 
 
 def started_at_by_attempt(lifecycle: pl.DataFrame) -> dict[str, datetime]:
@@ -277,37 +223,30 @@ def resolve_retained_step_number(
 ) -> int | None:
     """Resolve the highest current position with this name."""
     _require_run(pipeline_run_id)
-    with committer._read_snapshot() as snapshot:
-        state = read_named_current_step(snapshot, pipeline_run_id, step_name)
-        return state.step_number if state is not None else None
+    state = read_named_current_step(committer, pipeline_run_id, step_name)
+    return state.step_number if state is not None else None
 
 
 def list_retained_runs(committer: RetainedCommitter) -> pl.DataFrame:
-    """Roll up retained runs from one validated lifecycle snapshot.
-
-    Preserve the existing history columns, timestamps and newest-started ordering.
-    Reading never hydrates artifacts, recovers selections or infers worker closure.
-    """
-    with _read_run_history(committer) as (_, rows, attempts):
-        return _summarize_runs(rows, attempts)
+    """Roll up retained runs from one pinned lifecycle snapshot."""
+    _, rows, attempts = _read_run_history(committer)
+    return _summarize_runs(rows, attempts)
 
 
-@contextmanager
 def _read_run_history(
     committer: RetainedCommitter,
-) -> Iterator[tuple[RetainedReadSnapshot, pl.DataFrame, list[StepState]]]:
+) -> tuple[FixedStoreView, pl.DataFrame, list[StepState]]:
     try:
-        with committer._read_snapshot() as snapshot:
-            snapshot.snapshot(TablePath.STEPS.value)
-            rows, attempts = read_step_history(snapshot)
-            yield snapshot, rows, attempts
+        view = FixedStoreView(committer, committer.capture_snapshot())
+        rows, attempts = read_step_history(view)
+        return view, rows, attempts
     except (
         DeltaProtocolError,
         FileNotFoundError,
         SchemaMismatchError,
         TableNotFoundError,
     ) as exc:
-        msg = "Cannot read a required Delta table or its proof for run history"
+        msg = "Cannot read a required Delta table for run history"
         raise StoreIntegrityError(msg) from exc
 
 

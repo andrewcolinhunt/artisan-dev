@@ -1,9 +1,9 @@
-"""Freeze typed input evidence before dispatch and reload it after controller exit."""
+"""Transient worker input staging and loading (cleaned up after commit)."""
 
 from __future__ import annotations
 
-import posixpath
-from collections.abc import Callable, Iterator, Mapping
+import shutil
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,18 +31,12 @@ from artisan.schemas.execution.admission import (
 )
 from artisan.schemas.execution.assignment import AssignmentAttempt
 from artisan.schemas.execution.external_access import ExternalAccessRecord
-from artisan.schemas.execution.retained_result import RetainedTableFile
+from artisan.schemas.execution.retained_result import StagedTableFile
 from artisan.schemas.execution.store_view import StoreView
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
-from artisan.schemas.provenance.projection import (
-    AcceptedOccurrence,
-    BoundaryProjection,
-    ProjectedOccurrence,
-)
-from artisan.storage.core.store_format import assert_retained_store
-from artisan.storage.io.bounded_io import CapturedParquet
+from artisan.schemas.provenance.projection import BoundaryProjection
 from artisan.storage.io.publication import (
-    publish_immutable_bytes,
+    atomic_write_bytes,
     publish_immutable_file,
 )
 from artisan.storage.io.retained_artifacts import (
@@ -57,16 +51,12 @@ from artisan.utils.hashing import (
 )
 from artisan.utils.path import uri_join
 
-type ProducerVerifier = Callable[[AcceptedOccurrence, ProjectedOccurrence], None]
-type StoredInputVerifier = Callable[[BoundaryProjection], None]
-"""Match inputs by reference to what the store recorded about them."""
-
 
 @dataclass(frozen=True)
 class CapturedAdmission:
-    """Validated input records with managed carriers and external access evidence.
+    """Loaded transient worker input bundle.
 
-    ``artifacts`` is None if the inputs are by reference.
+    ``artifacts`` is None for curators whose inputs stay in the store.
     """
 
     record: AdmissionRecord
@@ -76,63 +66,56 @@ class CapturedAdmission:
     external_access: ExternalAccessRecord | None = None
 
 
-def admission_directory(delta_root: str, attempt: AssignmentAttempt) -> str:
-    """Locate one generation's immutable inputs within the controller's store."""
+def admission_directory(admissions_root: str | Path, attempt: AssignmentAttempt) -> str:
+    """Return the transient input directory for one unit generation."""
     return uri_join(
-        delta_root,
-        "_artisan/admissions",
+        str(admissions_root),
         attempt.assignment.assignment_id,
         str(attempt.generation),
     )
 
 
-def publish_admission(
+def cleanup_admission_directory(
+    admissions_root: str | Path, attempt: AssignmentAttempt
+) -> None:
+    """Remove a unit's transient staged input directory if present."""
+    parent = Path(str(admissions_root)) / attempt.assignment.assignment_id
+    if parent.exists():
+        shutil.rmtree(parent, ignore_errors=True)
+
+
+def stage_unit_inputs(
     attempt: AssignmentAttempt,
     recipe: ExecutionRecipe,
     boundary: BoundaryProjection,
     artifacts: Mapping[OccurrenceAddress, Artifact],
     *,
+    pipeline_run_id: str,
     step_number: int,
-    delta_root: str,
+    admissions_root: str | Path,
     files_root: str,
     fs: AbstractFileSystem,
     artifact_fs: AbstractFileSystem | None = None,
-    verify_producer: ProducerVerifier | None = None,
     external_access: ExternalAccessRecord | None = None,
 ) -> AdmissionReference:
-    """Publish required typed input evidence without starting work or claiming it.
-
-    The caller records the returned digest in the assignment journal before
-    dispatch. Existing managed carriers are verified and reused; other managed
-    file inputs are copied once to immutable locations. Externally owned bundles
-    retain only descriptors and access evidence. Source objects remain unchanged.
-    Optional diagnostics do not participate in this evidence.
-    """
-    assert_retained_store(delta_root, fs)
+    """Stage transient worker input Parquet files under ``admissions_root``."""
     attempt = AssignmentAttempt.model_validate(attempt)
     boundary = BoundaryProjection.model_validate(boundary)
-    AdmissionRecord(
-        attempt=attempt,
-        step_number=step_number,
-        recipe=recipe,
-        boundary=boundary,
-        tables=(),
-    )
     _validate_input_contract(recipe, boundary)
     validated = validate_retained_membership(
         boundary, {}, artifacts, artifact_fs=artifact_fs or fs
     )
-    _verify_producers(boundary, verify_producer)
     content = _unique_content(validated)
     external_access = _validate_external_content(attempt, content, external_access)
-    directory = admission_directory(delta_root, attempt)
-    with TemporaryDirectory(prefix="artisan-admission-stage-") as temporary:
+    directory = admission_directory(admissions_root, attempt)
+    with TemporaryDirectory(prefix="artisan-input-stage-") as temporary:
         scratch = Path(temporary)
         carriers, bindings = _manage_carriers(
             content, files_root, scratch, fs, artifact_fs
         )
         tables = _stage_input_tables(content, directory, scratch, fs)
         record = AdmissionRecord(
+            pipeline_run_id=pipeline_run_id,
             attempt=attempt,
             step_number=step_number,
             recipe=recipe,
@@ -149,33 +132,26 @@ def publish_admission(
                 else ()
             ),
         )
-        if external_access is not None:
-            publish_immutable_bytes(
-                fs,
-                uri_join(directory, "external-access.json"),
-                canonical_json_bytes(external_access.model_dump(mode="json")),
-            )
-        return _publish_record(record, directory, fs)
+        return _write_record(directory, record, external_access=external_access)
 
 
-def publish_reference_admission(
+def stage_reference_inputs(
     attempt: AssignmentAttempt,
     recipe: ExecutionRecipe,
     boundary: BoundaryProjection,
-    *,
-    step_number: int,
-    delta_root: str,
-    fs: AbstractFileSystem,
-    verify_stored: StoredInputVerifier,
     view: StoreView,
+    *,
+    pipeline_run_id: str,
+    step_number: int,
+    admissions_root: str | Path,
 ) -> AdmissionReference:
-    """Publish inputs whose content stays in the store, without reading it.
-
-    Acceptance verifies the content. ``view`` is the part of the store that the
-    unit may query.
-    """
-    assert_retained_store(delta_root, fs)
+    """Stage a curator unit's pinned StoreView without copying artifact content."""
+    attempt = AssignmentAttempt.model_validate(attempt)
+    boundary = BoundaryProjection.model_validate(boundary)
+    _validate_input_contract(recipe, boundary)
+    directory = admission_directory(admissions_root, attempt)
     record = AdmissionRecord(
+        pipeline_run_id=pipeline_run_id,
         attempt=attempt,
         step_number=step_number,
         recipe=recipe,
@@ -183,50 +159,7 @@ def publish_reference_admission(
         tables=(),
         view=view,
     )
-    _validate_input_contract(record.recipe, record.boundary)
-    verify_stored(record.boundary)
-    return _publish_record(record, admission_directory(delta_root, record.attempt), fs)
-
-
-def _publish_record(
-    record: AdmissionRecord, directory: str, fs: AbstractFileSystem
-) -> AdmissionReference:
-    encoded = canonical_json_bytes(record.model_dump(mode="json"))
-    publish_immutable_bytes(fs, uri_join(directory, "admission.json"), encoded)
-    return AdmissionReference(
-        attempt=record.attempt, record_digest=compute_content_digest(encoded)
-    )
-
-
-@contextmanager
-def capture_admission(
-    reference: AdmissionReference,
-    *,
-    delta_root: str,
-    files_root: str,
-    fs: AbstractFileSystem,
-    verify_producer: ProducerVerifier | None = None,
-    verify_stored: StoredInputVerifier | None = None,
-) -> Iterator[CapturedAdmission]:
-    """Reload the exact journal-bound admission without importing recorded code."""
-    assert_retained_store(delta_root, fs)
-    reference = AdmissionReference.model_validate(reference)
-    directory = admission_directory(delta_root, reference.attempt)
-    record, external_access = _read_admission_record_at(
-        reference, directory=directory, fs=fs
-    )
-    with _hydrate_admission(
-        reference,
-        record,
-        external_access,
-        directory=directory,
-        files_root=files_root,
-        fs=fs,
-        verify_producer=verify_producer,
-        verify_stored=verify_stored,
-        check_producers=True,
-    ) as captured:
-        yield captured
+    return _write_record(directory, record)
 
 
 @contextmanager
@@ -236,221 +169,104 @@ def load_staged_admission(
     admission_dir: Path,
     carriers_root: Path,
 ) -> Iterator[CapturedAdmission]:
-    """Load and verify a locally staged admission without opening any Delta store.
-
-    Verifies canonical ``admission.json`` digest, input contracts, optional
-    ``external-access.json`` digest and bindings, every managed carrier's
-    ``xxh3_128`` digest and byte size, and exact boundary membership against
-    local disk. Store-root and producer-winner checks remain controller-owned.
-    """
-    if (
-        not isinstance(cast(object, admission_dir), Path)
-        or not admission_dir.is_absolute()
-        or ".." in admission_dir.parts
-    ):
-        msg = "Admission directory must be an explicit normalized absolute local path"
-        raise ValueError(msg)
-    if (
-        not isinstance(cast(object, carriers_root), Path)
-        or not carriers_root.is_absolute()
-        or ".." in carriers_root.parts
-    ):
-        msg = "Carriers root must be an explicit normalized absolute local path"
-        raise ValueError(msg)
+    """Load one locally staged transient worker input bundle."""
+    reference = AdmissionReference.model_validate(reference)
     fs = LocalFileSystem()
-    reference = AdmissionReference.model_validate(reference)
-    directory = str(admission_dir)
-    record, external_access = _read_admission_record_at(
-        reference, directory=directory, fs=fs
-    )
-    with _hydrate_admission(
-        reference,
-        record,
-        external_access,
-        directory=directory,
-        files_root=str(carriers_root),
-        fs=fs,
-        verify_producer=None,
-        verify_stored=None,
-        check_producers=False,
-    ) as captured:
-        yield captured
-
-
-def read_admission_record(
-    reference: AdmissionReference,
-    *,
-    delta_root: str,
-    fs: AbstractFileSystem,
-) -> AdmissionRecord:
-    """Read exact admitted metadata without granting content or reuse authority.
-
-    This checks the immutable record and input contract only. Acceptance, replay
-    or cache use must independently capture content and verify selected producers.
-    """
-    assert_retained_store(delta_root, fs)
-    reference = AdmissionReference.model_validate(reference)
-    directory = admission_directory(delta_root, reference.attempt)
-    record, _ = _read_admission_record_at(reference, directory=directory, fs=fs)
-    return record
-
-
-def _read_admission_record_at(
-    reference: AdmissionReference,
-    *,
-    directory: str,
-    fs: AbstractFileSystem,
-) -> tuple[AdmissionRecord, ExternalAccessRecord | None]:
-    with fs.open(
-        uri_join(directory, "admission.json"), "rb", cache_type="none"
-    ) as stream:
-        encoded = stream.read()
+    admission_path = admission_dir / "admission.json"
+    encoded = admission_path.read_bytes()
     if compute_content_digest(encoded) != reference.record_digest:
-        msg = "Admitted input record digest changed"
+        msg = "Staged worker input digest changed"
         raise StoreIntegrityError(msg)
     record = AdmissionRecord.model_validate_json(encoded)
-    if (
-        record.attempt != reference.attempt
-        or canonical_json_bytes(record.model_dump(mode="json")) != encoded
-    ):
-        msg = "Admitted input record has changed ownership or noncanonical encoding"
+    if record.attempt != reference.attempt:
+        msg = "Staged worker inputs belong to another assignment attempt"
         raise StoreIntegrityError(msg)
     _validate_input_contract(record.recipe, record.boundary)
-    external_access = _read_external_access(record, directory, fs)
-    return record, external_access
 
+    external_access: ExternalAccessRecord | None = None
+    if record.access_digest is not None:
+        access_bytes = (admission_dir / "external-access.json").read_bytes()
+        if compute_content_digest(access_bytes) != record.access_digest:
+            msg = "Staged external access digest changed"
+            raise StoreIntegrityError(msg)
+        external_access = ExternalAccessRecord.model_validate_json(access_bytes)
 
-@contextmanager
-def _hydrate_admission(
-    reference: AdmissionReference,
-    record: AdmissionRecord,
-    external_access: ExternalAccessRecord | None,
-    *,
-    directory: str,
-    files_root: str,
-    fs: AbstractFileSystem,
-    verify_producer: ProducerVerifier | None,
-    verify_stored: StoredInputVerifier | None,
-    check_producers: bool,
-) -> Iterator[CapturedAdmission]:
     if record.inputs_by_reference:
-        if check_producers:
-            if verify_stored is None:
-                msg = "Inputs by reference require verification against their store"
-                raise StoreIntegrityError(msg)
-            verify_stored(record.boundary)
-        yield CapturedAdmission(record, reference, None, MappingProxyType({}))
+        yield CapturedAdmission(
+            record=record,
+            reference=reference,
+            artifacts=None,
+            carriers=MappingProxyType({}),
+            external_access=external_access,
+        )
         return
-    locations = {}
-    for carrier in record.carriers:
-        location = uri_join(files_root, carrier.relative_path)
-        verify_managed_carrier(carrier, location, fs)
-        locations[carrier.digest] = location
-    with TemporaryDirectory(prefix="artisan-admission-capture-") as temporary:
-        tables = _capture_input_tables(record.tables, directory, Path(temporary), fs)
+
+    by_path = {
+        definition.table_path: definition
+        for definition in ArtifactTypeDef.get_all().values()
+    }
+    with TemporaryDirectory(prefix="artisan-load-inputs-") as temporary:
+        scratch = Path(temporary)
+        tables = {}
+        for item in record.tables:
+            definition = by_path.get(item.table_path)
+            if definition is None:
+                msg = f"Unregistered input artifact table: {item.table_path!r}"
+                raise StoreIntegrityError(msg)
+            tables[item.table_path] = capture_table_payload(
+                item,
+                directory=str(admission_dir),
+                scratch=scratch,
+                expected_schema=definition.polars_schema(),
+                fs=fs,
+            )
+        locations = {
+            carrier.digest: str(carriers_root / carrier.relative_path)
+            for carrier in record.carriers
+        }
         bindings = {
-            item.artifact_id: item.carrier_digest for item in record.external_bindings
+            binding.artifact_id: binding.carrier_digest
+            for binding in record.external_bindings
         }
         content = hydrate_artifact_content(tables, locations, bindings, artifact_fs=fs)
-        expected = {item.artifact_id for item in record.boundary.occurrences}
-        if set(content) != expected:
-            msg = "Admitted input tables do not match the exact boundary content"
-            raise StoreIntegrityError(msg)
         artifacts = {
             item.address: content[item.artifact_id]
             for item in record.boundary.occurrences
         }
-        _validate_input_contract(record.recipe, record.boundary)
-        validate_retained_membership(record.boundary, {}, artifacts, artifact_fs=fs)
-        _validate_external_content(record.attempt, content, external_access)
-        if check_producers:
-            _verify_producers(record.boundary, verify_producer)
-        by_digest = {item.digest: item for item in record.carriers}
+        carrier_map = {
+            binding.artifact_id: next(
+                c for c in record.carriers if c.digest == binding.carrier_digest
+            )
+            for binding in record.external_bindings
+        }
         yield CapturedAdmission(
-            record,
-            reference,
-            MappingProxyType(artifacts),
-            MappingProxyType(
-                {
-                    item.artifact_id: by_digest[item.carrier_digest]
-                    for item in record.external_bindings
-                }
-            ),
-            external_access,
+            record=record,
+            reference=reference,
+            artifacts=MappingProxyType(artifacts),
+            carriers=MappingProxyType(carrier_map),
+            external_access=external_access,
         )
 
 
-def _read_external_access(
-    record: AdmissionRecord, directory: str, fs: AbstractFileSystem
-) -> ExternalAccessRecord | None:
-    if record.inputs_by_reference:
-        return None
-    expected = {
-        item.artifact_id
-        for item in record.boundary.occurrences
-        if cast(
-            type[Artifact], ArtifactTypeDef.get(item.artifact_type).model
-        ).EXTERNAL_REFERENCE
-    }
-    if record.access_digest is None:
-        if expected:
-            msg = "External reference artifacts require external access evidence"
-            raise StoreIntegrityError(msg)
-        return None
-    with fs.open(
-        uri_join(directory, "external-access.json"), "rb", cache_type="none"
-    ) as stream:
-        encoded = stream.read()
-    if compute_content_digest(encoded) != record.access_digest:
-        msg = "Admitted external access record digest changed"
-        raise StoreIntegrityError(msg)
-    access = ExternalAccessRecord.model_validate_json(encoded)
-    if (
-        canonical_json_bytes(access.model_dump(mode="json")) != encoded
-        or access.attempt != record.attempt
-        or tuple(binding.artifact_id for binding in access.bindings)
-        != record.access_artifact_ids
-        or set(record.access_artifact_ids) != expected
-    ):
-        msg = "External access record does not match exact admitted membership"
-        raise StoreIntegrityError(msg)
-    return access
-
-
-def _validate_external_content(
-    attempt: AssignmentAttempt,
-    content: Mapping[str, Artifact],
-    access: ExternalAccessRecord | None,
-) -> ExternalAccessRecord | None:
-    expected = {
-        artifact_id: artifact.external_descriptor()
-        for artifact_id, artifact in content.items()
-        if artifact.EXTERNAL_REFERENCE
-    }
-    if access is None:
-        if expected:
-            msg = "External reference inputs require explicit access bindings"
-            raise StoreIntegrityError(msg)
-        return None
-    access = ExternalAccessRecord.model_validate(access)
-    selected = {
-        binding.artifact_id: binding.prepared.descriptor for binding in access.bindings
-    }
-    if access.attempt != attempt or selected != expected:
-        msg = "External access bindings differ from admitted artifact descriptors"
-        raise StoreIntegrityError(msg)
-    return access
-
-
-def verify_managed_carrier(
-    carrier: ManagedCarrier, path: str, fs: AbstractFileSystem
-) -> None:
-    """Verify complete carrier bytes independently of contained artifact hashes."""
-    with fs.open(path, "rb", cache_type="none") as stream:
-        observed = compute_stream_digest(stream)
-    if observed != (carrier.digest, carrier.size_bytes):
-        msg = "Managed carrier bytes changed"
-        raise StoreIntegrityError(msg)
+def _write_record(
+    directory: str,
+    record: AdmissionRecord,
+    *,
+    external_access: ExternalAccessRecord | None = None,
+) -> AdmissionReference:
+    target_dir = Path(directory)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if external_access is not None:
+        atomic_write_bytes(
+            target_dir / "external-access.json",
+            canonical_json_bytes(external_access.model_dump(mode="json")),
+        )
+    encoded = canonical_json_bytes(record.model_dump(mode="json"))
+    atomic_write_bytes(target_dir / "admission.json", encoded)
+    return AdmissionReference(
+        attempt=record.attempt,
+        record_digest=compute_content_digest(encoded),
+    )
 
 
 def _unique_content(
@@ -458,31 +274,92 @@ def _unique_content(
 ) -> dict[str, Artifact]:
     content: dict[str, Artifact] = {}
     for artifact in artifacts.values():
-        assert artifact.artifact_id is not None
-        existing = content.get(artifact.artifact_id)
-        if existing is not None and existing.to_row() != artifact.to_row():
-            msg = "Admitted occurrences of one content identity have conflicting protected rows"
-            raise StoreIntegrityError(msg)
-        content[artifact.artifact_id] = artifact
+        artifact_id = cast(str, artifact.artifact_id)
+        content.setdefault(artifact_id, artifact)
     return content
 
 
-def _verify_producers(
-    boundary: BoundaryProjection, verify: ProducerVerifier | None
-) -> None:
-    occurrences = {item.address: item for item in boundary.occurrences}
-    for attribution in boundary.input_attribution:
-        if attribution.producer is None:
+def _manage_carriers(
+    content: Mapping[str, Artifact],
+    files_root: str,
+    scratch: Path,
+    fs: AbstractFileSystem,
+    artifact_fs: AbstractFileSystem | None,
+) -> tuple[tuple[ManagedCarrier, ...], tuple[ManagedArtifactBinding, ...]]:
+    carriers: dict[str, ManagedCarrier] = {}
+    bindings: dict[str, ManagedArtifactBinding] = {}
+    for artifact_id, artifact in sorted(content.items()):
+        if not artifact.EXTERNALLY_BACKED:
             continue
-        if verify is None:
-            msg = "Selected input producers require accepted-winner verification"
+        source = artifact._managed_location
+        if not isinstance(source, str) or not source:
+            msg = "Externally backed input artifact has no location"
             raise StoreIntegrityError(msg)
-        verify(attribution.producer, occurrences[attribution.boundary])
+        copy_path = scratch / f"carrier-{len(bindings)}"
+        with (
+            open_external(source, artifact_fs or fs) as stream,
+            copy_path.open("xb") as dst,
+        ):
+            digest, size = compute_stream_digest(stream, destination=dst)
+        carrier = ManagedCarrier(digest=digest, size_bytes=size)
+        dest = uri_join(files_root, carrier.relative_path)
+        publish_immutable_file(fs, dest, str(copy_path), source_fs=LocalFileSystem())
+        carriers[digest] = carrier
+        bindings[artifact_id] = ManagedArtifactBinding(
+            artifact_id=artifact_id, carrier_digest=digest
+        )
+    return (
+        tuple(carriers[k] for k in sorted(carriers)),
+        tuple(bindings[k] for k in sorted(bindings)),
+    )
+
+
+def _stage_input_tables(
+    content: Mapping[str, Artifact],
+    directory: str,
+    scratch: Path,
+    fs: AbstractFileSystem,
+) -> tuple[StagedTableFile, ...]:
+    by_kind: dict[str, list[Artifact]] = {}
+    for artifact_id in sorted(content):
+        artifact = content[artifact_id]
+        by_kind.setdefault(artifact.artifact_type, []).append(artifact)
+    tables = []
+    for kind in sorted(by_kind):
+        definition = ArtifactTypeDef.get(kind)
+        tables.append(
+            stage_table_payload(
+                definition.table_path,
+                definition.parquet_filename(),
+                (item.to_row() for item in by_kind[kind]),
+                definition.polars_schema(),
+                directory,
+                scratch,
+                fs,
+            )
+        )
+    return tuple(sorted(tables, key=lambda item: item.filename))
+
+
+def _validate_external_content(
+    attempt: AssignmentAttempt,
+    content: Mapping[str, Artifact],
+    external_access: ExternalAccessRecord | None,
+) -> ExternalAccessRecord | None:
+    if external_access is None:
+        return None
+    if external_access.attempt != attempt:
+        msg = "External access record belongs to another assignment attempt"
+        raise ValueError(msg)
+    for binding in external_access.bindings:
+        if binding.artifact_id not in content:
+            msg = "External access binding names an artifact outside admitted inputs"
+            raise ValueError(msg)
+    return external_access
 
 
 def _validate_input_contract(
-    recipe: ExecutionRecipe,
-    boundary: BoundaryProjection,
+    recipe: ExecutionRecipe, boundary: BoundaryProjection
 ) -> None:
     try:
         validate_constant_context(recipe, boundary)
@@ -517,134 +394,13 @@ def _validate_input_contract(
             if any(
                 (address, kind) not in captured for kind in specs[role].with_associated
             ):
-                msg = "Association membership was not captured"
-                raise ValueError(msg)
-            model = ArtifactTypeDef.get(occurrences[address].artifact_type).model
-            # A curator gets the IDs of its inputs, not configurations to resolve.
-            if (
-                recipe.definition.kind != "curator"
-                and issubclass(model, ExecutionConfigArtifact)
-                and (specs[role].materialize or specs[role].resolve_references)
-            ):
-                boundary.frozen_context.referenced(address)
-
-
-def _stage_input_tables(
-    content: Mapping[str, Artifact],
-    directory: str,
-    scratch: Path,
-    fs: AbstractFileSystem,
-) -> tuple[RetainedTableFile, ...]:
-    tables = []
-    for kind in sorted({artifact.artifact_type for artifact in content.values()}):
-        definition = ArtifactTypeDef.get(kind)
-        tables.append(
-            stage_table_payload(
-                definition.table_path,
-                definition.parquet_filename(),
-                (
-                    artifact.to_row()
-                    for _, artifact in sorted(content.items())
-                    if artifact.artifact_type == kind
-                ),
-                definition.polars_schema(),
-                directory,
-                scratch,
-                fs,
-            )
-        )
-    return tuple(sorted(tables, key=lambda item: item.filename))
-
-
-def _capture_input_tables(
-    inventory: tuple[RetainedTableFile, ...],
-    directory: str,
-    scratch: Path,
-    fs: AbstractFileSystem,
-) -> dict[str, CapturedParquet]:
-    registered = {
-        definition.table_path: definition
-        for definition in ArtifactTypeDef.get_all().values()
-    }
-    tables = {}
-    for item in inventory:
-        definition = registered.get(item.table_path)
-        if (
-            definition is None
-            or item.filename != definition.parquet_filename()
-            or item.row_count == 0
-        ):
-            msg = "Admission contains an unregistered or empty input table"
-            raise StoreIntegrityError(msg)
-        tables[item.table_path] = capture_table_payload(
-            item,
-            directory=directory,
-            scratch=scratch,
-            expected_schema=definition.polars_schema(),
-            fs=fs,
-        )
-    return tables
-
-
-def _manage_carriers(
-    content: Mapping[str, Artifact],
-    files_root: str,
-    scratch: Path,
-    fs: AbstractFileSystem,
-    artifact_fs: AbstractFileSystem | None,
-) -> tuple[tuple[ManagedCarrier, ...], tuple[ManagedArtifactBinding, ...]]:
-    sources: dict[str, tuple[ManagedCarrier, str]] = {}
-    carriers: dict[str, ManagedCarrier] = {}
-    bindings = []
-    for artifact_id, artifact in sorted(content.items()):
-        if not artifact.EXTERNALLY_BACKED:
-            continue
-        source = artifact._managed_location
-        if not isinstance(source, str) or not source:
-            msg = "Externally backed admitted input has no source location"
-            raise StoreIntegrityError(msg)
-        if source not in sources:
-            sources[source] = _manage_source(
-                source, files_root, scratch / f"source-{len(sources)}", fs, artifact_fs
-            )
-        carrier, location = sources[source]
-        copy = artifact.model_copy(deep=True)
-        copy._bind_managed_location(location)
-        copy.verify_external_content(fs=fs)
-        carriers[carrier.digest] = carrier
-        bindings.append(
-            ManagedArtifactBinding(
-                artifact_id=artifact_id, carrier_digest=carrier.digest
-            )
-        )
-    return tuple(carriers[digest] for digest in sorted(carriers)), tuple(bindings)
-
-
-def _manage_source(
-    source: str,
-    files_root: str,
-    scratch: Path,
-    fs: AbstractFileSystem,
-    artifact_fs: AbstractFileSystem | None,
-) -> tuple[ManagedCarrier, str]:
-    name = posixpath.basename(source)
-    digest = name.removesuffix(".bin")
-    if (
-        name.endswith(".bin")
-        and len(digest) == 32
-        and all(character in "0123456789abcdef" for character in digest)
-    ):
-        candidate = uri_join(files_root, "carriers", digest[:2], name)
-        if source == candidate:
-            with fs.open(source, "rb", cache_type="none") as stream:
-                actual, size = compute_stream_digest(stream)
-            if actual != digest:
-                msg = "Managed input carrier differs from its content-addressed path"
+                msg = "Admitted input is missing a required associated artifact capture"
                 raise StoreIntegrityError(msg)
-            return ManagedCarrier(digest=actual, size_bytes=size), source
-    with open_external(source, artifact_fs) as stream, scratch.open("xb") as target:
-        digest, size = compute_stream_digest(stream, destination=target)
-    carrier = ManagedCarrier(digest=digest, size_bytes=size)
-    location = uri_join(files_root, carrier.relative_path)
-    publish_immutable_file(fs, location, str(scratch), source_fs=LocalFileSystem())
-    return carrier, location
+    for item in boundary.occurrences:
+        if (
+            item.artifact_type == ArtifactTypes.CONFIG
+            and ArtifactTypeDef.get_model(item.artifact_type)
+            is not ExecutionConfigArtifact
+        ):
+            msg = "Config artifact type mismatch"
+            raise StoreIntegrityError(msg)

@@ -29,7 +29,7 @@ from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     AssignmentIdentity,
     DeliveryIdentity,
-    SealedDelivery,
+    StagedDelivery,
 )
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
@@ -238,7 +238,7 @@ def _make_unit_call(
         input_context_digest="e" * 32,
     )
 
-    def run() -> SealedDelivery:
+    def run() -> StagedDelivery:
         from artisan.utils.command_supervisor import managed_invocation
         from artisan.utils.external_tools import run_command
 
@@ -292,10 +292,9 @@ def _make_unit_call(
                         "time.sleep(25)",
                     ],
                 )
-        return SealedDelivery(
+        return StagedDelivery(
             delivery=DeliveryIdentity.new(attempt),
-            seal_uri=f"memory://packed-unit/{index}",
-            seal_digest="f" * 32,
+            done_uri=f"memory://packed-unit/{index}/done.json",
         )
 
     assert profile.worker.compatibility is not None

@@ -1,25 +1,23 @@
-"""Run recovery honors existing selections and leaves unresolved work untouched."""
+"""Run recovery adopts complete staged results and leaves unresolved work untouched."""
 
 from __future__ import annotations
 
-import json
+from collections.abc import Iterator
 from pathlib import Path
 
+import polars as pl
 import pytest
-from fixtures.retained_acceptance import boundary_projection, open_committer
-from fixtures.retained_readers import admit_read_case
+from fixtures.candidate_outputs import PreparedStep, prepare_scientific
+from fixtures.retained_acceptance import commit_receipt
 from fixtures.retained_results import retained_case
 
 from artisan.errors import StoreIntegrityError
+from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.engine.pipeline_recovery import recover_pipeline_results
 from artisan.orchestration.engine.retained_step_results import RetainedStepResults
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
-from artisan.schemas.execution.assignment import (
-    DeliveryIdentity,
-    SealedDelivery,
-    SuccessfulDelivery,
-)
-from artisan.schemas.execution.step_admission import StepAdmission
+from artisan.schemas.enums import TablePath
+from artisan.schemas.execution.assignment import StagedDelivery
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_lifecycle import (
     CancellationAcknowledgement,
@@ -28,74 +26,54 @@ from artisan.schemas.orchestration.step_lifecycle import (
 )
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.schemas.orchestration.step_state import StepState
-from artisan.storage.io.admission import publish_admission
-from artisan.storage.io.input_registration import register_raw_inputs
-from artisan.storage.io.input_registration_plan import read_input_registration
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_seal import stage_retained_result
+from artisan.storage.io.retained_store import create_retained_store
 
 RUN = "synthetic-pipeline"
 
 
 @pytest.fixture
-def committer(tmp_path: Path) -> RetainedCommitter:
+def committer(tmp_path: Path) -> Iterator[RetainedCommitter]:
     storage = StorageConfig()
-    return open_committer(
-        str(tmp_path / "store"), storage.filesystem(), storage, initialize=True
+    store = create_retained_store(
+        str(tmp_path / "store"),
+        str(tmp_path / "store" / "files"),
+        fs=storage.filesystem(),
     )
+    try:
+        yield store
+    finally:
+        store.close()
 
 
-def _record(step_run_id: str, *, name: str = "produce") -> StepStartRecord:
+def _record(
+    step_run_id: str,
+    *,
+    step_number: int = 7,
+    name: str = "produce",
+    empty_outputs: bool = False,
+) -> StepStartRecord:
     return StepStartRecord(
         step_run_id=step_run_id,
-        step_number=7,
+        step_number=step_number,
         step_name=name,
         operation_class="synthetic.Operation",
         params_json="{}",
         input_refs_json="{}",
         compute_backend="local",
         compute_options_json="{}",
-        output_roles_json='["data"]',
-        output_types_json='{"data":"csv"}',
+        output_roles_json="[]" if empty_outputs else '["data"]',
+        output_types_json="{}" if empty_outputs else '{"data":"csv"}',
     )
 
 
 def _scientific_step(
     committer: RetainedCommitter, tmp_path: Path, *, count: int = 1
-) -> tuple[RetainedStepResults, tuple[SealedDelivery, ...]]:
+) -> tuple[RetainedStepResults, PreparedStep, tuple[StagedDelivery, ...]]:
     case = retained_case(tmp_path / "science", kind="alias")
-    tracker = RetainedStepTracker(committer, RUN)
-    record = _record("a" * 32).model_copy(
-        update={
-            "operation_class": (
-                f"{case.recipe.definition.module}.{case.recipe.definition.qualname}"
-            ),
-            "params_json": case.recipe.params_json,
-            "output_roles_json": json.dumps(
-                sorted(spec.role for spec in case.recipe.outputs)
-            ),
-            "output_types_json": json.dumps(
-                {spec.role: spec.artifact_type for spec in case.recipe.outputs}
-            ),
-        }
+    return prepare_scientific(
+        committer, case, pipeline_run_id=RUN, step_number=7, count=count
     )
-    tracker.create_attempt(record)
-    admitted = tuple(
-        admit_read_case(
-            committer, case, step_run_id=record.step_run_id, unit_index=index
-        )
-        for index in range(count)
-    )
-    tracker.admit(
-        StepAdmission(
-            step_run_id=record.step_run_id,
-            step_number=7,
-            recipe=case.recipe,
-            software_digest="c" * 64,
-            assignments=tuple(item[0] for item in admitted),
-        )
-    )
-    return RetainedStepResults(tracker), tuple(item[1] for item in admitted)
 
 
 def _recover(
@@ -104,178 +82,90 @@ def _recover(
     return recover_pipeline_results(
         committer,
         pipeline_run_id=RUN,
+        staging_root=f"{committer.delta_root}/staging",
         preserve_staging=preserve_staging,
     )
 
 
-@pytest.mark.parametrize("cancelled", [False, True])
 @pytest.mark.parametrize("preserve", [False, True])
-def test_recover_claimed_delivery_leaves_unselected_step_and_orphan_untouched(
+def test_recover_adopts_staged_units_and_closes_step(
     committer: RetainedCommitter,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    cancelled: bool,
     preserve: bool,
 ) -> None:
-    results, receipts = _scientific_step(committer, tmp_path, count=2)
-    if cancelled:
-        committer.journal.cancel(
-            receipts[1].delivery.attempt, reason="test cancellation", kind="failure"
-        )
-
-    def interrupt(event: str, _receipt: SealedDelivery, _table: str | None) -> None:
-        if event == "claimed":
-            raise InterruptedError(event)
-
-    monkeypatch.setattr(committer, "_checkpoint", interrupt)
-    with pytest.raises(InterruptedError, match="claim"):
-        committer.accept(receipts[0])
-    monkeypatch.undo()
+    _, prepared, receipts = _scientific_step(committer, tmp_path, count=2)
     states = _recover(committer, preserve_staging=preserve)
     assert len(states) == 1
-    assert states[0].status == StepStatus.RUNNING
-    assert committer.accepted_projection(receipts[0]).exports
-    second = committer.journal.state(receipts[1].delivery.attempt.assignment)
-    assert second is not None
-    assert second.winner is None
-    assert second.reuse is None
-    assert second.cancelled == cancelled
-    assert results.tracker.current_state("a" * 32).status == StepStatus.RUNNING
-    assert committer.fs.exists(receipts[1].seal_uri)
-    assert committer.fs.exists(receipts[0].seal_uri) == preserve
-    assert _recover(committer, preserve_staging=preserve) == states
-    assert committer.fs.exists(receipts[0].seal_uri) == preserve
-
-
-@pytest.mark.parametrize("boundary", ["plan", "terminal"])
-def test_recover_selected_terminal_plan_after_controller_interruption(
-    committer: RetainedCommitter, tmp_path: Path, boundary: str
-) -> None:
-    results, receipts = _scientific_step(committer, tmp_path)
-    committer.accept(receipts[0])
-
-    def interrupt(event: str) -> None:
-        if event == boundary:
-            raise InterruptedError(event)
-
-    results.checkpoint = interrupt
-    with pytest.raises(InterruptedError, match=boundary):
-        results.publish_step_result("a" * 32)
-    states = _recover(committer)
     assert states[0].status == StepStatus.SUCCEEDED
-    assert len(results.outputs("a" * 32)[0].occurrences) == 2
-    assert _recover(committer) == states
+    outputs = read_current_step_outputs(committer, prepared.step_run_id)
+    assert len(outputs[0].occurrences) == 4
+    assert all(committer.fs.exists(r.done_uri) == preserve for r in receipts)
+    assert _recover(committer, preserve_staging=preserve) == states
+    assert all(committer.fs.exists(r.done_uri) == preserve for r in receipts)
 
 
-@pytest.mark.parametrize("step_number", [7, 8])
-def test_recovery_checks_retry_origin_before_publishing_a_claimed_winner(
+def test_recover_fails_closed_when_unsettled_units_remain(
     committer: RetainedCommitter,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    step_number: int,
 ) -> None:
-    _, receipts = _scientific_step(committer, tmp_path)
-    case = retained_case(tmp_path / "science", kind="alias")
-    attempt = receipts[0].delivery.attempt.model_copy(
-        update={"attempt": 1, "generation": 1}
-    )
-    reference = publish_admission(
-        attempt,
-        case.recipe,
-        boundary_projection(case),
-        case.boundary,
-        step_number=step_number,
-        delta_root=committer.delta_root,
-        files_root=committer.files_root,
-        fs=committer.fs,
-    )
-    committer.journal.admit(attempt, admission_digest=reference.record_digest)
-    receipt = stage_retained_result(
-        f"{committer.delta_root}/staging",
-        SuccessfulDelivery(
-            delivery=DeliveryIdentity.new(attempt),
-            computation_complete=True,
-            cleanup_complete=True,
-            read_beyond_inputs=False,
-        ),
-        case.projection,
-        case.artifacts,
-        fs=committer.fs,
-    )
-
-    def interrupt(event: str, _receipt: SealedDelivery, _table: str | None) -> None:
-        if event == "claimed":
-            raise InterruptedError(event)
-
-    monkeypatch.setattr(committer, "_checkpoint", interrupt)
-    with pytest.raises(InterruptedError, match="claimed"):
-        committer.accept(receipt)
-    monkeypatch.undo()
-    if step_number == 8:
-        with pytest.raises(StoreIntegrityError, match="outer step number"):
-            _recover(committer)
-        assert committer._controls().is_empty()
-        assert committer.fs.exists(receipt.seal_uri)
-    else:
-        assert _recover(committer)[0].status == StepStatus.RUNNING
-        assert committer.accepted_projection(receipt).exports
-
-
-def test_recover_raw_registration_after_original_source_is_deleted(
-    committer: RetainedCommitter, tmp_path: Path
-) -> None:
-    tracker = RetainedStepTracker(committer, RUN)
-    tracker.create_attempt(_record("a" * 32, name="ingest"))
-    source = tmp_path / "input.csv"
-    source.write_text("value\n1\n")
-
-    def interrupt(event: str) -> None:
-        if event == "plan":
-            raise InterruptedError(event)
-
-    with pytest.raises(InterruptedError, match="plan"):
-        register_raw_inputs(
-            committer,
-            [str(source)],
-            step_run_id="a" * 32,
-            step_number=7,
-            operation_name="ingest",
-            storage=StorageConfig(),
-            checkpoint=interrupt,
-        )
-    source.unlink()
+    results, prepared, receipts = _scientific_step(committer, tmp_path, count=2)
+    Path(receipts[1].done_uri).unlink()
     states = _recover(committer)
-    assert states[0].status == StepStatus.PENDING
-    plan = read_input_registration(committer.delta_root, "a" * 32, committer.fs)
-    assert plan is not None
-    assert committer._controls()["state"].to_list() == ["complete"]
+    assert len(states) == 1
+    assert states[0].status == StepStatus.RUNNING
+    units = (
+        committer.scan_table(TablePath.UNITS)
+        .filter(pl.col("step_run_id") == prepared.step_run_id)
+        .collect()
+    )
+    assert units["unit_index"].to_list() == [0]
+    assert units["status"].to_list() == ["completed"]
+    assert (
+        results.tracker.current_state(prepared.step_run_id).status == StepStatus.RUNNING
+    )
+
+
+def test_recover_publishes_terminal_after_units_already_settled(
+    committer: RetainedCommitter,
+    tmp_path: Path,
+) -> None:
+    _, prepared, receipts = _scientific_step(committer, tmp_path, count=1)
+    commit_receipt(committer, receipts[0])
+    states = _recover(committer)
+    assert states[0].status == StepStatus.SUCCEEDED
+    assert (
+        len(read_current_step_outputs(committer, prepared.step_run_id)[0].occurrences)
+        == 2
+    )
     assert _recover(committer) == states
 
 
-def test_recovery_rejects_registration_with_a_different_step_owner(
-    committer: RetainedCommitter, tmp_path: Path
+def test_recover_refuses_corrupt_staged_done_marker(
+    committer: RetainedCommitter,
+    tmp_path: Path,
 ) -> None:
-    RetainedStepTracker(committer, RUN).create_attempt(_record("a" * 32))
-    source = tmp_path / "input.csv"
-    source.write_text("value\n1\n")
-
-    def interrupt(event: str) -> None:
-        if event == "plan":
-            raise InterruptedError(event)
-
-    with pytest.raises(InterruptedError, match="plan"):
-        register_raw_inputs(
-            committer,
-            [str(source)],
-            step_run_id="a" * 32,
-            step_number=7,
-            operation_name="different_operation",
-            storage=StorageConfig(),
-            checkpoint=interrupt,
-        )
-    with pytest.raises(StoreIntegrityError, match="pipeline step owner"):
+    results, prepared, receipts = _scientific_step(committer, tmp_path, count=1)
+    Path(receipts[0].done_uri).write_text("{not valid json")
+    with pytest.raises(StoreIntegrityError, match="Refused invalid staged delivery"):
         _recover(committer)
-    assert committer._controls().is_empty()
+    assert (
+        results.tracker.current_state(prepared.step_run_id).status == StepStatus.RUNNING
+    )
+
+
+def test_recover_closes_queued_pending_steps_after_finishing_running_step(
+    committer: RetainedCommitter,
+    tmp_path: Path,
+) -> None:
+    results, prepared, _ = _scientific_step(committer, tmp_path, count=1)
+    queued = _record("b" * 32, step_number=8, name="queued", empty_outputs=True)
+    results.tracker.create_attempt(queued)
+    states = {state.step_run_id: state for state in _recover(committer)}
+    assert states[prepared.step_run_id].status == StepStatus.SUCCEEDED
+    assert states[queued.step_run_id].status == StepStatus.SKIPPED
+    assert (
+        states[queued.step_run_id].metadata["skip_reason"] == "controller_interrupted"
+    )
 
 
 def test_recovery_preserves_older_unresolved_attempts_and_ignores_other_runs(
@@ -285,12 +175,10 @@ def test_recovery_preserves_older_unresolved_attempts_and_ignores_other_runs(
     tracker.create_attempt(_record("a" * 32))
     tracker.record_cancellation(
         "a" * 32,
-        StepStatus.PENDING,
         CancellationAcknowledgement(CancellationStatus.REQUESTED),
     )
     tracker.record_cancellation(
         "a" * 32,
-        StepStatus.PENDING,
         CancellationAcknowledgement(CancellationStatus.UNKNOWN),
     )
     tracker.create_attempt(_record("b" * 32))

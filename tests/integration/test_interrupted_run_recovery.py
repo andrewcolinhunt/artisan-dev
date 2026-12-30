@@ -15,7 +15,6 @@ from fixtures.interrupted_pipeline import (
     submit_source,
 )
 from fixtures.pipeline_store import pipeline_store
-from fixtures.store_sequence import assert_sequence_extends, read_store_sequence
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.orchestration import (
@@ -24,12 +23,14 @@ from artisan.orchestration import (
     abandon_unfinished_step,
 )
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
+from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.core.retained_reader import AcceptedArtifact
+from artisan.storage.io.input_registration import register_raw_inputs
 from artisan.storage.io.repair import repair_store
 from artisan.storage.io.repair_report import RepairItem, RepairReport
+from artisan.storage.io.retained_store import open_configured_store
 from artisan.visualization import (
     OutcomeSelection,
     inspect_metrics,
@@ -38,8 +39,6 @@ from artisan.visualization import (
 )
 
 pytestmark = pytest.mark.integration
-
-_REGISTRATION = "artisan.storage.io.input_registration"
 
 
 def _repair(root: Path) -> RepairReport:
@@ -100,34 +99,27 @@ def _read_generated_outputs(delta_root: str, run_id: str) -> None:
 @pytest.mark.parametrize(
     ("operation", "location"),
     [
-        ("generate", "planned"),
+        ("generate", "before_accept"),
         ("generate", "artifacts/csvs"),
-        ("generate", "artifacts/index"),
-        ("generate", "provenance/retained_relations"),
-        ("generate", "complete"),
+        ("generate", "phase2_index"),
+        ("generate", "phase3_provenance"),
+        ("generate", "phase4_units"),
+        ("generate", "phase5_cleanup"),
         *(
             (operation, location)
             for operation in ("merge", "filter", "ingest", "consolidate")
             for location in (
-                "claimed",
-                "plan",
-                "planned",
-                *(table.table_path for table in PROJECTION_TABLES),
-                "complete",
-                "cleanup",
-                "step_plan",
-                "step_planned",
-                "step_terminal",
-                "step_complete",
+                "before_accept",
+                "phase1_files",
+                "phase2_index",
+                "phase3_provenance",
+                "phase4_units",
+                "phase5_cleanup",
             )
         ),
         ("ingest", "artifacts/csvs"),
-        *(
-            (operation, f"artifacts/{table}")
-            for operation in ("ingest", "consolidate")
-            for table in ("index", "locations")
-            if (operation, table) != ("ingest", "locations")
-        ),
+        ("consolidate", "artifacts/appendables"),
+        ("consolidate", "artifacts/locations"),
     ],
 )
 def test_run_killed_during_commit_recovers_after_a_rerun(
@@ -135,7 +127,6 @@ def test_run_killed_during_commit_recovers_after_a_rerun(
 ) -> None:
     run_id, step_run_id = interrupt_pipeline(tmp_path, operation, None, location)
     delta_root, staging_root = str(tmp_path / "delta"), str(tmp_path / "staging")
-    interrupted = read_store_sequence(delta_root)
     _read_stored_records(tmp_path)
 
     with open_pipeline(tmp_path, "rerun") as pipeline:
@@ -143,11 +134,8 @@ def test_run_killed_during_commit_recovers_after_a_rerun(
         rerun_id = pipeline.config.pipeline_run_id
     if operation not in {"ingest", "consolidate"}:
         _read_generated_outputs(delta_root, rerun_id)
-    rerun = read_store_sequence(delta_root)
-    assert_sequence_extends(interrupted, rerun)
 
     assert not _corrupt_items(_repair(tmp_path))
-    assert_sequence_extends(rerun, read_store_sequence(delta_root))
     _read_stored_records(tmp_path)
     content = "appendables" if operation == "consolidate" else "csvs"
     for table in (f"artifacts/{content}", "artifacts/index"):
@@ -168,19 +156,49 @@ def test_run_killed_during_commit_recovers_after_a_rerun(
     assert not _corrupt_items(_repair(tmp_path))
 
 
-def test_run_killed_during_registration_needs_repair_before_a_rerun(
+def test_run_killed_during_registration_stays_invisible_and_rerun_succeeds(
     tmp_path: Path,
 ) -> None:
-    interrupt_pipeline(tmp_path, "ingest", _REGISTRATION, "artifacts/file_refs")
+    source_csv = tmp_path / "source.csv"
+    source_csv.write_text("value\n1\n2\n")
+    with open_pipeline(tmp_path, "init"):
+        pass
 
-    with open_pipeline(tmp_path, "blocked") as pipeline:
-        blocked = submit_source(pipeline, "ingest", tmp_path).result()
-    assert blocked.status is StepStatus.FAILED
-    assert "overlaps an incomplete" in (blocked.error or "")
+    committer = open_configured_store(
+        str(tmp_path / "delta"), fs=LocalFileSystem(), writer="raw-interrupted"
+    )
 
-    assert not _corrupt_items(_repair(tmp_path))
+    class _Interrupted(RuntimeError):
+        pass
+
+    def stop_after_file_refs(stage: str) -> None:
+        if stage == "table:artifacts/file_refs":
+            raise _Interrupted(stage)
+
+    try:
+        with pytest.raises(_Interrupted):
+            register_raw_inputs(
+                committer,
+                [str(source_csv)],
+                step_run_id="a" * 32,
+                step_number=0,
+                operation_name="ingest_csv",
+                storage=StorageConfig(),
+                checkpoint=stop_after_file_refs,
+            )
+    finally:
+        committer.close()
+
+    # Uncommitted raw file_ref rows remain invisible to readers.
+    store = ArtifactStore(str(tmp_path / "delta"))
+    assert store.provenance.load_artifact_ids_by_type("file_ref") == set()
+
+    # A subsequent ingest succeeds cleanly and keeps artifact tables deduplicated.
     with open_pipeline(tmp_path, "rerun") as pipeline:
         _run_with_curator(pipeline, "ingest", tmp_path)
+    for table in ("artifacts/file_refs", "artifacts/csvs", "artifacts/index"):
+        ids = pl.read_delta(f"{tmp_path / 'delta'}/{table}")["artifact_id"]
+        assert ids.is_unique().all()
 
 
 def _read_stored_records(root: Path) -> None:

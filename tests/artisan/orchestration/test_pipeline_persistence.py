@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import ClassVar
 
 import polars as pl
-from fixtures.output_references import reused_by
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker
 from fixtures.retained_pipeline import NativePipelineRunner
 from pydantic import BaseModel, Field
@@ -18,6 +17,7 @@ from artisan.operations.curator import Merge
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.pipeline_manager import PipelineManager
 from artisan.schemas.artifact.csv import CSVArtifact
+from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
@@ -112,9 +112,27 @@ def test_run_cache_hit_has_new_identity_and_original_accepted_outputs(
         assert result.disposition == StepDisposition.CACHE_HIT
         assert not runner.packs
         assert result.step_run_id != source.step_run_id
-        assert read_current_step_outputs(
+        reused_outputs = read_current_step_outputs(
             pipeline_store(current), result.step_run_id
-        ) == reused_by(result.step_run_id, accepted)
+        )
+        assert [g.role for g in reused_outputs] == [g.role for g in accepted]
+        assert [item.artifact for g in reused_outputs for item in g.occurrences] == [
+            item.artifact for g in accepted for item in g.occurrences
+        ]
+        assert all(
+            item.reference.accepted_by.step_run_id == result.step_run_id
+            for g in reused_outputs
+            for item in g.occurrences
+        )
+        units = (
+            pipeline_store(current)
+            .scan_table(TablePath.UNITS)
+            .filter(pl.col("step_run_id") == result.step_run_id)
+            .collect()
+        )
+        assert units["reused_from_unit_id"].to_list() == [
+            accepted[0].occurrences[0].reference.unit_id
+        ]
         state = pipeline_tracker(current).current_state(result.step_run_id)
         assert state.to_step_result().model_dump() == result.model_dump()
         assert result.output("data").source.step_run_id == result.step_run_id

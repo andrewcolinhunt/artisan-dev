@@ -36,7 +36,7 @@ from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     AssignmentIdentity,
     DeliveryIdentity,
-    SealedDelivery,
+    StagedDelivery,
 )
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.worker_ownership import OwnershipState
@@ -67,7 +67,6 @@ def _science_diagnostics(delivery: DeliveryIdentity) -> DeliveryDiagnostics:
     return DeliveryDiagnostics(
         delivery=delivery,
         timestamp_start=datetime.now(UTC),
-        seal_digest=None,
         outcome="science",
         cleanup="closed",
         duration_seconds=0.0,
@@ -98,7 +97,7 @@ def _call(
 
     failure = _science_diagnostics(DeliveryIdentity.new(attempt))
 
-    def run() -> SealedDelivery:
+    def run() -> StagedDelivery:
         from artisan.utils.command_supervisor import managed_invocation
         from artisan.utils.external_tools import run_command
 
@@ -165,10 +164,9 @@ def _call(
             raise AssignmentExecutionError(
                 msg, phase="execute", delivery=failure.delivery
             )
-        return SealedDelivery(
+        return StagedDelivery(
             delivery=DeliveryIdentity.new(attempt),
-            seal_uri=f"memory://transport-probe/{index}",
-            seal_digest="e" * 32,
+            done_uri=f"/staging/run/step/unit_{index}/done.json",
         )
 
     assert profile.worker.compatibility is not None

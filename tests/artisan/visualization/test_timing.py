@@ -593,21 +593,15 @@ def test_from_delta_rejects_invalid_canonical_recording(
     import json
 
     from artisan.errors import StoreIntegrityError
-    from artisan.execution.recording.delivery_diagnostics import _path
-    from artisan.storage.core.retained_reader import RetainedReader
-    from artisan.storage.io.retained_store import open_configured_store
 
     workspace = tmp_path / "store"
     shutil.copytree(cache_isolation_store.root.parent, workspace)
     root = workspace / cache_isolation_store.root.name
-    committer = open_configured_store(str(root))
-    receipt = next(
-        plan.receipt
-        for plan in RetainedReader(committer).completed_plans()
-        if plan.receipt.delivery.delivery_id
-        == cache_isolation_store.current_data_execution
+    path = next(
+        (root / "_artisan" / "diagnostics").rglob(
+            f"{cache_isolation_store.current_data_execution}/execution.json"
+        )
     )
-    path = Path(_path(str(root), receipt.delivery))
     value = json.loads(path.read_bytes())
     value["invocations"][0]["command_recording"] = invalid
     path.write_text(json.dumps(value))

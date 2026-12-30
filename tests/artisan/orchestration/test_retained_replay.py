@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import importlib
+import json
 from pathlib import Path
 from types import ModuleType
 
+import polars as pl
 import pytest
 from fixtures.replay_operations import Increment, TwoIncrements
-from fixtures.retained_acceptance import open_committer
+from fixtures.retained_acceptance import commit_receipt, open_committer
 
 from artisan.composites.base.compiled import CompiledPlan
 from artisan.composites.base.compiler import compile_definition
@@ -20,31 +22,78 @@ from artisan.execution.lineage.graph import OccurrenceGraph
 from artisan.execution.recording.retained_replay import (
     capture_replay_configuration,
     publish_replay_configuration,
+    publish_replay_diagnostic,
     read_replay_configuration,
+    read_replay_diagnostic,
 )
+from artisan.orchestration.engine.publication_runs import export_retained_runs
+from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.retained_replay import Definition, prepare_retained_replay
 from artisan.schemas.artifact.metric import MetricArtifact
 from artisan.schemas.enums import GroupByStrategy
-from artisan.schemas.execution.admission import AdmissionReference
 from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     AssignmentIdentity,
     DeliveryIdentity,
-    SealedDelivery,
+    StagedDelivery,
     SuccessfulDelivery,
 )
 from artisan.schemas.execution.storage_config import StorageConfig
+from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
+from artisan.schemas.orchestration.step_result import StepResult
+from artisan.schemas.orchestration.step_start_record import StepStartRecord
+from artisan.storage._retained_publication import V2PublicationManifest
 from artisan.storage.core.retained_reader import RetainedReader
-from artisan.storage.io.admission import publish_admission
+from artisan.storage.io.admission import stage_unit_inputs
+from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_seal import stage_retained_result
 from artisan.utils.command_supervisor import close_command_scope
 
-type AcceptedFixture = tuple[RetainedReader, SealedDelivery, AdmissionReference]
+type AcceptedFixture = tuple[RetainedReader, StagedDelivery]
 
 
 @pytest.fixture
 def accepted(tmp_path: Path) -> AcceptedFixture:
     return _accept_plan(tmp_path, compile_definition(TwoIncrements))
+
+
+def _record_step(
+    committer: RetainedCommitter,
+    plan: CompiledPlan,
+    *,
+    step_run_id: str,
+    step_number: int,
+    software_digest: str,
+    pipeline_run_id: str = "synthetic-pipeline",
+    replay_of: str | None = None,
+) -> RetainedStepTracker:
+    tracker = RetainedStepTracker(committer, pipeline_run_id)
+    tracker.create_attempt(
+        StepStartRecord(
+            step_run_id=step_run_id,
+            step_number=step_number,
+            step_name=plan.recipe.definition.name,
+            operation_class=(
+                f"{plan.recipe.definition.module}.{plan.recipe.definition.qualname}"
+            ),
+            params_json=plan.recipe.params_json,
+            input_refs_json="{}",
+            compute_backend="local",
+            compute_options_json="{}",
+            output_roles_json=json.dumps([o.role for o in plan.recipe.outputs]),
+            output_types_json=json.dumps(
+                {o.role: o.artifact_type for o in plan.recipe.outputs}
+            ),
+            replay_of_execution_run_id=replay_of,
+        )
+    )
+    tracker.start_running(
+        step_run_id,
+        recipe=plan.recipe,
+        software_digest=software_digest,
+        total_units=1,
+    )
+    return tracker
 
 
 def _accept_plan(tmp_path: Path, plan: CompiledPlan) -> AcceptedFixture:
@@ -66,17 +115,24 @@ def _accept_plan(tmp_path: Path, plan: CompiledPlan) -> AcceptedFixture:
         input_context_digest=boundary.input_context_digest,
     )
     artifacts = {boundary.boundary_inputs[0].occurrences[0]: artifact}
-    admission = publish_admission(
+    tracker = _record_step(
+        committer,
+        plan,
+        step_run_id=identity.step_run_id,
+        step_number=1,
+        software_digest="b" * 64,
+    )
+    stage_unit_inputs(
         attempt,
         plan.recipe,
         boundary,
         artifacts,
+        pipeline_run_id="synthetic-pipeline",
         step_number=1,
-        delta_root=committer.delta_root,
+        admissions_root=str(tmp_path / "staging" / "admissions"),
         files_root=committer.files_root,
         fs=committer.fs,
     )
-    committer.journal.admit(attempt, admission_digest=admission.record_digest)
     with Executor() as executor:
         result = execute_compiled_plan(
             plan,
@@ -97,10 +153,27 @@ def _accept_plan(tmp_path: Path, plan: CompiledPlan) -> AcceptedFixture:
             ),
             result.projection,
             result.retained_artifacts,
+            pipeline_run_id="synthetic-pipeline",
+            step_number=1,
             fs=committer.fs,
         )
-    committer.accept(receipt)
-    return RetainedReader(committer), receipt, admission
+    commit_receipt(committer, receipt)
+    tracker.publish_terminal(
+        identity.step_run_id,
+        result=StepResult(
+            step_name=plan.recipe.definition.name,
+            step_number=1,
+            status=StepStatus.SUCCEEDED,
+            disposition=StepDisposition.EXECUTED,
+            total_count=1,
+            succeeded_count=1,
+            failed_count=0,
+            output_roles=frozenset(o.role for o in plan.recipe.outputs),
+            output_types={o.role: o.artifact_type for o in plan.recipe.outputs},
+            step_run_id=identity.step_run_id,
+        ),
+    )
+    return RetainedReader(committer), receipt
 
 
 def _registered(*definitions: Definition) -> dict[tuple[str, str], Definition]:
@@ -113,8 +186,8 @@ def _registered(*definitions: Definition) -> dict[tuple[str, str], Definition]:
 def test_frozen_replay_runs_complete_recipe_with_new_diagnostic_owner(
     accepted: AcceptedFixture,
 ) -> None:
-    reader, receipt, admission = accepted
-    configuration = capture_replay_configuration(receipt, {}, admission=admission)
+    reader, receipt = accepted
+    configuration = capture_replay_configuration(receipt.delivery.delivery_id, {})
     publish_replay_configuration(
         configuration, delta_root=reader.committer.delta_root, fs=reader.committer.fs
     )
@@ -125,11 +198,12 @@ def test_frozen_replay_runs_complete_recipe_with_new_diagnostic_owner(
         runtime_replacements={},
     )
     assert replay.identity != receipt.delivery.attempt.assignment
-    assert replay.delivery.delivery_id == receipt.delivery.delivery_id
+    assert replay.source_unit_id == receipt.delivery.delivery_id
     assert replay.plan.recipe.digest == receipt.delivery.attempt.recipe_digest
     diagnostic = replay.validate_selection(reader.committer, "b" * 64)
-    assert diagnostic.source_admission_digest == admission.record_digest
+    assert diagnostic.source_unit_id == receipt.delivery.delivery_id
     roles = replay.boundary.input_roles()
+    assert replay.artifacts is not None
     inputs = {
         role: [replay.artifacts[address] for address in addresses]
         for role, addresses in roles.items()
@@ -151,9 +225,9 @@ def test_frozen_replay_runs_complete_recipe_with_new_diagnostic_owner(
 def test_replay_requires_exact_runtime_capture_and_never_persists_values(
     accepted: AcceptedFixture,
 ) -> None:
-    reader, receipt, admission = accepted
+    reader, receipt = accepted
     configuration = capture_replay_configuration(
-        receipt, {"TOKEN": "synthetic-private"}, admission=admission
+        receipt.delivery.delivery_id, {"TOKEN": "synthetic-private"}
     )
     publish_replay_configuration(
         configuration, delta_root=reader.committer.delta_root, fs=reader.committer.fs
@@ -161,8 +235,7 @@ def test_replay_requires_exact_runtime_capture_and_never_persists_values(
     assert "synthetic-private" not in configuration.model_dump_json()
     assert (
         read_replay_configuration(
-            receipt,
-            admission=admission,
+            receipt.delivery.delivery_id,
             delta_root=reader.committer.delta_root,
             fs=reader.committer.fs,
         )
@@ -184,62 +257,42 @@ def test_replay_requires_exact_runtime_capture_and_never_persists_values(
     assert replay.runtime_env == {"TOKEN": "replacement"}
 
 
-@pytest.mark.parametrize("failed", [False, True])
-def test_runtime_capture_is_bound_to_the_exact_admission_and_optional_seal(
-    accepted: AcceptedFixture, failed: bool
+def test_runtime_capture_is_bound_to_the_exact_unit(
+    accepted: AcceptedFixture,
 ) -> None:
-    reader, receipt, admission = accepted
-    source = DeliveryIdentity.new(admission.attempt) if failed else receipt
-    configuration = capture_replay_configuration(source, {}, admission=admission)
+    reader, receipt = accepted
+    unit_id = receipt.delivery.delivery_id
+    configuration = capture_replay_configuration(unit_id, {})
     publish_replay_configuration(
         configuration, delta_root=reader.committer.delta_root, fs=reader.committer.fs
     )
-    assert configuration.seal_digest == (None if failed else receipt.seal_digest)
-    wrong_record = admission.model_copy(update={"record_digest": "0" * 32})
-    with pytest.raises(StoreIntegrityError, match="source owner"):
+    corrupted = configuration.model_copy(update={"unit_id": "0" * 32})
+    path = (
+        f"{reader.committer.delta_root}/_artisan/diagnostics/replay/"
+        f"{unit_id}/configuration.json"
+    )
+    reader.committer.fs.pipe_file(path, corrupted.model_dump_json().encode())
+    with pytest.raises(StoreIntegrityError, match="another unit"):
         read_replay_configuration(
-            source,
-            admission=wrong_record,
+            unit_id,
             delta_root=reader.committer.delta_root,
             fs=reader.committer.fs,
         )
-    wrong_attempt = admission.model_copy(
-        update={"attempt": admission.attempt.model_copy(update={"attempt": 1})}
-    )
-    with pytest.raises(ValueError, match="exact admitted"):
-        capture_replay_configuration(source, {}, admission=wrong_attempt)
-    if failed:
-        assert isinstance(source, DeliveryIdentity)
-        invented = SealedDelivery(
-            delivery=source, seal_digest="a" * 32, seal_uri="memory://not-a-result"
+    with pytest.raises(StoreIntegrityError, match="another unit"):
+        prepare_retained_replay(
+            reader.committer,
+            unit_id,
+            registered_definitions=_registered(TwoIncrements, Increment),
+            runtime_replacements={},
         )
-        with pytest.raises(StoreIntegrityError, match="source owner"):
-            read_replay_configuration(
-                invented,
-                admission=admission,
-                delta_root=reader.committer.delta_root,
-                fs=reader.committer.fs,
-            )
-    else:
-        corrupted = configuration.model_copy(update={"admission_digest": "0" * 32})
-        path = f"{reader.committer.delta_root}/_artisan/replay/{receipt.delivery.delivery_id}/configuration.json"
-        reader.committer.fs.pipe_file(path, corrupted.model_dump_json().encode())
-        with pytest.raises(StoreIntegrityError, match="source owner"):
-            prepare_retained_replay(
-                reader.committer,
-                receipt.delivery.delivery_id,
-                registered_definitions=_registered(TwoIncrements, Increment),
-                runtime_replacements={},
-            )
 
 
 def test_missing_configuration_is_unavailable_not_empty(
     accepted: AcceptedFixture,
 ) -> None:
-    reader, receipt, admission = accepted
+    reader, receipt = accepted
     configuration = read_replay_configuration(
-        receipt,
-        admission=admission,
+        receipt.delivery.delivery_id,
         delta_root=reader.committer.delta_root,
         fs=reader.committer.fs,
     )
@@ -259,9 +312,9 @@ def test_root_and_nested_definitions_resolve_from_active_registry_without_import
     monkeypatch: pytest.MonkeyPatch,
     definitions: tuple[Definition, ...],
 ) -> None:
-    reader, receipt, admission = accepted
+    reader, receipt = accepted
     publish_replay_configuration(
-        capture_replay_configuration(receipt, {}, admission=admission),
+        capture_replay_configuration(receipt.delivery.delivery_id, {}),
         delta_root=reader.committer.delta_root,
         fs=reader.committer.fs,
     )
@@ -291,9 +344,9 @@ def test_root_and_nested_definitions_fall_back_to_dynamic_import_and_reject_unre
     from artisan.composites.base.composite_definition import CompositeDefinition
     from artisan.operations.base.operation_definition import OperationDefinition
 
-    reader, receipt, admission = accepted
+    reader, receipt = accepted
     publish_replay_configuration(
-        capture_replay_configuration(receipt, {}, admission=admission),
+        capture_replay_configuration(receipt.delivery.delivery_id, {}),
         delta_root=reader.committer.delta_root,
         fs=reader.committer.fs,
     )
@@ -329,9 +382,9 @@ def test_root_and_nested_definitions_fall_back_to_dynamic_import_and_reject_unre
 def test_caller_override_takes_precedence_over_active_registry(
     accepted: AcceptedFixture,
 ) -> None:
-    reader, receipt, admission = accepted
+    reader, receipt = accepted
     publish_replay_configuration(
-        capture_replay_configuration(receipt, {}, admission=admission),
+        capture_replay_configuration(receipt.delivery.delivery_id, {}),
         delta_root=reader.committer.delta_root,
         fs=reader.committer.fs,
     )
@@ -340,8 +393,6 @@ def test_caller_override_takes_precedence_over_active_registry(
         name = "retained_replay_increment_override"
         version = "9.9.9"
 
-    # Supplying a different class object under Increment's (module, qualname)
-    # overrides the registry lookup and catches the mismatch against compose().
     with pytest.raises(
         ArtisanError, match="differs from resolved definition"
     ) as caught:
@@ -359,9 +410,9 @@ def test_caller_override_takes_precedence_over_active_registry(
 def test_changed_software_requires_explicit_diagnostic_selection(
     accepted: AcceptedFixture,
 ) -> None:
-    reader, receipt, admission = accepted
+    reader, receipt = accepted
     publish_replay_configuration(
-        capture_replay_configuration(receipt, {}, admission=admission),
+        capture_replay_configuration(receipt.delivery.delivery_id, {}),
         delta_root=reader.committer.delta_root,
         fs=reader.committer.fs,
     )
@@ -381,7 +432,7 @@ def test_changed_software_requires_explicit_diagnostic_selection(
         **options,
     )
     diagnostic = changed.validate_selection(reader.committer, "c" * 64)
-    assert diagnostic.source_delivery.attempt.software_digest == "b" * 64
+    assert diagnostic.source_software_digest == "b" * 64
     assert diagnostic.selected_software_digest == "c" * 64
 
 
@@ -397,9 +448,9 @@ def test_strict_parameter_types_restore_in_json_mode() -> None:
 def test_changed_nested_code_requires_explicit_selection(
     accepted: AcceptedFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    reader, receipt, admission = accepted
+    reader, receipt = accepted
     monkeypatch.setattr(Increment, "version", "2.0.0")
-    configuration = capture_replay_configuration(receipt, {}, admission=admission)
+    configuration = capture_replay_configuration(receipt.delivery.delivery_id, {})
     publish_replay_configuration(
         configuration, delta_root=reader.committer.delta_root, fs=reader.committer.fs
     )
@@ -420,10 +471,7 @@ def test_changed_nested_code_requires_explicit_selection(
     assert replay.plan.recipe.digest != receipt.delivery.attempt.recipe_digest
     diagnostic = replay.validate_selection(reader.committer, "c" * 64)
     assert diagnostic.selected_recipe_digest == replay.plan.recipe.digest
-    assert (
-        diagnostic.source_delivery.attempt.recipe_digest
-        == receipt.delivery.attempt.recipe_digest
-    )
+    assert diagnostic.source_recipe_digest == receipt.delivery.attempt.recipe_digest
 
 
 def test_replay_restores_root_batch_and_grouping_without_replacing_nested_defaults(
@@ -435,8 +483,8 @@ def test_replay_restores_root_batch_and_grouping_without_replacing_nested_defaul
         group_by=GroupByStrategy.ZIP,
         batch_strategy={"artifacts_per_unit": 4, "max_artifacts_per_unit": None},
     )
-    reader, receipt, admission = _accept_plan(tmp_path, plan)
-    configuration = capture_replay_configuration(receipt, {}, admission=admission)
+    reader, receipt = _accept_plan(tmp_path, plan)
+    configuration = capture_replay_configuration(receipt.delivery.delivery_id, {})
     publish_replay_configuration(
         configuration, delta_root=reader.committer.delta_root, fs=reader.committer.fs
     )
@@ -475,7 +523,7 @@ def test_changed_root_execution_requires_explicit_replay_selection(
     changed_field: str,
 ) -> None:
     plan = compile_definition(Increment, batch_strategy={"artifacts_per_unit": 3})
-    reader, receipt, admission = _accept_plan(tmp_path, plan)
+    reader, receipt = _accept_plan(tmp_path, plan)
     monkeypatch.setattr(
         Increment, changed_field, changed_field == "run_function_as_command"
     )
@@ -483,7 +531,7 @@ def test_changed_root_execution_requires_explicit_replay_selection(
         "registered_definitions": _registered(Increment),
         "runtime_replacements": {},
     }
-    configuration = capture_replay_configuration(receipt, {}, admission=admission)
+    configuration = capture_replay_configuration(receipt.delivery.delivery_id, {})
     publish_replay_configuration(
         configuration, delta_root=reader.committer.delta_root, fs=reader.committer.fs
     )
@@ -505,13 +553,13 @@ def test_changed_root_execution_requires_explicit_replay_selection(
     replay.plan.instantiate()
 
 
-def test_diagnostic_recovery_preserves_diagnostic_owner_and_cache_exclusion(
-    accepted: AcceptedFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_diagnostic_publication_preserves_diagnostic_owner_and_cache_exclusion(
+    accepted: AcceptedFixture, tmp_path: Path
 ) -> None:
-    reader, source, admission = accepted
+    reader, source = accepted
     committer = reader.committer
     publish_replay_configuration(
-        capture_replay_configuration(source, {}, admission=admission),
+        capture_replay_configuration(source.delivery.delivery_id, {}),
         delta_root=committer.delta_root,
         fs=committer.fs,
     )
@@ -529,19 +577,29 @@ def test_diagnostic_recovery_preserves_diagnostic_owner_and_cache_exclusion(
         recipe_digest=replay.plan.recipe.digest,
         software_digest="b" * 64,
         input_context_digest=replay.boundary.input_context_digest,
-        replay_of_execution_run_id=replay.delivery.delivery_id,
+        replay_of_execution_run_id=replay.source_unit_id,
     )
-    reference = publish_admission(
+    tracker = _record_step(
+        committer,
+        replay.plan,
+        step_run_id=replay.identity.step_run_id,
+        step_number=2,
+        software_digest="b" * 64,
+        pipeline_run_id="diagnostic-run",
+        replay_of=replay.source_unit_id,
+    )
+    assert replay.artifacts is not None
+    stage_unit_inputs(
         attempt,
         replay.plan.recipe,
         replay.boundary,
         replay.artifacts,
+        pipeline_run_id="diagnostic-run",
         step_number=2,
-        delta_root=committer.delta_root,
+        admissions_root=str(tmp_path / "diagnostic" / "admissions"),
         files_root=committer.files_root,
         fs=committer.fs,
     )
-    committer.journal.admit(attempt, admission_digest=reference.record_digest)
     inputs = {
         role: [replay.artifacts[address] for address in addresses]
         for role, addresses in replay.boundary.input_roles().items()
@@ -567,47 +625,48 @@ def test_diagnostic_recovery_preserves_diagnostic_owner_and_cache_exclusion(
             ),
             result.projection,
             result.retained_artifacts,
+            pipeline_run_id="diagnostic-run",
+            step_number=2,
             fs=committer.fs,
         )
-
-    def stop(boundary: str, _receipt: SealedDelivery, _table: str | None) -> None:
-        if boundary == "claimed":
-            msg = "diagnostic publication interrupted"
-            raise RuntimeError(msg)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(committer, "_checkpoint", stop)
-        with pytest.raises(RuntimeError, match="interrupted"):
-            committer.accept(receipt)
-    committer.recover(receipt.delivery.attempt.assignment)
-    from artisan.execution.recording.retained_replay import (
-        publish_replay_diagnostic,
-        read_replay_diagnostic,
+    commit_receipt(committer, receipt)
+    tracker.publish_terminal(
+        replay.identity.step_run_id,
+        result=StepResult(
+            step_name=replay.plan.recipe.definition.name,
+            step_number=2,
+            status=StepStatus.SUCCEEDED,
+            disposition=StepDisposition.EXECUTED,
+            total_count=1,
+            succeeded_count=1,
+            failed_count=0,
+            output_roles=frozenset(o.role for o in replay.plan.recipe.outputs),
+            output_types={o.role: o.artifact_type for o in replay.plan.recipe.outputs},
+            step_run_id=replay.identity.step_run_id,
+        ),
     )
-    from artisan.storage._retained_publication import export_retained_publication
-
     publish_replay_diagnostic(
         receipt, diagnostic, delta_root=committer.delta_root, fs=committer.fs
     )
     assert (
         read_replay_diagnostic(
-            receipt, delta_root=committer.delta_root, fs=committer.fs
+            receipt.delivery.delivery_id,
+            delta_root=committer.delta_root,
+            fs=committer.fs,
         )
         == diagnostic
     )
-    inspection = export_retained_publication(reader, tmp_path / "inspection", redact=[])
-    copied = next(
-        item
-        for item in inspection.metadata().sources
-        if item.delivery == receipt.delivery
+    inspection = export_retained_runs(reader, tmp_path / "inspection", redact=[])
+    manifest = inspection.metadata()
+    assert isinstance(manifest, V2PublicationManifest)
+    units = pl.read_parquet(inspection.directory / manifest.units.filename)
+    ordinary = units.filter(pl.col("replay_of_unit_id").is_null())
+    assert ordinary["unit_id"].to_list() == [source.delivery.delivery_id]
+    assert units.height == 2
+    replayed_row = units.filter(pl.col("unit_id") == receipt.delivery.delivery_id).row(
+        0, named=True
     )
-    assert copied.replay_diagnostic == diagnostic
-    assert (
-        reader.read(receipt).receipt.delivery.attempt.replay_of_execution_run_id
-        == source.delivery.delivery_id
-    )
-    assert [plan.receipt for plan in reader.completed_plans()] == [source]
-    assert len(reader.completed_plans(ordinary=False)) == 2
+    assert replayed_row["replay_of_unit_id"] == source.delivery.delivery_id
 
 
 def test_replay_rebinds_semantic_references_separately_from_empty_association_capture() -> (
@@ -662,6 +721,7 @@ def test_replay_rebinds_semantic_references_separately_from_empty_association_ca
         ),
     )
     rebound, recovered = _rebind_inputs(boundary, artifacts, "diagnostic")
+    assert recovered is not None
     new_source = rebound.input_roles()["config"][0]
     reference = rebound.frozen_context.reference_capture(new_source)
     assert new_source.invocation_id == "diagnostic"

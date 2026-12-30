@@ -1,20 +1,20 @@
-"""Exact accepted occurrences, ordered outputs and direct semantic associations."""
+"""Read accepted unit occurrences, outputs, and direct semantic associations."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass, replace
-from functools import partial
-from typing import TYPE_CHECKING, cast
+import json
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from typing import cast
 
 import polars as pl
 
 from artisan.errors import StoreIntegrityError
 from artisan.schemas.artifact.base import Artifact
-from artisan.schemas.artifact.registry import ArtifactTypeDef, unregistered_type_error
+from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
-from artisan.schemas.execution.assignment import AssignmentIdentity, SealedDelivery
+from artisan.schemas.execution.assignment import AssignmentIdentity
 from artisan.schemas.provenance.occurrence import OccurrenceAddress, OccurrenceArtifacts
 from artisan.schemas.provenance.projection import (
     AcceptedOccurrence,
@@ -22,39 +22,26 @@ from artisan.schemas.provenance.projection import (
     ProjectedOccurrence,
     RoleOccurrences,
 )
-from artisan.storage.core.committed_scan import scan_plan_keys
-from artisan.storage.io.accepted_unit import ResultSelection
-from artisan.storage.io.admission import (
-    CapturedAdmission,
-    capture_admission,
-    read_admission_record,
+from artisan.storage.core.fixed_store_view import FixedStoreView
+from artisan.storage.core.provenance_rows import (
+    frames_to_projection,
+    from_local_occurrence_key,
+    to_local_occurrence_key,
 )
-from artisan.storage.io.bounded_artifacts import BoundedArtifacts
-from artisan.storage.io.bounded_io import value_size
-from artisan.storage.io.retained_artifacts import verified_artifact
+from artisan.storage.core.stored_content import read_stored_content
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_plan import RetainedCommitPlan
-
-if TYPE_CHECKING:
-    from artisan.storage.core.fixed_store_view import FixedStoreView
-    from artisan.storage.io.delta_files import DeltaSnapshot
-    from artisan.storage.io.retained_read import RetainedReadSnapshot
 
 
 @dataclass(frozen=True)
 class AcceptedArtifact:
-    """Hydrated content with its exact accepted-result occurrence authority."""
+    """Hydrated content with its exact settled-unit occurrence identity."""
 
     reference: AcceptedOccurrence
     artifact: Artifact
 
 
 class StoredArtifact(AcceptedArtifact):
-    """An accepted occurrence whose content is looked up when it is used.
-
-    The lookup may read the content again. It fails if this process has not
-    registered the type, or if only the records of the result were read.
-    """
+    """An accepted occurrence whose content is hydrated lazily on access."""
 
     def __init__(
         self, reference: AcceptedOccurrence, artifacts: OccurrenceArtifacts
@@ -64,12 +51,10 @@ class StoredArtifact(AcceptedArtifact):
 
     @property
     def artifact(self) -> Artifact:
-        """Return the content."""
         return self._result_artifacts[self.reference.address]
 
     @property
     def identity(self) -> tuple[str, str]:
-        """Return the artifact's ID and type without its content."""
         return self._result_artifacts.identity(self.reference.address)
 
     @property
@@ -77,7 +62,6 @@ class StoredArtifact(AcceptedArtifact):
         return cast(OccurrenceArtifacts, self.__dict__["_artifacts"])
 
     def __eq__(self, other: object) -> bool:
-        """Compare by source and content, whichever way the content is held."""
         if not isinstance(other, AcceptedArtifact):
             return NotImplemented
         return self.reference == other.reference and self.artifact == other.artifact
@@ -96,7 +80,7 @@ def accepted_roles(
     artifacts: OccurrenceArtifacts,
     reference: Callable[[OccurrenceAddress], AcceptedOccurrence],
 ) -> tuple[AcceptedRole, ...]:
-    """Bind each output occurrence to its accepted result."""
+    """Bind each output occurrence to its settled unit reference."""
     return tuple(
         AcceptedRole(
             group.role,
@@ -112,7 +96,7 @@ def accepted_roles(
 def recorded_artifacts(
     occurrences: Iterable[ProjectedOccurrence],
 ) -> OccurrenceArtifacts:
-    """Identify artifacts from their records and leave their content in the store."""
+    """Identify artifacts from records without hydrating content."""
     identities = {
         item.address: (item.artifact_id, item.artifact_type) for item in occurrences
     }
@@ -124,38 +108,12 @@ def recorded_artifacts(
     return OccurrenceArtifacts(identities, refuse)
 
 
-def _result_ids(projection: BoundaryProjection) -> set[str]:
-    """Return the artifacts that a result consists of, without its other inputs."""
-    members = {
-        *projection.support,
-        *(address for group in projection.exports for address in group.occurrences),
-    }
-    return {
-        item.artifact_id for item in projection.occurrences if item.address in members
-    }
-
-
-def _read_referenced(
-    types: Mapping[str, str],
-    artifact_ids: Collection[str],
-    snapshot: RetainedReadSnapshot,
-) -> dict[str, Artifact]:
-    from artisan.storage.core.stored_content import read_stored_content
-
-    selected = {key: types[key] for key in artifact_ids if key in types}
-    return read_stored_content(selected, snapshot) if selected else {}
-
-
 @dataclass(frozen=True)
 class AcceptedResult:
-    """Ordered public membership is distinct from retained semantic support.
+    """Reconstructed settled unit projection and lazy artifact accessor."""
 
-    With ``inputs_by_reference`` the result only names its inputs, which others
-    stored. It did not record how those inputs relate to other artifacts. An input
-    that is not also an output is read from the store when it is first looked up.
-    """
-
-    receipt: SealedDelivery
+    unit_id: str
+    assignment: AssignmentIdentity
     projection: BoundaryProjection
     artifacts: OccurrenceArtifacts
     outputs: tuple[AcceptedRole, ...]
@@ -163,20 +121,16 @@ class AcceptedResult:
     inputs_by_reference: bool = False
 
     def output(self, role: str) -> tuple[AcceptedArtifact, ...]:
+        """Return accepted occurrences for one output role."""
         for group in self.outputs:
             if group.role == role:
                 return group.occurrences
-        msg = f"Result has no declared output role {role!r}"
-        raise KeyError(msg)
+        raise KeyError(role)
 
 
 @dataclass(frozen=True)
 class AssociationQuery:
-    """Ask what was derived directly from an output, or from an artifact ID.
-
-    An ID does not say which producer is meant, so everything that was derived from
-    its content counts.
-    """
+    """Query direct semantic associations of an accepted output or raw artifact ID."""
 
     primary: AcceptedOccurrence | str
     artifact_type: str
@@ -184,228 +138,166 @@ class AssociationQuery:
 
 @dataclass(frozen=True)
 class AssociatedArtifact:
-    """One associated artifact, without an output if it was found by ID."""
+    """One directly associated artifact, with producer occurrence when known."""
 
     artifact_id: str
     reference: AcceptedOccurrence | None = None
 
 
 class RetainedReader:
-    """Read through winner/completion evidence without importing recorded code.
-
-    ``associated_many`` builds one exact direct-relation view for a batch of
-    boundary inputs. Frozen input captures never become additional derivation or
-    association edges.
-    """
+    """Read unit outputs, reconstructed projections, and direct associations."""
 
     def __init__(self, committer: RetainedCommitter) -> None:
         self.committer = committer
 
-    def read(self, receipt: SealedDelivery) -> AcceptedResult:
-        """Hydrate registered content while preserving duplicate output occurrences."""
-        return self.read_many((receipt,))[0]
-
-    def read_many(
-        self, receipts: Sequence[SealedDelivery]
-    ) -> tuple[AcceptedResult, ...]:
-        """Read ordered selections through one fresh proof and fixed table versions."""
-        if not receipts:
-            return ()
-        with self.committer._read_snapshot() as snapshot:
-            return self._read_many(receipts, snapshot)
-
-    def _read_many(
-        self, receipts: Sequence[SealedDelivery], snapshot: RetainedReadSnapshot
-    ) -> tuple[AcceptedResult, ...]:
-        return self._read_units(
-            [_own_unit(receipt) for receipt in receipts],
-            snapshot,
-        )
-
-    def _read_units(
-        self, units: Sequence[ResultSelection], snapshot: RetainedReadSnapshot
-    ) -> tuple[AcceptedResult, ...]:
-        """Read each delivery once, however many units accepted it."""
-        snapshot.require_committer(self.committer)
-        results = {
-            receipt: self._read(receipt, snapshot)
-            for receipt in dict.fromkeys(unit.receipt for unit in units)
-        }
-        return tuple(_accept(results[unit.receipt], unit) for unit in units)
-
-    def _read(
-        self, receipt: SealedDelivery, snapshot: RetainedReadSnapshot
-    ) -> AcceptedResult:
-        plan = snapshot.verified_plan(receipt)
-        projection = snapshot.projection_metadata(receipt)
-        content = self._content(plan, snapshot)
-        referenced = self._referenced_types(plan, projection, content.keys())
-        registered = ArtifactTypeDef.get_all()
-        identities = {
-            item.address: (item.artifact_id, item.artifact_type)
-            for item in projection.occurrences
-        }
-        for artifact_id, artifact_type in identities.values():
-            if artifact_type in registered and artifact_type != (
-                referenced[artifact_id]
-                if artifact_id in referenced
-                else content.artifact_type(artifact_id)
-            ):
-                msg = "Accepted occurrence disagrees with its registered content type"
-                raise StoreIntegrityError(msg)
-
-        supplied = _read_referenced(referenced, _result_ids(projection), snapshot)
-
-        def read(address: OccurrenceAddress) -> Artifact:
-            artifact_id, artifact_type = identities[address]
-            if artifact_type not in registered:
-                raise unregistered_type_error(artifact_type)
-            if artifact_id not in referenced:
-                return content[artifact_id]
-            if artifact_id not in supplied:
-                with self.committer._read_snapshot() as later:
-                    supplied.update(
-                        _read_referenced(
-                            referenced, referenced.keys() - supplied.keys(), later
-                        )
-                    )
-            return supplied[artifact_id]
-
-        result = AcceptedResult(
-            receipt,
-            projection,
-            OccurrenceArtifacts(identities, read),
-            outputs=(),
-            support=(),
-            inputs_by_reference=bool(referenced),
-        )
-        return _accept(result, _own_unit(receipt))
-
-    def _recorded_outputs(
-        self, unit: ResultSelection, snapshot: RetainedReadSnapshot
-    ) -> tuple[AcceptedRole, ...]:
-        """Read output membership without the content that it names."""
-        projection = snapshot.projection_metadata(unit.receipt)
-        return accepted_roles(
-            projection.exports,
-            recorded_artifacts(projection.occurrences),
-            unit.reference,
-        )
-
-    def _referenced_types(
+    def read_unit(
         self,
-        plan: RetainedCommitPlan,
-        projection: BoundaryProjection,
-        stored_here: Collection[str],
-    ) -> dict[str, str]:
-        """Return the type of each input by reference, which other commits stored."""
-        registered = ArtifactTypeDef.get_all()
-        absent = {
-            item.artifact_id: item.artifact_type
-            for item in projection.occurrences
-            if item.artifact_type in registered and item.artifact_id not in stored_here
-        }
-        if not absent:
-            return {}
-        committer = self.committer
-        if not read_admission_record(
-            plan.admission, delta_root=committer.delta_root, fs=committer.fs
-        ).inputs_by_reference:
-            msg = "Accepted result lacks content that its commit should have stored"
-            raise StoreIntegrityError(msg)
-        return absent
+        unit_id: str,
+        *,
+        view: FixedStoreView | None = None,
+        recorded: bool = False,
+    ) -> AcceptedResult:
+        """Read one settled unit's projection and outputs."""
+        return self.read_units((unit_id,), view=view, recorded=recorded)[0]
 
-    @contextmanager
-    def capture_inputs(self, receipt: SealedDelivery) -> Iterator[CapturedAdmission]:
-        """Capture the exact required recipe/context, including diagnostic results."""
-        with (
-            self.committer._read_snapshot() as snapshot,
-            self._capture_inputs(receipt, snapshot) as captured,
-        ):
-            yield captured
-
-    @contextmanager
-    def _capture_inputs(
-        self, receipt: SealedDelivery, snapshot: RetainedReadSnapshot
-    ) -> Iterator[CapturedAdmission]:
-        snapshot.require_committer(self.committer)
-        plan = snapshot.verified_plan(receipt)
-        snapshot.projection_metadata(receipt)
-        with capture_admission(
-            plan.admission,
-            delta_root=self.committer.delta_root,
-            files_root=self.committer.files_root,
-            fs=self.committer.fs,
-            verify_producer=partial(self.committer._verify_producer, _read=snapshot),
-            verify_stored=snapshot.require_stored,
-        ) as captured:
-            yield captured
-
-    def step_outputs(
-        self, selections: Sequence[ResultSelection]
-    ) -> tuple[AcceptedRole, ...]:
-        """Concatenate current unit order and each role's original occurrence order.
-
-        This validates selected results; the controller separately persists the
-        current step's finite admission and reuse membership before exposing it.
-        """
-        if not selections:
+    def read_units(
+        self,
+        unit_ids: Sequence[str],
+        *,
+        view: FixedStoreView | None = None,
+        recorded: bool = False,
+    ) -> tuple[AcceptedResult, ...]:
+        """Batch-read settled units using one top-down pinned snapshot."""
+        if not unit_ids:
             return ()
-        _validate_unit_order(tuple(item.assignment for item in selections))
-        with self.committer._read_snapshot() as snapshot:
-            results = self._read_units(selections, snapshot)
-            contracts = [
-                read_admission_record(
-                    snapshot.verified_plan(item.receipt).admission,
-                    delta_root=self.committer.delta_root,
-                    fs=self.committer.fs,
-                ).recipe.outputs
-                for item in selections
-            ]
-        if any(contract != contracts[0] for contract in contracts):
-            msg = "Selected units disagree on their admitted output contract"
-            raise StoreIntegrityError(msg)
-        return tuple(
-            AcceptedRole(
-                spec.role,
-                tuple(
-                    item
-                    for result in results
-                    for group in result.outputs
-                    if group.role == spec.role
-                    for item in group.occurrences
-                ),
+        if view is None:
+            view = FixedStoreView(self.committer, self.committer.capture_snapshot())
+        unique_ids = list(dict.fromkeys(unit_ids))
+        units_df = (
+            view.scan_raw(TablePath.UNITS)
+            .filter(
+                pl.col("unit_id").is_in(unique_ids)
+                & pl.col("status").is_in(["completed", "reused"])
             )
-            for spec in contracts[0]
+            .collect()
+        )
+        units_by_id = {row["unit_id"]: row for row in units_df.iter_rows(named=True)}
+        if len(units_by_id) != len(unique_ids):
+            missing = set(unique_ids) - set(units_by_id)
+            msg = f"Settled unit(s) not found: {sorted(missing)}"
+            raise StoreIntegrityError(msg)
+
+        occ_all = (
+            view.scan_raw(TablePath.PROVENANCE_OCCURRENCES)
+            .filter(pl.col("unit_id").is_in(unique_ids))
+            .collect()
+        )
+        edges_all = (
+            view.scan_raw(TablePath.PROVENANCE_EDGES)
+            .filter(pl.col("unit_id").is_in(unique_ids))
+            .collect()
+        )
+        ctx_all = (
+            view.scan_raw(TablePath.PROVENANCE_CONTEXT)
+            .filter(pl.col("unit_id").is_in(unique_ids))
+            .collect()
         )
 
-    def completed_plans(
-        self, *, ordinary: bool = True
-    ) -> tuple[RetainedCommitPlan, ...]:
-        """Discover complete candidates; each use still requires exact result proof."""
-        with self.committer._read_snapshot() as snapshot:
-            return self._completed_plans(snapshot, ordinary=ordinary)
-
-    def _completed_plans(
-        self, snapshot: RetainedReadSnapshot, *, ordinary: bool = True
-    ) -> tuple[RetainedCommitPlan, ...]:
-        snapshot.require_committer(self.committer)
-        controls = snapshot.controls.filter(
-            (pl.col("state") == "complete")
-            & (pl.col("commit_kind") == "retained_result")
+        # Resolve producer unit AssignmentIdentities in one bulk query.
+        prod_ids = sorted(
+            {uid for uid in occ_all["producer_unit_id"].to_list() if uid is not None}
         )
-        plans = []
-        for logical_id in sorted(controls["logical_commit_id"].to_list()):
-            plan = snapshot.completed_control_plan(logical_id)
-            if not isinstance(plan, RetainedCommitPlan):
-                msg = "Completed retained control has another plan type"
-                raise StoreIntegrityError(msg)
-            if (
-                not ordinary
-                or plan.receipt.delivery.attempt.replay_of_execution_run_id is None
-            ):
-                plans.append(plan)
-        return tuple(plans)
+        producer_identities: dict[str, AssignmentIdentity] = {}
+        if prod_ids:
+            prod_df = (
+                view.scan_raw(TablePath.UNITS)
+                .filter(pl.col("unit_id").is_in(prod_ids))
+                .select("unit_id", "step_run_id", "unit_index")
+                .collect()
+            )
+            for puid, psrid, pindex in prod_df.iter_rows():
+                producer_identities[puid] = AssignmentIdentity(
+                    step_run_id=psrid, unit_index=int(pindex)
+                )
+
+        occ_by_uid = (
+            occ_all.partition_by("unit_id", as_dict=True)
+            if not occ_all.is_empty()
+            else {}
+        )
+        edges_by_uid = (
+            edges_all.partition_by("unit_id", as_dict=True)
+            if not edges_all.is_empty()
+            else {}
+        )
+        ctx_by_uid = (
+            ctx_all.partition_by("unit_id", as_dict=True)
+            if not ctx_all.is_empty()
+            else {}
+        )
+
+        empty_occ = occ_all.clear()
+        empty_edges = edges_all.clear()
+        empty_ctx = ctx_all.clear()
+
+        step_ids = sorted({row["step_run_id"] for row in units_by_id.values()})
+        curator_steps: set[str] = set()
+        if step_ids:
+            step_rows = (
+                view.scan_raw(TablePath.STEPS)
+                .filter(pl.col("step_run_id").is_in(step_ids))
+                .select("step_run_id", "recipe_json")
+                .unique()
+                .collect()
+            )
+            for srid, rjson in step_rows.iter_rows():
+                if rjson and '"kind":"curator"' in rjson:
+                    curator_steps.add(srid)
+
+        built: dict[str, AcceptedResult] = {}
+        for uid in unique_ids:
+            row = units_by_id[uid]
+            assignment = AssignmentIdentity(
+                step_run_id=row["step_run_id"], unit_index=int(row["unit_index"])
+            )
+            projection = frames_to_projection(
+                assignment_id=assignment.assignment_id,
+                input_roles=tuple(json.loads(row["input_roles_json"])),
+                output_roles=tuple(json.loads(row["output_roles_json"])),
+                edges_df=edges_by_uid.get((uid,), empty_edges),
+                occurrences_df=occ_by_uid.get((uid,), empty_occ),
+                context_df=ctx_by_uid.get((uid,), empty_ctx),
+                producer_identities=producer_identities,
+            )
+            if recorded:
+                artifacts = recorded_artifacts(projection.occurrences)
+            else:
+                artifacts = _lazy_stored_artifacts(projection, self.committer, view)
+
+            def _make_ref(
+                address: OccurrenceAddress,
+                _uid: str = uid,
+                _assignment: AssignmentIdentity = assignment,
+            ) -> AcceptedOccurrence:
+                return AcceptedOccurrence(
+                    unit_id=_uid, accepted_by=_assignment, address=address
+                )
+
+            outputs = accepted_roles(projection.exports, artifacts, _make_ref)
+            support = tuple(
+                StoredArtifact(_make_ref(addr), artifacts)
+                for addr in projection.support
+            )
+            built[uid] = AcceptedResult(
+                unit_id=uid,
+                assignment=assignment,
+                projection=projection,
+                artifacts=artifacts,
+                outputs=outputs,
+                support=support,
+                inputs_by_reference=row["step_run_id"] in curator_steps,
+            )
+        return tuple(built[uid] for uid in unit_ids)
 
     def associated(
         self, primary: AcceptedOccurrence, artifact_type: str
@@ -415,280 +307,209 @@ class RetainedReader:
     def associated_many(
         self, queries: Sequence[AssociationQuery]
     ) -> tuple[tuple[AssociatedArtifact, ...], ...]:
-        """Find the direct relations of each artifact without reading any content.
-
-        An input that a step passed on counts as the output that supplied it. If it
-        was given to a curator by ID alone, it is looked up by its ID.
-        """
+        """Find direct semantic associations for a batch of occurrences or artifact IDs."""
         if not queries:
             return ()
-        with self.committer._read_snapshot() as read:
-            return self._associated_many(queries, read)
-
-    def _associated_many(
-        self, queries: Sequence[AssociationQuery], read: RetainedReadSnapshot
-    ) -> tuple[tuple[AssociatedArtifact, ...], ...]:
-        from artisan.storage.core.fixed_store_view import (
-            FixedStoreView,
-            capture_store_snapshot,
-        )
-
-        view = FixedStoreView(
-            self.committer,
-            capture_store_snapshot(self.committer, _read=read),
-            _read=read,
-        )
-        projections = view.projections()
-        diagnostics = frozenset(
-            plan.receipt.delivery.delivery_id
-            for plan in self._completed_plans(read, ordinary=False)
-            if plan.receipt.delivery.attempt.replay_of_execution_run_id is not None
-        )
-        index = _Associations(projections, diagnostics, read)
-        primaries = {query: index.primary(query) for query in queries}
-        index.connect(
-            {item for item in primaries.values() if not isinstance(item, str)}
-        )
-        by_id = _related_by_id(
-            view, {item for item in primaries.values() if isinstance(item, str)}
-        )
-        return tuple(
-            by_id.get((primary, query.artifact_type), ())
-            if isinstance(primary := primaries[query], str)
-            else index.lookup(primary, query.artifact_type)
-            for query in queries
-        )
-
-    def _content(
-        self, plan: RetainedCommitPlan, proof: RetainedReadSnapshot
-    ) -> BoundedArtifacts:
-        """Verify every planned artifact, holding no more than one batch of content."""
-        locations = plan.table(TablePath.ARTIFACT_LOCATIONS.value)
-        uris: dict[str, str] = {}
-        if locations is not None:
-            for artifact_id, uri in locations.row_keys:
-                if not isinstance(artifact_id, str) or not isinstance(uri, str):
-                    msg = "Accepted location keys must be artifact IDs and URI strings"
-                    raise StoreIntegrityError(msg)
-                uris[artifact_id] = uri
-        if locations is not None and len(uris) != locations.row_count:
-            msg = "Accepted plan gives one artifact multiple carrier locations"
-            raise StoreIntegrityError(msg)
-        snapshots: dict[str, DeltaSnapshot] = {}
-
-        def rows(
-            kind: str, selected: dict[str, set[int]]
-        ) -> Iterator[tuple[Artifact, int, tuple[str, int]]]:
-            model = cast(type[Artifact], ArtifactTypeDef.get(kind).model)
-            for path, ordinals, frame in snapshots[kind].iter_located(
-                rows_by_file=selected
-            ):
-                content = frame.drop("logical_commit_id").iter_rows(named=True)
-                for ordinal, row in zip(ordinals, content, strict=True):
-                    artifact = verified_artifact(model, row, uris, self.committer.fs)
-                    yield artifact, value_size(row), (path, ordinal)
-
-        def read(kind: str, positions: Sequence[tuple[str, int]]) -> Iterator[Artifact]:
-            selected: dict[str, set[int]] = {}
-            for path, ordinal in positions:
-                selected.setdefault(path, set()).add(ordinal)
-            return (artifact for artifact, _, _ in rows(kind, selected))
-
-        content = BoundedArtifacts(read)
-        for definition in ArtifactTypeDef.get_all().values():
-            table = plan.table(definition.table_path)
-            if table is None:
-                continue
-            snapshot = proof.snapshot(definition.table_path)
-            snapshots[definition.key] = snapshot
-            selected = scan_plan_keys(plan, table, snapshot, proof.controls)
-            for item in rows(definition.key, selected.eligible):
-                content.add(*item)
-        return content
+        view = FixedStoreView(self.committer, self.committer.capture_snapshot())
+        return _associated_many_in_view(queries, view)
 
 
-class _Associations:
-    """One finite lookup view; content equality never joins producer identities."""
+def _lazy_stored_artifacts(
+    projection: BoundaryProjection,
+    committer: RetainedCommitter,
+    view: FixedStoreView,
+) -> OccurrenceArtifacts:
+    identities = {
+        item.address: (item.artifact_id, item.artifact_type)
+        for item in projection.occurrences
+    }
 
-    def __init__(
-        self,
-        projections: Mapping[str, tuple[SealedDelivery, BoundaryProjection]],
-        diagnostic_deliveries: frozenset[str],
-        read: RetainedReadSnapshot,
-    ) -> None:
-        self._read = read
-        self.projections = projections
-        self.diagnostic_deliveries = diagnostic_deliveries
-        self.canonical: dict[AcceptedOccurrence, AcceptedOccurrence | None] = {}
-        self.edges: dict[AcceptedOccurrence, list[AcceptedOccurrence]] = {}
-        self._occurrences: dict[str, dict[OccurrenceAddress, ProjectedOccurrence]] = {}
-        self._inputs: dict[str, frozenset[OccurrenceAddress]] = {}
-        self._by_reference: dict[str, bool] = {}
-
-    def primary(self, query: AssociationQuery) -> AcceptedOccurrence | str:
-        """Return the output that a query is about, or its ID if that is all we know."""
-        if isinstance(query.primary, str):
-            return query.primary
-        source = self.resolve(query.primary)
-        if source is None:
-            msg = (
-                "Diagnostic producers are excluded from ordinary association discovery"
-            )
-            raise StoreIntegrityError(msg)
-        return self.occurrence(source).artifact_id if self._by_id(source) else source
-
-    def _by_id(self, source: AcceptedOccurrence) -> bool:
-        """Return whether a canonical source is an input that a curator got by ID."""
-        delivery = source.delivery_id
-        if delivery not in self._inputs:
-            _, projection = self.projections[delivery]
-            self._inputs[delivery] = projection.boundary_addresses()
-        if source.address not in self._inputs[delivery]:
-            return False
-        if delivery not in self._by_reference:
-            committer = self._read.committer
-            self._by_reference[delivery] = read_admission_record(
-                self._read.accepted_unit(source).admission,
-                delta_root=committer.delta_root,
-                fs=committer.fs,
-            ).inputs_by_reference
-        return self._by_reference[delivery]
-
-    def connect(self, primaries: Collection[AcceptedOccurrence]) -> None:
-        """Find what every unit derived from the content of these outputs."""
-        wanted = {self.occurrence(item).artifact_id for item in primaries}
-        for unit in self._read.ordinary_units():
-            _, projection = self.projections[unit.receipt.delivery.delivery_id]
-            if not projection.associations:
-                continue
-            content = {
-                item.address: item.artifact_id for item in projection.occurrences
-            }
-            for relation in projection.associations:
-                if content[relation.source] not in wanted:
-                    continue
-                source = self.resolve(unit.reference(relation.source))
-                target = self.resolve(unit.reference(relation.target))
-                if source is None or target is None:
-                    continue
-                members = self.edges.setdefault(source, [])
-                if target not in members:
-                    members.append(target)
-
-    def diagnostic(self, reference: AcceptedOccurrence) -> bool:
-        return reference.delivery_id in self.diagnostic_deliveries
-
-    def occurrence(self, reference: AcceptedOccurrence) -> ProjectedOccurrence:
-        receipt, projection = self.projections.get(reference.delivery_id, (None, None))
-        if (
-            receipt is None
-            or projection is None
-            or receipt.seal_digest != reference.seal_digest
-        ):
-            msg = "Association refers to an unavailable or diagnostic accepted producer"
-            raise StoreIntegrityError(msg)
-        if reference.delivery_id not in self._occurrences:
-            self._occurrences[reference.delivery_id] = {
-                item.address: item for item in projection.occurrences
-            }
-        occurrence = self._occurrences[reference.delivery_id].get(reference.address)
-        if occurrence is None:
-            msg = "Association refers to an absent accepted occurrence"
-            raise StoreIntegrityError(msg)
-        return occurrence
-
-    def resolve(self, reference: AcceptedOccurrence) -> AcceptedOccurrence | None:
-        chain: list[AcceptedOccurrence] = []
-        current = reference
-        while current not in self.canonical:
-            if current in chain:
-                msg = "Accepted input attribution contains a cycle"
+    def read_one(address: OccurrenceAddress) -> Artifact:
+        artifact_id, artifact_type = identities[address]
+        loaded = read_stored_content({artifact_id: artifact_type}, committer, view=view)
+        if artifact_id not in loaded:
+            if artifact_type not in ArtifactTypeDef.get_all():
+                msg = f"Artifact type {artifact_type!r} is not registered"
                 raise StoreIntegrityError(msg)
-            chain.append(current)
-            if self.diagnostic(current):
-                self.canonical[current] = None
-                break
-            occurrence = self.occurrence(current)
-            unit = self._read.accepted_unit(current)
-            producer = self._read.input_producers(unit).get(current.address)
-            if producer is None:
-                self.canonical[current] = current
-                break
-            if self.diagnostic(producer):
-                self.canonical[producer] = None
-                current = producer
-                break
-            selected = self.occurrence(producer)
-            if (selected.artifact_id, selected.artifact_type) != (
-                occurrence.artifact_id,
-                occurrence.artifact_type,
-            ):
-                msg = "Accepted alias disagrees with its selected previous content"
-                raise StoreIntegrityError(msg)
-            current = producer
-        target = self.canonical[current]
-        self.canonical.update(dict.fromkeys(chain, target))
-        return target
+            msg = f"Stored content for artifact {artifact_id} is missing"
+            raise StoreIntegrityError(msg)
+        return loaded[artifact_id]
 
-    def lookup(
-        self, source: AcceptedOccurrence, artifact_type: str
-    ) -> tuple[AssociatedArtifact, ...]:
-        members = [
-            (reference, self.occurrence(reference))
-            for reference in dict.fromkeys(self.edges.get(source, ()))
-        ]
-        return tuple(
-            AssociatedArtifact(item.artifact_id, reference)
-            for reference, item in members
-            if item.artifact_type == artifact_type
-        )
+    return OccurrenceArtifacts(identities, read_one)
 
 
-def _related_by_id(
-    view: FixedStoreView, artifact_ids: Collection[str]
-) -> dict[tuple[str, str], tuple[AssociatedArtifact, ...]]:
-    """List what any step derived directly from each ID, by ID and type."""
-    if not artifact_ids:
-        return {}
-    edges = (
-        view.artifact_edges(direct=True)
-        .filter(pl.col("source_artifact_id").is_in(sorted(artifact_ids)))
-        .select("source_artifact_id", "target_artifact_type", "target_artifact_id")
-        .unique()
-        .sort("target_artifact_id")
+def _associated_many_in_view(
+    queries: Sequence[AssociationQuery], view: FixedStoreView
+) -> tuple[tuple[AssociatedArtifact, ...], ...]:
+    """Compute direct associations purely over flat units/occurrences/edges tables."""
+    units_df = (
+        view.scan_raw(TablePath.UNITS)
+        .filter(pl.col("status").is_in(["completed", "reused"]))
+        .select("unit_id", "step_run_id", "unit_index", "replay_of_unit_id")
         .collect()
     )
-    found: dict[tuple[str, str], tuple[AssociatedArtifact, ...]] = {}
-    for source, kind, target in edges.iter_rows():
-        found[source, kind] = (
-            *found.get((source, kind), ()),
-            AssociatedArtifact(target),
-        )
-    return found
+    ordinary_units: dict[str, AssignmentIdentity] = {}
+    replay_units: set[str] = set()
+    for uid, srid, uidx, replay_of in units_df.iter_rows():
+        ident = AssignmentIdentity(step_run_id=srid, unit_index=int(uidx))
+        if replay_of is not None:
+            replay_units.add(uid)
+        else:
+            ordinary_units[uid] = ident
 
-
-def _own_unit(receipt: SealedDelivery) -> ResultSelection:
-    """Select a result for the unit that computed it."""
-    return ResultSelection(receipt.delivery.attempt.assignment, receipt)
-
-
-def _accept(result: AcceptedResult, unit: ResultSelection) -> AcceptedResult:
-    """Name the members of a result as those of the unit that accepted it."""
-    return replace(
-        result,
-        outputs=accepted_roles(
-            result.projection.exports, result.artifacts, unit.reference
-        ),
-        support=tuple(
-            StoredArtifact(unit.reference(address), result.artifacts)
-            for address in result.projection.support
-        ),
+    ordinary_lazy = pl.LazyFrame(
+        {"unit_id": list(ordinary_units)}, schema={"unit_id": pl.String}
     )
 
+    occ_df = (
+        view.scan_raw(TablePath.PROVENANCE_OCCURRENCES)
+        .join(ordinary_lazy, on="unit_id", how="semi")
+        .select(
+            "unit_id",
+            "kind",
+            "occurrence_key",
+            "artifact_id",
+            "artifact_type",
+            "producer_unit_id",
+            "producer_occurrence_key",
+        )
+        .collect()
+    )
+    # Build passthrough/supplier lookup and (unit_id, occurrence_key) -> (artifact_id, artifact_type)
+    supplier_of: dict[tuple[str, str], tuple[str, str]] = {}
+    occ_info: dict[tuple[str, str], tuple[str, str]] = {}
+    raw_input_keys: set[tuple[str, str]] = set()
+    for uid, kind, key, aid, atype, puid, pkey in occ_df.iter_rows():
+        occ_info[uid, key] = (aid, atype)
+        if kind in {"input", "context"}:
+            if puid is not None and pkey is not None:
+                supplier_of[uid, key] = (puid, pkey)
+            else:
+                raw_input_keys.add((uid, key))
 
-def _validate_unit_order(assignments: tuple[AssignmentIdentity, ...]) -> None:
-    if len({item.step_run_id for item in assignments}) != 1 or tuple(
-        item.unit_index for item in assignments
-    ) != tuple(range(len(assignments))):
-        msg = "Selected result units must preserve one current step's complete order"
-        raise ValueError(msg)
+    # Build direct association edges: (unit_id, source_key) -> [(unit_id, target_key, target_aid, target_type)]
+    assoc_df = (
+        view.scan_raw(TablePath.PROVENANCE_EDGES)
+        .filter(pl.col("relation") == "association")
+        .join(ordinary_lazy, on="unit_id", how="semi")
+        .select(
+            "unit_id",
+            "source_key",
+            "target_key",
+            "target_artifact_id",
+            "target_artifact_type",
+        )
+        .collect()
+    )
+    # Also find parent edges so we know where passthrough stops (DeclareLineage).
+    declared_children: set[tuple[str, str]] = set(
+        view.scan_raw(TablePath.PROVENANCE_EDGES)
+        .filter(pl.col("relation") == "parent")
+        .join(ordinary_lazy, on="unit_id", how="semi")
+        .select("unit_id", "target_key")
+        .unique()
+        .collect()
+        .iter_rows()
+    )
+
+    canonical_cache: dict[tuple[str, str], tuple[str, str] | None] = {}
+
+    def resolve(node: tuple[str, str]) -> tuple[str, str] | None:
+        if node in canonical_cache:
+            return canonical_cache[node]
+        curr = node
+        seen: set[tuple[str, str]] = set()
+        while True:
+            if curr[0] in replay_units:
+                canonical_cache[node] = None
+                return None
+            if curr in seen:
+                break
+            seen.add(curr)
+            sup = supplier_of.get(curr)
+            if sup is not None and curr not in declared_children:
+                curr = sup
+            else:
+                break
+        canonical_cache[node] = curr
+        return curr
+
+    # Index associations by canonical source occurrence.
+    by_occ: dict[tuple[str, str], dict[str, list[tuple[str, str]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for uid, skey, tkey, _taid, ttype in assoc_df.iter_rows():
+        c_src = resolve((uid, skey))
+        c_tgt = resolve((uid, tkey))
+        if c_src is None or c_tgt is None:
+            continue
+        members = by_occ[c_src][ttype]
+        if c_tgt not in members:
+            members.append(c_tgt)
+
+    # Resolve each query's primary (canonical occurrence or fallback artifact_id string).
+    resolved_primaries: list[tuple[str, str] | str] = []
+    id_queries: set[str] = set()
+    for query in queries:
+        if isinstance(query.primary, str):
+            resolved_primaries.append(query.primary)
+            id_queries.add(query.primary)
+        else:
+            ref = query.primary
+            if ref.unit_id in replay_units:
+                msg = "Diagnostic producers are excluded from ordinary association discovery"
+                raise StoreIntegrityError(msg)
+            node = (
+                ref.unit_id,
+                to_local_occurrence_key(ref.address, ref.accepted_by.assignment_id),
+            )
+            canonical = resolve(node)
+            if canonical is None:
+                msg = "Diagnostic producers are excluded from ordinary association discovery"
+                raise StoreIntegrityError(msg)
+            if canonical in raw_input_keys:
+                aid = occ_info[canonical][0]
+                resolved_primaries.append(aid)
+                id_queries.add(aid)
+            else:
+                resolved_primaries.append(canonical)
+
+    by_id: dict[tuple[str, str], tuple[AssociatedArtifact, ...]] = {}
+    if id_queries:
+        direct_edges = (
+            view.artifact_edges(direct=True)
+            .filter(pl.col("source_artifact_id").is_in(sorted(id_queries)))
+            .select("source_artifact_id", "target_artifact_type", "target_artifact_id")
+            .unique()
+            .collect()
+        )
+        grouped: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for src_id, tgt_type, tgt_id in direct_edges.iter_rows():
+            grouped[(src_id, tgt_type)].append(tgt_id)
+        for key, tgt_ids in grouped.items():
+            by_id[key] = tuple(
+                AssociatedArtifact(artifact_id=aid, reference=None)
+                for aid in sorted(set(tgt_ids))
+            )
+
+    results: list[tuple[AssociatedArtifact, ...]] = []
+    for query, primary in zip(queries, resolved_primaries, strict=True):
+        if isinstance(primary, str):
+            results.append(by_id.get((primary, query.artifact_type), ()))
+        else:
+            targets = by_occ.get(primary, {}).get(query.artifact_type, ())
+            items: list[AssociatedArtifact] = []
+            for t_uid, t_key in targets:
+                t_aid = occ_info[(t_uid, t_key)][0]
+                t_ident = ordinary_units[t_uid]
+                t_addr = from_local_occurrence_key(t_key, t_ident.assignment_id)
+                items.append(
+                    AssociatedArtifact(
+                        artifact_id=t_aid,
+                        reference=AcceptedOccurrence(
+                            unit_id=t_uid, accepted_by=t_ident, address=t_addr
+                        ),
+                    )
+                )
+            results.append(tuple(items))
+    return tuple(results)

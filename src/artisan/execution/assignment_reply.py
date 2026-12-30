@@ -14,7 +14,7 @@ from artisan.execution.recording.commands import sanitize_diagnostic
 from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     DeliveryIdentity,
-    SealedDelivery,
+    StagedDelivery,
 )
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.worker_transport import WorkerTransportHeader
@@ -47,7 +47,7 @@ class AssignmentReply(BaseModel):
 
     attempt: AssignmentAttempt
     kind: Literal["success", "science", "infrastructure", "ownership"]
-    receipt: SealedDelivery | None = None
+    receipt: StagedDelivery | None = None
     failed_delivery: DeliveryIdentity | None = None
     message: str | None = None
     phase: str | None = None
@@ -77,7 +77,6 @@ class AssignmentReply(BaseModel):
             if self.diagnostics is not None and (
                 self.diagnostics.delivery != self.receipt.delivery
                 or self.diagnostics.outcome != "success"
-                or self.diagnostics.seal_digest != self.receipt.seal_digest
             ):
                 msg = (
                     "Successful assignment reply diagnostics disagree with its receipt"
@@ -160,7 +159,7 @@ class AssignmentReply(BaseModel):
 
     def result(
         self, expected: AssignmentAttempt, *, sensitive_values: tuple[str, ...] = ()
-    ) -> SealedDelivery:
+    ) -> StagedDelivery:
         """Check attempt binding before exposing a receipt or classified failure."""
         if self.attempt != expected:
             msg = "Worker reply belongs to a different admitted attempt"

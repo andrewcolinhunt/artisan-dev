@@ -26,7 +26,7 @@ from artisan.orchestration.runner_api import (
     LocalRunner,
     OwnershipState,
     RunnerResources,
-    SealedDelivery,
+    StagedDelivery,
 )
 from artisan.schemas import MetricArtifact
 from artisan.schemas.enums import FailurePolicy
@@ -134,13 +134,13 @@ def nominal(
     assert len(handles) == 2
     assert all(handle.ownership_state() == OwnershipState.CLOSED for handle in handles)
     receipts = [handle.result() for handle in handles]
-    assert all(isinstance(receipt, SealedDelivery) for receipt in receipts)
+    assert all(isinstance(receipt, StagedDelivery) for receipt in receipts)
     assert (
         len(
             {
                 receipt.delivery.delivery_id
                 for receipt in receipts
-                if isinstance(receipt, SealedDelivery)
+                if isinstance(receipt, StagedDelivery)
             }
         )
         == 2

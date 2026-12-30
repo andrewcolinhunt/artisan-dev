@@ -1,1727 +1,1059 @@
-"""Controller acceptance and recovery of one complete retained assignment."""
+"""Bottom-up Delta Lake store committer, snapshot pinner, and garbage collector."""
 
 from __future__ import annotations
 
 import json
 import logging
 import os
-import posixpath
+import shutil
 import threading
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, suppress
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
-from types import MappingProxyType
-from typing import Any, cast
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
 import polars as pl
-from deltalake.exceptions import TableNotFoundError
+from deltalake import DeltaTable, write_deltalake
+from deltalake.transaction import CommitProperties
 from fsspec import AbstractFileSystem
 from fsspec.implementations.local import LocalFileSystem
 
-from artisan.errors import StoreIntegrityError
-from artisan.schemas.artifact.external import validate_persistable_uri
+from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
+from artisan.schemas.artifact.base import Artifact
+from artisan.schemas.artifact.external import open_external
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
-from artisan.schemas.execution.admission import AdmissionReference, ManagedCarrier
-from artisan.schemas.execution.assignment import AssignmentIdentity, SealedDelivery
-from artisan.schemas.execution.retained_result import (
-    ExternalCarrier,
-    RetainedTableFile,
-    StagedResultManifest,
-)
+from artisan.schemas.execution.admission import AdmissionRecord, ManagedCarrier
+from artisan.schemas.execution.retained_result import UnitDoneMarker
+from artisan.schemas.execution.store_snapshot import StoreSnapshot, TableVersion
 from artisan.schemas.orchestration.output_reference import StoreIdentity
-from artisan.schemas.provenance.projection import (
-    AcceptedOccurrence,
-    BoundaryProjection,
-    ProjectedOccurrence,
+from artisan.schemas.orchestration.step_lifecycle import (
+    TERMINAL_STEP_STATUSES,
+    StepStatus,
 )
-from artisan.storage.core.committed_scan import (
-    TableKeyIndex,
-    verify_snapshot_effect,
+from artisan.schemas.provenance.occurrence import OccurrenceAddress
+from artisan.schemas.provenance.projection import BoundaryProjection
+from artisan.storage.core.provenance_rows import (
+    projection_to_frames,
+    remap_reused_provenance,
 )
 from artisan.storage.core.store_format import assert_retained_store
 from artisan.storage.core.table_schemas import (
+    ARTIFACT_INDEX_SCHEMA,
+    ARTIFACT_LOCATIONS_SCHEMA,
+    COMPACTABLE_FRAMEWORK_TABLES,
+    FRAMEWORK_SCHEMAS,
+    PROVENANCE_CONTEXT_SCHEMA,
+    PROVENANCE_EDGES_SCHEMA,
+    PROVENANCE_OCCURRENCES_SCHEMA,
+    STEPS_SCHEMA,
+    TOP_DOWN_FRAMEWORK_TABLES,
+    UNITS_SCHEMA,
     get_physical_schema_for_path,
     is_content_table_path,
 )
-from artisan.storage.io.admission import (
-    CapturedAdmission,
-    ProducerVerifier,
-    admission_directory,
-    capture_admission,
-)
-from artisan.storage.io.assignment_journal import AssignmentJournal, WinningDelivery
-from artisan.storage.io.bounded_evidence import DiskTable
-from artisan.storage.io.commit_contract import LogicalEffect
+from artisan.storage.io.bounded_io import iter_parquet_frames
 from artisan.storage.io.delta_files import (
-    AbsentTableSnapshot,
-    DeltaSnapshot,
-    StatStamp,
-    _relative_path,
-    _stat_regular_file,
-    append_table_files,
-    create_table,
-    read_append_only_paths,
+    DeltaTablePool,
+    frame_to_delta_arrow,
+    polars_to_delta_arrow_schema,
     table_exists,
 )
-from artisan.storage.io.input_registration_plan import (
-    InputRegistrationPlan,
-    read_input_registration,
-    registration_directory,
+from artisan.storage.io.publication import (
+    is_publication_temporary,
+    publish_immutable_file,
 )
-from artisan.storage.io.logical_control import (
-    complete_controls,
-    control_for,
-    planned_control,
-    validate_control_rows,
-)
-from artisan.storage.io.publication import publish_immutable_file
-from artisan.storage.io.retained_effects import (
-    capture_retained_plan,
-    prepare_retained_plan,
-    read_retained_plan,
-    retained_plan_directory,
-)
-from artisan.storage.io.retained_plan import (
-    RETAINED_FRAMEWORK_PATHS,
-    RetainedCommitPlan,
-    retained_table_paths,
-)
-from artisan.storage.io.retained_read import (
-    CandidatePlan,
-    RetainedControlProof,
-    RetainedReadSnapshot,
-)
-from artisan.storage.io.retained_seal import (
-    CapturedRetainedDelivery,
-    capture_retained_delivery,
-)
-from artisan.storage.io.step_result_plan import (
-    StepResultPlan,
-    WholeStepReuse,
-    read_step_result_plan,
-    step_result_directory,
-    verify_step_decisions,
-)
-from artisan.storage.io.table_effect import apply_group_effect
+from artisan.storage.io.table_payload import verify_staged_parquet
 from artisan.storage.io.writer_lock import StoreWriter
-from artisan.utils.hashing import compute_content_digest, compute_stream_digest
+from artisan.utils.hashing import compute_stream_digest
 from artisan.utils.path import uri_join
-
-GROUP_UNITS = 16
-GROUP_BYTES = 16 * 1024 * 1024
 
 logger = logging.getLogger(__name__)
 
-_IMMUTABLE_CONTROL_FIELDS = (
-    "commit_kind",
-    "step_run_id",
-    "recovery_batch_id",
-    "plan_digest",
-    "created_at",
-)
+ADAPTIVE_BATCH_UNITS = 64
+ADAPTIVE_BATCH_BYTES = 64 * 1024 * 1024
+ADAPTIVE_BATCH_MAX_AGE_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
-class _ControlFile:
-    path: str
-    row_ids: frozenset[str]
-    rows_by_id: Mapping[str, dict[str, Any]]
-    all_terminal: bool
-    file_stat: StatStamp
+class StagedUnitCommit:
+    """One completed worker unit staged under staging_root/<run>/<step>/unit_<i>/."""
 
-
-@dataclass
-class _VerifiedControlState:
-    bound_roots: tuple[str, str]
-    table_id: str
-    v0_stat: StatStamp
-    verified_version: int
-    version_log_stat: StatStamp
-    last_checkpoint_stat: StatStamp | None
-    checkpoint_stats: tuple[tuple[str, StatStamp], ...]
-    active_files: dict[str, _ControlFile]
-    controls_df: pl.DataFrame
-    plans: dict[str, CandidatePlan]
-    plan_stats: dict[str, tuple[str, StatStamp]]
-    admission_stats: dict[str, tuple[tuple[str, StatStamp], ...]]
-    assignment_to_commits: dict[str, set[str]]
-    delivery_to_commits: dict[str, set[str]]
-
-
-@dataclass
-class _VerifiedStepsState:
-    bound_root: str
-    table_id: str
-    v0_stat: StatStamp
-    verified_version: int
-    version_log_stat: StatStamp
-    last_checkpoint_stat: StatStamp | None
-    checkpoint_stats: tuple[tuple[str, StatStamp], ...]
-    active_paths: set[str]
-    rows_by_step_id: dict[str, list[pl.DataFrame]]
-    rows_by_owner: dict[str, list[pl.DataFrame]]
+    done_uri: str
+    marker: UnitDoneMarker
+    input_dir: Path | None = None
+    boundary_artifacts: Mapping[OccurrenceAddress, Artifact] | None = None
 
 
 @dataclass(frozen=True)
-class _CheckedDelivery:
-    """One delivery that matches its admission and may be recorded as a winner."""
+class ReusedUnitCommit:
+    """One cache-hit unit whose provenance is copied under its own unit_id."""
 
-    admission: CapturedAdmission
-    captured: CapturedRetainedDelivery
-    producers: Sequence[tuple[AcceptedOccurrence, ProjectedOccurrence]]
-    stored: Sequence[BoundaryProjection]
-
-
-def _never_cancelled() -> None:
-    """Let a group commit run to its end."""
-
-
-def _delivery_bytes(
-    receipt: SealedDelivery, delta_root: str, fs: AbstractFileSystem
-) -> int:
-    """Return the size of a unit's staged files and admitted input tables.
-
-    An unreadable directory counts as empty. Checking the delivery reports why.
-    """
-    size = 0
-    for directory in (
-        posixpath.dirname(receipt.seal_uri),
-        admission_directory(delta_root, receipt.delivery.attempt),
-    ):
-        with suppress(OSError):
-            size += sum(int(item["size"] or 0) for item in fs.ls(directory, True))
-    return size
+    unit_id: str
+    pipeline_run_id: str
+    step_run_id: str
+    step_number: int
+    unit_index: int
+    match_key: str | None
+    recipe_digest: str
+    software_digest: str
+    software_cacheable: bool
+    source_unit_id: str
+    target_boundary: BoundaryProjection
+    assignment_id: str
+    input_roles: tuple[str, ...]
+    output_roles: tuple[str, ...]
+    key_remap: Mapping[str, str] | None = None
+    replay_of_unit_id: str | None = None
+    duration_seconds: float | None = 0.0
 
 
-def acceptance_groups(
-    receipts: Iterable[SealedDelivery], *, delta_root: str, fs: AbstractFileSystem
-) -> Iterator[tuple[SealedDelivery, ...]]:
-    """Split deliveries of one step, in unit order, into groups to commit together.
+@dataclass(frozen=True)
+class FailedUnitCommit:
+    """One failed or cancelled unit to settle in orchestration/units."""
 
-    The store stays locked and the files are copied to temporary storage while a
-    group commits. ``GROUP_UNITS`` and ``GROUP_BYTES`` of staged files and admitted
-    inputs bound both. A larger unit is alone.
-    """
-    group: list[SealedDelivery] = []
-    group_bytes = 0
-    for receipt in sorted(
-        receipts, key=lambda item: item.delivery.attempt.assignment.unit_index
-    ):
-        size = _delivery_bytes(receipt, delta_root, fs)
-        if group and (len(group) == GROUP_UNITS or group_bytes + size > GROUP_BYTES):
-            yield tuple(group)
-            group, group_bytes = [], 0
-        group.append(receipt)
-        group_bytes += size
-    if group:
-        yield tuple(group)
-
-
-def _require_producer_content(
-    selected: ProjectedOccurrence | None, boundary: ProjectedOccurrence
-) -> None:
-    if selected is None or (selected.artifact_id, selected.artifact_type) != (
-        boundary.artifact_id,
-        boundary.artifact_type,
-    ):
-        msg = "Selected producer is absent or disagrees with admitted content"
-        raise StoreIntegrityError(msg)
+    unit_id: str
+    pipeline_run_id: str
+    step_run_id: str
+    step_number: int
+    unit_index: int
+    status: str  # "failed" | "cancelled"
+    match_key: str | None
+    recipe_digest: str
+    software_digest: str
+    software_cacheable: bool
+    read_beyond_inputs: bool
+    input_roles: tuple[str, ...]
+    output_roles: tuple[str, ...]
+    error: str | None
+    boundary: BoundaryProjection | None = None
+    assignment_id: str | None = None
+    artifacts: Mapping[OccurrenceAddress, Artifact] | None = None
+    reused_from_unit_id: str | None = None
+    replay_of_unit_id: str | None = None
+    duration_seconds: float | None = None
+    input_dir: Path | None = None
 
 
-def _identity_root(root: str, fs: AbstractFileSystem) -> str:
-    """Resolve local aliases without rewriting remote object-key prefixes."""
-    if isinstance(fs, LocalFileSystem):
-        return os.path.realpath(cast(str, fs._strip_protocol(root)))
-    return root.removesuffix("/")
+@dataclass(frozen=True)
+class GCReport:
+    """Summary of orphaned rows and files swept by garbage collection."""
+
+    removed_provenance_rows: int = 0
+    removed_artifact_rows: int = 0
+    removed_carrier_files: int = 0
+    removed_temp_files: int = 0
+    vacuumed_tables: tuple[str, ...] = ()
 
 
 class RetainedCommitter:
-    """Apply durable winners through the same exact effects as ordinary commits.
+    """Single-writer controller store owning bottom-up Delta commits and snapshots."""
 
-    The controller supplies its shared journal instance. Constructors are read-only;
-    ``initialize`` creates only this private domain's tables. Orphan seals never
-    acquire acceptance merely because recovery discovers their files.
-
-    Changing the store requires a ``writer``, which one process at a time can
-    have. ``close`` gives it up; a closed committer can still read.
-    """
+    # Optional test hook invoked as _checkpoint(stage: str, table_path: str | None)
+    _checkpoint: Callable[[str, str | None], None] | None = None
 
     def __init__(
         self,
         delta_root: str,
         files_root: str,
-        journal: AssignmentJournal,
         *,
         fs: AbstractFileSystem,
         storage_options: dict[str, str] | None = None,
         writer: StoreWriter | None = None,
     ) -> None:
-        assert_retained_store(delta_root, fs)
-        validate_persistable_uri(files_root)
         self.delta_root = delta_root
         self.files_root = files_root
-        self.journal = journal
         self.fs = fs
-        self.storage_options = storage_options or {}
-        self.writer = writer
-        self._lock = threading.RLock() if writer is None else writer.commit_lock
-        self._store_identity: StoreIdentity | None = None
-        self._verified_proof: _VerifiedControlState | None = None
-        self._verified_steps: _VerifiedStepsState | None = None
-        self._table_indices: dict[str, TableKeyIndex] = {}
-        self._sequences: dict[str, dict[str, int]] = {
-            TablePath.LOGICAL_COMMITS.value: {},
-            TablePath.STEPS.value: {},
-        }
-
-    def close(self) -> None:
-        """Let another process write to the store, once no write is in progress."""
-        if self.writer is not None:
-            self.writer.release()
+        self.storage_options = dict(storage_options or {})
+        self._writer = writer
+        self._lock = writer.commit_lock if writer is not None else threading.RLock()
+        self._steps_lock = (
+            writer.journal_lock if writer is not None else threading.RLock()
+        )
+        self._tables = DeltaTablePool(delta_root, storage_options=self.storage_options)
+        self._steps_tables = DeltaTablePool(
+            delta_root, storage_options=self.storage_options
+        )
+        self._closed = False
 
     @property
     def closed(self) -> bool:
-        """Whether this committer had write access and gave it up."""
-        return self.writer is not None and self.writer.released
+        """Return whether this committer has been closed."""
+        return self._closed
+
+    @property
+    def writer(self) -> StoreWriter | None:
+        """Return the underlying writer lock handle, if any."""
+        return self._writer
 
     @property
     def holds_writer_lock(self) -> bool:
-        """Whether this committer holds the OS file lock on the store."""
-        return self.writer is not None and self.writer.lock_held
+        """Return whether this committer owns an active OS writer lock."""
+        return self._writer is not None and self._writer.lock_held
 
-    def clear_cached_proofs(self) -> None:
-        """Drop cached verification watermarks before reading after external writes."""
-        with self._lock, self.journal._lock:
-            self._verified_proof = None
-            self._verified_steps = None
-            self._table_indices.clear()
-            self.journal._verified_journal = None
+    @property
+    def store_identity(self) -> StoreIdentity:
+        """Return the normalized identity of this store root."""
+        dt = self.open_table(TablePath.STEPS.value)
+        if dt is None:
+            msg = "Store steps table is missing"
+            raise StoreIntegrityError(msg)
+        return StoreIdentity(
+            delta_root=os.path.realpath(str(self.fs._strip_protocol(self.delta_root))),
+            files_root=os.path.realpath(str(self.fs._strip_protocol(self.files_root))),
+            steps_table_id=str(dt.metadata().id),
+        )
+
+    def rename_writer(self, name: str) -> None:
+        """Update the diagnostic writer name in writer.lock."""
+        if self._writer is not None:
+            self._writer.rename(name)
+
+    def close(self) -> None:
+        """Release the writer lock and drop persistent DeltaTable handles."""
+        if self._closed:
+            return
+        self._closed = True
+        with self._lock, self._steps_lock:
+            self._tables.invalidate()
+            self._steps_tables.invalidate()
+        if self._writer is not None:
+            self._writer.release()
 
     @contextmanager
     def close_on_failure(self) -> Iterator[None]:
-        """Give up the store if the work that would own it fails to start."""
+        """Release the writer lock if initialization raises."""
         try:
             yield
         except BaseException:
             self.close()
             raise
 
-    @property
-    def store_identity(self) -> StoreIdentity:
-        """Return the source binding captured from validated lifecycle metadata."""
-        with self._lock:
-            if self._store_identity is None:
-                self._snapshot(TablePath.STEPS.value)
-            assert self._store_identity is not None
-            return self._store_identity
+    def invalidate_handles(self) -> None:
+        """Drop cached DeltaTable handles so subsequent operations reopen fresh state."""
+        with self._lock, self._steps_lock:
+            self._tables.invalidate()
+            self._steps_tables.invalidate()
+
+    def _notify(self, stage: str, table_path: str | None = None) -> None:
+        hook = self._checkpoint
+        if hook is not None:
+            hook(stage, table_path)
 
     def initialize(self) -> None:
-        """Create unpartitioned candidate tables, preserving mixed original origins."""
-        for table_path in (*RETAINED_FRAMEWORK_PATHS, TablePath.LOGICAL_COMMITS.value):
-            self.create_table(table_path)
-            self._snapshot(table_path)
-        self.create_type_tables()
+        """Create all 7 framework tables and currently registered artifact tables."""
+        with self._lock, self._steps_lock:
+            for table, schema in FRAMEWORK_SCHEMAS.items():
+                pool = self._steps_tables if table == TablePath.STEPS else self._tables
+                pool.ensure_table(table.value, schema)
+            self.create_type_tables()
 
     def create_type_tables(self) -> None:
-        """Create an empty table for every registered artifact type new to the store.
-
-        Raises:
-            StoreIntegrityError: If the store already holds artifacts of a type
-                whose table is missing.
-        """
+        """Ensure a Delta table exists for every registered ArtifactTypeDef."""
         with self._lock:
             for definition in ArtifactTypeDef.get_all().values():
-                path = uri_join(self.delta_root, definition.table_path)
-                if not table_exists(path, fs=self.fs):
-                    self._absent_type_snapshot(definition.table_path)
-                    self.create_table(definition.table_path)
-
-    def create_table(self, table_path: str) -> None:
-        """Create one empty registered table unless it already exists."""
-        create_table(
-            uri_join(self.delta_root, table_path),
-            get_physical_schema_for_path(table_path),
-            fs=self.fs,
-            storage_options=self.storage_options,
-        )
-
-    def accept(
-        self, receipt: SealedDelivery, *, preserve_staging: bool = False
-    ) -> RetainedCommitPlan:
-        """Capture the admitted contract, claim one delivery and complete its effects.
-
-        Filesystem errors during post-completion staging cleanup are logged and can
-        be retried with the same receipt.
-        """
-        (outcome,) = self.accept_group((receipt,), preserve_staging=preserve_staging)
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome
-
-    def accept_group(
-        self,
-        receipts: Sequence[SealedDelivery],
-        *,
-        preserve_staging: bool = False,
-        check_cancelled: Callable[[], None] | None = None,
-    ) -> tuple[RetainedCommitPlan | Exception, ...]:
-        """Commit deliveries of one step together, each with its own winner and plan.
-
-        A delivery that fails its checks is left out before any winner is recorded,
-        and the others commit. After an interruption, ``recover`` finishes each
-        winner separately and in any order.
-
-        Args:
-            receipts: Deliveries of distinct units of one step.
-            preserve_staging: Whether to keep the sealed files after completion.
-            check_cancelled: Called between the parts of the work. It raises to
-                release the store, so that a cancellation does not have to wait for
-                the whole group. Winners recorded before then stay incomplete until
-                this call is repeated or ``recover`` finishes them.
-
-        Returns:
-            The plan or the reason for refusal of each delivery, in the given order.
-        """
-        outcomes: dict[SealedDelivery, RetainedCommitPlan | Exception] = {}
-        check_cancelled = check_cancelled or _never_cancelled
-        with self._lock:
-            with ExitStack() as captures:
-                checked: dict[SealedDelivery, _CheckedDelivery] = {}
-                for receipt in receipts:
-                    check_cancelled()
-                    try:
-                        found = self._check_delivery(receipt, captures)
-                    except Exception as error:
-                        outcomes[receipt] = error
-                        continue
-                    if isinstance(found, _CheckedDelivery):
-                        checked[receipt] = found
-                    else:
-                        outcomes[receipt] = found
-                changed = self._changed_producers(checked, check_cancelled)
-                outcomes.update(changed)
-                for receipt in changed:
-                    del checked[receipt]
-                check_cancelled()
-                outcomes.update(self._commit_checked(checked, check_cancelled))
-            if not preserve_staging:
-                for outcome in outcomes.values():
-                    if isinstance(outcome, RetainedCommitPlan):
-                        self._cleanup(outcome)
-        return tuple(outcomes[receipt] for receipt in receipts)
-
-    def _check_delivery(
-        self,
-        receipt: SealedDelivery,
-        captures: ExitStack,
-    ) -> _CheckedDelivery | RetainedCommitPlan:
-        """Check one delivery against its admission, or return its completed plan.
-
-        The producers of its inputs are only collected, for the group to check.
-        """
-        assignment = receipt.delivery.attempt.assignment
-        state = self.journal.state(assignment)
-        if state is None or state.attempt != receipt.delivery.attempt:
-            msg = "Retained acceptance requires the current admitted assignment"
-            raise StoreIntegrityError(msg)
-        reference = AdmissionReference(
-            attempt=state.attempt, record_digest=state.admission_digest
-        )
-        plan = read_retained_plan(self.delta_root, assignment, self.fs)
-        if plan is not None:
-            self._require_plan_owner(plan, receipt, reference)
-            controls = self._controls()
-            control = control_for(plan, controls)
-            if control is not None and control["state"] == "complete":
-                self._verify_complete(plan, controls)
-                return plan
-        producers: list[tuple[AcceptedOccurrence, ProjectedOccurrence]] = []
-        stored: list[BoundaryProjection] = []
-        admission = captures.enter_context(
-            capture_admission(
-                reference,
-                delta_root=self.delta_root,
-                files_root=self.files_root,
-                fs=self.fs,
-                verify_producer=lambda *selected: producers.append(selected),
-                verify_stored=stored.append,
-            )
-        )
-        captured = captures.enter_context(
-            capture_retained_delivery(
-                receipt,
-                admission.artifacts,
-                expected_recipe=admission.record.recipe,
-                fs=self.fs,
-            )
-        )
-        return _CheckedDelivery(admission, captured, producers, stored)
-
-    def _changed_producers(
-        self,
-        checked: Mapping[SealedDelivery, _CheckedDelivery],
-        check_cancelled: Callable[[], None],
-    ) -> dict[SealedDelivery, Exception]:
-        """Return the reason for each delivery whose inputs no longer match."""
-        changed: dict[SealedDelivery, Exception] = {}
-        with self._read_snapshot(check_cancelled=check_cancelled) as read:
-            for receipt, unit in checked.items():
-                check_cancelled()
-                try:
-                    for inputs in unit.stored:
-                        read.require_stored(inputs)
-                        read.require_stored_content(inputs)
-                    for producer, boundary in unit.producers:
-                        self._verify_producer(producer, boundary, _read=read)
-                except Exception as error:
-                    check_cancelled()
-                    changed[receipt] = error
-        return changed
-
-    def _commit_checked(
-        self,
-        checked: Mapping[SealedDelivery, _CheckedDelivery],
-        check_cancelled: Callable[[], None],
-    ) -> dict[SealedDelivery, RetainedCommitPlan | Exception]:
-        if not checked:
-            return {}
-        winners = self.journal.claim_many(
-            {receipt: unit.captured for receipt, unit in checked.items()}
-        )
-        outcomes: dict[SealedDelivery, RetainedCommitPlan | Exception] = {
-            receipt: winner
-            for receipt, winner in winners.items()
-            if isinstance(winner, Exception)
-        }
-        claimed = [receipt for receipt in checked if receipt not in outcomes]
-        for receipt in claimed:
-            self._checkpoint("claimed", receipt, None)
-        plans = []
-        with ExitStack() as evidence:
-            tables = []
-            for receipt in claimed:
-                check_cancelled()
-                plan = self._publish_plan(
-                    checked[receipt], cast(WinningDelivery, winners[receipt])
-                )
-                captured = evidence.enter_context(
-                    capture_retained_plan(plan, delta_root=self.delta_root, fs=self.fs)
-                )
-                plans.append(plan)
-                tables.append(captured.tables)
-            if plans:
-                self._apply(plans, tables, check_cancelled)
-        outcomes.update(zip(claimed, plans, strict=True))
-        return outcomes
-
-    def _publish_plan(
-        self, unit: _CheckedDelivery, winner: WinningDelivery
-    ) -> RetainedCommitPlan:
-        """Publish one winner's plan and the external files that it names."""
-        receipt = unit.captured.receipt
-        plan = prepare_retained_plan(
-            unit.captured,
-            unit.admission,
-            winner,
-            delta_root=self.delta_root,
-            files_root=self.files_root,
-            fs=self.fs,
-        )
-        self._require_plan_owner(plan, receipt, unit.admission.reference)
-        self._checkpoint("plan", receipt, None)
-        for carrier in unit.captured.manifest.carriers:
-            managed = ManagedCarrier(
-                digest=carrier.digest, size_bytes=carrier.size_bytes
-            )
-            publish_immutable_file(
-                self.fs,
-                uri_join(self.files_root, managed.relative_path),
-                unit.captured.carriers[carrier.filename],
-                source_fs=LocalFileSystem(),
-            )
-            self._checkpoint("carrier", receipt, carrier.filename)
-        self._verify_carriers(plan)
-        return plan
-
-    def recover(
-        self, assignment: AssignmentIdentity, *, preserve_staging: bool = False
-    ) -> RetainedCommitPlan:
-        """Resume an already claimed winner, including a claim with no plan yet."""
-        state = self.journal.state(assignment)
-        if state is None or state.winner is None:
-            msg = "Recovery requires a durable winner; orphan seals are diagnostic only"
-            raise StoreIntegrityError(msg)
-        return self.accept(state.winner.receipt, preserve_staging=preserve_staging)
-
-    def accepted_projection(self, receipt: SealedDelivery) -> BoundaryProjection:
-        """Read exact occurrences only after winner and logical completion agree."""
-        with self._read_snapshot() as snapshot:
-            return snapshot.projection(receipt)
-
-    @contextmanager
-    def _read_snapshot(
-        self,
-        *,
-        use_watermark: bool = True,
-        check_cancelled: Callable[[], None] | None = None,
-    ) -> Iterator[RetainedReadSnapshot]:
-        """Keep a fresh proof private to one finite read under the write lock.
-
-        Cancelling a step needs the lock. A read that can take long on behalf of a
-        step passes ``check_cancelled``, which raises to release it.
-        """
-        with self._lock:
-            proof = (
-                self._control_proof()
-                if use_watermark
-                else self._control_proof(use_watermark=False)
-            )
-            yield RetainedReadSnapshot(self, proof, check_cancelled)
-
-    def _verify_producer(
-        self,
-        producer: AcceptedOccurrence,
-        boundary: ProjectedOccurrence,
-        *,
-        _read: RetainedReadSnapshot,
-    ) -> None:
-        _read.require_committer(self)
-        _require_producer_content(_read.producer_occurrence(producer), boundary)
-
-    def producer_verifier(
-        self,
-        producers: Iterable[AcceptedOccurrence],
-        *,
-        check_cancelled: Callable[[], None] | None = None,
-    ) -> ProducerVerifier:
-        """Verify the named producers against one store state for one admission.
-
-        The returned check matches inputs to those exact occurrences without
-        holding the write lock, so slow input publication cannot delay cancellation.
-        """
-        with self._read_snapshot(check_cancelled=check_cancelled) as read:
-            verified = {
-                producer: read.producer_occurrence(producer) for producer in producers
-            }
-
-        def verify(producer: AcceptedOccurrence, boundary: ProjectedOccurrence) -> None:
-            _require_producer_content(verified.get(producer), boundary)
-
-        return verify
-
-    def _require_plan_owner(
-        self,
-        plan: RetainedCommitPlan,
-        receipt: SealedDelivery,
-        reference: AdmissionReference,
-        *,
-        use_watermark: bool = True,
-    ) -> WinningDelivery:
-        winner = (
-            self.journal._verify_incremental((), (receipt,)).winners[receipt]
-            if use_watermark
-            else self.journal.require_winner(receipt)
-        )
-        self._validate_plan_owner(plan, receipt, reference, winner)
-        return winner
-
-    @staticmethod
-    def _validate_plan_owner(
-        plan: RetainedCommitPlan,
-        receipt: SealedDelivery,
-        reference: AdmissionReference,
-        winner: WinningDelivery,
-    ) -> None:
-        if (plan.receipt, plan.admission, plan.decision_sequence) != (
-            receipt,
-            reference,
-            winner.decision_sequence,
-        ):
-            msg = "Retained plan differs from the durable winner or admission"
-            raise StoreIntegrityError(msg)
-
-    def _apply(
-        self,
-        plans: Sequence[RetainedCommitPlan],
-        tables: Sequence[Mapping[str, DiskTable]],
-        check_cancelled: Callable[[], None],
-    ) -> None:
-        """Write the effects of claimed plans, then complete all in one update."""
-        check_cancelled()
-        self.journal._verify_incremental((), tuple(plan.receipt for plan in plans))
-        controls = self._record_planned(plans)
-        for table_path in retained_table_paths():
-            effects = [
-                (plan, table, rows[table_path])
-                for plan, rows in zip(plans, tables, strict=True)
-                if (table := plan.table(table_path)) is not None
-            ]
-            if effects:
-                check_cancelled()
-                apply_group_effect(effects, controls, read_snapshot=self._snapshot)
-            for plan, _, _ in effects:
-                self._checkpoint("table", plan.receipt, table_path)
-        for table_path in retained_table_paths():
-            absent = [plan for plan in plans if plan.table(table_path) is None]
-            if absent:
-                snapshot = self._snapshot(table_path)
-                for plan in absent:
-                    verify_snapshot_effect(plan, table_path, snapshot, controls)
-        for plan in plans:
-            self._verify_carriers(plan)
-        check_cancelled()
-        self.complete_plans(plans)
-        controls = self._controls()
-        for plan in plans:
-            self._verify_complete(plan, controls)
-        for plan in plans:
-            self._checkpoint("complete", plan.receipt, None)
-
-    def complete_plans(self, plans: Sequence[LogicalEffect]) -> None:
-        """Complete verified plans in one update; the caller holds the commit lock.
-
-        Each plan gets the next number in the store, so a commit is numbered when
-        its rows become visible and not when it was planned.
-        """
-        complete_controls(
-            plans,
-            uri_join(self.delta_root, TablePath.LOGICAL_COMMITS.value),
-            first_sequence=self.last_sequence() + 1,
-            storage_options=self.storage_options,
-        )
-
-    def last_sequence(self) -> int:
-        """Return the highest number that a completed commit or a step row has.
-
-        The caller holds the commit lock until it has used or stored the answer.
-        """
-        for table_path, known in self._sequences.items():
-            snapshot = self._snapshot(table_path)
-            active = {item.path for item in snapshot.files}
-            for path in known.keys() - active:
-                del known[path]
-            for path, _, frame in snapshot.iter_files(
-                active - known.keys(), columns=["store_sequence"]
-            ):
-                known[path] = max(
-                    known.get(path, 0), *frame["store_sequence"].drop_nulls(), 0
-                )
-        return max(
-            (number for known in self._sequences.values() for number in known.values()),
-            default=0,
-        )
-
-    def _record_planned(self, plans: Sequence[RetainedCommitPlan]) -> pl.DataFrame:
-        """Record the plans that no earlier application recorded; return the controls."""
-        controls = self._controls()
-        unrecorded = []
-        for plan in plans:
-            control = control_for(plan, controls)
-            if control is None:
-                unrecorded.append(plan)
-            elif control["state"] != "planned":
-                msg = "Retained plan is not eligible for incomplete application"
-                raise StoreIntegrityError(msg)
-        if not unrecorded:
-            return controls
-        # deltalake 1.4 cannot update a file's rows one after another, as recovery
-        # does, so each row gets its own file.
-        append_table_files(
-            self._snapshot(TablePath.LOGICAL_COMMITS.value),
-            [planned_control(plan) for plan in unrecorded],
-            step_number=unrecorded[0].step_number,
-            statistics_columns=["logical_commit_id"],
-            target_bytes=1,
-        )
-        controls = self._controls()
-        if any(control_for(plan, controls) is None for plan in unrecorded):
-            msg = "Retained plan control was not durable"
-            raise StoreIntegrityError(msg)
-        for plan in unrecorded:
-            self._checkpoint("planned", plan.receipt, None)
-        return controls
-
-    def _controls(self, *, use_watermark: bool = True) -> pl.DataFrame:
-        proof = (
-            self._control_proof()
-            if use_watermark
-            else self._control_proof(use_watermark=False)
-        )
-        return proof.controls
-
-    def _is_local_watermark(self) -> bool:
-        return (
-            os.name == "posix"
-            and isinstance(self.fs, LocalFileSystem)
-            and not self.storage_options
-        )
-
-    def _control_proof(self, *, use_watermark: bool = True) -> RetainedControlProof:
-        if (
-            use_watermark
-            and self._verified_proof is not None
-            and self._is_local_watermark()
-        ):
-            proof = self._try_incremental_control_proof(self._verified_proof)
-            if proof is not None:
-                return proof
-            self._verified_proof = None
-        return self._cold_control_proof(use_watermark=use_watermark)
-
-    def _try_incremental_control_proof(
-        self, cached: _VerifiedControlState
-    ) -> RetainedControlProof | None:
-        if cached.bound_roots != (self.delta_root, self.files_root):
-            return None
-        snapshot = self._snapshot(TablePath.LOGICAL_COMMITS.value)
-        anchors = snapshot._local_anchors
-        if anchors is None:
-            return None
-        if (
-            snapshot.table_id != cached.table_id
-            or snapshot.version < cached.verified_version
-            or anchors.v0_stat != cached.v0_stat
-            or anchors.last_checkpoint_stat != cached.last_checkpoint_stat
-            or anchors.checkpoint_stats != cached.checkpoint_stats
-            or _stat_regular_file(
-                os.path.join(
-                    anchors.table_real,
-                    "_delta_log",
-                    f"{cached.verified_version:020d}.json",
-                )
-            )
-            != cached.version_log_stat
-        ):
-            return None
-
-        snapshot_paths = {item.path for item in snapshot.files}
-        working_active = dict(cached.active_files)
-        all_added_rows_by_id: dict[str, dict[str, Any]] = {}
-        all_added_dfs: list[pl.DataFrame] = []
-        if snapshot.version == cached.verified_version:
-            if set(working_active) != snapshot_paths:
-                return None
-            for cf in working_active.values():
-                if (
-                    _stat_regular_file(
-                        os.path.join(
-                            anchors.table_real, *_relative_path(cf.path).split("/")
-                        )
-                    )
-                    != cf.file_stat
-                ):
-                    return None
-        else:
-            for version in range(cached.verified_version + 1, snapshot.version + 1):
-                parsed = _parse_control_version_log(anchors.table_real, version)
-                if parsed is None:
-                    return None
-                adds_v, removes_v = parsed
-                if not removes_v and not adds_v:
-                    continue
-                if removes_v and not adds_v:
-                    return None
-                expected_removed: dict[str, dict[str, Any]] = {}
-                for rem_path in removes_v:
-                    f_rem = working_active.get(rem_path)
-                    if f_rem is None or f_rem.all_terminal:
-                        return None
-                    for lid, old_row in f_rem.rows_by_id.items():
-                        expected_removed[lid] = old_row
-                for rem_path in removes_v:
-                    working_active.pop(rem_path)
-                if any(
-                    add_path in working_active or add_path not in snapshot_paths
-                    for add_path in adds_v
-                ):
-                    return None
-                if len(set(adds_v)) != len(adds_v):
-                    return None
-
-                file_frames: dict[str, list[pl.DataFrame]] = {
-                    add_path: [] for add_path in adds_v
-                }
-                for path, _, frame in snapshot.iter_files(adds_v):
-                    file_frames[path].append(frame)
-                added_df = (
-                    pl.concat([f for fs in file_frames.values() for f in fs])
-                    if any(file_frames.values())
-                    else pl.DataFrame(schema=snapshot.schema)
-                )
-                if dict(added_df.schema) != snapshot.schema:
-                    msg = "Retained logical commit table has an unexpected schema"
-                    raise StoreIntegrityError(msg)
-                validate_control_rows(added_df)
-
-                added_rows_v: dict[str, dict[str, Any]] = {}
-                existing_ids = {
-                    lid for cf in working_active.values() for lid in cf.row_ids
-                }
-                for add_path in adds_v:
-                    frames_for_file = file_frames[add_path]
-                    file_df = (
-                        pl.concat(frames_for_file)
-                        if frames_for_file
-                        else pl.DataFrame(schema=snapshot.schema)
-                    )
-                    rows_by_id: dict[str, dict[str, Any]] = {}
-                    for row in file_df.iter_rows(named=True):
-                        lid = row["logical_commit_id"]
-                        if lid in added_rows_v:
-                            msg = "Logical commit control rows are inconsistent"
-                            raise StoreIntegrityError(msg)
-                        added_rows_v[lid] = row
-                        rows_by_id[lid] = row
-                    file_stat = _stat_regular_file(
-                        os.path.join(
-                            anchors.table_real, *_relative_path(add_path).split("/")
-                        )
-                    )
-                    if file_stat is None:
-                        return None
-                    all_terminal = all(
-                        r["state"] in {"complete", "abandoned"}
-                        for r in rows_by_id.values()
-                    )
-                    working_active[add_path] = _ControlFile(
-                        path=add_path,
-                        row_ids=frozenset(rows_by_id),
-                        rows_by_id=rows_by_id,
-                        all_terminal=all_terminal,
-                        file_stat=file_stat,
-                    )
-
-                if expected_removed:
-                    for lid, old_row in expected_removed.items():
-                        new_row = added_rows_v.get(lid)
-                        if new_row is None or not _valid_control_transition(
-                            old_row, new_row
-                        ):
-                            return None
-                for lid in added_rows_v:
-                    if lid not in expected_removed and lid in existing_ids:
-                        msg = "Logical commit control rows are inconsistent"
-                        raise StoreIntegrityError(msg)
-                all_added_rows_by_id.update(added_rows_v)
-                if not added_df.is_empty():
-                    all_added_dfs.append(added_df)
-
-            if set(working_active) != snapshot_paths:
-                return None
-            for path, cf in working_active.items():
-                if path in cached.active_files and (
-                    _stat_regular_file(
-                        os.path.join(
-                            anchors.table_real, *_relative_path(path).split("/")
-                        )
-                    )
-                    != cf.file_stat
-                ):
-                    return None
-
-        if all_added_rows_by_id:
-            prior_ids = cached.controls_df["logical_commit_id"].to_list()
-            keep_indices = [
-                idx
-                for idx, cid in enumerate(prior_ids)
-                if cid not in all_added_rows_by_id
-            ]
-            if len(keep_indices) == len(prior_ids):
-                base = cached.controls_df
-            elif keep_indices:
-                base = cached.controls_df[keep_indices]
-            else:
-                base = pl.DataFrame(schema=snapshot.schema)
-            new_df = (
-                pl.concat(all_added_dfs)
-                if all_added_dfs
-                else pl.DataFrame(schema=snapshot.schema)
-            )
-            controls_df = pl.concat([base, new_df]) if not base.is_empty() else new_df
-        else:
-            controls_df = cached.controls_df
-        if dict(controls_df.schema) != snapshot.schema:
-            msg = "Retained logical commit table has an unexpected schema"
-            raise StoreIntegrityError(msg)
-
-        rows_by_commit: dict[str, dict[str, Any]] | None = None
-        working_plans = dict(cached.plans)
-        working_plan_stats = dict(cached.plan_stats)
-        fresh_plans: set[str] = set()
-        dirty_from_log: set[str] = set()
-
-        for lid, (plan_path, expected_stat) in cached.plan_stats.items():
-            if _stat_regular_file(plan_path) != expected_stat:
-                if rows_by_commit is None:
-                    rows_by_commit = {
-                        cid: row
-                        for cf in working_active.values()
-                        for cid, row in cf.rows_by_id.items()
-                    }
-                row = rows_by_commit[lid]
-                plan = self._control_plan(row)
-                working_plans[lid] = plan
-                working_plan_stats[lid] = self._plan_stat_entry(plan)
-                fresh_plans.add(lid)
-                dirty_from_log.add(lid)
-
-        for lid, row in all_added_rows_by_id.items():
-            dirty_from_log.add(lid)
-            if lid not in working_plans:
-                plan = self._control_plan(row)
-                working_plans[lid] = plan
-                working_plan_stats[lid] = self._plan_stat_entry(plan)
-                fresh_plans.add(lid)
-
-        dirty_admissions: set[str] = set()
-        for cid, entries in cached.admission_stats.items():
-            for adm_path, expected_stat in entries:
-                if _stat_regular_file(adm_path) != expected_stat:
-                    dirty_admissions.add(cid)
-                    break
-
-        if dirty_from_log:
-            working_assignment_to_commits: dict[str, set[str]] = {
-                key: set(value) for key, value in cached.assignment_to_commits.items()
-            }
-            working_delivery_to_commits: dict[str, set[str]] = {
-                key: set(value) for key, value in cached.delivery_to_commits.items()
-            }
-            _update_journal_commit_indices(
-                dirty_from_log,
-                working_plans,
-                working_assignment_to_commits,
-                working_delivery_to_commits,
-            )
-        else:
-            working_assignment_to_commits = cached.assignment_to_commits
-            working_delivery_to_commits = cached.delivery_to_commits
-
-        log_assignments, log_receipts = _collect_journal_queries(
-            working_plans[cid] for cid in dirty_from_log
-        )
-
-        def resolve_touched(
-            touched_aids: frozenset[str],
-            touched_dids: frozenset[str],
-            full_rebuild: bool,
-        ) -> tuple[tuple[AssignmentIdentity, ...], tuple[SealedDelivery, ...]]:
-            if full_rebuild:
-                extra_ids = working_plans.keys() - dirty_from_log
-            else:
-                touched_cids = {
-                    cid
-                    for aid in touched_aids
-                    for cid in working_assignment_to_commits.get(aid, ())
-                } | {
-                    cid
-                    for did in touched_dids
-                    for cid in working_delivery_to_commits.get(did, ())
-                }
-                extra_ids = touched_cids - dirty_from_log
-            return _collect_journal_queries(working_plans[cid] for cid in extra_ids)
-
-        journal_result = self.journal._verify_incremental(
-            log_assignments, log_receipts, resolve_touched=resolve_touched
-        )
-        if journal_result.full_rebuild:
-            all_dirty = set(working_plans)
-        else:
-            touched_cids = {
-                cid
-                for aid in journal_result.touched_assignment_ids
-                for cid in working_assignment_to_commits.get(aid, ())
-            } | {
-                cid
-                for did in journal_result.touched_delivery_ids
-                for cid in working_delivery_to_commits.get(did, ())
-            }
-            all_dirty = dirty_from_log | touched_cids
-
-        for cid in all_dirty:
-            plan = working_plans[cid]
-            control_for(plan, controls_df)
-            if isinstance(plan, StepResultPlan):
-                verify_step_decisions(
-                    plan, journal_result.states, journal_result.winners
-                )
-            elif isinstance(plan, RetainedCommitPlan):
-                state = journal_result.states[plan.receipt.delivery.attempt.assignment]
-                if state is None:
-                    msg = "Retained control has no admitted owner"
-                    raise StoreIntegrityError(msg)
-                self._validate_plan_owner(
-                    plan,
-                    plan.receipt,
-                    AdmissionReference(
-                        attempt=state.attempt, record_digest=state.admission_digest
-                    ),
-                    journal_result.winners[plan.receipt],
+                self._tables.ensure_table(
+                    definition.table_path, definition.polars_schema()
                 )
 
-        from artisan.storage.cache.retained_step_lookup import verify_step_reuse_source
-
-        steps_by_run_id = {
-            plan.step_run_id: plan
-            for plan in working_plans.values()
-            if isinstance(plan, StepResultPlan)
-        }
-        dirty_reuse = {
-            cid
-            for cid in (all_dirty | dirty_admissions)
-            if isinstance(working_plans[cid], StepResultPlan)
-            and isinstance(
-                cast(StepResultPlan, working_plans[cid]).selection, WholeStepReuse
-            )
-        }
-        for step in steps_by_run_id.values():
-            if (
-                isinstance(step.selection, WholeStepReuse)
-                and f"step_result:{step.selection.source_step_run_id}" in all_dirty
-            ):
-                dirty_reuse.add(step.logical_commit_id)
-        working_admission_stats = dict(cached.admission_stats)
-        for cid in dirty_reuse:
-            step = cast(StepResultPlan, working_plans[cid])
-            source = verify_step_reuse_source(step, controls_df, steps_by_run_id, self)
-            working_admission_stats[cid] = self._unit_admission_stats(
-                (*step.decision_admissions, *source.decision_admissions)
-            )
-
-        self._verified_proof = _VerifiedControlState(
-            bound_roots=(self.delta_root, self.files_root),
-            table_id=snapshot.table_id,
-            v0_stat=anchors.v0_stat,
-            verified_version=snapshot.version,
-            version_log_stat=anchors.version_log_stat,
-            last_checkpoint_stat=anchors.last_checkpoint_stat,
-            checkpoint_stats=anchors.checkpoint_stats,
-            active_files=working_active,
-            controls_df=controls_df,
-            plans=working_plans,
-            plan_stats=working_plan_stats,
-            admission_stats=working_admission_stats,
-            assignment_to_commits=working_assignment_to_commits,
-            delivery_to_commits=working_delivery_to_commits,
-        )
-        return RetainedControlProof(
-            controls=controls_df,
-            plans=MappingProxyType(working_plans),
-            control_snapshot=snapshot,
-            fresh_plans=frozenset(fresh_plans),
-        )
-
-    def _cold_control_proof(self, *, use_watermark: bool) -> RetainedControlProof:
-        snapshot = (
-            self._snapshot(TablePath.LOGICAL_COMMITS.value)
-            if use_watermark
-            else self._table_snapshot(
-                TablePath.LOGICAL_COMMITS.value, version=None, allow_log_advance=False
-            )
-        )
-        is_local = use_watermark and self._is_local_watermark()
-        anchors = snapshot._local_anchors if is_local else None
-        active_files: dict[str, _ControlFile] = {}
-        if not snapshot.files:
-            controls = pl.DataFrame(schema=snapshot.schema)
-        else:
-            file_frames: dict[str, list[pl.DataFrame]] = {
-                item.path: [] for item in snapshot.files
-            }
-            try:
-                for path, _, frame in snapshot.iter_located():
-                    file_frames[path].append(frame)
-            except StoreIntegrityError as exc:
-                if isinstance(exc.__cause__, FileNotFoundError):
-                    raise exc.__cause__ from None
-                raise
-            all_frames = [f for fs in file_frames.values() for f in fs]
-            controls = (
-                pl.concat(all_frames)
-                if all_frames
-                else pl.DataFrame(schema=snapshot.schema)
-            )
-            if anchors is not None:
-                for item in snapshot.files:
-                    frames_for_file = file_frames[item.path]
-                    file_df = (
-                        pl.concat(frames_for_file)
-                        if frames_for_file
-                        else pl.DataFrame(schema=snapshot.schema)
-                    )
-                    rows_by_id = {
-                        row["logical_commit_id"]: row
-                        for row in file_df.iter_rows(named=True)
-                    }
-                    file_stat = _stat_regular_file(
-                        os.path.join(
-                            anchors.table_real, *_relative_path(item.path).split("/")
-                        )
-                    )
-                    if file_stat is None:
-                        anchors = None
-                        break
-                    all_terminal = all(
-                        row["state"] in {"complete", "abandoned"}
-                        for row in rows_by_id.values()
-                    )
-                    active_files[item.path] = _ControlFile(
-                        path=item.path,
-                        row_ids=frozenset(rows_by_id),
-                        rows_by_id=rows_by_id,
-                        all_terminal=all_terminal,
-                        file_stat=file_stat,
-                    )
-
-        if dict(controls.schema) != snapshot.schema:
-            msg = "Retained logical commit table has an unexpected schema"
-            raise StoreIntegrityError(msg)
-        validate_control_rows(controls)
-        plans = [self._control_plan(row) for row in controls.iter_rows(named=True)]
-        plans_by_id = {plan.logical_commit_id: plan for plan in plans}
-        assignments, receipts = _collect_journal_queries(plans)
-        journal_result = self.journal._verify_incremental(
-            assignments, receipts, use_watermark=use_watermark
-        )
-        states = journal_result.states
-        winners = journal_result.winners
-        for plan in plans:
-            control_for(plan, controls)
-            if isinstance(plan, StepResultPlan):
-                verify_step_decisions(plan, states, winners)
-                continue
-            if isinstance(plan, InputRegistrationPlan):
-                continue
-            state = states[plan.receipt.delivery.attempt.assignment]
-            if state is None:
-                msg = "Retained control has no admitted owner"
-                raise StoreIntegrityError(msg)
-            self._validate_plan_owner(
-                plan,
-                plan.receipt,
-                AdmissionReference(
-                    attempt=state.attempt, record_digest=state.admission_digest
-                ),
-                winners[plan.receipt],
-            )
-        from artisan.storage.cache.retained_step_lookup import verify_step_reuse_source
-
-        steps = {
-            plan.step_run_id: plan for plan in plans if isinstance(plan, StepResultPlan)
-        }
-        admission_stats: dict[str, tuple[tuple[str, StatStamp], ...]] = {}
-        for step in steps.values():
-            if isinstance(step.selection, WholeStepReuse):
-                source = verify_step_reuse_source(step, controls, steps, self)
-                if anchors is not None:
-                    admission_stats[step.logical_commit_id] = (
-                        self._unit_admission_stats(
-                            (*step.decision_admissions, *source.decision_admissions)
-                        )
-                    )
-        if is_local and anchors is not None:
-            plan_stats = {
-                plan.logical_commit_id: self._plan_stat_entry(plan) for plan in plans
-            }
-            assignment_to_commits: dict[str, set[str]] = {}
-            delivery_to_commits: dict[str, set[str]] = {}
-            _update_journal_commit_indices(
-                plans_by_id.keys(),
-                plans_by_id,
-                assignment_to_commits,
-                delivery_to_commits,
-            )
-            self._verified_proof = _VerifiedControlState(
-                bound_roots=(self.delta_root, self.files_root),
-                table_id=snapshot.table_id,
-                v0_stat=anchors.v0_stat,
-                verified_version=snapshot.version,
-                version_log_stat=anchors.version_log_stat,
-                last_checkpoint_stat=anchors.last_checkpoint_stat,
-                checkpoint_stats=anchors.checkpoint_stats,
-                active_files=active_files,
-                controls_df=controls,
-                plans=plans_by_id,
-                plan_stats=plan_stats,
-                admission_stats=admission_stats,
-                assignment_to_commits=assignment_to_commits,
-                delivery_to_commits=delivery_to_commits,
-            )
-
-        return RetainedControlProof(
-            controls=controls,
-            plans=MappingProxyType(plans_by_id),
-            control_snapshot=snapshot,
-            fresh_plans=frozenset(plans_by_id),
-            use_watermark=use_watermark,
-        )
-
-    def _sync_steps_rows(
-        self,
-        snapshot: DeltaSnapshot,
-        validate_rows: Callable[[pl.DataFrame], None],
-    ) -> tuple[dict[str, list[pl.DataFrame]], dict[str, list[pl.DataFrame]]] | None:
-        with self._lock:
-            if not self._is_local_watermark():
-                return None
-            anchors = snapshot._local_anchors
-            if anchors is None:
-                self._verified_steps = None
-                return None
-            cached = self._verified_steps
-            snapshot_paths = {item.path for item in snapshot.files}
-            if cached is not None and (
-                cached.bound_root == self.delta_root
-                and snapshot.table_id == cached.table_id
-                and snapshot.version >= cached.verified_version
-                and anchors.v0_stat == cached.v0_stat
-                and anchors.last_checkpoint_stat == cached.last_checkpoint_stat
-                and anchors.checkpoint_stats == cached.checkpoint_stats
-                and _stat_regular_file(
-                    os.path.join(
-                        anchors.table_real,
-                        "_delta_log",
-                        f"{cached.verified_version:020d}.json",
-                    )
-                )
-                == cached.version_log_stat
-            ):
-                if snapshot.version == cached.verified_version:
-                    if snapshot_paths == cached.active_paths:
-                        return cached.rows_by_step_id, cached.rows_by_owner
-                else:
-                    added_paths = read_append_only_paths(
-                        anchors.table_real,
-                        cached.verified_version + 1,
-                        snapshot.version,
-                        existing_paths=cached.active_paths,
-                    )
-                    if (
-                        added_paths is not None
-                        and (cached.active_paths | set(added_paths)) == snapshot_paths
-                    ):
-                        new_frames: list[pl.DataFrame] = []
-                        for _, _, frame in snapshot.iter_files(added_paths):
-                            validate_rows(frame)
-                            new_frames.append(frame)
-                        for frame in new_frames:
-                            _group_steps_frame(
-                                frame, cached.rows_by_step_id, cached.rows_by_owner
-                            )
-                        cached.verified_version = snapshot.version
-                        cached.version_log_stat = anchors.version_log_stat
-                        cached.active_paths = snapshot_paths
-                        return cached.rows_by_step_id, cached.rows_by_owner
-
-            self._verified_steps = None
-            by_step: dict[str, list[pl.DataFrame]] = {}
-            by_owner: dict[str, list[pl.DataFrame]] = {}
-            for frame in snapshot.iter_frames():
-                validate_rows(frame)
-                _group_steps_frame(frame, by_step, by_owner)
-            self._verified_steps = _VerifiedStepsState(
-                bound_root=self.delta_root,
-                table_id=snapshot.table_id,
-                v0_stat=anchors.v0_stat,
-                verified_version=snapshot.version,
-                version_log_stat=anchors.version_log_stat,
-                last_checkpoint_stat=anchors.last_checkpoint_stat,
-                checkpoint_stats=anchors.checkpoint_stats,
-                active_paths=snapshot_paths,
-                rows_by_step_id=by_step,
-                rows_by_owner=by_owner,
-            )
-            return by_step, by_owner
-
-    def _plan_stat_entry(self, plan: CandidatePlan) -> tuple[str, StatStamp]:
-        if isinstance(plan, InputRegistrationPlan):
-            path = uri_join(
-                registration_directory(self.delta_root, plan.step_run_id), "plan.json"
-            )
-        elif isinstance(plan, StepResultPlan):
-            path = uri_join(
-                step_result_directory(self.delta_root, plan.step_run_id), "plan.json"
-            )
-        else:
-            path = uri_join(
-                retained_plan_directory(
-                    self.delta_root, plan.receipt.delivery.attempt.assignment
-                ),
-                "plan.json",
-            )
-        local_path = cast(str, self.fs._strip_protocol(path))
-        st = _stat_regular_file(local_path)
-        if st is None:
-            msg = "Control plan file disappeared during verification"
-            raise StoreIntegrityError(msg)
-        return local_path, st
-
-    def _unit_admission_stats(
-        self, references: Iterable[AdmissionReference]
-    ) -> tuple[tuple[str, StatStamp], ...]:
-        paths: list[str] = []
-        for reference in references:
-            directory = admission_directory(self.delta_root, reference.attempt)
-            paths.append(uri_join(directory, "admission.json"))
-            access_path = uri_join(directory, "external-access.json")
-            if os.path.lexists(cast(str, self.fs._strip_protocol(access_path))):
-                paths.append(access_path)
-        return self._stat_paths(tuple(dict.fromkeys(paths)))
-
-    def _stat_paths(self, paths: Iterable[str]) -> tuple[tuple[str, StatStamp], ...]:
-        entries: list[tuple[str, StatStamp]] = []
-        for path in dict.fromkeys(paths):
-            local_path = cast(str, self.fs._strip_protocol(path))
-            st = _stat_regular_file(local_path)
-            if st is None:
-                msg = "Admitted evidence disappeared during verification"
-                raise StoreIntegrityError(msg)
-            entries.append((local_path, st))
-        return tuple(entries)
-
-    def _control_plan(self, row: dict[str, Any]) -> CandidatePlan:
-        if row["commit_kind"] == "input_registration":
-            registration = read_input_registration(
-                self.delta_root, row["step_run_id"], self.fs
-            )
-            if (
-                registration is None
-                or row["logical_commit_id"] != registration.logical_commit_id
-            ):
-                msg = "Input registration control lacks its exact immutable plan"
-                raise StoreIntegrityError(msg)
-            return registration
-        if row["commit_kind"] == "step_result":
-            terminal = read_step_result_plan(
-                self.delta_root, row["step_run_id"], self.fs
-            )
-            if (
-                terminal is None
-                or row["logical_commit_id"] != terminal.logical_commit_id
-            ):
-                msg = "Step control has no immutable matching result plan"
-                raise StoreIntegrityError(msg)
-            return terminal
-        if (
-            row["commit_kind"] != "retained_result"
-            or row["recovery_batch_id"] is not None
-            or not row["logical_commit_id"].startswith("retained_result:")
-        ):
-            msg = "Logical commit control is outside the retained domain"
-            raise StoreIntegrityError(msg)
-        assignment_id = row["logical_commit_id"].removeprefix("retained_result:")
-        retained = read_retained_plan(self.delta_root, assignment_id, self.fs)
-        if retained is None or retained.logical_commit_id != row["logical_commit_id"]:
-            msg = "Retained control names another immutable plan"
-            raise StoreIntegrityError(msg)
-        return retained
-
-    def _verify_complete(
-        self, plan: RetainedCommitPlan, controls: pl.DataFrame
-    ) -> None:
-        self.journal._verify_incremental((), (plan.receipt,))
-        self._verify_complete_effects(plan, controls, read_snapshot=self._snapshot)
-
-    def _verify_complete_effects(
-        self,
-        plan: RetainedCommitPlan,
-        controls: pl.DataFrame,
-        *,
-        read_snapshot: Callable[[str], DeltaSnapshot],
-    ) -> None:
-        control = control_for(plan, controls)
-        if control is None or control["state"] != "complete":
-            msg = "Retained result has no complete logical commit"
-            raise StoreIntegrityError(msg)
-        for table_path in retained_table_paths():
-            verify_snapshot_effect(
-                plan, table_path, read_snapshot(table_path), controls
-            )
-        self._verify_carriers(plan)
-
-    def _verify_carriers(self, plan: RetainedCommitPlan) -> None:
-        destinations = {
-            uri_join(self.files_root, carrier.relative_path)
-            for carrier in plan.carriers
-        }
-        locations = plan.table(TablePath.ARTIFACT_LOCATIONS.value)
-        if (
-            locations is not None
-            and {key[1] for key in locations.row_keys} != destinations
-        ):
-            msg = "Retained locations disagree with the configured managed files root"
-            raise StoreIntegrityError(msg)
-        if destinations and locations is None:
-            msg = "Managed retained carriers have no planned locations"
-            raise StoreIntegrityError(msg)
-        for carrier in plan.carriers:
-            path = uri_join(self.files_root, carrier.relative_path)
-            with self.fs.open(path, "rb", cache_type="none") as stream:
-                if compute_stream_digest(stream) != (
-                    carrier.digest,
-                    carrier.size_bytes,
-                ):
-                    msg = "Managed retained carrier changed"
-                    raise StoreIntegrityError(msg)
-
-    def _table_key_index(self, table_path: str) -> TableKeyIndex:
-        with self._lock:
-            index = self._table_indices.get(table_path)
-            if index is None:
-                index = TableKeyIndex(table_path)
-                self._table_indices[table_path] = index
-            return index
-
-    def _snapshot(self, table_path: str) -> DeltaSnapshot:
-        local = self._is_local_watermark()
-        snapshot = self._table_snapshot(
-            table_path, version=None, allow_log_advance=local
-        )
-        if local:
-            snapshot._key_index = self._table_key_index(table_path)
-        if table_path == TablePath.STEPS.value and self._store_identity is None:
-            self._store_identity = StoreIdentity(
-                delta_root=_identity_root(self.delta_root, self.fs),
-                files_root=_identity_root(self.files_root, self.fs),
-                steps_table_id=snapshot.table_id,
-            )
-        return snapshot
-
-    def _table_snapshot(
+    def append_dataframe(
         self,
         table_path: str,
+        frame: pl.DataFrame,
+        schema: Mapping[str, Any],
         *,
-        version: int | None,
-        allow_log_advance: bool = False,
-    ) -> DeltaSnapshot:
-        try:
-            snapshot = DeltaSnapshot(
-                uri_join(self.delta_root, table_path),
-                get_physical_schema_for_path(table_path),
-                fs=self.fs,
-                storage_options=self.storage_options,
-                version=version,
-                allow_log_advance=allow_log_advance,
+        deduplicate_on: Sequence[str] | None = None,
+    ) -> int:
+        """Append a small DataFrame to ``table_path`` under the controller lock."""
+        with self._lock:
+            return self._tables.append_dataframe(
+                table_path, frame, schema, deduplicate_on=deduplicate_on
             )
-        except TableNotFoundError:
-            if version is not None or not is_content_table_path(table_path):
-                raise
-            snapshot = self._absent_type_snapshot(table_path)
-        if snapshot.partitions:
-            msg = "Retained tables require unpartitioned protected origins"
-            raise StoreIntegrityError(msg)
-        return snapshot
 
-    def _absent_type_snapshot(self, table_path: str) -> AbsentTableSnapshot:
-        """Read a missing content table as empty only while its type has no artifacts."""
-        kind = next(
-            definition.key
-            for definition in ArtifactTypeDef.get_all().values()
-            if definition.table_path == table_path
-        )
-        index = self._table_snapshot(TablePath.ARTIFACT_INDEX.value, version=None)
-        if any(
-            (frame["artifact_type"] == kind).any()
-            for frame in index.iter_frames(columns=["artifact_type"])
-        ):
-            msg = (
-                f"Retained store is missing required table {table_path!r}, "
-                f"but holds artifacts of type {kind!r}"
-            )
-            raise StoreIntegrityError(msg)
-        return AbsentTableSnapshot(
-            uri_join(self.delta_root, table_path),
-            get_physical_schema_for_path(table_path),
-            fs=self.fs,
+    def append_content_dataframe(
+        self,
+        table_path: str,
+        frame: pl.DataFrame,
+        schema: Mapping[str, Any],
+    ) -> int:
+        """Append a content DataFrame deduplicated on ``artifact_id``."""
+        return self.append_dataframe(
+            table_path, frame, schema, deduplicate_on=("artifact_id",)
         )
 
-    def _cleanup(self, plan: RetainedCommitPlan) -> None:
-        directory = retained_plan_directory(
-            self.delta_root, plan.receipt.delivery.attempt.assignment
-        )
-        try:
-            for table in plan.tables:
-                for file in table.files:
-                    self._remove_unchanged(
-                        uri_join(directory, file.relative_path),
-                        file.digest,
-                        file.size_bytes,
-                    )
-            self._cleanup_delivery(plan.receipt)
-        except OSError as exc:
-            logger.warning(
-                "Retained staging cleanup failed for delivery %s (%s)",
-                plan.receipt.delivery.delivery_id,
-                type(exc).__name__,
-            )
-            return
-        self._checkpoint("cleanup", plan.receipt, None)
-
-    def _cleanup_delivery(self, receipt: SealedDelivery) -> None:
-        if not self.fs.exists(receipt.seal_uri):
-            return
-        with self.fs.open(receipt.seal_uri, "rb", cache_type="none") as stream:
-            encoded = stream.read()
-        if compute_content_digest(encoded) != receipt.seal_digest:
-            return
-        manifest = StagedResultManifest.model_validate_json(encoded)
-        if manifest.completion.delivery != receipt.delivery:
-            msg = "Cleanup seal belongs to another delivery"
-            raise StoreIntegrityError(msg)
-        directory = posixpath.dirname(receipt.seal_uri)
-        inventory: tuple[RetainedTableFile | ExternalCarrier, ...] = (
-            *manifest.tables,
-            *manifest.carriers,
-        )
-        for item in inventory:
-            self._remove_unchanged(
-                uri_join(directory, item.filename), item.digest, item.size_bytes
-            )
-        self._remove_unchanged(receipt.seal_uri, receipt.seal_digest, len(encoded))
-
-    def _remove_unchanged(self, path: str, digest: str, size: int) -> None:
-        if self.fs.exists(path):
-            with self.fs.open(path, "rb", cache_type="none") as stream:
-                unchanged = compute_stream_digest(stream) == (digest, size)
-            if unchanged:
-                self.fs.rm(path)
-
-    @staticmethod
-    def _checkpoint(
-        boundary: str, receipt: SealedDelivery, table_path: str | None
+    def append_step_row(
+        self, row: dict[str, Any], *, compact_if_needed: bool = False
     ) -> None:
-        """Fault-injection seam for independent controller process-death tests."""
+        """Append one step lifecycle row to orchestration/steps."""
+        with self._steps_lock:
+            frame = pl.DataFrame([row], schema=STEPS_SCHEMA)
+            self._steps_tables.append_dataframe(
+                TablePath.STEPS.value,
+                frame,
+                STEPS_SCHEMA,
+                deduplicate_on=("step_run_id", "state_sequence"),
+            )
+        if compact_if_needed:
+            self.maybe_compact_framework_tables()
 
-
-def _parse_control_version_log(
-    table_real: str, version: int
-) -> tuple[list[str], list[str]] | None:
-    log_path = os.path.join(table_real, "_delta_log", f"{version:020d}.json")
-    adds: list[str] = []
-    removes: list[str] = []
-    try:
-        with open(log_path, encoding="utf-8") as stream:
-            for line in stream:
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                entry = json.loads(stripped)
-                if not isinstance(entry, dict):
-                    return None
-                actions = set(entry) - {"commitInfo"}
-                if len(actions) > 1 or not actions <= {"add", "remove"}:
-                    return None
-                if "add" in entry:
-                    action = entry["add"]
-                    if not isinstance(action, dict):
-                        return None
-                    rel_path = action.get("path")
-                    if not isinstance(rel_path, str):
-                        return None
-                    adds.append(rel_path)
-                elif "remove" in entry:
-                    action = entry["remove"]
-                    if not isinstance(action, dict):
-                        return None
-                    rel_path = action.get("path")
-                    if not isinstance(rel_path, str):
-                        return None
-                    removes.append(rel_path)
-    except (OSError, ValueError):
-        return None
-    return adds, removes
-
-
-def _valid_control_transition(old_row: dict[str, Any], new_row: dict[str, Any]) -> bool:
-    for field in _IMMUTABLE_CONTROL_FIELDS:
-        if new_row.get(field) != old_row.get(field):
-            return False
-    old_state = old_row.get("state")
-    new_state = new_row.get("state")
-    if old_state in {"complete", "abandoned"}:
-        return new_row == old_row
-    if old_state != "planned":
-        return False
-    if new_state == "planned":
-        return new_row == old_row
-    if new_state == "complete":
-        return (
-            new_row.get("completed_at") is not None
-            and new_row.get("store_sequence") is not None
-            and new_row.get("abandon_reason") is None
-        )
-    if new_state == "abandoned":
-        return (
-            new_row.get("abandon_reason") is not None
-            and new_row.get("completed_at") is None
-        )
-    return False
-
-
-def _collect_journal_queries(
-    plans: Iterable[CandidatePlan],
-) -> tuple[tuple[AssignmentIdentity, ...], tuple[SealedDelivery, ...]]:
-    assignments: list[AssignmentIdentity] = []
-    receipts: list[SealedDelivery] = []
-    for plan in plans:
-        if isinstance(plan, RetainedCommitPlan):
-            assignments.append(plan.receipt.delivery.attempt.assignment)
-            receipts.append(plan.receipt)
-        elif isinstance(plan, StepResultPlan):
-            for item in plan.decision_admissions:
-                assignments.append(item.attempt.assignment)
-            receipts.extend(plan.selected_receipts)
-    return tuple(dict.fromkeys(assignments)), tuple(dict.fromkeys(receipts))
-
-
-def _update_journal_commit_indices(
-    commit_ids: Iterable[str],
-    plans: Mapping[str, CandidatePlan],
-    assignment_to_commits: dict[str, set[str]],
-    delivery_to_commits: dict[str, set[str]],
-) -> None:
-    for cid in commit_ids:
-        plan = plans[cid]
-        if isinstance(plan, RetainedCommitPlan):
-            assignment_to_commits.setdefault(
-                plan.receipt.delivery.attempt.assignment.assignment_id, set()
-            ).add(cid)
-            delivery_to_commits.setdefault(
-                plan.receipt.delivery.delivery_id, set()
-            ).add(cid)
-        elif isinstance(plan, StepResultPlan):
-            for item in plan.decision_admissions:
-                assignment_to_commits.setdefault(
-                    item.attempt.assignment.assignment_id, set()
-                ).add(cid)
-            for receipt in plan.selected_receipts:
-                assignment_to_commits.setdefault(
-                    receipt.delivery.attempt.assignment.assignment_id, set()
-                ).add(cid)
-                delivery_to_commits.setdefault(receipt.delivery.delivery_id, set()).add(
-                    cid
+    def maybe_compact_framework_tables(self) -> list[str]:
+        """Run non-VACUUM compaction + checkpoint on narrow tables >= 100 files."""
+        compacted: list[str] = []
+        data_tables = [
+            table.value
+            for table in COMPACTABLE_FRAMEWORK_TABLES
+            if table != TablePath.STEPS
+        ]
+        with self._lock:
+            compacted.extend(self._tables.maybe_compact(data_tables))
+        if TablePath.STEPS in COMPACTABLE_FRAMEWORK_TABLES:
+            with self._steps_lock:
+                compacted.extend(
+                    self._steps_tables.maybe_compact([TablePath.STEPS.value])
                 )
+        return compacted
+
+    def open_table(
+        self, table_path: str, *, version: int | None = None
+    ) -> DeltaTable | None:
+        """Open a Delta table at the latest or a pinned historical version."""
+        uri = uri_join(self.delta_root, table_path)
+        if version is None:
+            if table_path == TablePath.STEPS.value:
+                with self._steps_lock:
+                    return self._steps_tables.open_if_exists(table_path)
+            return self._tables.open_if_exists(table_path)
+        if not table_exists(uri, fs=self.fs):
+            return None
+        return DeltaTable(
+            uri, version=version, storage_options=self.storage_options or None
+        )
+
+    def scan_table(
+        self, table_path: str | TablePath, *, version: int | None = None
+    ) -> pl.LazyFrame:
+        """Scan a framework or content table at the latest or pinned version."""
+        path = table_path.value if isinstance(table_path, TablePath) else table_path
+        schema = get_physical_schema_for_path(path)
+        dt = self.open_table(path, version=version)
+        if dt is None:
+            return pl.DataFrame(schema=schema).lazy()
+        scan = pl.scan_delta(dt)
+        if dict(scan.collect_schema()) != schema:
+            msg = f"Table {path!r} has an unexpected schema"
+            raise StoreIntegrityError(msg)
+        return scan
+
+    def capture_snapshot(self) -> StoreSnapshot:
+        """Pin Delta table versions strictly top-down (reverse of write order)."""
+        assert_retained_store(self.delta_root, self.fs)
+        versions: dict[str, int] = {}
+        # 1. Pin framework tables strictly top-down: steps -> units -> provenance -> index/locations.
+        for table in TOP_DOWN_FRAMEWORK_TABLES:
+            dt = self.open_table(table.value)
+            if dt is not None:
+                versions[table.value] = dt.version()
+        # 2. Pin all existing content tables under artifacts/.
+        content_paths = self._discover_content_tables()
+        for path in content_paths:
+            dt = self.open_table(path)
+            if dt is not None:
+                versions[path] = dt.version()
+        return StoreSnapshot(
+            tables=tuple(
+                TableVersion(table_path=path, version=versions[path])
+                for path in sorted(versions)
+            )
+        )
+
+    def _discover_content_tables(self) -> list[str]:
+        found: set[str] = {
+            defn.table_path for defn in ArtifactTypeDef.get_all().values()
+        }
+        artifacts_dir = Path(
+            str(self.fs._strip_protocol(uri_join(self.delta_root, "artifacts")))
+        )
+        if artifacts_dir.is_dir():
+            for entry in artifacts_dir.iterdir():
+                rel = f"artifacts/{entry.name}"
+                if is_content_table_path(rel) and (entry / "_delta_log").is_dir():
+                    found.add(rel)
+        return sorted(found)
+
+    def commit_completed_batch(
+        self,
+        batch: Sequence[StagedUnitCommit],
+        *,
+        preserve_staging: bool = False,
+    ) -> int:
+        """Execute bottom-up Phases 1-5 for a batch of completed staged units.
+
+        Returns the number of newly settled unit rows written to orchestration/units.
+        """
+        if not batch:
+            return 0
+        with self._lock:
+            self.create_type_tables()
+            # Pre-validate staged file inventories before mutating store tables.
+            staged_entries: list[tuple[StagedUnitCommit, Path]] = []
+            seen_batch_uids: set[str] = set()
+            for item in batch:
+                if item.marker.unit_id in seen_batch_uids:
+                    continue
+                seen_batch_uids.add(item.marker.unit_id)
+                unit_dir = Path(item.done_uri).parent
+                for table in item.marker.tables:
+                    expected_schema = get_physical_schema_for_path(table.table_path)
+                    verify_staged_parquet(
+                        table, directory=unit_dir, expected_schema=expected_schema
+                    )
+                for carrier in item.marker.carriers:
+                    cpath = unit_dir / carrier.filename
+                    if not cpath.is_file() or cpath.is_symlink():
+                        msg = f"Staged carrier missing: {carrier.filename}"
+                        raise StoreIntegrityError(msg)
+                    if cpath.stat().st_size != carrier.size_bytes:
+                        msg = (
+                            f"Staged carrier {carrier.filename!r} size mismatch: "
+                            f"{cpath.stat().st_size} != {carrier.size_bytes}"
+                        )
+                        raise StoreIntegrityError(msg)
+                staged_entries.append((item, unit_dir))
+
+            # Phase 1: Managed carrier files into files_root (atomic os.link).
+            for item, unit_dir in staged_entries:
+                for carrier in item.marker.carriers:
+                    dest = uri_join(self.files_root, carrier.relative_path)
+                    publish_immutable_file(
+                        self.fs,
+                        dest,
+                        str(unit_dir / carrier.filename),
+                        source_fs=LocalFileSystem(),
+                    )
+            self._notify("phase1_files", None)
+
+            # Phase 2: Content tables (two-pass key-only streaming dedup), locations, index.
+            # Include boundary input tables/carriers from input_dir first so literal
+            # in-memory inputs (and passthrough aliases) keep their original content and
+            # remain replayable after transient input_dir cleanup.
+            content_files_by_table: dict[str, list[Path]] = {}
+            location_rows: list[dict[str, str]] = []
+            direct_boundary_artifacts: dict[str, Artifact] = {}
+            for item, _unit_dir in staged_entries:
+                if item.input_dir is not None:
+                    admission_file = item.input_dir / "admission.json"
+                    if admission_file.is_file():
+                        admission = AdmissionRecord.model_validate_json(
+                            admission_file.read_bytes()
+                        )
+                        carriers_by_digest = {c.digest: c for c in admission.carriers}
+                        for input_binding in admission.external_bindings:
+                            input_carrier = carriers_by_digest[
+                                input_binding.carrier_digest
+                            ]
+                            location_rows.append(
+                                {
+                                    "artifact_id": input_binding.artifact_id,
+                                    "uri": uri_join(
+                                        self.files_root, input_carrier.relative_path
+                                    ),
+                                }
+                            )
+                        for table in admission.tables:
+                            if is_content_table_path(table.table_path):
+                                tpath = item.input_dir / table.filename
+                                if tpath.is_file():
+                                    content_files_by_table.setdefault(
+                                        table.table_path, []
+                                    ).append(tpath)
+                if item.boundary_artifacts:
+                    for art in item.boundary_artifacts.values():
+                        if art.artifact_id is not None:
+                            direct_boundary_artifacts.setdefault(art.artifact_id, art)
+
+            if direct_boundary_artifacts:
+                self._persist_artifact_mapping(direct_boundary_artifacts)
+
+            for item, unit_dir in staged_entries:
+                carrier_by_name = {c.filename: c for c in item.marker.carriers}
+                for binding in item.marker.external_bindings:
+                    carrier = carrier_by_name[binding.filename]
+                    location_rows.append(
+                        {
+                            "artifact_id": binding.artifact_id,
+                            "uri": uri_join(self.files_root, carrier.relative_path),
+                        }
+                    )
+                for table in item.marker.tables:
+                    if is_content_table_path(table.table_path):
+                        content_files_by_table.setdefault(table.table_path, []).append(
+                            unit_dir / table.filename
+                        )
+
+            type_by_table = {
+                defn.table_path: defn for defn in ArtifactTypeDef.get_all().values()
+            }
+            for table_path in sorted(content_files_by_table):
+                defn = type_by_table[table_path]
+                self._tables.append_parquet_files(
+                    table_path,
+                    content_files_by_table[table_path],
+                    defn.polars_schema(),
+                    key_column="artifact_id",
+                    statistics_columns=("artifact_id",),
+                    force_stream=True,
+                )
+                self._notify("phase2_content", table_path)
+
+            if location_rows:
+                loc_df = pl.DataFrame(location_rows, schema=ARTIFACT_LOCATIONS_SCHEMA)
+                self._tables.append_dataframe(
+                    TablePath.ARTIFACT_LOCATIONS.value,
+                    loc_df,
+                    ARTIFACT_LOCATIONS_SCHEMA,
+                    deduplicate_on=("artifact_id", "uri"),
+                )
+            self._notify("phase2_locations", TablePath.ARTIFACT_LOCATIONS.value)
+
+            # Build artifacts/index by streaming ONLY scalar index columns (no binary payloads).
+            index_frames: list[pl.DataFrame] = []
+            for table_path in sorted(content_files_by_table):
+                defn = type_by_table[table_path]
+                for path in content_files_by_table[table_path]:
+                    for frame in iter_parquet_frames(
+                        str(path),
+                        columns=["artifact_id", "origin_step_number", "metadata"],
+                    ):
+                        if frame.is_empty():
+                            continue
+                        index_frames.append(
+                            frame.with_columns(
+                                pl.lit(defn.key).alias("artifact_type")
+                            ).select(list(ARTIFACT_INDEX_SCHEMA))
+                        )
+            if index_frames:
+                index_df = pl.concat(index_frames)
+                self._tables.append_dataframe(
+                    TablePath.ARTIFACT_INDEX.value,
+                    index_df,
+                    ARTIFACT_INDEX_SCHEMA,
+                    deduplicate_on=("artifact_id",),
+                )
+            self._notify("phase2_index", TablePath.ARTIFACT_INDEX.value)
+
+            # Phase 3: Flat provenance tables (edges, occurrences, context).
+            # Skip any unit_id already written to a table so retries after a
+            # Phase-3 crash never duplicate provenance rows.
+            prov_tables: tuple[tuple[TablePath, dict[str, Any]], ...] = (
+                (TablePath.PROVENANCE_EDGES, PROVENANCE_EDGES_SCHEMA),
+                (TablePath.PROVENANCE_OCCURRENCES, PROVENANCE_OCCURRENCES_SCHEMA),
+                (TablePath.PROVENANCE_CONTEXT, PROVENANCE_CONTEXT_SCHEMA),
+            )
+            batch_uids = [item.marker.unit_id for item, _ in staged_entries]
+            for prov_table, prov_schema in prov_tables:
+                existing_uids: set[str] = set()
+                dt = self._tables.open_if_exists(prov_table.value)
+                if dt is not None and dt.file_uris():
+                    existing_uids = set(
+                        pl.scan_delta(dt)
+                        .filter(pl.col("unit_id").is_in(batch_uids))
+                        .select("unit_id")
+                        .unique()
+                        .collect()["unit_id"]
+                        .to_list()
+                    )
+                paths = [
+                    unit_dir / tbl.filename
+                    for item, unit_dir in staged_entries
+                    if item.marker.unit_id not in existing_uids
+                    for tbl in item.marker.tables
+                    if tbl.table_path == prov_table.value and tbl.row_count > 0
+                ]
+                if paths:
+                    self._tables.append_parquet_files(
+                        prov_table.value,
+                        paths,
+                        prov_schema,
+                        key_column=None,
+                        statistics_columns=("unit_id", "step_run_id"),
+                    )
+            self._notify("phase3_provenance", None)
+
+            # Phase 4: Atomic unit visibility point in orchestration/units.
+            # Refuse to settle units for a step already marked terminal (e.g. abandoned).
+            target_step_ids = sorted(
+                {item.marker.step_run_id for item, _ in staged_entries}
+            )
+            with self._steps_lock:
+                steps_dt = self._steps_tables.open_if_exists(TablePath.STEPS.value)
+                if steps_dt is not None and steps_dt.file_uris():
+                    latest_steps = (
+                        pl.scan_delta(steps_dt)
+                        .filter(pl.col("step_run_id").is_in(target_step_ids))
+                        .sort("step_run_id", "state_sequence")
+                        .group_by("step_run_id")
+                        .last()
+                        .select("step_run_id", "status")
+                        .collect()
+                    )
+                else:
+                    latest_steps = None
+            if latest_steps is not None:
+                terminal_values = {s.value for s in TERMINAL_STEP_STATUSES}
+                for sid, status_val in latest_steps.iter_rows():
+                    if status_val in terminal_values:
+                        msg = f"Step attempt {sid} is already {status_val}"
+                        raise PersistenceIntegrityError(msg)
+            now = datetime.now(UTC)
+            unit_rows = [
+                {
+                    "unit_id": item.marker.unit_id,
+                    "pipeline_run_id": item.marker.pipeline_run_id,
+                    "step_run_id": item.marker.step_run_id,
+                    "step_number": item.marker.step_number,
+                    "unit_index": item.marker.unit_index,
+                    "status": "completed",
+                    "match_key": item.marker.match_key,
+                    "recipe_digest": item.marker.recipe_digest,
+                    "software_digest": item.marker.software_digest,
+                    "software_cacheable": item.marker.software_cacheable,
+                    "read_beyond_inputs": item.marker.read_beyond_inputs,
+                    "reused_from_unit_id": None,
+                    "input_roles_json": json.dumps(list(item.marker.input_roles)),
+                    "output_roles_json": json.dumps(list(item.marker.output_roles)),
+                    "replay_of_unit_id": item.marker.replay_of_unit_id,
+                    "error": None,
+                    "duration_seconds": item.marker.duration_seconds,
+                    "timestamp": now,
+                }
+                for item, _ in staged_entries
+            ]
+            written = self._tables.append_dataframe(
+                TablePath.UNITS.value,
+                pl.DataFrame(unit_rows, schema=UNITS_SCHEMA),
+                UNITS_SCHEMA,
+                deduplicate_on=("step_run_id", "unit_index"),
+            )
+            self._notify("phase4_units", TablePath.UNITS.value)
+
+            # Phase 5: Cleanup staging folders (unless preserve_staging=True).
+            if not preserve_staging:
+                for item, unit_dir in staged_entries:
+                    shutil.rmtree(unit_dir, ignore_errors=True)
+                    _prune_empty_ancestors(unit_dir.parent, levels=2)
+                    if item.input_dir is not None and item.input_dir.exists():
+                        shutil.rmtree(item.input_dir, ignore_errors=True)
+            self._notify("phase5_cleanup", None)
+            return written
+
+    def commit_reused_batch(self, reuses: Sequence[ReusedUnitCommit]) -> int:
+        """Commit cache-hit units with copied remapped provenance rows."""
+        if not reuses:
+            return 0
+        with self._lock:
+            source_ids = sorted({item.source_unit_id for item in reuses})
+            edges_all = (
+                self.scan_table(TablePath.PROVENANCE_EDGES)
+                .filter(pl.col("unit_id").is_in(source_ids))
+                .collect()
+            )
+            outputs_all = (
+                self.scan_table(TablePath.PROVENANCE_OCCURRENCES)
+                .filter(
+                    pl.col("unit_id").is_in(source_ids)
+                    & pl.col("kind").is_in(["output", "support"])
+                )
+                .collect()
+            )
+            edges_by_unit = (
+                edges_all.partition_by("unit_id", as_dict=True)
+                if not edges_all.is_empty()
+                else {}
+            )
+            outputs_by_unit = (
+                outputs_all.partition_by("unit_id", as_dict=True)
+                if not outputs_all.is_empty()
+                else {}
+            )
+            empty_edges = pl.DataFrame(schema=PROVENANCE_EDGES_SCHEMA)
+            empty_occ = pl.DataFrame(schema=PROVENANCE_OCCURRENCES_SCHEMA)
+
+            edge_frames: list[pl.DataFrame] = []
+            occ_frames: list[pl.DataFrame] = []
+            ctx_frames: list[pl.DataFrame] = []
+            for item in reuses:
+                src_edges = edges_by_unit.get((item.source_unit_id,), empty_edges)
+                src_outputs = outputs_by_unit.get((item.source_unit_id,), empty_occ)
+                edges_df, occ_df, ctx_df = remap_reused_provenance(
+                    source_edges=src_edges,
+                    source_outputs=src_outputs,
+                    target_unit_id=item.unit_id,
+                    target_step_run_id=item.step_run_id,
+                    target_boundary=item.target_boundary,
+                    target_assignment_id=item.assignment_id,
+                    key_remap=item.key_remap,
+                )
+                if not edges_df.is_empty():
+                    edge_frames.append(edges_df)
+                if not occ_df.is_empty():
+                    occ_frames.append(occ_df)
+                if not ctx_df.is_empty():
+                    ctx_frames.append(ctx_df)
+
+            if edge_frames:
+                self._tables.append_dataframe(
+                    TablePath.PROVENANCE_EDGES.value,
+                    pl.concat(edge_frames),
+                    PROVENANCE_EDGES_SCHEMA,
+                )
+            if occ_frames:
+                self._tables.append_dataframe(
+                    TablePath.PROVENANCE_OCCURRENCES.value,
+                    pl.concat(occ_frames),
+                    PROVENANCE_OCCURRENCES_SCHEMA,
+                )
+            if ctx_frames:
+                self._tables.append_dataframe(
+                    TablePath.PROVENANCE_CONTEXT.value,
+                    pl.concat(ctx_frames),
+                    PROVENANCE_CONTEXT_SCHEMA,
+                )
+            self._notify("phase3_provenance", None)
+
+            now = datetime.now(UTC)
+            unit_rows = [
+                {
+                    "unit_id": item.unit_id,
+                    "pipeline_run_id": item.pipeline_run_id,
+                    "step_run_id": item.step_run_id,
+                    "step_number": item.step_number,
+                    "unit_index": item.unit_index,
+                    "status": "reused",
+                    "match_key": item.match_key,
+                    "recipe_digest": item.recipe_digest,
+                    "software_digest": item.software_digest,
+                    "software_cacheable": item.software_cacheable,
+                    "read_beyond_inputs": False,
+                    "reused_from_unit_id": item.source_unit_id,
+                    "input_roles_json": json.dumps(list(item.input_roles)),
+                    "output_roles_json": json.dumps(list(item.output_roles)),
+                    "replay_of_unit_id": item.replay_of_unit_id,
+                    "error": None,
+                    "duration_seconds": item.duration_seconds,
+                    "timestamp": now,
+                }
+                for item in reuses
+            ]
+            written = self._tables.append_dataframe(
+                TablePath.UNITS.value,
+                pl.DataFrame(unit_rows, schema=UNITS_SCHEMA),
+                UNITS_SCHEMA,
+                deduplicate_on=("unit_id",),
+            )
+            self._notify("phase4_units", TablePath.UNITS.value)
+            return written
+
+    def commit_failed_or_cancelled_units(
+        self,
+        units: Sequence[FailedUnitCommit],
+        *,
+        preserve_staging: bool = False,
+    ) -> int:
+        """Persist failed/cancelled units (including failed inputs for replay)."""
+        if not units:
+            return 0
+        with self._lock:
+            self._persist_failed_unit_inputs(units)
+            occ_frames: list[pl.DataFrame] = []
+            ctx_frames: list[pl.DataFrame] = []
+            for item in units:
+                if item.boundary is not None and item.assignment_id is not None:
+                    _, occ_df, ctx_df = projection_to_frames(
+                        item.boundary,
+                        unit_id=item.unit_id,
+                        step_run_id=item.step_run_id,
+                        assignment_id=item.assignment_id,
+                        inputs_only=True,
+                    )
+                    if not occ_df.is_empty():
+                        occ_frames.append(occ_df)
+                    if not ctx_df.is_empty():
+                        ctx_frames.append(ctx_df)
+            if occ_frames:
+                self._tables.append_dataframe(
+                    TablePath.PROVENANCE_OCCURRENCES.value,
+                    pl.concat(occ_frames),
+                    PROVENANCE_OCCURRENCES_SCHEMA,
+                )
+            if ctx_frames:
+                self._tables.append_dataframe(
+                    TablePath.PROVENANCE_CONTEXT.value,
+                    pl.concat(ctx_frames),
+                    PROVENANCE_CONTEXT_SCHEMA,
+                )
+            now = datetime.now(UTC)
+            unit_rows = [
+                {
+                    "unit_id": item.unit_id,
+                    "pipeline_run_id": item.pipeline_run_id,
+                    "step_run_id": item.step_run_id,
+                    "step_number": item.step_number,
+                    "unit_index": item.unit_index,
+                    "status": item.status,
+                    "match_key": item.match_key,
+                    "recipe_digest": item.recipe_digest,
+                    "software_digest": item.software_digest,
+                    "software_cacheable": item.software_cacheable,
+                    "read_beyond_inputs": item.read_beyond_inputs,
+                    "reused_from_unit_id": item.reused_from_unit_id,
+                    "input_roles_json": json.dumps(list(item.input_roles)),
+                    "output_roles_json": json.dumps(list(item.output_roles)),
+                    "replay_of_unit_id": item.replay_of_unit_id,
+                    "error": item.error,
+                    "duration_seconds": item.duration_seconds,
+                    "timestamp": now,
+                }
+                for item in units
+            ]
+            written = self._tables.append_dataframe(
+                TablePath.UNITS.value,
+                pl.DataFrame(unit_rows, schema=UNITS_SCHEMA),
+                UNITS_SCHEMA,
+                deduplicate_on=("unit_id",),
+            )
+            if not preserve_staging:
+                for item in units:
+                    if item.input_dir is not None and item.input_dir.exists():
+                        shutil.rmtree(item.input_dir, ignore_errors=True)
+            return written
+
+    def _persist_failed_unit_inputs(self, units: Sequence[FailedUnitCommit]) -> None:
+        """Ensure in-memory inputs of failed units exist in content/index tables for replay."""
+        by_id: dict[str, Artifact] = {}
+        for item in units:
+            if item.status != "failed" or not item.artifacts:
+                continue
+            for artifact in item.artifacts.values():
+                if artifact.artifact_id is not None:
+                    by_id.setdefault(artifact.artifact_id, artifact)
+        self._persist_artifact_mapping(by_id)
+
+    def _persist_artifact_mapping(self, by_id: Mapping[str, Artifact]) -> None:
+        """Persist any in-memory artifacts absent from artifacts/index."""
+        if not by_id:
+            return
+        existing = set(
+            self.scan_table(TablePath.ARTIFACT_INDEX)
+            .filter(pl.col("artifact_id").is_in(sorted(by_id)))
+            .select("artifact_id")
+            .collect()["artifact_id"]
+            .to_list()
+        )
+        missing = {aid: art for aid, art in by_id.items() if aid not in existing}
+        if not missing:
+            return
+        self.create_type_tables()
+        from tempfile import TemporaryDirectory
+
+        location_rows: list[dict[str, str]] = []
+        with TemporaryDirectory(prefix="artisan-failed-inputs-") as tmp:
+            scratch = Path(tmp)
+            for aid, art in sorted(missing.items()):
+                if not art.EXTERNALLY_BACKED:
+                    continue
+                src = art._managed_location
+                if not isinstance(src, str) or not src:
+                    continue
+                copy_path = scratch / f"carrier-{aid}"
+                with open_external(src, self.fs) as stream, copy_path.open("xb") as dst:
+                    digest, size = compute_stream_digest(stream, destination=dst)
+                carrier = ManagedCarrier(digest=digest, size_bytes=size)
+                dest = uri_join(self.files_root, carrier.relative_path)
+                publish_immutable_file(
+                    self.fs, dest, str(copy_path), source_fs=LocalFileSystem()
+                )
+                location_rows.append({"artifact_id": aid, "uri": dest})
+
+        by_type: dict[str, list[Artifact]] = {}
+        for art in missing.values():
+            by_type.setdefault(art.artifact_type, []).append(art)
+        index_rows: list[dict[str, Any]] = []
+        for kind, arts in sorted(by_type.items()):
+            defn = ArtifactTypeDef.get(kind)
+            rows = [a.to_row() for a in arts]
+            frame = pl.DataFrame(rows, schema=defn.polars_schema())
+            self._tables.append_dataframe(
+                defn.table_path,
+                frame,
+                defn.polars_schema(),
+                deduplicate_on=("artifact_id",),
+            )
+            for row in rows:
+                index_rows.append(
+                    {
+                        "artifact_id": row["artifact_id"],
+                        "artifact_type": kind,
+                        "origin_step_number": row["origin_step_number"],
+                        "metadata": row["metadata"],
+                    }
+                )
+        if location_rows:
+            self._tables.append_dataframe(
+                TablePath.ARTIFACT_LOCATIONS.value,
+                pl.DataFrame(location_rows, schema=ARTIFACT_LOCATIONS_SCHEMA),
+                ARTIFACT_LOCATIONS_SCHEMA,
+                deduplicate_on=("artifact_id", "uri"),
+            )
+        if index_rows:
+            self._tables.append_dataframe(
+                TablePath.ARTIFACT_INDEX.value,
+                pl.DataFrame(index_rows, schema=ARTIFACT_INDEX_SCHEMA),
+                ARTIFACT_INDEX_SCHEMA,
+                deduplicate_on=("artifact_id",),
+            )
+
+    def gc(self, *, vacuum: bool = False) -> GCReport:
+        """Sweep unreferenced provenance, artifact rows, carriers, and temp files.
+
+        Protects artifacts referenced by completed, reused, AND failed units so
+        failed units remain replayable. Refuses to run while any step is pending
+        or running.
+        """
+        if not self.holds_writer_lock:
+            msg = "Store garbage collection requires an active writer lock"
+            raise StoreIntegrityError(msg)
+        with self._lock:
+            steps_df = self.scan_table(TablePath.STEPS).collect()
+            if not steps_df.is_empty():
+                latest = steps_df.sort("state_sequence").group_by("step_run_id").last()
+                active = latest.filter(
+                    pl.col("status").is_in(
+                        [StepStatus.PENDING.value, StepStatus.RUNNING.value]
+                    )
+                )
+                if not active.is_empty():
+                    msg = (
+                        "Cannot garbage-collect store while pending or running "
+                        "steps exist"
+                    )
+                    raise StoreIntegrityError(msg)
+
+            units_df = self.scan_table(TablePath.UNITS).collect()
+            protected_unit_ids = set(
+                units_df.filter(
+                    pl.col("status").is_in(["completed", "reused", "failed"])
+                )["unit_id"].to_list()
+            )
+
+            removed_prov = 0
+            for table, schema in (
+                (TablePath.PROVENANCE_EDGES, PROVENANCE_EDGES_SCHEMA),
+                (TablePath.PROVENANCE_OCCURRENCES, PROVENANCE_OCCURRENCES_SCHEMA),
+                (TablePath.PROVENANCE_CONTEXT, PROVENANCE_CONTEXT_SCHEMA),
+            ):
+                df = self.scan_table(table).collect()
+                if df.is_empty():
+                    continue
+                kept = df.filter(pl.col("unit_id").is_in(list(protected_unit_ids)))
+                dropped = df.height - kept.height
+                if dropped > 0:
+                    self._overwrite_table(table.value, kept, schema)
+                    removed_prov += dropped
+
+            occ_df = self.scan_table(TablePath.PROVENANCE_OCCURRENCES).collect()
+            protected_artifact_ids = set(occ_df["artifact_id"].to_list())
+
+            removed_art = 0
+            artifact_tables: list[tuple[str, dict[str, Any]]] = [
+                (TablePath.ARTIFACT_INDEX.value, ARTIFACT_INDEX_SCHEMA),
+                (TablePath.ARTIFACT_LOCATIONS.value, ARTIFACT_LOCATIONS_SCHEMA),
+            ]
+            for path in self._discover_content_tables():
+                artifact_tables.append((path, get_physical_schema_for_path(path)))
+
+            for path, schema in artifact_tables:
+                df = self.scan_table(path).collect()
+                if df.is_empty():
+                    continue
+                kept = df.filter(
+                    pl.col("artifact_id").is_in(list(protected_artifact_ids))
+                )
+                dropped = df.height - kept.height
+                if dropped > 0:
+                    self._overwrite_table(path, kept, schema)
+                    removed_art += dropped
+
+            # Sweep unreferenced carrier files under files_root/carriers and stray .tmp-* files.
+            locs_df = self.scan_table(TablePath.ARTIFACT_LOCATIONS).collect()
+            kept_uris = {
+                os.path.realpath(str(self.fs._strip_protocol(u)))
+                for u in locs_df["uri"].to_list()
+            }
+            removed_carriers = 0
+            removed_temps = 0
+            files_dir = Path(str(self.fs._strip_protocol(self.files_root)))
+            carriers_dir = files_dir / "carriers"
+            if files_dir.is_dir():
+                for fpath in list(files_dir.rglob("*")):
+                    if not fpath.is_file():
+                        continue
+                    if is_publication_temporary(fpath.name):
+                        fpath.unlink(missing_ok=True)
+                        removed_temps += 1
+            if carriers_dir.is_dir():
+                for fpath in list(carriers_dir.rglob("*")):
+                    if not fpath.is_file():
+                        continue
+                    if os.path.realpath(str(fpath)) not in kept_uris:
+                        fpath.unlink(missing_ok=True)
+                        removed_carriers += 1
+
+            vacuumed: list[str] = []
+            if vacuum:
+                all_tables = [
+                    t.value for t in FRAMEWORK_SCHEMAS
+                ] + self._discover_content_tables()
+                for path in sorted(set(all_tables)):
+                    dt = self.open_table(path)
+                    if dt is not None:
+                        dt.vacuum(
+                            retention_hours=0,
+                            enforce_retention_duration=False,
+                            dry_run=False,
+                        )
+                        dt.update_incremental()
+                        vacuumed.append(path)
+
+            return GCReport(
+                removed_provenance_rows=removed_prov,
+                removed_artifact_rows=removed_art,
+                removed_carrier_files=removed_carriers,
+                removed_temp_files=removed_temps,
+                vacuumed_tables=tuple(vacuumed),
+            )
+
+    def _overwrite_table(
+        self, table_path: str, frame: pl.DataFrame, schema: Mapping[str, Any]
+    ) -> None:
+        dt = self._tables.ensure_table(table_path, schema)
+        arrow_schema = polars_to_delta_arrow_schema(schema)
+        write_deltalake(
+            dt,
+            frame_to_delta_arrow(frame, arrow_schema),
+            mode="overwrite",
+            commit_properties=CommitProperties(max_commit_retries=0),
+        )
+        dt.update_incremental()
+        dt.create_checkpoint()
 
 
-def _group_steps_frame(
-    frame: pl.DataFrame,
-    by_step: dict[str, list[pl.DataFrame]],
-    by_owner: dict[str, list[pl.DataFrame]],
-) -> None:
-    if frame.is_empty():
-        return
-    sids = frame["step_run_id"].to_list()
-    if len(sids) == 1 or len(set(sids)) == 1:
-        by_step.setdefault(sids[0], []).append(frame)
-    else:
-        for part in frame.partition_by("step_run_id", maintain_order=True):
-            by_step.setdefault(part["step_run_id"][0], []).append(part)
-    owners = frame["logical_commit_id"].to_list()
-    non_null = {o for o in owners if o is not None}
-    if len(non_null) == 1 and None not in owners:
-        by_owner.setdefault(next(iter(non_null)), []).append(frame)
-    elif non_null:
-        for owner in non_null:
-            indices = [i for i, v in enumerate(owners) if v == owner]
-            by_owner.setdefault(owner, []).append(frame[indices])
+def _prune_empty_ancestors(directory: Path, *, levels: int) -> None:
+    current = directory
+    for _ in range(levels):
+        try:
+            current.rmdir()
+        except OSError:
+            break
+        current = current.parent

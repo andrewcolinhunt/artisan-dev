@@ -14,7 +14,11 @@ from fixtures.declared_pair_ops import (
     MonolithicDeclaredPairCommand,
     MonolithicDeclaredPairs,
 )
-from fixtures.retained_acceptance import admit_prepared_case, open_committer
+from fixtures.retained_acceptance import (
+    admit_prepared_case,
+    commit_receipt,
+    open_committer,
+)
 from fixtures.retained_results import RetainedCase
 
 from artisan.composites.base.compiler import compile_definition
@@ -70,10 +74,12 @@ def test_pairs_keep_exact_declared_parents_after_acceptance(
         }
         case = RetainedCase(executed.projection, boundary, executed.retained_artifacts)
         receipt = admit_prepared_case(committer, case)
-        committer.accept(receipt)
-    selected = RetainedReader(committer).read(receipt)
+        commit_receipt(committer, receipt)
+    selected = RetainedReader(committer).read_unit(receipt.delivery.delivery_id)
     assert selected.projection == executed.projection
-    outputs = selected.output("prediction")
+    outputs = next(
+        group.occurrences for group in selected.outputs if group.role == "prediction"
+    )
     assert len(outputs) == 2
     by_id = {item.address: item.artifact_id for item in selected.projection.occurrences}
     expected = {

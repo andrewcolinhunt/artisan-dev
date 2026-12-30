@@ -1,4 +1,4 @@
-"""Raw registrations survive source loss and interrupted exact table publication."""
+"""Raw registrations persist managed carriers and FileRef rows before curator execution."""
 
 from __future__ import annotations
 
@@ -8,45 +8,34 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-import polars as pl
 import pytest
 from fixtures.curator_steps import run_curator
 from fixtures.retained_acceptance import open_committer
-from fixtures.retained_readers import Backend, admit_read_case
-from fixtures.retained_results import RetainedCase
+from fixtures.retained_readers import Backend
 from fsspec.implementations.local import LocalFileSystem
-from pydantic import ValidationError
 
-from artisan.errors import ArtifactIntegrityError, StoreIntegrityError
-from artisan.execution.lineage.graph import OccurrenceGraph
+from artisan.errors import ArtifactIntegrityError
 from artisan.operations.curator.ingest_csv import IngestCSV
 from artisan.operations.curator.merge import Merge
 from artisan.schemas.artifact.file_ref import FileRefArtifact
-from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import TablePath
-from artisan.schemas.specs.output_spec import OutputSpec
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
-from artisan.storage.core.table_schemas import get_physical_schema_for_path
 from artisan.storage.io.carrier_reads import capture_managed_file
 from artisan.storage.io.input_registration import (
-    read_registered_inputs,
-    recover_input_registration,
+    RegisteredRawInputs,
     register_raw_inputs,
 )
-from artisan.storage.io.input_registration_plan import (
-    REGISTRATION_TABLES,
-    InputRegistrationPlan,
-    input_registration_digest,
-    read_input_registration,
-    registration_directory,
-)
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_store import initialize_framework_tables
-from artisan.utils.hashing import STREAM_CHUNK_BYTES, compute_content_digest
+from artisan.utils.hashing import STREAM_CHUNK_BYTES
 from artisan.utils.path import uri_join
 
 OWNER = "a" * 32
+REGISTRATION_TABLES = (
+    "artifacts/file_refs",
+    TablePath.ARTIFACT_LOCATIONS.value,
+    TablePath.ARTIFACT_INDEX.value,
+)
 
 
 class Interrupted(RuntimeError):
@@ -63,7 +52,7 @@ def _stop_at(event: str) -> Callable[[str], None]:
 
 def _register(
     committer: RetainedCommitter, backend: Backend, paths: list[str], **kwargs: Any
-) -> InputRegistrationPlan:
+) -> RegisteredRawInputs:
     return register_raw_inputs(
         committer,
         paths,
@@ -86,12 +75,21 @@ def _source(tmp_path: Path, name: str = "values.csv") -> Path:
     return path
 
 
-def _view(committer: RetainedCommitter) -> FixedStoreView:
-    return FixedStoreView(committer, capture_store_snapshot(committer))
+def _view(
+    committer: RetainedCommitter, *, unit_inputs: frozenset[str] | None = None
+) -> FixedStoreView:
+    view = FixedStoreView(committer, capture_store_snapshot(committer))
+    view.unit_inputs = unit_inputs
+    return view
 
 
-def _load(view: FixedStoreView, artifact_id: str) -> FileRefArtifact:
-    committer = view.committer
+def _load(
+    committer: RetainedCommitter,
+    artifact_id: str,
+    *,
+    unit_inputs: frozenset[str] | None = None,
+) -> FileRefArtifact:
+    view = _view(committer, unit_inputs=unit_inputs or frozenset({artifact_id}))
     store = ArtifactStore(
         committer.delta_root,
         files_root=committer.files_root,
@@ -104,75 +102,34 @@ def _load(view: FixedStoreView, artifact_id: str) -> FileRefArtifact:
     return result
 
 
-def test_registered_reader_keeps_one_snapshot_and_next_read_is_fresh(
-    backend_fs: Backend, tmp_path: Path
-) -> None:
-    committer = _open(backend_fs)
-    source = _source(tmp_path)
-    plan = _register(committer, backend_fs, [str(source), str(source)])
-    source.unlink()
-    path = uri_join(committer.delta_root, REGISTRATION_TABLES[0])
-    with committer._read_snapshot() as snapshot:
-        first = read_registered_inputs(snapshot, plan)
-        assert len(first) == 1
-        artifact = first[plan.inputs[0].artifact_id]
-        assert artifact.read_content(fs=committer.fs) == b"x\n1\n"
-        pl.read_delta(path, storage_options=committer.storage_options).with_columns(
-            pl.lit(99, dtype=pl.Int32).alias("origin_step_number")
-        ).write_delta(path, mode="overwrite", storage_options=committer.storage_options)
-        assert (
-            read_registered_inputs(snapshot, plan)[plan.inputs[0].artifact_id].to_row()
-            == artifact.to_row()
-        )
-    with committer._read_snapshot() as fresh, pytest.raises(StoreIntegrityError):
-        read_registered_inputs(fresh, plan)
-
-
-@pytest.mark.parametrize("event", ["plan", "planned"])
-def test_registered_reader_does_not_recover_incomplete_selection(
-    backend_fs: Backend, tmp_path: Path, event: str
-) -> None:
-    committer = _open(backend_fs)
-    with pytest.raises(Interrupted):
-        _register(
-            committer,
-            backend_fs,
-            [str(_source(tmp_path))],
-            checkpoint=_stop_at(event),
-        )
-    plan = read_input_registration(committer.delta_root, OWNER, committer.fs)
-    assert plan is not None
-    before = committer._controls()
-    with committer._read_snapshot() as snapshot, pytest.raises(StoreIntegrityError):
-        read_registered_inputs(snapshot, plan)
-    assert committer._controls().equals(before)
-
-
-def test_raw_registration_preserves_order_and_owns_copies(
+def test_raw_registration_preserves_order_owns_copies_and_stays_uncommitted(
     backend_fs: Backend, tmp_path: Path
 ) -> None:
     committer = _open(backend_fs)
     one, two = _source(tmp_path), _source(tmp_path, "other.csv")
     paths = [str(two), str(one), str(two)]
-    plan = _register(committer, backend_fs, paths)
-    assert [item.uri for item in plan.inputs] == paths
-    assert plan.inputs[0].artifact_id == plan.inputs[2].artifact_id
-    assert plan.inputs[0].artifact_id != plan.inputs[1].artifact_id
-    assert len(plan.carriers) == 1
-    assert all(table.row_count == 2 for table in plan.tables)
-    assert committer._controls()["commit_kind"].to_list() == ["input_registration"]
-    assert committer.journal.states(()) == {}
+    registered = _register(committer, backend_fs, paths)
+    assert [item.uri for item in registered.inputs] == paths
+    assert registered.inputs[0].artifact_id == registered.inputs[2].artifact_id
+    assert registered.inputs[0].artifact_id != registered.inputs[1].artifact_id
+    assert len(registered.artifacts) == 2
+
+    # Unconsumed raw registrations remain invisible to committed_index().
+    assert _view(committer).scan(TablePath.ARTIFACT_INDEX).collect().is_empty()
+    # Yet the Phase-2 rows exist in the physical tables without duplicates.
+    for table in REGISTRATION_TABLES:
+        assert committer.scan_table(table).collect().height == 2
+
     one.write_bytes(b"modified original\n")
     two.unlink()
-    for item in plan.inputs:
-        artifact = _load(_view(committer), item.artifact_id)
-        assert artifact.origin_step_number == 3
+    for item in registered.inputs:
+        assert registered.artifacts[item.artifact_id].origin_step_number == 3
+        artifact = _load(committer, item.artifact_id)
         assert artifact.path.startswith(committer.files_root + "/carriers/")
-        with capture_managed_file(_view(committer), artifact) as captured:
+        with capture_managed_file(
+            _view(committer, unit_inputs=frozenset({item.artifact_id})), artifact
+        ) as captured:
             assert captured.path.read_bytes() == b"x\n1\n"
-    assert _register(committer, backend_fs, paths) == plan
-    with pytest.raises(StoreIntegrityError, match="ordered acquisition"):
-        _register(committer, backend_fs, list(reversed(paths[:2])))
 
 
 @pytest.mark.parametrize(
@@ -192,10 +149,10 @@ def test_registration_retains_complete_filename_after_source_loss(
 ) -> None:
     committer = _open(backend_fs)
     source = _source(tmp_path, filename)
-    plan = _register(committer, backend_fs, [str(source)])
+    registered = _register(committer, backend_fs, [str(source)])
     source.unlink()
     reopened = _open(backend_fs, initialize=False)
-    artifact = _load(_view(reopened), plan.inputs[0].artifact_id)
+    artifact = _load(reopened, registered.inputs[0].artifact_id)
     assert artifact.original_name == stem
     assert artifact.extension == extension
     assert artifact.original_name + artifact.extension == filename
@@ -206,14 +163,19 @@ def test_registration_retains_complete_filename_after_source_loss(
     )
     assert destination.name == filename
     assert destination.read_bytes() == b"x\n1\n"
-    assert artifact.artifact_id == plan.inputs[0].artifact_id
+    assert artifact.artifact_id == registered.inputs[0].artifact_id
 
 
 @pytest.mark.parametrize(
     "boundary",
-    ["plan", "planned", *(f"table:{path}" for path in REGISTRATION_TABLES), "complete"],
+    [
+        "captured",
+        "phase1_files",
+        "table:artifacts/file_refs",
+        "table:artifacts/locations",
+    ],
 )
-def test_registration_recovers_exact_effects_without_sources(
+def test_registration_interruption_recovers_cleanly_on_retry_without_duplicates(
     backend_fs: Backend, tmp_path: Path, boundary: str
 ) -> None:
     committer = _open(backend_fs)
@@ -222,37 +184,33 @@ def test_registration_recovers_exact_effects_without_sources(
         _register(
             committer, backend_fs, [str(source)] * 2, checkpoint=_stop_at(boundary)
         )
-    selected = read_input_registration(committer.delta_root, OWNER, committer.fs)
-    assert selected is not None
-    visible = _view(committer).scan(TablePath.ARTIFACT_INDEX).collect()
-    assert visible.height == int(boundary == "complete")
-    source.unlink()
+    # Never visible to external readers before a consuming curator settles.
+    assert _view(committer).scan(TablePath.ARTIFACT_INDEX).collect().is_empty()
+
     reopened = _open(backend_fs, initialize=False)
-    assert recover_input_registration(reopened, OWNER) == selected
-    assert recover_input_registration(reopened, OWNER) == selected
+    registered = _register(reopened, backend_fs, [str(source)] * 2)
+    source.unlink()
     for path in REGISTRATION_TABLES:
-        assert reopened._snapshot(path).delta.to_pyarrow_table().num_rows == 1
+        assert reopened.scan_table(path).collect().height == 1
     assert (
-        _load(_view(reopened), selected.inputs[0].artifact_id).read_content(
-            fs=reopened.fs
-        )
+        _load(reopened, registered.inputs[0].artifact_id).read_content(fs=reopened.fs)
         == b"x\n1\n"
     )
 
 
-def test_cancellation_before_plan_leaves_no_visible_registration(
+def test_cancellation_before_persistence_leaves_no_rows(
     backend_fs: Backend, tmp_path: Path
 ) -> None:
     committer = _open(backend_fs)
     source = _source(tmp_path)
-    prepared = False
+    captured = False
 
     def checkpoint(event: str) -> None:
-        nonlocal prepared
-        prepared |= event == "prepared"
+        nonlocal captured
+        captured |= event == "captured"
 
     def check() -> None:
-        if prepared:
+        if captured:
             raise CancelledError
 
     with pytest.raises(CancelledError):
@@ -263,151 +221,36 @@ def test_cancellation_before_plan_leaves_no_visible_registration(
             check_cancelled=check,
             checkpoint=checkpoint,
         )
-    assert read_input_registration(committer.delta_root, OWNER, committer.fs) is None
-    assert committer._controls().is_empty()
-    assert _view(committer).scan(TablePath.ARTIFACT_INDEX).collect().is_empty()
+    for table in REGISTRATION_TABLES:
+        assert committer.scan_table(table).collect().is_empty()
+    assert not committer.fs.exists(committer.files_root)
+
     source.write_bytes(b"new acquisition\n")
-    plan = _register(committer, backend_fs, [str(source)])
+    registered = _register(committer, backend_fs, [str(source)])
     assert (
-        _load(_view(committer), plan.inputs[0].artifact_id).read_content(
-            fs=committer.fs
-        )
+        _load(committer, registered.inputs[0].artifact_id).read_content(fs=committer.fs)
         == b"new acquisition\n"
     )
 
 
-def test_existing_content_retains_original_physical_owner_and_origin(
+def test_existing_content_retains_original_origin_without_duplication(
     backend_fs: Backend, tmp_path: Path
 ) -> None:
     committer = _open(backend_fs)
     source = _source(tmp_path)
-    first = _register(committer, backend_fs, [str(source)])
+    first = _register(committer, backend_fs, [str(source)], step_number=3)
     second = _register(
         committer, backend_fs, [str(source)] * 2, step_run_id="b" * 32, step_number=9
     )
-    assert (
-        second.expected_origin(REGISTRATION_TABLES[0], (first.inputs[0].artifact_id,))
-        == 3
-    )
+    assert second.inputs[0].artifact_id == first.inputs[0].artifact_id
     for path in REGISTRATION_TABLES:
-        rows = committer._snapshot(path).delta.to_pyarrow_table().to_pylist()
-        assert len(rows) == 1
-        assert rows[0]["logical_commit_id"] == first.logical_commit_id
-    assert recover_input_registration(committer, second.step_run_id) == second
-
-
-def test_incomplete_foreign_registration_cannot_be_adopted(
-    backend_fs: Backend, tmp_path: Path
-) -> None:
-    committer = _open(backend_fs)
-    source = _source(tmp_path)
-    with pytest.raises(Interrupted):
-        _register(
-            committer,
-            backend_fs,
-            [str(source)],
-            checkpoint=_stop_at("table:artifacts/file_refs"),
-        )
-    with pytest.raises(StoreIntegrityError, match="incomplete"):
-        _register(committer, backend_fs, [str(source)], step_run_id="b" * 32)
-    assert read_input_registration(committer.delta_root, "b" * 32, committer.fs) is None
-    recover_input_registration(committer, OWNER)
-    _register(committer, backend_fs, [str(source)], step_run_id="b" * 32)
-
-
-def _interrupt_two_registrations(
-    committer: RetainedCommitter, backend: Backend, source: Path
-) -> tuple[str, str]:
-    """Stop one registration before its rows, then another of the same file after."""
-    owners = (OWNER, "b" * 32)
-    for owner, step, event in (
-        (owners[0], 3, "plan"),
-        (owners[1], 9, f"table:{REGISTRATION_TABLES[-1]}"),
-    ):
-        with pytest.raises(Interrupted):
-            _register(
-                committer,
-                backend,
-                [str(source)],
-                step_run_id=owner,
-                step_number=step,
-                checkpoint=_stop_at(event),
-            )
-    return owners
-
-
-@pytest.mark.parametrize("rows_first", [False, True])
-def test_two_interrupted_registrations_of_one_file_recover_in_either_order(
-    backend_fs: Backend, tmp_path: Path, rows_first: bool
-) -> None:
-    committer = _open(backend_fs)
-    source = _source(tmp_path)
-    owners = _interrupt_two_registrations(committer, backend_fs, source)
-    source.unlink()
-    order = tuple(reversed(owners)) if rows_first else owners
-    plans = [recover_input_registration(committer, owner) for owner in order]
-
-    for path in REGISTRATION_TABLES:
-        rows = committer._snapshot(path).delta.to_pyarrow_table().to_pylist()
-        assert [row["logical_commit_id"] for row in rows] == [
-            plans[0].logical_commit_id
-        ]
-    for plan in plans:
-        artifact_id = plan.inputs[0].artifact_id
-        with committer._read_snapshot() as snapshot:
-            read = read_registered_inputs(snapshot, plan)[artifact_id]
-        assert read.read_content(fs=committer.fs) == b"x\n1\n"
-        assert (
-            _load(_view(committer), artifact_id).origin_step_number
-            == plans[0].step_number
-        )
-        assert recover_input_registration(committer, plan.step_run_id) == plan
-
-
-def test_registration_rejects_different_rows_of_an_interrupted_registration(
-    backend_fs: Backend, tmp_path: Path
-) -> None:
-    committer = _open(backend_fs)
-    first, _ = _interrupt_two_registrations(committer, backend_fs, _source(tmp_path))
-    path = uri_join(committer.delta_root, REGISTRATION_TABLES[0])
-    pl.read_delta(path, storage_options=committer.storage_options).with_columns(
-        pl.lit("other").alias("original_name")
-    ).write_delta(path, mode="overwrite", storage_options=committer.storage_options)
-
-    with pytest.raises(StoreIntegrityError, match="conflicting values"):
-        recover_input_registration(committer, first)
-    assert set(committer._controls()["state"]) == {"planned"}
-
-
-@pytest.mark.parametrize("corruption", ["carrier", "table", "protected_origin"])
-def test_registration_rejects_changed_persisted_evidence(
-    backend_fs: Backend, tmp_path: Path, corruption: str
-) -> None:
-    committer = _open(backend_fs)
-    source = _source(tmp_path)
-    plan = _register(committer, backend_fs, [str(source)])
-    if corruption == "carrier":
-        committer.fs.pipe_file(
-            uri_join(committer.files_root, plan.carriers[0].relative_path), b"corrupt"
-        )
-    elif corruption == "table":
-        path = uri_join(
-            registration_directory(committer.delta_root, OWNER),
-            plan.tables[0].files[0].relative_path,
-        )
-        committer.fs.pipe_file(path, b"not parquet")
-    else:
-        path = uri_join(committer.delta_root, REGISTRATION_TABLES[0])
-        pl.read_delta(path, storage_options=committer.storage_options).with_columns(
-            pl.lit(99, dtype=pl.Int32).alias("origin_step_number")
-        ).write_delta(path, mode="overwrite", storage_options=committer.storage_options)
-    with pytest.raises(
-        (StoreIntegrityError, ArtifactIntegrityError, OSError, ValueError)
-    ):
-        recover_input_registration(committer, OWNER)
-    if corruption == "protected_origin":
-        with pytest.raises(StoreIntegrityError, match="origin|conflict"):
-            _register(committer, backend_fs, [str(source)], step_run_id="b" * 32)
+        assert committer.scan_table(path).collect().height == 1
+    assert committer.scan_table("artifacts/file_refs").collect()[
+        "origin_step_number"
+    ].to_list() == [3]
+    assert committer.scan_table(TablePath.ARTIFACT_INDEX).collect()[
+        "origin_step_number"
+    ].to_list() == [3]
 
 
 def test_all_raw_sources_validate_before_any_registration(
@@ -417,8 +260,9 @@ def test_all_raw_sources_validate_before_any_registration(
     source = _source(tmp_path)
     with pytest.raises(ArtifactIntegrityError, match="Invalid raw inputs"):
         _register(committer, backend_fs, [str(source), str(tmp_path / "missing")])
-    assert not committer.fs.exists(registration_directory(committer.delta_root, OWNER))
-    assert committer._controls().is_empty()
+    for table in REGISTRATION_TABLES:
+        assert committer.scan_table(table).collect().is_empty()
+    assert not committer.fs.exists(committer.files_root)
 
 
 def test_mixed_local_and_storage_sources_use_individual_filesystems(
@@ -429,46 +273,27 @@ def test_mixed_local_and_storage_sources_use_individual_filesystems(
     source = _source(tmp_path)
     remote = uri_join(root, "remote.csv")
     fs.pipe_file(remote, b"remote\n2\n")
-    plan = _register(committer, backend_fs, [str(source), remote, str(source)])
-    assert len(plan.inputs) == 3
-    assert len(plan.carriers) == 2
+    registered = _register(committer, backend_fs, [str(source), remote, str(source)])
+    assert len(registered.inputs) == 3
+    assert len(registered.artifacts) == 2
     assert [
-        _load(_view(committer), item.artifact_id).read_content(fs=fs)
-        for item in plan.inputs
+        _load(committer, item.artifact_id).read_content(fs=fs)
+        for item in registered.inputs
     ] == [b"x\n1\n", b"remote\n2\n", b"x\n1\n"]
 
 
-@pytest.mark.parametrize("field", ["inputs", "external_bindings", "carriers", "tables"])
-def test_registration_plan_rejects_missing_exact_membership(
-    tmp_path: Path, field: str
-) -> None:
-    from fsspec.implementations.local import LocalFileSystem
-
-    from artisan.schemas.execution.storage_config import StorageConfig
-
-    backend = LocalFileSystem(), StorageConfig(), str(tmp_path)
-    committer = _open(backend)
-    plan = _register(committer, backend, [str(_source(tmp_path))])
-    payload = plan.model_dump(mode="json", exclude={"plan_digest"})
-    payload[field] = []
-    payload["plan_digest"] = input_registration_digest(payload)
-    with pytest.raises(ValidationError):
-        InputRegistrationPlan.model_validate(payload)
-
-
 @pytest.mark.parametrize("ingest", [True, False])
-def test_registered_inputs_are_read_by_a_curator(
+def test_raw_inputs_are_registered_and_read_by_a_curator(
     backend_fs: Backend, tmp_path: Path, ingest: bool
 ) -> None:
     committer = _open(backend_fs)
     source = _source(tmp_path)
-    registered = _register(committer, backend_fs, [str(source)] * 2)
-    source.unlink()
     step = run_curator(
         committer,
         IngestCSV if ingest else Merge,
-        {"file": [item.artifact_id for item in registered.inputs]},
+        [str(source), str(source)],
     )
+    source.unlink()
     outputs = step.outputs["csv" if ingest else "merged"]
     assert [
         item.artifact.read_content(fs=committer.fs)
@@ -476,37 +301,8 @@ def test_registered_inputs_are_read_by_a_curator(
         else item.artifact.content
         for item in outputs
     ] == [b"x\n1\n"] * 2
-
-
-def test_registration_preserves_preexisting_standalone_origin(
-    backend_fs: Backend, tmp_path: Path
-) -> None:
-    committer = _open(backend_fs)
-    source = _source(tmp_path)
-    artifact = FileRefArtifact.draft(
-        str(source),
-        compute_content_digest(b"x\n1\n"),
-        4,
-        original_name="values",
-        extension=".csv",
-    ).finalize()
-    graph = OccurrenceGraph()
-    address = graph.add_input("file", artifact)
-    case = RetainedCase(
-        graph.project({"file": [address]}, {"file": OutputSpec()}),
-        {address: artifact},
-        {},
-    )
-    _, receipt = admit_read_case(committer, case, step_run_id="c" * 32)
-    committer.accept(receipt)
-    plan = _register(committer, backend_fs, [str(source)])
-    assert (
-        plan.expected_origin(REGISTRATION_TABLES[0], (plan.inputs[0].artifact_id,))
-        is None
-    )
-    assert (
-        _load(_view(committer), plan.inputs[0].artifact_id).origin_step_number is None
-    )
+    # Once the consuming curator settles, artifacts are visible in committed_index().
+    assert not _view(committer).scan(TablePath.ARTIFACT_INDEX).collect().is_empty()
 
 
 def test_empty_raw_file_has_complete_managed_publication(
@@ -515,16 +311,11 @@ def test_empty_raw_file_has_complete_managed_publication(
     committer = _open(backend_fs)
     source = tmp_path / "empty.bin"
     source.write_bytes(b"")
-    plan = _register(committer, backend_fs, [str(source)])
-    assert plan.carriers[0].size_bytes == 0
+    registered = _register(committer, backend_fs, [str(source)])
     source.unlink()
-    assert recover_input_registration(committer, OWNER) == plan
-    assert (
-        _load(_view(committer), plan.inputs[0].artifact_id).read_content(
-            fs=committer.fs
-        )
-        == b""
-    )
+    loaded = _load(committer, registered.inputs[0].artifact_id)
+    assert loaded.size_bytes == 0
+    assert loaded.read_content(fs=committer.fs) == b""
 
 
 def test_failed_source_copy_does_not_publish_partial_registration(
@@ -549,38 +340,12 @@ def test_failed_source_copy_does_not_publish_partial_registration(
     monkeypatch.setattr(module, "compute_stream_digest", fail_second)
     with pytest.raises(ArtifactIntegrityError, match="Cannot capture raw input"):
         _register(committer, backend_fs, [str(one), str(two)])
-    assert committer._controls().is_empty()
-    assert not committer.fs.exists(registration_directory(committer.delta_root, OWNER))
+    for table in REGISTRATION_TABLES:
+        assert committer.scan_table(table).collect().is_empty()
+    assert not committer.fs.exists(committer.files_root)
+
     monkeypatch.setattr(module, "compute_stream_digest", digest)
     assert len(_register(committer, backend_fs, [str(one), str(two)]).inputs) == 2
-
-
-def test_registration_cannot_own_other_rows_in_current_or_frozen_views(
-    backend_fs: Backend, tmp_path: Path
-) -> None:
-    committer = _open(backend_fs)
-    plan = _register(committer, backend_fs, [str(_source(tmp_path))])
-    initialize_framework_tables(committer)
-    table = ArtifactTypeDef.get_table_path("metric")
-    committer.create_table(table)
-    path = uri_join(committer.delta_root, table)
-    schema = get_physical_schema_for_path(table)
-    row = {"artifact_id": "e" * 32, "logical_commit_id": plan.logical_commit_id}
-    pl.DataFrame([row], schema=schema).write_delta(
-        path, mode="append", storage_options=committer.storage_options
-    )
-    frozen = _view(committer)
-    with pytest.raises(StoreIntegrityError, match="undeclared"):
-        frozen.scan(table).collect()
-    with pytest.raises(StoreIntegrityError, match="unplanned"):
-        recover_input_registration(committer, OWNER)
-    pl.DataFrame(schema=schema).write_delta(
-        path, mode="overwrite", storage_options=committer.storage_options
-    )
-    assert recover_input_registration(committer, OWNER) == plan
-    assert _view(committer).scan(table).collect().is_empty()
-    with pytest.raises(StoreIntegrityError, match="undeclared"):
-        frozen.scan(table).collect()
 
 
 def test_cancellation_interrupts_source_capture_between_bounded_reads(
@@ -619,17 +384,5 @@ def test_cancellation_interrupts_source_capture_between_bounded_reads(
     with pytest.raises(CancelledError):
         _register(committer, backend_fs, [str(source)], check_cancelled=check)
     assert reads == [STREAM_CHUNK_BYTES]
-    assert committer._controls().is_empty()
-    assert read_input_registration(committer.delta_root, OWNER, committer.fs) is None
-
-
-@pytest.mark.parametrize("payload", [b"{broken", b"{}"])
-def test_read_input_registration_wraps_malformed_json_as_store_integrity_error(
-    tmp_path: Path, payload: bytes
-) -> None:
-    plan_path = tmp_path / "_artisan" / "input-registrations" / OWNER / "plan.json"
-    plan_path.parent.mkdir(parents=True)
-    plan_path.write_bytes(payload)
-
-    with pytest.raises(StoreIntegrityError, match="Registration plan is malformed"):
-        read_input_registration(str(tmp_path), OWNER, LocalFileSystem())
+    for table in REGISTRATION_TABLES:
+        assert committer.scan_table(table).collect().is_empty()

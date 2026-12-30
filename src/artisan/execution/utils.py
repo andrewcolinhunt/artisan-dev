@@ -11,7 +11,6 @@ from artisan.execution.exceptions import PassthroughValidationError
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.execution.cache_reuse import CACHE_REUSE_KEY
 from artisan.schemas.execution.curator_result import PassthroughResult
-from artisan.schemas.execution.step_admission import ADMISSION_DIGEST
 from artisan.schemas.specs.output_spec import OutputSpec
 
 _RESERVED_METADATA = {
@@ -21,7 +20,6 @@ _RESERVED_METADATA = {
     "cancelled",
     "skipped",
     CACHE_REUSE_KEY,
-    ADMISSION_DIGEST,
 }
 
 

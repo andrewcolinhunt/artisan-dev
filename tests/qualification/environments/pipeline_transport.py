@@ -32,8 +32,7 @@ from artisan.orchestration.runners.local import LocalRunner
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
-from artisan.storage.core.retained_reader import AcceptedArtifact
-from artisan.storage.io.admission import read_admission_record
+from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReader
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import open_configured_store
 from artisan.utils.hashing import canonical_json_bytes
@@ -87,7 +86,6 @@ def _execution_report(
         else None,
         "software_digest": handle.attempt.software_digest,
         "software_cacheable": handle.attempt.software_cacheable,
-        "admission_digest": tracker.read_admission(state.step_run_id).digest,
         "worker_interpreter": str(worker.executable),
         "worker_packages": [
             {"name": package.name, "version": package.version, "digest": package.digest}
@@ -232,15 +230,26 @@ def _verify_inputs(
     imported: AcceptedArtifact,
     transformed: AcceptedArtifact,
 ) -> None:
+    del tracker
+    import polars as pl
+
+    from artisan.schemas.enums import TablePath
+
+    reader = RetainedReader(store)
     producers = {}
     for step in (result, merged):
         assert step.step_run_id is not None
-        (reference,) = tracker.read_admission(step.step_run_id).assignments
-        record = read_admission_record(
-            reference, delta_root=store.delta_root, fs=store.fs
+        unit_ids = (
+            store.scan_table(TablePath.UNITS)
+            .filter(pl.col("step_run_id") == step.step_run_id)
+            .select("unit_id")
+            .collect()["unit_id"]
+            .to_list()
         )
+        (unit_id,) = unit_ids
+        accepted = reader.read_unit(unit_id, recorded=True)
         producers[step.step_name] = [
-            item.producer for item in record.boundary.input_attribution
+            item.producer for item in accepted.projection.input_attribution
         ]
     assert producers == {
         DataTransformer.name: [imported.reference],

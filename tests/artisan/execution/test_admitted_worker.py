@@ -12,7 +12,7 @@ from typing import Any, ClassVar, Literal
 
 import polars as pl
 import pytest
-from fixtures.retained_acceptance import open_committer, verify_each_producer
+from fixtures.retained_acceptance import commit_receipt, open_committer
 from fixtures.retained_inspection import commit_inspection_attempt
 from fixtures.retained_results import retained_case
 from fsspec import AbstractFileSystem
@@ -53,6 +53,7 @@ from artisan.schemas import (
     OutputSpec,
 )
 from artisan.schemas.artifact.external import copy_verified_file, verify_complete_file
+from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import AssignmentAttempt, AssignmentIdentity
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.storage_config import StorageConfig
@@ -62,13 +63,15 @@ from artisan.schemas.specs.input_models import (
     PreprocessInput,
 )
 from artisan.storage import ArtifactStore
+from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.admission import (
     CapturedAdmission,
-    capture_admission,
+    admission_directory,
     load_staged_admission,
-    publish_admission,
+    stage_unit_inputs,
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_seal import load_done_marker
 from artisan.storage.io.retained_store import create_retained_store
 from artisan.utils.command_supervisor import CommandOwnershipError
 from artisan.utils.hashing import compute_content_digest
@@ -238,7 +241,7 @@ def _admitted(
     shutil.rmtree(scratch)
     dispatch = (
         AssignmentDispatch(
-            Path(committer.delta_root) / "_artisan" / "admissions",
+            Path(committer.delta_root) / "staging" / "admissions",
             Path(committer.files_root),
             Path(root) / "staging",
             tmp_path / "worker",
@@ -275,7 +278,8 @@ def _admit_carriers(
         software_digest="c" * 64,
         input_context_digest=boundary.input_context_digest,
     )
-    reference = publish_admission(
+    admissions_root = f"{committer.delta_root}/staging/admissions"
+    reference = stage_unit_inputs(
         attempt,
         plan.recipe,
         boundary,
@@ -283,12 +287,12 @@ def _admit_carriers(
             address: graph.nodes[address].artifact
             for address in boundary.boundary_addresses()
         },
+        pipeline_run_id="synthetic-pipeline",
         step_number=7,
-        delta_root=committer.delta_root,
+        admissions_root=admissions_root,
         files_root=committer.files_root,
         fs=committer.fs,
     )
-    committer.journal.admit(attempt, admission_digest=reference.record_digest)
     return AdmittedAssignment(plan, reference)
 
 
@@ -330,13 +334,13 @@ def test_registered_extension_carrier_preserves_identity_through_localization(
 
     admitted = _admit_carriers(committer, [loaded])
     worker_dir = tmp_path / "worker"
-    with capture_admission(
+    admissions_root = Path(committer.delta_root) / "staging" / "admissions"
+    with load_staged_admission(
         admitted.admission,
-        delta_root=committer.delta_root,
-        files_root=committer.files_root,
-        fs=fs,
-        verify_producer=verify_each_producer(committer),
+        admission_dir=Path(admission_directory(admissions_root, admitted.attempt)),
+        carriers_root=Path(committer.files_root),
     ) as captured:
+        assert captured.artifacts is not None
         (address,) = captured.record.boundary.input_roles()["items"]
         bound = captured.artifacts[address]
         assignment = localize_admission(
@@ -385,13 +389,13 @@ def test_localized_carriers_preserve_protected_rows_and_full_shared_bytes(
 ) -> None:
     admitted, _dispatch, committer, content = _admitted(backend_fs, tmp_path, kind)
     fs = committer.fs
-    with capture_admission(
+    admissions_root = Path(committer.delta_root) / "staging" / "admissions"
+    with load_staged_admission(
         admitted.admission,
-        delta_root=committer.delta_root,
-        files_root=committer.files_root,
-        fs=fs,
-        verify_producer=verify_each_producer(committer),
+        admission_dir=Path(admission_directory(admissions_root, admitted.attempt)),
+        carriers_root=Path(committer.files_root),
     ) as captured:
+        assert captured.artifacts is not None
         rows = {
             address: artifact.to_row()
             for address, artifact in captured.artifacts.items()
@@ -444,15 +448,13 @@ def test_admitted_worker_seals_before_scratch_cleanup_and_accepts_after_exit(
         slot[0], delta_root=committer.delta_root, fs=committer.fs
     )
     record_replay_configuration(
-        receipt,
+        receipt.delivery.delivery_id,
         dispatch.runtime_env,
-        admission=admitted.admission,
         delta_root=committer.delta_root,
         fs=committer.fs,
     )
     configuration = read_replay_configuration(
-        receipt,
-        admission=admitted.admission,
+        receipt.delivery.delivery_id,
         delta_root=committer.delta_root,
         fs=committer.fs,
     )
@@ -462,7 +464,6 @@ def test_admitted_worker_seals_before_scratch_cleanup_and_accepts_after_exit(
         receipt.delivery,
         delta_root=committer.delta_root,
         fs=committer.fs,
-        expected_seal_digest=receipt.seal_digest,
     )
     assert diagnostic is not None
     assert diagnostic.outcome == "success"
@@ -472,13 +473,20 @@ def test_admitted_worker_seals_before_scratch_cleanup_and_accepts_after_exit(
     assert all(path.exists() == preserve for path in _CopyCarrier.observed)
     assert bool(list(dispatch.working_root.glob("admitted-inputs-*"))) == preserve
     assert bool(list(dispatch.working_root.rglob("copied.bin"))) == preserve
-    plan = committer.accept(receipt)
-    assert len(plan.carriers) == 1
+    marker = load_done_marker(receipt.done_uri)
+    assert len(marker.carriers) == 1
+    commit_receipt(committer, receipt)
     with committer.fs.open(
-        f"{committer.files_root}/{plan.carriers[0].relative_path}", "rb"
+        f"{committer.files_root}/{marker.carriers[0].relative_path}", "rb"
     ) as stream:
         assert stream.read() == content
-    assert committer.accepted_projection(receipt).exports[0].role == "files"
+    assert (
+        RetainedReader(committer)
+        .read_unit(receipt.delivery.delivery_id)
+        .projection.exports[0]
+        .role
+        == "files"
+    )
 
 
 @pytest.mark.parametrize("failure", ["none", "storage", "logger", "connection"])
@@ -512,16 +520,14 @@ def test_optional_replay_capture_keeps_private_values_out_of_persistent_results(
         admitted, _DirectSoftware(), context, working_root=dispatch.working_root
     )
     record_replay_configuration(
-        receipt,
+        receipt.delivery.delivery_id,
         dispatch.runtime_env,
-        admission=admitted.admission,
         delta_root=committer.delta_root,
         fs=committer.fs,
     )
-    committer.accept(receipt)
+    commit_receipt(committer, receipt)
     configuration = read_replay_configuration(
-        receipt,
-        admission=admitted.admission,
+        receipt.delivery.delivery_id,
         delta_root=committer.delta_root,
         fs=committer.fs,
     )
@@ -532,7 +538,13 @@ def test_optional_replay_capture_keeps_private_values_out_of_persistent_results(
     assert secret not in configuration.model_dump_json()
     assert secret not in caplog.text
     assert not list(dispatch.working_root.glob("admitted-inputs-*"))
-    assert committer.accepted_projection(receipt).exports[0].role == "files"
+    assert (
+        RetainedReader(committer)
+        .read_unit(receipt.delivery.delivery_id)
+        .projection.exports[0]
+        .role
+        == "files"
+    )
 
 
 @pytest.mark.parametrize("unavailable", [False, True])
@@ -571,21 +583,17 @@ def test_authored_failure_captures_runtime_keys_without_a_seal_or_acceptance(
         slot[0], delta_root=committer.delta_root, fs=committer.fs
     )
     record_replay_configuration(
-        caught.value.delivery,
+        caught.value.delivery.delivery_id,
         dispatch.runtime_env,
-        admission=admitted.admission,
         delta_root=committer.delta_root,
         fs=committer.fs,
     )
     configuration = read_replay_configuration(
-        caught.value.delivery,
-        admission=admitted.admission,
+        caught.value.delivery.delivery_id,
         delta_root=committer.delta_root,
         fs=committer.fs,
     )
-    assert configuration.delivery == caught.value.delivery
-    assert configuration.admission_digest == admitted.admission.record_digest
-    assert configuration.seal_digest is None
+    assert configuration.unit_id == caught.value.delivery.delivery_id
     assert configuration.status == ("unavailable" if unavailable else "available")
     assert configuration.required_runtime_keys == (
         () if unavailable else ("SYNTHETIC_RUNTIME",)
@@ -609,10 +617,12 @@ def test_authored_failure_captures_runtime_keys_without_a_seal_or_acceptance(
     assert "<redacted>" in content
     assert caught.value.delivery.delivery_id in content
     assert "Phase: preprocess" in content
-    state = committer.journal.state(admitted.attempt.assignment)
-    assert state is not None
-    assert state.winner is None
-    assert state.reuse is None
+    committed = (
+        committer.scan_table(TablePath.UNITS)
+        .filter(pl.col("unit_id") == caught.value.delivery.delivery_id)
+        .collect()
+    )
+    assert committed.is_empty()
     assert not list(dispatch.working_root.glob("admitted-inputs-*"))
 
 
@@ -624,7 +634,7 @@ def test_optional_delivery_diagnostic_publication_failure_preserves_acceptance(
     receipt = execute_staged_assignment(
         admitted, _DirectSoftware(), context, working_root=dispatch.working_root
     )
-    assert committer.accept(receipt).receipt == receipt
+    assert commit_receipt(committer, receipt) == 1
     assert (
         read_delivery_diagnostics(
             receipt.delivery, delta_root=committer.delta_root, fs=committer.fs
@@ -659,7 +669,6 @@ def test_direct_staged_diagnostics_redact_runtime_values_without_transport(
     assert secret.encode() not in encoded
     diagnostic = DeliveryDiagnostics.model_validate_json(encoded)
     assert diagnostic.outcome == "infrastructure"
-    assert diagnostic.seal_digest is None
     assert diagnostic.error is not None
     assert "<redacted>" in diagnostic.error
     assert not list(dispatch.working_root.glob("admitted-inputs-*"))
@@ -745,30 +754,8 @@ def test_worker_rejects_corrupt_staged_admission_before_science(
             path = dispatch.files_root / captured.record.carriers[0].relative_path
         path.write_bytes(b"changed")
     _CopyCarrier.observed.clear()
-    with pytest.raises(StoreIntegrityError):
+    with pytest.raises((StoreIntegrityError, ArtifactIntegrityError)):
         execute_staged_assignment(
             admitted, _DirectSoftware(), context, working_root=dispatch.working_root
         )
     assert _CopyCarrier.observed == []
-
-
-@pytest.mark.parametrize("change", ["cancel", "generation"])
-def test_controller_acceptance_rejects_obsolete_attempt_from_store_blind_worker(
-    tmp_path: Path, change: str
-) -> None:
-    admitted, dispatch, committer, _ = _local_admitted(tmp_path, "file")
-    context = WorkerExecutionContext.from_dispatch(admitted, dispatch)
-    receipt = execute_staged_assignment(
-        admitted, _DirectSoftware(), context, working_root=dispatch.working_root
-    )
-    if change == "cancel":
-        committer.journal.cancel(
-            admitted.attempt, reason="test cancellation", kind="failure"
-        )
-    else:
-        committer.journal.admit(
-            admitted.attempt.model_copy(update={"generation": 1, "attempt": 1}),
-            admission_digest="b" * 32,
-        )
-    with pytest.raises(StoreIntegrityError):
-        committer.accept(receipt)

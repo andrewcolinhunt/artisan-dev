@@ -6,15 +6,21 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from fixtures.candidate_outputs import prepare_scientific
+from fixtures.candidate_outputs import (
+    lookup_prepared_step_hit,
+    prepare_scientific,
+    publish_prepared_step,
+    reuse_prepared_step,
+)
+from fixtures.retained_acceptance import commit_receipt
 from fixtures.retained_inspection import commit_inspection_attempt, inspection_store
-from fixtures.retained_readers import lookup_step_hit
 from fixtures.retained_results import retained_case
 
 from artisan.errors import OutcomeSelectionError
 from artisan.execution.recording.delivery_diagnostics import (
     publish_delivery_diagnostics,
 )
+from artisan.orchestration.engine.retained_step_results import StepUnitFailure
 from artisan.schemas.enums import CachePolicy
 from artisan.schemas.execution.assignment import DeliveryIdentity
 from artisan.schemas.execution.delivery_diagnostics import (
@@ -22,7 +28,6 @@ from artisan.schemas.execution.delivery_diagnostics import (
     ExecutionResourcesObservation,
 )
 from artisan.schemas.execution.gpu import ObservedGPUHost
-from artisan.storage.io.step_result_plan import StepUnitFailure
 from artisan.visualization import inspect_executions
 
 
@@ -33,10 +38,11 @@ def test_inspect_executions_covers_succeeded_failed_cached_and_telemetry(
     committer = inspection_store(root)
     case = retained_case(tmp_path, kind="alias")
     source, admission, receipts = prepare_scientific(committer, case, count=3)
-    committer.accept(receipts[0])
+    commit_receipt(committer, receipts[0])
     failed = DeliveryIdentity.new(admission.assignments[1].attempt)
-    source.publish_step_result(
-        admission.step_run_id,
+    publish_prepared_step(
+        source,
+        admission,
         failures={
             1: StepUnitFailure(error="scientific failure", failed_delivery=failed),
             2: StepUnitFailure(error="crashed without delivery"),
@@ -61,7 +67,6 @@ def test_inspect_executions_covers_succeeded_failed_cached_and_telemetry(
         DeliveryDiagnostics(
             delivery=receipts[0].delivery,
             timestamp_start=datetime(2026, 1, 1, tzinfo=UTC),
-            seal_digest=receipts[0].seal_digest,
             outcome="success",
             cleanup="closed",
             duration_seconds=2.5,
@@ -104,11 +109,11 @@ def test_inspect_executions_covers_succeeded_failed_cached_and_telemetry(
     reused_tracker, reused_admission, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=3
     )
-    hit = lookup_step_hit(
-        reused_tracker, reused_admission.step_run_id, CachePolicy.STEP_COMPLETED
+    hit = lookup_prepared_step_hit(
+        reused_tracker, reused_admission, CachePolicy.STEP_COMPLETED
     )
     assert hit is not None
-    reused_tracker.reuse(hit)
+    reuse_prepared_step(reused_tracker, reused_admission, hit)
 
     reused_df = inspect_executions(root, pipeline_run_id="synthetic-pipeline")
     assert reused_df["execution_run_id"].to_list() == [

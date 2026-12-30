@@ -6,14 +6,14 @@ from pathlib import Path
 
 import polars as pl
 from fixtures.curator_steps import run_curator
-from fixtures.retained_acceptance import admit_case, open_committer
+from fixtures.retained_acceptance import admit_case, commit_receipt, open_committer
 
 from artisan.operations.curator.declare_lineage import DeclareLineage
 from artisan.schemas.enums import GroupByStrategy
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.storage import _retained_publication as portable
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.retained_reader import RetainedReader
+from artisan.storage.publication import export_publication
 
 
 def test_declared_relations_survive_an_export(tmp_path: Path) -> None:
@@ -22,15 +22,18 @@ def test_declared_relations_survive_an_export(tmp_path: Path) -> None:
         str(tmp_path / "source"), storage.filesystem(), storage, initialize=True
     )
     _, receipt = admit_case(committer, tmp_path, kind="file")
-    committer.accept(receipt)
+    commit_receipt(committer, receipt)
     reader = RetainedReader(committer)
-    original = reader.read(receipt)
+    original = reader.read_unit(receipt.delivery.delivery_id)
+    config_outputs = next(
+        group.occurrences for group in original.outputs if group.role == "config"
+    )
     step = run_curator(
         committer,
         DeclareLineage,
         {
             "parents": (*original.support, original.support[0]),
-            "children": original.output("config"),
+            "children": config_outputs,
         },
         params={"pairing": GroupByStrategy.CROSS_PRODUCT},
     )
@@ -46,10 +49,9 @@ def test_declared_relations_survive_an_export(tmp_path: Path) -> None:
         )
         return edges.sort(edges.columns)
 
-    expected = declared(ArtifactStore(committer.delta_root))
+    live_store = ArtifactStore(committer.delta_root, files_root=committer.files_root)
+    expected = declared(live_store)
     assert expected["source_role"].unique().to_list() == ["parents"]
     assert expected["target_role"].unique().to_list() == ["children"]
-    publication = portable.export_retained_publication(
-        reader, tmp_path / "bundle", redact=()
-    )
+    publication = export_publication(live_store, tmp_path / "bundle", redact=())
     assert declared(publication.open_store()).equals(expected)

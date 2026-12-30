@@ -27,7 +27,7 @@ from artisan.schemas.composites.constants import (
 from artisan.schemas.composites.input_contracts import split_shared_inputs
 from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.enums import GroupByStrategy
-from artisan.schemas.execution.assignment import AssignmentIdentity, SealedDelivery
+from artisan.schemas.execution.assignment import AssignmentIdentity
 from artisan.schemas.provenance.occurrence import (
     ArtifactOccurrence,
     OccurrenceAddress,
@@ -44,6 +44,7 @@ from artisan.schemas.provenance.projection import (
     ProjectedOccurrence,
     RoleOccurrences,
 )
+from artisan.storage.core.fixed_store_view import FixedStoreView
 from artisan.storage.core.retained_reader import (
     AcceptedArtifact,
     AcceptedResult,
@@ -51,7 +52,6 @@ from artisan.storage.core.retained_reader import (
     RetainedReader,
 )
 from artisan.storage.core.stored_relations import StoredRelations
-from artisan.storage.io.accepted_unit import AcceptedUnit
 
 _STORED = "stored"
 """Invocation of the keys that select an artifact of the store by its ID."""
@@ -387,14 +387,13 @@ def _freeze_partition(
 
 
 class _InputSources:
-    """Reuse verified accepted evidence only within this one admission snapshot."""
+    """Reuse accepted unit projections within this one admission snapshot."""
 
     def __init__(self, reader: RetainedReader) -> None:
         self.reader = reader
-        self._receipts: dict[str, SealedDelivery] | None = None
-        self._reused: Mapping[AssignmentIdentity, AcceptedUnit] = {}
+        self._view: FixedStoreView | None = None
         self._producers: dict[
-            AssignmentIdentity, Mapping[OccurrenceAddress, AcceptedOccurrence | None]
+            str, Mapping[OccurrenceAddress, AcceptedOccurrence | None]
         ] = {}
         self._results: dict[str, AcceptedResult] = {}
         self._artifacts: dict[SelectionKey, Artifact] = {}
@@ -437,26 +436,24 @@ class _InputSources:
         return selected
 
     def result(self, reference: AcceptedOccurrence) -> AcceptedResult:
-        if self._receipts is None:
-            with self.reader.committer._read_snapshot() as read:
-                self._receipts = {
-                    delivery_id: unit.receipt
-                    for delivery_id, unit in read.computing_units.items()
-                }
-                self._reused = read.reused_units
-        receipt = self._receipts.get(reference.delivery_id)
-        if receipt is None or receipt.seal_digest != reference.seal_digest:
-            msg = "Selected input has no matching completed producer seal"
-            raise ValueError(msg)
-        if reference.accepted_by != receipt.delivery.attempt.assignment and (
-            reference.accepted_by not in self._reused
-            or self._reused[reference.accepted_by].receipt != receipt
-        ):
+        if reference.unit_id not in self._results:
+            from artisan.errors import StoreIntegrityError
+
+            if self._view is None:
+                self._view = FixedStoreView(
+                    self.reader.committer, self.reader.committer.capture_snapshot()
+                )
+            try:
+                self._results[reference.unit_id] = self.reader.read_unit(
+                    reference.unit_id, view=self._view
+                )
+            except StoreIntegrityError as exc:
+                msg = "Selected input has no matching completed producer"
+                raise ValueError(msg) from exc
+        result = self._results[reference.unit_id]
+        if reference.accepted_by != result.assignment:
             msg = "Selected input names a unit that did not accept its result"
             raise ValueError(msg)
-        if reference.delivery_id not in self._results:
-            self._results[reference.delivery_id] = self.reader.read(receipt)
-        result = self._results[reference.delivery_id]
         if reference.address not in result.artifacts:
             msg = "Selected input occurrence is absent from its accepted result"
             raise ValueError(msg)
@@ -473,14 +470,14 @@ class _InputSources:
         self, reference: AcceptedOccurrence
     ) -> tuple[AcceptedOccurrence, ...]:
         """Return the parents that a result names for one of its entries."""
-        delivery = reference.delivery_id
-        if delivery not in self._parents:
-            found = self._parents[delivery] = defaultdict(list)
+        unit_id = reference.unit_id
+        if unit_id not in self._parents:
+            found = self._parents[unit_id] = defaultdict(list)
             for edge in self.result(reference).projection.parents:
                 found[edge.target].append(edge.source)
         return tuple(
             reference.model_copy(update={"address": address})
-            for address in self._parents[delivery].get(reference.address, ())
+            for address in self._parents[unit_id].get(reference.address, ())
         )
 
     def artifact(self, key: SelectionKey) -> Artifact:
@@ -597,18 +594,13 @@ class _InputSources:
         self, reference: AcceptedOccurrence
     ) -> Mapping[OccurrenceAddress, AcceptedOccurrence | None]:
         """Map each input of a result to what supplied it to the accepting unit."""
-        unit = reference.accepted_by
-        if unit not in self._producers:
+        unit_id = reference.unit_id
+        if unit_id not in self._producers:
             projection = self.result(reference).projection
-            self._producers[unit] = (
-                self._reused[unit].input_producers(self.reader.committer)
-                if unit in self._reused
-                else {
-                    item.boundary: item.producer
-                    for item in projection.input_attribution
-                }
-            )
-        return self._producers[unit]
+            self._producers[unit_id] = {
+                item.boundary: item.producer for item in projection.input_attribution
+            }
+        return self._producers[unit_id]
 
     def canonical_key(self, key: SelectionKey) -> SelectionKey:
         return key if isinstance(key, OccurrenceAddress) else self.canonical(key)

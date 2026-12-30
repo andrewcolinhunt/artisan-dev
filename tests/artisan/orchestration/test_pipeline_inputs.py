@@ -7,9 +7,14 @@ from concurrent.futures import CancelledError
 from pathlib import Path
 
 import pytest
-from fixtures.candidate_outputs import external_case, prepare_scientific
+from fixtures.candidate_outputs import (
+    external_case,
+    prepare_scientific,
+    publish_prepared_step,
+)
 from fixtures.curator_steps import DynamicCurator, run_curator
 from fixtures.output_references import SYNTHETIC_STORE, output_reference
+from fixtures.retained_acceptance import commit_receipt
 from fixtures.retained_results import retained_case
 
 from artisan.errors import (
@@ -25,18 +30,18 @@ from artisan.orchestration.engine.pipeline_inputs import (
     resolve_step_inputs,
     resolve_stored_inputs,
 )
+from artisan.orchestration.engine.retained_step_results import StepUnitFailure
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.file_ref import FileRefArtifact
 from artisan.schemas.artifact.metric import MetricArtifact
+from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.storage.core.retained_reader import AcceptedArtifact
-from artisan.storage.io.input_registration_plan import read_input_registration
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import create_retained_store
-from artisan.storage.io.step_result_plan import StepUnitFailure
 
 
 @pytest.fixture
@@ -77,12 +82,12 @@ def _check() -> None:
 def _source(
     committer: RetainedCommitter, tmp_path: Path
 ) -> tuple[AcceptedArtifact, ...]:
-    results, admission, receipts = prepare_scientific(
+    results, prepared, receipts = prepare_scientific(
         committer, retained_case(tmp_path, kind="alias")
     )
-    committer.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
-    return read_current_step_outputs(committer, admission.step_run_id)[0].occurrences
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, prepared)
+    return read_current_step_outputs(committer, prepared.step_run_id)[0].occurrences
 
 
 def test_snapshot_binds_attempts_and_copies_all_caller_containers() -> None:
@@ -168,11 +173,11 @@ def test_exact_reference_expansion_preserves_duplicates_after_later_retry(
         {"data": [reference, expected[0], reference], "empty": []},
         store_identity=committer.store_identity,
     )
-    newer, new_admission, _ = prepare_scientific(
+    newer, new_prepared, _ = prepare_scientific(
         committer, retained_case(tmp_path, kind="alias"), step_run_id="b" * 32
     )
-    newer.publish_step_result(
-        new_admission.step_run_id, failures={0: StepUnitFailure(error="failed retry")}
+    publish_prepared_step(
+        newer, new_prepared, failures={0: StepUnitFailure(error="failed retry")}
     )
     resolved = resolve_step_inputs(
         frozen,
@@ -192,14 +197,14 @@ def test_failed_selected_attempt_does_not_fall_back_to_old_success(
     tmp_path: Path,
 ) -> None:
     _source(committer, tmp_path)
-    failed, admission, _ = prepare_scientific(
+    failed, prepared, _ = prepare_scientific(
         committer, retained_case(tmp_path, kind="alias"), step_run_id="b" * 32
     )
-    failed.publish_step_result(
-        admission.step_run_id, failures={0: StepUnitFailure(error="failure")}
+    publish_prepared_step(
+        failed, prepared, failures={0: StepUnitFailure(error="failure")}
     )
     frozen = normalize_pipeline_inputs(
-        [output_reference(admission.step_run_id, store=committer.store_identity)],
+        [output_reference(prepared.step_run_id, store=committer.store_identity)],
         store_identity=committer.store_identity,
     )
     resolved = resolve_stored_inputs(
@@ -309,7 +314,7 @@ def test_curator_bare_artifacts_require_matching_existing_registration(
     snapshot = normalize_pipeline_inputs(
         {"data": [absent]}, store_identity=committer.store_identity
     )
-    with pytest.raises(StoreIntegrityError, match="registered content"):
+    with pytest.raises(StoreIntegrityError, match="not found in store"):
         resolve_stored_inputs(
             snapshot,
             record=record,
@@ -341,12 +346,7 @@ def test_raw_paths_register_once_preserve_repeats_and_survive_source_deletion(
     record = _pending(committer)
 
     def delete_after_registration() -> None:
-        if (
-            read_input_registration(
-                committer.delta_root, record.step_run_id, committer.fs
-            )
-            is not None
-        ):
+        if not committer.scan_table(TablePath.ARTIFACT_INDEX).collect().is_empty():
             path.unlink(missing_ok=True)
 
     resolved = resolve_step_inputs(
@@ -377,12 +377,7 @@ def test_post_registration_cancellation_stops_before_input_admission(
     record = _pending(committer)
 
     def stop() -> None:
-        if (
-            read_input_registration(
-                committer.delta_root, record.step_run_id, committer.fs
-            )
-            is not None
-        ):
+        if not committer.scan_table(TablePath.ARTIFACT_INDEX).collect().is_empty():
             raise CancelledError()
 
     with pytest.raises(CancelledError):
@@ -397,10 +392,7 @@ def test_post_registration_cancellation_stops_before_input_admission(
         RetainedStepTracker(committer, "").current_state(record.step_run_id).status
         == StepStatus.PENDING
     )
-    assert (
-        read_input_registration(committer.delta_root, record.step_run_id, committer.fs)
-        is not None
-    )
+    assert not committer.scan_table(TablePath.ARTIFACT_INDEX).collect().is_empty()
 
 
 def test_resolution_requires_durable_pending_before_raw_file_access(
@@ -429,12 +421,12 @@ def test_registered_external_creator_input_checks_the_entire_selected_carrier(
     committer: RetainedCommitter,
     tmp_path: Path,
 ) -> None:
-    results, admission, receipts = prepare_scientific(
+    results, prepared, receipts = prepare_scientific(
         committer, external_case(tmp_path / "source", appendable=True)
     )
-    committer.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
-    accepted = read_current_step_outputs(committer, admission.step_run_id)[
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, prepared)
+    accepted = read_current_step_outputs(committer, prepared.step_run_id)[
         0
     ].occurrences[0]
     artifact_id = accepted.artifact.artifact_id

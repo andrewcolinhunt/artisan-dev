@@ -1,15 +1,9 @@
-"""Polars schemas for framework Delta Lake tables.
+"""Polars schemas for Artisan framework Delta Lake tables.
 
-Define ownerless staged schemas and centrally owned physical schemas for
-Artisan's framework tables. Artifact content staging schemas remain owned by
-their models; the storage layer adds internal commit ownership at persistence.
-
-Key exports:
-    FRAMEWORK_SCHEMAS: Registry mapping ``TablePath`` to ownerless schemas.
-    get_physical_schema: Add internal commit ownership for Delta persistence.
-    NON_PARTITIONED_TABLES: Tables not partitioned by origin_step_number.
-    get_schema: Look up a schema by ``TablePath``.
-    create_empty_dataframe: Build an empty DataFrame with the correct schema.
+Defines the 7 flat framework tables (artifacts/{index,locations},
+provenance/{edges,occurrences,context}, orchestration/{units,steps}).
+Artifact content table schemas are owned by their ``ArtifactTypeDef``
+registrations without extra commit-ownership columns.
 """
 
 from __future__ import annotations
@@ -22,20 +16,75 @@ from polars.datatypes import DataType, DataTypeClass
 
 from artisan.errors import ApplicationRegistrationError, StoreIntegrityError
 from artisan.schemas.enums import TablePath
-from artisan.storage.core.projection_schemas import PROJECTION_TABLES_BY_PATH
 
-ARTIFACT_INDEX_SCHEMA = {
+ARTIFACT_INDEX_SCHEMA: dict[str, DataType | DataTypeClass] = {
     "artifact_id": pl.String,
     "artifact_type": pl.String,
     "origin_step_number": pl.Int32,
     "metadata": pl.String,
 }
 
-ARTIFACT_LOCATIONS_SCHEMA = {
+ARTIFACT_LOCATIONS_SCHEMA: dict[str, DataType | DataTypeClass] = {
     "artifact_id": pl.String,
     "uri": pl.String,
 }
 
+PROVENANCE_EDGES_SCHEMA: dict[str, DataType | DataTypeClass] = {
+    "unit_id": pl.String,
+    "step_run_id": pl.String,
+    "relation": pl.String,
+    "source_key": pl.String,
+    "target_key": pl.String,
+    "source_artifact_id": pl.String,
+    "target_artifact_id": pl.String,
+    "source_artifact_type": pl.String,
+    "target_artifact_type": pl.String,
+    "source_role": pl.String,
+    "target_role": pl.String,
+}
+
+PROVENANCE_OCCURRENCES_SCHEMA: dict[str, DataType | DataTypeClass] = {
+    "unit_id": pl.String,
+    "step_run_id": pl.String,
+    "kind": pl.String,
+    "role": pl.String,
+    "position": pl.Int64,
+    "occurrence_key": pl.String,
+    "artifact_id": pl.String,
+    "artifact_type": pl.String,
+    "producer_unit_id": pl.String,
+    "producer_occurrence_key": pl.String,
+}
+
+PROVENANCE_CONTEXT_SCHEMA: dict[str, DataType | DataTypeClass] = {
+    "unit_id": pl.String,
+    "step_run_id": pl.String,
+    "kind": pl.String,
+    "primary_key": pl.String,
+    "artifact_type": pl.String,
+    "member_key": pl.String,
+}
+
+UNITS_SCHEMA: dict[str, DataType | DataTypeClass] = {
+    "unit_id": pl.String,
+    "pipeline_run_id": pl.String,
+    "step_run_id": pl.String,
+    "step_number": pl.Int32,
+    "unit_index": pl.Int32,
+    "status": pl.String,
+    "match_key": pl.String,
+    "recipe_digest": pl.String,
+    "software_digest": pl.String,
+    "software_cacheable": pl.Boolean,
+    "read_beyond_inputs": pl.Boolean,
+    "reused_from_unit_id": pl.String,
+    "input_roles_json": pl.String,
+    "output_roles_json": pl.String,
+    "replay_of_unit_id": pl.String,
+    "error": pl.String,
+    "duration_seconds": pl.Float64,
+    "timestamp": pl.Datetime("us", "UTC"),
+}
 
 STEPS_SCHEMA: dict[str, DataType | DataTypeClass] = {
     "step_run_id": pl.String,
@@ -44,85 +93,78 @@ STEPS_SCHEMA: dict[str, DataType | DataTypeClass] = {
     "replay_of_execution_run_id": pl.String,
     "step_number": pl.Int32,
     "step_name": pl.String,
+    "state_sequence": pl.Int32,
     "status": pl.String,
-    "state_sequence": pl.UInt32,
-    "store_sequence": pl.Int64,
     "disposition": pl.String,
     "cancellation_status": pl.String,
     "operation_class": pl.String,
+    "recipe_json": pl.String,
+    "software_digest": pl.String,
     "params_json": pl.String,
     "input_refs_json": pl.String,
     "compute_backend": pl.String,
     "compute_options_json": pl.String,
     "output_roles_json": pl.String,
     "output_types_json": pl.String,
+    "total_units": pl.Int32,
     "total_count": pl.Int32,
     "succeeded_count": pl.Int32,
+    "reused_count": pl.Int32,
     "failed_count": pl.Int32,
-    "timestamp": pl.Datetime("us", "UTC"),
     "duration_seconds": pl.Float64,
     "error": pl.String,
+    "timestamp": pl.Datetime("us", "UTC"),
     "metadata": pl.String,
 }
-
-LOGICAL_COMMITS_SCHEMA: dict[str, DataType | DataTypeClass] = {
-    "logical_commit_id": pl.String,
-    "commit_kind": pl.String,
-    "step_run_id": pl.String,
-    "recovery_batch_id": pl.String,
-    "state": pl.String,
-    "plan_digest": pl.String,
-    "created_at": pl.Datetime("us", "UTC"),
-    "completed_at": pl.Datetime("us", "UTC"),
-    "store_sequence": pl.Int64,
-    "abandon_reason": pl.String,
-}
-
 
 FRAMEWORK_SCHEMAS: dict[TablePath, dict[str, Any]] = {
     TablePath.ARTIFACT_INDEX: ARTIFACT_INDEX_SCHEMA,
     TablePath.ARTIFACT_LOCATIONS: ARTIFACT_LOCATIONS_SCHEMA,
-    TablePath.LOGICAL_COMMITS: LOGICAL_COMMITS_SCHEMA,
+    TablePath.PROVENANCE_EDGES: PROVENANCE_EDGES_SCHEMA,
+    TablePath.PROVENANCE_OCCURRENCES: PROVENANCE_OCCURRENCES_SCHEMA,
+    TablePath.PROVENANCE_CONTEXT: PROVENANCE_CONTEXT_SCHEMA,
+    TablePath.UNITS: UNITS_SCHEMA,
     TablePath.STEPS: STEPS_SCHEMA,
 }
 
-COMMIT_OWNED_TABLES: frozenset[TablePath] = frozenset(
-    {
-        TablePath.ARTIFACT_INDEX,
-        TablePath.ARTIFACT_LOCATIONS,
-        TablePath.STEPS,
-    }
+# Top-down pinning order (reverse of bottom-up write order) so snapshot reads
+# never observe a unit or occurrence without its lower-layer content rows.
+TOP_DOWN_FRAMEWORK_TABLES: tuple[TablePath, ...] = (
+    TablePath.STEPS,
+    TablePath.UNITS,
+    TablePath.PROVENANCE_EDGES,
+    TablePath.PROVENANCE_OCCURRENCES,
+    TablePath.PROVENANCE_CONTEXT,
+    TablePath.ARTIFACT_INDEX,
+    TablePath.ARTIFACT_LOCATIONS,
+)
+
+# Narrow framework tables eligible for non-VACUUM threshold compaction.
+COMPACTABLE_FRAMEWORK_TABLES: tuple[TablePath, ...] = (
+    TablePath.STEPS,
+    TablePath.UNITS,
+    TablePath.PROVENANCE_EDGES,
+    TablePath.PROVENANCE_OCCURRENCES,
+    TablePath.PROVENANCE_CONTEXT,
+    TablePath.ARTIFACT_INDEX,
+    TablePath.ARTIFACT_LOCATIONS,
 )
 
 NATURAL_KEYS: dict[TablePath, tuple[str, ...]] = {
     TablePath.ARTIFACT_INDEX: ("artifact_id",),
     TablePath.ARTIFACT_LOCATIONS: ("artifact_id", "uri"),
+    TablePath.PROVENANCE_EDGES: ("unit_id", "relation", "source_key", "target_key"),
+    TablePath.PROVENANCE_OCCURRENCES: ("unit_id", "kind", "role", "position"),
+    TablePath.PROVENANCE_CONTEXT: ("unit_id", "kind", "primary_key", "member_key"),
+    TablePath.UNITS: ("unit_id",),
     TablePath.STEPS: ("step_run_id", "state_sequence"),
-    TablePath.LOGICAL_COMMITS: ("logical_commit_id",),
 }
 
-NON_PARTITIONED_TABLES: frozenset[TablePath] = frozenset(
-    {
-        TablePath.ARTIFACT_INDEX,
-        TablePath.ARTIFACT_LOCATIONS,
-        TablePath.LOGICAL_COMMITS,
-        TablePath.STEPS,
-    }
-)
+NON_PARTITIONED_TABLES: frozenset[TablePath] = frozenset(FRAMEWORK_SCHEMAS)
 
 
 def get_schema(table: TablePath) -> dict[str, Any]:
-    """Return the Polars schema dict for a framework table.
-
-    Args:
-        table: Identifies which framework table schema to retrieve.
-
-    Returns:
-        Mapping of column names to Polars data types.
-
-    Raises:
-        KeyError: If ``table`` is not a registered framework table.
-    """
+    """Return the Polars schema dict for a framework table."""
     if table not in FRAMEWORK_SCHEMAS:
         msg = f"Unknown table: {table}. Valid tables: {list(FRAMEWORK_SCHEMAS.keys())}"
         raise KeyError(msg)
@@ -130,45 +172,29 @@ def get_schema(table: TablePath) -> dict[str, Any]:
 
 
 def create_empty_dataframe(table: TablePath) -> pl.DataFrame:
-    """Create an empty DataFrame matching a framework table schema.
-
-    Args:
-        table: Identifies which framework table schema to use.
-
-    Returns:
-        Empty Polars DataFrame with the correct column types.
-    """
-    schema = get_schema(table)
-    return pl.DataFrame(schema=schema)
+    """Create an empty DataFrame matching a framework table schema."""
+    return pl.DataFrame(schema=get_schema(table))
 
 
 def get_physical_schema(table: TablePath) -> dict[str, Any]:
-    """Return the Delta schema, including internal commit ownership."""
-    schema = {
-        name: pl.Int32 if dtype == pl.UInt32 else dtype
-        for name, dtype in get_schema(table).items()
-    }
-    if table in COMMIT_OWNED_TABLES:
-        schema["logical_commit_id"] = pl.String
-    return schema
+    """Return the Delta schema for a framework table."""
+    return dict(get_schema(table))
 
 
 def get_physical_schema_for_path(table: str | TablePath) -> dict[str, Any]:
-    """Return the physical schema for a registered table path."""
+    """Return the Delta schema for a framework or registered artifact table path."""
     if isinstance(table, TablePath):
         return get_physical_schema(table)
     try:
         return get_physical_schema(TablePath(table))
     except ValueError:
-        if candidate := PROJECTION_TABLES_BY_PATH.get(table):
-            return {**candidate.schema, "logical_commit_id": pl.String}
         from artisan.schemas.artifact.registry import ArtifactTypeDef
 
         for definition in ArtifactTypeDef.get_all().values():
             if definition.table_path == table:
-                return {**definition.polars_schema(), "logical_commit_id": pl.String}
+                return dict(definition.polars_schema())
         if not is_content_table_path(table):
-            msg = "Invalid artifact table path"
+            msg = f"Invalid artifact table path: {table!r}"
             raise StoreIntegrityError(msg) from None
         msg = (
             f"No installed artifact definition is registered for table {table!r}. "
@@ -178,7 +204,7 @@ def get_physical_schema_for_path(table: str | TablePath) -> dict[str, Any]:
 
 
 def is_content_table_path(table_path: str) -> bool:
-    """Return whether a path can hold one artifact type, registered here or not."""
+    """Return whether a path names one artifact content table."""
     return (
         is_global_artifact_table(table_path)
         and table_path not in {member.value for member in TablePath}
@@ -194,17 +220,15 @@ def require_registered_tables(table_paths: Iterable[str]) -> None:
 
 
 def get_natural_key(table: str | TablePath) -> tuple[str, ...]:
-    """Return the exact retry key for a framework or artifact table."""
+    """Return the natural deduplication key for a framework or content table."""
     if not isinstance(table, TablePath):
         try:
             table = TablePath(table)
         except ValueError:
-            if candidate := PROJECTION_TABLES_BY_PATH.get(table):
-                return candidate.natural_key
             return ("artifact_id",)
     return NATURAL_KEYS[table]
 
 
 def is_global_artifact_table(table_path: str) -> bool:
-    """Return whether a table holds artifact rows reusable across commits."""
+    """Return whether a table holds content-addressed artifact rows."""
     return table_path.startswith("artifacts/")

@@ -56,6 +56,7 @@ def test_configured_open_preserves_exact_fs_options_and_custom_root(
     files_root = str(tmp_path / "carriers")
     with (
         patch("artisan.storage.io.retained_store._bind_retained_store") as opened,
+        patch("artisan.storage.io.retained_store.assert_retained_store") as asserted,
         patch("artisan.storage.io.retained_store._validate_required_tables") as checked,
     ):
         open_configured_store(
@@ -66,6 +67,9 @@ def test_configured_open_preserves_exact_fs_options_and_custom_root(
         )
     opened.assert_called_once_with(
         delta_root, files_root, fs=fs, storage_options=options, writer=None
+    )
+    asserted.assert_called_once_with(
+        opened.return_value.delta_root, opened.return_value.fs
     )
     checked.assert_called_once_with(opened.return_value)
 

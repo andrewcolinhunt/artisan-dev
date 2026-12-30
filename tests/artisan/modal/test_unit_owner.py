@@ -15,7 +15,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-from conftest import InMemoryVolume
+from modal_test_volume import InMemoryVolume
 
 from artisan.errors import StoreIntegrityError
 from artisan.execution.exceptions import (
@@ -45,7 +45,7 @@ from artisan.orchestration.runner_api import (
     ObservedGPUHost,
     OwnershipState,
     RunnerResources,
-    SealedDelivery,
+    StagedDelivery,
     WorkerTransportHeader,
     compile_definition,
 )
@@ -56,18 +56,17 @@ from artisan.schemas.execution.admission import (
 )
 from artisan.schemas.execution.assignment import (
     DeliveryIdentity,
-    SuccessfulDelivery,
 )
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.retained_result import (
+    ExternalBinding,
     ExternalCarrier,
-    RetainedTableFile,
-    StagedResultManifest,
+    StagedTableFile,
+    UnitDoneMarker,
 )
 from artisan.schemas.provenance.projection import BoundaryProjection
-from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
+from artisan.storage.io.retained_seal import DONE_FILENAME, unit_staging_directory
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
-from artisan.utils.path import uri_join
 
 
 def _setup_group(
@@ -135,6 +134,7 @@ def _setup_group(
             }
         )
         record = AdmissionRecord(
+            pipeline_run_id="synthetic-pipeline",
             attempt=attempt,
             step_number=0,
             recipe=plan.recipe,
@@ -208,7 +208,7 @@ def _write_remote_delivery(
     attempt: AssignmentAttempt,
     *,
     include_carrier: bool = False,
-) -> tuple[SealedDelivery, DeliveryDiagnostics, dict[str, bytes]]:
+) -> tuple[StagedDelivery, DeliveryDiagnostics, dict[str, bytes]]:
     delivery = DeliveryIdentity(attempt=attempt, delivery_id=uuid4().hex)
     table_bytes = f"parquet-unit-{unit_index}".encode()
     files = {"exports.parquet": table_bytes}
@@ -223,49 +223,50 @@ def _write_remote_delivery(
                 filename=name, digest=digest, size_bytes=len(carrier_bytes)
             ),
         )
-    bindings = (
+    bindings: tuple[ExternalBinding, ...] = (
         ()
         if not carriers
-        else ({"artifact_id": "a" * 32, "filename": carriers[0].filename},)
+        else (ExternalBinding(artifact_id="a" * 32, filename=carriers[0].filename),)
     )
-    manifest = StagedResultManifest.model_validate(
-        {
-            "completion": SuccessfulDelivery(
-                delivery=delivery,
-                computation_complete=True,
-                cleanup_complete=True,
-                read_beyond_inputs=False,
+    marker = UnitDoneMarker(
+        pipeline_run_id="synthetic-pipeline",
+        step_run_id=attempt.assignment.step_run_id,
+        step_number=0,
+        unit_index=unit_index,
+        unit_id=delivery.delivery_id,
+        attempt=attempt,
+        status="completed",
+        recipe_digest=attempt.recipe_digest,
+        software_digest=attempt.software_digest,
+        software_cacheable=attempt.software_cacheable,
+        read_beyond_inputs=False,
+        tables=(
+            StagedTableFile(
+                table_path="artifacts/csvs",
+                filename="exports.parquet",
+                size_bytes=len(table_bytes),
+                row_count=1,
             ),
-            "projection_digest": "b" * 32,
-            "tables": (
-                RetainedTableFile(
-                    table_path="exports",
-                    filename="exports.parquet",
-                    digest=compute_content_digest(table_bytes),
-                    size_bytes=len(table_bytes),
-                    row_count=1,
-                ),
-            ),
-            "carriers": carriers,
-            "external_bindings": bindings,
-        }
+        ),
+        carriers=carriers,
+        external_bindings=bindings,
     )
-    seal_bytes = canonical_json_bytes(manifest.model_dump(mode="json"))
-    files[RETAINED_SEAL_FILENAME] = seal_bytes
-    seal_digest = compute_content_digest(seal_bytes)
+    done_bytes = canonical_json_bytes(marker.model_dump(mode="json"))
+    files[DONE_FILENAME] = done_bytes
     remote_prefix = f"/outputs/unit-{unit_index}/{delivery.delivery_id}"
     for name, content in files.items():
         volume.files[f"{remote_prefix}/{name}"] = content
 
-    receipt = SealedDelivery(
+    receipt = StagedDelivery(
         delivery=delivery,
-        seal_uri=f"/worker/staged/{delivery.delivery_id}/{RETAINED_SEAL_FILENAME}",
-        seal_digest=seal_digest,
+        done_uri=(
+            f"/worker/staged/synthetic-pipeline/"
+            f"{attempt.assignment.step_run_id}/unit_{unit_index}/{DONE_FILENAME}"
+        ),
     )
     diagnostics = DeliveryDiagnostics(
         delivery=delivery,
         timestamp_start=datetime(2026, 1, 1, tzinfo=UTC),
-        seal_digest=seal_digest,
         outcome="success",
         cleanup="closed",
         duration_seconds=0.05,
@@ -291,7 +292,6 @@ def _make_failure_diagnostics(
     diagnostics = DeliveryDiagnostics(
         delivery=delivery,
         timestamp_start=datetime(2026, 1, 1, tzinfo=UTC),
-        seal_digest=None,
         outcome=outcome,  # type: ignore[arg-type]
         cleanup=cleanup,  # type: ignore[arg-type]
         duration_seconds=0.05,
@@ -388,13 +388,15 @@ def test_sequential_two_unit_group_deduplicates_carriers_resolves_in_order_and_c
     assert len(volume.upload_batches) == 1
     assert volume.upload_batches[0].count(f"/inputs/carriers/{carrier_digest}.bin") == 1
 
-    # Local staging files published and SealedDelivery bound to local staging_root
+    # Local staging files published and StagedDelivery bound to local staging_root
     for index, (handle, receipt) in enumerate(zip(handles, receipts, strict=True)):
-        delivery_id = receipt.delivery.delivery_id
-        assert receipt.seal_uri == uri_join(
-            str(dispatch.staging_root), delivery_id, RETAINED_SEAL_FILENAME
+        local_dir = unit_staging_directory(
+            dispatch.staging_root,
+            "synthetic-pipeline",
+            receipt.delivery.attempt.assignment.step_run_id,
+            index,
         )
-        local_dir = dispatch.staging_root / delivery_id
+        assert receipt.done_uri == str(local_dir / DONE_FILENAME)
         for name, expected_bytes in expected_files_by_unit[index].items():
             assert (local_dir / name).read_bytes() == expected_bytes
         assert handle.delivery_diagnostics() == expected_diags[index]
@@ -839,15 +841,19 @@ def test_transient_download_error_retries_into_fresh_temp_dir(
     saw_partial_final_dir = False
     delivery_id_holder: list[str] = []
 
+    final_dir = unit_staging_directory(
+        dispatch.staging_root,
+        "synthetic-pipeline",
+        admitted[0].attempt.assignment.step_run_id,
+        0,
+    )
+
     def on_read(remote_path: str) -> None:
         nonlocal read_attempts, saw_partial_final_dir
         if remote_path.endswith("exports.parquet"):
             read_attempts += 1
             if read_attempts <= 2:
-                if (
-                    delivery_id_holder
-                    and (dispatch.staging_root / delivery_id_holder[0]).exists()
-                ):
+                if delivery_id_holder and final_dir.exists():
                     saw_partial_final_dir = True
                 msg = "transient volume read timeout"
                 raise OSError(msg)
@@ -892,9 +898,8 @@ def test_transient_download_error_retries_into_fresh_temp_dir(
     group._thread.join(timeout=5)
     assert read_attempts == 3
     assert not saw_partial_final_dir
-    assert (
-        dispatch.staging_root / receipt.delivery.delivery_id / RETAINED_SEAL_FILENAME
-    ).is_file()
+    assert (final_dir / DONE_FILENAME).is_file()
+    assert receipt.done_uri == str(final_dir / DONE_FILENAME)
     # Zero leftover temp download dirs in staging_root
     leftover = [
         p for p in dispatch.staging_root.iterdir() if p.name.startswith(".download-")
@@ -904,7 +909,9 @@ def test_transient_download_error_retries_into_fresh_temp_dir(
 
 
 @pytest.mark.usefixtures("unit_runtime")
-@pytest.mark.parametrize("tamper", ["seal", "parquet", "extra_file", "missing_file"])
+@pytest.mark.parametrize(
+    "tamper", ["done_owner", "parquet", "carrier", "extra_file", "missing_file"]
+)
 def test_output_tamper_fails_verification_before_publishing(
     prepared: tuple[PreparedModalImage, Environment, Environment],
     tmp_path: Path,
@@ -919,16 +926,24 @@ def test_output_tamper_fails_verification_before_publishing(
 
     def spawn(encoded: bytes) -> object:
         req = ModalUnitCall.model_validate_json(encoded)
-        receipt, diagnostics, _ = _write_remote_delivery(
-            volume, req.unit_index, admitted[0].attempt
+        receipt, diagnostics, files = _write_remote_delivery(
+            volume,
+            req.unit_index,
+            admitted[0].attempt,
+            include_carrier=(tamper == "carrier"),
         )
         delivery_id = receipt.delivery.delivery_id
         delivery_id_holder.append(delivery_id)
         prefix = f"/outputs/unit-0/{delivery_id}"
-        if tamper == "seal":
-            volume.files[f"{prefix}/{RETAINED_SEAL_FILENAME}"] += b" "
+        if tamper == "done_owner":
+            parsed = json.loads(volume.files[f"{prefix}/{DONE_FILENAME}"])
+            parsed["unit_id"] = uuid4().hex
+            volume.files[f"{prefix}/{DONE_FILENAME}"] = canonical_json_bytes(parsed)
         elif tamper == "parquet":
             volume.files[f"{prefix}/exports.parquet"] = b"tampered-parquet-bytes"
+        elif tamper == "carrier":
+            carrier_name = next(name for name in files if name.startswith("carrier-"))
+            volume.files[f"{prefix}/{carrier_name}"] = b"x" * len(files[carrier_name])
         elif tamper == "missing_file":
             del volume.files[f"{prefix}/exports.parquet"]
         else:
@@ -967,7 +982,13 @@ def test_output_tamper_fails_verification_before_publishing(
     group._thread.join(timeout=5)
 
     # Delivery directory must NOT have been published into staging_root!
-    assert not (dispatch.staging_root / delivery_id_holder[0]).exists()
+    final_dir = unit_staging_directory(
+        dispatch.staging_root,
+        "synthetic-pipeline",
+        admitted[0].attempt.assignment.step_run_id,
+        0,
+    )
+    assert not (final_dir / DONE_FILENAME).exists()
     leftover = [
         p for p in dispatch.staging_root.iterdir() if p.name.startswith(".download-")
     ]

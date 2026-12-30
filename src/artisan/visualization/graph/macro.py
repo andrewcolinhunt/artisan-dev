@@ -45,9 +45,8 @@ def _load_usable_steps(
     committer = open_configured_store(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
     )
-    with committer._read_snapshot() as snapshot:
-        _, attempts = read_step_history(snapshot)
-        states = select_current_steps(attempts, pipeline_run_id)
+    _, attempts = read_step_history(committer)
+    states = select_current_steps(attempts, pipeline_run_id)
     rows = [
         {
             "step_run_id": state.step_run_id,

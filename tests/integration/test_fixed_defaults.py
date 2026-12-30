@@ -21,8 +21,9 @@ from artisan.orchestration.engine.retained_execution_query import (
 from artisan.schemas import InputSpec
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.storage.core.execution_source import (
-    ScientificExecutionSource,
+    UnitExecutionSource,
     read_execution_source,
+    reconstruct_unit_input_boundary,
 )
 from artisan.storage.core.retained_reader import RetainedReader
 
@@ -67,21 +68,23 @@ def test_nested_defaults_keep_old_selection_on_replay_after_declaration_change(
         first = pipeline.run(NestedDefaultPair, inputs=inputs)
         assert first.status == StepStatus.SUCCEEDED, first.error
         assert first.total_count == 2
+        store = pipeline_store(pipeline)
         sources = [
             item.source
             for item in read_retained_execution_membership(
-                pipeline_store(pipeline),
+                store,
                 pipeline_run_id=pipeline.config.pipeline_run_id,
             )
             if item.state.step_run_id == first.step_run_id
         ]
         assert len(sources) == 2
         original = sources[0]
-        assert isinstance(original, ScientificExecutionSource)
-        assert list(original.admission.boundary.input_roles()) == ["source"]
-        assert len(original.admission.boundary.frozen_context.constants) == 3
-        reader = RetainedReader(pipeline_store(pipeline))
-        accepted = reader.read(original.plan.receipt)
+        assert isinstance(original, UnitExecutionSource)
+        original_boundary = reconstruct_unit_input_boundary(store, original)
+        assert list(original_boundary.input_roles()) == ["source"]
+        assert len(original_boundary.frozen_context.constants) == 3
+        reader = RetainedReader(store)
+        accepted = reader.read_unit(original.unit_id)
         positions = {
             address
             for item in accepted.projection.frozen_context.constants
@@ -105,7 +108,7 @@ def test_nested_defaults_keep_old_selection_on_replay_after_declaration_change(
         assert changed.status == StepStatus.SUCCEEDED, changed.error
         assert changed.disposition != StepDisposition.CACHE_HIT
     diagnostic = replay_execution(
-        original.plan.receipt.delivery.delivery_id,
+        original.unit_id,
         delta_root=pipeline.config.delta_root,
         operation=NestedDefaultPair,
         definitions=(DefaultPair, DefaultOffset, OtherDefaultOffset),
@@ -116,12 +119,17 @@ def test_nested_defaults_keep_old_selection_on_replay_after_declaration_change(
     assert diagnostic.step_result.status == StepStatus.SUCCEEDED, (
         diagnostic.step_result.error
     )
-    selected = read_execution_source(
-        pipeline_store(pipeline), diagnostic.execution_run_id
-    )
-    assert isinstance(selected, ScientificExecutionSource)
-    assert selected.admission.recipe == original.admission.recipe
+    selected = read_execution_source(store, diagnostic.execution_run_id)
+    assert isinstance(selected, UnitExecutionSource)
+    assert selected.recipe == original.recipe
     assert [
         item.artifact.artifact_id
-        for item in reader.read(selected.plan.receipt).output("metrics")
-    ] == [item.artifact.artifact_id for item in accepted.output("metrics")]
+        for group in reader.read_unit(selected.unit_id).outputs
+        if group.role == "metrics"
+        for item in group.occurrences
+    ] == [
+        item.artifact.artifact_id
+        for group in accepted.outputs
+        if group.role == "metrics"
+        for item in group.occurrences
+    ]

@@ -1,4 +1,4 @@
-"""Follow the outputs that a curator can use back through what made them."""
+"""Follow accepted outputs back through flat provenance/occurrences and edges."""
 
 from __future__ import annotations
 
@@ -9,46 +9,27 @@ from typing import TYPE_CHECKING
 
 import polars as pl
 
+from artisan.schemas.enums import TablePath
 from artisan.schemas.provenance.projection import AcceptedOccurrence
 from artisan.storage.core.accepted_membership import (
     ACCEPTED_STATUSES,
     current_states,
-    metadata_read,
 )
-from artisan.storage.io.accepted_unit import unit_owner
+from artisan.storage.core.provenance_rows import to_local_occurrence_key
 
 if TYPE_CHECKING:
     from artisan.storage.core.fixed_store_view import FixedStoreView
 
 type _Output = tuple[str, str]
-"""The accepting unit, and the occurrence key within it.
+"""The unit_id, and the unit-local occurrence_key within it.
 
-An artifact ID that was used without its producer has an empty owner.
+An artifact ID used without a producer has an empty owner ("").
 """
 
 
 @dataclass(frozen=True)
 class AcceptedLineage:
-    """The outputs that a curator's run accepted or passed to it, and their ancestry.
-
-    An output is an artifact as one execution made it. Executions that write equal
-    content share an artifact but keep separate outputs, so following ``parents``
-    never mixes what they recorded. An output that a step passed along keeps the
-    ID of the original.
-
-    Where an artifact was used by its ID alone, nothing says which output is
-    meant. Its ``output_id`` is then the artifact ID, and it has the parents of
-    every output that it may stand for.
-
-    Attributes:
-        outputs: ``[step_number, input_role, artifact_type, artifact_id,
-            output_id]``. Accepted outputs of the run's steps have a null
-            ``input_role``. The curator's own inputs have a null ``step_number``.
-        parents: ``[output_id, recorded_by, parent_id, parent_artifact_id]`` for
-            these outputs and all their ancestors. ``recorded_by`` equals
-            ``output_id``, except where it names one of several possible outputs.
-            Such a row has a null parent if that output has none.
-    """
+    """Outputs accepted in a curator's run (or supplied to it) and their ancestry."""
 
     outputs: pl.DataFrame
     parents: pl.DataFrame
@@ -70,12 +51,7 @@ PARENTS_SCHEMA: dict[str, type[pl.DataType]] = {
 
 
 def accepted_lineage(view: FixedStoreView, *, before_step: int) -> AcceptedLineage:
-    """Read the ancestry of the run's steps before one step, and of its inputs."""
-    from artisan.orchestration.engine.retained_artifact_query import (
-        _accepted_source,
-        _source_exports,
-    )
-
+    """Read the exact ancestry of the run's accepted steps before one step and its inputs."""
     recorded = _RecordedOutputs(view)
     rows: list[tuple[int | None, str | None, str, str, str]] = []
     roots: list[_Output] = []
@@ -91,15 +67,19 @@ def accepted_lineage(view: FixedStoreView, *, before_step: int) -> AcceptedLinea
     for state in current_states(view, view._pipeline_run_id):
         if state.status not in ACCEPTED_STATUSES or state.step_number >= before_step:
             continue
-        _accepted_source(metadata_read(view), state)
-        recorded.declare_lineage(recorded.units[state.step_run_id])
-        for reference, _, item in _source_exports(metadata_read(view), state):
-            (output,) = _supplied(item.artifact_id, (reference,))
-            add(state.step_number, None, item.artifact_type, output)
+        unit_ids = recorded.units_by_step.get(state.step_run_id, ())
+        recorded.declare_lineage(unit_ids)
+        for uid in unit_ids:
+            for key, _artifact_id, artifact_type in recorded.exports_by_unit.get(
+                uid, ()
+            ):
+                add(state.step_number, None, artifact_type, (uid, key))
+
     if view._owner is not None:
         for entry in view._owner.inputs:
             for output in _supplied(entry.artifact_id, entry.producers):
                 add(None, entry.role, entry.artifact_type, output)
+
     return AcceptedLineage(
         outputs=pl.DataFrame(rows, schema=OUTPUTS_SCHEMA, orient="row").unique(),
         parents=recorded.ancestry(roots),
@@ -109,68 +89,94 @@ def accepted_lineage(view: FixedStoreView, *, before_step: int) -> AcceptedLinea
 def _supplied(
     artifact_id: str, producers: tuple[AcceptedOccurrence, ...]
 ) -> list[_Output]:
-    return [(unit_owner(item.accepted_by), item.address.key) for item in producers] or [
-        ("", artifact_id)
-    ]
+    return [
+        (
+            item.unit_id,
+            to_local_occurrence_key(item.address, item.accepted_by.assignment_id),
+        )
+        for item in producers
+    ] or [("", artifact_id)]
 
 
 class _RecordedOutputs:
-    """Read recorded parents and tell outputs from the slots that pass them along.
-
-    Deliveries come from two table scans. Units are added one at a time, when the
-    ancestry reaches them. A unit that reused a delivery has the
-    parents within it, but its own suppliers.
-    """
+    """Read flat provenance/occurrences and provenance/edges directly."""
 
     def __init__(self, view: FixedStoreView) -> None:
-        self._view = view
         self._artifacts: dict[_Output, str] = {}
         self._sources: dict[_Output, list[_Output]] = {}
         self._parents: dict[_Output, list[_Output]] = {}
-        self._made: dict[str, list[_Output]] | None = None
-        read = metadata_read(view)
-        self._units = {
-            unit_owner(unit.assignment): unit
-            for unit in (*read.computing_units.values(), *read.reused_units.values())
-        }
-        self.units: dict[str, list[str]] = defaultdict(list)
-        for owner, unit in self._units.items():
-            self.units[unit.assignment.step_run_id].append(owner)
         self._declared: dict[str, list[_Output]] = {}
-        self._members: dict[str, list[tuple[str, str, _Output | None]]] = {}
-        occurrences = view.scan("provenance/retained_occurrences").select(
-            "delivery_id",
-            "occurrence_key",
-            "artifact_id",
-            pl.col("input_position").is_not_null(),
-            pl.format("{}:{}", "producer_step_run_id", "producer_unit_index").fill_null(
-                ""
-            ),
-            pl.col("producer_occurrence_key").fill_null(pl.col("artifact_id")),
+        self._made: dict[str, list[_Output]] | None = None
+
+        settled_df = (
+            view.scan_raw(TablePath.UNITS)
+            .filter(pl.col("status").is_in(["completed", "reused"]))
+            .select("unit_id", "step_run_id", "replay_of_unit_id")
+            .collect()
         )
-        rows = occurrences.collect().iter_rows()
-        for delivery, key, artifact_id, is_input, producer, producer_key in rows:
-            supplier = (producer, producer_key) if is_input else None
-            self._members.setdefault(delivery, []).append((key, artifact_id, supplier))
-        self._edges: dict[str, list[tuple[str, str]]] = {}
-        relations = (
-            view.scan("provenance/retained_relations")
-            .filter(pl.col("kind") == "parents")
-            .select("delivery_id", "target_key", "source_key")
+        self.units_by_step: dict[str, list[str]] = defaultdict(list)
+        self._replay_units: set[str] = set()
+        settled_ids: set[str] = set()
+        for uid, step_run_id, replay_of in settled_df.iter_rows():
+            settled_ids.add(uid)
+            self.units_by_step[step_run_id].append(uid)
+            if replay_of is not None:
+                self._replay_units.add(uid)
+
+        self.exports_by_unit: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+        self._members: dict[str, list[tuple[str, str, _Output | None]]] = defaultdict(
+            list
         )
-        for delivery, child, parent in relations.collect().iter_rows():
-            self._edges.setdefault(delivery, []).append((child, parent))
+        if settled_ids:
+            settled_lazy = pl.LazyFrame(
+                {"unit_id": list(settled_ids)}, schema={"unit_id": pl.String}
+            )
+            occ_rows = (
+                view.scan_raw(TablePath.PROVENANCE_OCCURRENCES)
+                .join(settled_lazy, on="unit_id", how="semi")
+                .select(
+                    "unit_id",
+                    "kind",
+                    "occurrence_key",
+                    "artifact_id",
+                    "artifact_type",
+                    "producer_unit_id",
+                    "producer_occurrence_key",
+                )
+                .collect()
+                .iter_rows()
+            )
+            for uid, kind, key, aid, atype, prod_uid, prod_key in occ_rows:
+                if kind == "output":
+                    self.exports_by_unit[uid].append((key, aid, atype))
+                if kind in {"input", "context"}:
+                    supplier = (
+                        (prod_uid, prod_key) if prod_uid is not None else ("", aid)
+                    )
+                    self._members[uid].append((key, aid, supplier))
+                else:
+                    self._members[uid].append((key, aid, None))
+
+            self._edges: dict[str, list[tuple[str, str]]] = defaultdict(list)
+            edge_rows = (
+                view.scan_raw(TablePath.PROVENANCE_EDGES)
+                .filter(pl.col("relation") == "parent")
+                .join(settled_lazy, on="unit_id", how="semi")
+                .select("unit_id", "target_key", "source_key")
+                .collect()
+                .iter_rows()
+            )
+            for uid, child, parent in edge_rows:
+                self._edges[uid].append((child, parent))
+        else:
+            self._edges = defaultdict(list)
 
     def artifact_id(self, output: _Output) -> str:
         owner, key = output
         return self._artifacts[output] if owner else key
 
     def originals(self, output: _Output) -> list[_Output]:
-        """Follow steps that passed an output along back to where it was made.
-
-        Stops at a unit that declared parents for the output it passed along,
-        because those belong to its copy.
-        """
+        """Follow passthrough copies back to where an output was made."""
         found: dict[_Output, None] = {}
         pending = [output]
         while pending:
@@ -184,13 +190,13 @@ class _RecordedOutputs:
         return list(found)
 
     def declare_lineage(self, owners: Iterable[str]) -> None:
-        """Give the parents that a step declared for a copy to every earlier copy too."""
+        """Propagate parents declared by DeclareLineage to earlier passthrough copies."""
         for owner in owners:
             self._read(owner)
             for output in self._declared.get(owner, ()):
                 parents = tuple(self._parents[output])
                 pending = list(self._sources[output])
-                done = set()
+                done: set[_Output] = set()
                 while pending:
                     for copy in self.originals(pending.pop()):
                         if copy not in done:
@@ -199,10 +205,10 @@ class _RecordedOutputs:
                             pending.extend(self._sources.get(copy, ()))
 
     def ancestry(self, roots: list[_Output]) -> pl.DataFrame:
-        """List the parents of these outputs and of all their ancestors."""
+        """List parents of ``roots`` and all their ancestors."""
         rows = []
         pending = list(roots)
-        done = set()
+        done: set[_Output] = set()
         while pending:
             output = pending.pop()
             if output in done:
@@ -228,7 +234,6 @@ class _RecordedOutputs:
     def _recorded_parents(
         self, output: _Output
     ) -> Iterator[tuple[_Output, _Output | None]]:
-        """List parents with the output that recorded them, for each possible one."""
         copies, parents = self._expand(output)
         for parent in parents:
             yield output, parent
@@ -242,7 +247,6 @@ class _RecordedOutputs:
                     yield maker, parent
 
     def _expand(self, output: _Output) -> tuple[set[_Output], list[_Output]]:
-        """Return an output's parents, and the equal ones it was copied from."""
         artifact_id = self.artifact_id(output)
         copies, pending = {output}, [output]
         parents: dict[_Output, None] = {}
@@ -261,50 +265,28 @@ class _RecordedOutputs:
         return copies, list(parents)
 
     def _makers(self, artifact_id: str) -> list[_Output]:
-        """List every output that an artifact ID may stand for, except replays."""
         if self._made is None:
-            excluded = set()
-            for owner, unit in self._units.items():
-                if unit.receipt.delivery.attempt.replay_of_execution_run_id is None:
-                    self._read(owner)
-                else:
-                    excluded.add(owner)
+            for uid in list(self._members):
+                if uid not in self._replay_units:
+                    self._read(uid)
             self._made = {}
             for output, made in self._artifacts.items():
-                if output not in self._sources and output[0] not in excluded:
+                if output not in self._sources and output[0] not in self._replay_units:
                     self._made.setdefault(made, []).append(output)
         return self._made.get(artifact_id, [])
 
     def _read(self, owner: str) -> None:
-        """Add the outputs of a unit, unless that was done before."""
         if not owner or owner in self._declared:
             return
-        self._declared[owner] = [
-            output
-            for output in dict.fromkeys(self._read_unit(owner))
-            if output in self._sources
-        ]
-
-    def _read_unit(self, owner: str) -> list[_Output]:
-        """Add the occurrences of a unit's result with what supplied its inputs.
-
-        Returns:
-            The ones that have parents.
-        """
-        unit = self._units[owner]
-        delivery = unit.receipt.delivery.delivery_id
-        for key, artifact_id, supplier in self._members.get(delivery, ()):
-            self._artifacts[owner, key] = artifact_id
+        for key, aid, supplier in self._members.get(owner, ()):
+            self._artifacts[owner, key] = aid
             if supplier is not None:
                 self._sources[owner, key] = [supplier]
-        if unit.admission != unit.computed_from:
-            producers = metadata_read(self._view).input_producers(unit)
-            for address, producer in producers.items():
-                self._sources[owner, address.key] = _supplied(
-                    self._artifacts[owner, address.key],
-                    () if producer is None else (producer,),
-                )
-        edges = self._edges.get(delivery, ())
+        edges = self._edges.get(owner, ())
         for child, parent in edges:
             self._parents.setdefault((owner, child), []).append((owner, parent))
-        return [(owner, child) for child, _ in edges]
+        self._declared[owner] = [
+            output
+            for output in dict.fromkeys((owner, child) for child, _ in edges)
+            if output in self._sources
+        ]

@@ -9,7 +9,7 @@ from artisan.orchestration.runner_api import (
     AssignmentAttempt,
     CancellationAcknowledgement,
     OwnershipState,
-    SealedDelivery,
+    StagedDelivery,
 )
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.progress import UnitProgress
@@ -20,7 +20,7 @@ class ModalAssignmentHandle:
     attempt: AssignmentAttempt
     worker_owner: ModalUnitOwner
 
-    def result(self, timeout: float | None = None) -> SealedDelivery:
+    def result(self, timeout: float | None = None) -> StagedDelivery:
         return self.worker_owner.result(timeout)
 
     def delivery_diagnostics(self) -> DeliveryDiagnostics | None:

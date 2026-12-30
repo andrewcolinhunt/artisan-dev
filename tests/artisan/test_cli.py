@@ -565,6 +565,64 @@ def test_store_repair_rejected_application_performs_no_repair(
     repair.assert_not_called()
 
 
+@pytest.mark.parametrize("vacuum", [False, True])
+def test_store_gc_forwards_vacuum_and_files_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    vacuum: bool,
+) -> None:
+    from artisan.storage.io import repair
+    from artisan.storage.io.repair import GCReport
+
+    expected = GCReport(
+        removed_provenance_rows=2,
+        removed_artifact_rows=1,
+        removed_carrier_files=3,
+        removed_temp_files=1,
+        vacuumed_tables=("artifacts/index",) if vacuum else (),
+    )
+    gc_mock = MagicMock(return_value=expected)
+    monkeypatch.setattr(repair, "gc_store", gc_mock)
+    arguments = [
+        "store",
+        "gc",
+        "--delta-root",
+        str(tmp_path / "delta"),
+        "--files-root",
+        str(tmp_path / "files"),
+        "--json",
+    ]
+    if vacuum:
+        arguments.append("--vacuum")
+    assert main(arguments) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["removed_provenance_rows"] == 2
+    assert payload["removed_artifact_rows"] == 1
+    assert payload["removed_carrier_files"] == 3
+    assert payload["removed_temp_files"] == 1
+    assert payload["vacuumed_tables"] == (["artifacts/index"] if vacuum else [])
+    kwargs = gc_mock.call_args.kwargs
+    assert kwargs["delta_root"] == str(tmp_path / "delta")
+    assert kwargs["files_root"] == str(tmp_path / "files")
+    assert kwargs["vacuum"] is vacuum
+
+
+def test_store_gc_on_empty_store_returns_zero_counts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _seed_steps(tmp_path, [])
+    assert main(["store", "gc", "--delta-root", str(tmp_path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {
+        "removed_provenance_rows": 0,
+        "removed_artifact_rows": 0,
+        "removed_carrier_files": 0,
+        "removed_temp_files": 0,
+        "vacuumed_tables": [],
+    }
+
+
 @pytest.mark.parametrize(
     ("command", "expected_code", "expected_name"),
     [

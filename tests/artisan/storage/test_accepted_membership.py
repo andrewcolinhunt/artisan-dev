@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
-from functools import partial
 from pathlib import Path
+from uuid import uuid4
 
 import polars as pl
 import pytest
-from fixtures.candidate_outputs import prepare_scientific
+from fixtures.candidate_outputs import (
+    lookup_prepared_step_hit,
+    prepare_scientific,
+    publish_prepared_step,
+    reuse_prepared_step,
+)
 from fixtures.curator_steps import CuratorStep, DynamicCurator, run_curator
-from fixtures.retained_readers import lookup_step_hit
+from fixtures.retained_acceptance import commit_receipt
 from fixtures.retained_results import retained_case
 from polars.testing import assert_frame_equal
 
@@ -17,7 +22,6 @@ from artisan.errors import StoreIntegrityError
 from artisan.operations.curator.merge import Merge
 from artisan.schemas.enums import CachePolicy, TablePath
 from artisan.schemas.execution.storage_config import StorageConfig
-from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.fixed_store_view import (
     FixedStoreView,
@@ -26,8 +30,7 @@ from artisan.storage.core.fixed_store_view import (
     capture_store_snapshot,
 )
 from artisan.storage.core.retained_reader import RetainedReader
-from artisan.storage.io.accepted_unit import unit_owner
-from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_commit import RetainedCommitter, ReusedUnitCommit
 from artisan.storage.io.retained_store import create_retained_store
 
 
@@ -91,22 +94,26 @@ def test_membership_uses_owning_run_and_frozen_accepted_steps(
     }
 
 
-@pytest.mark.parametrize("removed", ["terminal", "whole_attempt"])
-def test_membership_rejects_missing_completed_lifecycle(
+def test_membership_excludes_incomplete_step_and_rejects_corrupt_history(
     committer: RetainedCommitter,
-    removed: str,
 ) -> None:
     produced = _produce(committer, "source", 1)
     path = f"{committer.delta_root}/{TablePath.STEPS.value}"
     rows = pl.read_delta(path)
-    rows.filter(
-        pl.col("status") != "succeeded"
-        if removed == "terminal"
-        else pl.col("step_run_id") != produced.step_run_id
-    ).write_delta(path, mode="overwrite")
+    # Without a terminal succeeded row, the running step exposes no accepted artifacts.
+    rows.filter(pl.col("status") != "succeeded").write_delta(path, mode="overwrite")
+    committer.invalidate_handles()
     view = FixedStoreView(committer, capture_store_snapshot(committer))
+    assert _store(view).provenance.load_accepted_artifact_ids_by_step("csv") == {}
+
+    # Duplicate state_sequence corrupts step history and fails reads.
+    rows.filter(pl.col("step_run_id") == produced.step_run_id).with_columns(
+        pl.lit(0, dtype=pl.Int32).alias("state_sequence")
+    ).write_delta(path, mode="overwrite")
+    committer.invalidate_handles()
+    corrupt_view = FixedStoreView(committer, capture_store_snapshot(committer))
     with pytest.raises(StoreIntegrityError):
-        _store(view).provenance.load_accepted_artifact_ids_by_step("csv")
+        _store(corrupt_view).provenance.load_accepted_artifact_ids_by_step("csv")
 
 
 @pytest.mark.parametrize("reuse", ["unit", "whole_step"])
@@ -117,22 +124,38 @@ def test_frozen_membership_reads_scientific_reuse_exports(
 ) -> None:
     case = retained_case(tmp_path, kind="alias")
     results, admission, receipts = prepare_scientific(committer, case)
-    committer.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, admission)
     current, admitted, _ = prepare_scientific(committer, case, step_run_id="b" * 32)
     if reuse == "unit":
-        committer.journal.reuse(
-            admitted.assignments[0],
-            receipts[0],
-            verify_source=partial(
-                verify_cache_source, reader=RetainedReader(committer)
-            ),
+        attempt = admitted.assignments[0].attempt
+        committer.commit_reused_batch(
+            [
+                ReusedUnitCommit(
+                    unit_id=uuid4().hex,
+                    pipeline_run_id=admitted.pipeline_run_id,
+                    step_run_id=admitted.step_run_id,
+                    step_number=admitted.step_number,
+                    unit_index=0,
+                    match_key=attempt.match_key,
+                    recipe_digest=attempt.recipe_digest,
+                    software_digest=attempt.software_digest,
+                    software_cacheable=attempt.software_cacheable,
+                    source_unit_id=receipts[0].delivery.delivery_id,
+                    target_boundary=admitted.units[0].boundary,
+                    assignment_id=attempt.assignment.assignment_id,
+                    input_roles=tuple(
+                        g.role for g in admitted.units[0].boundary.boundary_inputs
+                    ),
+                    output_roles=tuple(item.role for item in admitted.recipe.outputs),
+                )
+            ]
         )
-        current.publish_step_result(admitted.step_run_id)
+        publish_prepared_step(current, admitted)
     else:
-        hit = lookup_step_hit(current, admitted.step_run_id, CachePolicy.STEP_COMPLETED)
+        hit = lookup_prepared_step_hit(current, admitted, CachePolicy.STEP_COMPLETED)
         assert hit is not None
-        current.reuse(hit)
+        reuse_prepared_step(current, admitted, hit)
     view = _view(committer, "synthetic-pipeline")
     artifact = next(iter(case.boundary.values()))
     assert _store(view).provenance.load_accepted_artifact_ids_by_step(
@@ -151,9 +174,12 @@ def test_accepted_lineage_follows_merged_content_to_its_producer(
     tmp_path: Path,
 ) -> None:
     results, admitted, receipts = prepare_scientific(committer, retained_case(tmp_path))
-    committer.accept(receipts[0])
-    results.publish_step_result(admitted.step_run_id)
-    original = RetainedReader(committer).read(receipts[0]).output("config")
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, admitted)
+    accepted = RetainedReader(committer).read_unit(receipts[0].delivery.delivery_id)
+    original = next(
+        group.occurrences for group in accepted.outputs if group.role == "config"
+    )
     merged = run_curator(committer, Merge, {"source": original})
 
     view = _view(committer, "synthetic-pipeline")
@@ -176,7 +202,7 @@ def test_accepted_lineage_follows_merged_content_to_its_producer(
     provenance = _store(view).provenance
     lineage = provenance.load_accepted_lineage(before_step=9)
     (output_id,) = lineage.outputs["output_id"].unique()
-    assert output_id.startswith(unit_owner(receipts[0].delivery.attempt.assignment))
+    assert output_id.startswith(receipts[0].delivery.delivery_id)
     assert set(lineage.outputs.select("step_number", "input_role").rows()) == {
         (7, None),
         (8, None),

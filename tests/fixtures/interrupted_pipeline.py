@@ -28,7 +28,6 @@ from artisan.operations.examples import (
     DataTransformer,
 )
 from artisan.orchestration import PipelineManager
-from artisan.orchestration.engine.retained_step_results import RetainedStepResults
 from artisan.orchestration.runners import LocalRunner
 from artisan.orchestration.runners.assignment import AssignmentHandle
 from artisan.orchestration.step_future import StepFuture
@@ -202,28 +201,21 @@ def _exit_after_table(module_name: str, table_path: str) -> None:
 def _exit_at_boundary(location: str, *, ready: threading.Event | None = None) -> None:
     if location == "before_accept":
 
-        def exit_before_accept(self: Any, receipts: Any, **kwargs: Any) -> Any:
+        def exit_before_accept(self: Any, batch: Any, **kwargs: Any) -> Any:
             if ready is not None:
                 ready.wait(timeout=30)
             os._exit(INTERRUPTED)
 
-        RetainedCommitter.accept_group = exit_before_accept  # type: ignore[method-assign]
+        RetainedCommitter.commit_completed_batch = exit_before_accept  # type: ignore[method-assign]
         return
 
-    def checkpoint(reached: str, _receipt: Any, table_path: str | None) -> None:
-        if location in (reached, table_path):
-            if ready is not None:
-                ready.wait(timeout=30)
-            os._exit(INTERRUPTED)
-
-    def step_checkpoint(_results: RetainedStepResults, reached: str) -> None:
-        if location == f"step_{reached}":
+    def checkpoint(stage: str, table_path: str | None) -> None:
+        if location in (stage, table_path):
             if ready is not None:
                 ready.wait(timeout=30)
             os._exit(INTERRUPTED)
 
     RetainedCommitter._checkpoint = staticmethod(checkpoint)
-    RetainedStepResults._checkpoint = step_checkpoint
 
 
 def main() -> None:

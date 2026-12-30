@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import polars as pl
+
 from artisan.schemas.artifact.base import Artifact
-from artisan.storage.core.retained_reader import RetainedReader
+from artisan.schemas.enums import TablePath
 from artisan.visualization.outcomes import OutcomeSelection
 from fixtures.retained_inspection import commit_inspection_attempt, inspection_store
 
@@ -52,9 +54,15 @@ def append_metric_attempt(
 
 
 def metric_execution(root: Path, selection: OutcomeSelection) -> str:
-    """Return the fixture's real accepted UUID rather than manufacturing an ID."""
-    return next(
-        plan.receipt.delivery.delivery_id
-        for plan in RetainedReader(inspection_store(root)).completed_plans()
-        if plan.receipt.delivery.attempt.assignment.step_run_id == selection.step_run_id
+    """Return the fixture's real accepted unit UUID rather than manufacturing an ID."""
+    committer = inspection_store(root)
+    rows = (
+        committer.scan_table(TablePath.UNITS)
+        .filter(
+            (pl.col("step_run_id") == selection.step_run_id)
+            & (pl.col("status") == "completed")
+        )
+        .select("unit_id")
+        .collect()
     )
+    return str(rows["unit_id"][0])

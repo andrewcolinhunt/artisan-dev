@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import polars as pl
 import pytest
 from deltalake import DeltaTable
 from fixtures.candidate_outputs import prepare_scientific
+from fixtures.retained_acceptance import commit_receipt
 from fixtures.retained_results import retained_case
 from fsspec.implementations.local import LocalFileSystem
 
-from artisan.schemas.execution.assignment import SealedDelivery
+from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
+from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.repair import repair_store
 from artisan.storage.io.retained_store import create_retained_store
 from integration.test_staging_recovery import _inventory
@@ -26,20 +29,24 @@ def test_recovery_finishes_selected_units_without_rewriting_completed_data(
     committer = create_retained_store(
         str(tmp_path / "delta"), str(tmp_path / "files"), fs=LocalFileSystem()
     )
-    results, admission, receipts = prepare_scientific(
+    results, prepared, receipts = prepare_scientific(
         committer, retained_case(tmp_path / "worker", kind="alias"), count=count + 1
     )
 
-    def interrupt(event: str, _receipt: SealedDelivery, _table: str | None) -> None:
-        if event == "claimed":
-            message = "selected result awaiting publication"
+    def interrupt(stage: str, _table: str | None) -> None:
+        if stage == "phase3_provenance":
+            message = "staged result interrupted before phase4_units"
             raise InterruptedError(message)
 
     with monkeypatch.context() as patch:
         patch.setattr(committer, "_checkpoint", interrupt)
         for receipt in receipts[:-1]:
-            with pytest.raises(InterruptedError, match="awaiting publication"):
-                committer.accept(receipt, preserve_staging=True)
+            with pytest.raises(InterruptedError, match="before phase4_units"):
+                commit_receipt(committer, receipt, preserve_staging=True)
+    # Remove the trailing sibling's done.json so it stays unsettled (in-flight).
+    Path(receipts[-1].done_uri).unlink()
+    committer.close()
+
     staging = f"{committer.delta_root}/staging"
     report = repair_store(
         delta_root=committer.delta_root,
@@ -50,16 +57,19 @@ def test_recovery_finishes_selected_units_without_rewriting_completed_data(
     )
     assert not report.blocking
     assert report.unresolved
+    reader = RetainedReader(committer)
     for receipt in receipts[:-1]:
-        assert committer.accepted_projection(receipt).exports
-        assert not committer.fs.exists(receipt.seal_uri)
-    sibling = committer.journal.state(receipts[-1].delivery.attempt.assignment)
-    assert sibling is not None
-    assert sibling.winner is None
-    assert committer.fs.exists(receipts[-1].seal_uri)
+        assert reader.read_unit(receipt.delivery.delivery_id).projection.exports
+        assert not committer.fs.exists(receipt.done_uri)
+    settled_units = (
+        committer.scan_table(TablePath.UNITS)
+        .filter(pl.col("step_run_id") == prepared.step_run_id)
+        .collect()["unit_index"]
+        .to_list()
+    )
+    assert sorted(settled_units) == list(range(count))
     assert (
-        results.tracker.current_state(admission.step_run_id).status
-        is StepStatus.RUNNING
+        results.tracker.current_state(prepared.step_run_id).status is StepStatus.RUNNING
     )
     tables = [path.parent for path in Path(committer.delta_root).rglob("_delta_log")]
     versions = {path: DeltaTable(str(path)).version() for path in tables}

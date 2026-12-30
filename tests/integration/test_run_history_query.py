@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 import polars as pl
-import pyarrow.parquet as pq
 import pytest
 from fixtures.failure_ops import FailExecute
 from fixtures.history_ops import (
@@ -500,18 +499,18 @@ def test_read_history_leaves_out_a_running_step(
 def test_read_history_parquet_opens_do_not_grow_with_runs_times_steps(
     pipeline_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Beyond the store proof that ``list_runs`` pays, opens stay linear."""
+    """Beyond the store proof that ``list_runs`` pays, table scans stay linear."""
     opened: Counter[str] = Counter()
-    original = pq.ParquetFile.__init__
+    original = pl.scan_delta
 
-    def counting(self: pq.ParquetFile, *args: Any, **kwargs: Any) -> None:
+    def counting(*args: Any, **kwargs: Any) -> Any:
         opened["total"] += 1
-        original(self, *args, **kwargs)
+        return original(*args, **kwargs)
 
     def opens(reader: Callable[[str], object]) -> int:
         opened.clear()
         with monkeypatch.context() as patch:
-            patch.setattr(pq.ParquetFile, "__init__", counting)
+            patch.setattr(pl, "scan_delta", counting)
             reader(pipeline_env["delta_root"])
         return opened["total"]
 

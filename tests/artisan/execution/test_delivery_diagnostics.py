@@ -43,7 +43,7 @@ from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     AssignmentIdentity,
     DeliveryIdentity,
-    SealedDelivery,
+    StagedDelivery,
     SuccessfulDelivery,
 )
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
@@ -51,7 +51,7 @@ from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.operation_config.tool_spec import ToolSpec
 from artisan.schemas.specs.input_models import PostprocessInput, PreprocessInput
 from artisan.storage.io.retained_seal import (
-    capture_retained_delivery,
+    load_done_marker,
     stage_retained_result,
 )
 from artisan.utils.command_supervisor import CommandOwnershipError
@@ -222,13 +222,15 @@ def _run(
     assignment: Assignment | None = None,
     runtime_env: Mapping[str, str] | None = None,
     public_runtime_env: tuple[str, ...] = (),
-) -> SealedDelivery:
-    def seal(success: SuccessfulDelivery, result: PlanExecution) -> SealedDelivery:
+) -> StagedDelivery:
+    def seal(success: SuccessfulDelivery, result: PlanExecution) -> StagedDelivery:
         return stage_retained_result(
             str(tmp_path / "staging"),
             success,
             result.projection,
             result.retained_artifacts,
+            pipeline_run_id="synthetic-pipeline",
+            step_number=0,
             fs=LocalFileSystem(),
         )
 
@@ -257,7 +259,6 @@ def test_delivery_captures_commands_before_cleanup_and_keeps_only_declared_outpu
     assert len(captured) == 1
     diagnostic = captured[0]
     assert diagnostic.delivery == receipt.delivery
-    assert diagnostic.seal_digest == receipt.seal_digest
     assert diagnostic.outcome == "success"
     assert diagnostic.cleanup == "closed"
     assert diagnostic.omitted_invocations == 0
@@ -284,12 +285,11 @@ def test_delivery_captures_commands_before_cleanup_and_keeps_only_declared_outpu
         assert command.requested_argv[-2] == "<redacted>"
         assert not Path(command.cwd).exists()
     assert not list((tmp_path / "work").rglob("artisan-executor-*"))
-    with capture_retained_delivery(
-        receipt, {}, expected_recipe=assignment.plan.recipe, fs=LocalFileSystem()
-    ) as retained:
-        assert len(retained.artifacts) == 1
-        assert len(retained.projection.occurrences) == 1
-        assert retained.projection.exports[0].role == "metrics"
+    marker = load_done_marker(receipt.done_uri)
+    assert marker.output_roles == ("metrics",)
+    tables = {table.table_path: table for table in marker.tables}
+    assert tables["artifacts/metrics"].row_count == 1
+    assert tables["provenance/occurrences"].row_count == 1
 
 
 @pytest.mark.parametrize("phase", ["preprocess", "postprocess"])
@@ -308,7 +308,6 @@ def test_delivery_failure_preserves_phase_redacts_secrets_and_never_seals(
     assert diagnostic.outcome == "science"
     assert error.value.delivery == diagnostic.delivery
     assert diagnostic.phase == phase
-    assert diagnostic.seal_digest is None
     assert diagnostic.cleanup == "closed"
     assert len(diagnostic.invocations) == 1
     assert not diagnostic.invocations[0].succeeded
@@ -377,7 +376,6 @@ def test_closed_structured_failure_preserves_cause_and_redacts_fields(
     assert raised.value.delivery == diagnostic.delivery
     assert diagnostic.outcome == "science"
     assert diagnostic.cleanup == "closed"
-    assert diagnostic.seal_digest is None
     assert diagnostic.call_path == (("failure",) if nested else ())
     assert diagnostic.error_envelope is not None
     assert diagnostic.error_envelope["code"] == "synthetic_failure"
@@ -462,7 +460,6 @@ def test_unqualified_command_failure_does_not_claim_a_scientific_exit(
     diagnostic = captured[0]
     assert diagnostic.outcome == "infrastructure"
     assert diagnostic.phase is None
-    assert diagnostic.seal_digest is None
     child = diagnostic.invocations[0]
     assert not child.succeeded
     assert child.command_recording.commands[0].outcome == "failed"
@@ -640,7 +637,6 @@ def test_unresolved_session_keeps_original_infrastructure_or_cancellation_outcom
     assert diagnostic.outcome == ("cancelled" if cancelled else "infrastructure")
     assert diagnostic.cleanup == "unknown"
     assert diagnostic.invocations[0].cleanup == "closed"
-    assert diagnostic.seal_digest is None
 
 
 @pytest.mark.parametrize("authored_failure", [False, True])
@@ -807,12 +803,14 @@ def test_execute_assignment_records_and_persists_observed_gpu_host(
     )
     captured: list[DeliveryDiagnostics] = []
 
-    def seal(success: SuccessfulDelivery, result: PlanExecution) -> SealedDelivery:
+    def seal(success: SuccessfulDelivery, result: PlanExecution) -> StagedDelivery:
         return stage_retained_result(
             str(tmp_path / "staging"),
             success,
             result.projection,
             result.retained_artifacts,
+            pipeline_run_id="synthetic-pipeline",
+            step_number=0,
             fs=LocalFileSystem(),
         )
 
@@ -849,7 +847,6 @@ def test_execute_assignment_records_and_persists_observed_gpu_host(
         diagnostic.delivery,
         delta_root=delta_root,
         fs=fs,
-        expected_seal_digest=diagnostic.seal_digest,
     )
     assert persisted == diagnostic
 
@@ -887,12 +884,14 @@ def test_execute_assignment_ignores_non_observed_gpu_host_attribute(
 
     captured: list[DeliveryDiagnostics] = []
 
-    def seal(success: SuccessfulDelivery, result: PlanExecution) -> SealedDelivery:
+    def seal(success: SuccessfulDelivery, result: PlanExecution) -> StagedDelivery:
         return stage_retained_result(
             str(tmp_path / "staging"),
             success,
             result.projection,
             result.retained_artifacts,
+            pipeline_run_id="synthetic-pipeline",
+            step_number=0,
             fs=LocalFileSystem(),
         )
 
@@ -947,7 +946,8 @@ class _StderrDiagnosticMetric(_CommandMetric):
 def test_delivery_captures_exit_zero_stderr_truncates_redacts_and_omits_from_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from fixtures.candidate_outputs import prepare_scientific
+    from fixtures.candidate_outputs import prepare_scientific, publish_prepared_step
+    from fixtures.retained_acceptance import commit_receipt
     from fixtures.retained_results import retained_case
 
     from artisan.execution.recording import tool_output as tool_output_mod
@@ -1007,8 +1007,8 @@ def test_delivery_captures_exit_zero_stderr_truncates_redacts_and_omits_from_pub
     )
     case = retained_case(tmp_path / "case", kind="metric")
     results, admitted, receipts = prepare_scientific(committer, case)
-    committer.accept(receipts[0])
-    results.publish_step_result(admitted.step_run_id)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, admitted)
     recording.publish_delivery_diagnostics(
         diagnostic, delta_root=committer.delta_root, fs=LocalFileSystem()
     )

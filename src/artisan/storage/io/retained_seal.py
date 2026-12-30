@@ -1,19 +1,15 @@
-"""Seal and capture one complete retained delivery without accepting it."""
+"""Stage worker outputs into staging_root/<run>/<step>/unit_<idx>/done.json."""
 
 from __future__ import annotations
 
 import os
-import posixpath
 from collections.abc import Iterable, Iterator, Mapping
-from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import MappingProxyType
 from typing import Any
 
-import polars as pl
 from fsspec import AbstractFileSystem
+from fsspec.implementations.local import LocalFileSystem
 from pydantic import JsonValue
 
 from artisan.errors import StoreIntegrityError
@@ -21,48 +17,46 @@ from artisan.execution.lineage.validation import validate_types_match_specs
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.composites.plan import ExecutionRecipe
+from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.assignment import (
     DeliveryIdentity,
-    SealedDelivery,
+    StagedDelivery,
     SuccessfulDelivery,
 )
 from artisan.schemas.execution.retained_result import (
     ExternalBinding,
     ExternalCarrier,
-    RetainedTableFile,
-    StagedResultManifest,
+    StagedTableFile,
+    UnitDoneMarker,
 )
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import BoundaryProjection
 from artisan.schemas.specs.output_spec import OutputSpec
-from artisan.storage.core.projection_schemas import PROJECTION_TABLES
-from artisan.storage.core.table_schemas import require_registered_tables
-from artisan.storage.io.bounded_io import (
-    CapturedParquet,
-    iter_parquet_frames,
+from artisan.storage.core.provenance_rows import projection_to_frames
+from artisan.storage.core.table_schemas import (
+    PROVENANCE_CONTEXT_SCHEMA,
+    PROVENANCE_EDGES_SCHEMA,
+    PROVENANCE_OCCURRENCES_SCHEMA,
 )
-from artisan.storage.io.external_carriers import (
-    capture_external_carriers,
-    stage_external_carriers,
-)
-from artisan.storage.io.projection_encoding import decode_projection, encode_projection
-from artisan.storage.io.publication import (
-    is_publication_temporary,
-    publish_immutable_bytes,
-)
-from artisan.storage.io.retained_artifacts import (
-    retained_content,
-    validate_retained_membership,
-    verified_artifact_content,
-)
-from artisan.storage.io.table_payload import capture_table_payload, stage_table_payload
-from artisan.utils.hashing import (
-    canonical_json_bytes,
-    compute_content_digest,
-)
+from artisan.storage.io.external_carriers import stage_external_carriers
+from artisan.storage.io.publication import atomic_write_bytes
+from artisan.storage.io.retained_artifacts import retained_content
+from artisan.storage.io.table_payload import stage_table_payload
+from artisan.utils.hashing import canonical_json_bytes
 from artisan.utils.path import uri_join
 
-RETAINED_SEAL_FILENAME = "retained-result.json"
+DONE_FILENAME = "done.json"
+
+_PROVENANCE_STAGING_FILES: tuple[tuple[TablePath, str, dict[str, Any]], ...] = (
+    (TablePath.PROVENANCE_EDGES, "edges.parquet", PROVENANCE_EDGES_SCHEMA),
+    (
+        TablePath.PROVENANCE_OCCURRENCES,
+        "occurrences.parquet",
+        PROVENANCE_OCCURRENCES_SCHEMA,
+    ),
+    (TablePath.PROVENANCE_CONTEXT, "context.parquet", PROVENANCE_CONTEXT_SCHEMA),
+)
+_RESERVED_STAGE_FILENAMES = frozenset(name for _, name, _ in _PROVENANCE_STAGING_FILES)
 
 
 def normalize_local_staging_root(
@@ -74,55 +68,53 @@ def normalize_local_staging_root(
     return Path(os.path.abspath(str(fs._strip_protocol(staging_root))))
 
 
+def unit_staging_directory(
+    staging_root: str | Path,
+    pipeline_run_id: str,
+    step_run_id: str,
+    unit_index: int,
+) -> Path:
+    """Return canonical unit staging path: staging_root/<run>/<step>/unit_<idx>."""
+    return (
+        Path(str(staging_root)) / pipeline_run_id / step_run_id / f"unit_{unit_index}"
+    )
+
+
 def validate_staged_delivery_location(
-    receipt: SealedDelivery, staging_root: Path
+    receipt: StagedDelivery,
+    staging_root: Path,
+    *,
+    pipeline_run_id: str | None = None,
 ) -> None:
-    """Verify a local seal sits directly under ``staging_root`` without symlinks.
-
-    Args:
-        receipt: Sealed delivery locator and identity to check.
-        staging_root: Normalized absolute local staging root.
-
-    Raises:
-        ValueError: If the seal URI, folder name, or resolved path escapes
-            ``staging_root`` or traverses a symlink.
-    """
-    expected_seal_uri = uri_join(
-        str(staging_root),
-        receipt.delivery.delivery_id,
-        RETAINED_SEAL_FILENAME,
-    )
-    delivery_dir = staging_root / receipt.delivery.delivery_id
-    seal_path = delivery_dir / RETAINED_SEAL_FILENAME
-    resolved_expected = (
-        staging_root.resolve() / receipt.delivery.delivery_id / RETAINED_SEAL_FILENAME
-    )
-    if (
-        receipt.seal_uri != expected_seal_uri
-        or delivery_dir.is_symlink()
-        or seal_path.is_symlink()
-        or seal_path.resolve() != resolved_expected
-    ):
-        msg = "Runner returned a sealed delivery outside the configured staging root"
+    """Verify a staged done.json sits under ``staging_root`` without symlinks."""
+    done_path = Path(receipt.done_uri)
+    if done_path.name != DONE_FILENAME or done_path.is_symlink():
+        msg = "Runner returned an invalid staged delivery marker"
         raise ValueError(msg)
-
-
-@dataclass(frozen=True)
-class CapturedRetainedDelivery:
-    """Verified private files and artifacts, valid only within the capture scope.
-
-    ``content`` names the artifacts this delivery staged by ID, in stored order.
-    ``artifacts`` names every occurrence, including trusted inputs. Both read an
-    artifact when it is looked up if the delivery is too large to hold.
-    """
-
-    manifest: StagedResultManifest
-    receipt: SealedDelivery
-    projection: BoundaryProjection
-    content: Mapping[str, Artifact]
-    artifacts: Mapping[OccurrenceAddress, Artifact]
-    tables: Mapping[str, CapturedParquet]
-    carriers: Mapping[str, str]
+    unit_dir = done_path.parent
+    if unit_dir.is_symlink():
+        msg = "Runner returned a staged delivery inside a symlinked directory"
+        raise ValueError(msg)
+    resolved_root = staging_root.resolve()
+    resolved_done = done_path.resolve()
+    if not resolved_done.is_relative_to(resolved_root):
+        msg = "Runner returned a staged delivery outside the configured staging root"
+        raise ValueError(msg)
+    if pipeline_run_id is not None:
+        expected = (
+            unit_staging_directory(
+                resolved_root,
+                pipeline_run_id,
+                receipt.delivery.attempt.assignment.step_run_id,
+                receipt.delivery.attempt.assignment.unit_index,
+            )
+            / DONE_FILENAME
+        )
+        if resolved_done != expected:
+            msg = (
+                "Runner returned a staged delivery outside its pipeline unit directory"
+            )
+            raise ValueError(msg)
 
 
 def stage_retained_result(
@@ -131,23 +123,31 @@ def stage_retained_result(
     projection: BoundaryProjection,
     artifacts: Mapping[OccurrenceAddress, Artifact],
     *,
+    pipeline_run_id: str,
+    step_number: int,
     fs: AbstractFileSystem,
     artifact_fs: AbstractFileSystem | None = None,
     metadata: Mapping[str, JsonValue] | None = None,
-) -> SealedDelivery:
-    """Publish complete delivery-owned files first and the immutable seal last.
-
-    Commands must already be closed while the session's artifact files remain
-    available. This does not publish global artifact locations or claim a winner.
-    """
+    duration_seconds: float | None = None,
+    required_runtime_keys: tuple[str, ...] = (),
+) -> StagedDelivery:
+    """Stage artifact Parquet files, flat provenance Parquet files, and done.json."""
     completion = SuccessfulDelivery.model_validate(completion)
     projection = BoundaryProjection.model_validate(projection)
-    directory = unsealed_directory(staging_root, completion.delivery, fs)
+    directory = str(
+        unit_staging_directory(
+            normalize_local_staging_root(staging_root, fs),
+            pipeline_run_id,
+            completion.delivery.attempt.assignment.step_run_id,
+            completion.delivery.attempt.assignment.unit_index,
+        )
+    )
+    _ensure_not_done(directory)
     content = retained_content(projection, artifacts)
     kinds: dict[str, list[Artifact]] = {}
     for artifact in content.values():
         kinds.setdefault(artifact.artifact_type, []).append(artifact)
-    with TemporaryDirectory(prefix="artisan-retained-stage-") as temporary:
+    with TemporaryDirectory(prefix="artisan-stage-") as temporary:
         scratch = Path(temporary)
         carriers, bindings = stage_external_carriers(
             content.items(), directory, scratch, fs, artifact_fs
@@ -156,30 +156,23 @@ def stage_retained_result(
             stage_artifact_table(
                 kind, (item.to_row() for item in kinds[kind]), directory, scratch, fs
             )
-            for kind in kinds
+            for kind in sorted(kinds)
         ]
-        return seal_delivery(
-            completion,
-            projection,
-            tables,
-            carriers,
-            bindings,
-            directory,
-            scratch,
-            fs,
+        return write_unit_done(
+            completion=completion,
+            projection=projection,
+            artifact_tables=tables,
+            carriers=carriers,
+            bindings=bindings,
+            directory=directory,
+            scratch=scratch,
+            pipeline_run_id=pipeline_run_id,
+            step_number=step_number,
+            fs=fs,
             metadata=metadata or {},
+            duration_seconds=duration_seconds,
+            required_runtime_keys=required_runtime_keys,
         )
-
-
-def unsealed_directory(
-    staging_root: str, delivery: DeliveryIdentity, fs: AbstractFileSystem
-) -> str:
-    """Return the delivery's staging directory, refusing one already sealed."""
-    directory = uri_join(staging_root, delivery.delivery_id)
-    if fs.exists(uri_join(directory, RETAINED_SEAL_FILENAME)):
-        msg = "Retained delivery is already sealed"
-        raise StoreIntegrityError(msg)
-    return directory
 
 
 def stage_artifact_table(
@@ -188,12 +181,12 @@ def stage_artifact_table(
     directory: str,
     scratch: Path,
     fs: AbstractFileSystem,
-) -> RetainedTableFile:
-    """Publish the complete table of one artifact type, leaving its scratch copy."""
+) -> StagedTableFile:
+    """Stage one artifact type Parquet file in ``directory``."""
     definition = ArtifactTypeDef.get(kind)
     filename = definition.parquet_filename()
-    if filename in {table.filename for table in PROJECTION_TABLES}:
-        msg = "Artifact staging filename conflicts with a retained metadata table"
+    if filename in _RESERVED_STAGE_FILENAMES:
+        msg = "Artifact staging filename conflicts with a provenance staging table"
         raise StoreIntegrityError(msg)
     return stage_table_payload(
         definition.table_path,
@@ -206,199 +199,103 @@ def stage_artifact_table(
     )
 
 
-def seal_delivery(
+def write_unit_done(
+    *,
     completion: SuccessfulDelivery,
     projection: BoundaryProjection,
-    artifact_tables: Iterable[RetainedTableFile],
+    artifact_tables: Iterable[StagedTableFile],
     carriers: tuple[ExternalCarrier, ...],
     bindings: tuple[ExternalBinding, ...],
     directory: str,
     scratch: Path,
+    pipeline_run_id: str,
+    step_number: int,
     fs: AbstractFileSystem,
-    *,
     metadata: Mapping[str, JsonValue],
-) -> SealedDelivery:
-    """Publish the projection tables, then the seal that names every staged file."""
-    frames = encode_projection(projection, delivery=completion.delivery)
-    tables = [
+    duration_seconds: float | None = None,
+    required_runtime_keys: tuple[str, ...] = (),
+) -> StagedDelivery:
+    """Write flat provenance Parquet files, then atomically publish done.json."""
+    attempt = completion.delivery.attempt
+    assignment = attempt.assignment
+    edges_df, occ_df, ctx_df = projection_to_frames(
+        projection,
+        unit_id=completion.delivery.delivery_id,
+        step_run_id=assignment.step_run_id,
+        assignment_id=assignment.assignment_id,
+    )
+    prov_tables = [
         stage_table_payload(
-            table.table_path,
-            table.filename,
-            frames[table.name].iter_rows(named=True),
-            dict(table.schema),
+            table_path.value,
+            filename,
+            frame.iter_rows(named=True),
+            schema,
             directory,
             scratch,
             fs,
         )
-        for table in PROJECTION_TABLES
+        for (table_path, filename, schema), frame in zip(
+            _PROVENANCE_STAGING_FILES, (edges_df, occ_df, ctx_df), strict=True
+        )
     ]
-    manifest = StagedResultManifest(
-        completion=completion,
-        projection_digest=_projection_digest(projection),
+    marker = UnitDoneMarker(
+        pipeline_run_id=pipeline_run_id,
+        step_run_id=assignment.step_run_id,
+        step_number=step_number,
+        unit_index=assignment.unit_index,
+        unit_id=completion.delivery.delivery_id,
+        attempt=attempt,
+        status="completed",
+        match_key=attempt.match_key,
+        recipe_digest=attempt.recipe_digest,
+        software_digest=attempt.software_digest,
+        software_cacheable=attempt.software_cacheable,
+        read_beyond_inputs=completion.read_beyond_inputs,
+        input_roles=tuple(group.role for group in projection.boundary_inputs),
+        output_roles=tuple(group.role for group in projection.exports),
+        replay_of_unit_id=attempt.replay_of_execution_run_id,
+        error=None,
+        duration_seconds=duration_seconds,
+        required_runtime_keys=tuple(sorted(set(required_runtime_keys))),
         tables=tuple(
-            sorted((*tables, *artifact_tables), key=lambda item: item.filename)
+            sorted((*prov_tables, *artifact_tables), key=lambda item: item.filename)
         ),
         carriers=carriers,
         external_bindings=bindings,
         metadata=dict(metadata),
     )
-    encoded = canonical_json_bytes(manifest.model_dump(mode="json"))
-    seal_uri = uri_join(directory, RETAINED_SEAL_FILENAME)
-    publish_immutable_bytes(fs, seal_uri, encoded)
-    return SealedDelivery(
-        delivery=completion.delivery,
-        seal_uri=seal_uri,
-        seal_digest=compute_content_digest(encoded),
-    )
+    done_path = Path(directory) / DONE_FILENAME
+    atomic_write_bytes(done_path, canonical_json_bytes(marker.model_dump(mode="json")))
+    return StagedDelivery(delivery=completion.delivery, done_uri=str(done_path))
 
 
-@contextmanager
-def capture_retained_delivery(
-    receipt: SealedDelivery,
-    boundary_artifacts: Mapping[OccurrenceAddress, Artifact] | None,
-    *,
-    expected_recipe: ExecutionRecipe,
+def unsealed_directory(
+    staging_root: str,
+    pipeline_run_id: str,
+    delivery: DeliveryIdentity,
     fs: AbstractFileSystem,
-    artifact_fs: AbstractFileSystem | None = None,
-) -> Iterator[CapturedRetainedDelivery]:
-    """Capture and verify a sealed delivery without publication or acceptance.
-
-    ``boundary_artifacts`` is None if the admitted inputs are by reference.
-    """
-    receipt = SealedDelivery.model_validate(receipt)
-    if expected_recipe.digest != receipt.delivery.attempt.recipe_digest:
-        msg = "Retained delivery does not match the admitted recipe"
-        raise StoreIntegrityError(msg)
-    directory = posixpath.dirname(receipt.seal_uri)
-    if (
-        posixpath.basename(receipt.seal_uri) != RETAINED_SEAL_FILENAME
-        or posixpath.basename(directory) != receipt.delivery.delivery_id
-    ):
-        msg = "Retained seal locator does not match its delivery identity"
-        raise StoreIntegrityError(msg)
-    with fs.open(receipt.seal_uri, "rb", cache_type="none") as stream:
-        encoded = stream.read()
-    if compute_content_digest(encoded) != receipt.seal_digest:
-        msg = "Retained seal digest changed"
-        raise StoreIntegrityError(msg)
-    manifest = StagedResultManifest.model_validate_json(encoded)
-    if canonical_json_bytes(manifest.model_dump(mode="json")) != encoded:
-        msg = "Retained seal encoding is not canonical"
-        raise StoreIntegrityError(msg)
-    if manifest.completion.delivery != receipt.delivery:
-        msg = "Retained seal has different delivery ownership"
-        raise StoreIntegrityError(msg)
-    _validate_inventory(directory, manifest, fs)
-    with TemporaryDirectory(prefix="artisan-retained-capture-") as scratch:
-        tables = _capture_tables(directory, manifest, Path(scratch), fs)
-        carriers = capture_external_carriers(
-            directory, manifest.carriers, Path(scratch), fs
+) -> str:
+    """Return the unit staging directory, refusing one already containing done.json."""
+    directory = str(
+        unit_staging_directory(
+            normalize_local_staging_root(staging_root, fs),
+            pipeline_run_id,
+            delivery.attempt.assignment.step_run_id,
+            delivery.attempt.assignment.unit_index,
         )
-        metadata = {
-            table.name: _collect(tables[table.table_path])
-            for table in PROJECTION_TABLES
-        }
-        projection = decode_projection(metadata, delivery=receipt.delivery)
-        if _projection_digest(projection) != manifest.projection_digest:
-            msg = "Retained projection digest changed"
-            raise StoreIntegrityError(msg)
-        content = verified_artifact_content(
-            {path: captured.path for path, captured in tables.items()},
-            carriers,
-            {item.artifact_id: item.filename for item in manifest.external_bindings},
-        )
-        artifacts = validate_retained_membership(
-            projection, content, boundary_artifacts, artifact_fs=artifact_fs or fs
-        )
-        _validate_outputs(expected_recipe, projection)
-        yield CapturedRetainedDelivery(
-            manifest,
-            receipt,
-            projection,
-            content,
-            artifacts,
-            MappingProxyType(tables),
-            MappingProxyType(carriers),
-        )
-
-
-def _validate_inventory(
-    directory: str, manifest: StagedResultManifest, fs: AbstractFileSystem
-) -> None:
-    expected = (
-        {item.filename for item in manifest.tables}
-        | {item.filename for item in manifest.carriers}
-        | {RETAINED_SEAL_FILENAME}
     )
-    actual = {
-        posixpath.basename(str(path).rstrip("/"))
-        for path in fs.ls(directory, detail=False)
-    }
-    if expected - actual or any(
-        not is_publication_temporary(name) for name in actual - expected
-    ):
-        msg = "Retained seal has missing or unexpected staging objects"
-        raise StoreIntegrityError(msg)
-    required = {table.table_path: table.filename for table in PROJECTION_TABLES}
-    by_path = {item.table_path: item.filename for item in manifest.tables}
-    if any(by_path.get(path) != filename for path, filename in required.items()):
-        msg = "Retained seal omits registered projection tables"
+    _ensure_not_done(directory)
+    return directory
+
+
+def _ensure_not_done(directory: str) -> None:
+    if (Path(directory) / DONE_FILENAME).exists():
+        msg = "Unit staging directory already has done.json"
         raise StoreIntegrityError(msg)
 
 
-def _capture_tables(
-    directory: str,
-    manifest: StagedResultManifest,
-    scratch: Path,
-    fs: AbstractFileSystem,
-) -> dict[str, CapturedParquet]:
-    registered = {
-        table.table_path: (table.filename, dict(table.schema))
-        for table in PROJECTION_TABLES
-    }
-    registered.update(
-        {
-            definition.table_path: (
-                definition.parquet_filename(),
-                definition.polars_schema(),
-            )
-            for definition in ArtifactTypeDef.get_all().values()
-        }
-    )
-    require_registered_tables(item.table_path for item in manifest.tables)
-    tables = {}
-    projection_paths = {table.table_path for table in PROJECTION_TABLES}
-    for item in manifest.tables:
-        expected = registered.get(item.table_path)
-        if expected is None or item.filename != expected[0]:
-            msg = "Retained seal names an unregistered table or filename"
-            raise StoreIntegrityError(msg)
-        if item.table_path not in projection_paths and item.row_count == 0:
-            msg = "Retained seal contains an unnecessary empty artifact table"
-            raise StoreIntegrityError(msg)
-        captured = capture_table_payload(
-            item,
-            directory=directory,
-            scratch=scratch,
-            expected_schema=expected[1],
-            fs=fs,
-        )
-        tables[item.table_path] = captured
-    return tables
-
-
-def _collect(captured: CapturedParquet) -> pl.DataFrame:
-    frames = list(iter_parquet_frames(captured.path))
-    return pl.concat(frames) if frames else pl.DataFrame(schema=captured.schema)
-
-
-def _projection_digest(projection: BoundaryProjection) -> str:
-    return compute_content_digest(
-        canonical_json_bytes(projection.model_dump(mode="json"))
-    )
-
-
-def _validate_outputs(recipe: ExecutionRecipe, projection: BoundaryProjection) -> None:
+def validate_outputs(recipe: ExecutionRecipe, projection: BoundaryProjection) -> None:
+    """Validate produced output types against declared OutputSpecs."""
     specs = {
         item.role: OutputSpec(artifact_type=item.artifact_type, required=item.required)
         for item in recipe.outputs
@@ -411,3 +308,25 @@ def _validate_outputs(recipe: ExecutionRecipe, projection: BoundaryProjection) -
     validate_types_match_specs(
         outputs, specs, allow_dynamic_outputs=recipe.runtime_defined_outputs
     )
+
+
+def load_done_marker(done_uri: str | Path) -> UnitDoneMarker:
+    """Read and validate one staged unit's done.json marker."""
+    path = Path(done_uri)
+    if not path.is_file() or path.is_symlink():
+        msg = f"Staged done marker missing: {path}"
+        raise StoreIntegrityError(msg)
+    return UnitDoneMarker.model_validate_json(path.read_bytes())
+
+
+def local_carrier_path(directory: str | Path, filename: str) -> str:
+    """Return the staged path for one carrier file."""
+    return uri_join(str(directory), filename)
+
+
+def ensure_local_fs(fs: AbstractFileSystem) -> LocalFileSystem:
+    """Require a local filesystem for staging."""
+    if not isinstance(fs, LocalFileSystem):
+        msg = f"Staging requires LocalFileSystem, got {type(fs).__name__}"
+        raise StoreIntegrityError(msg)
+    return fs

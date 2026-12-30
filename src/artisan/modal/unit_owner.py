@@ -44,22 +44,20 @@ from artisan.orchestration.runner_api import (
     InertCallResult,
     ObservedGPUHost,
     OwnershipState,
-    SealedDelivery,
+    StagedDelivery,
     WorkerExecutionContext,
 )
 from artisan.schemas.execution.admission import AdmissionRecord
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.dispatch_receipt import DispatchEvent
 from artisan.schemas.execution.progress import UnitProgress
-from artisan.schemas.execution.retained_result import StagedResultManifest
-from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
+from artisan.schemas.execution.retained_result import UnitDoneMarker
+from artisan.storage.io.publication import fsync_directory
+from artisan.storage.io.retained_seal import DONE_FILENAME, unit_staging_directory
 from artisan.utils.hashing import (
-    canonical_json_bytes,
-    compute_content_digest,
     compute_stream_digest,
 )
 from artisan.utils.logging import bind_run_log, run_log_context
-from artisan.utils.path import uri_join
 
 _LOGGER = logging.getLogger("artisan.modal.call_owner")
 _UNKNOWN = "Modal unit ended without confirmed worker cleanup"
@@ -174,7 +172,7 @@ class ModalUnitOwner:
         self._call_id: str | None = None
         self._task_id: str | None = None
         self._gpu_host: ObservedGPUHost | None = None
-        self._future: Future[SealedDelivery] = Future()
+        self._future: Future[StagedDelivery] = Future()
         self._diagnostics: DeliveryDiagnostics | None = None
         self._latest_progress: UnitProgress | None = None
         self._status: Literal[
@@ -187,7 +185,7 @@ class ModalUnitOwner:
         self._call: ModalFunctionCall | None = None
         self._stop_event = threading.Event()
 
-    def result(self, timeout: float | None = None) -> SealedDelivery:
+    def result(self, timeout: float | None = None) -> StagedDelivery:
         return self._future.result(timeout)
 
     def done(self) -> bool:
@@ -1136,89 +1134,85 @@ class ModalGroupOwner:
                 continue
 
     def _download_and_publish(
-        self, volume: Any, unit_index: int, receipt: SealedDelivery
-    ) -> SealedDelivery:
+        self, volume: Any, unit_index: int, receipt: StagedDelivery
+    ) -> StagedDelivery:
         delivery_id = receipt.delivery.delivery_id
         _validate_flat_filename(delivery_id)
         remote_dir = f"/outputs/unit-{unit_index}/{delivery_id}"
         staging_root = self._dispatch.staging_root
         staging_root.mkdir(parents=True, exist_ok=True)
-        final_dir = staging_root / delivery_id
-        if final_dir.exists() or final_dir.is_symlink():
-            msg = f"Retained delivery already exists in staging root: {delivery_id}"
-            raise StoreIntegrityError(msg)
 
         for attempt in range(_DOWNLOAD_ATTEMPTS):
             temp_dir = Path(
                 tempfile.mkdtemp(prefix=f".download-{delivery_id}-", dir=staging_root)
             )
             try:
-                seal_temp = temp_dir / RETAINED_SEAL_FILENAME
-                _download_file(
-                    volume, f"{remote_dir}/{RETAINED_SEAL_FILENAME}", seal_temp
-                )
-                seal_bytes = seal_temp.read_bytes()
-                if compute_content_digest(seal_bytes) != receipt.seal_digest:
-                    msg = (
-                        "Downloaded retained seal digest does not match worker receipt"
-                    )
-                    raise StoreIntegrityError(msg)
-                manifest = StagedResultManifest.model_validate_json(seal_bytes)
-                if canonical_json_bytes(manifest.model_dump(mode="json")) != seal_bytes:
-                    msg = "Downloaded retained seal encoding is not canonical"
-                    raise StoreIntegrityError(msg)
-                if manifest.completion.delivery != receipt.delivery:
-                    msg = "Downloaded retained seal has different delivery ownership"
+                done_temp = temp_dir / DONE_FILENAME
+                _download_file(volume, f"{remote_dir}/{DONE_FILENAME}", done_temp)
+                done_bytes = done_temp.read_bytes()
+                marker = UnitDoneMarker.model_validate_json(done_bytes)
+                if (
+                    marker.unit_id != delivery_id
+                    or marker.attempt != receipt.delivery.attempt
+                ):
+                    msg = "Downloaded done.json has different delivery ownership"
                     raise StoreIntegrityError(msg)
 
-                expected_payloads: dict[str, tuple[str, int]] = {
-                    table.filename: (table.digest, table.size_bytes)
-                    for table in manifest.tables
+                final_dir = unit_staging_directory(
+                    staging_root,
+                    marker.pipeline_run_id,
+                    marker.step_run_id,
+                    marker.unit_index,
+                )
+                if (final_dir / DONE_FILENAME).exists() or final_dir.is_symlink():
+                    msg = f"Staged delivery already exists in staging root: {final_dir}"
+                    raise StoreIntegrityError(msg)
+
+                expected_sizes: dict[str, int] = {
+                    table.filename: table.size_bytes for table in marker.tables
                 }
-                for carrier in manifest.carriers:
-                    expected_payloads[carrier.filename] = (
-                        carrier.digest,
-                        carrier.size_bytes,
-                    )
+                carrier_digests: dict[str, str] = {}
+                for carrier in marker.carriers:
+                    expected_sizes[carrier.filename] = carrier.size_bytes
+                    carrier_digests[carrier.filename] = carrier.digest
 
                 remote_files = _list_remote_files(volume, remote_dir, temp_dir)
-                expected_files = set(expected_payloads) | {RETAINED_SEAL_FILENAME}
+                expected_files = set(expected_sizes) | {DONE_FILENAME}
                 if remote_files != expected_files:
-                    msg = (
-                        "Downloaded delivery files do not match retained seal manifest"
-                    )
+                    msg = "Downloaded delivery files do not match done.json inventory"
                     raise StoreIntegrityError(msg)
 
-                for filename, (expected_digest, expected_size) in sorted(
-                    expected_payloads.items()
-                ):
+                for filename, expected_size in sorted(expected_sizes.items()):
                     target = _confined_path(temp_dir, filename)
                     _download_file(volume, f"{remote_dir}/{filename}", target)
-                    with target.open("rb") as stream:
-                        observed = compute_stream_digest(stream)
-                    if observed != (expected_digest, expected_size):
-                        msg = f"Downloaded output file digest mismatch: {filename}"
+                    if filename in carrier_digests:
+                        with target.open("rb") as stream:
+                            observed = compute_stream_digest(stream)
+                        if observed != (carrier_digests[filename], expected_size):
+                            msg = f"Downloaded carrier digest mismatch: {filename}"
+                            raise StoreIntegrityError(msg)
+                    elif target.stat().st_size != expected_size:
+                        msg = f"Downloaded output file size mismatch: {filename}"
                         raise StoreIntegrityError(msg)
+                    with target.open("rb") as stream:
+                        os.fsync(stream.fileno())
+                with done_temp.open("rb") as stream:
+                    os.fsync(stream.fileno())
 
-                final_dir.mkdir(parents=True, exist_ok=False)
+                final_dir.mkdir(parents=True, exist_ok=True)
                 try:
-                    for filename in sorted(expected_payloads):
+                    for filename in sorted(expected_sizes):
                         os.replace(temp_dir / filename, final_dir / filename)
-                    os.replace(
-                        temp_dir / RETAINED_SEAL_FILENAME,
-                        final_dir / RETAINED_SEAL_FILENAME,
-                    )
+                    os.replace(done_temp, final_dir / DONE_FILENAME)
+                    fsync_directory(final_dir)
                 except BaseException:
-                    if not (final_dir / RETAINED_SEAL_FILENAME).exists():
+                    if not (final_dir / DONE_FILENAME).exists():
                         shutil.rmtree(final_dir, ignore_errors=True)
                     raise
 
-                return SealedDelivery(
+                return StagedDelivery(
                     delivery=receipt.delivery,
-                    seal_uri=uri_join(
-                        str(staging_root), delivery_id, RETAINED_SEAL_FILENAME
-                    ),
-                    seal_digest=receipt.seal_digest,
+                    done_uri=str(final_dir / DONE_FILENAME),
                 )
             except (StoreIntegrityError, ValueError, ValidationError):
                 raise

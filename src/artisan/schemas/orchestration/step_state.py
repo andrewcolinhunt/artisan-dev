@@ -35,12 +35,16 @@ class StepState(BaseModel):
     disposition: StepDisposition | None = None
     cancellation_status: CancellationStatus | None = None
     operation_class: str
+    recipe_json: str | None = None
+    software_digest: str | None = None
     params_json: str
     input_refs_json: str
     compute_backend: str
     compute_options_json: str
+    total_units: int | None = None
     total_count: int | None
     succeeded_count: int | None
+    reused_count: int | None = None
     failed_count: int | None
     timestamp: datetime
     duration_seconds: float | None
@@ -62,6 +66,7 @@ class StepState(BaseModel):
 
         Preserves the persisted lifecycle state without inference.
         """
+        usable = self.status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
         return StepResult(
             step_name=self.step_name,
             step_number=self.step_number,
@@ -72,8 +77,8 @@ class StepState(BaseModel):
             total_count=self.total_count or 0,
             succeeded_count=self.succeeded_count or 0,
             failed_count=self.failed_count or 0,
-            output_roles=self.output_roles,
-            output_types=self.output_types,
+            output_roles=self.output_roles if usable else frozenset(),
+            output_types=self.output_types if usable else {},
             duration_seconds=self.duration_seconds,
             metadata=self.metadata,
             step_run_id=self.step_run_id or None,

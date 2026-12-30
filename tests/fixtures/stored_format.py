@@ -11,6 +11,7 @@ from artisan.errors import ArtisanErrorEnvelope
 from artisan.schemas.artifact.array import ArrayAxis
 from artisan.schemas.artifact.external_descriptor import ExternalFilesDescriptor
 from artisan.schemas.artifact.registry import ArtifactTypeDef
+from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.execution.admission import AdmissionRecord
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
 from artisan.schemas.execution.dispatch_receipt import DispatchReceipt
@@ -20,24 +21,13 @@ from artisan.schemas.execution.retained_replay import (
     RetainedReplayConfiguration,
     RetainedReplayDiagnosticRecord,
 )
-from artisan.schemas.execution.retained_result import StagedResultManifest
-from artisan.schemas.execution.step_admission import (
-    StepAdmission,
-    StepInfrastructureError,
-)
+from artisan.schemas.execution.retained_result import UnitDoneMarker
+from artisan.schemas.execution.step_admission import StepInfrastructureError
 from artisan.schemas.orchestration.ownership_resolution import OwnershipResolution
-from artisan.storage.core.projection_schemas import PROJECTION_TABLES
 from artisan.storage.core.table_schemas import (
     FRAMEWORK_SCHEMAS,
     get_physical_schema_for_path,
 )
-from artisan.storage.io.assignment_journal import (
-    ASSIGNMENT_DECISIONS_PATH,
-    ASSIGNMENT_DECISIONS_SCHEMA,
-)
-from artisan.storage.io.input_registration_plan import InputRegistrationPlan
-from artisan.storage.io.retained_plan import RetainedCommitPlan
-from artisan.storage.io.step_result_plan import StepResultPlan
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
 
 # Every model read back from saved JSON, in its own file or in a table column. Add
@@ -49,17 +39,14 @@ STORED_MODELS: tuple[type[BaseModel], ...] = (
     ArtisanErrorEnvelope,
     DeliveryDiagnostics,
     DispatchReceipt,
+    ExecutionRecipe,
     ExternalAccessRecord,
     ExternalFilesDescriptor,
-    InputRegistrationPlan,
     OwnershipResolution,
-    RetainedCommitPlan,
     RetainedReplayConfiguration,
     RetainedReplayDiagnosticRecord,
-    StagedResultManifest,
-    StepAdmission,
     StepInfrastructureError,
-    StepResultPlan,
+    UnitDoneMarker,
     UnitProgress,
 )
 BUILT_IN_TYPES = ("appendable", "array", "config", "csv", "file_ref", "metric")
@@ -69,13 +56,11 @@ def stored_tables() -> dict[str, dict[str, str]]:
     """Return the columns and types of every built-in table."""
     paths = {
         *(table.value for table in FRAMEWORK_SCHEMAS),
-        *(table.table_path for table in PROJECTION_TABLES),
         *(ArtifactTypeDef.get_table_path(key) for key in BUILT_IN_TYPES),
     }
     schemas: dict[str, Mapping[str, Any]] = {
         path: get_physical_schema_for_path(path) for path in paths
     }
-    schemas[ASSIGNMENT_DECISIONS_PATH] = ASSIGNMENT_DECISIONS_SCHEMA
     return {
         path: {name: str(dtype) for name, dtype in schema.items()}
         for path, schema in schemas.items()

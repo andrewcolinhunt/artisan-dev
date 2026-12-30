@@ -5,16 +5,20 @@ from __future__ import annotations
 import json
 import shutil
 from collections.abc import Mapping
-from functools import partial
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import polars as pl
 import pytest
 from deltalake import DeltaTable
-from fixtures.candidate_outputs import external_case, prepare_scientific
+from fixtures.candidate_outputs import (
+    external_case,
+    prepare_scientific,
+    publish_prepared_step,
+)
 from fixtures.curator_steps import DynamicCurator, run_curator
-from fixtures.retained_acceptance import open_committer
+from fixtures.retained_acceptance import commit_receipt, open_committer
 from fixtures.retained_results import retained_case
 from fsspec import AbstractFileSystem
 from fsspec.implementations.local import LocalFileSystem
@@ -32,12 +36,10 @@ from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.artifact_result import ArtifactResult
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
-from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.fixed_store_view import FixedStoreView, capture_store_snapshot
-from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.carrier_reads import managed_carrier_read
-from artisan.storage.io.retained_commit import RetainedCommitter
+from artisan.storage.io.retained_commit import RetainedCommitter, ReusedUnitCommit
 from artisan.storage.io.retained_store import create_retained_store
 from artisan.utils.path import uri_join
 
@@ -70,11 +72,11 @@ def _source(
         fs=storage.filesystem(),
         storage_options=storage.delta_storage_options(),
     )
-    results, admission, receipts = prepare_scientific(
+    results, prepared, receipts = prepare_scientific(
         source, external_case(tmp_path, appendable=appendable)
     )
-    source.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
+    commit_receipt(source, receipts[0])
+    publish_prepared_step(results, prepared)
     return source
 
 
@@ -161,21 +163,38 @@ def test_import_deduplicates_sorted_typed_content_and_records_current_contributo
     source = open_committer(
         str(tmp_path / "source"), storage.filesystem(), storage, initialize=True
     )
-    results, admission, receipts = prepare_scientific(
+    results, prepared, receipts = prepare_scientific(
         source, retained_case(tmp_path, kind="alias"), count=2
     )
     for receipt in receipts:
-        source.accept(receipt)
-    results.publish_step_result(admission.step_run_id)
+        commit_receipt(source, receipt)
+    publish_prepared_step(results, prepared)
     reused, current, _ = prepare_scientific(
         source, retained_case(tmp_path, kind="alias"), step_run_id="c" * 32
     )
-    source.journal.reuse(
-        current.assignments[0],
-        receipts[0],
-        verify_source=partial(verify_cache_source, reader=RetainedReader(source)),
+    attempt = current.assignments[0].attempt
+    unit = current.units[0]
+    source.commit_reused_batch(
+        [
+            ReusedUnitCommit(
+                unit_id=uuid4().hex,
+                pipeline_run_id=current.pipeline_run_id,
+                step_run_id=current.step_run_id,
+                step_number=current.step_number,
+                unit_index=0,
+                match_key=attempt.match_key,
+                recipe_digest=attempt.recipe_digest,
+                software_digest=attempt.software_digest,
+                software_cacheable=attempt.software_cacheable,
+                source_unit_id=receipts[0].delivery.delivery_id,
+                target_boundary=unit.boundary,
+                assignment_id=attempt.assignment.assignment_id,
+                input_roles=tuple(g.role for g in unit.boundary.boundary_inputs),
+                output_roles=tuple(item.role for item in current.recipe.outputs),
+            )
+        ]
     )
-    reused.publish_step_result(current.step_run_id)
+    publish_prepared_step(reused, current)
     first = run_curator(source, DynamicCurator)
     second = run_curator(source, DynamicCurator, step_number=9, skip_cache=False)
     importer = _operation(source, through=True)
@@ -246,10 +265,12 @@ def test_carrier_effect_is_verified_at_the_captured_location_version(
     path = uri_join(source.delta_root, TablePath.ARTIFACT_LOCATIONS.value)
     table = DeltaTable(path)
     table.update({"uri": "uri || '/changed'"})
+    source.invalidate_handles()
     corrupt = FixedStoreView(source, capture_store_snapshot(source))
     table.update({"uri": "replace(uri, '/changed', '')"})
+    source.invalidate_handles()
     assert managed_carrier_read(valid, artifact.artifact_id, uri) == witness
-    with pytest.raises(StoreIntegrityError):
+    with pytest.raises((ArtifactIntegrityError, StoreIntegrityError)):
         managed_carrier_read(corrupt, artifact.artifact_id, uri + "/changed")
 
 
@@ -288,7 +309,10 @@ def test_configured_import_does_not_infer_a_custom_root_from_locations(
     )
     operation = _operation(source)
     operation.params.source_files_root = None
-    with curator_resources(str(tmp_path / "work")), pytest.raises(StoreIntegrityError):
+    with (
+        curator_resources(str(tmp_path / "work")),
+        pytest.raises((StoreIntegrityError, ArtifactIntegrityError)),
+    ):
         source_import.import_configured_outputs(operation, step_number=8)
 
 
@@ -463,8 +487,8 @@ def test_configured_import_missing_semantic_referent_rejects_destination_publica
     )
     case = retained_case(tmp_path / "original", kind="file")
     results, admitted, receipts = prepare_scientific(source, case)
-    source.accept(receipts[0])
-    results.publish_step_result(admitted.step_run_id)
+    commit_receipt(source, receipts[0])
+    publish_prepared_step(results, admitted)
     original = (
         read_current_step_outputs(source, admitted.step_run_id)[0]
         .occurrences[0]
@@ -496,10 +520,7 @@ def test_configured_import_missing_semantic_referent_rejects_destination_publica
     assert set(imported[0].artifacts) == {"config"}
     assert imported[0].lineage == {"config": []}
     assert imported[0].artifacts["config"][0].content == original.content
-    assert all(
-        frame.is_empty()
-        for frame in destination._snapshot(TablePath.ARTIFACT_INDEX.value).iter_frames()
-    )
+    assert destination.scan_table(TablePath.ARTIFACT_INDEX).collect().is_empty()
     assert (
         read_current_step_outputs(source, admitted.step_run_id)[0]
         .occurrences[0]

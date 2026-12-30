@@ -28,7 +28,7 @@ from artisan.schemas.orchestration.output_reference import OutputReference
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage.cache import retained_identity
-from artisan.storage.io.retained_read import RetainedReadSnapshot
+from artisan.storage.core.fixed_store_view import FixedStoreView
 from artisan.utils.hashing import compute_content_digest
 
 from .conftest import create_native_pipeline
@@ -78,12 +78,15 @@ def _artifact_ids(
     run: PipelineManager,
     result: StepResult,
     *,
-    read: RetainedReadSnapshot | None = None,
+    view: FixedStoreView | None = None,
 ) -> list[str]:
-    if read is None:
-        (outputs,) = read_current_step_outputs(pipeline_store(run), result.step_run_id)
+    committer = pipeline_store(run)
+    if view is None:
+        (outputs,) = read_current_step_outputs(committer, result.step_run_id)
     else:
-        (outputs,) = read_exact_step_outputs(read, result.step_run_id).outputs
+        (outputs,) = read_exact_step_outputs(
+            committer, result.step_run_id, view=view
+        ).outputs
     return [item.artifact.artifact_id for item in outputs.occurrences]
 
 
@@ -204,12 +207,13 @@ def test_relations_through_reused_units_are_those_of_a_run_without_reuse(
                 (CollectMeasures, {"data": sources}),
             )
         ]
-        with pipeline_store(run)._read_snapshot() as read:
-            return {
-                "steps": [_reuse(step) for step in steps],
-                "relations": [suppliers(run, step, read=read) for step in related],
-                "content": [_artifact_ids(run, step, read=read) for step in related],
-            }
+        committer = pipeline_store(run)
+        view = FixedStoreView(committer, committer.capture_snapshot())
+        return {
+            "steps": [_reuse(step) for step in steps],
+            "relations": [suppliers(run, step, view=view) for step in related],
+            "content": [_artifact_ids(run, step, view=view) for step in related],
+        }
 
     with new_run() as run:
         prime(run)

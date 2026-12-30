@@ -1,4 +1,4 @@
-"""Open the store that a curator's unit was admitted to read."""
+"""Open the pinned store view admitted to a curator unit."""
 
 from __future__ import annotations
 
@@ -13,11 +13,7 @@ from artisan.storage.io.retained_store import open_retained_store
 def open_admitted_store(
     record: AdmissionRecord, *, delta_root: str, files_root: str
 ) -> ArtifactStore:
-    """Return a read-only store that shows only the view in the unit's admission.
-
-    Raises:
-        StoreIntegrityError: If a commit that the view covers is missing or changed.
-    """
+    """Return a read-only ArtifactStore pinned to the curator's StoreView."""
     if record.view is None:
         msg = "This unit was not admitted to read the store"
         raise ValueError(msg)

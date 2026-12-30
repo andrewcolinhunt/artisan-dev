@@ -1,12 +1,10 @@
-"""Prepare provider-neutral diagnostic replay from exact accepted input evidence."""
+"""Prepare provider-neutral diagnostic replay from flat store tables."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from functools import partial
 from types import MappingProxyType
 from uuid import uuid4
 
@@ -20,11 +18,7 @@ from artisan.execution.recording.retained_replay import read_replay_configuratio
 from artisan.operations.base.operation_definition import OperationDefinition
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.composites.plan import ExecutionRecipe
-from artisan.schemas.execution.admission import AdmissionReference
-from artisan.schemas.execution.assignment import (
-    AssignmentIdentity,
-    DeliveryIdentity,
-)
+from artisan.schemas.execution.assignment import AssignmentIdentity
 from artisan.schemas.execution.retained_replay import (
     RetainedReplayConfiguration,
     RetainedReplayDiagnostic,
@@ -41,16 +35,12 @@ from artisan.schemas.provenance.projection import (
     RoleOccurrences,
 )
 from artisan.storage.core.execution_source import (
-    FailedScientificExecutionSource,
-    ScientificExecutionSource,
+    UnitExecutionSource,
     read_execution_source,
+    reconstruct_unit_input_boundary,
 )
-from artisan.storage.core.retained_reader import RetainedReader
-from artisan.storage.io.admission import (
-    CapturedAdmission,
-    _validate_input_contract,
-    capture_admission,
-)
+from artisan.storage.core.stored_content import read_stored_content
+from artisan.storage.io.admission import _validate_input_contract
 from artisan.storage.io.retained_commit import RetainedCommitter
 
 type Definition = type[OperationDefinition] | type[CompositeDefinition]
@@ -61,7 +51,7 @@ class RetainedReplayPreparation:
     """Frozen diagnostic science; the controller still resolves actual software."""
 
     identity: AssignmentIdentity
-    source: ScientificExecutionSource | FailedScientificExecutionSource
+    source: UnitExecutionSource
     plan: CompiledPlan
     boundary: BoundaryProjection
     artifacts: Mapping[OccurrenceAddress, Artifact] | None
@@ -69,55 +59,34 @@ class RetainedReplayPreparation:
     allow_code_change: bool
 
     @property
-    def delivery(self) -> DeliveryIdentity:
-        """Return the original successful or closed failed execution identity."""
-        if isinstance(self.source, ScientificExecutionSource):
-            return self.source.plan.receipt.delivery
-        assert self.source.unit.failed_delivery is not None
-        return self.source.unit.failed_delivery
-
-    @property
-    def admission(self) -> AdmissionReference:
-        """Return the required frozen input owner, independently of any result seal."""
-        return (
-            self.source.plan.admission
-            if isinstance(self.source, ScientificExecutionSource)
-            else self.source.unit.admission
-        )
+    def source_unit_id(self) -> str:
+        """Return the original executed unit_id being replayed."""
+        return self.source.unit_id
 
     def validate_selection(
         self, committer: RetainedCommitter, software_digest: str
     ) -> RetainedReplayDiagnostic:
-        """Recheck authority and the actual resolved software before publication."""
-        if read_execution_source(committer, self.delivery.delivery_id) != self.source:
+        """Recheck source unit and resolved software before execution."""
+        if read_execution_source(committer, self.source.unit_id) != self.source:
             msg = "Replay source changed after preparation"
             raise StoreIntegrityError(msg)
-        if isinstance(self.source, ScientificExecutionSource):
-            RetainedReader(committer).read(self.source.plan.receipt)
         configuration = read_replay_configuration(
-            self.source.plan.receipt
-            if isinstance(self.source, ScientificExecutionSource)
-            else self.delivery,
-            admission=self.admission,
+            self.source.unit_id,
             delta_root=committer.delta_root,
             fs=committer.fs,
         )
         _runtime_replacements(configuration, self.runtime_env)
         if (
             not self.allow_code_change
-            and software_digest != self.delivery.attempt.software_digest
+            and software_digest != self.source.software_digest
         ):
             raise _error(
                 ErrorCode.REPLAY_CODE_CHANGED, "Selected replay software changed"
             )
         return RetainedReplayDiagnostic(
-            source_delivery=self.delivery,
-            source_admission_digest=self.admission.record_digest,
-            source_seal_digest=(
-                self.source.plan.receipt.seal_digest
-                if isinstance(self.source, ScientificExecutionSource)
-                else None
-            ),
+            source_unit_id=self.source.unit_id,
+            source_recipe_digest=self.source.recipe.digest,
+            source_software_digest=self.source.software_digest,
             selected_recipe_digest=self.plan.recipe.digest,
             selected_software_digest=software_digest,
             allow_code_change=self.allow_code_change,
@@ -132,47 +101,48 @@ def prepare_retained_replay(
     runtime_replacements: Mapping[str, str],
     allow_code_change: bool = False,
 ) -> RetainedReplayPreparation:
-    """Revalidate source authority and restore definitions and exact captured inputs.
-
-    Persisted runtime-key evidence is required, including for an empty key set.
-    Definitions resolve in order from caller-supplied overrides, active
-    operation/composite registries matched by ``(module, qualname)``, and
-    dynamic import of the recorded ``module:qualname``. Recipe and software
-    equivalence are checked unless ``allow_code_change`` is enabled.
-    """
+    """Resolve an execution_run_id and reconstruct its exact inputs from flat store tables."""
     source = read_execution_source(committer, execution_run_id)
-    if not isinstance(
-        source, (ScientificExecutionSource, FailedScientificExecutionSource)
-    ):
+    if source is None:
         raise _error(
             ErrorCode.REPLAY_EXECUTION_NOT_FOUND,
-            "Replay requires a completed scientific execution source",
+            "Replay requires a completed or failed execution source",
         )
-    with _capture_source(committer, source) as captured:
-        selected = (
-            source.plan.receipt
-            if isinstance(source, ScientificExecutionSource)
-            else source.unit.failed_delivery
+    configuration = read_replay_configuration(
+        source.unit_id,
+        delta_root=committer.delta_root,
+        fs=committer.fs,
+    )
+    runtime = _runtime_replacements(configuration, runtime_replacements)
+    plan = _registered_plan(source.recipe, registered_definitions)
+    if not allow_code_change and plan.recipe != source.recipe:
+        raise _error(
+            ErrorCode.REPLAY_CODE_CHANGED,
+            "Replay recipe changed; explicit changed-code replay is required",
         )
-        assert selected is not None
-        configuration = read_replay_configuration(
-            selected,
-            admission=captured.reference,
-            delta_root=committer.delta_root,
-            fs=committer.fs,
-        )
-        runtime = _runtime_replacements(configuration, runtime_replacements)
-        plan = _registered_plan(captured.record.recipe, registered_definitions)
-        if not allow_code_change and plan.recipe != captured.record.recipe:
-            raise _error(
-                ErrorCode.REPLAY_CODE_CHANGED,
-                "Replay recipe changed; explicit changed-code replay is required",
-            )
-        identity = AssignmentIdentity(step_run_id=uuid4().hex, unit_index=0)
-        boundary, artifacts = _rebind_inputs(
-            captured.record.boundary, captured.artifacts, identity.assignment_id
-        )
-        _validate_input_contract(plan.recipe, boundary)
+
+    orig_boundary = reconstruct_unit_input_boundary(committer, source)
+    orig_artifacts: Mapping[OccurrenceAddress, Artifact] | None
+    if source.recipe.definition.kind == "curator":
+        orig_artifacts = None
+    else:
+        types_by_id = {
+            occ.artifact_id: occ.artifact_type for occ in orig_boundary.occurrences
+        }
+        loaded = read_stored_content(types_by_id, committer, include_raw_inputs=True)
+        missing = set(types_by_id) - set(loaded)
+        if missing:
+            msg = f"Stored input content missing for replay: {sorted(missing)}"
+            raise StoreIntegrityError(msg)
+        orig_artifacts = {
+            occ.address: loaded[occ.artifact_id] for occ in orig_boundary.occurrences
+        }
+
+    identity = AssignmentIdentity(step_run_id=uuid4().hex, unit_index=0)
+    boundary, artifacts = _rebind_inputs(
+        orig_boundary, orig_artifacts, identity.assignment_id
+    )
+    _validate_input_contract(plan.recipe, boundary)
     return RetainedReplayPreparation(
         identity,
         source,
@@ -182,31 +152,6 @@ def prepare_retained_replay(
         runtime,
         allow_code_change,
     )
-
-
-@contextmanager
-def _capture_source(
-    committer: RetainedCommitter,
-    source: ScientificExecutionSource | FailedScientificExecutionSource,
-) -> Iterator[CapturedAdmission]:
-    if isinstance(source, ScientificExecutionSource):
-        reader = RetainedReader(committer)
-        reader.read(source.plan.receipt)
-        with reader.capture_inputs(source.plan.receipt) as captured:
-            yield captured
-        return
-    with (
-        committer._read_snapshot() as read,
-        capture_admission(
-            source.unit.admission,
-            delta_root=committer.delta_root,
-            files_root=committer.files_root,
-            fs=committer.fs,
-            verify_producer=partial(committer._verify_producer, _read=read),
-            verify_stored=read.require_stored,
-        ) as captured,
-    ):
-        yield captured
 
 
 def _runtime_replacements(

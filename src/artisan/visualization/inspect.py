@@ -44,7 +44,6 @@ if TYPE_CHECKING:
     from artisan.storage._retained_publication import PublicationExport
     from artisan.storage.core.artifact_store import ArtifactStore
     from artisan.storage.core.fixed_store_view import FixedStoreView
-    from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.storage.io.retained_store import open_configured_store
 from artisan.visualization._read import (
     artifact_membership,
@@ -311,8 +310,7 @@ def _membership_for_step_run(
         committer = scope.committer
         resolved_run_id = pipeline_run_id
         if resolved_run_id is None:
-            with committer._read_snapshot() as snapshot:
-                _, attempts = read_step_history(snapshot)
+            _, attempts = read_step_history(committer)
             matched = next(
                 (item for item in attempts if item.step_run_id == step_run_id), None
             )
@@ -553,21 +551,19 @@ def inspect_pipeline(
     committer = open_configured_store(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
     )
-    with committer._read_snapshot() as snapshot:
-        rows, attempts = read_step_history(snapshot)
+    with read_view(committer) as view:
+        rows, attempts = read_step_history(view)
         states = select_current_steps(attempts, pipeline_run_id)
         counts: dict[int, Counter[str]] = {}
         if states:
             for reference in _references_for_states(
-                snapshot, states, pipeline_run_id=states[0].pipeline_run_id
+                view, states, pipeline_run_id=states[0].pipeline_run_id
             ):
                 assert reference.current_step_number is not None
                 counts.setdefault(reference.current_step_number, Counter())[
                     reference.artifact_type
                 ] += 1
-        summaries = build_retained_step_statuses(
-            committer, snapshot, rows, states, counts
-        )
+        summaries = build_retained_step_statuses(committer, rows, states, counts)
     errors = {state.step_number: state.error for state in states}
     return pl.DataFrame(
         [
@@ -744,9 +740,8 @@ def inspect_step(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
     )
     all_rows: list[dict[str, Any]] = []
-    with read_view(committer) as (snapshot, view):
+    with read_view(committer) as view:
         membership = artifact_membership(
-            snapshot,
             view,
             pipeline_run_id=pipeline_run_id,
             step_run_id=step_run_id,
@@ -771,7 +766,7 @@ def inspect_step(
                 else None
             )
             rows = registered_rows(
-                snapshot, ArtifactTypeDef.get_table_path(kind), ids, columns=columns
+                view, ArtifactTypeDef.get_table_path(kind), ids, columns=columns
             )
             for row in rows.iter_rows(named=True):
                 all_rows.append(
@@ -866,9 +861,8 @@ def inspect_metrics(
         fs=fs,
         storage_options=storage_options,
     )
-    with read_view(committer) as (snapshot, view):
+    with read_view(committer) as view:
         membership = _metric_membership(
-            snapshot,
             view,
             pipeline_run_id=pipeline_run_id,
             step_name=step_name,
@@ -877,7 +871,7 @@ def inspect_metrics(
             role=role,
         )
         rows = registered_rows(
-            snapshot,
+            view,
             ArtifactTypeDef.get_table_path("metric"),
             set(membership["artifact_id"]),
         )
@@ -909,7 +903,6 @@ def inspect_metrics(
 
 
 def _metric_membership(
-    snapshot: RetainedReadSnapshot,
     view: FixedStoreView,
     *,
     pipeline_run_id: str | None,
@@ -925,7 +918,6 @@ def _metric_membership(
     }
     if pipeline_run_id is None and step_run_id is None:
         base = artifact_membership(
-            snapshot,
             view,
             pipeline_run_id=None,
             step_run_id=None,
@@ -938,10 +930,10 @@ def _metric_membership(
             pl.lit(None, dtype=pl.String).alias("role"),
         )
 
-    from artisan.orchestration.engine.retained_artifact_query import _step_role_exports
+    from artisan.orchestration.engine.retained_artifact_query import _step_output_rows
     from artisan.storage.core.step_history import read_step_history
 
-    _, attempts = read_step_history(snapshot)
+    _, attempts = read_step_history(view)
     states = select_attempts(
         attempts,
         pipeline_run_id=pipeline_run_id,
@@ -954,21 +946,24 @@ def _metric_membership(
             raise ValueError(msg)
         states = [state for state in states if state.step_name == step_name]
 
-    selected: dict[tuple[int, str, str], str] = {}
-    for state in states:
-        if state.status not in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:
-            continue
-        for export_role, item in _step_role_exports(snapshot, state, role=role):
-            if item.artifact_type != "metric":
-                continue
-            key = (state.step_number, export_role, item.artifact_id)
-            if key in selected and selected[key] != item.artifact_type:
-                msg = "Exported content has conflicting artifact types"
-                raise StoreIntegrityError(msg)
-            selected[key] = item.artifact_type
-
-    if not selected:
+    usable = {
+        state.step_run_id: state.step_number
+        for state in states
+        if state.status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
+    }
+    if not usable:
         return pl.DataFrame(schema=membership_schema)
+    exports = _step_output_rows(view, list(usable), role=role, artifact_type="metric")
+    if exports.is_empty():
+        return pl.DataFrame(schema=membership_schema)
+    selected: dict[tuple[int, str, str], str] = {}
+    for srid, export_role, artifact_id, kind in exports.iter_rows():
+        key = (usable[srid], export_role, artifact_id)
+        if key in selected and selected[key] != kind:
+            msg = "Exported content has conflicting artifact types"
+            raise StoreIntegrityError(msg)
+        selected[key] = kind
+
     return pl.DataFrame(
         [
             {
@@ -1067,9 +1062,8 @@ def inspect_csv(
     committer = open_configured_store(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
     )
-    with read_view(committer) as (snapshot, view):
+    with read_view(committer) as view:
         membership = artifact_membership(
-            snapshot,
             view,
             pipeline_run_id=pipeline_run_id,
             step_run_id=step_run_id,
@@ -1082,7 +1076,7 @@ def inspect_csv(
         if name is not None:
             selected = selected.filter(pl.col("original_name") == name)
         ids = set(selected.select("artifact_id").collect()["artifact_id"])
-        df = registered_rows(snapshot, ArtifactTypeDef.get_table_path("csv"), ids)
+        df = registered_rows(view, ArtifactTypeDef.get_table_path("csv"), ids)
     if df.is_empty():
         msg = "No matching CSV artifacts found"
         raise ValueError(msg)
@@ -1222,9 +1216,8 @@ def inspect_arrays(
         delta_root, files_root=files_root, fs=fs, storage_options=storage_options
     )
     entries: list[dict[str, Any]] = []
-    with read_view(committer) as (snapshot, view):
+    with read_view(committer) as view:
         membership = artifact_membership(
-            snapshot,
             view,
             pipeline_run_id=pipeline_run_id,
             step_run_id=step_run_id,
@@ -1248,7 +1241,7 @@ def inspect_arrays(
                 continue
             ids = set(sub["artifact_id"])
             rows = registered_rows(
-                snapshot,
+                view,
                 ArtifactTypeDef.get_table_path(kind),
                 ids,
                 columns=_INSPECT_ARRAY_COLUMNS,

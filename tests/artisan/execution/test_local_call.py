@@ -16,7 +16,7 @@ from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     AssignmentIdentity,
     DeliveryIdentity,
-    SealedDelivery,
+    StagedDelivery,
 )
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.schemas.execution.worker_transport import (
@@ -99,10 +99,9 @@ def test_inert_call_uses_shared_owner_and_never_exposes_unknown_success(
         context = AssignmentReplyContext.model_validate_json(
             (directory / "reply-context.json").read_bytes()
         )
-        receipt = SealedDelivery(
+        receipt = StagedDelivery(
             delivery=DeliveryIdentity.new(context.attempt),
-            seal_uri="synthetic-seal",
-            seal_digest="e" * 32,
+            done_uri="/staging/run/step/unit_0/done.json",
         )
         reply = AssignmentReply(
             attempt=context.attempt, kind="success", receipt=receipt

@@ -1,4 +1,4 @@
-"""Read the recorded ancestry of accepted outputs in one pass over a store."""
+"""Read recorded ancestry of accepted occurrences directly from flat provenance tables."""
 
 from __future__ import annotations
 
@@ -8,36 +8,28 @@ from dataclasses import dataclass
 
 import polars as pl
 
+from artisan.schemas.enums import TablePath
 from artisan.schemas.provenance.projection import AcceptedOccurrence
-from artisan.storage.io.accepted_unit import unit_owner
-from artisan.storage.io.retained_read import RetainedReadSnapshot
+from artisan.storage.core.provenance_rows import to_local_occurrence_key
+from artisan.storage.io.retained_commit import RetainedCommitter
 
 type Occurrence = tuple[str, str]
-"""The accepting unit, and the occurrence key within it."""
+"""The unit_id, and the unit-local occurrence_key within it."""
 
 
 @dataclass(frozen=True)
 class OccurrenceAncestry:
-    """Direct parents of selected occurrences and of all their ancestors.
-
-    ``selected`` maps each requested producer to its original occurrence, so an
-    input that a step passed along counts as the output it came from.
-    """
+    """Direct parents of selected occurrences and all their ancestors."""
 
     selected: Mapping[AcceptedOccurrence, Occurrence]
     parents: Mapping[Occurrence, tuple[Occurrence, ...]]
 
 
 def read_occurrence_ancestry(
-    producers: Iterable[AcceptedOccurrence], read: RetainedReadSnapshot
+    producers: Iterable[AcceptedOccurrence], committer: RetainedCommitter
 ) -> OccurrenceAncestry:
-    """Follow recorded parents from accepted outputs back to their first sources.
-
-    Reads each relation table once, however many outputs or earlier steps there
-    are. Artifact content is neither read nor verified, so use the answer to
-    compare outputs, not as proof that they are intact.
-    """
-    recorded = _RecordedRelations(read)
+    """Follow recorded parents from settled occurrences back to their first sources."""
+    recorded = _RecordedRelations(committer)
     selected = {
         producer: recorded.original(_occurrence(producer))
         for producer in dict.fromkeys(producers)
@@ -58,81 +50,59 @@ def read_occurrence_ancestry(
 
 
 def _occurrence(producer: AcceptedOccurrence) -> Occurrence:
-    return unit_owner(producer.accepted_by), producer.address.key
+    return (
+        producer.unit_id,
+        to_local_occurrence_key(producer.address, producer.accepted_by.assignment_id),
+    )
 
 
 class _RecordedRelations:
-    """Read parents and suppliers of the units that ancestry reaches.
+    """Read direct parents and input suppliers from flat provenance tables."""
 
-    A unit that reused a result has the parents within it, but its own suppliers.
-    """
-
-    def __init__(self, read: RetainedReadSnapshot) -> None:
-        self._read = read
-        self._units = {
-            unit_owner(unit.assignment): unit
-            for unit in (*read.computing_units.values(), *read.reused_units.values())
-        }
-        self._parents: dict[tuple[str, str], list[str]] = defaultdict(list)
-        for delivery, child, parent in (
-            _scan(read, "relations")
-            .filter(pl.col("kind") == "parents")
-            .select("delivery_id", "target_key", "source_key")
+    def __init__(self, committer: RetainedCommitter) -> None:
+        settled = (
+            committer.scan_table(TablePath.UNITS)
+            .filter(pl.col("status").is_in(["completed", "reused"]))
+            .select("unit_id")
+        )
+        self._parents: dict[Occurrence, list[Occurrence]] = defaultdict(list)
+        edge_rows = (
+            committer.scan_table(TablePath.PROVENANCE_EDGES)
+            .filter(pl.col("relation") == "parent")
+            .join(settled, on="unit_id", how="semi")
+            .select("unit_id", "target_key", "source_key")
             .collect()
             .iter_rows()
-        ):
-            self._parents[delivery, child].append(parent)
-        self._suppliers: dict[Occurrence, Occurrence | None] = {}
-        for delivery, key, step_run_id, unit_index, source in (
-            _scan(read, "occurrences")
-            .filter(pl.col("producer_delivery_id").is_not_null())
+        )
+        for uid, child, parent in edge_rows:
+            self._parents[uid, child].append((uid, parent))
+
+        self._suppliers: dict[Occurrence, Occurrence] = {}
+        occ_rows = (
+            committer.scan_table(TablePath.PROVENANCE_OCCURRENCES)
+            .filter(pl.col("producer_unit_id").is_not_null())
+            .join(settled, on="unit_id", how="semi")
             .select(
-                "delivery_id",
+                "unit_id",
                 "occurrence_key",
-                "producer_step_run_id",
-                "producer_unit_index",
+                "producer_unit_id",
                 "producer_occurrence_key",
             )
             .collect()
             .iter_rows()
-        ):
-            if delivery not in read.computing_units:
-                continue
-            unit = unit_owner(read.computing_units[delivery].assignment)
-            self._suppliers[unit, key] = f"{step_run_id}:{unit_index}", source
+        )
+        for uid, key, prod_uid, prod_key in occ_rows:
+            self._suppliers[uid, key] = (prod_uid, prod_key)
 
     def original(self, occurrence: Occurrence) -> Occurrence:
-        """Follow an input back to the output that supplied it.
-
-        Stops where a unit declared parents for what it passed on, because those
-        belong to its copy.
-        """
-        while (supplier := self._supplier(occurrence)) and not self._recorded(
+        """Follow passthrough copies back to the unit that produced or declared them."""
+        while (supplier := self._suppliers.get(occurrence)) and not self._parents.get(
             occurrence
         ):
             occurrence = supplier
         return occurrence
 
     def parents(self, occurrence: Occurrence) -> list[Occurrence]:
-        """Return an output's direct parents, and the original of a copy."""
-        supplier = self._supplier(occurrence)
-        return [*([supplier] if supplier else []), *self._recorded(occurrence)]
-
-    def _recorded(self, occurrence: Occurrence) -> list[Occurrence]:
-        owner, key = occurrence
-        delivery = self._units[owner].receipt.delivery.delivery_id
-        return [(owner, parent) for parent in self._parents[delivery, key]]
-
-    def _supplier(self, occurrence: Occurrence) -> Occurrence | None:
-        owner, _ = occurrence
-        unit = self._units[owner]
-        if occurrence not in self._suppliers and unit.admission != unit.computed_from:
-            for address, producer in self._read.input_producers(unit).items():
-                self._suppliers[owner, address.key] = (
-                    None if producer is None else _occurrence(producer)
-                )
-        return self._suppliers.get(occurrence)
-
-
-def _scan(read: RetainedReadSnapshot, name: str) -> pl.LazyFrame:
-    return pl.scan_delta(read.snapshot(f"provenance/retained_{name}").delta)
+        """Return direct parents plus any upstream supplier for a passthrough copy."""
+        supplier = self._suppliers.get(occurrence)
+        return [*([supplier] if supplier else []), *self._parents.get(occurrence, ())]

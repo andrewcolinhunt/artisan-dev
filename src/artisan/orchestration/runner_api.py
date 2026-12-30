@@ -82,7 +82,7 @@ from artisan.orchestration.runners.assignment import (
 from artisan.orchestration.runners.curator import CuratorRunner
 from artisan.orchestration.runners.local import LocalRunner
 from artisan.schemas.artifact.external_descriptor import PreparedExternalFiles
-from artisan.schemas.execution.assignment import AssignmentAttempt, SealedDelivery
+from artisan.schemas.execution.assignment import AssignmentAttempt, StagedDelivery
 from artisan.schemas.execution.called_operations import (
     ExternalCalledOperation,
     InProcessCalledOperation,
@@ -179,7 +179,7 @@ __all__ = [
     "PreparedToolBinding",
     "RunnerResources",
     "RuntimeCompatibility",
-    "SealedDelivery",
+    "StagedDelivery",
     "StorageConfig",
     "WorkerExecutionContext",
     "WorkerOwner",

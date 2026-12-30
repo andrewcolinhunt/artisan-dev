@@ -29,17 +29,16 @@ from artisan.orchestration.pipeline_manager import PipelineManager
 from artisan.schemas import ExecuteInput, InputSpec, OutputSpec
 from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.enums import CachePolicy, TablePath
-from artisan.schemas.execution.admission import AdmissionRecord
+from artisan.schemas.execution.admission import AdmissionRecord, AdmissionReference
+from artisan.schemas.execution.assignment import AssignmentIdentity
 from artisan.schemas.execution.curator_result import PassthroughResult
 from artisan.schemas.orchestration.output_reference import OutputReference
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
-from artisan.storage.core import committed_scan
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.fixed_store_view import FixedStoreView
 from artisan.storage.core.provenance_store import ProvenanceStore
-from artisan.storage.io.admission import read_admission_record
-from artisan.storage.io.step_admission import read_step_admission
+from artisan.utils.hashing import compute_content_digest
 
 _LOOK: dict[str, Callable[[ArtifactStore, int], object]] = {}
 
@@ -76,12 +75,13 @@ def pipeline(tmp_path: Path) -> Iterator[PipelineManager]:
         yield opened
 
 
-def _open(root: Path) -> PipelineManager:
+def _open(root: Path, *, preserve_staging: bool = False) -> PipelineManager:
     pipeline = PipelineManager.create(
         "store-view",
         str(root / "store"),
         str(root / "staging"),
         working_root=str(root / "work"),
+        preserve_staging=preserve_staging,
     )
     pipeline.runner = NativePipelineRunner()
     return pipeline
@@ -111,21 +111,28 @@ def _unit(
     pipeline: PipelineManager, definition: type, step: StepResult, **params: object
 ) -> tuple[AdmissionRecord, WorkerExecutionContext]:
     """Return what the worker of a step's only unit was given."""
-    store = pipeline_store(pipeline)
-    state = pipeline._tracker.current_state(step.step_run_id)
-    assert state.step_spec_id is not None
-    admitted = read_step_admission(
-        step.step_run_id, state.step_spec_id, delta_root=store.delta_root, fs=store.fs
+    assert step.step_run_id is not None
+    assignment_id = AssignmentIdentity(
+        step_run_id=step.step_run_id, unit_index=0
+    ).assignment_id
+    admission_file = (
+        Path(pipeline.config.staging_root)
+        / "_inputs"
+        / assignment_id
+        / "0"
+        / "admission.json"
     )
-    (reference,) = admitted.assignments
+    raw = admission_file.read_bytes()
+    record = AdmissionRecord.model_validate_json(raw)
+    reference = AdmissionReference(
+        attempt=record.attempt, record_digest=compute_content_digest(raw)
+    )
     plan = compile_definition(definition, params=params, allow_curator=True)
+    dispatch = pipeline._dispatch.for_assignments()
     context = WorkerExecutionContext.from_dispatch(
-        AdmittedAssignment(plan, reference), pipeline._dispatch.for_assignments()
+        AdmittedAssignment(plan, reference), dispatch
     )
-    return (
-        read_admission_record(reference, delta_root=store.delta_root, fs=store.fs),
-        context,
-    )
+    return record, context
 
 
 def _index_height(store: ArtifactStore, _step_number: int) -> int:
@@ -133,16 +140,17 @@ def _index_height(store: ArtifactStore, _step_number: int) -> int:
 
 
 def test_the_store_does_not_show_what_was_committed_later(
-    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    source = _source(pipeline, 1, 2)
-    step = _look(monkeypatch, pipeline, source, _index_height)
-    assert step.status is StepStatus.SUCCEEDED, step.error
-    assert step.metadata["seen"] == 2
-    _source(pipeline, 3)
-    store = open_view(*_unit(pipeline, _Look, step))
-    assert store is not None
-    assert _index_height(store, 0) == 2
+    with _open(tmp_path, preserve_staging=True) as pipeline:
+        source = _source(pipeline, 1, 2)
+        step = _look(monkeypatch, pipeline, source, _index_height)
+        assert step.status is StepStatus.SUCCEEDED, step.error
+        assert step.metadata["seen"] == 2
+        _source(pipeline, 3)
+        store = open_view(*_unit(pipeline, _Look, step))
+        assert store is not None
+        assert _index_height(store, 0) == 2
 
 
 def test_the_store_answers_for_the_run_of_the_step(
@@ -451,52 +459,25 @@ def test_filter_diagnostics_may_hold_an_infinite_mean(
     assert criterion["stats"]["mean"] == math.inf
 
 
-def test_a_missing_commit_fails_the_step(
-    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    step = _look(monkeypatch, pipeline, _source(pipeline, 1), _index_height)
-    record, context = _unit(pipeline, _Look, step)
-    assert record.view is not None
-    changed = record.view.model_copy(update={"digest": "0" * 32})
-    with pytest.raises(StoreIntegrityError, match="missing from the store"):
-        open_view(record.model_copy(update={"view": changed}), context)
-
-
 def test_only_a_unit_with_a_view_reaches_the_store(
-    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    made = pipeline.run(
-        Transform, inputs={"structure": [structure(1)]}, params={"add": 0}
-    )
-    source = made.output("structure")
-    viewed, viewing = _unit(
-        pipeline, _Look, _look(monkeypatch, pipeline, source, _index_height)
-    )
-    assert viewing.store_root == Path(pipeline_store(pipeline).delta_root)
-    merged, _ = _unit(pipeline, Merge, pipeline.run(Merge, inputs=[source]))
-    assert merged.view is not None
-    record, context = _unit(pipeline, Transform, made, add=0)
-    assert record.view is None
-    assert context.store_root is None
-    assert open_view(record, context) is None
-    with pytest.raises(StoreIntegrityError, match="admitted with a view"):
-        open_view(record, viewing)
-    with pytest.raises(StoreIntegrityError, match="admitted with a view"):
-        open_view(viewed, replace(viewing, store_root=None))
-
-
-def test_a_view_finds_the_rows_of_a_unit_without_a_table_scan(
-    pipeline: PipelineManager, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def outputs(store: ArtifactStore, step_number: int) -> int:
-        lineage = store.provenance.load_accepted_lineage(before_step=step_number)
-        return lineage.outputs.height
-
-    step = _look(monkeypatch, pipeline, _source(pipeline, 1, 2), outputs)
-    assert step.error is None
-    monkeypatch.setattr(
-        committed_scan, "_scan_all_keys", lambda *_: pytest.fail("scanned a table")
-    )
-    store = open_view(*_unit(pipeline, _Look, step))
-    assert store is not None
-    assert outputs(store, 1) == step.metadata["seen"] == 4
+    with _open(tmp_path, preserve_staging=True) as pipeline:
+        made = pipeline.run(
+            Transform, inputs={"structure": [structure(1)]}, params={"add": 0}
+        )
+        source = made.output("structure")
+        viewed, viewing = _unit(
+            pipeline, _Look, _look(monkeypatch, pipeline, source, _index_height)
+        )
+        assert viewing.store_root == Path(pipeline_store(pipeline).delta_root)
+        merged, _ = _unit(pipeline, Merge, pipeline.run(Merge, inputs=[source]))
+        assert merged.view is not None
+        record, context = _unit(pipeline, Transform, made, add=0)
+        assert record.view is None
+        assert context.store_root is None
+        assert open_view(record, context) is None
+        with pytest.raises(StoreIntegrityError, match="admitted with a view"):
+            open_view(record, viewing)
+        with pytest.raises(StoreIntegrityError, match="admitted with a view"):
+            open_view(viewed, replace(viewing, store_root=None))

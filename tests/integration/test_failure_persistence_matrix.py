@@ -305,10 +305,13 @@ def test_unqualified_command_exit_does_not_claim_scientific_failure(
     assert "Command failed with exit code 1" in failure["error"]
     _assert_short_error(pipeline_env, 0)
     (attempt,) = future.dispatched_attempts()
-    decision = pipeline_store(pipeline).journal.state(attempt.assignment)
-    assert decision is not None
-    assert decision.cancelled
-    assert decision.winner is None
+    units = pl.read_delta(
+        str(Path(pipeline_env["delta_root"]) / "orchestration/units")
+    ).filter(
+        (pl.col("step_run_id") == attempt.assignment.step_run_id)
+        & (pl.col("unit_index") == attempt.assignment.unit_index)
+    )
+    assert units["status"].to_list() == ["cancelled"]
 
 
 @pytest.mark.parametrize(

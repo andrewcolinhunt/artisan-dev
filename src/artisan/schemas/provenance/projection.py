@@ -36,19 +36,13 @@ class ProjectedOccurrence(_ProjectionModel):
 
 
 class AcceptedOccurrence(_ProjectionModel):
-    """A selected prior result occurrence; admission must verify its acceptance.
+    """A selected prior unit output occurrence.
 
-    These fields are provenance claims, not proof of a winner decision. The
-    controller checks the complete seal and exact artifact membership before
-    allowing the reference to enter a new assignment.
-
-    ``accepted_by`` is the unit whose output this is. It may have reused the
-    delivery that another unit computed. The inputs behind the output are then those
-    of the accepting unit, which hold equal content but may have other producers.
+    ``unit_id`` is the settled unit whose output this is, and ``accepted_by``
+    records its step attempt and unit index.
     """
 
-    delivery_id: str = Field(pattern=r"^[0-9a-f]{32}$", strict=True)
-    seal_digest: str = Field(pattern=r"^[0-9a-f]{32}$", strict=True)
+    unit_id: str = Field(pattern=r"^[0-9a-f]{32}$", strict=True)
     accepted_by: AssignmentIdentity
     address: OccurrenceAddress
 

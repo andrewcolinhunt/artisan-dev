@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
+from fixtures.retained_acceptance import commit_receipt
 from fixtures.retained_inspection import inspection_store
 
 from artisan.errors import OutcomeSelectionError
@@ -19,6 +20,7 @@ from artisan.schemas.composites.plan import (
     InvocationPolicy,
     OutputContract,
 )
+from artisan.schemas.enums import FailurePolicy
 from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     AssignmentIdentity,
@@ -26,10 +28,9 @@ from artisan.schemas.execution.assignment import (
     SuccessfulDelivery,
 )
 from artisan.schemas.execution.cache_reuse import CACHE_REUSE_KEY, CacheReuse
-from artisan.schemas.execution.step_admission import StepAdmission
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.storage.cache.retained_identity import with_match_key
-from artisan.storage.io.admission import publish_admission
+from artisan.storage.io.admission import stage_unit_inputs
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_seal import stage_retained_result
 from artisan.visualization import ReuseExplanation, explain_reuse
@@ -82,18 +83,18 @@ def _commit_creator_attempt(
         recipe,
         boundary,
     )
-    ref = publish_admission(
+    staging_root = f"{committer.delta_root}/staging"
+    ref = stage_unit_inputs(
         attempt,
         recipe,
         boundary,
         {},
+        pipeline_run_id=run_id,
         step_number=step_number,
-        delta_root=committer.delta_root,
+        admissions_root=f"{staging_root}/admissions",
         files_root=committer.files_root,
         fs=committer.fs,
-        verify_producer=lambda _aid: None,
     )
-    committer.journal.admit(attempt, admission_digest=ref.record_digest)
     tracker = RetainedStepTracker(committer, run_id)
     tracker.create_attempt(
         StepStartRecord(
@@ -109,17 +110,14 @@ def _commit_creator_attempt(
             output_types_json='{"out":"csv"}',
         )
     )
-    tracker.admit(
-        StepAdmission(
-            step_run_id=step_run_id,
-            step_number=step_number,
-            recipe=recipe,
-            software_digest=software_digest,
-            assignments=(ref,),
-        )
+    tracker.start_running(
+        step_run_id,
+        recipe=recipe,
+        software_digest=software_digest,
+        total_units=1,
     )
     receipt = stage_retained_result(
-        f"{committer.delta_root}/staging",
+        staging_root,
         SuccessfulDelivery(
             delivery=DeliveryIdentity.new(ref.attempt),
             computation_complete=True,
@@ -128,17 +126,24 @@ def _commit_creator_attempt(
         ),
         boundary,
         {},
+        pipeline_run_id=run_id,
+        step_number=step_number,
         fs=committer.fs,
         artifact_fs=committer.fs,
     )
-    committer.accept(receipt)
+    commit_receipt(committer, receipt)
     metadata = (
         {CACHE_REUSE_KEY: cache_reuse.model_dump(mode="json")}
         if cache_reuse is not None
         else None
     )
     RetainedStepResults(tracker).publish_step_result(
-        step_run_id, extra_metadata=metadata
+        step_run_id,
+        recipe=recipe,
+        failures={},
+        duration_seconds=0.0,
+        failure_policy=FailurePolicy.CONTINUE,
+        extra_metadata=metadata,
     )
 
 

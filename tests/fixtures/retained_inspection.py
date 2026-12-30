@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from functools import partial
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -14,18 +13,20 @@ from artisan.execution.lineage.graph import OccurrenceGraph
 from artisan.execution.recording.delivery_diagnostics import (
     publish_delivery_diagnostics,
 )
-from artisan.orchestration.engine.retained_step_results import RetainedStepResults
+from artisan.orchestration.engine.retained_step_results import (
+    RetainedStepResults,
+    StepUnitFailure,
+)
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas import Artifact, ArtifactResult, InputReference, OutputSpec
+from artisan.schemas.enums import FailurePolicy
 from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     AssignmentIdentity,
     DeliveryIdentity,
-    SealedDelivery,
     SuccessfulDelivery,
 )
 from artisan.schemas.execution.delivery_diagnostics import DeliveryDiagnostics
-from artisan.schemas.execution.step_admission import StepAdmission
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.orchestration.step_lifecycle import (
     CancellationAcknowledgement,
@@ -33,19 +34,18 @@ from artisan.schemas.orchestration.step_lifecycle import (
 )
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
 from artisan.storage.cache.retained_identity import with_match_key
-from artisan.storage.cache.retained_reuse import verify_cache_source
 from artisan.storage.core.execution_source import (
-    FailedScientificExecutionSource,
-    ScientificExecutionSource,
     read_execution_source,
+    reconstruct_unit_input_boundary,
 )
-from artisan.storage.core.retained_reader import RetainedReader
-from artisan.storage.io.admission import capture_admission, publish_admission
-from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_seal import stage_retained_result
+from artisan.storage.io.retained_commit import (
+    FailedUnitCommit,
+    RetainedCommitter,
+    ReusedUnitCommit,
+    StagedUnitCommit,
+)
+from artisan.storage.io.retained_seal import load_done_marker, stage_retained_result
 from artisan.storage.io.retained_store import create_retained_store
-from artisan.storage.io.step_result_plan import StepUnitFailure
-from fixtures.retained_acceptance import boundary_projection, verify_each_producer
 from fixtures.retained_results import RetainedCase
 
 
@@ -77,7 +77,7 @@ def commit_inspection_attempt(
     recorded_pipeline_defaults: bool = False,
     committer: RetainedCommitter | None = None,
 ) -> tuple[str, str | None]:
-    """Publish a real finite attempt, preserving original producers for reuse."""
+    """Publish a real finite attempt over the flat store tables."""
     if committer is None:
         committer = inspection_store(root)
     elif committer.delta_root != str(root):
@@ -113,25 +113,29 @@ def commit_inspection_attempt(
                 )
             }
         )
-    source = None
-    boundary = boundary_projection(case)
+
+    source_unit = None
+    boundary = case.projection.model_copy(
+        update={
+            "exports": (),
+            "support": (),
+            "parents": (),
+            "associations": (),
+            "references": (),
+            "occurrences": tuple(
+                item
+                for item in case.projection.occurrences
+                if item.address in case.projection.boundary_addresses()
+            ),
+        }
+    )
     boundary_artifacts = case.boundary
     if reused_execution_id is not None:
-        source_plan = next(
-            plan
-            for plan in RetainedReader(committer).completed_plans()
-            if plan.receipt.delivery.delivery_id == reused_execution_id
-        )
-        source = source_plan.receipt
-        with capture_admission(
-            source_plan.admission,
-            delta_root=committer.delta_root,
-            files_root=committer.files_root,
-            fs=committer.fs,
-            verify_producer=verify_each_producer(committer),
-        ) as captured:
-            recipe, boundary = captured.record.recipe, captured.record.boundary
-            boundary_artifacts = dict(captured.artifacts)
+        source_unit = read_execution_source(committer, reused_execution_id)
+        assert source_unit is not None
+        recipe = source_unit.recipe
+        boundary = reconstruct_unit_input_boundary(committer, source_unit)
+
     tracker = RetainedStepTracker(committer, run_id)
     tracker.create_attempt(
         StepStartRecord(
@@ -164,69 +168,91 @@ def commit_inspection_attempt(
     if status == "skipped":
         tracker.skip_pending(step_run_id)
         return step_run_id, None
-    references = []
-    for index in range(2 if status == "partial" else 1):
-        attempt = AssignmentAttempt(
-            assignment=AssignmentIdentity(step_run_id=step_run_id, unit_index=index),
-            attempt=0,
-            generation=0,
-            recipe_digest=recipe.digest,
-            software_digest="c" * 64,
-            input_context_digest=boundary.input_context_digest,
-            replay_of_execution_run_id=replay_of,
-        )
-        attempt = with_match_key(attempt, recipe, boundary)
-        reference = publish_admission(
-            attempt,
+
+    unit_count = 2 if status == "partial" else 1
+    attempts = [
+        with_match_key(
+            AssignmentAttempt(
+                assignment=AssignmentIdentity(
+                    step_run_id=step_run_id, unit_index=index
+                ),
+                attempt=0,
+                generation=0,
+                recipe_digest=recipe.digest,
+                software_digest="c" * 64,
+                input_context_digest=boundary.input_context_digest,
+                replay_of_execution_run_id=replay_of,
+            ),
             recipe,
             boundary,
-            boundary_artifacts,
-            step_number=number,
-            delta_root=committer.delta_root,
-            files_root=committer.files_root,
-            fs=committer.fs,
-            verify_producer=verify_each_producer(committer),
         )
-        committer.journal.admit(attempt, admission_digest=reference.record_digest)
-        references.append(reference)
-    tracker.admit(
-        StepAdmission(
-            step_run_id=step_run_id,
-            step_number=number,
-            recipe=recipe,
-            software_digest="c" * 64,
-            assignments=tuple(references),
-        )
+        for index in range(unit_count)
+    ]
+    tracker.start_running(
+        step_run_id,
+        recipe=recipe,
+        software_digest="c" * 64,
+        total_units=unit_count,
     )
     if status == "running":
         return step_run_id, None
+
     coordinator = RetainedStepResults(tracker)
-    receipt: SealedDelivery | None = None
+    exec_id: str | None = None
     if status in {"succeeded", "partial"}:
-        if source is not None:
-            committer.journal.reuse(
-                references[0],
-                source,
-                verify_source=partial(
-                    verify_cache_source, reader=RetainedReader(committer)
-                ),
+        if source_unit is not None:
+            reused_uid = uuid4().hex
+            committer.commit_reused_batch(
+                [
+                    ReusedUnitCommit(
+                        unit_id=reused_uid,
+                        pipeline_run_id=run_id,
+                        step_run_id=step_run_id,
+                        step_number=number,
+                        unit_index=0,
+                        match_key=attempts[0].match_key,
+                        recipe_digest=attempts[0].recipe_digest,
+                        software_digest=attempts[0].software_digest,
+                        software_cacheable=True,
+                        source_unit_id=source_unit.unit_id,
+                        target_boundary=boundary,
+                        assignment_id=attempts[0].assignment.assignment_id,
+                        input_roles=source_unit.input_roles,
+                        output_roles=source_unit.output_roles,
+                        replay_of_unit_id=replay_of,
+                    )
+                ]
             )
-            receipt = source
+            exec_id = source_unit.unit_id
         else:
-            receipt = stage_retained_result(
+            delivery = DeliveryIdentity.new(attempts[0])
+            staged = stage_retained_result(
                 f"{committer.delta_root}/staging",
                 SuccessfulDelivery(
-                    delivery=DeliveryIdentity.new(references[0].attempt),
+                    delivery=delivery,
                     computation_complete=True,
                     cleanup_complete=True,
                     read_beyond_inputs=False,
                 ),
                 case.projection,
                 case.artifacts,
+                pipeline_run_id=run_id,
+                step_number=number,
                 fs=committer.fs,
                 artifact_fs=committer.fs,
             )
-            committer.accept(receipt)
+            marker = load_done_marker(staged.done_uri)
+            committer.commit_completed_batch(
+                [
+                    StagedUnitCommit(
+                        done_uri=staged.done_uri,
+                        marker=marker,
+                        boundary_artifacts=case.boundary,
+                    )
+                ]
+            )
+            exec_id = delivery.delivery_id
+
     if status == "cancelled":
         for cancellation in (
             CancellationStatus.REQUESTED,
@@ -235,26 +261,55 @@ def commit_inspection_attempt(
             coordinator.record_cancellation(
                 step_run_id, CancellationAcknowledgement(cancellation)
             )
-    failures = {
-        index: StepUnitFailure(
-            error=error,
-            failed_delivery=DeliveryIdentity.new(references[index].attempt)
-            if failed_delivery
-            else None,
+
+    failures: dict[int, StepUnitFailure] = {}
+    failed_commits: list[FailedUnitCommit] = []
+    for index, attempt in enumerate(attempts):
+        if index == 0 and exec_id is not None:
+            continue
+        f_delivery = DeliveryIdentity.new(attempt) if failed_delivery else None
+        failures[index] = StepUnitFailure(error=error, failed_delivery=f_delivery)
+        failed_commits.append(
+            FailedUnitCommit(
+                unit_id=f_delivery.delivery_id
+                if f_delivery is not None
+                else uuid4().hex,
+                pipeline_run_id=run_id,
+                step_run_id=step_run_id,
+                step_number=number,
+                unit_index=index,
+                status="failed" if f_delivery is not None else "cancelled",
+                match_key=attempt.match_key,
+                recipe_digest=attempt.recipe_digest,
+                software_digest=attempt.software_digest,
+                software_cacheable=True,
+                read_beyond_inputs=False,
+                input_roles=tuple(g.role for g in boundary.boundary_inputs),
+                output_roles=(),
+                error=error,
+                boundary=boundary if f_delivery is not None else None,
+                assignment_id=attempt.assignment.assignment_id
+                if f_delivery is not None
+                else None,
+                artifacts=boundary_artifacts if f_delivery is not None else None,
+                replay_of_unit_id=replay_of,
+            )
         )
-        for index in range(len(references))
-        if index != 0 or receipt is None
-    }
+    if failed_commits:
+        committer.commit_failed_or_cancelled_units(failed_commits)
+
     coordinator.publish_step_result(
-        step_run_id, failures=failures, duration_seconds=duration_seconds
+        step_run_id,
+        recipe=recipe,
+        failures=failures,
+        duration_seconds=duration_seconds,
+        failure_policy=FailurePolicy.CONTINUE,
     )
-    return step_run_id, (
-        receipt.delivery.delivery_id
-        if receipt is not None
-        else failures[0].failed_delivery.delivery_id
-        if failures and failures[0].failed_delivery is not None
-        else None
-    )
+    if exec_id is not None:
+        return step_run_id, exec_id
+    if 0 in failures and failures[0].failed_delivery is not None:
+        return step_run_id, failures[0].failed_delivery.delivery_id
+    return step_run_id, None
 
 
 def commit_observed_execution(
@@ -282,17 +337,22 @@ def commit_observed_execution(
     )
     assert execution_run_id is not None
     source = read_execution_source(committer, execution_run_id)
-    if isinstance(source, ScientificExecutionSource):
-        delivery, seal = source.plan.receipt.delivery, source.plan.receipt.seal_digest
-    else:
-        assert isinstance(source, FailedScientificExecutionSource)
-        assert source.unit.failed_delivery is not None
-        delivery, seal = source.unit.failed_delivery, None
+    assert source is not None
+    attempt = AssignmentAttempt(
+        assignment=source.assignment,
+        attempt=0,
+        generation=0,
+        recipe_digest=source.recipe.digest,
+        software_digest=source.software_digest,
+        software_cacheable=source.software_cacheable,
+        input_context_digest="0" * 32,
+        replay_of_execution_run_id=source.replay_of_unit_id,
+    )
+    delivery = DeliveryIdentity(attempt=attempt, delivery_id=source.unit_id)
     publish_delivery_diagnostics(
         DeliveryDiagnostics(
             delivery=delivery,
             timestamp_start=timestamp or datetime.now(UTC),
-            seal_digest=seal,
             outcome="success" if success else "science",
             cleanup="closed",
             duration_seconds=1.0,

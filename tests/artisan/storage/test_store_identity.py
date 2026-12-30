@@ -7,13 +7,12 @@ from pathlib import Path
 
 import pytest
 from deltalake import DeltaTable
-from fsspec import AbstractFileSystem
 from fsspec.implementations.local import LocalFileSystem
 
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.enums import TablePath
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
-from artisan.storage.io.retained_commit import RetainedCommitter, _identity_root
+from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import create_retained_store, open_retained_store
 
 
@@ -48,12 +47,7 @@ def test_store_identity_is_captured_at_open_and_stable_across_append(
     )
     assert reopened.store_identity == identity
     assert DeltaTable(str(tmp_path / "delta" / TablePath.STEPS.value)).version() > 0
-
-    def forbidden_snapshot(table_path: str) -> None:
-        pytest.fail(f"Cached identity reopened {table_path}")
-
-    monkeypatch.setattr(reopened, "_snapshot", forbidden_snapshot)
-    assert reopened.store_identity is reopened.store_identity
+    assert reopened.store_identity == identity
 
 
 def test_local_store_aliases_share_identity(
@@ -96,7 +90,8 @@ def test_replaced_steps_table_changes_store_identity(tmp_path: Path) -> None:
     identity = committer.store_identity
     steps = tmp_path / "delta" / TablePath.STEPS.value
     shutil.rmtree(steps)
-    committer.create_table(TablePath.STEPS.value)
+    committer.invalidate_handles()
+    committer.initialize()
     reopened = open_retained_store(
         committer.delta_root, committer.files_root, fs=committer.fs
     )
@@ -107,13 +102,3 @@ def test_replaced_steps_table_changes_store_identity(tmp_path: Path) -> None:
 def test_independent_stores_have_distinct_table_ids(tmp_path: Path) -> None:
     first, second = _create(tmp_path / "first"), _create(tmp_path / "second")
     assert first.store_identity.steps_table_id != second.store_identity.steps_table_id
-
-
-def test_remote_identity_preserves_object_key_components() -> None:
-    fs = AbstractFileSystem()
-    assert _identity_root("s3://bucket/a/../b//prefix/", fs) == (
-        "s3://bucket/a/../b//prefix"
-    )
-    assert _identity_root("s3://bucket/prefix//", fs) != _identity_root(
-        "s3://bucket/prefix/", fs
-    )

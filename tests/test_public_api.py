@@ -184,7 +184,7 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
         "PreparedToolBinding",
         "RunnerResources",
         "RuntimeCompatibility",
-        "SealedDelivery",
+        "StagedDelivery",
         "StorageConfig",
         "WorkerExecutionContext",
         "WorkerOwner",

@@ -236,6 +236,18 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     abandon.set_defaults(func=_store_abandon_step)
 
+    gc_cmd = store_sub.add_parser(
+        "gc",
+        help="Garbage-collect orphaned rows and unreferenced carrier files from a quiescent store",
+    )
+    _add_store_args(gc_cmd)
+    gc_cmd.add_argument(
+        "--vacuum",
+        action="store_true",
+        help="Also run Delta Lake VACUUM to reclaim obsolete Parquet files",
+    )
+    gc_cmd.set_defaults(func=_store_gc)
+
     modal_parser = sub.add_parser(
         "modal", help="Read-only Modal call inspection and explicit cancellation"
     )
@@ -904,6 +916,53 @@ def _store_abandon_step(args: argparse.Namespace) -> int:
             ) from exc
 
     return _emit(args, payload)
+
+
+def _store_gc(args: argparse.Namespace) -> int:
+    """Garbage-collect orphaned rows and unreferenced carrier files."""
+
+    def payload() -> Any:
+        from dataclasses import asdict
+
+        from artisan.storage.io.repair import gc_store
+
+        storage = _storage_config(args)
+        report = gc_store(
+            delta_root=_require_delta_root(args),
+            files_root=args.files_root,
+            fs=storage.filesystem(),
+            storage_options=storage.delta_storage_options(),
+            vacuum=bool(args.vacuum),
+        )
+        return asdict(report)
+
+    def _emit_gc() -> int:
+        from artisan.errors import ArtisanError
+
+        try:
+            with _diagnostics_to_stderr():
+                if hasattr(args, "load_module"):
+                    from artisan.registry.discovery import bootstrap_applications
+                    from artisan.utils.application_modules import (
+                        resolve_application_modules,
+                    )
+
+                    args.application_modules = resolve_application_modules(
+                        args.load_module
+                    )
+                    bootstrap_applications(
+                        args.application_modules, purpose="CLI store access"
+                    )
+                data = payload()
+        except ArtisanError as exc:
+            return _emit_error(args, exc)
+        if args.json:
+            sys.stdout.write(json.dumps(data) + "\n")
+        else:
+            sys.stdout.write(json.dumps(data, indent=2) + "\n")
+        return 0
+
+    return _emit_gc()
 
 
 def _modal_status(args: argparse.Namespace) -> int:

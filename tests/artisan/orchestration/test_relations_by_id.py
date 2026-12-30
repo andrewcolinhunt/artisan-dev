@@ -24,7 +24,7 @@ from artisan.schemas import Artifact, ExecutionConfigArtifact, MetricArtifact
 from artisan.schemas.orchestration.output_reference import OutputReference
 from artisan.schemas.orchestration.step_lifecycle import StepDisposition, StepStatus
 from artisan.schemas.provenance.projection import AcceptedOccurrence
-from artisan.storage.core.retained_reader import AcceptedArtifact
+from artisan.storage.core.retained_reader import AcceptedArtifact, RetainedReader
 from artisan.storage.core.stored_relations import StoredRelations
 
 # The test runner gives each worker a thread, and they cannot run side by side.
@@ -65,16 +65,15 @@ def _referents(
     pipeline: PipelineManager, reference: OutputReference
 ) -> list[list[str]]:
     """Return the artifact IDs that each unit captured for its input config."""
+    reader = RetainedReader(pipeline_store(pipeline))
     referents = []
-    with pipeline_store(pipeline)._read_snapshot() as read:
-        for item in _members(pipeline, reference):
-            assert isinstance(item.reference, AcceptedOccurrence)
-            unit = read.accepted_unit(item.reference)
-            projection = read.projection(unit.receipt)
-            ids = {value.address: value.artifact_id for value in projection.occurrences}
-            (config,) = projection.input_roles()["config"]
-            captured = projection.frozen_context.reference_capture(config)
-            referents.append([ids[member] for member in captured.members])
+    for item in _members(pipeline, reference):
+        assert isinstance(item.reference, AcceptedOccurrence)
+        projection = reader.read_unit(item.reference.unit_id).projection
+        ids = {value.address: value.artifact_id for value in projection.occurrences}
+        (config,) = projection.input_roles()["config"]
+        captured = projection.frozen_context.reference_capture(config)
+        referents.append([ids[member] for member in captured.members])
     return referents
 
 
@@ -178,7 +177,7 @@ def test_a_lost_referent_fails_the_consumer(pipeline: PipelineManager) -> None:
     step = pipeline.run(ReferenceConsumer, inputs={"config": merged})
 
     assert step.status == StepStatus.FAILED
-    assert "Artifacts are not in this store" in (step.error or "")
+    assert "is missing from the store" in (step.error or "")
 
 
 def test_a_referent_that_no_result_recorded_is_refused(

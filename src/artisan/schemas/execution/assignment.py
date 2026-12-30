@@ -101,9 +101,8 @@ class SuccessfulDelivery(_AssignmentModel):
         return value
 
 
-class SealedDelivery(_AssignmentModel):
-    """A completed staging locator and digest, without acceptance authority."""
+class StagedDelivery(_AssignmentModel):
+    """A completed worker staging locator pointing to done.json."""
 
     delivery: DeliveryIdentity
-    seal_uri: str = Field(min_length=1, strict=True)
-    seal_digest: ContentDigest
+    done_uri: str = Field(min_length=1, strict=True)

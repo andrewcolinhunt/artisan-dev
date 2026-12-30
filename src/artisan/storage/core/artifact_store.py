@@ -395,12 +395,24 @@ class ArtifactStore:
             if candidate_locations is None
             else candidate_locations.lazy()
         )
-        return (
+        uris = (
             rows.filter(pl.col("artifact_id") == artifact_id)
             .select("uri")
+            .unique()
             .collect()["uri"]
             .to_list()
         )
+        if len(uris) <= 1:
+            return uris
+        # Prefer consolidated carriers covering more distinct artifacts.
+        counts_df = (
+            rows.filter(pl.col("uri").is_in(uris))
+            .group_by("uri")
+            .agg(pl.col("artifact_id").n_unique().alias("n"))
+            .collect()
+        )
+        counts = dict(counts_df.iter_rows())
+        return sorted(uris, key=lambda u: (-int(counts.get(u, 0)), u))
 
     @with_read_scope
     def get_associated(

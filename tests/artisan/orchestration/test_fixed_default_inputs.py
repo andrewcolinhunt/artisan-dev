@@ -18,9 +18,12 @@ from artisan.schemas.execution.assignment import AssignmentAttempt, DeliveryIden
 from artisan.schemas.execution.storage_config import StorageConfig
 from artisan.schemas.provenance.projection import FrozenBoundaryContext
 from artisan.storage.cache.retained_identity import retained_match_key
+from artisan.storage.core.provenance_rows import (
+    frames_to_projection,
+    projection_to_frames,
+)
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.io.admission import _validate_input_contract
-from artisan.storage.io.projection_encoding import decode_projection, encode_projection
 
 
 @pytest.fixture
@@ -75,14 +78,30 @@ def test_constant_capture_preserves_batches_occurrences_and_cache_identity(
             plan.recipe, attempts[0], left.boundary
         ) == retained_match_key(plan.recipe, attempts[1], right.boundary)
         delivery = DeliveryIdentity.new(attempts[0])
-        encoded = encode_projection(left.boundary, delivery=delivery)
-        tables = {}
-        for name, frame in encoded.items():
+        edges_df, occ_df, ctx_df = projection_to_frames(
+            left.boundary,
+            unit_id=delivery.delivery_id,
+            step_run_id=left.assignment.step_run_id,
+            assignment_id=left.assignment.assignment_id,
+        )
+        roundtripped = []
+        for frame in (edges_df, occ_df, ctx_df):
             content = io.BytesIO()
             frame.reverse().write_parquet(content)
             content.seek(0)
-            tables[name] = pl.read_parquet(content)
-        assert decode_projection(tables, delivery=delivery) == left.boundary
+            roundtripped.append(pl.read_parquet(content))
+        assert (
+            frames_to_projection(
+                assignment_id=left.assignment.assignment_id,
+                input_roles=tuple(g.role for g in left.boundary.boundary_inputs),
+                output_roles=tuple(g.role for g in left.boundary.exports),
+                edges_df=roundtripped[0],
+                occurrences_df=roundtripped[1],
+                context_df=roundtripped[2],
+                producer_identities={},
+            )
+            == left.boundary
+        )
 
 
 @pytest.mark.parametrize("tamper", ["missing", "path", "order", "identity"])

@@ -16,7 +16,6 @@ from fixtures.retained_pipeline import NativePipelineRunner
 
 from artisan.orchestration import pipeline_manager as module
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
-from artisan.orchestration.engine.retained_step_results import RetainedStepResults
 from artisan.orchestration.pipeline_manager import PipelineManager
 from artisan.orchestration.runners.local import LocalRunner
 from artisan.schemas.enums import CachePolicy
@@ -117,8 +116,8 @@ def test_resume_reconstructs_accepted_and_skipped_state(tmp_path: Path) -> None:
         states = pipeline_tracker(resumed).load_current_states(
             resumed.config.pipeline_run_id
         )
-        assert states[0].step_spec_id
-        assert states[1].step_spec_id is None
+        assert states[0].recipe_json is not None
+        assert states[1].recipe_json is None
         assert resumed[1].status == StepStatus.SKIPPED
 
 
@@ -278,19 +277,21 @@ def test_resume_recovers_selected_terminal_before_exposing_results(
     class ControllerInterrupted(BaseException):
         pass
 
-    def interrupt(_self: RetainedStepResults, checkpoint: str) -> None:
-        if checkpoint == "plan":
+    def interrupt(stage: str, _table_path: str | None) -> None:
+        if stage == "phase4_units":
             raise ControllerInterrupted()
 
     pipeline = _create(tmp_path)
     runner = NativePipelineRunner()
-    with monkeypatch.context() as patch:
-        patch.setattr(RetainedStepResults, "_checkpoint", interrupt)
+    pipeline._committer._checkpoint = interrupt
+    try:
         future = pipeline.submit(
             Transform, inputs={"structure": [structure(0)]}, step_runner=runner
         )
         with pytest.raises(ControllerInterrupted):
             future.result()
+    finally:
+        pipeline._committer._checkpoint = None
     pipeline.close()
     source = future.output("structure").source.step_run_id
     assert pipeline_tracker(pipeline).current_state(source).status == StepStatus.RUNNING

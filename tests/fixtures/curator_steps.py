@@ -35,7 +35,6 @@ from artisan.schemas.specs.input_models import (
     PreprocessInput,
 )
 from artisan.storage.core.artifact_store import ArtifactStore
-from artisan.storage.core.execution_source import ScientificExecutionSource
 from artisan.storage.core.retained_reader import AcceptedArtifact
 from artisan.storage.io.retained_commit import RetainedCommitter
 from fixtures.retained_pipeline import NativePipelineRunner
@@ -169,12 +168,7 @@ def run_curator(
         committer, pipeline_run_id=pipeline_run_id
     ):
         if member.state.step_run_id == result.step_run_id:
-            source = member.source
-            execution_run_id = (
-                source.plan.receipt.delivery
-                if isinstance(source, ScientificExecutionSource)
-                else source.unit.failed_delivery
-            ).delivery_id
+            execution_run_id = member.source.unit_id
     outputs = read_current_step_outputs(committer, str(result.step_run_id))
     return CuratorStep(
         result, execution_run_id, {role.role: role.occurrences for role in outputs}

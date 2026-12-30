@@ -29,8 +29,7 @@ def _accepted(
 ) -> InputSelection:
     delivery_id = delivery_hex * 32
     producer = AcceptedOccurrence(
-        delivery_id=delivery_id,
-        seal_digest=delivery_id,
+        unit_id=delivery_id,
         accepted_by=AssignmentIdentity(step_run_id="9" * 32, unit_index=0),
         address=OccurrenceAddress(invocation_id=delivery_id, role=role, index=index),
     )

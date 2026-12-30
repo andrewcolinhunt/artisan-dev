@@ -145,7 +145,7 @@ class PipelineDispatch:
         files = Path(os.path.abspath(fs._strip_protocol(self.files_root)))
         staging = Path(os.path.abspath(fs._strip_protocol(self.staging_root)))
         return AssignmentDispatch(
-            admissions_root=delta / "_artisan" / "admissions",
+            admissions_root=staging / "_inputs",
             files_root=files,
             staging_root=staging,
             working_root=self.working_root,

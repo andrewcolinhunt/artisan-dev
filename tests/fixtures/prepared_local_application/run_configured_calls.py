@@ -17,7 +17,7 @@ from prepared_local_application.configured_command import ConfiguredCommand
 from artisan.execution import CalledOperation
 from artisan.execution.environments.native import lookup_native_environment
 from artisan.execution.environments.native_target import native_executable
-from artisan.execution.recording.delivery_diagnostics import read_delivery_diagnostics
+from artisan.execution.recording.delivery_diagnostics import read_unit_diagnostics
 from artisan.operations.examples import (
     ConfiguredGenerator,
     DataGenerator,
@@ -31,7 +31,7 @@ from artisan.orchestration.runners import LocalRunner
 from artisan.schemas import Environment, MetricArtifact
 from artisan.schemas.execution.worker_ownership import OwnershipState
 from artisan.storage import ArtifactStore
-from artisan.storage.core.execution_source import ScientificExecutionSource
+from artisan.storage.core.execution_source import UnitExecutionSource
 from artisan.storage.io.retained_store import open_configured_store
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -90,13 +90,13 @@ with PipelineManager.create(
     (member,) = read_retained_execution_membership(
         store, pipeline_run_id=pipeline.config.pipeline_run_id
     )
-    assert isinstance(member.source, ScientificExecutionSource)
-    receipt = member.source.plan.receipt
-    diagnostics = read_delivery_diagnostics(
-        receipt.delivery,
+    assert isinstance(member.source, UnitExecutionSource)
+    assert not member.source.is_failed
+    diagnostics = read_unit_diagnostics(
+        member.source.unit_id,
+        member.source.assignment.assignment_id,
         delta_root=pipeline.config.delta_root,
         fs=pipeline.config.storage.filesystem(),
-        expected_seal_digest=receipt.seal_digest,
     )
     assert diagnostics is not None
     assert diagnostics.cleanup == "closed"

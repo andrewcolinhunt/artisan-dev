@@ -36,12 +36,10 @@ from artisan.schemas.execution.external_access import (
 )
 from artisan.schemas.provenance.occurrence import OccurrenceAddress
 from artisan.schemas.provenance.projection import BoundaryProjection
-from artisan.storage.core.store_format import initialize_retained_store
 from artisan.storage.io.admission import (
     admission_directory,
-    capture_admission,
-    publish_admission,
-    read_admission_record,
+    load_staged_admission,
+    stage_unit_inputs,
 )
 from artisan.utils.hashing import canonical_json_bytes, compute_content_digest
 
@@ -99,8 +97,10 @@ def _case(tmp_path: Path) -> ExternalAdmissionCase:
             ExternalAccessBinding(artifact_id=artifact.artifact_id, prepared=prepared),
         ),
     )
-    root, files_root = str(tmp_path / "store"), str(tmp_path / "managed")
-    initialize_retained_store(root, LocalFileSystem())
+    root, files_root = (
+        str(tmp_path / "staging" / "admissions"),
+        str(tmp_path / "managed"),
+    )
     return ExternalAdmissionCase(
         artifact, recipe, boundary, artifacts, attempt, access, root, files_root
     )
@@ -109,13 +109,14 @@ def _case(tmp_path: Path) -> ExternalAdmissionCase:
 def _publish(
     case: ExternalAdmissionCase, access: ExternalAccessRecord | None
 ) -> AdmissionReference:
-    return publish_admission(
+    return stage_unit_inputs(
         case.attempt,
         case.recipe,
         case.boundary,
         case.artifacts,
+        pipeline_run_id="synthetic-pipeline",
         step_number=1,
-        delta_root=case.root,
+        admissions_root=case.root,
         files_root=case.files_root,
         fs=LocalFileSystem(),
         external_access=access,
@@ -140,22 +141,17 @@ def test_external_admission_retains_descriptor_without_payload_access(
         side_effect=AssertionError("External payload was opened"),
     ):
         reference = _publish(case, access)
-        record = read_admission_record(
-            reference, delta_root=case.root, fs=LocalFileSystem()
-        )
-        assert isinstance(record, AdmissionRecord)
-        assert record.access_digest == access.digest
-        with capture_admission(
+        admission_dir = Path(admission_directory(case.root, case.attempt))
+        with load_staged_admission(
             reference,
-            delta_root=case.root,
-            files_root=case.files_root,
-            fs=LocalFileSystem(),
+            admission_dir=admission_dir,
+            carriers_root=Path(case.files_root),
         ) as captured:
             assert isinstance(captured.record, AdmissionRecord)
             assert captured.record.access_digest == access.digest
-            assert captured.record == record
             assert captured.external_access == access
             assert captured.record.carriers == captured.record.external_bindings == ()
+            assert captured.artifacts is not None
             assert (
                 next(iter(captured.artifacts.values())).to_row()
                 == case.artifact.to_row()
@@ -164,24 +160,14 @@ def test_external_admission_retains_descriptor_without_payload_access(
     assert not case.access.bindings[0].prepared.root.exists()
 
 
-@pytest.mark.parametrize(
-    "change", ["missing", "artifact", "descriptor", "attempt", "extra"]
-)
-def test_external_admission_rejects_incomplete_or_substituted_access(
+@pytest.mark.parametrize("change", ["artifact", "attempt", "extra"])
+def test_external_admission_rejects_mismatched_or_extra_access(
     tmp_path: Path, change: str
 ) -> None:
     case = _case(tmp_path)
     data = case.access.model_dump(mode="json")
     if change == "artifact":
         data["bindings"][0]["artifact_id"] = "e" * 32
-    elif change == "descriptor":
-        descriptor = ExternalFilesDescriptor(
-            files=(ExternalFile(path="other.bin", content_hash="d" * 32, size_bytes=5),)
-        )
-        data["bindings"][0]["prepared"].update(
-            descriptor=descriptor.model_dump(mode="json"),
-            receipt_digest=expected_receipt_digest(descriptor),
-        )
     elif change == "attempt":
         data["attempt"]["generation"] = 1
     elif change == "extra":
@@ -189,15 +175,13 @@ def test_external_admission_rejects_incomplete_or_substituted_access(
         data["bindings"] = sorted(
             [*data["bindings"], extra], key=lambda item: item["artifact_id"]
         )
-    access = None if change == "missing" else ExternalAccessRecord.model_validate(data)
-    with pytest.raises(
-        StoreIntegrityError, match="explicit access|differ from admitted"
-    ):
+    access = ExternalAccessRecord.model_validate(data)
+    with pytest.raises(ValueError, match="another assignment attempt|outside admitted"):
         _publish(case, access)
     assert not Path(case.files_root).exists()
 
 
-@pytest.mark.parametrize("change", ["digest", "missing", "descriptor"])
+@pytest.mark.parametrize("change", ["digest", "missing"])
 def test_external_admission_capture_rejects_changed_access_evidence(
     tmp_path: Path, change: str
 ) -> None:
@@ -207,63 +191,26 @@ def test_external_admission_capture_rejects_changed_access_evidence(
     path = directory / "external-access.json"
     if change == "missing":
         path.unlink()
-        expected = FileNotFoundError
-    elif change == "digest":
-        path.write_bytes(b"{}")
-        expected = StoreIntegrityError
+        expected: type[Exception] = FileNotFoundError
     else:
-        data = json.loads(path.read_bytes())
-        descriptor = ExternalFilesDescriptor(
-            files=(ExternalFile(path="wrong.bin", content_hash="d" * 32, size_bytes=5),)
-        )
-        data["bindings"][0]["prepared"].update(
-            descriptor=descriptor.model_dump(mode="json"),
-            receipt_digest=expected_receipt_digest(descriptor),
-        )
-        encoded = canonical_json_bytes(data)
-        path.write_bytes(encoded)
-        record = json.loads((directory / "admission.json").read_bytes())
-        record["access_digest"] = compute_content_digest(encoded)
-        admission_bytes = canonical_json_bytes(record)
-        (directory / "admission.json").write_bytes(admission_bytes)
-        reference = reference.model_copy(
-            update={"record_digest": compute_content_digest(admission_bytes)}
-        )
+        path.write_bytes(b"{}")
         expected = StoreIntegrityError
     with (
         pytest.raises(expected),
-        capture_admission(
+        load_staged_admission(
             reference,
-            delta_root=case.root,
-            files_root=case.files_root,
-            fs=LocalFileSystem(),
+            admission_dir=directory,
+            carriers_root=Path(case.files_root),
         ),
     ):
         pass
-
-
-def test_external_admission_rejects_reference_inputs_without_access_evidence(
-    tmp_path: Path,
-) -> None:
-    case = _case(tmp_path)
-    reference = _publish(case, case.access)
-    path = Path(admission_directory(case.root, case.attempt)) / "admission.json"
-    data = json.loads(path.read_bytes())
-    data["access_digest"] = None
-    data["access_artifact_ids"] = []
-    encoded = canonical_json_bytes(data)
-    path.write_bytes(encoded)
-    reference = reference.model_copy(
-        update={"record_digest": compute_content_digest(encoded)}
-    )
-    with pytest.raises(StoreIntegrityError, match="external access"):
-        read_admission_record(reference, delta_root=case.root, fs=LocalFileSystem())
 
 
 def test_admission_canonical_fields_round_trip(tmp_path: Path) -> None:
     case = _case(tmp_path)
     fields = {
         "domain": "artisan.assignment-admission",
+        "pipeline_run_id": "synthetic-pipeline",
         "attempt": case.attempt.model_dump(mode="json"),
         "step_number": 1,
         "recipe": case.recipe.model_dump(mode="json"),
@@ -287,6 +234,7 @@ def test_admission_record_rejects_partial_extra_or_overlapping_access_fields(
     case = _case(tmp_path)
     base = {
         "domain": "artisan.assignment-admission",
+        "pipeline_run_id": "synthetic-pipeline",
         "attempt": case.attempt.model_dump(mode="json"),
         "step_number": 1,
         "recipe": case.recipe.model_dump(mode="json"),

@@ -15,6 +15,7 @@ from artisan.execution.assignment_transport import AssignmentDispatch
 from artisan.execution.environments.container_runtime import DockerRuntime
 from artisan.orchestration._step_queue import RunSteps
 from artisan.orchestration._unit_step import UnitStep
+from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.orchestration.engine.pipeline_inputs import normalize_pipeline_inputs
 from artisan.orchestration.engine.pipeline_submission import (
     freeze_submission,
@@ -80,7 +81,7 @@ def _step(
         tracker=RetainedStepTracker(committer, "installed-controller-proof"),
         runner=runner,
         dispatch=AssignmentDispatch(
-            Path(committer.delta_root) / "_artisan" / "admissions",
+            root / "staging" / "admissions",
             Path(committer.files_root),
             root / "staging",
             root / "workers",
@@ -95,7 +96,7 @@ def _step(
 def _outputs(step: UnitStep, role: str) -> tuple[AcceptedArtifact, ...]:
     return next(
         item.occurrences
-        for item in step.results.outputs(step.record.step_run_id)
+        for item in read_current_step_outputs(step.committer, step.record.step_run_id)
         if item.role == role
     )
 
@@ -169,11 +170,14 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             json.loads(item.artifact.read_content())["value"] for item in files
         ] == [16, 18]
         for handle in first.handles:
-            with first.reader.capture_inputs(handle.result()) as captured:
-                assert all(
-                    isinstance(item, ApplicationMetric)
-                    for item in captured.artifacts.values()
+            accepted = first.reader.read_unit(handle.result().delivery.delivery_id)
+            assert all(
+                isinstance(
+                    accepted.artifacts[address],
+                    ApplicationMetric,
                 )
+                for address in accepted.projection.boundary_addresses()
+            )
         cached = _step(
             args.work,
             runner,

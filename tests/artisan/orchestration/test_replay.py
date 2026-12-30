@@ -35,6 +35,7 @@ from artisan.operations.examples import (
 from artisan.orchestration import PipelineManager, StepStatus
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
 from artisan.schemas import ArtifactResult, InputSpec, MetricArtifact, OutputSpec
+from artisan.schemas.enums import TablePath
 from artisan.schemas.execution.called_operations import InProcessCalledOperation
 from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
 from artisan.schemas.operation_config.runner_resources import RunnerResources
@@ -45,7 +46,6 @@ from artisan.schemas.specs.input_models import (
 )
 from artisan.storage import ArtifactStore
 from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.step_result_plan import read_step_result_plan
 
 replay = importlib.import_module("artisan.orchestration.replay")
 
@@ -119,15 +119,12 @@ def case(tmp_path: Path) -> Case:
         )
         assert result.status == StepStatus.SUCCEEDED, result.error
         assert result.step_run_id is not None
-        plan = read_step_result_plan(
-            committer.delta_root, result.step_run_id, committer.fs
-        )
-        assert plan is not None
+        execution_id = _step_execution_id(committer, result.step_run_id)
     return Case(
         committer,
         manager.config.pipeline_run_id,
         result.step_run_id,
-        plan.selected_receipts[0].delivery.delivery_id,
+        execution_id,
     )
 
 
@@ -322,9 +319,16 @@ class _CompositeCallbackHost(OperationDefinition):
 
 
 def _step_execution_id(committer: RetainedCommitter, step_run_id: str) -> str:
-    plan = read_step_result_plan(committer.delta_root, step_run_id, committer.fs)
-    assert plan is not None
-    return plan.selected_receipts[0].delivery.delivery_id
+    rows = (
+        committer.scan_table(TablePath.UNITS)
+        .filter(
+            (pl.col("step_run_id") == step_run_id) & (pl.col("status") == "completed")
+        )
+        .sort("unit_index")
+        .collect()
+    )
+    assert not rows.is_empty()
+    return str(rows["unit_id"][0])
 
 
 def test_replay_with_omitted_operation_resolves_creator_via_registry_and_import(

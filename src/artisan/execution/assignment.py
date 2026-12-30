@@ -30,7 +30,7 @@ from artisan.schemas.artifact.base import Artifact
 from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     DeliveryIdentity,
-    SealedDelivery,
+    StagedDelivery,
     SuccessfulDelivery,
 )
 from artisan.schemas.execution.delivery_diagnostics import (
@@ -128,8 +128,8 @@ class RetainedResultSealer(Protocol):
 
     def __call__(
         self, successful: SuccessfulDelivery, result: PlanExecution | StreamedResult
-    ) -> SealedDelivery:
-        """Write the complete seal last and return its typed locator and digest."""
+    ) -> StagedDelivery:
+        """Write staged files and done.json last, returning the staged locator."""
         ...
 
 
@@ -144,7 +144,7 @@ def execute_assignment(
     preserve_working: bool = False,
     diagnostic_sink: Callable[[DeliveryDiagnostics], None] | None = None,
     diagnostic_storage: StorageConfig | None = None,
-) -> SealedDelivery:
+) -> StagedDelivery:
     """Enter one fresh delivery, execute science, close commands, then seal.
 
     Fresh delivery identity owns scratch and staging. The stable assignment ID
@@ -231,7 +231,7 @@ def execute_assignment(
                     cleanup_complete=True,
                     read_beyond_inputs=store is not None and store.read_beyond_inputs,
                 )
-                receipt = SealedDelivery.model_validate(sealer(successful, result))
+                receipt = StagedDelivery.model_validate(sealer(successful, result))
                 if receipt.delivery != delivery:
                     msg = "Sealer returned a receipt for a different delivery"
                     raise ValueError(msg)

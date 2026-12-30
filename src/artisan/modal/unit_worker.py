@@ -42,7 +42,7 @@ from artisan.orchestration.runner_api import (
     OwnershipState,
 )
 from artisan.schemas.execution.admission import AdmissionRecord
-from artisan.storage.io.retained_seal import RETAINED_SEAL_FILENAME
+from artisan.storage.io.retained_seal import DONE_FILENAME
 
 _PROGRESS_CHECK_INTERVAL_SECONDS = 2.0
 _PROGRESS_UPLOAD_MIN_INTERVAL_SECONDS = 10.0
@@ -154,25 +154,32 @@ def _download_inputs(volume: Any, request: ModalUnitCall, unit_root: Path) -> No
 
 
 def _upload_outputs(
-    volume: Any, unit_index: int, staged_root: Path, delivery_id: str
+    volume: Any,
+    unit_index: int,
+    staged_root: Path,
+    delivery_id: str,
+    done_uri: str,
 ) -> None:
     _validate_flat_filename(delivery_id)
-    raw_delivery_dir = staged_root / delivery_id
+    done_path = Path(done_uri)
+    if done_path.name != DONE_FILENAME or done_path.is_symlink():
+        msg = f"Staged done marker is invalid: {done_uri}"
+        raise ValueError(msg)
+    raw_delivery_dir = done_path.parent
     if raw_delivery_dir.is_symlink():
         msg = f"Staged delivery directory must not be a symlink: {delivery_id}"
         raise ValueError(msg)
-    delivery_dir = _confined_path(staged_root, delivery_id)
-    if not delivery_dir.is_dir():
-        msg = f"Staged delivery directory is missing: {delivery_id}"
-        raise FileNotFoundError(msg)
-    seal_path = delivery_dir / RETAINED_SEAL_FILENAME
-    if not seal_path.is_file() or seal_path.is_symlink():
-        msg = f"Staged delivery seal is missing: {delivery_id}"
+    resolved_root = staged_root.resolve()
+    resolved_dir = raw_delivery_dir.resolve()
+    if not resolved_dir.is_relative_to(resolved_root) or not resolved_dir.is_dir():
+        msg = f"Staged delivery directory escapes staging root: {delivery_id}"
+        raise ValueError(msg)
+    if not done_path.is_file():
+        msg = f"Staged done marker is missing: {delivery_id}"
         raise FileNotFoundError(msg)
 
-    resolved_dir = delivery_dir.resolve()
     files: list[tuple[Path, str]] = []
-    for candidate in sorted(delivery_dir.rglob("*")):
+    for candidate in sorted(resolved_dir.rglob("*")):
         if candidate.is_symlink():
             msg = f"Staged delivery contains a symlink: {candidate.name}"
             raise ValueError(msg)
@@ -183,7 +190,7 @@ def _upload_outputs(
         ):
             msg = f"Staged delivery contains an invalid entry: {candidate.name}"
             raise ValueError(msg)
-        rel = candidate.relative_to(delivery_dir).as_posix()
+        rel = candidate.relative_to(resolved_dir).as_posix()
         files.append((candidate, rel))
 
     remote_prefix = f"/outputs/unit-{unit_index}/{delivery_id}"
@@ -394,6 +401,7 @@ def invoke_unit(encoded: bytes) -> bytes:
                         request.unit_index,
                         unit_root / "staged",
                         assignment_reply.receipt.delivery.delivery_id,
+                        assignment_reply.receipt.done_uri,
                     )
                 except Exception as upload_error:
                     outcome = _closed_infrastructure_outcome(

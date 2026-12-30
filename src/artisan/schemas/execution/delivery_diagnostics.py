@@ -14,7 +14,7 @@ from pydantic import (
 )
 
 from artisan.errors import ArtisanErrorEnvelope
-from artisan.schemas.execution.assignment import ContentDigest, DeliveryIdentity
+from artisan.schemas.execution.assignment import DeliveryIdentity
 from artisan.schemas.execution.command_record import CommandRecording
 from artisan.schemas.execution.gpu import ObservedGPUHost
 from artisan.utils.hashing import canonical_json_bytes
@@ -103,7 +103,6 @@ class DeliveryDiagnostics(_DiagnosticModel):
     domain: Literal["artisan.delivery-diagnostics"] = "artisan.delivery-diagnostics"
     delivery: DeliveryIdentity
     timestamp_start: AwareDatetime
-    seal_digest: ContentDigest | None
     outcome: DiagnosticOutcome
     cleanup: Literal["closed", "unknown"]
     duration_seconds: Seconds
@@ -118,16 +117,13 @@ class DeliveryDiagnostics(_DiagnosticModel):
     @model_validator(mode="after")
     def _consistent_outcome(self) -> Self:
         if self.outcome == "success" and (
-            self.seal_digest is None
-            or self.cleanup != "closed"
+            self.cleanup != "closed"
             or self.error is not None
             or self.error_envelope is not None
             or self.phase is not None
             or self.call_path
         ):
-            msg = (
-                "Successful delivery diagnostics require their seal and closed cleanup"
-            )
+            msg = "Successful delivery diagnostics require closed cleanup and no error"
             raise ValueError(msg)
         if self.outcome != "success" and not self.error:
             msg = "Failed delivery diagnostics require an explicit diagnostic"

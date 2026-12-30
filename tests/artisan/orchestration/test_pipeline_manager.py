@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import polars as pl
 import pytest
 from fixtures.composition_operations import PredictMeasure, Transform, structure
 from fixtures.pipeline_store import pipeline_store, pipeline_tracker
@@ -167,8 +168,12 @@ def test_invalid_raw_input_set_publishes_no_partial_registration(
         failed = pipeline.run(IngestCSV, inputs=paths)
         assert failed.status == StepStatus.FAILED
         assert runner.resolutions == 0
-        snapshot = pipeline_store(pipeline)._snapshot(TablePath.ARTIFACT_INDEX.value)
-        assert all(frame.is_empty() for frame in snapshot.iter_frames())
+        assert (
+            pipeline_store(pipeline)
+            .scan_table(TablePath.ARTIFACT_INDEX)
+            .collect()
+            .is_empty()
+        )
         assert (
             read_current_step_outputs(pipeline_store(pipeline), failed.step_run_id)
             == ()
@@ -187,16 +192,31 @@ def test_valid_raw_inputs_are_registered_and_curator_cache_keeps_source(
         assert first.status == cached.status == StepStatus.SUCCEEDED
         assert cached.disposition == StepDisposition.CACHE_HIT
         assert first.disposition == StepDisposition.EXECUTED
-        produced = [
-            (item.reference.delivery_id, item.reference.address)
-            for step in (first, cached)
+        first_items = [
+            item
             for role in read_current_step_outputs(
-                pipeline_store(pipeline), step.step_run_id
+                pipeline_store(pipeline), first.step_run_id
             )
             for item in role.occurrences
         ]
-        assert len(produced) == 2
-        assert produced[0] == produced[1]
+        cached_items = [
+            item
+            for role in read_current_step_outputs(
+                pipeline_store(pipeline), cached.step_run_id
+            )
+            for item in role.occurrences
+        ]
+        assert len(first_items) == len(cached_items) == 1
+        assert first_items[0].artifact == cached_items[0].artifact
+        units = (
+            pipeline_store(pipeline)
+            .scan_table(TablePath.UNITS)
+            .filter(pl.col("step_run_id") == cached.step_run_id)
+            .collect()
+        )
+        assert units["reused_from_unit_id"].to_list() == [
+            first_items[0].reference.unit_id
+        ]
 
 
 def test_invalid_creator_role_rejects_before_raw_input_registration(
@@ -213,8 +233,12 @@ def test_invalid_creator_role_rejects_before_raw_input_registration(
             pipeline.config.pipeline_run_id
         )
         assert runner.resolutions == 0
-        snapshot = pipeline_store(pipeline)._snapshot(TablePath.ARTIFACT_INDEX.value)
-        assert all(frame.is_empty() for frame in snapshot.iter_frames())
+        assert (
+            pipeline_store(pipeline)
+            .scan_table(TablePath.ARTIFACT_INDEX)
+            .collect()
+            .is_empty()
+        )
 
 
 @pytest.mark.parametrize("finalize", [False, True])

@@ -1,853 +1,381 @@
-"""Publish current ordered unit selections through the existing step lifecycle."""
+"""Publish step-level results, whole-step reuse, and ordered scientific outputs."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import CancelledError
-from contextlib import ExitStack
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import polars as pl
-from pydantic import JsonValue
 
-from artisan.errors import StoreIntegrityError
-from artisan.orchestration.engine.retained_step_tracker import (
-    RetainedStepTracker,
-    _validate_identity,
-    read_step_admission_for,
-)
+from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.artifact.types import ArtifactTypes
+from artisan.schemas.composites.plan import ExecutionRecipe
 from artisan.schemas.enums import CachePolicy, FailurePolicy, TablePath
-from artisan.schemas.execution.admission import AdmissionReference
-from artisan.schemas.execution.step_admission import ADMISSION_DIGEST, StepAdmission
+from artisan.schemas.execution.assignment import AssignmentAttempt, DeliveryIdentity
 from artisan.schemas.orchestration.step_lifecycle import (
-    TERMINAL_STEP_STATUSES,
     CancellationAcknowledgement,
-    CancellationStatus,
     StepDisposition,
     StepStatus,
     classify_step_status,
 )
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_state import StepState
+from artisan.storage.cache.retained_identity import match_inputs
 from artisan.storage.cache.retained_step_lookup import (
     WholeStepCacheHit,
-    canonical_step_source,
-    eligible_step_status,
     lookup_completed_step,
-    read_beyond_inputs,
     reused_step_result,
-    verify_step_inputs,
-    verify_step_reuse_source,
 )
-from artisan.storage.core.retained_reader import (
-    AcceptedRole,
-    RetainedReader,
+from artisan.storage.core.fixed_store_view import FixedStoreView
+from artisan.storage.core.provenance_rows import to_local_occurrence_key
+from artisan.storage.core.retained_reader import AcceptedRole, RetainedReader
+from artisan.storage.io.retained_commit import (
+    FailedUnitCommit,
+    RetainedCommitter,
+    ReusedUnitCommit,
 )
-from artisan.storage.core.step_history import (
-    StepAttemptHistory,
-    decode_step_state,
-    read_step_attempt,
-    read_step_history,
-)
-from artisan.storage.io.admission import read_admission_record
-from artisan.storage.io.bounded_evidence import DiskTable
-from artisan.storage.io.delta_files import DeltaSnapshot, append_table_files
-from artisan.storage.io.logical_control import (
-    control_for,
-    planned_control,
-)
-from artisan.storage.io.retained_read import RetainedReadSnapshot
-from artisan.storage.io.step_result_plan import (
-    CurrentStepUnits,
-    StepResultPlan,
-    StepUnitFailure,
-    StepUnitFence,
-    StepUnitResolution,
-    WholeStepReuse,
-    capture_step_terminal,
-    publish_step_result_plan,
-    read_step_result_plan,
-    validate_unit_admission,
-    verify_step_decisions,
-)
-from artisan.storage.io.table_effect import apply_table_effect
-from artisan.storage.io.terminal_plan import selected_terminal_plan
+from artisan.storage.io.seal_adoption import summarize_step_units
+
+if TYPE_CHECKING:
+    from artisan.orchestration.engine.retained_inputs import UnitInputs
+
+
+@dataclass(frozen=True)
+class StepUnitFailure:
+    """One failed or cancelled unit outcome collected during step execution."""
+
+    error: str
+    failed_delivery: DeliveryIdentity | None = None
 
 
 def read_scientific_outputs(
-    plan: StepResultPlan,
-    read: RetainedReadSnapshot,
+    committer: RetainedCommitter,
     state: StepState,
     *,
+    view: FixedStoreView | None = None,
     recorded: bool = False,
 ) -> tuple[AcceptedRole, ...]:
-    """Verify completed membership inside the caller's proof.
-
-    ``recorded`` reads the membership from its records and leaves the content of
-    the artifacts in the store. By default the content is verified and loaded.
-    """
-    control = control_for(plan, read.controls)
-    if control is None or control["state"] != "complete":
-        msg = "Step result membership is not complete"
-        raise StoreIntegrityError(msg)
-    _verify_plan_admission(plan, read, state)
-    _verify_terminal(plan, read, state)
-    reader = RetainedReader(read.committer)
-    _completed_output_source(plan, read, reader, recorded=recorded)
-    units = read.accepted_units(plan)
-    selected = (
-        tuple(reader._recorded_outputs(unit, read) for unit in units)
-        if recorded
-        else tuple(result.outputs for result in reader._read_units(units, read))
-    )
-    if plan.result.status not in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:
+    """Read ordered accepted output occurrences for a SUCCEEDED or PARTIAL step."""
+    if state.status not in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:
         return ()
-    return (
-        tuple(
-            AcceptedRole(
-                role,
-                tuple(
-                    artifact
-                    for outputs in selected
-                    for group in outputs
-                    if group.role == role
-                    for artifact in group.occurrences
-                ),
-            )
-            for role in _output_roles(plan)
+    if view is None:
+        view = FixedStoreView(committer, committer.capture_snapshot())
+    unit_rows = (
+        view.scan_raw(TablePath.UNITS)
+        .filter(
+            (pl.col("step_run_id") == state.step_run_id)
+            & pl.col("status").is_in(["completed", "reused"])
         )
-        if selected
-        else ()
+        .sort("unit_index")
+        .select("unit_id")
+        .collect()
+    )
+    unit_ids = unit_rows["unit_id"].to_list()
+    if not unit_ids:
+        return ()
+    reader = RetainedReader(committer)
+    results = reader.read_units(unit_ids, view=view, recorded=recorded)
+    roles = _ordered_output_roles(state)
+    return tuple(
+        AcceptedRole(
+            role,
+            tuple(
+                artifact
+                for res in results
+                for group in res.outputs
+                if group.role == role
+                for artifact in group.occurrences
+            ),
+        )
+        for role in roles
     )
 
 
-def _completed_output_source(
-    plan: StepResultPlan,
-    read: RetainedReadSnapshot,
-    reader: RetainedReader,
-    *,
-    recorded: bool,
-) -> StepResultPlan:
-    if not isinstance(plan.selection, WholeStepReuse):
-        return plan
-    source = read.completed_control_plan(
-        f"step_result:{plan.selection.source_step_run_id}"
-    )
-    if not isinstance(source, StepResultPlan) or (
-        source.plan_digest != plan.selection.source_plan_digest
-    ):
-        msg = "Whole-step reuse must name its exact original completion"
-        raise StoreIntegrityError(msg)
-    state = read_step_attempt(read, source.step_run_id).state
-    _verify_plan_admission(source, read, state)
-    _verify_terminal(source, read, state)
-    if not recorded:
-        verify_step_inputs(
-            plan.decision_admissions,
-            source.decision_admissions,
-            reader,
-            _read=read,
-        )
-    return source
-
-
-def _verify_plan_admission(
-    plan: StepResultPlan, read: RetainedReadSnapshot, state: StepState
-) -> None:
-    if read_step_admission_for(read.committer, state) != plan.admission:
-        msg = "Step result changed its finite admitted work"
-        raise StoreIntegrityError(msg)
-
-
-def _verify_terminal(
-    plan: StepResultPlan, read: RetainedReadSnapshot, state: StepState
-) -> None:
-    read.verify_effect(plan, TablePath.STEPS.value)
-    if state.to_step_result() != plan.result:
-        msg = "Visible step summary differs from its terminal plan"
-        raise StoreIntegrityError(msg)
-
-
-def _verify_units_input_content(
-    units: Sequence[StepUnitResolution], read: RetainedReadSnapshot
-) -> None:
-    """Verify the content of inputs that accepted units hold by reference."""
-    for unit in units:
-        if unit.receipt is None:
-            continue
-        record = read_admission_record(
-            unit.admission, delta_root=read.committer.delta_root, fs=read.committer.fs
-        )
-        if record.inputs_by_reference:
-            read.require_stored_content(record.boundary)
-
-
-def _verify_input_content(source: StepResultPlan, read: RetainedReadSnapshot) -> None:
-    """Verify the content of inputs that the accepted units hold by reference."""
-    assert isinstance(source.selection, CurrentStepUnits)
-    _verify_units_input_content(source.selection.units, read)
-
-
-def _output_roles(plan: StepResultPlan) -> list[str]:
-    recipe = plan.admission.recipe
-    if recipe.runtime_defined_outputs:
-        return sorted(plan.result.output_roles)
-    return [output.role for output in recipe.outputs]
-
-
-def _output_types(
-    admission: StepAdmission,
-    units: tuple[StepUnitResolution, ...],
-    read: RetainedReadSnapshot,
-) -> dict[str, str | None]:
-    """Return the declared types, or the roles that hold results and their types."""
-    recipe = admission.recipe
-    if not recipe.runtime_defined_outputs:
-        return {item.role: item.artifact_type for item in recipe.outputs}
-    found: dict[str, set[str]] = {}
-    for unit in units:
-        if unit.receipt is not None:
-            projection = read.projection(unit.receipt)
-            types = {
-                item.address: item.artifact_type for item in projection.occurrences
-            }
-            for group in projection.exports:
-                if group.occurrences:
-                    found.setdefault(group.role, set()).update(
-                        types[address] for address in group.occurrences
-                    )
-    return {
-        role: next(iter(types)) if len(types) == 1 else ArtifactTypes.ANY
-        for role, types in sorted(found.items())
-    }
-
-
-def _unit_metadata(
-    units: tuple[StepUnitResolution, ...], read: RetainedReadSnapshot
-) -> dict[str, JsonValue]:
-    """Return the metadata that a unit returned if it is the whole step."""
-    if len(units) != 1 or units[0].receipt is None:
-        return {}
-    return read.verified_plan(units[0].receipt).metadata
+def _ordered_output_roles(state: StepState) -> list[str]:
+    if state.recipe_json:
+        recipe = ExecutionRecipe.model_validate_json(state.recipe_json)
+        if not recipe.runtime_defined_outputs:
+            return [output.role for output in recipe.outputs]
+    return sorted(state.output_roles)
 
 
 class RetainedStepResults:
-    """One controller publishes terminal membership after unit acceptance or reuse.
+    """Whole-step cache reuse and terminal step publication over flat Delta tables."""
 
-    Unit receipts remain independent recoverable results. A step plan binds
-    current outcomes or one exact completed source, preserving original producers.
-    """
-
-    def __init__(
-        self,
-        tracker: RetainedStepTracker,
-        *,
-        checkpoint: Callable[[str], None] | None = None,
-    ) -> None:
+    def __init__(self, tracker: RetainedStepTracker) -> None:
         self.tracker = tracker
         self.committer = tracker.committer
         self.reader = RetainedReader(self.committer)
-        self.checkpoint = checkpoint
-        self.capture_selection = False
-        self.completed_source: tuple[str, StepResultPlan] | None = None
 
     def record_cancellation(
-        self, step_run_id: str, outcome: CancellationAcknowledgement
+        self,
+        step_run_id: str,
+        acknowledgement: CancellationAcknowledgement,
     ) -> StepState:
-        """Recover a selected terminal result before considering later cancellation.
-
-        Publishing the immutable result plan wins against a later cancellation,
-        including when a reopened controller first encounters that plan.
-        """
-        with self.committer._lock, self.tracker._lock:
-            if self._read_plan(step_run_id) is not None:
-                self.recover(step_run_id)
-                return self.tracker.current_state(step_run_id)
-            state = self.tracker.current_state(step_run_id)
-            return self.tracker.record_cancellation(step_run_id, state.status, outcome)
+        """Record a cancellation status transition on an active attempt."""
+        return self.tracker.record_cancellation(step_run_id, acknowledgement)
 
     def lookup(
         self,
         step_run_id: str,
+        step_number: int,
         cache_policy: CachePolicy,
         keys: Sequence[str | None],
         *,
         check_cancelled: Callable[[], None],
     ) -> WholeStepCacheHit | None:
-        """Prefer the newest eligible whole completion to independent unit hits.
-
-        ``keys`` are the ordered cache keys of the step's admission.
-        ``check_cancelled`` may raise to stop between inputs.
-        """
-        if not all(keys):
-            return None
-        with self.committer._read_snapshot() as read:
-            _, attempts = read_step_history(read)
-            admission = read_step_admission_for(
-                self.committer, read_step_attempt(read, step_run_id).state
-            )
-        states = sorted(
-            attempts,
-            key=lambda state: state.timestamp,
-            reverse=True,
-        )
-        candidates = []
-        for state in states:
-            if (
-                state.step_number != admission.step_number
-                or state.step_run_id == step_run_id
-            ):
-                continue
-            if state.status not in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}:
-                continue
-            plan = self._read_plan(state.step_run_id)
-            if plan is not None:
-                candidates.append(plan)
+        """Look up an exact historical step match for whole-step reuse."""
         return lookup_completed_step(
-            admission,
-            keys,
-            cache_policy,
-            candidates,
-            reader=self.reader,
-            verify_source=self._verify_completed_source,
+            step_run_id=step_run_id,
+            step_number=step_number,
+            keys=keys,
+            cache_policy=cache_policy,
+            committer=self.committer,
             check_cancelled=check_cancelled,
         )
 
     def reuse(
-        self, hit: WholeStepCacheHit, *, duration_seconds: float | None = None
+        self,
+        hit: WholeStepCacheHit,
+        *,
+        step_run_id: str,
+        pipeline_run_id: str,
+        step_number: int,
+        step_name: str,
+        attempts: Sequence[AssignmentAttempt],
+        prepared: Sequence[UnitInputs],
+        duration_seconds: float | None,
     ) -> StepResult:
-        """Fence current units and publish one immutable historical selection."""
-        step_run_id = hit.admission.step_run_id
-        with self.committer._lock, self.tracker._lock:
-            if self._read_plan(step_run_id) is not None:
-                return self.recover(step_run_id)
-            admission = self.tracker.read_admission(step_run_id)
-            state = self.tracker.current_state(step_run_id)
-            if state.cancellation_status is not None:
-                raise CancelledError()
-            if state.status != StepStatus.RUNNING or admission != hit.admission:
-                msg = "Whole-step reuse requires its exact running admission"
-                raise StoreIntegrityError(msg)
-            source = hit.source
-            if (
-                not isinstance(source.selection, CurrentStepUnits)
-                or source.step_number != admission.step_number
-                or source.step_run_id == step_run_id
-                or not eligible_step_status(source.result.status, hit.cache_policy)
-            ):
-                msg = "Whole-step reuse requires a distinct eligible original source"
-                raise StoreIntegrityError(msg)
-            self._verify_completed_source(source)
-            with self.committer._read_snapshot() as read:
-                if read_beyond_inputs(source, read):
-                    msg = (
-                        "A step that depends on the rest of the store cannot be reused"
-                    )
-                    raise StoreIntegrityError(msg)
-                verify_step_inputs(
-                    admission.assignments,
-                    source.decision_admissions,
+        """Materialize a whole-step cache hit (including PARTIAL failed units)."""
+        reused_commits: list[ReusedUnitCommit] = []
+        failed_commits: list[FailedUnitCommit] = []
+        for attempt, unit, src in zip(
+            attempts, prepared, hit.source_units, strict=True
+        ):
+            new_unit_id = uuid4().hex
+            input_roles = tuple(g.role for g in unit.boundary.boundary_inputs)
+            if src.status in {"completed", "reused"}:
+                key_remap = _compute_key_remap(
                     self.reader,
-                    _read=read,
+                    src.origin_unit_id,
+                    unit,
                 )
-                _verify_input_content(source, read)
-            journal_result = self.committer.journal._verify_incremental(
-                tuple(item.attempt.assignment for item in admission.assignments), ()
-            )
-            decisions = journal_result.states
-            for reference in admission.assignments:
-                selected = decisions[reference.attempt.assignment]
-                if (
-                    selected is None
-                    or selected.attempt != reference.attempt
-                    or selected.admission_digest != reference.record_digest
-                    or selected.cancelled
-                    or selected.winner is not None
-                    or selected.reuse is not None
-                ):
-                    msg = "Whole-step reuse cannot replace a current decision or fence"
-                    raise StoreIntegrityError(msg)
-            fenced_states = self.committer.journal.cancel_many(
-                [reference.attempt for reference in admission.assignments],
-                reason="Step reused an earlier completed result",
-                kind="whole_step_reuse",
-            )
-            fences = tuple(
-                StepUnitFence(
-                    admission=reference,
-                    decision_sequence=fenced.sequence,
+                reused_commits.append(
+                    ReusedUnitCommit(
+                        unit_id=new_unit_id,
+                        pipeline_run_id=pipeline_run_id,
+                        step_run_id=step_run_id,
+                        step_number=step_number,
+                        unit_index=attempt.assignment.unit_index,
+                        match_key=attempt.match_key,
+                        recipe_digest=attempt.recipe_digest,
+                        software_digest=attempt.software_digest,
+                        software_cacheable=attempt.software_cacheable,
+                        source_unit_id=src.origin_unit_id,
+                        target_boundary=unit.boundary,
+                        assignment_id=attempt.assignment.assignment_id,
+                        input_roles=input_roles,
+                        output_roles=src.output_roles,
+                        key_remap=key_remap,
+                        duration_seconds=0.0,
+                    )
                 )
-                for reference, fenced in zip(
-                    admission.assignments, fenced_states, strict=True
+            else:
+                failed_commits.append(
+                    FailedUnitCommit(
+                        unit_id=new_unit_id,
+                        pipeline_run_id=pipeline_run_id,
+                        step_run_id=step_run_id,
+                        step_number=step_number,
+                        unit_index=attempt.assignment.unit_index,
+                        status=src.status,
+                        match_key=attempt.match_key,
+                        recipe_digest=attempt.recipe_digest,
+                        software_digest=attempt.software_digest,
+                        software_cacheable=attempt.software_cacheable,
+                        read_beyond_inputs=False,
+                        input_roles=input_roles,
+                        output_roles=(),
+                        error=src.error,
+                        boundary=unit.boundary if src.status == "failed" else None,
+                        assignment_id=attempt.assignment.assignment_id
+                        if src.status == "failed"
+                        else None,
+                        reused_from_unit_id=src.origin_unit_id
+                        if src.status == "failed"
+                        else None,
+                    )
                 )
-            )
-            self._checkpoint("reuse_fenced")
-            selection = WholeStepReuse(
-                source_step_run_id=source.step_run_id,
-                source_plan_digest=source.plan_digest,
-                cache_policy=hit.cache_policy,
-                fences=fences,
-            )
-            result = reused_step_result(
-                source,
-                admission,
-                step_name=state.step_name,
-                duration_seconds=duration_seconds,
-            )
-            terminal = self.tracker.prepare_terminal_candidate(
-                step_run_id,
-                StepStatus.RUNNING,
-                result.status,
-                step_spec_id=admission.digest,
-                result=result,
-            )
-            plan = publish_step_result_plan(
-                admission,
-                selection,
-                result,
-                terminal,
-                delta_root=self.committer.delta_root,
-                fs=self.committer.fs,
-            )
-            verify_step_reuse_source(
-                plan,
-                self.committer._controls(),
-                {source.step_run_id: source},
-                self.committer,
-            )
-            self._checkpoint("plan")
-            return self._complete_published_plan(plan)
+        if reused_commits:
+            self.committer.commit_reused_batch(reused_commits)
+        if failed_commits:
+            self.committer.commit_failed_or_cancelled_units(failed_commits)
 
-    def _verify_completed_source(self, plan: StepResultPlan) -> None:
-        with self.committer._read_snapshot() as read:
-            self._verify_source_completion(plan, read)
-
-    def _verify_source_completion(
-        self, plan: StepResultPlan, read: RetainedReadSnapshot
-    ) -> str:
-        read.require_committer(self.committer)
-        if self._read_plan(plan.step_run_id) != plan:
-            msg = "Whole-step cache source changed its immutable plan"
-            raise StoreIntegrityError(msg)
-        control = control_for(plan, read.controls)
-        if control is None or control["state"] != "complete":
-            msg = "Whole-step cache source is not complete"
-            raise StoreIntegrityError(msg)
-        state = read_step_attempt(read, plan.step_run_id).state
-        self._verify_sources(plan, read, state)
-        _verify_terminal(plan, read, state)
-        return state.pipeline_run_id
+        result = reused_step_result(
+            hit.source_state,
+            step_run_id=step_run_id,
+            step_number=step_number,
+            step_name=step_name,
+            duration_seconds=duration_seconds,
+        )
+        self.tracker.publish_terminal(
+            step_run_id,
+            result=result,
+            reused_count=len(reused_commits),
+        )
+        return result
 
     def publish_step_result(
         self,
         step_run_id: str,
         *,
-        failures: Mapping[int, StepUnitFailure] | None = None,
-        duration_seconds: float | None = None,
-        failure_policy: FailurePolicy | None = None,
+        recipe: ExecutionRecipe,
+        failures: Mapping[int, StepUnitFailure],
+        duration_seconds: float | None,
+        failure_policy: FailurePolicy,
         infrastructure_error: str | None = None,
         extra_metadata: Mapping[str, Any] | None = None,
-        verify_input_content: bool = False,
+        unit_metadata: Mapping[str, Any] | None = None,
     ) -> StepResult:
-        """Fence observed failures and publish one current, complete step summary."""
-        with self.committer._lock, self.tracker._lock:
-            if self._read_plan(step_run_id) is not None:
-                return self.recover(step_run_id)
-            journal_mutated = False
-            controls = None
-            control_state: tuple[str, int] | None = None
-            terminal = None
-            with self.committer._read_snapshot() as read:
-                state = read_step_attempt(read, step_run_id).state
-                if state.status in TERMINAL_STEP_STATUSES:
-                    return state.to_step_result()
-                admission = read_step_admission_for(self.committer, state)
-                if not admission.assignments:
-                    return state.to_step_result()
-                if state.status != StepStatus.RUNNING:
-                    msg = "Only a running step may publish terminal results"
-                    raise StoreIntegrityError(msg)
-                if state.cancellation_status == CancellationStatus.REQUESTED:
-                    msg = (
-                        "Step completion requires a final cancellation acknowledgement"
-                    )
-                    raise ValueError(msg)
-                resolved_policy = (
-                    admission.failure_policy
-                    if failure_policy is None
-                    else failure_policy
-                )
-                units, journal_mutated = self._resolve(admission, failures or {})
-                succeeded = sum(unit.receipt is not None for unit in units)
-                status = classify_step_status(
-                    succeeded,
-                    len(units) - succeeded,
-                    resolved_policy,
-                    infrastructure_error=infrastructure_error is not None,
-                    cancellation_status=state.cancellation_status,
-                )
-                usable = status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
-                disposition = (
-                    (
-                        StepDisposition.CACHE_HIT
-                        if all(unit.reused for unit in units)
-                        else StepDisposition.EXECUTED
-                    )
-                    if usable
-                    else None
-                )
-                error = (
-                    infrastructure_error
-                    or "; ".join(unit.error for unit in units if unit.error)
-                    or state.error
-                )
-                if state.cancellation_status == CancellationStatus.UNKNOWN:
-                    error = error or "Assignment cleanup could not be confirmed"
-                cancelled = status == StepStatus.CANCELLED
-                output_types = _output_types(admission, units, read) if usable else {}
-                result = StepResult(
-                    step_run_id=step_run_id,
-                    step_number=state.step_number,
-                    step_name=state.step_name,
-                    status=status,
-                    disposition=disposition,
-                    cancellation_status=state.cancellation_status,
-                    error=error or None,
-                    total_count=0 if cancelled else len(units),
-                    succeeded_count=0 if cancelled else succeeded,
-                    failed_count=0 if cancelled else len(units) - succeeded,
-                    output_roles=frozenset(output_types),
-                    output_types=output_types,
-                    duration_seconds=duration_seconds,
-                    metadata={
-                        **state.metadata,
-                        **(_unit_metadata(units, read) if usable else {}),
-                        **(dict(extra_metadata) if extra_metadata else {}),
-                        ADMISSION_DIGEST: admission.digest,
-                    },
-                )
-                if not journal_mutated:
-                    terminal, controls, control_state = (
-                        self._capture_terminal_candidate(
-                            read,
-                            step_run_id,
-                            admission,
-                            units,
-                            result,
-                            verify_input_content=verify_input_content,
-                        )
-                    )
-            if journal_mutated:
-                with self.committer._read_snapshot() as read:
-                    terminal, controls, control_state = (
-                        self._capture_terminal_candidate(
-                            read,
-                            step_run_id,
-                            admission,
-                            units,
-                            result,
-                            verify_input_content=verify_input_content,
-                        )
-                    )
-            assert terminal is not None
-            assert controls is not None
-            assert control_state is not None
-            plan = publish_step_result_plan(
-                admission,
-                CurrentStepUnits(
-                    units=units,
-                    failure_policy=resolved_policy,
-                    infrastructure_error=infrastructure_error,
-                ),
-                result,
-                terminal,
-                delta_root=self.committer.delta_root,
-                fs=self.committer.fs,
+        """Compute counts, roles, types, and status from settled units and publish Phase 6."""
+        state = self.tracker.current_state(step_run_id)
+        summary = summarize_step_units(self.committer, state)
+        succeeded = summary.completed_count + summary.reused_count
+        failed = summary.failed_count + summary.cancelled_count
+        total = max(summary.total_units, succeeded + failed)
+        status = classify_step_status(
+            succeeded,
+            failed,
+            failure_policy,
+            infrastructure_error=infrastructure_error is not None,
+            cancellation_status=state.cancellation_status,
+        )
+        usable = status in {StepStatus.SUCCEEDED, StepStatus.PARTIAL}
+        disposition = (
+            (
+                StepDisposition.CACHE_HIT
+                if total > 0 and summary.reused_count == total
+                else StepDisposition.EXECUTED
             )
-            self._checkpoint("plan")
-            live_controls = self.committer._snapshot(TablePath.LOGICAL_COMMITS.value)
-            if (live_controls.table_id, live_controls.version) != control_state:
-                return self._complete_published_plan(plan)
-            return self._complete_published_plan(
-                plan,
-                controls=controls,
-                controls_snapshot=live_controls,
-                verify_before_planned=False,
+            if usable
+            else None
+        )
+        output_roles, output_types = (
+            _resolve_step_outputs(self.committer, step_run_id, recipe)
+            if usable
+            else ([], {})
+        )
+        error: str | None = None
+        if status in {StepStatus.FAILED, StepStatus.CANCELLED}:
+            error = infrastructure_error or _first_error(
+                failures, summary.errors_by_index
             )
-
-    def recover(self, step_run_id: str) -> StepResult:
-        """Complete only the frozen selected units; never accept an orphan delivery."""
-        with self.committer._lock, self.tracker._lock:
-            plan = self._read_plan(step_run_id)
-            if plan is None:
-                msg = "Step has no frozen terminal result plan"
-                raise StoreIntegrityError(msg)
-            return self._complete_published_plan(plan, verify_input_content=True)
-
-    def _complete_published_plan(
-        self,
-        plan: StepResultPlan,
-        *,
-        terminal_table: DiskTable | None = None,
-        controls: object | None = None,
-        controls_snapshot: DeltaSnapshot | None = None,
-        verify_before_planned: bool = True,
-        verify_input_content: bool = False,
-    ) -> StepResult:
-        step_run_id = plan.step_run_id
-        with ExitStack() as captured:
-            if verify_before_planned:
-                with self.committer._read_snapshot() as read:
-                    history = read_step_attempt(read, step_run_id)
-                    state = history.state
-                    source = self._verify_sources(plan, read, state)
-                    resolved_controls = read.controls
-                    control = control_for(plan, resolved_controls)
-                    if control is not None and control["state"] == "complete":
-                        _verify_terminal(plan, read, state)
-                        if self.capture_selection and plan.result.failed_count:
-                            self.completed_source = source
-                        return plan.result
-                    if control is not None and control["state"] != "planned":
-                        msg = "Step result plan is not eligible for recovery"
-                        raise StoreIntegrityError(msg)
-                    if verify_input_content:
-                        _verify_input_content(source[1], read)
-                    terminal = (
-                        terminal_table
-                        if terminal_table is not None
-                        else captured.enter_context(
-                            capture_step_terminal(
-                                plan,
-                                delta_root=self.committer.delta_root,
-                                fs=self.committer.fs,
-                            )
-                        )
-                    )
-                    self._validate_terminal(plan, terminal, history)
-            else:
-                assert isinstance(controls, pl.DataFrame)
-                resolved_controls = controls
-                control = control_for(plan, resolved_controls)
-                if control is not None and control["state"] != "planned":
-                    msg = "Step result plan is not eligible for recovery"
-                    raise StoreIntegrityError(msg)
-                terminal = (
-                    terminal_table
-                    if terminal_table is not None
-                    else captured.enter_context(
-                        capture_step_terminal(
-                            plan,
-                            delta_root=self.committer.delta_root,
-                            fs=self.committer.fs,
-                        )
-                    )
-                )
-            if control is None:
-                append_table_files(
-                    controls_snapshot
-                    if controls_snapshot is not None
-                    else self.committer._snapshot(TablePath.LOGICAL_COMMITS.value),
-                    [planned_control(plan)],
-                    step_number=plan.step_number,
-                    statistics_columns=["logical_commit_id"],
-                )
-                resolved_controls = self.committer._controls()
-                self._checkpoint("planned")
-            apply_table_effect(
-                plan,
-                plan.terminal,
-                terminal,
-                resolved_controls,
-                read_snapshot=self.committer._snapshot,
-            )
-            self._checkpoint("terminal")
-        with self.committer._read_snapshot() as read:
-            state = read_step_attempt(read, step_run_id).state
-            source = self._verify_sources(plan, read, state)
-        self.committer.complete_plans((plan,))
-        with self.committer._read_snapshot() as read:
-            state = read_step_attempt(read, step_run_id).state
-            _verify_terminal(plan, read, state)
-        self._checkpoint("complete")
-        if self.capture_selection and plan.result.failed_count:
-            self.completed_source = source
-        return plan.result
-
-    def outputs(self, step_run_id: str) -> tuple[AcceptedRole, ...]:
-        """Read only completed current selections in unit and role occurrence order."""
-        with self.committer._read_snapshot() as read:
-            state = read_step_attempt(read, step_run_id).state
-            plan = selected_terminal_plan(read, step_run_id)
-            if plan is not None:
-                return read_scientific_outputs(plan, read, state)
-            if state.status == StepStatus.SKIPPED:
-                return ()
-            msg = "Step has no completed result membership"
-            raise StoreIntegrityError(msg)
-
-    def _resolve(
-        self, admission: StepAdmission, failures: Mapping[int, StepUnitFailure]
-    ) -> tuple[tuple[StepUnitResolution, ...], bool]:
-        if any(index not in range(len(admission.assignments)) for index in failures):
-            msg = "Failure refers to an unadmitted unit"
-            raise ValueError(msg)
-        resolutions = []
-        journal_mutated = False
-        for index, reference in enumerate(admission.assignments):
-            state = self.committer.journal.state(reference.attempt.assignment)
-            if state is None:
-                msg = "Step unit admission changed before completion"
-                raise StoreIntegrityError(msg)
-            selected_admission = AdmissionReference(
-                attempt=state.attempt, record_digest=state.admission_digest
-            )
-            validate_unit_admission(reference, selected_admission)
-            record = read_admission_record(
-                selected_admission,
-                delta_root=self.committer.delta_root,
-                fs=self.committer.fs,
-            )
-            if record.step_number != admission.step_number:
-                msg = "Retried unit has another outer step number"
-                raise StoreIntegrityError(msg)
-            if index in failures and state.winner is None and state.reuse is None:
-                delivery = failures[index].failed_delivery
-                if delivery is not None and delivery.attempt != state.attempt:
-                    msg = "Failed delivery differs from the current unit admission"
-                    raise StoreIntegrityError(msg)
-                if not state.cancelled:
-                    journal_mutated = True
-                state = self.committer.journal.cancel(
-                    selected_admission.attempt,
-                    reason=failures[index].error,
-                    kind="failure",
-                    failed_delivery=delivery,
-                )
-            selected = state.reuse or state.winner
-            if selected is not None:
-                resolutions.append(
-                    StepUnitResolution(
-                        admission=selected_admission,
-                        decision_sequence=selected.decision_sequence,
-                        receipt=selected.receipt,
-                        reused=state.reuse is not None,
-                    )
-                )
-            elif index in failures:
-                resolutions.append(
-                    StepUnitResolution(
-                        admission=selected_admission,
-                        decision_sequence=state.sequence,
-                        error=failures[index].error,
-                        failed_delivery=failures[index].failed_delivery,
-                    )
-                )
-            else:
-                msg = "Step unit has no accepted result or observed failure"
-                raise StoreIntegrityError(msg)
-        return tuple(resolutions), journal_mutated
-
-    def _capture_terminal_candidate(
-        self,
-        read: RetainedReadSnapshot,
-        step_run_id: str,
-        admission: StepAdmission,
-        units: tuple[StepUnitResolution, ...],
-        result: StepResult,
-        *,
-        verify_input_content: bool = False,
-    ) -> tuple[pl.DataFrame, pl.DataFrame, tuple[str, int]]:
-        history = read_step_attempt(read, step_run_id)
-        if read_step_admission_for(self.committer, history.state) != admission:
-            msg = "Step admission changed during unit resolution"
-            raise StoreIntegrityError(msg)
-        for receipt in dict.fromkeys(
-            unit.receipt for unit in units if unit.receipt is not None
-        ):
-            read.verified_plan(receipt)
-        if verify_input_content:
-            _verify_units_input_content(units, read)
-        terminal = self.tracker._terminal_candidate(
+        elif status == StepStatus.PARTIAL:
+            error = _first_error(failures, summary.errors_by_index)
+        metadata: dict[str, Any] = dict(state.metadata)
+        if unit_metadata:
+            metadata.update(unit_metadata)
+        if extra_metadata:
+            metadata.update(extra_metadata)
+        result = StepResult(
+            step_name=state.step_name,
+            step_number=state.step_number,
+            status=status,
+            disposition=disposition,
+            cancellation_status=state.cancellation_status,
+            error=error,
+            total_count=0 if status == StepStatus.CANCELLED else total,
+            succeeded_count=0 if status == StepStatus.CANCELLED else succeeded,
+            failed_count=0 if status == StepStatus.CANCELLED else failed,
+            output_roles=frozenset(output_roles),
+            output_types=output_types,
+            duration_seconds=duration_seconds,
+            metadata=metadata,
+            step_run_id=step_run_id,
+        )
+        self.tracker.publish_terminal(
             step_run_id,
-            StepStatus.RUNNING,
-            result.status,
-            step_spec_id=admission.digest,
             result=result,
-            history=history,
+            reused_count=summary.reused_count,
+            error=error,
+            metadata=metadata,
         )
-        control_snap = read.snapshot(TablePath.LOGICAL_COMMITS.value)
-        return terminal, read.controls, (control_snap.table_id, control_snap.version)
+        return result
 
-    def _verify_sources(
-        self, plan: StepResultPlan, read: RetainedReadSnapshot, state: StepState
-    ) -> tuple[str, StepResultPlan]:
-        read.require_committer(self.committer)
-        _verify_plan_admission(plan, read, state)
-        journal_result = self.committer.journal._verify_incremental(
-            tuple(item.attempt.assignment for item in plan.decision_admissions),
-            plan.selected_receipts,
+
+def _compute_key_remap(
+    reader: RetainedReader,
+    source_unit_id: str,
+    target_unit: UnitInputs,
+) -> dict[str, str]:
+    """Compute unit-local key remap from ``source_unit_id`` to ``target_unit``."""
+    orig = reader.read_unit(source_unit_id, recorded=True)
+    orig_boundary = orig.projection.model_copy(
+        update={
+            "exports": (),
+            "support": (),
+            "parents": (),
+            "associations": (),
+            "references": (),
+            "occurrences": tuple(
+                item
+                for item in orig.projection.occurrences
+                if item.address in orig.projection.boundary_addresses()
+            ),
+        }
+    )
+    mapping = match_inputs(orig_boundary, target_unit.boundary)
+    return {
+        to_local_occurrence_key(
+            src_addr, orig.assignment.assignment_id
+        ): to_local_occurrence_key(dst_addr, target_unit.assignment.assignment_id)
+        for src_addr, dst_addr in mapping.items()
+    }
+
+
+def _resolve_step_outputs(
+    committer: RetainedCommitter, step_run_id: str, recipe: ExecutionRecipe
+) -> tuple[list[str], dict[str, str | None]]:
+    if not recipe.runtime_defined_outputs:
+        return (
+            [item.role for item in recipe.outputs],
+            {item.role: item.artifact_type for item in recipe.outputs},
         )
-        states = journal_result.states
-        winners = journal_result.winners
-        verify_step_decisions(plan, states, winners)
-        if isinstance(plan.selection, WholeStepReuse):
-            source = canonical_step_source(plan, self.committer)
-            verify_step_reuse_source(
-                plan, read.controls, {source.step_run_id: source}, self.committer
-            )
-            source_run_id = self._verify_source_completion(source, read)
-            verify_step_inputs(
-                plan.decision_admissions,
-                source.decision_admissions,
-                self.reader,
-                _read=read,
-            )
-            return source_run_id, source
-        for receipt in dict.fromkeys(plan.selected_receipts):
-            read.verified_plan(receipt)
-        return state.pipeline_run_id, plan
-
-    def _validate_terminal(
-        self,
-        plan: StepResultPlan,
-        terminal: DiskTable,
-        history: StepAttemptHistory,
-    ) -> None:
-        current = history.state
-        row = terminal.get_row(plan.terminal.row_keys[0])
-        saved = decode_step_state(row)
-        _validate_identity(saved, plan.admission)
-        if (
-            saved.to_step_result() != plan.result
-            or saved.step_spec_id != plan.admission.digest
-        ):
-            msg = "Terminal snapshot disagrees with current unit summary"
-            raise StoreIntegrityError(msg)
-        expected = self.tracker._terminal_candidate(
-            plan.step_run_id,
-            StepStatus.RUNNING,
-            plan.result.status,
-            step_spec_id=plan.admission.digest,
-            result=plan.result,
-            history=history,
-        ).row(0, named=True)
-        ignored = {"timestamp", "state_sequence"}
-        if saved.model_dump(exclude=ignored) != decode_step_state(expected).model_dump(
-            exclude=ignored
-        ):
-            msg = "Terminal snapshot changed its pending step owner"
-            raise StoreIntegrityError(msg)
-        if saved.state_sequence != current.state_sequence + 1:
-            msg = "Terminal snapshot has a stale lifecycle sequence"
-            raise StoreIntegrityError(msg)
-
-    def _read_plan(self, step_run_id: str) -> StepResultPlan | None:
-        return read_step_result_plan(
-            self.committer.delta_root, step_run_id, self.committer.fs
+    settled = (
+        committer.scan_table(TablePath.UNITS)
+        .filter(
+            (pl.col("step_run_id") == step_run_id)
+            & pl.col("status").is_in(["completed", "reused"])
         )
+        .select("unit_id")
+    )
+    rows = (
+        committer.scan_table(TablePath.PROVENANCE_OCCURRENCES)
+        .filter(pl.col("kind") == "output")
+        .join(settled, on="unit_id", how="semi")
+        .select("role", "artifact_type")
+        .unique()
+        .collect()
+    )
+    found: dict[str, set[str]] = {}
+    for role, atype in rows.iter_rows():
+        if role is not None:
+            found.setdefault(role, set()).add(atype)
+    output_types: dict[str, str | None] = {
+        role: next(iter(types)) if len(types) == 1 else ArtifactTypes.ANY
+        for role, types in sorted(found.items())
+    }
+    return sorted(found), output_types
 
-    def _checkpoint(self, event: str) -> None:
-        if self.checkpoint is not None:
-            self.checkpoint(event)
+
+def _first_error(
+    failures: Mapping[int, StepUnitFailure], errors_by_index: Mapping[int, str]
+) -> str | None:
+    if failures:
+        first_idx = min(failures)
+        return failures[first_idx].error
+    if errors_by_index:
+        return errors_by_index[min(errors_by_index)]
+    return None

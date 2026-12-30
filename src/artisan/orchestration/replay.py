@@ -33,13 +33,8 @@ from artisan.schemas.operation_config.runner_resources import RunnerResources
 from artisan.schemas.orchestration.pipeline_config import PipelineConfig
 from artisan.schemas.orchestration.replay_result import ReplayResult
 from artisan.storage.core.execution_source import (
-    ExecutionSource,
-    FailedScientificExecutionSource,
-    ScientificExecutionSource,
+    UnitExecutionSource,
     read_execution_source,
-)
-from artisan.storage.core.step_history import (
-    read_step_history,
 )
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_store import open_configured_store
@@ -249,7 +244,7 @@ def _registered_definitions(
 
 def _select_runner(
     committer: RetainedCommitter,
-    source: ExecutionSource,
+    source: UnitExecutionSource,
     supplied: object | None,
 ) -> AssignmentRunner:
     if supplied is not None:
@@ -263,15 +258,7 @@ def _select_runner(
             msg = "Replay providers require an explicit configured instance"
             raise ValueError(msg)
         return supplied
-    step_id = (
-        source.plan.receipt.delivery.attempt.assignment.step_run_id
-        if isinstance(source, ScientificExecutionSource)
-        else source.plan.step_run_id
-    )
-    with committer._read_snapshot() as snapshot:
-        _, attempts = read_step_history(snapshot)
-    names = [item.compute_backend for item in attempts if item.step_run_id == step_id]
-    if names != ["local"]:
+    if source.step_state.compute_backend != "local":
         raise _error(
             ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
             "Supply a configured provider or explicitly select LocalRunner()",
@@ -350,30 +337,17 @@ def _require_separate_root(
             raise ValueError(msg)
 
 
-def _execution_id(source: ExecutionSource | None) -> str | None:
-    if isinstance(source, ScientificExecutionSource):
-        return source.plan.receipt.delivery.delivery_id
-    if isinstance(source, FailedScientificExecutionSource):
-        assert source.unit.failed_delivery is not None
-        return source.unit.failed_delivery.delivery_id
-    return None
+def _execution_id(source: UnitExecutionSource | None) -> str | None:
+    return source.unit_id if source is not None else None
 
 
 def _diagnostic_coverage(
-    committer: RetainedCommitter, source: ExecutionSource | None
+    committer: RetainedCommitter, source: UnitExecutionSource | None
 ) -> tuple[Literal["complete", "incomplete", "unavailable"], list[str]]:
     try:
-        if isinstance(
-            source, (ScientificExecutionSource, FailedScientificExecutionSource)
-        ):
-            receipt = (
-                source.plan.receipt
-                if isinstance(source, ScientificExecutionSource)
-                else source.unit.failed_delivery
-            )
-            assert receipt is not None
+        if source is not None:
             diagnostic = read_replay_diagnostic(
-                receipt, delta_root=committer.delta_root, fs=committer.fs
+                source.unit_id, delta_root=committer.delta_root, fs=committer.fs
             )
             if diagnostic is not None:
                 return "complete", []

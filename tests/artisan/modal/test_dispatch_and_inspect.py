@@ -14,9 +14,9 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-from conftest import InMemoryVolume
 from fixtures.retained_inspection import commit_inspection_attempt, inspection_store
 from fsspec.implementations.local import LocalFileSystem
+from modal_test_volume import InMemoryVolume
 
 from artisan import cli
 from artisan.execution.progress import report_progress
@@ -82,6 +82,7 @@ def _seed_empty_admission(
     )
     record = AdmissionRecord(
         attempt=attempt,
+        pipeline_run_id="synthetic-pipeline",
         step_number=0,
         recipe=plan.recipe,
         boundary=boundary,
@@ -529,27 +530,31 @@ def test_inspect_modal_run_handles_expired_call_graph_honestly(
         status="running",
         committer=committer,
     )
-    from artisan.orchestration.engine.retained_step_results import RetainedStepResults
     from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
-    from artisan.schemas.enums import FailurePolicy
     from artisan.schemas.orchestration.step_lifecycle import CancellationAcknowledgement
-    from artisan.storage.io.step_result_plan import StepUnitFailure
+    from artisan.schemas.orchestration.step_result import StepResult
 
     tracker = RetainedStepTracker(committer, "run-expired")
     tracker.record_cancellation(
         step_run_id,
-        StepStatus.RUNNING,
         CancellationAcknowledgement(CancellationStatus.REQUESTED),
     )
     tracker.record_cancellation(
         step_run_id,
-        StepStatus.RUNNING,
         CancellationAcknowledgement(CancellationStatus.UNKNOWN, "cleanup timed out"),
     )
-    RetainedStepResults(tracker).publish_step_result(
+    tracker.transition(
         step_run_id,
-        failures={0: StepUnitFailure(error="cleanup timed out")},
-        failure_policy=FailurePolicy.CONTINUE,
+        StepStatus.RUNNING,
+        StepStatus.FAILED,
+        result=StepResult(
+            step_run_id=step_run_id,
+            step_number=0,
+            step_name="rfd4",
+            status=StepStatus.FAILED,
+            cancellation_status=CancellationStatus.UNKNOWN,
+            error="cleanup timed out",
+        ),
     )
     publish_ownership_resolution(
         OwnershipResolution(

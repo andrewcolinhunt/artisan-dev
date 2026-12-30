@@ -37,7 +37,7 @@ from artisan.schemas.execution.assignment import (
     AssignmentAttempt,
     AssignmentIdentity,
     DeliveryIdentity,
-    SealedDelivery,
+    StagedDelivery,
     SuccessfulDelivery,
 )
 from artisan.schemas.execution.container_environment import PreparedOCIEnvironment
@@ -177,11 +177,10 @@ def _assignment(
     )
 
 
-def _receipt(completion: SuccessfulDelivery, _result: PlanExecution) -> SealedDelivery:
-    return SealedDelivery(
+def _receipt(completion: SuccessfulDelivery, _result: PlanExecution) -> StagedDelivery:
+    return StagedDelivery(
         delivery=completion.delivery,
-        seal_uri="memory://sealed-result",
-        seal_digest="a" * 32,
+        done_uri="/staging/run/step/unit_0/done.json",
     )
 
 
@@ -195,7 +194,7 @@ def test_worker_entry_reuses_admission_but_creates_fresh_delivery_and_seals_afte
     paths: list[Path] = []
     snapshots: list[str] = []
 
-    def seal(completion: SuccessfulDelivery, result: PlanExecution) -> SealedDelivery:
+    def seal(completion: SuccessfulDelivery, result: PlanExecution) -> StagedDelivery:
         with pytest.raises(CommandOwnershipError, match="closed"):
             check_command_scope()
         path = Path(result.result.artifacts["files"][0].path)
@@ -239,7 +238,7 @@ def test_changed_admission_never_reaches_science_or_sealing(
     )
     _NativeFile.calls.clear()
 
-    def forbidden(*args: object) -> SealedDelivery:
+    def forbidden(*args: object) -> StagedDelivery:
         pytest.fail("Invalid admission reached sealing")
 
     with pytest.raises(ValueError, match="admitted"):
@@ -263,7 +262,7 @@ def test_uncertain_command_cleanup_never_reaches_sealer(
         "artisan.execution.assignment.close_command_scope", lambda: False
     )
 
-    def forbidden(*args: object) -> SealedDelivery:
+    def forbidden(*args: object) -> StagedDelivery:
         pytest.fail("Unconfirmed cleanup reached sealing")
 
     with pytest.raises(CommandOwnershipError):
@@ -614,7 +613,7 @@ def test_sealer_cannot_return_different_delivery(
 
     monkeypatch.setattr(PreparedLocalBindings, "verify", lambda *_: None)
 
-    def wrong(completion: SuccessfulDelivery, result: PlanExecution) -> SealedDelivery:
+    def wrong(completion: SuccessfulDelivery, result: PlanExecution) -> StagedDelivery:
         return _receipt(completion, result).model_copy(
             update={"delivery": DeliveryIdentity.new(completion.delivery.attempt)}
         )
@@ -1163,7 +1162,7 @@ def test_observed_credentials_reach_reply_redaction_before_json(
         "artisan.execution.local_worker.serialize_worker_call", lambda *a, **kw: call
     )
 
-    def fail(self: LocalAssignmentHandle, directory: Path) -> SealedDelivery:
+    def fail(self: LocalAssignmentHandle, directory: Path) -> StagedDelivery:
         context = AssignmentReplyContext.model_validate_json(
             (directory / "reply-context.json").read_bytes()
         )

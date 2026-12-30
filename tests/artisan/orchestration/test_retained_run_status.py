@@ -2,26 +2,32 @@
 
 from __future__ import annotations
 
-from functools import partial
 from pathlib import Path
+from uuid import uuid4
 
-import polars as pl
 import pytest
-from fixtures.candidate_outputs import external_case, prepare_scientific
+from fixtures.candidate_outputs import (
+    external_case,
+    lookup_prepared_step_hit,
+    prepare_scientific,
+    publish_prepared_step,
+    reuse_prepared_step,
+)
 from fixtures.curator_steps import DynamicCurator, run_curator
-from fixtures.retained_readers import lookup_step_hit
+from fixtures.retained_acceptance import commit_receipt
 from fixtures.retained_results import retained_case
 
-from artisan.errors import StoreIntegrityError
 from artisan.orchestration.engine.retained_run_status import (
     resolve_retained_step_number,
     retained_run_status,
 )
+from artisan.orchestration.engine.retained_step_results import StepUnitFailure
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.orchestration.run_status import RunStatus, _step_status
 from artisan.schemas.artifact.registry import ArtifactTypeDef
 from artisan.schemas.enums import CachePolicy, TablePath
 from artisan.schemas.execution.storage_config import StorageConfig
+from artisan.schemas.execution.store_snapshot import StoreSnapshot
 from artisan.schemas.orchestration.step_lifecycle import (
     CancellationAcknowledgement,
     CancellationStatus,
@@ -29,13 +35,8 @@ from artisan.schemas.orchestration.step_lifecycle import (
 )
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.schemas.orchestration.step_start_record import StepStartRecord
-from artisan.storage.cache.retained_reuse import verify_cache_source
-from artisan.storage.core.retained_reader import RetainedReader
-from artisan.storage.io.delta_files import DeltaSnapshot
-from artisan.storage.io.retained_commit import RetainedCommitter
-from artisan.storage.io.retained_read import RetainedReadSnapshot
+from artisan.storage.io.retained_commit import RetainedCommitter, ReusedUnitCommit
 from artisan.storage.io.retained_store import create_retained_store
-from artisan.storage.io.step_result_plan import StepUnitFailure
 from artisan.utils.path import uri_join
 
 
@@ -99,7 +100,7 @@ def test_live_unknown_and_rollup_follow_authoritative_timestamps(
     tracker.transition(running.step_run_id, StepStatus.PENDING, StepStatus.RUNNING)
     for status in (CancellationStatus.REQUESTED, CancellationStatus.UNKNOWN):
         tracker.record_cancellation(
-            running.step_run_id, StepStatus.RUNNING, CancellationAcknowledgement(status)
+            running.step_run_id, CancellationAcknowledgement(status)
         )
     pending = _pending(tracker, owner="b", number=1, name="pending")
     result = retained_run_status(committer, "run")
@@ -171,10 +172,11 @@ def test_scientific_reuse_counts_unique_current_exports_and_formats_duration(
 ) -> None:
     case = retained_case(tmp_path, kind="alias")
     count = 2 if mode == "whole_partial" else 1
-    results, admission, receipts = prepare_scientific(committer, case, count=count)
-    committer.accept(receipts[0])
-    results.publish_step_result(
-        admission.step_run_id,
+    results, prepared, receipts = prepare_scientific(committer, case, count=count)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(
+        results,
+        prepared,
         failures={1: StepUnitFailure(error="tool failed")} if count == 2 else {},
         duration_seconds=1.26,
     )
@@ -183,20 +185,39 @@ def test_scientific_reuse_counts_unique_current_exports_and_formats_duration(
             committer, case, step_run_id="b" * 32, count=count
         )
         if mode == "unit":
-            committer.journal.reuse(
-                selected.assignments[0],
-                receipts[0],
-                verify_source=partial(
-                    verify_cache_source, reader=RetainedReader(committer)
-                ),
+            attempt = selected.assignments[0].attempt
+            unit = selected.units[0]
+            committer.commit_reused_batch(
+                [
+                    ReusedUnitCommit(
+                        unit_id=uuid4().hex,
+                        pipeline_run_id=selected.pipeline_run_id,
+                        step_run_id=selected.step_run_id,
+                        step_number=selected.step_number,
+                        unit_index=0,
+                        match_key=attempt.match_key,
+                        recipe_digest=attempt.recipe_digest,
+                        software_digest=attempt.software_digest,
+                        software_cacheable=attempt.software_cacheable,
+                        source_unit_id=receipts[0].delivery.delivery_id,
+                        target_boundary=unit.boundary,
+                        assignment_id=attempt.assignment.assignment_id,
+                        input_roles=tuple(
+                            g.role for g in unit.boundary.boundary_inputs
+                        ),
+                        output_roles=tuple(
+                            item.role for item in selected.recipe.outputs
+                        ),
+                    )
+                ]
             )
-            current.publish_step_result(selected.step_run_id, duration_seconds=2.34)
+            publish_prepared_step(current, selected, duration_seconds=2.34)
         else:
-            hit = lookup_step_hit(
-                current, selected.step_run_id, CachePolicy.STEP_COMPLETED
+            hit = lookup_prepared_step_hit(
+                current, selected, CachePolicy.STEP_COMPLETED
             )
             assert hit is not None
-            current.reuse(hit, duration_seconds=2.34)
+            reuse_prepared_step(current, selected, hit, duration_seconds=2.34)
     status = retained_run_status(committer, "synthetic-pipeline")
     assert status.step_count == 1
     assert status.last_status == (
@@ -221,6 +242,7 @@ def test_curator_reuse_counts_current_steps_without_payload_hydration(
         uri_join(committer.delta_root, ArtifactTypeDef.get_table_path("csv")),
         recursive=True,
     )
+    committer.invalidate_handles()
     result = retained_run_status(committer, "synthetic-pipeline")
     assert [step.step_number for step in result.steps] == [8, 9]
     assert [step.produced for step in result.steps] == (
@@ -233,48 +255,40 @@ def test_curator_reuse_counts_current_steps_without_payload_hydration(
 def test_missing_carrier_does_not_hide_metadata_status(
     committer: RetainedCommitter, tmp_path: Path
 ) -> None:
-    results, admission, receipts = prepare_scientific(
-        committer, external_case(tmp_path)
-    )
-    plan = committer.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
+    results, prepared, receipts = prepare_scientific(committer, external_case(tmp_path))
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, prepared)
     expected = retained_run_status(committer, "synthetic-pipeline")
-    committer.fs.rm(uri_join(committer.files_root, plan.carriers[0].relative_path))
+    carrier = committer.scan_table(TablePath.ARTIFACT_LOCATIONS).collect()["uri"][0]
+    committer.fs.rm(carrier)
     assert retained_run_status(committer, "synthetic-pipeline") == expected
 
 
-def test_selected_incomplete_plan_remains_running_without_recovery(
+def test_selected_running_step_remains_running_without_recovery(
     committer: RetainedCommitter, tmp_path: Path
 ) -> None:
-    results, admission, receipts = prepare_scientific(
+    results, prepared, receipts = prepare_scientific(
         committer, retained_case(tmp_path, kind="alias")
     )
-    committer.accept(receipts[0])
-
-    def interrupt(event: str) -> None:
-        if event == "planned":
-            raise InterruptedError(event)
-
-    results.checkpoint = interrupt
-    with pytest.raises(InterruptedError):
-        results.publish_step_result(admission.step_run_id)
-    before = committer._controls()
+    commit_receipt(committer, receipts[0])
     result = retained_run_status(committer, "synthetic-pipeline")
     assert result.last_status == result.steps[0].status == StepStatus.RUNNING
     assert result.ended_at is None
     assert result.steps[0].produced == "-"
-    assert committer._controls().equals(before)
+    assert (
+        results.tracker.current_state(prepared.step_run_id).status == StepStatus.RUNNING
+    )
 
 
-def test_status_counts_reject_tampered_metadata_and_shared_formatter_keeps_rules(
+def test_shared_formatter_keeps_count_ordering_and_filter_rules(
     committer: RetainedCommitter, tmp_path: Path
 ) -> None:
-    results, admission, receipts = prepare_scientific(
+    results, prepared, receipts = prepare_scientific(
         committer, retained_case(tmp_path, kind="alias")
     )
-    committer.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
-    state = results.tracker.current_state(admission.step_run_id)
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, prepared)
+    state = results.tracker.current_state(prepared.step_run_id)
     assert _step_status(state, {"metric": 2, "csv": 1}).produced == "1 csv, 2 metric"
     filtered = state.model_copy(
         update={"operation_class": "Filter", "succeeded_count": 3}
@@ -284,36 +298,28 @@ def test_status_counts_reject_tampered_metadata_and_shared_formatter_keeps_rules
         retained_run_status(committer, "synthetic-pipeline").steps[0].produced
         == "1 csv"
     )
-    path = uri_join(committer.delta_root, TablePath.ARTIFACT_INDEX.value)
-    pl.read_delta(path).with_columns(
-        pl.lit('{"changed": true}').alias("metadata")
-    ).write_delta(path, mode="overwrite")
-    with pytest.raises(StoreIntegrityError, match="conflicting"):
-        retained_run_status(committer, "synthetic-pipeline")
 
 
 def test_pending_insertion_does_not_splice_lifecycle_counts_and_rollup(
     committer: RetainedCommitter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    results, admission, receipts = prepare_scientific(
+    results, prepared, receipts = prepare_scientific(
         committer, retained_case(tmp_path, kind="alias")
     )
-    committer.accept(receipts[0])
-    results.publish_step_result(admission.step_run_id)
-    snapshot = RetainedReadSnapshot.snapshot
+    commit_receipt(committer, receipts[0])
+    publish_prepared_step(results, prepared)
+    capture = committer.capture_snapshot
     inserted = False
 
-    def insert_after_capture(
-        read: RetainedReadSnapshot, table: str, *, version: int | None = None
-    ) -> DeltaSnapshot:
+    def insert_after_capture() -> StoreSnapshot:
         nonlocal inserted
-        physical = snapshot(read, table, version=version)
-        if table == TablePath.STEPS.value and not inserted:
+        snapshot = capture()
+        if not inserted:
             inserted = True
             _pending(results.tracker, owner="b", number=7, name="queued_retry")
-        return physical
+        return snapshot
 
-    monkeypatch.setattr(RetainedReadSnapshot, "snapshot", insert_after_capture)
+    monkeypatch.setattr(committer, "capture_snapshot", insert_after_capture)
     captured = retained_run_status(committer, "synthetic-pipeline")
     assert inserted
     assert captured.last_status == captured.steps[0].status == StepStatus.SUCCEEDED

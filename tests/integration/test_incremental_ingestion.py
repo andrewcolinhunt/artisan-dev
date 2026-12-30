@@ -79,4 +79,4 @@ def test_late_conversion_failure_has_no_accepted_prefix(
             pipeline.config.delta_root, files_root=pipeline.config.files_root
         )
         assert not store.provenance.load_artifact_ids_by_type("csv")
-        assert len(store.provenance.load_artifact_ids_by_type("file_ref")) == 3
+        assert not store.provenance.load_artifact_ids_by_type("file_ref")

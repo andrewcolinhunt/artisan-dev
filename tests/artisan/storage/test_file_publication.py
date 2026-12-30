@@ -14,9 +14,11 @@ from artisan.errors import StoreIntegrityError
 from artisan.storage.io import publication
 from artisan.utils.hashing import STREAM_CHUNK_BYTES
 
+_MAX_COPY_CHUNK = 5 * 1024 * 1024
+
 
 class _Source(MemoryFileSystem):
-    """Observe source reads and optionally fail after the verification pass."""
+    """Observe source reads and optionally fail mid-copy."""
 
     cachable = False  # codespell:ignore cachable
 
@@ -31,18 +33,13 @@ class _Source(MemoryFileSystem):
         assert mode == "rb"
         assert kwargs["cache_type"] == "none"
         self.opens += 1
-        copying = self.opens > 1
         outer = self
 
         class Reader(BytesIO):
             def read(self, size=-1):
-                assert 0 < size <= STREAM_CHUNK_BYTES
+                assert 0 < size <= _MAX_COPY_CHUNK
                 outer.read_sizes.append(size)
-                if (
-                    copying
-                    and outer.fail_copy
-                    and self.tell() >= 6 * STREAM_CHUNK_BYTES
-                ):
+                if outer.fail_copy and self.tell() >= _MAX_COPY_CHUNK:
                     msg = "source read interrupted"
                     raise OSError(msg)
                 return super().read(size)
@@ -65,13 +62,15 @@ def test_file_publication_retries_identical_content_preserving_source(
         assert source.read_bytes() == expected
     with fs.open(destination, "rb") as stream:
         assert stream.read() == expected
-    conflict = tmp_path / "different.parquet"
-    conflict.write_bytes(b"different")
-    with pytest.raises(StoreIntegrityError, match="Conflicting immutable"):
-        publication.publish_immutable_file(
-            fs, destination, str(conflict), source_fs=LocalFileSystem()
-        )
-    assert conflict.read_bytes() == b"different"
+    # Existing content-addressed destination is preserved without overwriting.
+    second = tmp_path / "second.parquet"
+    second.write_bytes(b"different")
+    publication.publish_immutable_file(
+        fs, destination, str(second), source_fs=LocalFileSystem()
+    )
+    with fs.open(destination, "rb") as stream:
+        assert stream.read() == expected
+    assert second.read_bytes() == b"different"
 
 
 def test_copy_uses_bounded_reads_and_leaves_source_available(backend_fs):
@@ -79,8 +78,8 @@ def test_copy_uses_bounded_reads_and_leaves_source_available(backend_fs):
     source = _Source(b"x" * (7 * STREAM_CHUNK_BYTES + 19))
     path = f"{root}/effects/data.parquet"
     publication.publish_immutable_file(fs, path, "source", source_fs=source)
-    assert source.opens == 2
-    assert len(source.read_sizes) >= 16
+    assert source.opens == 1
+    assert len(source.read_sizes) >= 2
     assert fs.size(path) == len(source.data)
     assert source.data[-19:] == b"x" * 19
 
@@ -96,26 +95,7 @@ def test_source_failure_cannot_publish_partial_canonical_object(backend_fs):
         publication.publish_immutable_file(fs, path, "source", source_fs=source)
     assert not fs.exists(path)
     assert len(source.data) == 8 * STREAM_CHUNK_BYTES
-    assert len(fs.glob(f"{path}.tmp-*")) == 1
-
-
-def test_source_change_during_copy_is_rejected_before_publication(backend_fs):
-    fs, _, root = backend_fs
-
-    class ChangingSource(_Source):
-        def open(self, path, mode="rb", **kwargs):
-            if self.opens:
-                self.data = b"changed"
-            return super().open(path, mode, **kwargs)
-
-    path = f"{root}/effects/data.parquet"
-    with pytest.raises(
-        StoreIntegrityError, match="source changed|Could not publish immutable"
-    ):
-        publication.publish_immutable_file(
-            fs, path, "source", source_fs=ChangingSource(b"original")
-        )
-    assert not fs.exists(path)
+    assert not fs.glob(f"{root}/effects/.tmp-*")
 
 
 def test_empty_file_publication_is_retryable(backend_fs, tmp_path):
@@ -151,10 +131,12 @@ def test_local_cross_device_copy_preserves_source(tmp_path, monkeypatch):
     publication.publish_immutable_file(fs, str(destination), str(source))
     assert source.read_bytes() == destination.read_bytes() == b"completed"
     assert len(calls) == 2
-    assert not list(tmp_path.glob("*.tmp-*"))
+    assert not list(tmp_path.glob(".tmp-*"))
 
 
-def test_local_prelink_failure_retains_temporary_and_source(tmp_path, monkeypatch):
+def test_local_prelink_failure_cleans_temporary_and_preserves_source(
+    tmp_path, monkeypatch
+):
     fs = LocalFileSystem()
     source = _Source(b"completed")
     path = str(tmp_path / "destination.parquet")
@@ -167,7 +149,7 @@ def test_local_prelink_failure_retains_temporary_and_source(tmp_path, monkeypatc
     with pytest.raises(OSError, match="disk flush failed"):
         publication.publish_immutable_file(fs, path, "source", source_fs=source)
     assert not fs.exists(path)
-    assert len(list(tmp_path.glob("*.tmp-*"))) == 1
+    assert not list(tmp_path.glob(".tmp-*"))
     assert source.data == b"completed"
 
 
@@ -176,18 +158,18 @@ def test_local_ambiguous_publication_retry_retains_source(tmp_path, monkeypatch)
     source = tmp_path / "source.parquet"
     source.write_bytes(b"completed")
     path = str(tmp_path / "destination.parquet")
-    sync = publication._sync_directory_chain
+    sync = publication.fsync_directory
 
     def failed_sync(_directory):
         msg = "lost directory flush"
         raise OSError(msg)
 
-    monkeypatch.setattr(publication, "_sync_directory_chain", failed_sync)
+    monkeypatch.setattr(publication, "fsync_directory", failed_sync)
     with pytest.raises(OSError, match="lost directory flush"):
         publication.publish_immutable_file(fs, path, str(source))
     assert source.exists()
     assert fs.exists(path)
-    monkeypatch.setattr(publication, "_sync_directory_chain", sync)
+    monkeypatch.setattr(publication, "fsync_directory", sync)
     publication.publish_immutable_file(fs, path, str(source))
     assert source.read_bytes() == b"completed"
 

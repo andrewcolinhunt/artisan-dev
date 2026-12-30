@@ -134,7 +134,7 @@ def test_unavailable_attempts_do_not_validate_cleared_or_dynamic_roles(
     selection = append_metric_attempt(tmp_path / "store", [], status=status)
     monkeypatch.setattr(
         retained_outcomes,
-        "_step_exports",
+        "_step_output_rows",
         lambda *args, **kwargs: pytest.fail(
             "Unavailable attempts must not scan membership"
         ),
@@ -328,7 +328,7 @@ def test_selected_metadata_is_authored_data_and_presence_is_explicit(tmp_path) -
 
 @pytest.mark.parametrize(
     "mutation",
-    ["duplicate", "missing", "content", "metadata", "deep_metadata", "origin"],
+    ["missing", "content", "metadata", "deep_metadata", "origin"],
 )
 def test_persisted_artifact_inconsistency_is_not_a_quality_verdict(
     tmp_path, mutation
@@ -338,7 +338,6 @@ def test_persisted_artifact_inconsistency_is_not_a_quality_verdict(
         root, [_metric({"score": 1}, metadata={"case": "a"})]
     )
     transforms = {
-        "duplicate": lambda rows: pl.concat([rows, rows]),
         "missing": lambda rows: rows.clear(),
         "content": lambda rows: rows.with_columns(
             pl.lit(b'{"score":2}').alias("content")
@@ -413,13 +412,11 @@ def test_unknown_cancellation_is_not_cancelled_and_changes_evidence(tmp_path) ->
     before = read_metric_observations(str(root), selection, [])
     tracker.record_cancellation(
         selection.step_run_id,
-        StepStatus.RUNNING,
         CancellationAcknowledgement(CancellationStatus.REQUESTED),
     )
     requested = read_metric_observations(str(root), selection, [])
     tracker.record_cancellation(
         selection.step_run_id,
-        StepStatus.RUNNING,
         CancellationAcknowledgement(CancellationStatus.UNKNOWN),
     )
     tracker.transition(
@@ -450,7 +447,6 @@ def test_rejected_cancellation_remains_running_unavailable(tmp_path) -> None:
     for status in (CancellationStatus.REQUESTED, CancellationStatus.REJECTED):
         tracker.record_cancellation(
             selection.step_run_id,
-            StepStatus.RUNNING,
             CancellationAcknowledgement(status),
         )
     result = read_metric_observations(str(root), selection, [])

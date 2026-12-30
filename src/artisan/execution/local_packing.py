@@ -36,7 +36,7 @@ from artisan.execution.local_call import (
 from artisan.execution.local_profile import LocalWorkerProfile
 from artisan.execution.local_worker import LocalAssignmentHandle, LocalAssignmentRequest
 from artisan.execution.worker_reply import execute_call_directory
-from artisan.schemas.execution.assignment import SealedDelivery
+from artisan.schemas.execution.assignment import StagedDelivery
 from artisan.schemas.execution.worker_ownership import OwnershipState, WorkerOwner
 from artisan.schemas.orchestration.step_lifecycle import CancellationStatus
 from artisan.utils.command_supervisor import (
@@ -669,7 +669,7 @@ def launch_local_assignments(
             msg = "A process pack requires one worker, transport profile and GPU allocation"
             raise ValueError(msg)
     factories: list[
-        tuple[LocalWorkerProfile, tuple[_CallFactory[SealedDelivery], ...]]
+        tuple[LocalWorkerProfile, tuple[_CallFactory[StagedDelivery], ...]]
     ] = []
     for group in groups:
         factories.append(

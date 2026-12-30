@@ -24,7 +24,6 @@ def pipeline_tracker(manager: PipelineManager) -> RetainedStepTracker:
 
 
 def recorded_step(manager: PipelineManager, step_run_id: str) -> StepStartRecord:
-    with pipeline_store(manager)._read_snapshot() as read:
-        rows = read_step_attempt(read, step_run_id).rows
+    rows = read_step_attempt(pipeline_store(manager), step_run_id).rows
     pending = rows.filter(pl.col("state_sequence") == 0).row(0, named=True)
     return StepStartRecord.model_validate(pending)
