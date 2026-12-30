@@ -2,15 +2,56 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from artisan.storage._retained_publication import PublicationExport
+from fsspec.core import url_to_fs
+from fsspec.implementations.local import LocalFileSystem
+from fsspec.utils import get_protocol
+
+from artisan.storage._retained_publication import _MANIFEST, PublicationExport
 from artisan.storage.core.artifact_store import ArtifactStore
 from artisan.storage.core.retained_reader import RetainedReader
 from artisan.storage.core.store_read_scope import RetainedStoreReadScope
+from artisan.utils.path import uri_join
 
-__all__ = ["PublicationExport", "export_publication"]
+if TYPE_CHECKING:
+    from fsspec import AbstractFileSystem
+
+__all__ = ["PublicationExport", "export_publication", "is_publication_export"]
+
+
+def is_publication_export(
+    path: str | os.PathLike[str],
+    *,
+    fs: AbstractFileSystem | None = None,
+) -> bool:
+    """Return whether ``path`` is the root of a read-only ``PublicationExport``.
+
+    A publication export is identified by an ``inspection.json`` manifest file
+    at the export root.
+
+    Args:
+        path: Local path or filesystem URI to check.
+        fs: Optional filesystem instance for the existence check. When None,
+            local paths use the local filesystem and remote URIs resolve a
+            filesystem through ``fsspec``.
+
+    Returns:
+        True if ``inspection.json`` exists as a file at ``path``, False otherwise.
+    """
+    root = os.fspath(path)
+    if not root.strip():
+        return False
+    manifest_path = uri_join(root, _MANIFEST)
+    if fs is not None:
+        return bool(fs.isfile(manifest_path))
+    if get_protocol(root) in {"file", "local"}:
+        return Path(LocalFileSystem._strip_protocol(manifest_path)).is_file()
+    resolved_fs, resolved_path = url_to_fs(manifest_path)
+    return bool(resolved_fs.isfile(resolved_path))
 
 
 def export_publication(

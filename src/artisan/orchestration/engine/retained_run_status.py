@@ -357,4 +357,8 @@ def _summarize_runs(rows: pl.DataFrame, states: list[StepState]) -> pl.DataFrame
                 "ended_at": ended_at,
             }
         )
-    return pl.DataFrame(result, schema=schema).sort("started_at", descending=True)
+    return pl.DataFrame(result, schema=schema).sort(
+        ["started_at", "pipeline_run_id"],
+        descending=[True, False],
+        nulls_last=True,
+    )
