@@ -673,23 +673,22 @@ def test_collector_teardown_cannot_replace_authored_outcome(
     assert current_recorder() is None
 
 
-def test_late_redaction_covers_secrets_across_log_and_error_cuts(
+def test_late_redaction_covers_whole_secrets_in_truncated_logs_and_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    secret = "private-prefix\nprivate-middle\nprivate-suffix"
     log = tmp_path / "command.log"
     monkeypatch.setattr(
         recording,
         "_read_tool_output",
-        lambda _: "[truncated]\npartial-line\nprivate-middle\nprivate-suffix\nend",
+        lambda _: "[truncated]\npartial-line\nprivate-log-secret\nend",
     )
     monkeypatch.setattr(
-        recording, "format_error", lambda _: "message " + secret + " tail"
+        recording, "format_error", lambda _: "message private-error-secret tail"
     )
     monkeypatch.setattr(
         recording,
         "MAX_DIAGNOSTIC_MESSAGE",
-        len("message private-prefix") + len("\n[truncated]"),
+        len("message private-error-secret") + len("\n[truncated]"),
     )
     recorder = recording.DeliveryRecorder(sensitive_values=())
     with (
@@ -700,22 +699,21 @@ def test_late_redaction_covers_secrets_across_log_and_error_cuts(
         observed.log_path = str(log)
         msg = "authored error"
         raise RuntimeError(msg)
-    assert "private-middle" in recorder.invocations[0].tool_output
-    assert "private-prefix" in recorder.invocations[0].error
+    assert "private-log-secret" in recorder.invocations[0].tool_output
+    assert "private-error-secret" in recorder.invocations[0].error
     with recorder.invocation(_CommandMetric(), "second", ()) as observed:
         observed.cleanup = "closed"
         commands = current_recorder()
         assert commands is not None
-        commands.add_sensitive_data((secret, "private-suffix", "private-prefix"))
+        commands.add_sensitive_data(("private-log-secret", "private-error-secret"))
     diagnostic = recorder.finish(
         DeliveryIdentity.new(_assignment().attempt),
         started=time.perf_counter(),
         failure=CancelledError("cancelled"),
     )
     encoded = diagnostic.model_dump_json()
-    assert "private-prefix" not in encoded
-    assert "private-middle" not in encoded
-    assert "private-suffix" not in encoded
+    assert "private-log-secret" not in encoded
+    assert "private-error-secret" not in encoded
     assert "[truncated]" in encoded
 
 

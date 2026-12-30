@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import time
-from array import array
 from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
 from contextlib import ExitStack, contextmanager, suppress
@@ -153,7 +152,7 @@ class DeliveryRecorder:
             command_recording=commands.snapshot()
             if closed
             else CommandRecording.unavailable(),
-            tool_output=_sanitize_text(log, commands) if log is not None else None,
+            tool_output=commands.sanitize(log) if log is not None else None,
             phase=failure.phase
             if isinstance(failure, AssignmentExecutionError)
             else None,
@@ -195,10 +194,10 @@ class DeliveryRecorder:
                     "command_recording": self.redactor.sanitize_recording(
                         item.command_recording
                     ),
-                    "tool_output": _sanitize_text(item.tool_output, self.redactor)
+                    "tool_output": self.redactor.sanitize(item.tool_output)
                     if item.tool_output is not None
                     else None,
-                    "error": _bounded_message(_sanitize_text(item.error, self.redactor))
+                    "error": _bounded_message(self.redactor.sanitize(item.error))
                     if item.error is not None
                     else None,
                 }
@@ -257,50 +256,6 @@ def _bounded_message(text: str) -> str:
     if len(text) > MAX_DIAGNOSTIC_MESSAGE:
         return text[: MAX_DIAGNOSTIC_MESSAGE - len(_RIGHT_CUT)] + _RIGHT_CUT
     return text
-
-
-def _sanitize_text(text: str, recorder: CommandRecorder) -> str:
-    """Redact whole values and fragments crossing an explicitly bounded edge."""
-    left, right = text.startswith(_LEFT_CUT), text.endswith(_RIGHT_CUT)
-    body = text.removeprefix(_LEFT_CUT).removesuffix(_RIGHT_CUT)
-    values = recorder.sensitive_values
-    start = (
-        max((_suffix_prefix_overlap(value, body) for value in values), default=0)
-        if left
-        else 0
-    )
-    removed = (
-        max((_suffix_prefix_overlap(body, value) for value in values), default=0)
-        if right
-        else 0
-    )
-    body = (
-        ("<redacted>" if start else "")
-        + recorder.sanitize(body[start : max(start, len(body) - removed)])
-        + ("<redacted>" if removed else "")
-    )
-    return (_LEFT_CUT if left else "") + body + (_RIGHT_CUT if right else "")
-
-
-def _suffix_prefix_overlap(left: str, right: str) -> int:
-    """Find the longest suffix/prefix match in linear time and bounded memory."""
-    size = min(len(left), len(right))
-    if not size:
-        return 0
-    pattern = right[:size]
-    prefix = array("I", [0]) * size
-    matched = 0
-    for index in range(1, size):
-        while matched and pattern[index] != pattern[matched]:
-            matched = prefix[matched - 1]
-        matched += pattern[index] == pattern[matched]
-        prefix[index] = matched
-    matched = 0
-    for character in left[-size:]:
-        while matched and (matched == size or character != pattern[matched]):
-            matched = prefix[matched - 1]
-        matched += character == pattern[matched]
-    return matched
 
 
 @contextmanager

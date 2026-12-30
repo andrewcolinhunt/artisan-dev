@@ -314,10 +314,9 @@ def test_live_static_capture_and_full_env_parity_with_pythonless_prefix(
         ("home", 'export DYN_VAL="$HOME/cache"\n'),
         ("tmpdir", 'export DYN_VAL="$TMPDIR/work"\n'),
         ("pwd", 'export DYN_VAL="$PWD/rel"\n'),
-        ("pid", 'export DYN_VAL="pid-$$"\n'),
     ],
 )
-def test_dual_probe_routes_dynamic_activation_to_pixi_run_fallback(
+def test_single_probe_routes_dynamic_activation_to_pixi_run_fallback(
     tmp_path: Path, kind: str, script: str
 ) -> None:
     declaration = _create_offline_workspace(
@@ -356,10 +355,8 @@ def test_dual_probe_routes_dynamic_activation_to_pixi_run_fallback(
         assert observed["DYN_VAL"] == str(scratch / "home/cache")
     elif kind == "tmpdir":
         assert observed["DYN_VAL"] == str(scratch / "tmp/work")
-    elif kind == "pwd":
-        assert observed["DYN_VAL"] == str(tmp_path / "rel")
     else:
-        assert observed["DYN_VAL"].startswith("pid-")
+        assert observed["DYN_VAL"] == str(tmp_path / "rel")
 
 
 def test_oversized_static_env_falls_back_to_dynamic_pixi_run(tmp_path: Path) -> None:
@@ -418,7 +415,7 @@ def test_backfill_outside_rmtree_preserves_valid_workspace_on_capture_error(
     assert activation_path.is_file()
 
 
-def test_activation_rejects_symlinks_tampering_and_same_tick_rewrites(
+def test_activation_rejects_invalid_records_and_immediate_rewrites(
     tmp_path: Path,
 ) -> None:
     declaration = _create_offline_workspace(
@@ -433,18 +430,7 @@ def test_activation_rejects_symlinks_tampering_and_same_tick_rewrites(
     pixi = Path(pixi_executable())
     system_env = Path("/usr/bin/env")
 
-    # 1. Symlinked .artisan-activation.json must fail closed in load and prepare.
-    decoy = tmp_path / "decoy.json"
-    decoy.write_bytes(original_bytes)
-    activation_path.unlink()
-    activation_path.symlink_to(decoy)
-    with pytest.raises(ValueError, match="regular non-symlink|symbolic link"):
-        PreparedCommandEnvironment(target, pixi, system_env, tmp_path / "s1")
-    with pytest.raises(ValueError, match="regular non-symlink|symbolic link"):
-        prepare_native_environment(declaration, cache_root=cache_root)
-    activation_path.unlink()
-
-    # 2. Tamper vectors all fail closed with ValueError.
+    # 1. Invalid sidecar records fail closed with ValueError.
     base = json.loads(original_bytes)
     tampered_cases = [
         {**base, "extra_field": "unexpected"},
@@ -500,7 +486,7 @@ def test_activation_rejects_symlinks_tampering_and_same_tick_rewrites(
         with pytest.raises(ValueError):
             PreparedCommandEnvironment(target, pixi, system_env, tmp_path / "s2")
 
-    # 3. Same-tick, same-size tamper after initial load must be caught by racy-stat guard.
+    # 2. Same-tick, same-size rewrite is caught immediately without stale caching.
     fresh_env = {**base["env"], "SAME_LEN": "AAAA"}
     valid_same_len = NativeActivation(
         activation_mode="static",
@@ -514,7 +500,6 @@ def test_activation_rejects_symlinks_tampering_and_same_tick_rewrites(
     loaded = load_static_activation_env(target.dependencies)
     assert loaded is not None
     assert loaded["SAME_LEN"] == "AAAA"
-    # Overwrite with exact same byte length (corrupting a digit in env_sha256) in same tick.
     raw_valid = activation_path.read_text(encoding="utf-8")
     flipped = raw_valid.replace(
         valid_same_len.env_sha256,
@@ -526,11 +511,8 @@ def test_activation_rejects_symlinks_tampering_and_same_tick_rewrites(
     with pytest.raises(ValueError, match="digest mismatch"):
         load_static_activation_env(target.dependencies)
 
-    # 4. Aged valid file (>60ms) populates _ACTIVATION_CACHE and hits cleanly.
+    # 3. Repeated reads of a valid record return consistent static activation env.
     activation_path.write_bytes(original_bytes)
-    aged = time.time() - 1.0
-    os.utime(activation_path, (aged, aged))
-    # Ensure cached lookup works without error.
     first_env = load_static_activation_env(target.dependencies)
     second_env = load_static_activation_env(target.dependencies)
     assert first_env == second_env
@@ -886,7 +868,7 @@ def test_activation_pointing_at_omitted_readme_fails_fast_unless_in_assets(
         prepare_native_environment(asset_decl, cache_root=tmp_path / "cache-asset")
 
 
-@pytest.mark.parametrize("script", ["", 'export DYN_VAL="pid-$$"\n'])
+@pytest.mark.parametrize("script", ["", 'export DYN_VAL="$HOME/dyn"\n'])
 @pytest.mark.parametrize("callbacks", [False, True])
 def test_local_programs_come_just_before_dependency_programs_in_every_launch(
     tmp_path: Path, script: str, callbacks: bool

@@ -549,15 +549,13 @@ class Generate(OperationDefinition):
 def test_actual_observation_keeps_local_class_in_current_interpreter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import artisan.execution.environments.observed_worker as observed
-
     class LocalDefinition(Generate):
         name = "session_local_definition"
 
     def forbidden(*args: object, **kwargs: object) -> None:
         pytest.fail("Standalone native call launched a qualification child")
 
-    monkeypatch.setattr(observed.subprocess, "run", forbidden)
+    monkeypatch.setattr("subprocess.run", forbidden)
     with Executor(working_root=tmp_path) as executor:
         result = executor.run(LocalDefinition)
         assert result.artifacts["metrics"][0].values == {

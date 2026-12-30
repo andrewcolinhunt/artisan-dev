@@ -178,12 +178,9 @@ def test_real_pixi_prepares_multi_env_with_unselected_wheel_placeholders(
     import subprocess
     import sys
 
-    from artisan.execution.environments.native import _NATIVE_LOOKUP_CACHE
-
     if sys.platform != "linux":
         pytest.skip("Native preparation requires Linux")
 
-    _NATIVE_LOOKUP_CACHE.clear()
     monkeypatch.setenv("PIXI_OFFLINE", "true")
 
     source = tmp_path / "source"
@@ -258,16 +255,10 @@ def test_real_pixi_prepares_multi_env_with_unselected_wheel_placeholders(
     assert (target.workspace / ".pixi/envs/env-a").is_dir()
     assert not (target.workspace / ".pixi/envs/env-b").exists()
 
-    # Warm lookup cache, then mutate unselected wheel bytes on disk: cache must hit.
+    # Mutating unselected wheel bytes on disk must still match lookup.
     assert lookup_native_environment(declaration, cache_root=cache_root) == target
     unselected_wheel.write_bytes(b"completely different unselected wheel bytes")
-    with patch(
-        "artisan.execution.environments.native.read_environment_inputs",
-        side_effect=AssertionError(
-            "unselected wheel mutation invalidated lookup cache"
-        ),
-    ):
-        assert lookup_native_environment(declaration, cache_root=cache_root) == target
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
 
     # Unrelated feature.b edit does NOT invalidate env-a's sliced source cache.
     manifest = source / "pixi.toml"

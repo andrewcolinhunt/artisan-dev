@@ -18,8 +18,9 @@ from artisan.utils.external_tools import redact_values
 
 
 class NestedValues(BaseModel):
-    value: SecretStr = Field(validation_alias="supplied")
-    pair: tuple[SecretBytes, str]
+    value: SecretStr
+    raw_bytes: SecretBytes
+    label: str = "visible"
 
 
 class DurableSecretGenerator(DataGenerator):
@@ -37,7 +38,7 @@ class DurableSecretGenerator(DataGenerator):
     params: Params
 
 
-def test_schema_learning_preserves_public_tuple_and_skips_user_code():
+def test_schema_learning_preserves_public_fields_and_skips_user_code():
     calls = []
 
     class Values(BaseModel):
@@ -53,21 +54,33 @@ def test_schema_learning_preserves_public_tuple_and_skips_user_code():
             return value
 
     supplied = {
-        "nested": {"supplied": "nested-raw-secret", "pair": [b"byte-secret", "visible"]}
+        "nested": {
+            "value": "nested-raw-secret",
+            "raw_bytes": b"byte-secret",
+            "label": "visible",
+        }
     }
     recorder = CommandRecorder()
     recorder.add_schema_data(Values, supplied)
     clean = recorder.sanitize_json(supplied)
     assert clean == {
-        "nested": {"supplied": "<redacted>", "pair": ["<redacted>", "visible"]}
+        "nested": {
+            "value": "<redacted>",
+            "raw_bytes": "<redacted>",
+            "label": "visible",
+        }
     }
     assert calls == []
-    assert supplied["nested"]["supplied"] == "nested-raw-secret"
+    assert supplied["nested"]["value"] == "nested-raw-secret"
 
 
 def test_configuration_classifies_defaults_and_environment_aliases():
     params = {
-        "nested": {"supplied": "nested-raw-secret", "pair": [b"byte-secret", "visible"]}
+        "nested": {
+            "value": "nested-raw-secret",
+            "raw_bytes": b"byte-secret",
+            "label": "visible",
+        }
     }
     environment = IdentityCommandEnvironment(
         env={"PUBLIC": "/public", "ALIAS": "/private/default", "HIDDEN": "opaque-env"},

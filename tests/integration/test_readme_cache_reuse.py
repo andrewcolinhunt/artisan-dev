@@ -7,17 +7,11 @@ import platform
 import sys
 from pathlib import Path
 from textwrap import dedent
-from unittest.mock import patch
 
 import pytest
 from fixtures.pipeline_store import pipeline_store
 
-from artisan.execution.environments import native
-from artisan.execution.environments.native import (
-    _NATIVE_LOOKUP_CACHE,
-    lookup_native_environment,
-)
-from artisan.execution.environments.source import read_environment_inputs
+from artisan.execution.environments.native import lookup_native_environment
 from artisan.operations.base import OperationDefinition
 from artisan.orchestration import PipelineManager
 from artisan.orchestration.engine.current_outputs import read_current_step_outputs
@@ -164,7 +158,6 @@ def test_native_pipeline_reuses_steps_across_readme_edits_and_misses_when_packag
     pipeline_env: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _NATIVE_LOOKUP_CACHE.clear()
     cache_root = tmp_path / "env_cache"
 
     # Part 1: Omitted README — in-place (warm) and atomic-rename (cold) edits hit cache.
@@ -217,18 +210,13 @@ def test_native_pipeline_reuses_steps_across_readme_edits_and_misses_when_packag
             )
             metric_ids_v1 = [occ.artifact.artifact_id for occ in role1.occurrences]
 
-        # In-place edit -> warm lookup hit (no re-read of manifest/lock), unchanged digest, CACHE_HIT.
+        # In-place edit -> unchanged digest and CACHE_HIT without re-preparing.
         (omitted_dir / "README.md").write_text(
             "# Omitted README v2 (in-place edit)\n\nExtra docs.\n",
             encoding="utf-8",
         )
-        with patch.object(
-            native,
-            "read_environment_inputs",
-            side_effect=AssertionError("in-place README edit missed warm lookup cache"),
-        ):
-            warm_target = lookup_native_environment(omitted_env, cache_root=cache_root)
-        assert warm_target.digest == prepared_v1.digest
+        inplace_target = lookup_native_environment(omitted_env, cache_root=cache_root)
+        assert inplace_target.digest == prepared_v1.digest
 
         with PipelineManager.create(
             "readme-omitted-run-2-inplace",
@@ -246,16 +234,12 @@ def test_native_pipeline_reuses_steps_across_readme_edits_and_misses_when_packag
                 metric_ids_v1
             )
 
-        # Atomic-rename edit -> cold lookup fallback, still unchanged digest and CACHE_HIT.
+        # Atomic-rename edit -> still unchanged digest and CACHE_HIT.
         tmp_readme = omitted_dir / "README.md.tmp"
         tmp_readme.write_text("# Omitted README v3 (atomic rename)\n", encoding="utf-8")
         tmp_readme.replace(omitted_dir / "README.md")
-        with patch.object(
-            native, "read_environment_inputs", wraps=read_environment_inputs
-        ) as spy_read:
-            cold_target = lookup_native_environment(omitted_env, cache_root=cache_root)
-            assert spy_read.call_count == 1
-        assert cold_target.digest == prepared_v1.digest
+        atomic_target = lookup_native_environment(omitted_env, cache_root=cache_root)
+        assert atomic_target.digest == prepared_v1.digest
 
         with PipelineManager.create(
             "readme-omitted-run-3-atomic",

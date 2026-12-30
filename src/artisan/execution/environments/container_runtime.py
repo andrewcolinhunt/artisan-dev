@@ -112,12 +112,13 @@ class DockerRuntime:
         )
 
     def identity(self) -> ContainerLauncherIdentity:
-        """Require the qualified engine profile and bind its actual daemon identity."""
+        """Bind the local Docker client/server version and daemon identity."""
         version = self.output(
             ["version", "--format", "{{.Client.Version}}/{{.Server.Version}}"]
         ).strip()
-        if version != "28.5.1/28.5.1":
-            msg = "Prepared Docker execution requires qualified client/server 28.5.1"
+        client, separator, server = version.partition("/")
+        if not client or not separator or not server:
+            msg = "Docker engine did not report client and server versions"
             raise ValueError(msg)
         return ContainerLauncherIdentity(
             kind="docker",
@@ -158,12 +159,12 @@ class ApptainerRuntime:
             raise ValueError(msg)
 
     def identity(self) -> ContainerLauncherIdentity:
-        """Measure the qualified launcher before image conversion or execution."""
+        """Measure the launcher version and payload before image conversion or execution."""
         version = subprocess.check_output(
             [str(self.executable), "--version"], text=True, timeout=10
         ).strip()
-        if version != "apptainer version 1.5.4":
-            msg = "Prepared SIF execution requires qualified Apptainer 1.5.4"
+        if not version:
+            msg = "Apptainer launcher did not report a version"
             raise ValueError(msg)
         return ContainerLauncherIdentity(
             kind="apptainer",

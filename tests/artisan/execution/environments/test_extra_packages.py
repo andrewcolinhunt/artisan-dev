@@ -14,10 +14,7 @@ import pytest
 from fixtures.prepared_layout import write_prepared_environment
 
 from artisan.execution.environments import _wheel_builder, container_source, native
-from artisan.execution.environments.native import (
-    _NATIVE_LOOKUP_CACHE,
-    lookup_native_environment,
-)
+from artisan.execution.environments.native import lookup_native_environment
 from artisan.execution.environments.observed_sources import observed_editable_sources
 from artisan.execution.environments.pixi import native_platform
 from artisan.execution.environments.source import (
@@ -435,13 +432,12 @@ def test_real_hatchling_overlay_zero_host_paths_invalidation_and_modal_layer_sta
     assert (ctx_v2 / "worker-code.tar.xz").read_bytes() != v1_code_bytes
 
 
-def test_native_lookup_cache_tracks_overlay_edits_and_separates_cache_keys(
+def test_native_lookup_tracks_overlay_edits_and_separates_declarations(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     if sys.platform != "linux" or platform.machine() != "x86_64":
         pytest.skip("Real Hatchling builder check requires Linux x86-64")
 
-    _NATIVE_LOOKUP_CACHE.clear()
     platform_name = native_platform()
     builder_cache = LocalRunner().cache_root
     base_manifest = _write_base_env(tmp_path / "base", with_local_pkg=False)
@@ -477,12 +473,11 @@ def test_native_lookup_cache_tracks_overlay_edits_and_separates_cache_keys(
         patch("subprocess.Popen", side_effect=AssertionError("subprocess")),
     ):
         assert lookup_native_environment(decl_overlay, cache_root=env_cache) == target
-        # Second lookup hits the in-process stat snapshot cache.
         assert lookup_native_environment(decl_overlay, cache_root=env_cache) == target
         # Base declaration without extra_packages does NOT match the overlay target.
         with pytest.raises(ValueError, match="prepare explicitly"):
             lookup_native_environment(decl_plain, cache_root=env_cache)
-        # Editing a file inside the overlay invalidates the cached snapshot and lookup.
+        # Editing a file inside the overlay invalidates lookup.
         (overlay_dir / "exp_cache_test/__init__.py").write_text("VALUE = 2\n")
         with pytest.raises(ValueError, match="prepare explicitly"):
             lookup_native_environment(decl_overlay, cache_root=env_cache)

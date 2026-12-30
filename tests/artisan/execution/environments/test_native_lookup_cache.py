@@ -1,4 +1,4 @@
-"""Stat-validated lookup caching, cold-path prefiltering, and invalidation."""
+"""Native lookup prefiltering, membership deduplication, and invalidation."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import os
 import sys
 import threading
 from pathlib import Path
-from unittest.mock import patch
 from zipfile import Path as ZipPath
 from zipfile import ZipFile
 
@@ -16,11 +15,7 @@ import pytest
 from fixtures.prepared_layout import write_prepared_environment
 
 from artisan.execution.environments import native, source_membership
-from artisan.execution.environments.native import (
-    _NATIVE_LOOKUP_CACHE,
-    lookup_native_environment,
-)
-from artisan.execution.environments.native_target import NATIVE_ACTIVATION_FILENAME
+from artisan.execution.environments.native import lookup_native_environment
 from artisan.execution.environments.source import (
     capture_environment_source,
     read_environment_inputs,
@@ -116,10 +111,9 @@ def _create_package_source(
     return source_dir, declaration, target
 
 
-def test_cold_lookup_prefilters_manifest_lock_and_deduplicates_membership(
+def test_lookup_prefilters_manifest_lock_and_deduplicates_membership(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _NATIVE_LOOKUP_CACHE.clear()
     _source_dir, declaration, target = _create_package_source(tmp_path)
     cache_root = tmp_path / "cache"
 
@@ -186,24 +180,10 @@ def test_cold_lookup_prefilters_manifest_lock_and_deduplicates_membership(
     # source_membership ran at most once across all candidates in the lookup!
     assert membership_calls == 1
 
-    # Second call hits _NATIVE_LOOKUP_CACHE with zero read_environment_inputs/source_matches.
-    monkeypatch.setattr(
-        native,
-        "read_environment_inputs",
-        lambda *_a, **_kw: pytest.fail("Warm hit re-parsed manifest/lock"),
-    )
-    monkeypatch.setattr(
-        native,
-        "source_matches",
-        lambda *_a, **_kw: pytest.fail("Warm hit re-ran source_matches"),
-    )
-    assert lookup_native_environment(declaration, cache_root=cache_root) == target
 
-
-def test_lookup_cache_invalidates_on_every_source_mutation_and_preserves_pycache(
+def test_lookup_invalidates_on_every_source_mutation_and_preserves_pycache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _NATIVE_LOOKUP_CACHE.clear()
     parent_dir = tmp_path / "workspace"
     parent_dir.mkdir()
     source_dir, declaration, target = _create_package_source(
@@ -211,21 +191,15 @@ def test_lookup_cache_invalidates_on_every_source_mutation_and_preserves_pycache
     )
     cache_root = tmp_path / "cache"
 
-    # Warm the cache.
     assert lookup_native_environment(declaration, cache_root=cache_root) == target
 
-    # 1. Creating __pycache__ misses once cleanly, then subsequent .pyc creation hits.
+    # 1. Creating __pycache__ and .pyc files preserves lookup match.
     pycache = source_dir / "src/probe/__pycache__"
     pycache.mkdir()
     (pycache / "a.pyc").write_bytes(b"pyc-a")
     assert lookup_native_environment(declaration, cache_root=cache_root) == target
     (pycache / "b.pyc").write_bytes(b"pyc-b")
-    with patch.object(
-        native,
-        "read_environment_inputs",
-        side_effect=AssertionError("pyc inside existing __pycache__ missed cache"),
-    ):
-        assert lookup_native_environment(declaration, cache_root=cache_root) == target
+    assert lookup_native_environment(declaration, cache_root=cache_root) == target
 
     # 2. Same-tick same-size edit to nested source file.
     mod = source_dir / "src/probe/sub/mod.py"
@@ -313,22 +287,7 @@ def test_lookup_cache_invalidates_on_every_source_mutation_and_preserves_pycache
     real_source.rename(source_dir)
     assert lookup_native_environment(declaration, cache_root=cache_root) == target
 
-    # 9. Workspace binding / activation / prefix mutations.
-    activation_sidecar = target.workspace / NATIVE_ACTIVATION_FILENAME
-    decoy_act = tmp_path / "decoy-act.json"
-    decoy_act.write_text("{}", encoding="utf-8")
-    activation_sidecar.symlink_to(decoy_act)
-    # Cache misses cleanly (lookup_native_environment still returns target; PreparedCommandEnvironment rejects symlink).
-    with patch.object(
-        native,
-        "read_environment_inputs",
-        wraps=read_environment_inputs,
-    ) as spy_read:
-        assert lookup_native_environment(declaration, cache_root=cache_root) == target
-        assert spy_read.call_count == 1
-    activation_sidecar.unlink()
-    assert lookup_native_environment(declaration, cache_root=cache_root) == target
-
+    # 9. Missing prefix fails lookup cleanly.
     moved_prefix = tmp_path / "moved-prefix"
     target.prefix.rename(moved_prefix)
     with pytest.raises(ValueError, match="unavailable|prepare explicitly"):
@@ -355,8 +314,7 @@ def test_lookup_cache_invalidates_on_every_source_mutation_and_preserves_pycache
     assert lookup_native_environment(declaration, cache_root=cache_root) == target
 
 
-def test_lookup_bypasses_cache_for_traversable_resources(tmp_path: Path) -> None:
-    _NATIVE_LOOKUP_CACHE.clear()
+def test_lookup_supports_traversable_resources(tmp_path: Path) -> None:
     src = tmp_path / "zip-src"
     src.mkdir()
     (src / "pixi.toml").write_text(
@@ -385,27 +343,13 @@ def test_lookup_bypasses_cache_for_traversable_resources(tmp_path: Path) -> None
     with ZipFile(archive) as zf:
         zip_decl = Environment.from_pixi(ZipPath(zf, "bundle/pixi.toml"))
         assert lookup_native_environment(zip_decl, cache_root=cache_root) == target
-    assert len(_NATIVE_LOOKUP_CACHE) == 0
 
 
-def test_lookup_cache_is_bounded_and_thread_safe(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _NATIVE_LOOKUP_CACHE.clear()
-    monkeypatch.setattr(native, "_MAX_LOOKUP_CACHE", 4)
-    targets = []
-    for idx in range(6):
-        _, decl, target = _create_package_source(tmp_path / f"case-{idx}")
-        targets.append((decl, target, tmp_path / f"case-{idx}/cache"))
-        assert (
-            lookup_native_environment(decl, cache_root=tmp_path / f"case-{idx}/cache")
-            == target
-        )
-    assert len(_NATIVE_LOOKUP_CACHE) == 4
+def test_lookup_is_thread_safe(tmp_path: Path) -> None:
+    _, decl, target = _create_package_source(tmp_path / "case")
+    cache_root = tmp_path / "case/cache"
 
-    # Concurrent multi-threaded lookups on the retained entries must succeed cleanly.
     errors: list[BaseException] = []
-    decl, target, cache_root = targets[-1]
 
     def worker() -> None:
         try:
@@ -424,10 +368,9 @@ def test_lookup_cache_is_bounded_and_thread_safe(
     assert os.path.isdir(target.prefix)
 
 
-def test_lookup_cache_hits_when_unselected_wheel_in_subdir_changes(
+def test_lookup_matches_when_unselected_wheel_in_subdir_changes(
     tmp_path: Path,
 ) -> None:
-    _NATIVE_LOOKUP_CACHE.clear()
     source_dir = tmp_path / "multi-env"
     wheels_dir = source_dir / "wheels"
     wheels_dir.mkdir(parents=True)
@@ -473,38 +416,12 @@ def test_lookup_cache_hits_when_unselected_wheel_in_subdir_changes(
 
     assert lookup_native_environment(declaration, cache_root=cache_root) == target
     unselected.write_bytes(b"mutated unselected wheel bytes")
-    with patch.object(
-        native,
-        "read_environment_inputs",
-        side_effect=AssertionError("unselected wheel mutation missed lookup cache"),
-    ):
-        assert lookup_native_environment(declaration, cache_root=cache_root) == target
-
-
-def test_cached_lookup_marks_entries_in_use_before_checking_them(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _NATIVE_LOOKUP_CACHE.clear()
-    _source_dir, declaration, target = _create_package_source(tmp_path)
-    cache_root = tmp_path / "cache"
-    lookup_native_environment(declaration, cache_root=cache_root)
-    events: list[str] = []
-    monkeypatch.setattr(
-        native, "use_native_environment", lambda _: events.append("use")
-    )
-    monkeypatch.setattr(
-        native._LookupValidationSnapshot,
-        "is_valid",
-        lambda _: events.append("check") or True,
-    )
     assert lookup_native_environment(declaration, cache_root=cache_root) == target
-    assert events == ["use", "check"]
 
 
-def test_lookup_cache_hits_warm_on_inplace_and_cold_on_atomic_readme_edit(
+def test_lookup_matches_across_inplace_and_atomic_readme_edits(
     tmp_path: Path,
 ) -> None:
-    _NATIVE_LOOKUP_CACHE.clear()
     source_dir = tmp_path / "readme-pkg"
     (source_dir / "src/probe").mkdir(parents=True)
     (source_dir / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
@@ -566,34 +483,18 @@ def test_lookup_cache_hits_warm_on_inplace_and_cold_on_atomic_readme_edit(
         ),
     )
 
-    # 1. Warm the in-process stat-validated lookup cache.
     assert lookup_native_environment(declaration, cache_root=cache_root) == target
 
-    # 2. In-place README edit must hit the warm lookup cache without re-reading inputs.
+    # In-place README edit preserves lookup target and digest.
     readme.write_text("# In-place edited README with more lines\n\nStill cached!\n")
-    with (
-        patch.object(
-            native,
-            "read_environment_inputs",
-            side_effect=AssertionError("in-place README edit missed warm cache"),
-        ),
-        patch.object(
-            native,
-            "source_matches",
-            side_effect=AssertionError("in-place README edit ran source_matches"),
-        ),
-    ):
-        assert lookup_native_environment(declaration, cache_root=cache_root) == target
+    resolved_inplace = lookup_native_environment(declaration, cache_root=cache_root)
+    assert resolved_inplace == target
+    assert resolved_inplace.digest == target.digest
 
-    # 3. Atomic-rename README edit updates directory mtime (invalidating warm cache)
-    #    and must still match via cold lookup with identical target & digest.
+    # Atomic-rename README edit also preserves lookup target and digest.
     tmp_readme = source_dir / "README.md.tmp"
     tmp_readme.write_text("# Atomically replaced README\n", encoding="utf-8")
     tmp_readme.replace(readme)
-    with patch.object(
-        native, "read_environment_inputs", wraps=read_environment_inputs
-    ) as spy_read:
-        resolved = lookup_native_environment(declaration, cache_root=cache_root)
-        assert resolved == target
-        assert resolved.digest == target.digest
-        assert spy_read.call_count == 1
+    resolved_atomic = lookup_native_environment(declaration, cache_root=cache_root)
+    assert resolved_atomic == target
+    assert resolved_atomic.digest == target.digest
