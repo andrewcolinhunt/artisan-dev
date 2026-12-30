@@ -361,12 +361,14 @@ jobs:
       - name: Check distribution
         run: pixi run -e dev check-dist
 
-      - name: Verify typed-package markers
+      - name: Verify wheel layout and typed-package markers
         run: |
           python -m zipfile --list dist/*.whl | grep -q 'artisan/py.typed'
-          python -m zipfile --list dist/*.whl | grep -q 'artisan_mcp/py.typed'
+          python -m zipfile --list dist/*.whl | grep -q 'artisan/skills/_skills/pipeline-operate/SKILL.md'
+          ! python -m zipfile --list dist/*.whl | grep -q 'artisan_mcp/'
+          ! python -m zipfile --list dist/*.whl | grep -q 'artisan/inspection/'
 
-      - name: Verify operating guidance and Modal imports from base installs
+      - name: Verify bundled skills, read surface, and Modal imports from base installs
         run: |
           pixi run --locked -e dev python - <<'PY'
           import json
@@ -381,14 +383,11 @@ jobs:
           checkout = Path.cwd().resolve()
           wheel, = (checkout / "dist").glob("*.whl")
           sdist, = (checkout / "dist").glob("*.tar.gz")
-          resources = {
-              "assessment-and-comparison": "references/assessment-and-comparison.md",
-              "evidence-exports": "references/evidence-exports.md",
-              "workflow": "references/operating-guide.md",
-          }
           expected = {
-              topic: (checkout / "skills/pipeline-operate" / resource).read_bytes().hex()
-              for topic, resource in resources.items()
+              "pipeline-operate": (checkout / "skills/pipeline-operate/SKILL.md").read_bytes().hex(),
+              "modal-execution": (
+                  checkout / "skills/pipeline-write/references/modal-execution.md"
+              ).read_bytes().hex(),
           }
           check = r'''
           import importlib.metadata
@@ -401,53 +400,76 @@ jobs:
           import tempfile
 
           from artisan import __version__
-          from artisan.inspection import (
-              inspect_evidence,
-              list_guides,
-              list_operating_guides,
-              read_guide,
-              read_operating_guide,
-          )
           from artisan.modal import ModalRunner
-          from artisan.operations.examples import DataGenerator
-          from artisan.orchestration import PipelineManager
+          from artisan.operations.examples import DataGenerator, MetricCalculator
+          from artisan.orchestration import PipelineManager, list_runs, run_status
+          from artisan.skills import discover_skills, read_skill_topic
           from artisan.utils.hashing import compute_content_digest
+          from artisan.visualization import (
+              explain_reuse,
+              inspect_membership,
+              inspect_metrics,
+          )
 
           origin, expected_path, source = sys.argv[1:]
           expected = json.loads(Path(expected_path).read_text())
-          assert all(importlib.util.find_spec(name) is None for name in
-                     ("mcp", "fastmcp", "typer", "pydantic_settings", "modal"))
+          assert all(
+              importlib.util.find_spec(name) is None
+              for name in (
+                  "artisan_mcp",
+                  "artisan.inspection",
+                  "mcp",
+                  "fastmcp",
+                  "typer",
+                  "pydantic_settings",
+                  "modal",
+                  "griffe",
+                  "httpx",
+                  "tomli",
+              )
+          )
           assert ModalRunner.__module__ == "artisan.modal.runner"
           assert importlib.resources.files("artisan.modal").joinpath("_worker_entrypoint.py").is_file()
-          catalog = list_operating_guides()
-          assert catalog.origin == origin
-          assert catalog.artisan_version == __version__
           assert __version__ == importlib.metadata.version("dexterity-artisan")
-          assert [entry.topic for entry in catalog.topics] == sorted(expected)
-          for entry in catalog.topics:
-              result = read_operating_guide(entry.topic)
-              raw = bytes.fromhex(expected[entry.topic])
-              assert result.markdown.encode("utf-8") == raw
-              assert result.origin == origin and result.artisan_version == __version__
-              assert result.content_digest == entry.content_digest == compute_content_digest(raw)
-              assert result.content_bytes == entry.content_bytes == len(raw)
-              assert result.digest_algorithm == entry.digest_algorithm == "xxh3_128"
+
+          skills = discover_skills()
+          assert len(skills) == 5, [s.name for s in skills]
+          assert all(item.origin == origin for item in skills)
+          assert all(item.package_version == __version__ for item in skills)
+
+          operate_doc = read_skill_topic("pipeline-operate")
+          raw_operate = bytes.fromhex(expected["pipeline-operate"])
+          assert operate_doc.markdown.encode("utf-8") == raw_operate
+          assert operate_doc.origin == origin
+          assert operate_doc.package_version == __version__
+          assert operate_doc.content_digest == compute_content_digest(raw_operate)
+          assert operate_doc.content_bytes == len(raw_operate)
+          assert operate_doc.digest_algorithm == "xxh3_128"
+
+          modal_doc = read_skill_topic("pipeline-write", "modal-execution")
+          raw_modal = bytes.fromhex(expected["modal-execution"])
+          assert modal_doc.markdown.encode("utf-8") == raw_modal
+          assert modal_doc.origin == origin
+
           console = Path(sys.executable).parent / "artisan"
-          output = subprocess.check_output([str(console), "guide", "list", "--json"], text=True)
-          assert json.loads(output) == list_guides().model_dump(mode="json")
-          output = subprocess.check_output(
-              [str(console), "guide", "show", "pipeline-operate", "--json"], text=True,
-          )
-          assert json.loads(output) == read_guide("pipeline-operate").model_dump(mode="json")
-          output = subprocess.check_output(
-              [str(console), "guide", "show", "pipeline-write", "--topic", "modal-execution", "--json"],
-              text=True,
-          )
-          assert json.loads(output)["origin"] == origin
           output = subprocess.check_output([str(console), "skills", "list", "--json"], text=True)
           skills_payload = json.loads(output)
           assert len(skills_payload["skills"]) == 5
+          assert skills_payload["artisan_version"] == __version__
           assert all(item["origin"] == origin for item in skills_payload["skills"])
+
+          output = subprocess.check_output(
+              [str(console), "skills", "show", "pipeline-operate", "--json"],
+              text=True,
+          )
+          assert json.loads(output) == operate_doc.model_dump(mode="json")
+
+          output = subprocess.check_output(
+              [str(console), "skills", "show", "pipeline-write", "--topic", "modal-execution", "--json"],
+              text=True,
+          )
+          assert json.loads(output)["origin"] == origin
+
           sync_workspace = Path(tempfile.mkdtemp(prefix="skills-sync-", dir=Path(expected_path).parent))
           subprocess.run(
               [str(console), "skills", "sync", "--target-dir", str(sync_workspace / ".agents/skills"), "--claude"],
@@ -459,50 +481,86 @@ jobs:
               check=True,
               capture_output=True,
           )
-          subprocess.run([str(console), "inspect", "list", "--json"], check=True, capture_output=True)
-          subprocess.run(
-              [str(console), "inspect", "describe", "assess_outcomes", "--json"],
-              check=True, capture_output=True,
-          )
-          subprocess.run(
-              [str(console), "inspect", "describe", "compare_runs", "--json"],
-              check=True, capture_output=True,
-          )
-          fixture = Path(tempfile.mkdtemp(prefix="inspection-store-", dir=Path(expected_path).parent))
+
+          for op_name in ("filter", "declare_lineage"):
+              op_output = subprocess.check_output(
+                  [str(console), "op", "describe", op_name, "--json"],
+                  text=True,
+              )
+              op_payload = json.loads(op_output)
+              assert op_payload["name"] == op_name
+              assert op_payload["params_schema"]["properties"]
+
+          fixture = Path(tempfile.mkdtemp(prefix="read-surface-store-", dir=Path(expected_path).parent))
           store = fixture / "delta"
           pipeline = PipelineManager.create(
-              name="base-install-check", delta_root=str(store),
-              staging_root=str(fixture / "staging"), working_root=str(fixture / "working"),
+              name="base-install-check",
+              delta_root=str(store),
+              staging_root=str(fixture / "staging"),
+              working_root=str(fixture / "working"),
           )
           try:
-              step = pipeline.run(
-                  DataGenerator, name="generate", params={"count": 1, "rows_per_file": 1, "seed": 42},
+              generated = pipeline.run(
+                  DataGenerator,
+                  name="generate",
+                  params={"count": 1, "rows_per_file": 2, "seed": 42},
               )
-              assert step.status == "succeeded"
+              assert generated.status == "succeeded"
+              scored = pipeline.run(
+                  MetricCalculator,
+                  name="score",
+                  inputs={"dataset": generated.output("datasets")},
+              )
+              assert scored.status == "succeeded"
           finally:
               pipeline.finalize()
-          page = inspect_evidence("list_runs", {}, delta_root=str(store))
-          assert page.total_items == 1
-          assert page.items[0].pipeline_run_id == pipeline.config.pipeline_run_id
-          output = subprocess.check_output(
-              [str(console), "inspect", "run", "list_runs", "--delta-root", str(store), "--json"],
-              text=True,
+
+          run_id = pipeline.config.pipeline_run_id
+          runs = list_runs(str(store))
+          assert runs.height == 1
+          assert runs["pipeline_run_id"][0] == run_id
+
+          status = run_status(str(store), run_id)
+          assert len(status.steps) == 2
+
+          membership = inspect_membership(str(store), pipeline_run_id=run_id)
+          assert membership.height == 2
+
+          metrics = inspect_metrics(str(store), pipeline_run_id=run_id, step_name="score")
+          assert metrics.height == 1
+
+          reuse = explain_reuse(str(store), run_id, step_name="score")
+          assert reuse.step_name == "score"
+
+          runs_cli = json.loads(
+              subprocess.check_output(
+                  [str(console), "runs", "--delta-root", str(store), "--json"],
+                  text=True,
+              )
           )
-          assert type(page).model_validate_json(output) == page
-          assert not any(name == "artisan_mcp" or name.startswith("artisan_mcp.")
-                         for name in sys.modules)
+          assert len(runs_cli["items"]) == 1
+          assert runs_cli["items"][0]["pipeline_run_id"] == run_id
+
+          reuse_cli = json.loads(
+              subprocess.check_output(
+                  [str(console), "reuse", run_id, "--delta-root", str(store), "--step", "score", "--json"],
+                  text=True,
+              )
+          )
+          assert reuse_cli["step_name"] == "score"
+
           if origin == "source_checkout":
-              reference = Path(source) / "skills/pipeline-operate/references/operating-guide.md"
-              before = read_operating_guide()
-              changed = reference.read_bytes() + "\r\nEditable café.\r\n".encode()
-              reference.write_bytes(changed)
-              after = read_operating_guide()
+              skill_file = Path(source) / "skills/pipeline-operate/SKILL.md"
+              before = read_skill_topic("pipeline-operate")
+              changed = skill_file.read_bytes() + "\r\nEditable café.\r\n".encode()
+              skill_file.write_bytes(changed)
+              after = read_skill_topic("pipeline-operate")
               assert after.markdown.encode() == changed
               assert after.content_digest != before.content_digest
-              assert after.artisan_version == before.artisan_version
-          print("Verified base-only guidance:", origin, __version__)
+              assert after.package_version == before.package_version
+          print("Verified base-only skills and read surface:", origin, __version__)
           '''
-          with tempfile.TemporaryDirectory(prefix="artisan-guidance-dist-") as temporary:
+          with tempfile.TemporaryDirectory(prefix="artisan-skills-dist-") as temporary:
               root = Path(temporary).resolve()
               assert not root.is_relative_to(checkout)
               expected_path = root / "expected.json"
@@ -547,74 +605,5 @@ jobs:
                   [environments["wheel"], "-I", "-c", check, "package",
                    str(expected_path), str(editable)],
                   cwd=editable, env=env, check=True,
-              )
-          PY
-
-      - name: Verify MCP from the installed wheel
-        run: |
-          pixi run --locked -e dev python - <<'PY'
-          import hashlib
-          import os
-          from pathlib import Path
-          import shutil
-          import subprocess
-          import tempfile
-          import venv
-
-          checkout = Path.cwd().resolve()
-          wheels = list((checkout / "dist").glob("*.whl"))
-          if len(wheels) != 1:
-              raise RuntimeError(f"Expected exactly one built wheel, found {len(wheels)}")
-          wheel = wheels[0]
-          print(f"Wheel: {wheel.name}; sha256={hashlib.sha256(wheel.read_bytes()).hexdigest()}", flush=True)
-          with tempfile.TemporaryDirectory(prefix="artisan-wheel-mcp-") as temporary:
-              root = Path(temporary).resolve()
-              assert not root.is_relative_to(checkout)
-              environment = root / "venv"
-              venv.EnvBuilder(with_pip=True).create(environment)
-              scripts = environment / "bin"
-              python = str(scripts / "python")
-              env = dict(os.environ)
-              env.pop("PYTHONPATH", None)
-              env.pop("PYTHONHOME", None)
-              env["PATH"] = str(scripts) + os.pathsep + env.get("PATH", "")
-              subprocess.run(
-                  [python, "-I", "-m", "pip", "install", f"{wheel}[mcp]", "pytest"],
-                  cwd=root, env=env, check=True,
-              )
-              preflight = """
-          import importlib
-          import importlib.metadata
-          from pathlib import Path
-          import sys
-          import sysconfig
-          root = Path(sys.prefix).resolve()
-          assert root == Path(sys.argv[1]).resolve()
-          for name in ("artisan", "artisan_mcp", "mcp", "fastmcp", "pytest"):
-              module = importlib.import_module(name)
-              path = Path(module.__file__).resolve()
-              assert path.is_relative_to(root), (name, path)
-          console = Path(sysconfig.get_path("scripts")) / "artisan-mcp"
-          assert console.is_file() and console.resolve().is_relative_to(root)
-          print("Python:", sys.version)
-          print("MCP:", importlib.metadata.version("mcp"))
-          print("FastMCP:", importlib.metadata.version("fastmcp"))
-          print("Console:", console)
-          """
-              subprocess.run(
-                  [python, "-I", "-c", preflight, str(environment)],
-                  cwd=root, env=env, check=True,
-              )
-              tests = root / "tests"
-              tests.mkdir()
-              shutil.copy2(
-                  checkout / "tests/artisan_mcp/integration/test_stdio_client.py",
-                  tests / "test_stdio_client.py",
-              )
-              subprocess.run(
-                  [python, "-I", "-m", "pytest", "--strict-markers",
-                   "-o", "markers=integration: real subprocess integration",
-                   "-q", "test_stdio_client.py"],
-                  cwd=tests, env=env, check=True,
               )
           PY

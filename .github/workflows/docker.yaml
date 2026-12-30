@@ -47,15 +47,51 @@ jobs:
       - name: Smoke-test artisan-worker image
         run: |
           docker run --rm artisan-worker:ci python - <<'PY'
-          import artisan
-          from artisan.inspection import list_operating_guides, read_operating_guide
+          import json
+          import subprocess
+          import tempfile
+          from pathlib import Path
 
-          catalog = list_operating_guides()
-          assert catalog.origin == "package", catalog.origin
-          assert catalog.artisan_version == artisan.__version__
-          for entry in catalog.topics:
-              guide = read_operating_guide(entry.topic)
-              assert guide.content_bytes == entry.content_bytes
+          import artisan
+          from artisan.skills import discover_skills, read_skill_topic
+          from artisan.visualization import (
+              explain_reuse,
+              inspect_membership,
+              inspect_metrics,
+          )
+
+          skills = discover_skills()
+          assert len(skills) == 5, len(skills)
+          assert all(skill.origin == "package" for skill in skills)
+          assert all(skill.package_version == artisan.__version__ for skill in skills)
+          for skill in skills:
+              topic = read_skill_topic(skill.name)
+              assert topic.origin == "package"
+              assert topic.content_bytes > 0
+
+          payload = json.loads(
+              subprocess.check_output(["artisan", "skills", "list", "--json"], text=True)
+          )
+          assert len(payload["skills"]) == 5
+          with tempfile.TemporaryDirectory() as tmp:
+              target = str(Path(tmp) / ".agents/skills")
+              subprocess.run(
+                  ["artisan", "skills", "sync", "--target-dir", target], check=True
+              )
+              subprocess.run(
+                  ["artisan", "skills", "sync", "--target-dir", target, "--check"],
+                  check=True,
+              )
+
+          op_meta = json.loads(
+              subprocess.check_output(
+                  ["artisan", "op", "describe", "filter", "--json"], text=True
+              )
+          )
+          assert op_meta["name"] == "filter"
+          assert callable(inspect_membership)
+          assert callable(inspect_metrics)
+          assert callable(explain_reuse)
           print("Verified artisan-worker image:", artisan.__version__)
           PY
           docker run --rm \

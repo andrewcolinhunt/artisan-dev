@@ -89,25 +89,18 @@ repos:
       - id: mypy
         files: src|tests
         pass_filenames: false
-        args: ["src/artisan", "src/artisan_mcp", "tests"]
+        args: ["src/artisan", "tests"]
         additional_dependencies:
           - cloudpickle
-          - fastapi==0.135.4
-          - fastmcp>=3.4.0
           - fsspec
-          - griffe
-          - httpx
           - modal==1.4.1
           - pytest
           - pydantic==2.12.5
           - polars>=1.30.0
-          - pydantic-settings
           - python-dotenv
-          - tomli>=2.4,<3
           - xxhash
           - deltalake>=0.14.0
           - rich
-          - typer
 
   # Fix common misspellings in text files.
   - repo: https://github.com/codespell-project/codespell
