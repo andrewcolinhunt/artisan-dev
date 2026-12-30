@@ -12,7 +12,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-from modal_test_volume import InMemoryVolume
+from fixtures.modal_test_volume import InMemoryVolume
 
 from artisan.modal import unit_owner
 from artisan.modal.bindings import PreparedModalImage

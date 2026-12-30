@@ -8,7 +8,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from modal_test_volume import InMemoryVolume  # noqa: F401
+from fixtures.modal_test_volume import InMemoryVolume  # noqa: F401
 
 
 @pytest.fixture(autouse=True)

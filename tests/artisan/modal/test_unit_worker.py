@@ -10,7 +10,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-from modal_test_volume import InMemoryVolume
+from fixtures.modal_test_volume import InMemoryVolume
 from pydantic import ValidationError
 
 from artisan.modal import gpu, transport, unit_worker

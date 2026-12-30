@@ -14,9 +14,9 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from fixtures.modal_test_volume import InMemoryVolume
 from fixtures.retained_inspection import commit_inspection_attempt, inspection_store
 from fsspec.implementations.local import LocalFileSystem
-from modal_test_volume import InMemoryVolume
 
 from artisan import cli
 from artisan.execution.progress import report_progress

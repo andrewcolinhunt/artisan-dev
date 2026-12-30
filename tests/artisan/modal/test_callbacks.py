@@ -10,13 +10,13 @@ from typing import ClassVar
 from unittest.mock import Mock
 
 import pytest
+from fixtures.modal_test_volume import InMemoryVolume
 from fixtures.public_environment import (
     MESSAGE,
     PUBLIC_RUNTIME_ENV,
     REDACTED_MESSAGE,
     RUNTIME_ENV,
 )
-from modal_test_volume import InMemoryVolume
 
 from artisan.composites import CompositeContext, CompositeDefinition
 from artisan.composites.base.compiler import compile_definition
