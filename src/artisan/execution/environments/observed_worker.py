@@ -19,7 +19,7 @@ from artisan.execution.runtime_compatibility import (
 )
 
 if TYPE_CHECKING:
-    from artisan.execution.environments.command_witness import WitnessInvocation
+    from artisan.execution.compute.prepared import ExitClass
     from artisan.execution.local_software import LocalSoftware
     from artisan.schemas.execution.gpu import NativeGPUAllocation
     from artisan.schemas.execution.worker_transport import RuntimeCompatibility
@@ -140,7 +140,6 @@ class ObservedCommandEnvironment:
     target: ObservedWorker
     scratch: Path
     env: Mapping[str, str] = field(default_factory=dict)
-    witness: WitnessInvocation | None = None
     gpu: NativeGPUAllocation | None = None
     local_software: LocalSoftware | None = None
     public_env: tuple[str, ...] = ()
@@ -179,17 +178,15 @@ class ObservedCommandEnvironment:
         if not executable.is_file() or not os.access(executable, os.X_OK):
             msg = "Observed command executable is unavailable"
             raise ValueError(msg)
-        resolved = [str(executable), *command[1:]]
-        if self.witness is not None:
-            resolved = self.witness.wrap(resolved)
-        from artisan.execution.environments.native_gpu import native_gpu_command
-
-        return native_gpu_command(self.gpu, resolved, self.scratch)
+        return [str(executable), *command[1:]]
 
     def prepare_env(self) -> dict[str, str]:
         """Preserve observed activation while replacing owned scratch and injections."""
         from artisan.execution.callback_client import CALLBACK_ENV
-        from artisan.execution.environments.native_gpu import native_gpu_environment
+        from artisan.execution.environments.native_gpu import (
+            native_gpu_environment,
+            native_gpu_library_env,
+        )
         from artisan.execution.progress import PROGRESS_FILE_ENV
 
         home, temporary = self.scratch / "home", self.scratch / "tmp"
@@ -203,6 +200,15 @@ class ObservedCommandEnvironment:
             **native_gpu_environment(self.gpu, self.env),
             **(self.local_software.environment() if self.local_software else {}),
         }
+        env.update(
+            native_gpu_library_env(self.gpu, self.scratch, env.get("LD_LIBRARY_PATH"))
+        )
         for key in (*CALLBACK_ENV, PROGRESS_FILE_ENV):
             env.pop(key, None)
         return env
+
+    def classify_exit(self, return_code: int) -> ExitClass:
+        """Classify a direct execve exit code without an intervening shell."""
+        from artisan.execution.compute.prepared import classify_direct_exit
+
+        return classify_direct_exit(return_code)

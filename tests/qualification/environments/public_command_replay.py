@@ -180,7 +180,7 @@ def qualify(root: Path, runner: LocalRunner) -> dict[str, object]:
 
 
 def qualify_failed_command(root: Path, runner: LocalRunner) -> dict[str, object]:
-    """Require a witnessed nonzero exit, typed failure, owned log and fresh replay."""
+    """Require a classified nonzero exit, typed failure, owned log and fresh replay."""
     root.mkdir()
     source_file = root / "invalid-number.csv"
     source_file.write_text("id,x,y,z,score\n0,not-numeric,1,2,3\n")

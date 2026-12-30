@@ -21,12 +21,7 @@ from artisan.execution.environments.called_operations import (
     ClassifiedCalledOperation,
     callee_definitions,
     classify_called_operations,
-    contract_has_commands,
     seal_callee_payload,
-)
-from artisan.execution.environments.command_witness import (
-    lookup_command_witness,
-    verify_command_witness,
 )
 from artisan.execution.environments.container_launch import (
     PreparedContainerCommandEnvironment,
@@ -74,7 +69,6 @@ from artisan.schemas.execution.called_operations import (
     IsolatedLocalCalledOperation,
     PreparedCalledOperation,
 )
-from artisan.schemas.execution.command_witness import PreparedCommandWitness
 from artisan.schemas.execution.container_environment import (
     ContainerLauncherIdentity,
     PreparedOCIEnvironment,
@@ -158,7 +152,6 @@ class PreparedLocalBindings:
     container_runtime: DockerRuntime | ApptainerRuntime | None = None
     container_launcher: ContainerLauncherIdentity | None = None
     gpu_driver: GPUDriverIdentity | None = None
-    command_witness: PreparedCommandWitness | None = None
     native_gpu: NativeGPUAllocation | None = None
     application_modules: tuple[str, ...] = ()
     cache_root: Path | None = None
@@ -306,8 +299,6 @@ class PreparedLocalBindings:
             }
         if self.gpu_driver is not None:
             descriptor["gpu_driver"] = self.gpu_driver.model_dump(mode="json")
-        if self.command_witness is not None:
-            descriptor["command_witness"] = self.command_witness.digest
         if self.native_gpu is not None:
             descriptor["native_gpu"] = self.native_gpu.software_descriptor()
         return hashlib.sha256(
@@ -413,16 +404,6 @@ class PreparedLocalBindings:
                 msg = "One native prefix cannot have conflicting prepared identities"
                 raise ValueError(msg)
             targets[location] = target
-        has_commands = bool(self.tools) or any(
-            contract_has_commands(item.contract)
-            for item in self.called_operations
-            if isinstance(item, InProcessCalledOperation)
-        )
-        if has_commands != (self.command_witness is not None):
-            msg = "Command assignments require exact prepared exit-witness coverage"
-            raise ValueError(msg)
-        if self.command_witness is not None:
-            verify_command_witness(self.command_witness)
         for target in targets.values():
             verify_native_environment(target)
         if (
@@ -563,7 +544,6 @@ class PreparedLocalBindings:
             runtime_env=runtime_env,
             public_runtime_env=public_runtime_env,
             working_root=working_root,
-            command_witness=self.command_witness,
             native_gpu=self.native_gpu,
             local_software=local_sw,
             external_files=self.external_files,
@@ -615,18 +595,15 @@ class PreparedLocalBindings:
                 public_runtime_env=public_runtime_env,
                 sensitive_values=self.diagnostic_sensitive_values,
                 gpu=self.native_gpu,
-                command_environment=lambda sandbox,
-                witness: PreparedContainerCommandEnvironment(
+                command_environment=lambda sandbox: PreparedContainerCommandEnvironment(
                     target,
                     runtime,
                     sandbox,
                     runtime_env,
                     input_files,
-                    witness,
-                    external_files,
-                    public_runtime_env,
+                    external_files=external_files,
+                    public_env=public_runtime_env,
                 ),
-                witness=self.command_witness,
             )
         local = (
             LocalSoftware(
@@ -645,7 +622,6 @@ class PreparedLocalBindings:
             system_env=self.system_env,
             runtime_env=runtime_env,
             public_runtime_env=public_runtime_env,
-            witness=self.command_witness,
             sensitive_values=self.diagnostic_sensitive_values,
             gpu=self.native_gpu,
             local_software=local,
@@ -811,7 +787,6 @@ def _bind_isolated_local_callee(
             if callee_runtime is not None
             else None
         ),
-        command_witness=(lookup_command_witness(cache_root) if callee_tools else None),
         native_gpu=callee_gpu,
         application_modules=application_modules,
         cache_root=cache_root,
@@ -935,30 +910,28 @@ def bind_local_software(
             msg = "Container tools cannot expand the native GPU allocation"
             raise ValueError(msg)
         runtime = replace(runtime, gpu_devices=selected)
-    has_commands = bool(tools) or any(
-        contract_has_commands(item.contract)
-        for item in called
-        if isinstance(item, InProcessCalledOperation)
-    )
     bindings = PreparedLocalBindings(
-        worker,
-        tools,
-        pixi,
-        system_env,
-        LocalLauncherIdentity.capture(pixi, system_env)
-        if isinstance(worker, PreparedNativeEnvironment)
-        or any(isinstance(tool.target, PreparedNativeEnvironment) for tool in tools)
-        else None,
-        runtime,
-        runtime.identity() if runtime is not None else None,
-        capture_gpu_driver(runtime.gpu_devices) if runtime is not None else None,
-        lookup_command_witness(cache_root) if has_commands else None,
-        native_gpu,
-        application_modules,
-        cache_root,
-        frozen_external,
-        called,
-        effective_parent_resources.time_limit_seconds,
+        worker=worker,
+        tools=tools,
+        pixi=pixi,
+        system_env=system_env,
+        launcher=(
+            LocalLauncherIdentity.capture(pixi, system_env)
+            if isinstance(worker, PreparedNativeEnvironment)
+            or any(isinstance(tool.target, PreparedNativeEnvironment) for tool in tools)
+            else None
+        ),
+        container_runtime=runtime,
+        container_launcher=runtime.identity() if runtime is not None else None,
+        gpu_driver=(
+            capture_gpu_driver(runtime.gpu_devices) if runtime is not None else None
+        ),
+        native_gpu=native_gpu,
+        application_modules=application_modules,
+        cache_root=cache_root,
+        external_files=frozen_external,
+        called_operations=called,
+        time_limit_seconds=effective_parent_resources.time_limit_seconds,
     )
     bindings.verify(plan)
     return bindings

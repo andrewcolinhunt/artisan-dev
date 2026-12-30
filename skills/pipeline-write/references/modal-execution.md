@@ -167,9 +167,9 @@ submission:
 
 ## Parallel multi-family preparation
 
-When preparing multiple tool-family apps, warm the shared worker and command
-witness base image serially first (for example, prepare the worker-only family
-before tool families), then fan out the remaining families in separate `spawn`
+When preparing multiple tool-family apps, warm the shared worker base image
+serially first (for example, prepare the worker-only family before tool
+families), then fan out the remaining families in separate `spawn`
 subprocesses with `max_tasks_per_child=1`. Fresh `spawn` workers isolate Modal's
 process-global SDK state and `MODAL_IMAGE_BUILDER_VERSION`.
 
@@ -208,7 +208,7 @@ def prepare_families(
     max_workers: int = 4,
 ) -> None:
     manifest = str(worker_manifest.resolve())
-    # Warm the shared worker/witness layers serially before parallel tool builds.
+    # Warm the shared worker layers serially before parallel tool builds.
     _prepare_family(manifest, base_family[0], environment_name, base_family[1])
     ctx = multiprocessing.get_context("spawn")
     with ProcessPoolExecutor(

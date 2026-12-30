@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import shutil
 import subprocess
 import tempfile
 from collections.abc import Sequence
@@ -26,9 +25,7 @@ from artisan.modal.runtime import capture_modal_runtime
 from artisan.orchestration.runner_api import (
     ContainerBuildInputs,
     Environment,
-    PreparedCommandWitness,
     capture_container_inputs,
-    prepare_command_witness,
     verify_container_source,
     write_container_payload,
     write_worker_code_payload,
@@ -70,7 +67,6 @@ class _StagedLayers:
     worker_code_dir: Path | None
     worker_binding_file: Path | None
     layout_file: Path
-    witness_file: Path
     entrypoint_file: Path
     activation_file: Path
     recipe_digest: str
@@ -109,7 +105,6 @@ def _capture(
     tools: Sequence[Environment],
     directory: Path,
     cache_root: Path,
-    witness: PreparedCommandWitness,
 ) -> tuple[ImageLayout, tuple[tuple[Environment, ContainerBuildInputs, Path], ...]]:
     captured: list[tuple[Environment, ContainerBuildInputs, Path]] = []
     declarations: list[Environment] = []
@@ -137,9 +132,6 @@ def _capture(
         worker_entrypoint_sha256=hashlib.sha256(
             Path(__file__).with_name("_worker_entrypoint.py").read_bytes()
         ).hexdigest(),
-        witness=witness.model_copy(
-            update={"executable": Path("/opt/artisan/command-witness")}
-        ),
     )
     if any(inputs.pixi_sha256 != layout.pixi_sha256 for _, inputs, _ in captured):
         message = "Pixi changed while capturing image requirements"
@@ -151,7 +143,6 @@ def _stage_layers(
     directory: Path,
     layout: ImageLayout,
     captures: tuple[tuple[Environment, ContainerBuildInputs, Path], ...],
-    witness: PreparedCommandWitness,
 ) -> _StagedLayers:
     by_source = {
         inputs.captured.source.digest: (inputs, context)
@@ -210,9 +201,6 @@ def _stage_layers(
     layout_file = runtime_dir / "layout.json"
     layout_file.write_text(layout.model_dump_json())
     layout_file.chmod(0o644)
-    witness_file = runtime_dir / "command-witness"
-    shutil.copyfile(witness.executable, witness_file)
-    witness_file.chmod(0o555)
     entrypoint = Path(__file__).with_name("_worker_entrypoint.py").read_bytes()
     if hashlib.sha256(entrypoint).hexdigest() != layout.worker_entrypoint_sha256:
         msg = "Worker startup resource changed during preparation"
@@ -232,7 +220,6 @@ def _stage_layers(
         worker_code_dir=worker_code_dir,
         worker_binding_file=worker_binding_file,
         layout_file=layout_file,
-        witness_file=witness_file,
         entrypoint_file=entrypoint_file,
         activation_file=activation_file,
         recipe_digest=recipe_digest,
@@ -292,7 +279,6 @@ def _image(
 
     image = (
         image.add_local_file(staged.layout_file, str(LAYOUT_FILE), copy=True)
-        .add_local_file(staged.witness_file, "/opt/artisan/command-witness", copy=True)
         .add_local_file(staged.entrypoint_file, str(ENTRYPOINT), copy=True)
         .add_local_file(staged.activation_file, str(CONFIG), copy=True)
     )
@@ -332,13 +318,12 @@ def prepare_image(
         message = "Modal base image must use an immutable registry digest"
         raise ValueError(message)
     cache_root.mkdir(parents=True, exist_ok=True)
-    witness = prepare_command_witness(cache_root)
     with tempfile.TemporaryDirectory(
         prefix="modal-image-", dir=cache_root
     ) as temporary:
         directory = Path(temporary)
-        layout, captures = _capture(worker, tools, directory, cache_root, witness)
-        staged = _stage_layers(directory, layout, captures, witness)
+        layout, captures = _capture(worker, tools, directory, cache_root)
+        staged = _stage_layers(directory, layout, captures)
         image = _image(layout, staged, captures[0][2] / "pixi", base_image)
         app = modal.App()
         describe = app.function(

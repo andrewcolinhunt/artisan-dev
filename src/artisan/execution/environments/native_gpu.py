@@ -29,10 +29,6 @@ _DRIVER_LIBRARIES: tuple[GPUDriverLibraryName, ...] = (
 )
 _DRIVER_ROOT = Path("/lib/x86_64-linux-gnu")
 _SHELL = Path("/bin/sh")
-_DRIVER_LAUNCH = (
-    'LD_LIBRARY_PATH="$1${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; '
-    'export LD_LIBRARY_PATH; shift; exec "$@"'
-)
 
 
 def resolve_container_gpu_devices(devices: tuple[str, ...] | None) -> tuple[str, ...]:
@@ -198,12 +194,10 @@ def native_gpu_environment(
     return values
 
 
-def native_gpu_command(
-    allocation: NativeGPUAllocation | None, command: list[str], scratch: Path
-) -> list[str]:
-    """Prepend only measured driver names to the selected activation's library path."""
-    if allocation is None:
-        return command
+def prepare_native_gpu_driver_dir(
+    allocation: NativeGPUAllocation, scratch: Path
+) -> Path:
+    """Populate an owned scratch directory with symlinks to measured driver libraries."""
     directory = scratch / "gpu-driver"
     if (
         not directory.is_absolute()
@@ -226,7 +220,24 @@ def native_gpu_command(
                 raise ValueError(msg)
         else:
             path.symlink_to(library.path)
-    return [str(_SHELL), "-c", _DRIVER_LAUNCH, "artisan-gpu", str(directory), *command]
+    return directory
+
+
+def native_gpu_library_env(
+    allocation: NativeGPUAllocation | None,
+    scratch: Path,
+    existing_ld_library_path: str | None = None,
+) -> dict[str, str]:
+    """Return LD_LIBRARY_PATH prepending only measured driver symlinks."""
+    if allocation is None:
+        return {}
+    directory = prepare_native_gpu_driver_dir(allocation, scratch)
+    value = (
+        f"{directory}:{existing_ld_library_path}"
+        if existing_ld_library_path
+        else str(directory)
+    )
+    return {"LD_LIBRARY_PATH": value}
 
 
 if __name__ == "__main__":

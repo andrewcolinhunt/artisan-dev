@@ -75,7 +75,6 @@ from artisan.schemas.execution.called_operations import (
     IsolatedLocalCalledOperation,
     PreparedCalledOperation,
 )
-from artisan.schemas.execution.command_witness import PreparedCommandWitness
 from artisan.schemas.execution.gpu import NativeGPUAllocation
 from artisan.schemas.execution.prepared_environment import PreparedNativeEnvironment
 from artisan.schemas.specs.input_models import FrozenInputContext
@@ -415,7 +414,6 @@ class CallbackRouter:
     runtime_env: Mapping[str, str]
     working_root: Path
     public_runtime_env: tuple[str, ...] = ()
-    command_witness: PreparedCommandWitness | None = None
     native_gpu: NativeGPUAllocation | None = None
     local_software: LocalSoftware | None = None
     external_files: Mapping[str, PreparedExternalFiles] = field(default_factory=dict)
@@ -488,7 +486,6 @@ class CallbackRouter:
                 system_env=self.system_env,
                 runtime_env=self.runtime_env,
                 public_runtime_env=self.public_runtime_env,
-                witness=self.command_witness,
                 sensitive_values=self.sensitive_values,
                 gpu=self.native_gpu,
                 local_software=self.local_software,

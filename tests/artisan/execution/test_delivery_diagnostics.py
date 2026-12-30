@@ -185,7 +185,7 @@ class _DirectSoftware:
             pixi=Path("unused-test-launcher"),
             system_env=Path("/usr/bin/env"),
             runtime_env=runtime_env,
-            command_environment=lambda _root, _witness: IdentityCommandEnvironment(
+            command_environment=lambda _root: IdentityCommandEnvironment(
                 env=runtime_env, public_env=public_runtime_env
             ),
         )
@@ -811,7 +811,7 @@ def test_execute_assignment_records_and_persists_observed_gpu_host(
             pixi=pixi,
             system_env=Path("/usr/bin/env"),
             runtime_env={},
-            command_environment=lambda _root, _witness: IdentityCommandEnvironment(),
+            command_environment=lambda _root: IdentityCommandEnvironment(),
             gpu=self.native_gpu,
         ),
     )

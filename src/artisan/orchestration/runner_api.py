@@ -29,10 +29,6 @@ from artisan.execution.environments.called_operations import (
     seal_callee_payload,
     strip_isolated_called_operations,
 )
-from artisan.execution.environments.command_witness import (
-    prepare_command_witness,
-    verify_command_witness,
-)
 from artisan.execution.environments.container_runtime import ApptainerRuntime
 from artisan.execution.environments.container_source import (
     ContainerBuildInputs,
@@ -99,7 +95,6 @@ from artisan.schemas.execution.called_operations import (
     PreparedCalledOperation,
     PreparedCalleePayload,
 )
-from artisan.schemas.execution.command_witness import PreparedCommandWitness
 from artisan.schemas.execution.container_environment import (
     ContainerLauncherIdentity,
     PreparedSIFEnvironment,
@@ -182,7 +177,6 @@ __all__ = [
     "PreparedAssignmentSoftware",
     "PreparedCalledOperation",
     "PreparedCalleePayload",
-    "PreparedCommandWitness",
     "PreparedExternalFiles",
     "PreparedLocalBindings",
     "PreparedNativeEnvironment",
@@ -216,13 +210,11 @@ __all__ = [
     "observed_controller_sources",
     "observed_definition_sources",
     "overlay_package_versions",
-    "prepare_command_witness",
     "seal_callee_payload",
     "select_runtime_compatibility",
     "select_tool_environments",
     "serialize_worker_call",
     "strip_isolated_called_operations",
-    "verify_command_witness",
     "verify_container_source",
     "verify_native_environment",
     "verify_native_gpu_loader",

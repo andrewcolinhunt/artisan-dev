@@ -13,7 +13,6 @@ from artisan.orchestration.runner_api import (
     PreparedNativeEnvironment,
     capture_runtime_compatibility,
     select_runtime_compatibility,
-    verify_command_witness,
     verify_native_environment,
     verify_wheel_installation,
 )
@@ -25,8 +24,6 @@ def startup(package_names: tuple[str, ...] = ()) -> str:
     if not Path(sys.executable).resolve().is_relative_to(layout.worker.prefix):
         message = "Modal did not start the prepared worker interpreter"
         raise ValueError(message)
-    if layout.witness is not None:
-        verify_command_witness(layout.witness)
     targets = []
     for environment in layout.environments:
         target = PreparedNativeEnvironment(

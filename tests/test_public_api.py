@@ -177,7 +177,6 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
         "PreparedAssignmentSoftware",
         "PreparedCalledOperation",
         "PreparedCalleePayload",
-        "PreparedCommandWitness",
         "PreparedExternalFiles",
         "PreparedLocalBindings",
         "PreparedNativeEnvironment",
@@ -211,13 +210,11 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
         "observed_controller_sources",
         "observed_definition_sources",
         "overlay_package_versions",
-        "prepare_command_witness",
         "seal_callee_payload",
         "select_runtime_compatibility",
         "select_tool_environments",
         "serialize_worker_call",
         "strip_isolated_called_operations",
-        "verify_command_witness",
         "verify_container_source",
         "verify_native_environment",
         "verify_native_gpu_loader",
@@ -566,6 +563,9 @@ def test_public_facades_import_in_fresh_worker_and_storage_orders(first: str) ->
         "artisan.schemas.operation_config.compute",
         "artisan.schemas.operation_config.environment_spec",
         "artisan.schemas.operation_config.execute_environment",
+        "artisan.execution.environments.command_witness",
+        "artisan.execution.environments.external_preflight",
+        "artisan.schemas.execution.command_witness",
     ],
 )
 def test_replaced_execution_modules_are_absent(module_name: str) -> None:
@@ -586,7 +586,15 @@ def test_replaced_execution_modules_are_absent(module_name: str) -> None:
         ("artisan.orchestration.runners", ("Runner", "RunnerBase", "resolve_runner")),
         (
             "artisan.orchestration.runner_api",
-            ("RunnerBase", "LifecycleRouter", "ExecutionUnit", "UnitResult"),
+            (
+                "RunnerBase",
+                "LifecycleRouter",
+                "ExecutionUnit",
+                "UnitResult",
+                "PreparedCommandWitness",
+                "prepare_command_witness",
+                "verify_command_witness",
+            ),
         ),
     ],
 )

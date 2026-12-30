@@ -279,10 +279,9 @@ def test_image_builder_places_activation_before_sdk_command(
     code_dir = tmp_path / "code-dir"
     code_dir.mkdir()
     layout_file = tmp_path / "layout.json"
-    witness_file = tmp_path / "witness"
     entrypoint_file = tmp_path / "entrypoint.py"
     activation_file = tmp_path / "activation.json"
-    for f in (layout_file, witness_file, entrypoint_file, activation_file):
+    for f in (layout_file, entrypoint_file, activation_file):
         f.write_bytes(b"x")
     tool_env = next(
         e for e in prepared[0].startup.layout.environments if not e.is_worker
@@ -293,7 +292,6 @@ def test_image_builder_places_activation_before_sdk_command(
         worker_code_dir=code_dir,
         worker_binding_file=None,
         layout_file=layout_file,
-        witness_file=witness_file,
         entrypoint_file=entrypoint_file,
         activation_file=activation_file,
         recipe_digest="a" * 64,
@@ -330,7 +328,6 @@ def test_image_builder_places_activation_before_sdk_command(
         worker_code_dir=None,
         worker_binding_file=binding_file,
         layout_file=layout_file,
-        witness_file=witness_file,
         entrypoint_file=entrypoint_file,
         activation_file=activation_file,
         recipe_digest="b" * 64,
@@ -505,8 +502,6 @@ def test_payload_binds_wrapper_and_derived_config(
     layout = prepared[0].startup.layout.model_copy(
         update={"worker_entrypoint_sha256": _sha(Path(entry.__file__))}
     )
-    witness = SimpleNamespace(executable=tmp_path / "witness")
-    witness.executable.write_bytes(b"measured witness")
     captures = []
     for index, environment in enumerate(layout.environments):
         context = tmp_path / str(index)
@@ -538,7 +533,7 @@ def test_payload_binds_wrapper_and_derived_config(
     monkeypatch.setattr(preparation, "write_container_payload", write_payload)
     monkeypatch.setattr(preparation, "write_worker_deps_payload", write_deps)
     monkeypatch.setattr(preparation, "write_worker_code_payload", write_code)
-    staged = preparation._stage_layers(tmp_path, layout, tuple(captures), witness)
+    staged = preparation._stage_layers(tmp_path, layout, tuple(captures))
     resource = staged.entrypoint_file.read_bytes()
     activation = staged.activation_file.read_bytes()
     assert resource == Path(entry.__file__).read_bytes()
@@ -547,7 +542,6 @@ def test_payload_binds_wrapper_and_derived_config(
     assert staged.worker_binding_file is not None
     assert len(staged.tool_dirs) == 1
     assert (staged.tool_dirs[0][1] / "payload.tar.xz").stat().st_mode & 0o777 == 0o644
-    assert staged.witness_file.stat().st_mode & 0o777 == 0o555
     expected_digest = hashlib.sha256(
         b"\0".join(
             [

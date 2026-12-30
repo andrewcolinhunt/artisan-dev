@@ -9,14 +9,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from artisan.execution.compute.prepared import freeze_runtime_injections
-from artisan.execution.environments.command_witness import WitnessInvocation
+from artisan.execution.compute.prepared import (
+    ExitClass,
+    ShellExitMarker,
+    classify_container_fallback_exit,
+    freeze_runtime_injections,
+)
 from artisan.execution.environments.container_runtime import (
     ApptainerRuntime,
     DockerRuntime,
 )
 from artisan.execution.environments.container_source import CONTAINER_PIXI
-from artisan.execution.environments.external_preflight import write_external_preflight
 from artisan.execution.progress import PROGRESS_FILE_ENV
 from artisan.schemas.artifact.external_descriptor import PreparedExternalFiles
 from artisan.schemas.execution.container_environment import (
@@ -38,7 +41,7 @@ def validate_container_bind_path(
 
 
 def container_executable(target: PreparedNativeEnvironment, name: str) -> str:
-    """Select a prefix path; the command witness resolves it inside the container."""
+    """Select an executable path confined to the prepared container prefix."""
     path = Path(name)
     if not path.is_absolute():
         path = target.prefix / "bin" / path
@@ -58,9 +61,10 @@ class PreparedContainerCommandEnvironment:
     sandbox: Path
     env: Mapping[str, str] = field(default_factory=dict)
     input_files: tuple[Path, ...] = ()
-    witness: WitnessInvocation | None = None
     external_files: tuple[PreparedExternalFiles, ...] = ()
     public_env: tuple[str, ...] = ()
+    use_exit_marker: bool = True
+    exit_marker: ShellExitMarker | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "env", freeze_runtime_injections(self.env))
@@ -73,6 +77,12 @@ class PreparedContainerCommandEnvironment:
         ):
             msg = "Prepared target and container launcher disagree"
             raise ValueError(msg)
+        if self.use_exit_marker and self.exit_marker is None:
+            object.__setattr__(
+                self, "exit_marker", ShellExitMarker.for_scratch(self.scratch)
+            )
+        elif not self.use_exit_marker:
+            object.__setattr__(self, "exit_marker", None)
 
     @property
     def cancellation_scope(self) -> Literal["process_group", "external"]:
@@ -108,23 +118,11 @@ class PreparedContainerCommandEnvironment:
         if not working.is_relative_to(self.sandbox / "execute"):
             msg = "Container working directory must be inside this invocation's execute directory"
             raise ValueError(msg)
-        if self.witness is None:
-            msg = "Prepared container commands require a command witness"
-            raise ValueError(msg)
         executable = container_executable(self.native, command[0])
-        access = (
-            write_external_preflight(
-                self.external_files,
-                self.sandbox / "external-access" / f"{self.witness.nonce}.bin",
-            )
-            if self.external_files
-            else None
-        )
-        resolved = self.witness.wrap(
-            [executable, *command[1:]],
-            prefix=self.native.prefix,
-            external_access=access,
-        )
+        mounts = self._mounts(working)
+        resolved = [executable, *command[1:]]
+        if self.exit_marker is not None:
+            resolved = self.exit_marker.wrap(resolved)
         values = {
             "HOME": str(self.scratch / "home"),
             "TMPDIR": str(self.scratch / "tmp"),
@@ -164,7 +162,6 @@ class PreparedContainerCommandEnvironment:
             *[f"{key}={value}" for key, value in values.items()],
             *resolved,
         ]
-        mounts = self._mounts(working)
         if docker_uid is not None:
             assert isinstance(self.target, PreparedOCIEnvironment)
             payload = [
@@ -229,8 +226,6 @@ class PreparedContainerCommandEnvironment:
             working: False,
             self.scratch: False,
         }
-        if self.witness is not None:
-            mounts[self.witness.target.executable] = True
         for path in mounts:
             validate_container_bind_path(path, self.runtime)
             if (
@@ -271,8 +266,6 @@ class PreparedContainerCommandEnvironment:
             self.native.workspace,
             *self.input_files,
         }
-        if self.witness is not None:
-            protected.add(self.witness.target.executable)
         for root in roots:
             if not root.is_dir() or root.resolve(strict=True) != root:
                 msg = "External container mounts require canonical installation roots"
@@ -305,3 +298,9 @@ class PreparedContainerCommandEnvironment:
                 APPTAINER_CONFIGDIR=str(self.scratch / "config"),
             )
         return environment
+
+    def classify_exit(self, return_code: int) -> ExitClass:
+        """Classify container exit using the shell marker or container exit code fallback."""
+        if self.exit_marker is not None:
+            return self.exit_marker.classify(return_code)
+        return classify_container_fallback_exit(return_code)

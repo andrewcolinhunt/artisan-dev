@@ -440,7 +440,7 @@ def test_prepared_router_records_its_actual_generated_command(tmp_path):
         pixi=tmp_path / "unused-pixi",
         system_env=tmp_path / "unused-env",
         runtime_env={},
-        command_environment=lambda scratch, witness: IdentityCommandEnvironment(),
+        command_environment=lambda scratch: IdentityCommandEnvironment(),
     )
     with (
         capture_commands(operation) as recorder,

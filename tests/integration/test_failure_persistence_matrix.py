@@ -281,7 +281,7 @@ def test_cancelled_steps_report_the_reasons_that_were_stored(
 def test_unqualified_command_exit_does_not_claim_scientific_failure(
     pipeline_env: dict[str, str],
 ) -> None:
-    """A command without the prepared exit witness remains infrastructure evidence."""
+    """A command without exit classification remains infrastructure evidence."""
     from artisan.orchestration.engine.retained_execution_query import (
         read_retained_execution_membership,
     )

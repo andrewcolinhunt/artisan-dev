@@ -47,7 +47,6 @@ from artisan.execution.environments.source_membership import source_membership
 from artisan.execution.exceptions import AssignmentExecutionError
 from artisan.execution.local_software import LocalSoftware
 from artisan.execution.scientific_failure import assignment_science
-from artisan.schemas.execution.command_witness import PreparedCommandWitness
 from artisan.schemas.execution.gpu import (
     GPUDriverIdentity,
     GPUDriverLibrary,
@@ -517,7 +516,7 @@ def test_activation_rejects_invalid_records_and_immediate_rewrites(
     assert first_env == second_env
 
 
-def test_static_activation_keeps_redaction_witness_gpu_and_subtree_reaping(
+def test_static_activation_keeps_redaction_direct_exec_gpu_and_subtree_reaping(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     declaration = _create_offline_workspace(
@@ -554,36 +553,13 @@ def test_static_activation_keeps_redaction_witness_gpu_and_subtree_reaping(
     assert "super-secret-token" not in text
     assert "<redacted>" in text
 
-    # 3. WitnessInvocation + PreparedExecuteRouter with static activation.
-    witness_bin = tmp_path / "stub-witness"
-    witness_bin.write_text(
-        f"#!{sys.executable}\n"
-        "import json, subprocess, sys\n"
-        "from pathlib import Path\n"
-        "receipt, nonce, *cmd = sys.argv[1:]\n"
-        "res = subprocess.run(cmd)\n"
-        'Path(receipt).write_text(json.dumps({"nonce": nonce, "kind": "exit", "code": res.returncode}))\n'
-        "sys.exit(res.returncode)\n",
-        encoding="utf-8",
-    )
-    witness_bin.chmod(0o755)
-    witness = PreparedCommandWitness(
-        executable=witness_bin,
-        architecture="x86_64",
-        source_sha256="a" * 64,
-        binary_sha256="b" * 64,
-        recipe_sha256="c" * 64,
-        builder_digest="d" * 64,
-        compiler_version="stub",
-        compiler_files=(),
-    )
+    # 3. Direct exec + PreparedExecuteRouter with static activation.
     router = PreparedExecuteRouter(
         target,
         pixi=pixi,
         system_env=system_env,
         runtime_env={"SELECTED_SECRET": "super-secret-token", "SLURM_PROCID": "0"},
         public_runtime_env=("SLURM_PROCID",),
-        witness=witness,
     )
     op = SimpleNamespace(
         is_command_op=lambda: True,
@@ -603,7 +579,7 @@ def test_static_activation_keeps_redaction_witness_gpu_and_subtree_reaping(
     assert "out:public-activation-token part 10" in str(exec_err.value)
     assert "super-secret-token" not in str(exec_err.value)
 
-    # 4. native_gpu_command preserves activation LD_LIBRARY_PATH after <scratch>/gpu-driver.
+    # 4. Native GPU env preserves activation LD_LIBRARY_PATH after <scratch>/gpu-driver with direct exec.
     driver_dir = tmp_path / "host-gpu"
     driver_dir.mkdir()
     libs = []
@@ -633,8 +609,10 @@ def test_static_activation_keeps_redaction_witness_gpu_and_subtree_reaping(
         target, pixi, system_env, gpu_scratch, gpu=allocation
     )
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "all")
+    gpu_argv = gpu_adapter.wrap_command(["envdump"])
+    assert gpu_argv == [str(target.prefix / "bin/envdump")]
     gpu_proc = subprocess.run(
-        gpu_adapter.wrap_command(["envdump"]),
+        gpu_argv,
         env=gpu_adapter.prepare_env(),
         capture_output=True,
         check=True,

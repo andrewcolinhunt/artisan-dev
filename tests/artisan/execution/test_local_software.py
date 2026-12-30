@@ -17,8 +17,7 @@ from artisan.execution.compute.prepared import (
     PreparedExecuteRouter,
     freeze_runtime_injections,
 )
-from artisan.execution.environments.command_witness import lookup_command_witness
-from artisan.execution.environments.native import lookup_native_environment
+from artisan.execution.environments.native import prepare_native_environment
 from artisan.execution.environments.observed_worker import (
     ObservedCommandEnvironment,
     observe_current_worker,
@@ -181,18 +180,16 @@ def test_observed_worker_does_not_capture_internal_software_locator(
 
 @pytest.fixture
 def qualified_software(tmp_path: Path) -> LocalSoftware:
-    cache = os.environ.get("ARTISAN_TEST_PREPARED_CACHE")
-    if cache is None:
-        pytest.skip("Explicit existing command-witness qualification cache required")
     source = local_software()
-    lookup_command_witness(Path(cache))
+    cache = tmp_path / "prepared-cache"
+    cache.mkdir()
     launchers = tmp_path / "selected-launchers"
     launchers.mkdir()
     pixi, system_env = launchers / "pixi", launchers / "env"
     pixi.symlink_to(source.pixi)
     system_env.symlink_to(source.system_env)
     return LocalSoftware(
-        Path(cache).resolve(),
+        cache.resolve(),
         pixi,
         system_env,
         {"SERVICE_TOKEN": "qualified-synthetic"},
@@ -206,11 +203,41 @@ def test_managed_python_calls_operation_with_real_command_binding(
     monkeypatch: pytest.MonkeyPatch,
     kind: str,
 ) -> None:
+    extra_args: list[str] = []
     if kind == "prepared":
-        lookup_native_environment(
-            lightweight_commands.PreparedCommandProbe().environment,
-            cache_root=qualified_software.cache_root,
+        if sys.platform != "linux":
+            pytest.skip("Native preparation requires Linux")
+        import yaml  # type: ignore[import-untyped]
+
+        from artisan.execution.environments.pixi import run_pixi
+        from artisan.schemas.operation_config.environment import Environment
+
+        source_dir = tmp_path / "prepared-tool"
+        source_dir.mkdir()
+        manifest = source_dir / "pixi.toml"
+        manifest.write_text(
+            "[workspace]\n"
+            'name = "local-sw-probe"\n'
+            "channels = []\n"
+            'platforms = ["linux-64"]\n'
+            'requires-pixi = "==0.83.0"\n',
+            encoding="utf-8",
         )
+        run_pixi(["lock", "--no-config"], manifest)
+        lock_path = source_dir / "pixi.lock"
+        lock_doc = yaml.safe_load(lock_path.read_text(encoding="utf-8"))
+        for plat in lock_doc["platforms"]:
+            lock_doc["environments"]["default"]["packages"].setdefault(plat["name"], [])
+        lock_path.write_text(yaml.safe_dump(lock_doc), encoding="utf-8")
+        target = prepare_native_environment(
+            Environment.from_pixi(manifest), cache_root=qualified_software.cache_root
+        )
+        bin_dir = target.prefix / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        tool_bin = bin_dir / "probe-tool"
+        tool_bin.write_text('#!/bin/sh\necho ok > "$1"\n', encoding="utf-8")
+        tool_bin.chmod(0o755)
+        extra_args.append(str(manifest))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "unprepared-cache"))
     worker = observe_current_worker(TRANSPORT_PACKAGES)
     environment = ObservedCommandEnvironment(
@@ -228,6 +255,7 @@ def test_managed_python_calls_operation_with_real_command_binding(
                 str(Path(lightweight_commands.__file__)),
                 kind,
                 str(tmp_path / "child-command"),
+                *extra_args,
             ],
         )
     measured = json.loads(result.stdout)
@@ -241,7 +269,7 @@ def test_managed_python_calls_operation_with_real_command_binding(
         assert measured["values"]["executable"] == sys.executable
         assert measured["values"]["token"] == "qualified-synthetic"
     else:
-        assert measured["values"] == {"compiler_ran": True}
+        assert measured["values"] == {"probe_ran": True}
 
 
 @pytest.mark.parametrize("phase", ["preprocess", "execute", "postprocess"])

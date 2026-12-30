@@ -173,15 +173,12 @@ def test_prepare_deduplicates_tool_sources_and_qualifies_worker_explicitly(
         f"{MODULE}.controller_worker_sources", lambda *_, **kw: (("application",), {})
     )
     qualification = Mock(return_value=worker)
-    witness = Mock()
-    monkeypatch.setattr(f"{MODULE}.prepare_command_witness", witness)
     monkeypatch.setattr(f"{MODULE}.prepare_worker_qualification", qualification)
     resolved = Mock()
     monkeypatch.setattr(LocalRunner, "resolve", resolved)
     runner.prepare(Transform, params={"add": 9})
     assert prepared == [runner.environment, tool]
     qualification.assert_called_once()
-    witness.assert_called_once_with(runner.cache_root)
     resolved.assert_called_once()
     assert not runner.cache_root.exists()
 
@@ -243,7 +240,6 @@ def test_default_constructor_observes_nothing_and_resolve_never_provisions(
         "lookup_native_environment",
         "prepare_worker_qualification",
         "lookup_worker_qualification",
-        "prepare_command_witness",
     ):
         monkeypatch.setattr(
             f"{MODULE}.{function}",

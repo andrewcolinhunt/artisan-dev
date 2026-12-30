@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-from artisan.execution.environments.command_witness import WitnessInvocation
+from artisan.execution.compute.prepared import EXIT_MARKER_SNIPPET
 from artisan.execution.environments.container_launch import (
     PreparedContainerCommandEnvironment,
     container_executable,
@@ -21,7 +21,6 @@ from artisan.execution.environments.container_runtime import (
     DockerRuntime,
     capture_gpu_driver,
 )
-from artisan.schemas.execution.command_witness import PreparedCommandWitness
 from artisan.schemas.execution.container_environment import (
     PreparedOCIEnvironment,
     PreparedSIFEnvironment,
@@ -51,16 +50,11 @@ def test_docker_launch_supplies_user_lookup_for_numeric_uid(
     sandbox = tmp_path / "invocation"
     execute = sandbox / "execute"
     execute.mkdir(parents=True)
-    witness = _witness(sandbox)
-    environment = PreparedContainerCommandEnvironment(
-        oci, docker, sandbox, injections, witness=witness
-    )
+    environment = PreparedContainerCommandEnvironment(oci, docker, sandbox, injections)
     argv = environment.wrap_command(["python"], str(execute))
 
     assert argv[argv.index("--user") + 1] == "45678:45679"
-    activated = argv[
-        argv.index("--environment") + 3 : argv.index(str(witness.target.executable))
-    ]
+    activated = argv[argv.index("--environment") + 3 : argv.index("/bin/sh")]
     values = dict(item.split("=", 1) for item in activated)
     assert values["USER"] == injections.get("USER", "uid-45678")
     assert values.get("LOGNAME") == injections.get("LOGNAME")
@@ -70,22 +64,6 @@ def test_docker_launch_supplies_user_lookup_for_numeric_uid(
         text=True,
     )
     assert observed.strip() == expected_user
-
-
-def _witness(sandbox: Path) -> WitnessInvocation:
-    return WitnessInvocation(
-        PreparedCommandWitness(
-            executable=sandbox.parent / "witness",
-            architecture="x86_64",
-            source_sha256="a" * 64,
-            binary_sha256="b" * 64,
-            recipe_sha256="c" * 64,
-            builder_digest="d" * 64,
-            compiler_version="synthetic",
-            compiler_files=(),
-        ),
-        sandbox / "command-runtime",
-    )
 
 
 def test_container_executable_stays_in_trusted_prepared_prefix(
@@ -122,7 +100,6 @@ def test_docker_launch_preserves_literal_values_and_exact_container_owner(
         sandbox,
         {"PROBE_LITERAL": literal, "PROBE_CREDENTIAL": "synthetic"},
         (carrier,),
-        witness=_witness(sandbox),
     )
     monkeypatch.setenv("PYTHONPATH", "/worker-only")
     monkeypatch.setenv("LD_LIBRARY_PATH", "/worker-only/lib")
@@ -134,9 +111,15 @@ def test_docker_launch_preserves_literal_values_and_exact_container_owner(
     assert oci.image_id in argv
     assert f"PROBE_LITERAL={literal}" in argv
     assert "PROBE_CREDENTIAL=synthetic" in argv
-    assert argv[argv.index("--prefix") :] == [
-        "--prefix",
-        str(oci.native.prefix),
+    assert environment.exit_marker is not None
+    assert not environment.exit_marker.status_path.exists()
+    assert environment.exit_marker.status_path.parent == environment.scratch
+    assert argv[argv.index("/bin/sh") :] == [
+        "/bin/sh",
+        "-c",
+        EXIT_MARKER_SNIPPET,
+        "artisan-exit",
+        str(environment.exit_marker.status_path),
         str(oci.native.prefix / "bin/python"),
         "-c",
         "pass",
@@ -166,15 +149,23 @@ def test_apptainer_launch_has_explicit_extraction_clean_environment_and_no_engin
         sandbox = Path(directory) / "session/invocation"
         execute = sandbox / "execute"
         execute.mkdir(parents=True)
-        environment = PreparedContainerCommandEnvironment(
-            sif, runtime, sandbox, witness=_witness(sandbox)
-        )
+        environment = PreparedContainerCommandEnvironment(sif, runtime, sandbox)
         argv, create = environment.prepare_container_argv(
             ["python", "-c", "pass"], str(execute)
         )
         assert {"--unsquash", "--containall", "--cleanenv", "--no-eval"} <= set(argv)
         assert str(sif.sif) in argv
-        assert argv[argv.index("--prefix") + 1] == str(sif.oci.native.prefix)
+        assert environment.exit_marker is not None
+        assert argv[argv.index("/bin/sh") :] == [
+            "/bin/sh",
+            "-c",
+            EXIT_MARKER_SNIPPET,
+            "artisan-exit",
+            str(environment.exit_marker.status_path),
+            str(sif.oci.native.prefix / "bin/python"),
+            "-c",
+            "pass",
+        ]
         assert create is None
         assert environment.cancellation_scope == "process_group"
         assert str(runtime.executable.parent) not in environment.prepare_env()["PATH"]
@@ -204,9 +195,9 @@ def test_gpu_allocation_preserves_unset_empty_and_exact_device(
     runtime = DockerRuntime(docker.executable, gpu_devices=devices)
     sandbox = tmp_path / "invocation"
     (sandbox / "execute").mkdir(parents=True)
-    argv = PreparedContainerCommandEnvironment(
-        oci, runtime, sandbox, witness=_witness(sandbox)
-    ).wrap_command(["python"], str(sandbox / "execute"))
+    argv = PreparedContainerCommandEnvironment(oci, runtime, sandbox).wrap_command(
+        ["python"], str(sandbox / "execute")
+    )
     assert ("--gpus" in argv) == bool(devices)
     if devices is None:
         assert not any(item.startswith("CUDA_VISIBLE_DEVICES=") for item in argv)
@@ -214,12 +205,25 @@ def test_gpu_allocation_preserves_unset_empty_and_exact_device(
         assert "CUDA_VISIBLE_DEVICES=" + ("0" if devices else "") in argv
 
 
-def test_container_commands_require_prefix_checking_witness(
+def test_container_exit_marker_can_fall_back_when_shell_wrapping_disabled(
     tmp_path: Path, oci: PreparedOCIEnvironment, docker: DockerRuntime
 ) -> None:
-    environment = PreparedContainerCommandEnvironment(oci, docker, tmp_path)
-    with pytest.raises(ValueError, match="require a command witness"):
-        environment.wrap_command(["python"], str(tmp_path / "execute"))
+    sandbox = tmp_path / "invocation"
+    execute = sandbox / "execute"
+    execute.mkdir(parents=True)
+    environment = PreparedContainerCommandEnvironment(
+        oci, docker, sandbox, use_exit_marker=False
+    )
+    assert environment.exit_marker is None
+    argv = environment.wrap_command(["python", "-c", "pass"], str(execute))
+    assert "/bin/sh" not in argv
+    assert argv[-3:] == [str(oci.native.prefix / "bin/python"), "-c", "pass"]
+    assert environment.classify_exit(0) == "success"
+    assert environment.classify_exit(1) == "tool_failure"
+    assert environment.classify_exit(128) == "tool_failure"
+    assert environment.classify_exit(255) == "tool_failure"
+    for infra in (-9, 125, 126, 127, 137, 143, 192):
+        assert environment.classify_exit(infra) == "infrastructure_failure"
 
 
 def test_gpu_driver_identity_excludes_placement_and_measures_actual_profile() -> None:

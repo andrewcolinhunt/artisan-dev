@@ -13,13 +13,12 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from time import monotonic, sleep
-from types import SimpleNamespace
 from typing import Any, Literal, cast
 from unittest.mock import patch
 
 import pytest
 
-PreparationKind = Literal["native", "builder", "witness"]
+PreparationKind = Literal["native", "builder"]
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="Native preparation requires Linux"
 )
@@ -84,7 +83,7 @@ def _read_line(process: subprocess.Popen[str]) -> str:
     return result.decode().strip()
 
 
-@pytest.mark.parametrize("kind", ["native", "builder", "witness"])
+@pytest.mark.parametrize("kind", ["native", "builder"])
 @pytest.mark.parametrize("fail_owner", [False, True])
 def test_concurrent_preparation_reuses_or_retries_owner(
     tmp_path: Path, kind: PreparationKind, fail_owner: bool
@@ -128,7 +127,7 @@ def _assert_other_target_proceeds(root: Path) -> None:
     assert (root / "other.work").exists()
 
 
-@pytest.mark.parametrize("kind", ["native", "builder", "witness"])
+@pytest.mark.parametrize("kind", ["native", "builder"])
 def test_killed_preparation_is_repaired_by_the_next(
     tmp_path: Path, kind: PreparationKind
 ) -> None:
@@ -203,20 +202,16 @@ def _wait_for(path: Path) -> None:
 
 
 def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> None:
-    from artisan.execution.environments import _wheel_builder, command_witness, native
+    from artisan.execution.environments import _wheel_builder, native
     from artisan.execution.environments.native_activation import NativeActivation
-    from artisan.schemas.execution.command_witness import PreparedCommandWitness
     from artisan.schemas.execution.prepared_environment import (
         PreparedNativeEnvironment,
     )
-    from artisan.schemas.execution.worker_transport import PayloadFile
     from artisan.schemas.operation_config.environment import Environment
 
     announced = False
     original_key = native._dependency_key
     original_manifest = _wheel_builder._builder_manifest
-    original_recipe = command_witness._recipe_digest
-    original_verify = command_witness.verify_command_witness
 
     def announce() -> None:
         nonlocal announced
@@ -245,11 +240,6 @@ def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> No
         announce()
         return result
 
-    def recipe(source_digest: str) -> str:
-        result = original_recipe(source_digest)
-        announce()
-        return result
-
     def install(
         path: Path, name: str, *, skip: tuple[str, ...] = (), **_: object
     ) -> None:
@@ -263,18 +253,6 @@ def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> No
             (root / "source/pixi.lock").read_bytes()
         )
 
-    def compile_witness(
-        builder: PreparedNativeEnvironment, build: Path
-    ) -> tuple[str, tuple[PayloadFile, ...]]:
-        del builder
-        (build / "witness").write_bytes(b"synthetic command helper")
-        work()
-        return "synthetic compiler", ()
-
-    def verify_witness(target: PreparedCommandWitness) -> None:
-        original_verify(target)
-        fail()
-
     def capture_activation(
         target: PreparedNativeEnvironment, **_kwargs: object
     ) -> NativeActivation:
@@ -287,7 +265,7 @@ def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> No
             pixi_version=target.pixi_version,
         )
 
-    target: PreparedNativeEnvironment | PreparedCommandWitness
+    target: PreparedNativeEnvironment
     with ExitStack() as stack:
         for replacement in (
             patch.object(native, "pixi_version"),
@@ -308,7 +286,7 @@ def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> No
                 Environment.from_pixi(root / source / "pixi.toml"),
                 cache_root=root / "cache",
             )
-        elif kind == "builder":
+        else:
             stack.enter_context(
                 patch.object(_wheel_builder, "_builder_manifest", side_effect=manifest)
             )
@@ -319,31 +297,6 @@ def _child(root: Path, kind: PreparationKind, role: str, fail_owner: bool) -> No
                 patch.object(_wheel_builder, "install_locked", side_effect=install)
             )
             target = _wheel_builder.prepare_wheel_builder(root / "cache", "linux-64")
-        else:
-            stack.enter_context(
-                patch.object(command_witness, "_architecture", return_value="x86_64")
-            )
-            stack.enter_context(
-                patch.object(command_witness, "_recipe_digest", side_effect=recipe)
-            )
-            stack.enter_context(
-                patch.object(
-                    command_witness,
-                    "prepare_native_environment",
-                    return_value=SimpleNamespace(digest="a" * 64),
-                )
-            )
-            stack.enter_context(
-                patch.object(command_witness, "_compile", side_effect=compile_witness)
-            )
-            stack.enter_context(
-                patch.object(
-                    command_witness,
-                    "verify_command_witness",
-                    side_effect=verify_witness,
-                )
-            )
-            target = command_witness.prepare_command_witness(root / "cache")
     print(target.model_dump_json(), flush=True)
 
 

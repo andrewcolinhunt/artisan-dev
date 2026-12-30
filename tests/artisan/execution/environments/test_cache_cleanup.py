@@ -297,7 +297,7 @@ def test_prune_leaves_unknown_names_alone(root: Path) -> None:
     _entry(root, "targets", "a", days_unused=20)
     for name in ("targets/notes", "targets/" + "A" * 64, "targets/" + "a" * 63):
         (root / name).mkdir()
-    for name in ("builders", "command-witness", "oci", "modal", "scratch"):
+    for name in ("builders", "oci", "modal", "scratch"):
         (root / name / ("b" * 64)).mkdir(parents=True)
     (root / "trash").mkdir()
     (root / "trash/mine").mkdir()
@@ -339,7 +339,14 @@ def test_prune_wrong_folder_changes_nothing(tmp_path: Path) -> None:
 
 
 def test_prune_retired_removes_only_earlier_layouts(root: Path) -> None:
-    names = ("native", "native-v2", "sif", "worker-qualification", "builders-v3")
+    names = (
+        "command-witness",
+        "native",
+        "native-v2",
+        "sif",
+        "worker-qualification",
+        "builders-v3",
+    )
     for name in names:
         _entry(root, name, "a", days_unused=None)
     current = _entry(root, "builders", "a", days_unused=None)

@@ -15,7 +15,6 @@ from artisan.orchestration.runner_api import (
     EnvironmentSource,
     LocalLauncherIdentity,
     PreparedCalleePayload,
-    PreparedCommandWitness,
     PreparedNativeEnvironment,
 )
 from artisan.schemas.composites.plan import CalledOperationContract
@@ -54,7 +53,6 @@ class ImageLayout(_ClosedModel):
     environments: tuple[ImageEnvironment, ...] = Field(min_length=1)
     pixi_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     worker_entrypoint_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    witness: PreparedCommandWitness | None = None
 
     @model_validator(mode="after")
     def _validate_selection(self) -> ImageLayout:

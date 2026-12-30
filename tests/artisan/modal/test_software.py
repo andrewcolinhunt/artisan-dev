@@ -182,8 +182,6 @@ def test_software_accepts_in_process_and_remote_callbacks_and_rejects_mismatches
     import hashlib
 
     image, _, _ = prepared
-    witness = image.startup.layout.witness
-    assert witness is not None
     function = ModalFunctionRuntime(
         image_id=image.image_id,
         milli_cpu=1000,
@@ -200,7 +198,7 @@ def test_software_accepts_in_process_and_remote_callbacks_and_rejects_mismatches
         DataTransformer, called_operations={"gen": CalledOperation(DataGenerator)}
     ).recipe.called_operations[0]
 
-    # In-process command callback requires command witness.
+    # In-process command callback binds cleanly on the parent image.
     valid_in_process = ModalSoftware(
         image,
         PreparedLocalBindings(
@@ -209,37 +207,13 @@ def test_software_accepts_in_process_and_remote_callbacks_and_rejects_mismatches
             PIXI,
             Path("/usr/bin/env"),
             image.startup.launcher,
-            command_witness=witness,
             called_operations=(InProcessCalledOperation(contract=command_contract),),
         ),
         function,
     )
     assert valid_in_process.local.called_operations[0].route == "in_process"
 
-    with pytest.raises(ValueError, match="witness differs"):
-        ModalSoftware(
-            image,
-            replace(valid_in_process.local, command_witness=None),
-            function,
-        )
-
-    witnessless_image = image.model_copy(
-        update={
-            "startup": image.startup.model_copy(
-                update={
-                    "layout": image.startup.layout.model_copy(update={"witness": None})
-                }
-            )
-        }
-    )
-    with pytest.raises(ValueError, match="measured command witness"):
-        ModalSoftware(
-            witnessless_image,
-            replace(valid_in_process.local, command_witness=None),
-            function,
-        )
-
-    # Native in-process callback requires no command witness.
+    # Native in-process callback binds cleanly on the parent image.
     valid_native = ModalSoftware(
         image,
         PreparedLocalBindings(
@@ -252,7 +226,7 @@ def test_software_accepts_in_process_and_remote_callbacks_and_rejects_mismatches
         ),
         function,
     )
-    assert valid_native.local.command_witness is None
+    assert valid_native.local.called_operations[0].route == "in_process"
 
     # External marker requires exact 1:1 RemoteModalCalledOperation match.
     payload_bytes = b"sealed-callee-bytes"

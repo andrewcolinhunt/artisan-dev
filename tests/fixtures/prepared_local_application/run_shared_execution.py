@@ -75,7 +75,6 @@ def main() -> None:
         system_env=bindings.system_env,
         runtime_env={},
         working_root=root / "callback",
-        command_witness=bindings.command_witness,
     )
     with (
         bind_callback_router(cb_router),

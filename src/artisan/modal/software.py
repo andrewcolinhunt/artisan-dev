@@ -30,7 +30,6 @@ from artisan.orchestration.runner_api import (
     PreparedLocalBindings,
     PreparedNativeEnvironment,
     RuntimeCompatibility,
-    contract_has_commands,
     select_runtime_compatibility,
 )
 from artisan.schemas.execution.delivery_diagnostics import ExecutionResourcesObservation
@@ -89,18 +88,6 @@ class ModalSoftware:
             for tool in self.local.tools
         ):
             message = "Modal tool selection is outside the prepared image"
-            raise ValueError(message)
-        has_commands = bool(self.local.tools) or any(
-            contract_has_commands(item.contract)
-            for item in self.local.called_operations
-            if isinstance(item, InProcessCalledOperation)
-        )
-        witness = self.image.startup.layout.witness if has_commands else None
-        if has_commands and witness is None:
-            message = "Modal commands require a measured command witness in the image"
-            raise ValueError(message)
-        if self.local.command_witness != witness:
-            message = "Modal command witness differs from its measured image input"
             raise ValueError(message)
         self._validate_called_operations()
 

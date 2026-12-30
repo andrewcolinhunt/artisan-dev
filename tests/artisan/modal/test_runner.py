@@ -271,7 +271,6 @@ def test_resolve_and_bind_in_process_and_remote_callbacks(
     )
     inherited = selected.resolve(inherited_plan, resources)
     assert isinstance(inherited, ModalSoftware)
-    assert inherited.local.command_witness == worker_image.startup.layout.witness
     (bound_inherited,) = inherited.local.called_operations
     assert isinstance(bound_inherited, InProcessCalledOperation)
     assert bound_inherited.contract == inherited_plan.recipe.called_operations[0]
@@ -310,9 +309,6 @@ def test_resolve_and_bind_in_process_and_remote_callbacks(
     monkeypatch.setattr(
         "artisan.execution.local_assignment.LocalLauncherIdentity.capture",
         lambda *_args: worker_image.startup.launcher,
-    )
-    monkeypatch.setattr(
-        "artisan.execution.local_assignment.verify_command_witness", Mock()
     )
     monkeypatch.setattr(
         "artisan.execution.local_assignment.verify_native_environment", Mock()

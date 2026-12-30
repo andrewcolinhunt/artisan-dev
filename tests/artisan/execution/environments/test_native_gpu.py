@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import ctypes
 import json
-import os
-import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -156,34 +154,25 @@ def test_only_owned_driver_names_precede_existing_tool_library_lookup(
     allocation = native_gpu.capture_native_gpu(1)
     assert allocation is not None
     scratch = tmp_path / "invocation"
-    command = native_gpu.native_gpu_command(
-        allocation,
-        [
-            "/bin/sh",
-            "-c",
-            'printf "%s|%s" "$LD_LIBRARY_PATH" "$1"',
-            "probe",
-            "literal $VALUE",
-        ],
-        scratch,
+    library_env = native_gpu.native_gpu_library_env(
+        allocation, scratch, "/tool/own-libraries"
     )
-    result = subprocess.run(
-        command,
-        env={**os.environ, "LD_LIBRARY_PATH": "/tool/own-libraries"},
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert result.stdout == f"{scratch}/gpu-driver:/tool/own-libraries|literal $VALUE"
+    assert library_env == {
+        "LD_LIBRARY_PATH": f"{scratch}/gpu-driver:/tool/own-libraries"
+    }
+    assert native_gpu.native_gpu_library_env(allocation, scratch) == {
+        "LD_LIBRARY_PATH": f"{scratch}/gpu-driver"
+    }
+    assert native_gpu.native_gpu_library_env(None, scratch, "/tool/own-libraries") == {}
     links = tuple((scratch / "gpu-driver").iterdir())
     assert {path.name for path in links} == {item.name for item in allocation.libraries}
     assert all(
         path.is_symlink() and path.resolve().parent == hardware for path in links
     )
-    assert str(hardware) not in result.stdout
+    assert str(hardware) not in library_env["LD_LIBRARY_PATH"]
     (scratch / "gpu-driver" / "unowned.so").write_text("unexpected")
     with pytest.raises(ValueError, match="unowned"):
-        native_gpu.native_gpu_command(allocation, ["/bin/true"], scratch)
+        native_gpu.prepare_native_gpu_driver_dir(allocation, scratch)
 
 
 def test_runtime_cannot_expand_or_replace_allocated_visibility(hardware: Path) -> None:
@@ -207,7 +196,7 @@ def test_driver_scratch_cannot_follow_an_external_directory_link(
     outside.mkdir()
     (scratch / "gpu-driver").symlink_to(outside, target_is_directory=True)
     with pytest.raises(ValueError, match="absolute loader-safe"):
-        native_gpu.native_gpu_command(allocation, ["/bin/true"], scratch)
+        native_gpu.prepare_native_gpu_driver_dir(allocation, scratch)
     assert not any(outside.iterdir())
 
 
@@ -288,7 +277,10 @@ def test_observed_and_prepared_activation_cannot_expand_gpu_visibility(
         executable=Path(sys.executable), environment={"CUDA_VISIBLE_DEVICES": "all"}
     )
     observed = ObservedCommandEnvironment(target, tmp_path / "observed", gpu=allocation)
-    assert observed.prepare_env()["CUDA_VISIBLE_DEVICES"] == UUID_A
+    assert observed.wrap_command(["python"]) == [sys.executable]
+    observed_env = observed.prepare_env()
+    assert observed_env["CUDA_VISIBLE_DEVICES"] == UUID_A
+    assert observed_env["LD_LIBRARY_PATH"] == str(tmp_path / "observed/gpu-driver")
     monkeypatch.setattr(
         "artisan.execution.compute.prepared.native_executable",
         lambda *a: oci.native.prefix / "bin/python",
@@ -303,7 +295,9 @@ def test_observed_and_prepared_activation_cannot_expand_gpu_visibility(
     argv = prepared.wrap_command(["python", "-c", "pass"])
     assert f"CUDA_VISIBLE_DEVICES={UUID_A}" in argv
     assert "CUDA_VISIBLE_DEVICES=all" not in argv
-    assert prepared.prepare_env()["CUDA_VISIBLE_DEVICES"] == UUID_A
+    prepared_env = prepared.prepare_env()
+    assert prepared_env["CUDA_VISIBLE_DEVICES"] == UUID_A
+    assert prepared_env["LD_LIBRARY_PATH"] == str(tmp_path / "prepared/gpu-driver")
     for factory in (
         lambda: ObservedCommandEnvironment(
             target, tmp_path, {"CUDA_VISIBLE_DEVICES": "all"}, gpu=allocation
@@ -358,48 +352,32 @@ def test_closed_software_profile_preserves_existing_descriptor_bytes(
 
 
 @pytest.mark.parametrize("observed", [False, True])
-def test_shared_native_router_keeps_gpu_and_witness(
+def test_shared_native_router_keeps_gpu(
     hardware: Path,
     tmp_path: Path,
     oci: PreparedOCIEnvironment,
     observed: bool,
 ) -> None:
     from artisan.execution.compute.native_routing import native_router
-    from artisan.execution.environments.command_witness import WitnessInvocation
     from artisan.execution.environments.observed_worker import observe_current_worker
-    from artisan.schemas.execution.command_witness import PreparedCommandWitness
     from artisan.schemas.execution.worker_transport import TRANSPORT_PACKAGES
 
     allocation = native_gpu.capture_native_gpu(1)
     assert allocation is not None
-    witness = PreparedCommandWitness(
-        executable=tmp_path / "witness",
-        architecture="x86_64",
-        source_sha256="a" * 64,
-        binary_sha256="b" * 64,
-        recipe_sha256="c" * 64,
-        builder_digest="b" * 64,
-        compiler_version="synthetic",
-        compiler_files=(),
-    )
     target = observe_current_worker(TRANSPORT_PACKAGES) if observed else oci.native
     router = native_router(
         target,
         pixi=Path("/qualified/pixi"),
         system_env=Path("/usr/bin/env"),
         runtime_env={},
-        witness=witness,
         gpu=allocation,
     )
-    assert router.witness is witness
     assert router.gpu is allocation
     if observed:
         assert router.command_environment is not None
-        invocation = WitnessInvocation(witness, tmp_path / "exits")
-        environment = router.command_environment(tmp_path, invocation)
+        environment = router.command_environment(tmp_path)
         assert isinstance(environment, ObservedCommandEnvironment)
         assert environment.gpu is allocation
-        assert environment.witness is invocation
         assert environment.prepare_env()["CUDA_VISIBLE_DEVICES"] == UUID_A
 
 

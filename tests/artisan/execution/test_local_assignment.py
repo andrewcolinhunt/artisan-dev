@@ -402,7 +402,6 @@ def test_command_environments_receive_public_names(
     selected = replace(
         bindings,
         tools=(PreparedToolBinding((), target),),
-        command_witness=Mock(),
         container_runtime=container,
         container_launcher=container,
         cache_root=tmp_path,
@@ -418,7 +417,7 @@ def test_command_environments_receive_public_names(
         assert router.command_environment is None
     else:
         assert router.command_environment is not None
-        environment: Any = router.command_environment(tmp_path, None)
+        environment: Any = router.command_environment(tmp_path)
         assert environment.public_env == PUBLIC_RUNTIME_ENV
     if kind != "container":
         assert router.local_software is not None
@@ -509,15 +508,11 @@ def test_targets_with_their_own_code_can_share_one_prefix(
     selected = replace(
         bindings,
         tools=(PreparedToolBinding(("command",), other),),
-        command_witness=object(),
     )
     verified: list[object] = []
     monkeypatch.setattr(LocalLauncherIdentity, "capture", lambda *_: bindings.launcher)
     monkeypatch.setattr(
         "artisan.execution.local_assignment.verify_native_environment", verified.append
-    )
-    monkeypatch.setattr(
-        "artisan.execution.local_assignment.verify_command_witness", lambda *_: None
     )
     selected._verify_payloads()
     assert verified == [bindings.worker, other]
@@ -560,7 +555,6 @@ def test_shared_commands_resolve_one_target_and_keep_distinct_bindings(
     module = "artisan.execution.local_assignment"
     monkeypatch.setattr(f"{module}.select_tool_environments", lambda _: selections)
     monkeypatch.setattr(f"{module}._lookup_tool", lookup)
-    monkeypatch.setattr(f"{module}.lookup_command_witness", lambda _: None)
     monkeypatch.setattr(LocalLauncherIdentity, "capture", lambda *_: bindings.launcher)
     monkeypatch.setattr(PreparedLocalBindings, "verify", lambda *_: None)
     selected = bind_local_software(
@@ -1419,7 +1413,6 @@ def test_shared_native_router_preserves_prepared_launch_options(
         pixi=bindings.pixi,
         system_env=bindings.system_env,
         runtime_env={"SERVICE_TOKEN": "synthetic-selected"},
-        witness=bindings.command_witness,
         gpu=bindings.native_gpu,
         sensitive_values=("synthetic-private",),
         local_software=software,
@@ -1427,7 +1420,6 @@ def test_shared_native_router_preserves_prepared_launch_options(
     )
     assert router.target is bindings.worker
     assert router.runtime_env == {"SERVICE_TOKEN": "synthetic-selected"}
-    assert router.witness is bindings.command_witness
     assert router.gpu is bindings.native_gpu
     assert router.local_software is software
     assert router.callback_router is cb_router
