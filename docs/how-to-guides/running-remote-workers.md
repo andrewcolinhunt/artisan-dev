@@ -315,6 +315,4 @@ artisan store abandon-step \
 `--skip-remote-check` is passed), refuses if any remote call is still active or
 if unrecovered winners/plans need `artisan store repair --apply`, fences
 unresolved assignments, preserves already-committed winning units for automatic
-cache reuse, and unblocks `PipelineManager.resume()`. The MCP server
-(`artisan-mcp`) stays strictly read-only over local store and diagnostic files
-and never makes live Modal network calls.
+cache reuse, and unblocks `PipelineManager.resume()`.

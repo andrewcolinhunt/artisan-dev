@@ -11,7 +11,7 @@ records when the complete result is safe to read.
 Every Artisan store contains `_artisan/store.json` with the exact manifest:
 
 ```json
-{"format":"artisan.store","version":4}
+{"format":"artisan.store","version":5}
 ```
 
 The Artisan store records output occurrences, their lineage and associations,
@@ -123,9 +123,10 @@ Every submitted step divides its data into three buckets:
    `tool_output`, GPU/resource observations, failure logs, and replay snapshots
    live under `_artisan/diagnostics/` and are excluded from `PublicationExport`.
 
-To verify which outputs persist or stay ephemeral before executing a step, run
-`artisan op describe <name> --retention [--params JSON]` or call
-`artisan.registry.describe_retention()` in Python.
+To inspect which outer outputs are declared — and, for composites, which child
+outputs are exported vs. ephemeral (`composition.exports` and
+`composition.ephemeral_outputs`) — run `artisan op describe <name> [--params JSON]`
+or call `artisan.registry.describe()` in Python.
 
 ### The artifact index
 

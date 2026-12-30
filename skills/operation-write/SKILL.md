@@ -53,10 +53,11 @@ most one per isolated callback entry.
 
 ## Define a reviewable contract
 
-Declare `name`, matching role enums and typed input/output specs, then parameters
-and lifecycle methods. Role enum values must match the spec keys. Parameters
-belong in a nested Pydantic `Params` model and matching `params` field; document
-them with field descriptions or an Attributes section. Omit both when unnecessary.
+Declare `name`, typed input/output specs (with optional `InputRole`/`OutputRole`
+`StrEnum`s, validated against spec keys when declared), then parameters and
+lifecycle methods. Parameters belong in a nested Pydantic `Params` model and
+matching `params` field; document them with field descriptions or an Attributes
+section. Omit both when unnecessary.
 
 For each output, decide whether it is required and which parent roles it uses.
 Creators and artifact-producing curators declare `derives_from` explicitly:

@@ -183,7 +183,8 @@ and joint parent groups.
 
 Curators can define abstract base classes by leaving `name` empty. The abstract
 base implements `execute_curator` with shared logic, and concrete subclasses
-set `name`, `outputs`, `OutputRole`, and a conversion method. The IngestFiles
+set `name`, `outputs` (with an optional `OutputRole` enum), and a conversion
+method. The IngestFiles
 base class uses this pattern: it handles hydration and iteration over file
 references, while subclasses like IngestCSV implement only the
 `convert_file()` method that produces the target artifact type.
@@ -248,12 +249,14 @@ included.
 
 ### Role enums
 
-Operations with inputs define an `InputRole(StrEnum)` inner class whose values
-match the `inputs` dict keys. Operations with outputs define an
-`OutputRole(StrEnum)` inner class whose values match the `outputs` dict keys.
+Operations with inputs may define an optional `InputRole(StrEnum)` inner class
+whose values match the `inputs` dict keys. Operations with outputs may define an
+optional `OutputRole(StrEnum)` inner class whose values match the `outputs` dict
+keys.
 
-Mismatched enum values and dict keys raise `TypeError` at class definition time.
-Use `MyOp.InputRole.DATASET` to reference a role with IDE autocomplete.
+When declared, mismatched enum values and dict keys raise `TypeError` at class
+definition time. Use `MyOp.InputRole.DATASET` to reference a role with IDE
+autocomplete.
 
 ---
 
@@ -271,8 +274,8 @@ For concrete classes (non-empty `name`):
   ToolSpec); overriding more than one raises `TypeError`
 - Creator outputs must have explicit `derives_from` (not `None`)
 - Creator operations with inputs must implement `preprocess()`
-- `OutputRole` enum values must match `outputs` keys
-- `InputRole` enum values must match `inputs` keys (when inputs exist)
+- If declared, `OutputRole` enum values must match `outputs` keys
+- If declared, `InputRole` enum values must match `inputs` keys (when inputs exist)
 - Algorithm configuration must use a matched nested `Params` model and `params`
   field; operations without algorithm parameters omit both
 
@@ -287,13 +290,10 @@ Operation names must be unique across the applications loaded into a process.
 
 To make an application package's operations discoverable without slowing down
 worker startup, declare `__artisan_operations__` on the application package as
-a sequence of dotted module paths within that package. `bootstrap_applications()`
-(used by pipelines, workers, replay, and store-backed readers including
-store-backed `artisan inspect run` capabilities) imports only the authorized
-root modules to register artifact types, while `discover()` (used by
-`artisan op list`, `artisan op describe`, `artisan-mcp`, and non-store
-`artisan inspect run` capabilities: `capabilities`, `list_operations`, and
-`describe_operation`) expands `__artisan_operations__` and imports each
+a sequence of dotted module paths within that package. `bootstrap_applications()` (used by pipelines, workers, replay, and
+store-backed readers) imports only the authorized root modules to register
+artifact types, while `discover()` (used by `artisan op list` and
+`artisan op describe`) expands `__artisan_operations__` and imports each
 declared operation module individually.
 
 Trusted application loading rejects registration conflicts or failed imports

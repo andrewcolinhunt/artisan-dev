@@ -23,19 +23,16 @@ signature and docstring for arguments, defaults, return values, and exceptions.
 | Select creator or static composite calls at preparation and submission (with optional `runner_resources`) | `artisan.execution` | `CalledOperation`, `run_operation(selection_key=...)` |
 | Retain generated external files | `artisan.schemas` | `ExecuteInput`, `PostprocessInput`, `FileRefArtifact` |
 | Reference external file installations in place | `artisan.schemas.external_artifacts`, `artisan.storage.external_access` | `ExternalFilesArtifact`, `ModelWeightsArtifact`, `ExternalFilesDescriptor`, `ExternalFile`, `prepare_external_files`, `expected_receipt_digest`, `verify_prepared_external_files` |
-| Load and discover registered application operations and preview retention | `artisan.orchestration`, `artisan.registry` | `PipelineManager.create(application_modules=...)`, `bootstrap_applications`, `discover`, `list_operations`, `describe`, `describe_retention`, `capabilities` |
+| Load and discover registered application operations | `artisan.orchestration`, `artisan.registry` | `PipelineManager.create(application_modules=...)`, `bootstrap_applications`, `discover`, `list_operations`, `describe` |
 | Resolve typed configuration dependencies | `artisan.schemas` | `InputSpec.resolve_references`, `PreprocessInput.referenced_artifacts`, `PostprocessInput.referenced_artifacts`, `ArtifactResult.referenced_artifacts` |
 | Run a command inside an operation | `artisan.utils` | `run_command`, `format_args` |
 | Reuse built-in operations | `artisan.operations.curator`, `artisan.operations.examples` | `Filter`, `Merge`, `DataGenerator` |
 | Compose operations | `artisan.composites` | `CompositeDefinition`, `CompositeContext`, `CompositeCall`, `CompositeRef` |
-| Read stored artifacts and export inspection copies | `artisan.storage` | `ArtifactStore`, `PublicationExport`, `export_publication` |
-| Inspect results, commands, logs, failures, and timing | `artisan.visualization` | `inspect_pipeline`, `inspect_step`, `inspect_metrics`, `inspect_arrays`, `inspect_csv`, `inspect_commands`, `inspect_failures`, `inspect_worker_log`, `PipelineTimings` |
+| Read stored artifacts and export inspection copies | `artisan.storage` | `ArtifactStore`, `PublicationExport`, `export_publication`, `is_publication_export` |
+| Inspect runs, membership, results, executions, logs, commands, failures, reuse, and timing | `artisan.visualization` | `inspect_pipeline`, `inspect_step`, `inspect_membership`, `inspect_metrics`, `inspect_arrays`, `inspect_csv`, `inspect_executions`, `inspect_step_logs`, `inspect_commands`, `inspect_failures`, `inspect_worker_log`, `explain_reuse`, `ReuseExplanation`, `PipelineTimings` |
 | Build and render provenance graphs | `artisan.visualization` | `build_macro_graph`, `render_macro_graph`, `build_micro_graph`, `render_micro_graph`, `render_micro_graph_steps`, `display_provenance_stepper` |
-| Discover and query bounded evidence | `artisan.inspection` | `list_inspections`, `describe_inspection`, `inspect_evidence` |
-| Expose read-only inspection over MCP | `artisan_mcp` | `build_mcp_app` |
-| Read installed operating guidance | `artisan.inspection` | `list_operating_guides`, `read_operating_guide` |
-| Save and reload complete reports | `artisan.inspection` | `export_evidence`, `load_evidence_export` |
-| Assess recorded metrics, export exact metric DataFrames, or compare selected attempts | `artisan.visualization` | `OutcomeSelection`, `read_metric_observations`, `MetricObservationSet.to_dataframe`, `AssessmentSpec`, `assess_outcomes`, `ComparisonSpec`, `MetadataKeyMatch`, `compare_runs` |
+| Read exact metric schemas and unrounded observation DataFrames | `artisan.visualization` | `OutcomeSelection`, `read_metric_schema`, `read_metric_observations`, `MetricObservationSet.to_dataframe` |
+| Discover, inspect, validate, and sync agent skills | `artisan.skills` | `discover_skills`, `read_skill_topic`, `sync_skills`, `validate_skills`, `resolve_package_skills_root` |
 | Find which run and settings produced each result | `artisan.visualization` | `read_history` |
 | Traverse provenance and project cardinality-checked lineage tables | `artisan.provenance` | `project_lineage`, `AnchorSpec`, `AncestorSpec`, `DescendantSpec`, `LineageHopSpec`, `LineageAmbiguityError`, `provenance_edges`, `walk_forward`, `walk_backward` |
 | Read run-scoped membership, batch multi-hop lineage, and direct retained edges | `artisan.storage` | `ArtifactStore.provenance.load_accepted_membership_df`, `trace_ancestors_df`, `trace_descendants_df`, `load_direct_edges_df` |
@@ -60,8 +57,8 @@ the snapshot alone does not establish those matches.
 
 Construct a manager with `PipelineManager.create()` or `PipelineManager.resume()`.
 Use a step's `StepFuture` or `StepResult` to inspect its status, `get_step()` to
-look up a saved result in the same run, and `ArtifactStore`,
-`artisan.visualization`, or `artisan.inspection` to read stored data. To cancel
+look up a saved result in the same run, and `ArtifactStore` or
+`artisan.visualization` to read stored data. To cancel
 a dispatched unit, read its attempt identity from
 `future.dispatched_attempts()` and pass it to that manager's `cancel_unit()`.
 
@@ -114,6 +111,5 @@ Use `pixi run artisan --help` to find CLI commands, then append
 - [Resolve configuration references](../how-to-guides/writing-creator-operations.md#read-typed-config-dependencies).
 - [Write a composite](../how-to-guides/writing-composite-operations.md).
 - [Inspect a particular run](../how-to-guides/inspecting-provenance.md#select-the-run-you-want-to-inspect).
-- [Inspect bounded evidence locally](../how-to-guides/inspecting-evidence.md).
-- [Export complete evidence](../how-to-guides/exporting-evidence.md).
+- [Export pipeline results](../how-to-guides/exporting-results.md).
 - [Implement a runner provider](../contributing/coding-conventions.md#external-step-runner-providers).

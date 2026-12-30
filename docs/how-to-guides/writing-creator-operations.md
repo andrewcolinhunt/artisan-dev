@@ -135,10 +135,11 @@ the lifecycle and execution boundaries.
 
 ## Define metadata and role enums
 
-Every operation needs a `name`. Operations with inputs define
-`InputRole(StrEnum)` whose values match the `inputs` dict keys. Operations
-with outputs define `OutputRole(StrEnum)` whose values match the `outputs`
-dict keys. The framework validates this match at class definition time.
+Every operation needs a `name`. Operations with inputs may define an optional
+`InputRole(StrEnum)` whose values match the `inputs` dict keys, and operations
+with outputs may define an optional `OutputRole(StrEnum)` whose values match the
+`outputs` dict keys. When declared, the framework validates this match at class
+definition time.
 
 ```python
 class MyOp(OperationDefinition):
@@ -899,7 +900,8 @@ with TemporaryDirectory() as tmp:
 
 The origin-step lookup here selects files created in this fresh store. For an
 existing store with cached steps or multiple runs, select the accepted output
-IDs through [run-scoped inspection](inspecting-evidence.md).
+IDs with `inspect_membership` or
+[run-scoped inspection](inspecting-provenance.md#select-the-run-you-want-to-inspect).
 
 (run-function-as-command)=
 ### Python body as a command (`run_function_as_command`)
@@ -1077,8 +1079,8 @@ recipes.
 
 | Problem | Cause | Fix |
 |---------|-------|-----|
-| `TypeError: must define OutputRole` | Missing `OutputRole(StrEnum)` inner class | Add enum with values matching `outputs` keys |
-| `TypeError: must define InputRole` | Missing `InputRole(StrEnum)` inner class | Add enum with values matching `inputs` keys |
+| `TypeError: OutputRole values must match outputs keys` | Declared `OutputRole(StrEnum)` values diverge from `outputs` keys | Match `OutputRole` values to `outputs` keys (or omit `OutputRole`) |
+| `TypeError: InputRole values must match inputs keys` | Declared `InputRole(StrEnum)` values diverge from `inputs` keys | Match `InputRole` values to `inputs` keys (or omit `InputRole`) |
 | `TypeError: must implement preprocess()` | Creator with non-empty `inputs` but no preprocess | Override `preprocess()` |
 | `TypeError: must set derives_from` | Creator output with `derives_from=None` | Set to `{"inputs": [...]}` or `{"inputs": []}` |
 | `ValidationError` on `OutputSpec` | Used `{}` for lineage | Use `{"inputs": []}` for generative outputs |
@@ -1367,9 +1369,8 @@ fixed settings.
 ## Make the operation discoverable
 
 Expose user-facing operations through a single package-level catalog so
-`artisan op list`, `artisan inspect run list_operations`, `artisan-mcp`, and
-`artisan.registry.discover()` find them when a caller authorizes your
-application package:
+`artisan op list`, `artisan op describe`, and `artisan.registry.discover()` find
+them when a caller authorizes your application package:
 
 1. Put your operation module paths (plain dotted strings, not imported classes)
    in a dedicated non-ancestor module such as `my_app/_operations_catalog.py`.

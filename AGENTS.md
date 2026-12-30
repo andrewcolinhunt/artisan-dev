@@ -220,7 +220,6 @@ src/artisan/                # Framework (domain-agnostic)
 │   ├── executor.py         # Local definition execution and scratch ownership
 │   ├── exceptions.py       # Execution-phase exceptions
 │   └── utils.py            # Execution helpers (run-id generation, artifact finalization)
-├── inspection/             # Bounded evidence queries, operating guides, and report exports
 ├── modal/                  # Optional Modal runner and worker runtime (runner.py, _cls_workers.py, unit_owner.py, unit_worker.py, image_store.py, preparation.py, callbacks.py, gpu_types.py, _polling.py)
 ├── operations/             # Base class + framework ops
 │   ├── base/               # OperationDefinition base class
@@ -249,6 +248,7 @@ src/artisan/                # Framework (domain-agnostic)
 │   ├── provenance/         # Provenance edge + lineage-mapping schemas
 │   ├── specs/              # Input/output spec schemas
 │   └── enums.py            # Framework enums (CachePolicy, FailurePolicy, GroupByStrategy, TablePath)
+├── skills/                 # Cross-agent skill discovery, validation, and workspace sync
 ├── storage/                # Artifact storage and persistence
 │   ├── cache/              # Cache lookup
 │   ├── core/               # Artifact store, provenance store, fixed store view, table schemas
@@ -258,20 +258,12 @@ src/artisan/                # Framework (domain-agnostic)
 ├── utils/                  # Hashing, paths, filenames, external tools, dotenv, logging
 ├── visualization/          # Provenance graphs and analytics
 │   ├── graph/              # Micro/macro provenance rendering (Graphviz) + interactive stepper
-│   ├── inspect.py          # Pipeline/step/metric/CSV/array/command/failure/worker-log readers (inspect_arrays, inspect_commands, inspect_worker_log, ...)
-│   ├── outcomes.py         # Metric observation and outcome assessment readers
-│   ├── comparison.py       # Run comparison readers
+│   ├── inspect.py          # Pipeline/step/membership/metric/CSV/array/execution/log/command/failure readers (inspect_membership, inspect_metrics, inspect_step_logs, inspect_executions, inspect_arrays, inspect_commands, inspect_worker_log, ...)
+│   ├── outcomes.py         # Metric schema and unrounded observation readers
+│   ├── reuse.py            # Cache hit/miss explanation (explain_reuse)
 │   └── timing.py           # Timing analytics
-├── cli.py                  # Operation commands, inspection, guide, evidence export (_inspection_cli.py), replay + store repair, environment cleanup
+├── cli.py                  # Operation commands, run/status/failure/provenance/reuse inspection, skills, replay + store repair, environment cleanup
 └── errors.py               # ArtisanError base + domain exception hierarchy
-
-src/artisan_mcp/            # Optional read-only MCP server (dexterity-artisan[mcp])
-├── cli.py                  # `artisan-mcp` CLI entry point
-├── config.py               # Server configuration (--delta-root, --load-module)
-├── server.py               # FastMCP server assembly
-├── prompts.py              # MCP prompts
-├── resources/              # Read-only catalog, lineage, and run resources
-└── tools/                  # Read-only artifact, catalog, log, outcome, provenance, and run tools
 ```
 
 `artisan.modal` contains the Modal runner. Install the `modal` extra for its

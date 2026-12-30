@@ -10,10 +10,13 @@ the operation definitions installed in the selected worker environment.
 
 ## Replay an execution
 
-Supply the original store binding and the definition you authorize Artisan to
-execute. This fragment assumes `execution_run_id` names a recorded `DataGenerator`
-execution. Use absolute paths for local Delta, staging, and managed file roots so
-the worker can find them from its own working directory.
+Supply the original store binding. By default, replay resolves the recorded
+operation (along with composite children and configured `called_operations`
+recursively) from active registries or by importing its recorded definition;
+pass `operation=...` and `definitions=(...)` only when you want to override
+the resolved class explicitly. This fragment replays a recorded `DataGenerator`
+execution. Use absolute paths for local Delta, staging, and managed file roots
+so the worker can find them from its own working directory.
 
 ```python
 from pathlib import Path
@@ -34,12 +37,9 @@ print(result.execution_run_id)
 print(result.diagnostic_roots)
 ```
 
-Pass a composite's root class as `operation`. Include its child classes and any
-configuration-selected creator classes, static `CompositeDefinition`s, and their
-child classes in `definitions=(...)`. Artisan restores the recorded configured
-selections and fixed parameters using those classes.
-Supply trusted registration modules through `application_modules` when your
-artifact types need them. The caller authorizes every definition used in replay.
+Pass `operation=MyComposite` and `definitions=(...)` only when overriding the
+recorded classes explicitly. Supply trusted registration modules through
+`application_modules` when stored inputs include custom domain artifact types.
 
 Artisan creates fresh working and staging children and records a new diagnostic
 run in the same store. Replay preserves the captured input occurrences, ordering,
@@ -62,19 +62,20 @@ outer execution ID; internal calls are part of that same recorded boundary.
 
 ## Choose diagnostic destinations
 
-The CLI requires an explicit importable definition. This command assumes the
-selected software matches the recorded execution. If the CLI reports a change,
-see [Handle changed code and dependencies](#handle-changed-code-and-dependencies).
+`--operation` is optional on the CLI (defaults to the recorded definition).
+This command assumes the selected software matches the recorded execution. If
+the CLI reports a change, see
+[Handle changed code and dependencies](#handle-changed-code-and-dependencies).
 
 ```bash
 artisan execution replay EXECUTION_RUN_ID \
-  --operation artisan.operations.examples:DataGenerator \
   --delta-root "$PWD/runs/delta" --debug-root "$PWD/debug/case-17" --json
 ```
 
-Use repeatable `--definition MODULE:CLASS` for composite children, configured
-creators, and configured static composites (including their children). Use
-`--load-module MODULE` for trusted registrations. `--debug-root`
+Pass `--operation MODULE:CLASS` or repeatable `--definition MODULE:CLASS` only
+when explicitly overriding the resolved operation, composite children, or
+configured callees. Use `--load-module MODULE` for trusted registrations when
+replayed inputs use custom domain artifact types. `--debug-root`
 chooses the parent for fresh local working files. Use `--files-root` when the
 source store's managed artifact files live outside the default sibling `files`
 directory.

@@ -51,9 +51,13 @@ metrics = inspect_metrics(delta_root, pipeline_run_id=run_id)
 metrics.write_parquet(output_dir / "metrics.parquet")
 ```
 
-Add `step_number` to select one logical step. This display-oriented helper
-rounds floats to 3 decimals by default; pass `round_digits=None` to disable
-rounding while keeping its display schema.
+Add `step_number` or `step_name` to select one logical step. `inspect_metrics`
+preserves exact unrounded values by default (`round_digits=None`) alongside the
+leading identity columns `name`, `step`, `role`, `artifact_id`, and
+`origin_step_number`; pass `round_digits=3` when you want rounded display
+output. If a flattened metric key collides with one of those reserved columns,
+`inspect_metrics` raises `ValueError` and directs you to
+`read_metric_observations(..., layout="tidy")`.
 
 For exact analysis tables with `artifact_id`, `role`, `origin_step_number`,
 metadata columns, and unrounded `Float64`/`Int64` values, convert
@@ -114,24 +118,25 @@ columns such as `shape` and `axis_types`. On a hydrated `ArrayArtifact`:
 - `.materialize_to(str(output_dir))` writes a self-describing Arrow IPC file
   with embedded `artisan.array` descriptor metadata.
 
-## Assess recorded metrics without display rounding
+## Evaluate recorded metrics in Polars
 
-Use `assess_outcomes` when a threshold decision needs the original numbers and
-exact artifact references. Select one run, step name and output role. Within
-that run, a name alone selects the current attempt at the highest matching
-logical step number. Add `step_number` to require that position. To inspect an
-exact attempt, pass its `step_run_id`. The run ID, name and any supplied step
-number must match that attempt.
+Use `read_metric_schema` and `read_metric_observations` (or run-scoped
+`inspect_metrics`) when a threshold decision needs exact unrounded numbers and
+accepted artifact membership. Select one run, step name, and output role.
+Within that run, a name alone selects the current attempt at the highest
+matching logical step number. Add `step_number` to require that position, or
+pass an exact `step_run_id` to inspect a historical attempt.
 
 The following continues the selected-store example above. Replace the step,
-role and criterion with those declared by your application:
+role, metric path, and threshold with those declared by your application:
 
 ```python
+import polars as pl
+
 from artisan.visualization import (
-    AssessmentCheck,
-    AssessmentSpec,
     OutcomeSelection,
-    assess_outcomes,
+    read_metric_observations,
+    read_metric_schema,
 )
 
 selection = OutcomeSelection(
@@ -140,64 +145,36 @@ selection = OutcomeSelection(
     step_number=1,
     role="metrics",
 )
-criteria = AssessmentSpec(
-    label="Recorded score at least 0.8",
-    checks=[
-        AssessmentCheck(
-            check_id="minimum_score",
-            metric_path=["score"],
-            operator="ge",
-            threshold=0.8,
-        )
-    ],
-)
-assessment = assess_outcomes(delta_root, selection, criteria)
-print(assessment.assessment_status)
-(output_dir / "assessment.json").write_text(
-    assessment.model_dump_json(indent=2), encoding="utf-8"
-)
+schema = read_metric_schema(delta_root, selection)
+obs = read_metric_observations(
+    delta_root,
+    selection,
+    metric_paths=[["score"]],
+    metadata_keys=["case"],
+).to_dataframe()
+
+passing = obs.filter(pl.col("score") >= 0.8)
+pass_rate = passing.height / obs.height if obs.height else 0.0
+passing.write_parquet(output_dir / "passing.parquet")
 ```
 
-Check the report's execution status and coverage alongside its assessment.
-Missing or invalid required measurements make an assessment incomplete, even
-when all evaluated values pass. An empty population remains unassessed. A
-count-only criterion tests the number of accepted artifacts; it does not prove
-that the intended upstream cases produced them.
+Check the step's execution status (`run_status`) and row counts alongside your
+threshold check. Missing or null metric values should be inspected explicitly
+(`pl.col("score").is_null()`) before computing a pass rate. Each row represents
+one accepted metric artifact in the selected attempt and role; cached and
+passthrough artifacts retain their original `origin_step_number`.
 
-Use [complete evidence exports](exporting-evidence.md) to save this report or
-the comparison below with a schema and verifiable completion manifest.
+## Compare runs paired by metadata key
 
-Each observation is a unique accepted artifact in the selected attempt and
-role; identical outputs can share an identity. Cached and passthrough artifacts
-retain their origin. A partial execution can pass assessment without establishing
-that the whole workflow succeeded.
-
-The report returns the resolved attempt ID. Supply that `step_run_id` in
-`OutcomeSelection` to inspect the same attempt later. Current selection can
-resolve to a failed retry with no available population. Check the recorded
-cancellation status for separate evidence about workload closure.
-
-Save the normalized criteria and report together. Their fingerprints detect
-changes but cannot restore deleted source records or supply an atomic store
-snapshot. To read observations without applying a criterion, pass the same
-`OutcomeSelection` to `read_metric_observations` with explicit metric paths
-and metadata keys. It preserves JSON integers and unrounded decoded floats; clients handling
-large integers must parse them without losing precision.
-
-## Compare the same declared cases
-
-Select both runs and declare how their cases match. Each side uses
-`OutcomeSelection`, so you can select by name, require a position or specify an
-exact attempt. Continuing the assessment example, supply a second run ID. Each
-metric artifact must have a `case` metadata key identifying its subject:
+Join run-scoped `read_metric_observations(...).to_dataframe()` tables in Polars
+on their shared correspondence metadata key (`meta.<key>`). Continuing the
+example above, supply a candidate run ID where each metric artifact carries a
+`case` metadata key identifying its subject:
 
 ```python
-from artisan.visualization import (
-    ComparisonMetric,
-    ComparisonSpec,
-    MetadataKeyMatch,
-    compare_runs,
-)
+import polars as pl
+
+from artisan.visualization import OutcomeSelection, read_metric_observations
 
 candidate = OutcomeSelection(
     pipeline_run_id="<candidate run ID>",
@@ -205,67 +182,41 @@ candidate = OutcomeSelection(
     step_number=1,
     role="metrics",
 )
-comparison = compare_runs(
+base_df = read_metric_observations(
     delta_root,
-    baseline=selection,
-    candidate=candidate,
-    spec=ComparisonSpec(
-        label="Score change for matching cases",
-        matching=MetadataKeyMatch(key="case"),
-        metrics=[
-            ComparisonMetric(
-                metric_id="score",
-                metric_path=["score"],
-                direction="higher",
-                measurement_id="score",
-                measurement_version="1",
-                unit="unitless",
-                absolute_tolerance=0,
-            )
-        ],
-        assessment=criteria,
-    ),
+    selection,
+    metric_paths=[["score"]],
+    metadata_keys=["case"],
+).to_dataframe()
+cand_df = read_metric_observations(
+    delta_root,
+    candidate,
+    metric_paths=[["score"]],
+    metadata_keys=["case"],
+).to_dataframe()
+
+paired = base_df.join(
+    cand_df, on="meta.case", how="inner", suffix="_cand"
+).with_columns((pl.col("score_cand") - pl.col("score")).alias("delta_score"))
+summary = paired.select(
+    pl.len().alias("matched_pairs"),
+    pl.col("delta_score").mean().alias("mean_delta_score"),
 )
-(output_dir / "comparison.json").write_text(
-    comparison.model_dump_json(indent=2), encoding="utf-8"
-)
+unmatched_base = base_df.join(cand_df, on="meta.case", how="anti")
+unmatched_cand = cand_df.join(base_df, on="meta.case", how="anti")
+paired.write_parquet(output_dir / "comparison.parquet")
 ```
 
-Verify that both runs use the declared measurement, version, and unit. These
-fields record your comparison criteria. Artisan checks artifact identity and
-exact case keys, treating integers and strings as distinct. Duplicate keys
-make correspondence ambiguous and suppress numeric comparison.
-
-To pair multi-seed or multi-factor populations 1:1 without collapsing seeds or
-inventing concatenated string keys, pass up to 5 metadata keys to
-`MetadataKeyMatch(keys=...)`:
-
-```python
-matching = MetadataKeyMatch(keys=["config_id", "seed"])
-```
-
-Composite keys preserve exact element types (for example, `["cfg-1", 401]` is
-distinct from `["cfg-1", "401"]`) and keep the same strict duplicate-key
-ambiguity refusal. When no shared key exists, use `ExplicitPairsMatch` with
-known artifact IDs and unique case labels.
-
-Read pair coverage, unmatched cases and regressions before interpreting a mean
-delta. A better mean can contain regressions. Missing numeric values remain
-incomparable pairs, with separate numeric coverage. The optional assessment
-uses each complete selected role, including its unmatched observations.
-Neither matching labels nor equal redacted diagnostics establish that the
-runs had identical inputs or that a configuration change caused the result.
-
-These readers load the complete selected populations. Python, CLI and MCP
-inspection offer size-limited summaries and detail pages for the same reports;
-see [local inspection](inspecting-evidence.md) for discovery, paging and error
-handling. Response limits do not reduce the population assessed or compared.
+For multi-seed or multi-factor studies, pass multiple metadata keys (for
+example, `metadata_keys=["config_id", "seed"]`) and join on
+`["meta.config_id", "meta.seed"]`. Check duplicate keys, unmatched rows
+(`how="anti"`), and per-case regressions alongside the mean delta.
 
 ## Materialize an artifact by ID
 
-Use `ArtifactStore` to load known IDs and write their content. Find IDs in
-recorded operation inputs, provenance queries, or
-[local evidence inspection](inspecting-evidence.md).
+Use `ArtifactStore` to load known IDs and write their content. Find accepted
+IDs with `inspect_membership` or through
+[provenance queries](inspecting-provenance.md).
 
 ```python
 from artisan.storage import ArtifactStore

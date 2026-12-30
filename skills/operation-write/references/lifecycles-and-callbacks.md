@@ -250,7 +250,7 @@ from my_app._operations_catalog import (
 - Defer heavy or optional runtime libraries (`torch`, native toolkits, optional
   extras) inside phase methods or isolated command environments.
 - Pass `application_modules=("my_app",)` to pipeline creation, resume, and
-  preparation, or `--load-module my_app` to `artisan` and `artisan-mcp`.
+  preparation, or `--load-module my_app` to `artisan`.
 - Verify discovery with:
   ```bash
   artisan op list --load-module my_app

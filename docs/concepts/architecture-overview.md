@@ -268,19 +268,18 @@ See [Build a Pipeline](../how-to-guides/building-a-pipeline.md) for usage and
 Supporting packages provide:
 
 - **`utils`** — hashing, managed commands, paths, and logging.
-- **`visualization`** — provenance graphs, result inspection, outcome assessment,
-  run comparison, and timing analysis.
-- **`inspection`** — size-limited queries shared by Python, the CLI, and the
-  optional MCP server, plus operating guidance and report exports.
+- **`visualization`** — provenance graphs, run/step/membership/metric/array/execution/log
+  inspection, cache reuse explanation, parameter history, and timing analysis.
+- **`skills`** — cross-agent skill discovery (`artisan.skills` entry points),
+  validation, and deterministic workspace syncing.
 - **`provenance`** — graph traversal for ancestry queries, input pairing, and
-  visualization.
+  lineage projection.
 
-Inspection reads recorded evidence; it does not schedule work. Python and CLI
-callers need no MCP server. The MCP adapter exposes the same queries to clients
-that use that protocol. See
-[local inspection](../how-to-guides/inspecting-evidence.md) for discovery and
-paging, and [complete evidence exports](../how-to-guides/exporting-evidence.md)
-to save an assessment or comparison beyond the response-size limit.
+Inspection reads recorded evidence through direct Python/Polars readers and the
+ergonomic `artisan` CLI (`--json`); it does not schedule work. See
+[Inspect Pipeline Results and Provenance](../how-to-guides/inspecting-provenance.md)
+and [Export Pipeline Results](../how-to-guides/exporting-results.md) for common
+queries.
 
 ---
 

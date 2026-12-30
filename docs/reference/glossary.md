@@ -457,8 +457,8 @@ A named port on an operation's input or output interface. Each role maps to an
 carries artifacts of a declared type. Roles are the unit of wiring between
 steps: `step_result.output("data")` creates an
 [OutputReference](#glossary-output-reference) for the `"data"` role. Operations
-define a matching `InputRole` or `OutputRole` `StrEnum` for each nonempty
-static role mapping.
+may define an optional matching `InputRole` or `OutputRole` `StrEnum` for each
+nonempty static role mapping (validated against the mapping keys when declared).
 
 ---
 

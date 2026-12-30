@@ -2,8 +2,8 @@
 
 Use your coding agent with Artisan's shared project instructions and skills to
 author reusable artifact types, operations, composites, and pipelines, and to
-inspect runs. Local inspection uses the project's Python environment and needs
-no MCP server.
+inspect runs. Run inspection uses direct Python/Polars readers and the
+ergonomic `artisan` CLI in the project's environment.
 
 ---
 
@@ -35,7 +35,7 @@ For example:
 | `operation-write` | Scaffold or review an `OperationDefinition` subclass |
 | `composite-write` | Scaffold or review a `CompositeDefinition` subclass |
 | `pipeline-write` | Scaffold a pipeline script composing operations |
-| `pipeline-operate` | Inspect runs, diagnose failures, trace outputs, and assess or compare available evidence |
+| `pipeline-operate` | Inspect runs, diagnose failures, explain cache reuse, trace lineage, evaluate cohorts, compare runs, or replay executions |
 
 Ask for a skill by name in your request. Some agents also provide a skill picker
 or command syntax; use the mechanism supported by your agent.
@@ -94,62 +94,34 @@ load duplicate skill entries from both sources.
 ### Inspect existing runs
 
 Ask the agent to use `pipeline-operate` with a specific run or question, such as
-"Explain why this run failed" or "Compare these runs using this metric and case
-key." Supply the store or remote connection so the agent can select the intended
-evidence.
+"Explain why this run failed", "Why did step 2 miss cache?", or "Compare these
+runs on confidence and RMSD paired by design ID." Supply the store path so the
+agent selects the intended run evidence.
 
-To see which guides and inspection commands are available, run these commands
-in your terminal from the project directory.
-
-```bash
-pixi run artisan guide list --json
-pixi run artisan guide show pipeline-operate
-pixi run artisan guide show pipeline-write --topic modal-execution
-pixi run artisan inspect list --json
-pixi run artisan inspect describe inspect_metrics --json
-```
-
-`artisan guide` reads from the same installed `artisan.skills` registry, so
-every installed Artisan and downstream skill is addressable offline by name
-(with `references/<stem>.md` exposed via `--topic <stem>`, and
-`pipeline-operate` keeping `"workflow"` as its default topic). The guide
-reports the distribution, package version, text source, and digest. In an
-editable checkout, guide edits can change the digest without changing the
-package version. Check the installed request and response schemas for supported
-calls and arguments.
-
-You can read individual topics in the same terminal.
+Inspect installed skills, operations, and stored runs directly from the
+terminal (all commands support `--json` for structured output):
 
 ```bash
-pixi run artisan guide show pipeline-operate --topic assessment-and-comparison
-pixi run artisan guide show pipeline-operate --topic evidence-exports
+pixi run artisan skills list --json
+pixi run artisan skills show pipeline-operate
+pixi run artisan op list --load-module artisan.operations.examples
+pixi run artisan runs --delta-root runs/delta --json
+pixi run artisan status --delta-root runs/delta --json
+pixi run artisan failures --delta-root runs/delta --json
+pixi run artisan reuse <run_id> --delta-root runs/delta --step score --json
 ```
 
-Add `--json` to receive the guide text and its metadata as one JSON object.
-For the lockfile policy used by CI and agents, see
+Pass repeatable `--load-module` flags when discovering or inspecting an
+application's custom operations or artifact types. For full Polars analysis
+tables, cohort filtering, paired run comparisons, and lineage projection, see
+[Inspect Pipeline Results and Provenance](../how-to-guides/inspecting-provenance.md)
+and [Export Pipeline Results](../how-to-guides/exporting-results.md). For the
+lockfile policy used by CI and agents, see
 [Reviewing lockfile changes](using-pixi.md#reviewing-lockfile-changes).
-These guide and schema commands need no store access. Pass repeatable
-`--load-module` flags when discovering or inspecting an application's custom
-operations or artifact types. See
-[Inspecting Evidence](../how-to-guides/inspecting-evidence.md) to query a store,
-or [Exporting Evidence](../how-to-guides/exporting-evidence.md) to save a
-complete assessment or comparison with `artisan evidence export`.
 
-If an older package lacks guide commands, the skill's portable references
-provide a fallback. Check their proposed calls against that installation's
-help or public API. A present command that cannot load its resources indicates
-an installation problem, not an older interface.
-
-For a store available only through a remote connection,
-[connect an MCP client](../how-to-guides/connecting-mcp.md) and use the remote
-server's advertised schemas. Local guidance describes the local installation;
-it does not establish the remote server's capabilities or filesystem access.
-An explicit remote selection stays the target even if a local run has the same
-ID.
-
-The skill distinguishes accepted outputs from a passed quality criterion and
-reports missing evidence. Inspection alone does not launch, cancel or monitor
-jobs.
+The skill distinguishes accepted step membership from artifact origin and
+keeps unrounded values intact before threshold checks or aggregations. Read
+commands alone do not launch or modify pipeline runs.
 
 ---
 
@@ -159,8 +131,8 @@ Ask the agent to inspect available operations, composites, and tests before
 writing new code, passing `--load-module` for trusted application modules.
 Reuse operations that fit the analysis; add or change an integration when
 needed. See
-[operation discovery](../how-to-guides/inspecting-evidence.md#find-the-installed-contract)
-for inspecting registered operations.
+[Make the operation discoverable](../how-to-guides/writing-creator-operations.md#make-the-operation-discoverable)
+for registering and inspecting application operations.
 
 Example requests:
 

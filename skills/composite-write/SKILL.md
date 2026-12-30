@@ -26,13 +26,14 @@ grouping inside the composite.
 
 ## Declare the plan
 
-1. Define `CompositeDefinition`, matching `InputRole`/`OutputRole` enums and
-   typed `inputs`/`outputs`. Declare algorithm parameters through a nested
-   Pydantic `Params` model and matching `params` field when needed, documenting
-   every `Params` field with `Field(description=...)` or a Google-style
-   `Attributes:` docstring section (enforced at class definition). Optionally
-   declare `tags`, `examples`, and `internal = True` (for private building-block
-   helpers that should stay out of default `list_operations()` output).
+1. Define `CompositeDefinition`, optional `InputRole`/`OutputRole` enums
+   (validated against dict keys when declared), and typed `inputs`/`outputs`.
+   Declare algorithm parameters through a nested Pydantic `Params` model and
+   matching `params` field when needed, documenting `Params` fields with
+   `Field(description=...)` or a Google-style `Attributes:` docstring section.
+   Optionally declare `tags`, `examples`, and `internal = True` (for private
+   building-block helpers that should stay out of default `list_operations()`
+   output).
 2. Implement `compose(self, ctx: CompositeContext) -> None` with `ctx.input`,
    `ctx.call`, and `ctx.output`. Import these types from `artisan.composites`.
 3. Pass scientific inputs and effective parameters to each `ctx.call`. Omitting
@@ -76,9 +77,11 @@ Artisan applies one three-bucket retention boundary:
 
 Choose the intended public outputs explicitly. Child operations retain their
 ordinary lineage declarations; leave composite `OutputSpec.derives_from` unset
-instead of repeating those declarations. Check the static retention boundary
-before execution with `artisan.registry.describe_retention(Definition, params=...)`
-or `artisan op describe <name> --retention [--params JSON]`.
+instead of repeating those declarations. Inspect persisted outer outputs and
+compiled composite wiring (`composition.exports` and
+`composition.ephemeral_outputs`) before execution with
+`artisan op describe <name> [--params JSON]` or
+`artisan.registry.describe(Definition, params=...)`.
 
 Export both a structure and its metric when their direct relationship should
 survive. A history metric can remain an ordinary metric associated with the

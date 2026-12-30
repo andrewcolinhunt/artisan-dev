@@ -181,7 +181,7 @@ importing operation modules:
   `ARTISAN_LOAD_MODULES`).
 - In standalone readers, call `bootstrap_applications(("my_application",))` from
   `artisan.registry` before opening `ArtifactStore`, or pass
-  `--load-module my_application` to `artisan` and `artisan-mcp`.
+  `--load-module my_application` to `artisan`.
 - Expose operation modules separately as plain strings in
   `__artisan_operations__` so workers and store readers register artifact types
   without importing heavy runtime dependencies.

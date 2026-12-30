@@ -48,9 +48,9 @@ failed and what action might help.
 
 Framework exceptions derived from `artisan.errors.ArtisanError` carry a stable
 `code` and an `ArtisanErrorEnvelope`. The envelope combines a readable message
-with available context such as the operation, an offending field, suggestions,
-and a `recovery_hint`. Automation can branch on the code rather than parse an
-error string. The hint suggests a next action; it does not retry or repair work.
+with available context such as the operation, an offending field, and
+suggestions. Automation can branch on the code rather than parse an error
+string.
 
 Store, artifact-integrity, persistence, lineage, and execution-contract errors
 use this hierarchy. Python callers can catch `ArtisanError` at an appropriate
@@ -59,7 +59,7 @@ boundary and inspect its `code` or serialize it with `to_dict()`. See
 current envelope definition.
 
 When a recorded failure carries an Artisan error, `inspect_failures()` exposes
-structured code, recovery hint, offending field, and suggestions alongside the error and
+structured code, offending field, and suggestions alongside the error and
 log location. An ordinary exception such as `ValueError` may have no envelope;
 its structured columns are then null, while its error text remains available.
 Not every result object carries an envelope.

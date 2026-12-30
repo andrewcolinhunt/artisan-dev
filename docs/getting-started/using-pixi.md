@@ -13,7 +13,7 @@ Choose the environment for your task:
 | Environment | Flag | What it includes | When to use it |
 |-------------|------|------------------|----------------|
 | `default` | *(none)* | Python 3.12, Artisan, scientific stack | Running pipelines and scripts |
-| `dev` | `-e dev` | Everything in default + pytest, ruff, ipython, build tools, read-only MCP server | Testing, formatting, debugging |
+| `dev` | `-e dev` | Everything in default + pytest, ruff, ipython, build tools | Testing, formatting, debugging |
 | `docs` | `-e docs` | Everything in default + jupyter-book, Node.js | Building documentation |
 
 ```bash
@@ -26,7 +26,7 @@ pixi run -e docs docs-build
 ```
 
 All environments share a single solve group, so package versions are consistent
-across them. `mcp` is a feature included in `dev`, not a separate environment.
+across them.
 For local development, ordinary Pixi commands use or refresh the lockfile as
 needed. CI and agents use `--locked` for tasks unrelated to environment changes;
 see [reviewing lockfile changes](#reviewing-lockfile-changes).
@@ -107,7 +107,7 @@ pixi add numpy
 pixi add --pypi requests
 
 # Add to a specific feature (dev or docs)
-pixi add --feature dev --pypi icecream
+pixi add --feature dev --pypi pytest-timeout
 pixi add --feature docs nodejs
 
 # Pin a version

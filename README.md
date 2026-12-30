@@ -189,7 +189,7 @@ Pixi manages three environments, all sharing a single dependency solve:
 | Environment | Activate with | Purpose |
 | ----------- | ------------- | ------- |
 | `default` | `pixi run …` | Core runtime — everything needed to run pipelines |
-| `dev` | `pixi run -e dev …` | Testing, linting, formatting, notebooks, read-only MCP server |
+| `dev` | `pixi run -e dev …` | Testing, linting, formatting, notebooks |
 | `docs` | `pixi run -e docs …` | Documentation building (Jupyter Book 2) |
 
 Prepare the dev environment and explicitly install the repository's Git hooks:
@@ -289,7 +289,7 @@ and pipelines, and for inspecting existing runs. The skill packages live under
 | `operation-write` | Scaffold or review an `OperationDefinition` subclass |
 | `composite-write` | Scaffold or review a `CompositeDefinition` subclass |
 | `pipeline-write` | Scaffold a pipeline script composing operations |
-| `pipeline-operate` | Inspect runs, diagnose failures, trace outputs, and assess or compare available evidence |
+| `pipeline-operate` | Inspect runs, diagnose failures, explain cache reuse, trace lineage, evaluate cohorts, compare runs, or replay executions |
 
 For another repository, install complete skill folders, including their
 references, through your agent's supported skill installation mechanism.
@@ -297,25 +297,22 @@ Claude Code users can also use the repository's plugin distribution. See
 [Using Coding Agents](docs/getting-started/using-coding-agents.md) for setup,
 example prompts, and personal settings.
 
-`pipeline-operate` uses local Python or CLI inspection when the project's
-environment can access the selected store. Base Artisan includes these readers,
-offline guidance and request/response schemas. No MCP server is needed:
+`pipeline-operate` uses the ergonomic `artisan` CLI and direct Python/Polars
+readers (`artisan.visualization`, `artisan.orchestration`, `artisan.provenance`)
+in the project's environment:
 
 ```bash
-pixi run artisan guide show pipeline-operate
-pixi run artisan inspect list --json
+pixi run artisan skills list
+pixi run artisan runs --delta-root runs/delta --json
+pixi run artisan op list --load-module artisan.operations.examples
 ```
 
-The guidance identifies the executing package version and the exact text being
-read. Installing the Python package makes this guidance available; host skill
-installation is separate. See [Inspecting Evidence](docs/how-to-guides/inspecting-evidence.md)
-for local queries and [Exporting Evidence](docs/how-to-guides/exporting-evidence.md)
-for complete saved assessments and comparisons.
-
-For a selected remote connection, [connect an MCP client](docs/how-to-guides/connecting-mcp.md)
-to the optional read-only `artisan-mcp` server and use its advertised schemas.
-An explicit remote target stays selected even when a local store contains the
-same run ID.
+In downstream projects, run `pixi run artisan skills sync` to materialize
+lockfile-matched skill copies into `.agents/skills/` (add `--claude` for Claude
+Code projections). See
+[Inspect Pipeline Results and Provenance](docs/how-to-guides/inspecting-provenance.md)
+and [Export Pipeline Results](docs/how-to-guides/exporting-results.md) for
+direct query examples.
 
 ---
 

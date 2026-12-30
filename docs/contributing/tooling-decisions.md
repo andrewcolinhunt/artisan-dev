@@ -111,23 +111,17 @@ shows how to inspect them for the installed version.
 
 ## Coding assistance
 
-`AGENTS.md` holds shared project conventions. Portable skills guide code
-authoring and run inspection; see
-[agent setup](../getting-started/using-coding-agents.md) for discovery and
-installation.
+`AGENTS.md` holds shared project conventions. Portable skills bundled in the
+`dexterity-artisan` wheel and discovered through the `artisan.skills`
+entry-point group guide authoring and run inspection; see
+[agent setup](../getting-started/using-coding-agents.md) for discovery,
+validation, and workspace syncing (`artisan skills sync`).
 
-Artisan packages the operating guide with the library so an agent can retrieve
-instructions for the version it is running. Retrieval does not install a skill
-in the agent's host.
-
-Python, CLI, and MCP inspection share validation, response models, and size
-limits in `artisan.inspection`. Skills guide evidence selection and
-interpretation. Local inspection needs no server; the optional adapter serves
-MCP clients. Neither interface launches or cancels pipelines. See
-[local inspection](../how-to-guides/inspecting-evidence.md)
-and [connecting MCP](../how-to-guides/connecting-mcp.md).
-
-Size limits keep responses small enough to return to an agent. They do not
-limit the population assessed by a reader or its memory use. Explicit local
-[evidence exports](../how-to-guides/exporting-evidence.md) preserve complete
-assessment and comparison reports when a bounded response is insufficient.
+Run inspection uses direct Python and Polars readers (`artisan.visualization`,
+`artisan.orchestration`, `artisan.provenance`) alongside the ergonomic
+`artisan` CLI (`runs`, `status`, `failures`, `reuse`, `provenance`, `op`,
+`skills` with `--json`). Readers return full unrounded Polars DataFrames and
+structured Pydantic models without fixed RPC envelopes or byte-budget
+pagination. See
+[Inspect Pipeline Results and Provenance](../how-to-guides/inspecting-provenance.md)
+and [Export Pipeline Results](../how-to-guides/exporting-results.md).

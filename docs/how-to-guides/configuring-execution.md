@@ -288,12 +288,12 @@ metrics. See
 At the end of a run, one line says how many steps cannot be reused later because
 their runner does not record its software.
 
-For `no_match` units, `explain_reuse` compares the step with the most recent
-earlier attempt of the same operation, preferring one with the same step name:
+For `no_match` units, `artisan reuse` (or `artisan.visualization.explain_reuse`
+in Python) compares the step with the most recent earlier attempt of the same
+operation, preferring one with the same step name:
 
 ```bash
-echo '{"pipeline_run_id": "RUN_ID", "step_name": "STEP_NAME"}' |
-  artisan inspect run explain_reuse --delta-root runs/delta --request -
+artisan reuse RUN_ID --delta-root runs/delta --step STEP_NAME --json
 ```
 
 It names the settings and input roles that differ, without their values. For
