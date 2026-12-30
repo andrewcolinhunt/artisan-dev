@@ -52,7 +52,7 @@ def replay_execution(
     execution_run_id: str,
     *,
     delta_root: str,
-    operation: Definition,
+    operation: Definition | None = None,
     definitions: Sequence[Definition] = (),
     application_modules: Sequence[str] = (),
     files_root: str | None = None,
@@ -73,8 +73,12 @@ def replay_execution(
     Args:
         execution_run_id: Original successful or closed failed execution ID.
         delta_root: Existing supported store, opened without recovery.
-        operation: Already imported root operation or composite class.
-        definitions: Already imported nested classes used by the captured composite.
+        operation: Optional root operation or composite class override. When
+            omitted, resolves from active registries or imports the recorded
+            ``module:qualname``.
+        definitions: Optional nested operation or composite class overrides.
+            Omitted definitions resolve from active registries or recorded
+            ``module:qualname``.
         application_modules: Explicit trusted modules that register application
             artifact types on the controller and workers.
         files_root: Managed carrier root; required for nonlocal or custom layouts.
@@ -140,7 +144,7 @@ def replay_execution(
                 f"Curator replay requires a CuratorRunner; got {type(runner).__name__}"
             )
             raise TypeError(msg)
-        if captured.plan.definition is not operation:
+        if operation is not None and captured.plan.definition is not operation:
             raise _error(
                 ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
                 "Supplied root operation differs from the captured root",
@@ -222,10 +226,11 @@ def _open_manager(
 
 
 def _registered_definitions(
-    operation: Definition, definitions: Sequence[Definition]
+    operation: Definition | None, definitions: Sequence[Definition]
 ) -> dict[tuple[str, str], Definition]:
     registered: dict[tuple[str, str], Definition] = {}
-    for value in (operation, *definitions):
+    values = definitions if operation is None else (operation, *definitions)
+    for value in values:
         definition: object = value
         if not isinstance(definition, type) or not issubclass(
             definition, (OperationDefinition, CompositeDefinition)

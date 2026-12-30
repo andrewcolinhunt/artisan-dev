@@ -108,19 +108,26 @@ class Filter(OperationDefinition):
     cacheable: ClassVar[bool] = False
 
     class Params(BaseModel):
-        """Filter operation parameters.
+        """Filter operation parameters."""
 
-        Attributes:
-            criteria (list[Criterion]): AND'd filter criteria to evaluate.
-            passthrough_failures (bool): If True, pass all artifacts
-                through regardless of criteria (diagnostics still computed).
-            chunk_size (int): Number of passthrough artifacts per
-                hydration/evaluation chunk.
-        """
-
-        criteria: list[Criterion] = []
-        passthrough_failures: bool = False
-        chunk_size: int = Field(default=100_000, gt=0)
+        criteria: list[Criterion] = Field(
+            default=[],
+            description="AND'd filter criteria to evaluate.",
+        )
+        passthrough_failures: bool = Field(
+            default=False,
+            description=(
+                "If True, pass all artifacts through regardless of criteria "
+                "(diagnostics still computed)."
+            ),
+        )
+        chunk_size: int = Field(
+            default=100_000,
+            gt=0,
+            description=(
+                "Number of passthrough artifacts per hydration/evaluation chunk."
+            ),
+        )
 
     params: Params = Params()
 

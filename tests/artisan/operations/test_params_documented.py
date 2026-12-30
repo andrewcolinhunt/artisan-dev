@@ -1,20 +1,14 @@
-"""Regression tests for ``_validate_params_documented`` (fail-fast import check).
-
-The check runs inside ``OperationDefinition.__pydantic_init_subclass__``
-before registry insertion. To trigger it in a test, define a subclass
-*inside* the test body so the ``ArtisanError`` raises in the test scope.
-"""
+"""Regression tests for ``Params`` documentation handling at class definition."""
 
 from __future__ import annotations
 
 from enum import StrEnum, auto
 from typing import Any, ClassVar
 
-import pytest
 from pydantic import BaseModel, Field
 
-from artisan.errors import ArtisanError
 from artisan.operations.base.operation_definition import OperationDefinition
+from artisan.registry.schemas import params_schema_for
 from artisan.schemas import ArtifactResult
 from artisan.schemas.artifact.types import ArtifactTypes
 from artisan.schemas.specs.input_models import (
@@ -193,101 +187,54 @@ class TestImportsCleanly:
         assert OperationDefinition._registry[_Op.name] is _Op
 
 
-class TestImportFailsForUndocumentedParams:
-    """A Params field with no description source fails at class definition."""
+class TestUndocumentedParamsAllowed:
+    """Undocumented Params fields import cleanly and omit description metadata."""
 
-    def test_raises_artisan_error_with_op_params_undocumented(self) -> None:
-        with pytest.raises(ArtisanError) as exc_info:
+    def test_undocumented_params_registers_cleanly_without_raising(self) -> None:
+        op_name = "_test_undocumented_allowed"
+        OperationDefinition._registry.pop(op_name, None)
 
-            class _BadOp(OperationDefinition):
-                name: ClassVar[str] = "_test_undocumented_should_fail"
-                description: ClassVar[str] = "bad"
+        class _Op(OperationDefinition):
+            name: ClassVar[str] = op_name
+            description: ClassVar[str] = "ok"
 
-                class InputRole(StrEnum):
-                    data = auto()
+            class InputRole(StrEnum):
+                data = auto()
 
-                class OutputRole(StrEnum):
-                    data = auto()
+            class OutputRole(StrEnum):
+                data = auto()
 
-                inputs: ClassVar[dict[str, InputSpec]] = {
-                    InputRole.data: InputSpec(
-                        artifact_type=ArtifactTypes.CSV,
-                        required=True,
-                    ),
-                }
-                outputs: ClassVar[dict[str, OutputSpec]] = {
-                    OutputRole.data: OutputSpec(
-                        artifact_type=ArtifactTypes.CSV,
-                        derives_from={"inputs": ["data"]},
-                    ),
-                }
+            inputs: ClassVar[dict[str, InputSpec]] = {
+                InputRole.data: InputSpec(
+                    artifact_type=ArtifactTypes.CSV,
+                    required=True,
+                ),
+            }
+            outputs: ClassVar[dict[str, OutputSpec]] = {
+                OutputRole.data: OutputSpec(
+                    artifact_type=ArtifactTypes.CSV,
+                    derives_from={"inputs": ["data"]},
+                ),
+            }
 
-                class Params(BaseModel):
-                    """Header — but no Attributes/Args section."""
+            class Params(BaseModel):
+                """Header without Attributes/Args section."""
 
-                    undocumented_field: int = 0
+                undocumented_field: int = 0
+                documented_field: str = Field(default="a", description="Kept.")
 
-                params: Params = Params()
+            params: Params = Params()
 
-                def preprocess(self, _inputs: PreprocessInput) -> dict[str, Any]:
-                    return {}
+            def preprocess(self, _inputs: PreprocessInput) -> dict[str, Any]:
+                return {}
 
-                def execute_function(self, _inputs: ExecuteInput) -> Any:
-                    return {}
+            def execute_function(self, _inputs: ExecuteInput) -> Any:
+                return {}
 
-                def postprocess(self, _inputs: PostprocessInput) -> ArtifactResult:
-                    return ArtifactResult(success=True)
+            def postprocess(self, _inputs: PostprocessInput) -> ArtifactResult:
+                return ArtifactResult(success=True)
 
-        envelope = exc_info.value.envelope
-        assert envelope.code == "op_params_undocumented"
-        assert envelope.error_type == "config"
-        assert envelope.recovery_hint == "CHECK_INPUT"
-        assert envelope.operation_name == "_test_undocumented_should_fail"
-        assert "undocumented_field" in envelope.message
-
-    def test_undocumented_op_never_reaches_registry(self) -> None:
-        bad_name = "_test_dropped_before_registry"
-        OperationDefinition._registry.pop(bad_name, None)
-
-        with pytest.raises(ArtisanError):
-
-            class _BadOp(OperationDefinition):
-                name: ClassVar[str] = bad_name
-                description: ClassVar[str] = "bad"
-
-                class InputRole(StrEnum):
-                    data = auto()
-
-                class OutputRole(StrEnum):
-                    data = auto()
-
-                inputs: ClassVar[dict[str, InputSpec]] = {
-                    InputRole.data: InputSpec(
-                        artifact_type=ArtifactTypes.CSV,
-                        required=True,
-                    ),
-                }
-                outputs: ClassVar[dict[str, OutputSpec]] = {
-                    OutputRole.data: OutputSpec(
-                        artifact_type=ArtifactTypes.CSV,
-                        derives_from={"inputs": ["data"]},
-                    ),
-                }
-
-                class Params(BaseModel):
-                    """Header without sections."""
-
-                    naked_field: int = 0
-
-                params: Params = Params()
-
-                def preprocess(self, _inputs: PreprocessInput) -> dict[str, Any]:
-                    return {}
-
-                def execute_function(self, _inputs: ExecuteInput) -> Any:
-                    return {}
-
-                def postprocess(self, _inputs: PostprocessInput) -> ArtifactResult:
-                    return ArtifactResult(success=True)
-
-        assert bad_name not in OperationDefinition._registry
+        assert OperationDefinition._registry[op_name] is _Op
+        schema = params_schema_for(_Op)
+        assert "description" not in schema["properties"]["undocumented_field"]
+        assert schema["properties"]["documented_field"]["description"] == "Kept."

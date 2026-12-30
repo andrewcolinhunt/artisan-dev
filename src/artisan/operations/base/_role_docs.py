@@ -58,35 +58,25 @@ def append_role_docs(cls: type) -> None:
 
 
 def validate_role_enums(cls: type) -> None:
-    """Validate that OutputRole/InputRole enums match outputs/inputs dicts."""
+    """Validate optional OutputRole/InputRole enums against outputs/inputs keys."""
     inputs = cls.inputs  # type: ignore[attr-defined]
     outputs = cls.outputs  # type: ignore[attr-defined]
 
-    if outputs:
-        out_enum = getattr(cls, "OutputRole", None)
-        if out_enum is None:
-            msg = (
-                f"{cls.__name__} must define OutputRole(StrEnum) matching outputs keys"
-            )
-            raise TypeError(msg)
-        if set(out_enum) != set(outputs):
-            msg = (
-                f"{cls.__name__}.OutputRole values {set(out_enum)} "
-                f"don't match outputs keys {set(outputs)}"
-            )
-            raise TypeError(msg)
+    out_enum = getattr(cls, "OutputRole", None)
+    if out_enum is not None and set(out_enum) != set(outputs):
+        msg = (
+            f"{cls.__name__}.OutputRole values {set(out_enum)} "
+            f"don't match outputs keys {set(outputs)}"
+        )
+        raise TypeError(msg)
 
-    if inputs:
-        in_enum = getattr(cls, "InputRole", None)
-        if in_enum is None:
-            msg = f"{cls.__name__} must define InputRole(StrEnum) matching inputs keys"
-            raise TypeError(msg)
-        if set(in_enum) != set(inputs):
-            msg = (
-                f"{cls.__name__}.InputRole values {set(in_enum)} "
-                f"don't match inputs keys {set(inputs)}"
-            )
-            raise TypeError(msg)
+    in_enum = getattr(cls, "InputRole", None)
+    if in_enum is not None and set(in_enum) != set(inputs):
+        msg = (
+            f"{cls.__name__}.InputRole values {set(in_enum)} "
+            f"don't match inputs keys {set(inputs)}"
+        )
+        raise TypeError(msg)
 
 
 def get_registered(

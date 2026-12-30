@@ -128,15 +128,17 @@ def prepare_retained_replay(
     committer: RetainedCommitter,
     execution_run_id: str,
     *,
-    registered_definitions: Mapping[tuple[str, str], Definition],
+    registered_definitions: Mapping[tuple[str, str], Definition] = MappingProxyType({}),
     runtime_replacements: Mapping[str, str],
     allow_code_change: bool = False,
 ) -> RetainedReplayPreparation:
-    """Revalidate source authority and restore trusted code and exact captured inputs.
+    """Revalidate source authority and restore definitions and exact captured inputs.
 
     Persisted runtime-key evidence is required, including for an empty key set.
-    Recorded names never authorize imports, installation or deployment. Software
-    equivalence is checked against the controller's subsequent actual resolution.
+    Definitions resolve in order from caller-supplied overrides, active
+    operation/composite registries matched by ``(module, qualname)``, and
+    dynamic import of the recorded ``module:qualname``. Recipe and software
+    equivalence are checked unless ``allow_code_change`` is enabled.
     """
     source = read_execution_source(committer, execution_run_id)
     if not isinstance(
@@ -225,49 +227,119 @@ def _runtime_replacements(
 
 
 def _registered_plan(
-    recipe: ExecutionRecipe, registered: Mapping[tuple[str, str], Definition]
+    recipe: ExecutionRecipe,
+    registered: Mapping[tuple[str, str], Definition] = MappingProxyType({}),
 ) -> CompiledPlan:
-    key = recipe.definition.module, recipe.definition.qualname
-    if key not in registered:
-        raise _error(
-            ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
-            "Replay root definition is not registered by the caller",
+    definition = _resolve_replay_definition(
+        recipe.definition.module,
+        recipe.definition.qualname,
+        registered,
+        name=recipe.definition.name,
+    )
+    configured = {
+        call.key: CalledOperation(
+            _resolve_replay_definition(
+                call.definition.module,
+                call.definition.qualname,
+                registered,
+                name=call.definition.name,
+            ),
+            json.loads(call.fixed_params_json),
         )
-    definition = registered[key]
-    configured = {}
-    for call in recipe.called_operations:
-        call_key = call.definition.module, call.definition.qualname
-        target = registered.get(call_key)
-        if target is None or not issubclass(
+        for call in recipe.called_operations
+    }
+    plan = compile_captured_definition(definition, recipe, called_operations=configured)
+    _verify_plan_definitions(plan, registered)
+    return plan
+
+
+def _verify_plan_definitions(
+    plan: CompiledPlan,
+    registered: Mapping[tuple[str, str], Definition],
+) -> None:
+    """Recursively resolve and match nested calls and configured operations."""
+    pending = [plan]
+    while pending:
+        current = pending.pop()
+        for call in current.calls:
+            child = call.plan
+            resolved = _resolve_replay_definition(
+                child.definition.__module__,
+                child.definition.__qualname__,
+                registered,
+                name=child.definition.name,
+            )
+            if resolved is not child.definition:
+                raise _error(
+                    ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
+                    "Replay nested definition differs from resolved definition",
+                )
+            pending.append(child)
+        for called in current.called_operations:
+            resolved = _resolve_replay_definition(
+                called.definition.__module__,
+                called.definition.__qualname__,
+                registered,
+                name=called.definition.name,
+            )
+            if resolved is not called.definition:
+                raise _error(
+                    ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
+                    "Replay configured definition differs from resolved definition",
+                )
+            if called.compiled_plan is not None:
+                pending.append(called.compiled_plan)
+
+
+def _resolve_replay_definition(
+    module: str,
+    qualname: str,
+    registered: Mapping[tuple[str, str], Definition],
+    *,
+    name: str | None = None,
+) -> Definition:
+    """Resolve a definition from overrides, active registries, or dynamic import."""
+    key = (module, qualname)
+    if key in registered:
+        target: object = registered[key]
+        if not isinstance(target, type) or not issubclass(
             target, (OperationDefinition, CompositeDefinition)
         ):
             raise _error(
                 ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
-                "Replay configured definition is not registered by the caller",
+                f"Replay definition {module}:{qualname} is not an operation or composite class",
             )
-        configured[call.key] = CalledOperation(
-            target, json.loads(call.fixed_params_json)
-        )
-    plan = compile_captured_definition(definition, recipe, called_operations=configured)
-    trusted = set(registered.values())
-    pending = [plan]
-    while pending:
-        child = pending.pop()
-        if child.definition not in trusted:
-            raise _error(
-                ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
-                "Replay nested definition is not registered by the caller",
-            )
-        pending.extend(call.plan for call in child.calls)
-        for called in child.called_operations:
-            if called.definition not in trusted:
-                raise _error(
-                    ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
-                    "Replay configured definition is not registered by the caller",
-                )
-            if called.compiled_plan is not None:
-                pending.append(called.compiled_plan)
-    return plan
+        return target
+    matched = _lookup_active_registry(key, name=name)
+    if matched is not None:
+        return matched
+    from artisan.registry.resolve import resolve_definition
+
+    try:
+        return resolve_definition(f"{module}:{qualname}")
+    except (ImportError, AttributeError, TypeError, ValueError) as exc:
+        raise _error(
+            ErrorCode.REPLAY_DEPENDENCY_UNAVAILABLE,
+            f"Replay definition {module}:{qualname} could not be resolved: {exc}",
+        ) from exc
+
+
+def _lookup_active_registry(
+    key: tuple[str, str], *, name: str | None = None
+) -> Definition | None:
+    """Match ``(module, qualname)`` against active operation/composite registries."""
+    candidates: tuple[Definition, ...] = (
+        *OperationDefinition.get_all().values(),
+        *CompositeDefinition.get_all().values(),
+    )
+    matches = [cls for cls in candidates if (cls.__module__, cls.__qualname__) == key]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1 and name is not None:
+        named = [cls for cls in matches if cls.name == name]
+        if len(named) == 1:
+            return named[0]
+    return None
 
 
 def _rebind_inputs(

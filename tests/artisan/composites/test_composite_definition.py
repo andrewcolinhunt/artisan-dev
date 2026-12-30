@@ -105,18 +105,19 @@ class TestValidation:
                     "out": OutputSpec(artifact_type="csv"),
                 }
 
-    def test_missing_output_role_enum_raises(self):
-        with pytest.raises(TypeError, match="must define OutputRole"):
+    def test_missing_output_role_enum_is_allowed(self):
+        class NoOutputRoleComposite(CompositeDefinition):
+            name = "ok_no_output_role"
 
-            class BadComposite(CompositeDefinition):
-                name = "bad_no_output_role"
+            outputs: ClassVar[dict[str, OutputSpec]] = {
+                "out": OutputSpec(artifact_type="csv"),
+            }
 
-                outputs: ClassVar[dict[str, OutputSpec]] = {
-                    "out": OutputSpec(artifact_type="csv"),
-                }
+            def compose(self, ctx):
+                pass
 
-                def compose(self, ctx):
-                    pass
+        assert CompositeDefinition.get("ok_no_output_role") is NoOutputRoleComposite
+        assert not hasattr(NoOutputRoleComposite, "OutputRole")
 
     def test_mismatched_output_role_enum_raises(self):
         with pytest.raises(TypeError, match="don't match outputs keys"):
@@ -134,24 +135,25 @@ class TestValidation:
                 def compose(self, ctx):
                     pass
 
-    def test_missing_input_role_enum_raises(self):
-        with pytest.raises(TypeError, match="must define InputRole"):
+    def test_missing_input_role_enum_is_allowed(self):
+        class NoInputRoleComposite(CompositeDefinition):
+            name = "ok_no_input_role"
 
-            class BadComposite(CompositeDefinition):
-                name = "bad_no_input_role"
+            class OutputRole(StrEnum):
+                OUT = "out"
 
-                class OutputRole(StrEnum):
-                    OUT = "out"
+            inputs: ClassVar[dict[str, InputSpec]] = {
+                "data": InputSpec(artifact_type="csv"),
+            }
+            outputs: ClassVar[dict[str, OutputSpec]] = {
+                "out": OutputSpec(artifact_type="csv"),
+            }
 
-                inputs: ClassVar[dict[str, InputSpec]] = {
-                    "data": InputSpec(artifact_type="csv"),
-                }
-                outputs: ClassVar[dict[str, OutputSpec]] = {
-                    "out": OutputSpec(artifact_type="csv"),
-                }
+            def compose(self, ctx):
+                pass
 
-                def compose(self, ctx):
-                    pass
+        assert CompositeDefinition.get("ok_no_input_role") is NoInputRoleComposite
+        assert not hasattr(NoInputRoleComposite, "InputRole")
 
     def test_mismatched_input_role_enum_raises(self):
         with pytest.raises(TypeError, match="don't match inputs keys"):
@@ -271,32 +273,34 @@ class TestDocs:
         assert "Input Roles:" in cls.__doc__
         assert "Output Roles:" in cls.__doc__
 
-    def test_undocumented_params_raises_artisan_error(self):
-        from artisan.errors import ArtisanError, ErrorCode
+    def test_undocumented_params_imports_cleanly(self):
+        from artisan.registry.schemas import params_schema_for
 
-        with pytest.raises(ArtisanError) as exc_info:
+        class UndocumentedComposite(CompositeDefinition):
+            name = "test_undocumented_composite_params"
+            description = "Composite with undocumented param"
 
-            class UndocumentedComposite(CompositeDefinition):
-                name = "test_undocumented_composite_params"
-                description = "Composite with undocumented param"
+            class OutputRole(StrEnum):
+                OUT = "out"
 
-                class OutputRole(StrEnum):
-                    OUT = "out"
+            outputs: ClassVar[dict[str, OutputSpec]] = {
+                "out": OutputSpec(artifact_type="csv"),
+            }
 
-                outputs: ClassVar[dict[str, OutputSpec]] = {
-                    "out": OutputSpec(artifact_type="csv"),
-                }
+            class Params(BaseModel):
+                secret_knob: int = 1
 
-                class Params(BaseModel):
-                    secret_knob: int = 1
+            params: Params = Params()
 
-                params: Params = Params()
+            def compose(self, ctx):
+                pass
 
-                def compose(self, ctx):
-                    pass
-
-        assert exc_info.value.code == ErrorCode.OP_PARAMS_UNDOCUMENTED
-        assert "secret_knob" in str(exc_info.value)
+        assert (
+            CompositeDefinition.get("test_undocumented_composite_params")
+            is UndocumentedComposite
+        )
+        schema = params_schema_for(UndocumentedComposite)
+        assert "description" not in schema["properties"]["secret_knob"]
 
     def test_invalid_registry_metadata_rejected(self):
         with pytest.raises(TypeError, match="tags must be a list"):

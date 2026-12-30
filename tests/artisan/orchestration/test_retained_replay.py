@@ -254,7 +254,7 @@ def test_missing_configuration_is_unavailable_not_empty(
 
 
 @pytest.mark.parametrize("definitions", [(), (TwoIncrements,)])
-def test_root_and_nested_definitions_require_explicit_registration(
+def test_root_and_nested_definitions_resolve_from_active_registry_without_import(
     accepted: AcceptedFixture,
     monkeypatch: pytest.MonkeyPatch,
     definitions: tuple[Definition, ...],
@@ -273,14 +273,87 @@ def test_root_and_nested_definitions_require_explicit_registration(
         return original(name, package)
 
     monkeypatch.setattr(importlib, "import_module", record)
-    with pytest.raises(ArtisanError, match="not registered"):
+    prepared = prepare_retained_replay(
+        reader.committer,
+        receipt.delivery.delivery_id,
+        registered_definitions=_registered(*definitions),
+        runtime_replacements={},
+    )
+    assert prepared.plan.definition is TwoIncrements
+    assert all(call.plan.definition is Increment for call in prepared.plan.calls)
+    assert "fixtures.replay_operations" not in imported
+
+
+def test_root_and_nested_definitions_fall_back_to_dynamic_import_and_reject_unresolvable(
+    accepted: AcceptedFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from artisan.composites.base.composite_definition import CompositeDefinition
+    from artisan.operations.base.operation_definition import OperationDefinition
+
+    reader, receipt, admission = accepted
+    publish_replay_configuration(
+        capture_replay_configuration(receipt, {}, admission=admission),
+        delta_root=reader.committer.delta_root,
+        fs=reader.committer.fs,
+    )
+    monkeypatch.delitem(CompositeDefinition._registry, TwoIncrements.name)
+    monkeypatch.delitem(OperationDefinition._registry, Increment.name)
+
+    prepared = prepare_retained_replay(
+        reader.committer,
+        receipt.delivery.delivery_id,
+        registered_definitions={},
+        runtime_replacements={},
+    )
+    assert prepared.plan.definition is TwoIncrements
+    assert all(call.plan.definition is Increment for call in prepared.plan.calls)
+
+    from artisan.registry import resolve
+
+    def fail_resolve(target: str) -> Definition:
+        msg = f"Cannot import {target}"
+        raise ModuleNotFoundError(msg)
+
+    monkeypatch.setattr(resolve, "resolve_definition", fail_resolve)
+    with pytest.raises(ArtisanError, match="could not be resolved") as caught:
         prepare_retained_replay(
             reader.committer,
             receipt.delivery.delivery_id,
-            registered_definitions=_registered(*definitions),
+            registered_definitions={},
             runtime_replacements={},
         )
-    assert "fixtures.replay_operations" not in imported
+    assert caught.value.code == "replay_dependency_unavailable"
+
+
+def test_caller_override_takes_precedence_over_active_registry(
+    accepted: AcceptedFixture,
+) -> None:
+    reader, receipt, admission = accepted
+    publish_replay_configuration(
+        capture_replay_configuration(receipt, {}, admission=admission),
+        delta_root=reader.committer.delta_root,
+        fs=reader.committer.fs,
+    )
+
+    class _OverrideIncrement(Increment):
+        name = "retained_replay_increment_override"
+        version = "9.9.9"
+
+    # Supplying a different class object under Increment's (module, qualname)
+    # overrides the registry lookup and catches the mismatch against compose().
+    with pytest.raises(
+        ArtisanError, match="differs from resolved definition"
+    ) as caught:
+        prepare_retained_replay(
+            reader.committer,
+            receipt.delivery.delivery_id,
+            registered_definitions={
+                (Increment.__module__, Increment.__qualname__): _OverrideIncrement
+            },
+            runtime_replacements={},
+        )
+    assert caught.value.code == "replay_dependency_unavailable"
 
 
 def test_changed_software_requires_explicit_diagnostic_selection(
