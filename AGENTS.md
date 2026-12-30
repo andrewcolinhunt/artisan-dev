@@ -18,6 +18,41 @@ identity checks to satisfy this rule.
 
 ---
 
+## Threat Model and Non-Goals
+
+Artisan assumes a trusted user and a capable coding agent running on their own
+workstation, HPC allocation, or cloud account. Keep complexity proportional to
+real scientific and operational failures:
+
+- **Guard against real failures, not tampering:** Defend against accidental
+  scientific bugs (contract mismatches, misaligned batches, scrambled lineage,
+  stale cache reuse), process crashes, OOMs, orphaned child/GPU processes, and
+  accidental credential leaks in persisted records. Do not add tamper-proofing
+  or zero-trust defenses against hostile local disks, mutating host binaries
+  (`/bin/sh`, `/usr/bin/env`, `libc.a`, system shared libraries), or adversarial
+  prompt-injection bots.
+- **No speculative hardening:** Do not add verification passes, sidecar proofs,
+  or recovery state machines for hypothetical failure modes that have not
+  occurred in practice. When an existing rule causes friction, simplify the rule
+  instead of layering a workaround or placeholder mechanism on top of it.
+- **Standard tooling over bespoke infrastructure:** Use Pixi, PEP 517
+  packaging, Docker, Apptainer, Modal, Delta Lake, and Polars through their
+  documented public interfaces. Do not introduce bundled C compilers or witness
+  binaries, custom binary/ELF parsers, private third-party SDK internals, or
+  single-patch version pins unless an upstream bug genuinely blocks core
+  functionality with no documented workaround.
+- **Design for capable coding agents:** Coding agents using Artisan have Python,
+  Polars, and shell access and handle ambiguity well. Prefer direct Python and
+  Polars readers, an ergonomic CLI (`--json`), clear Python/Pydantic exceptions,
+  and concise Markdown skills over fixed RPC envelopes, custom byte-budget
+  pagination, error-stripping boundaries, or bespoke analysis DSLs.
+- **Do not imitate legacy overhead:** Existing tamper-proofing, host
+  attestation, or bounded-RPC machinery still in the repository is legacy
+  complexity, not a pattern to copy or extend. Keep new changes narrow and
+  simplify unnecessary checks when touching those areas.
+
+---
+
 ## Environment
 
 | Setting     | Value                       |
@@ -272,6 +307,7 @@ docs/
 ## Pre-PR Checklist
 
 - [ ] Code: no debug prints, no commented-out code
+- [ ] Scope: stays within [Threat Model and Non-Goals](#threat-model-and-non-goals) (no speculative hardening, tamper-proofing, or bespoke wrappers)
 - [ ] Tests pass (`~/.pixi/bin/pixi run --locked -e dev test`), new code has tests
 - [ ] Formatted and linted (`~/.pixi/bin/pixi run --locked -e dev fmt`)
 - [ ] Pre-commit checks pass (`~/.pixi/bin/pixi run --locked -e dev pre-commit run --all-files`)
