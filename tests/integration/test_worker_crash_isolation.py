@@ -12,7 +12,6 @@ import pytest
 from fixtures.installed_application import install_application
 
 from artisan.visualization.inspect import (
-    diagnose_run,
     inspect_failures,
     inspect_pipeline,
 )
@@ -96,7 +95,9 @@ run.report(future, downstream=after.succeeded_count)
         assert "native library gave up, token <redacted>" in failure["error"]
     delta_root = str(tmp_path / "delta")
     assert cause in inspect_pipeline(delta_root).to_dicts()[1]["error"]
-    assert diagnose_run(delta_root, report["run"]).failed_steps == [failure]
+    assert inspect_failures(delta_root, pipeline_run_id=report["run"]).to_dicts() == [
+        failure
+    ]
 
 
 def test_a_worker_killed_before_its_first_unit_blames_no_unit(

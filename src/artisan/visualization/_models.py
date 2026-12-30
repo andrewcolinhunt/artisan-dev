@@ -29,7 +29,6 @@ class FailureIdentity(_StrictModel):
     execution_run_id: str | None
     timestamp_start: datetime | None
     code: str | None
-    recovery_hint: str | None
     field: str | None
     units: str | None
     log: str | None

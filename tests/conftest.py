@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import socket
+import sys
 from collections.abc import Iterator
+from pathlib import Path
 from typing import TYPE_CHECKING
 
+import dotenv
 import pytest
-import rootutils
 from fixtures.docker_runtime import (
     DockerPreparationError,
     DockerRuntime,
@@ -19,13 +21,10 @@ from fixtures.docker_runtime import (
 if TYPE_CHECKING:
     from xdist.workermanage import WorkerController
 
-_ROOT = rootutils.setup_root(
-    search_from=__file__,
-    indicator=[".project-root", "pyproject.toml"],
-    pythonpath=True,
-    dotenv=True,
-    cwd=False,
-)
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+dotenv.load_dotenv(_ROOT / ".env")
 os.environ.setdefault("ARTISAN_CACHE_ROOT", str(_ROOT / ".pixi/test-environments"))
 
 

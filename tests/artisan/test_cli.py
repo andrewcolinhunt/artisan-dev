@@ -312,30 +312,6 @@ class TestOpDescribe:
         assert "generate_and_score" in human_list
         assert "composite " in human_list
 
-        rc = main(["op", "describe", "generate_and_score", "--retention"])
-        assert rc == 0
-        human_retention = capsys.readouterr().out
-        assert "Retention: generate_and_score (composite)" in human_retention
-        assert "Ephemeral composite outputs (1):" in human_retention
-        assert "_artisan/diagnostics/" in human_retention
-
-        rc = main(
-            [
-                "op",
-                "describe",
-                "generate_and_score",
-                "--retention",
-                "--params",
-                '{"count": 3}',
-                "--json",
-            ]
-        )
-        assert rc == 0
-        json_retention = json.loads(capsys.readouterr().out)
-        assert json_retention["name"] == "generate_and_score"
-        assert json_retention["kind"] == "composite"
-        assert len(json_retention["ephemeral_composite_outputs"]) == 1
-
         rc = main(
             [
                 "op",
@@ -349,6 +325,7 @@ class TestOpDescribe:
         assert rc == 0
         recompiled = json.loads(capsys.readouterr().out)
         assert recompiled["composition"]["status"] == "compiled_params"
+        assert len(recompiled["composition"]["ephemeral_outputs"]) == 1
 
     def test_describe_params_errors_emit_structured_envelopes(self, capsys):
         from artisan.composites.examples import GenerateAndScore
@@ -383,7 +360,6 @@ class TestOpDescribe:
                 "op",
                 "describe",
                 "generate_and_score",
-                "--retention",
                 "--params",
                 '{"unknown_field": 1}',
                 "--json",
@@ -403,7 +379,6 @@ class TestRuns:
         assert rc == 1
         envelope = json.loads(capsys.readouterr().out)
         assert envelope["code"] == "delta_root_unset"
-        assert envelope["recovery_hint"] == "CHECK_INPUT"
 
         assert main(["runs"]) == 1
         assert capsys.readouterr().err.endswith(f"\nHint: {envelope['hint']}\n")
@@ -658,7 +633,6 @@ def test_store_bootstrap_diagnostics_leave_one_json_response(
     payload = json.loads(output.out)
     if failure:
         assert payload["code"] == "store_not_found"
-        assert payload["recovery_hint"] == "CHECK_INPUT"
     else:
         assert [item["pipeline_run_id"] for item in payload["items"]] == [
             "bootstrap-run"

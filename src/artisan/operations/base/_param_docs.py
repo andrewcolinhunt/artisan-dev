@@ -169,14 +169,3 @@ def _finalize_section(entries: dict[str, list[str]]) -> dict[str, str]:
         if text:
             result[name] = text
     return result
-
-
-def validate_params_documented(
-    cls: type[BaseModel], *, label: str = "Operation"
-) -> None:
-    """No-op hook retained for subclass initialization callers.
-
-    Undocumented ``Params`` fields are allowed and simply leave ``description``
-    absent from generated schema metadata.
-    """
-    _ = (cls, label)

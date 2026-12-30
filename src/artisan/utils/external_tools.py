@@ -164,7 +164,6 @@ class ExternalToolError(ArtisanError):
             code=ErrorCode.OP_EXECUTE_FAILED,
             error_type="compute",
             message=message,
-            recovery_hint="RETRY_LATER" if return_code == -1 else "REPORT_TO_USER",
         )
         self.message = message
         self.command = command

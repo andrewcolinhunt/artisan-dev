@@ -19,7 +19,6 @@ from artisan.execution.recording.delivery_diagnostics import (
     _path,
     publish_delivery_diagnostics,
 )
-from artisan.inspection.timings import run_timings_payload
 from artisan.operations.curator import Merge
 from artisan.operations.examples import DataGenerator, DataTransformer
 from artisan.orchestration import PipelineManager
@@ -158,22 +157,6 @@ def test_absent_and_observed_empty_timings_keep_outer_identity_and_nullable_valu
     assert present.data["steps"][0]["executions"][0]["invocations"] == []
 
 
-def _inspected_stats(
-    committer: RetainedCommitter, timings: PipelineTimings
-) -> list[dict[str, Any]]:
-    """Read the same phases through the inspection view."""
-    payload = run_timings_payload(
-        committer.delta_root,
-        pipeline_run_id=timings.data["pipeline_run_id"],
-        view="execution_stats",
-        files_root=committer.files_root,
-    )
-    return [
-        {name: row[name] for name in ("step_number", *_STATS)}
-        for row in payload["items"]
-    ]
-
-
 def _stats(timings: PipelineTimings) -> list[dict[str, Any]]:
     return [
         {"step_number": step["step_number"], **row}
@@ -213,7 +196,6 @@ def test_a_stored_creator_and_curator_have_phases_stats_and_bars(
     phases = {"setup", "preprocess", "execute", "postprocess"}
     assert phases <= set(creator.columns)
     assert phases & set(curator.columns) == {"execute"}
-    assert _stats(timings) == _inspected_stats(store, timings)
     assert {row["step_number"] for row in _stats(timings)} == {0, 1, 2}
     assert timings.command_timings(2)["entry_type"].to_list() == ["empty_recording"]
 
@@ -238,7 +220,6 @@ def test_plot_marks_a_step_whose_executions_miss_a_phase(
     timings = read_retained_timings(committer)
     (row,) = _stats(timings)
     assert (row["observed_count"], row["total_count"]) == (1, 2)
-    assert [row] == _inspected_stats(committer, timings)
     axes = timings.plot_execution_stats().axes[0]
     assert [text.get_text() for text in axes.texts] == ["Timing unavailable"]
 
@@ -291,7 +272,6 @@ def test_cache_selection_never_adds_historical_worker_duration(
     _publish(committer, _diagnostic(receipts[0], groups=(_invocation("only"),)))
     first = read_retained_timings(committer)
     assert first.execution_timings(7)["execute"].to_list() == [0.2]
-    assert _stats(first) == _inspected_stats(committer, first)
     current, admitted, _ = prepare_scientific(
         committer, case, step_run_id="b" * 32, count=2 if whole else 1
     )
@@ -311,7 +291,7 @@ def test_cache_selection_never_adds_historical_worker_duration(
     timing = read_retained_timings(committer)
     assert timing.execution_timings(7).is_empty()
     assert timing.command_timings(7).is_empty()
-    assert _stats(timing) == _inspected_stats(committer, timing) == []
+    assert _stats(timing) == []
 
 
 def test_pending_retry_masks_timing_without_reading_older_diagnostics(

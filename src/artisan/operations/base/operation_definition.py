@@ -23,7 +23,6 @@ if TYPE_CHECKING:
 from pydantic import BaseModel, ConfigDict
 
 from artisan._registration import register, registration_view
-from artisan.operations.base._param_docs import validate_params_documented
 from artisan.operations.base._role_docs import (
     append_role_docs,
     get_registered,
@@ -532,7 +531,6 @@ class OperationDefinition(BaseModel):
 
         validate_role_enums(cls)
         append_role_docs(cls)
-        cls._validate_params_documented()
 
         if cls.name:
             register(cls.__module__, lambda: OperationDefinition._register_class(cls))
@@ -741,11 +739,6 @@ class OperationDefinition(BaseModel):
                 f"{type(default).__name__}"
             )
             raise TypeError(msg)
-
-    @classmethod
-    def _validate_params_documented(cls) -> None:
-        """Fail-fast if any ``Params`` field lacks a description source."""
-        validate_params_documented(cls, label="Operation")
 
     @classmethod
     def _copy_examples(cls) -> list[OperationExample]:

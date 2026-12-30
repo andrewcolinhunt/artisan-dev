@@ -56,21 +56,12 @@ from artisan.storage.io.step_result_plan import StepUnitFailure
 from artisan.utils.hashing import compute_content_digest
 from artisan.utils.path import uri_join
 from artisan.visualization import retained_outcomes
-from artisan.visualization.comparison import (
-    ComparisonMetric,
-    ComparisonSpec,
-    MetadataKeyMatch,
-)
 from artisan.visualization.outcomes import (
-    AssessmentCheck,
-    AssessmentSpec,
     MetricObservationSet,
     OutcomeSelection,
     ResolvedOutcomeSelection,
 )
 from artisan.visualization.retained_outcomes import (
-    assess_retained_outcomes,
-    compare_retained_runs,
     read_retained_metric_observations,
 )
 
@@ -164,48 +155,16 @@ def _finish(
     results.publish_step_result(admission.step_run_id)
 
 
-def _assessment() -> AssessmentSpec:
-    return AssessmentSpec(
-        label="quality",
-        checks=[
-            AssessmentCheck(
-                check_id="score", metric_path=["score"], operator="ge", threshold=3
-            )
-        ],
-        expected_count=1,
-    )
-
-
-def _comparison() -> ComparisonSpec:
-    return ComparisonSpec(
-        label="same read",
-        matching=MetadataKeyMatch(key="case"),
-        metrics=[
-            ComparisonMetric(
-                metric_id="score",
-                metric_path=["score"],
-                direction="higher",
-                measurement_id="score",
-                measurement_version="1",
-                unit="unitless",
-            )
-        ],
-        assessment=_assessment(),
-    )
-
-
 def test_role_population_deduplicates_exports_and_excludes_required_support(
     committer: RetainedCommitter,
 ) -> None:
     _finish(committer, _case(score=9007199254740993))
-    report = assess_retained_outcomes(committer, _selection(), _assessment())
+    report = read_retained_metric_observations(committer, _selection(), [["score"]])
     assert report.observation_count == 1
-    assert report.count_check is not None
-    assert report.count_check.status == "pass"
-    assert report.assessment_status == "pass"
+    assert report.population_status == "available"
     observed = report.observations[0]
-    assert observed.checks[0].value == 9007199254740993
-    assert type(observed.checks[0].value) is int
+    assert observed.measurements[0].value == 9007199254740993
+    assert type(observed.measurements[0].value) is int
     assert observed.origin_step_number == observed.step_number == 7
     with pytest.raises(OutcomeSelectionError, match="metric"):
         read_retained_metric_observations(committer, _selection(role="config"), [])
@@ -217,11 +176,10 @@ def test_empty_declared_role_is_available_without_support_metrics(
     committer: RetainedCommitter,
 ) -> None:
     _finish(committer, _case(empty=True))
-    result = assess_retained_outcomes(committer, _selection(), _assessment())
+    result = read_retained_metric_observations(committer, _selection(), [["score"]])
     assert result.population_status == "available"
     assert result.observation_count == 0
     assert result.observations == []
-    assert result.assessment_status != "pass"
 
 
 @pytest.mark.parametrize(
@@ -318,7 +276,7 @@ def test_cached_population_preserves_exact_source_and_partial_state(
     assert observed.observations[0].measurements[0].value == 3
 
 
-def test_comparison_uses_one_proof_and_one_lifecycle_snapshot(
+def test_multi_selection_read_uses_one_proof_and_one_lifecycle_snapshot(
     committer: RetainedCommitter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _finish(committer, _case(score=3))
@@ -357,12 +315,16 @@ def test_comparison_uses_one_proof_and_one_lifecycle_snapshot(
         return result
 
     monkeypatch.setattr(retained_outcomes, "_read_population", insert_retry)
-    report = compare_retained_runs(
-        committer, _selection(step_run_id="a" * 32), _selection(), _comparison()
+    baseline, candidate = retained_outcomes._read_populations(
+        committer,
+        (_selection(step_run_id="a" * 32), _selection()),
+        [["score"]],
+        metadata_keys=["case"],
     )
-    assert report.baseline.selection.step_run_id == "a" * 32
-    assert report.candidate.selection.step_run_id == "b" * 32
-    assert report.pairs[0].metrics[0].classification == "improved"
+    assert baseline.selection.step_run_id == "a" * 32
+    assert candidate.selection.step_run_id == "b" * 32
+    assert baseline.observations[0].measurements[0].value == 3
+    assert candidate.observations[0].measurements[0].value == 5
     assert calls == 1
     latest = read_retained_metric_observations(committer, _selection(), [["score"]])
     assert latest.selection.step_run_id == "c" * 32
@@ -489,7 +451,7 @@ def test_curator_metric_reuse_keeps_current_membership_and_original_origin(
     assert named == observed
 
 
-def test_invalid_comparison_selection_fails_before_any_store_read(
+def test_invalid_selection_fails_before_any_store_read(
     committer: RetainedCommitter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def unexpected() -> RetainedControlProof:
@@ -498,7 +460,7 @@ def test_invalid_comparison_selection_fails_before_any_store_read(
     monkeypatch.setattr(committer, "_control_proof", unexpected)
     invalid = _selection().model_copy(update={"pipeline_run_id": ""})
     with pytest.raises(OutcomeSelectionError):
-        compare_retained_runs(committer, _selection(), invalid, _comparison())
+        read_retained_metric_observations(committer, invalid, [["score"]])
 
 
 def test_selected_inline_metrics_do_not_hydrate_required_external_support(

@@ -18,7 +18,6 @@ from typing import (
 from pydantic import BaseModel, ConfigDict, Field
 
 from artisan._registration import register, registration_view
-from artisan.operations.base._param_docs import validate_params_documented
 from artisan.operations.base._role_docs import (
     append_role_docs,
     get_registered,
@@ -114,7 +113,6 @@ class CompositeDefinition(BaseModel):
 
         validate_role_enums(cls)
         append_role_docs(cls)
-        cls._validate_params_documented()
 
         register(cls.__module__, lambda: CompositeDefinition._register_class(cls))
 
@@ -140,11 +138,6 @@ class CompositeDefinition(BaseModel):
     def _validate_registry_metadata(cls) -> None:
         """Validate metadata consumed by registry serialization and discovery."""
         validate_registry_metadata(cls)
-
-    @classmethod
-    def _validate_params_documented(cls) -> None:
-        """Fail-fast if any ``Params`` field lacks a description source."""
-        validate_params_documented(cls, label="Composite")
 
     @classmethod
     def _copy_examples(cls) -> list[OperationExample]:

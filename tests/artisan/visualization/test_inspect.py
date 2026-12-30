@@ -24,7 +24,6 @@ from artisan.errors import (
     ApplicationRegistrationError,
     ArtisanError,
 )
-from artisan.inspection import inspect_evidence
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas import (
     ArrayArtifact,
@@ -219,19 +218,25 @@ def test_inspect_pipeline_basic_and_distinct_role_counts(root: Path) -> None:
 
 
 def test_inspect_saved_artifact_without_an_origin(root: Path) -> None:
+    from artisan.visualization import inspect_membership
+
     artifact = CSVArtifact.draft(b"value\n1\n", "data.csv").finalize()
     commit_inspection_attempt(root, number=4, outputs={"data": [artifact]})
 
     assert inspect_step(root, 4, pipeline_run_id="source-run")["step"].to_list() == [4]
-    page = inspect_evidence(
-        "query_artifacts", {"pipeline_run_id": "source-run"}, delta_root=str(root)
-    )
-    assert page.model_dump()["items"] == [
+    members = inspect_membership(root, pipeline_run_id="source-run")
+    assert members.select(
+        "artifact_id",
+        "artifact_type",
+        "origin_step_number",
+        "step_number",
+        "pipeline_run_id",
+    ).to_dicts() == [
         {
             "artifact_id": artifact.artifact_id,
             "artifact_type": "csv",
             "origin_step_number": None,
-            "current_step_number": 4,
+            "step_number": 4,
             "pipeline_run_id": "source-run",
         }
     ]
@@ -272,7 +277,6 @@ def test_inspect_failures_structured_and_plain_records(root: Path) -> None:
         "op_execute_failed",
         "boom",
         error_type="compute",
-        recovery_hint="REPORT_TO_USER",
         field="params.scale",
         suggestions=["scale_factor"],
     ).to_dict()
@@ -282,28 +286,25 @@ def test_inspect_failures_structured_and_plain_records(root: Path) -> None:
     plain = commit_observed_execution(root, number=2, error="ValueError: bad")
     commit_observed_execution(root, number=3, success=True)
     result = inspect_failures(root)
+    assert "recovery_hint" not in result.columns
     assert result.height == 2
     row = result.filter(pl.col("execution_run_id") == structured).row(0, named=True)
     assert (
         row["step"],
         row["code"],
-        row["recovery_hint"],
         row["field"],
         row["suggestions"],
         row["error"],
     ) == (
         1,
         "op_execute_failed",
-        "REPORT_TO_USER",
         "params.scale",
         ["scale_factor"],
         "boom traceback",
     )
     assert row["log"].endswith(f"_{structured}.log")
     row = result.filter(pl.col("execution_run_id") == plain).row(0, named=True)
-    assert all(
-        row[key] is None for key in ("code", "recovery_hint", "field", "suggestions")
-    )
+    assert all(row[key] is None for key in ("code", "field", "suggestions"))
     assert row["error"] == "ValueError: bad"
 
 

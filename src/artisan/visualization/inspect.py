@@ -25,7 +25,6 @@ from typing import TYPE_CHECKING, Any
 import polars as pl
 from fsspec import AbstractFileSystem
 from fsspec.implementations.local import LocalFileSystem
-from pydantic import BaseModel
 
 from artisan.errors import OutcomeSelectionError, StoreIntegrityError
 from artisan.schemas.artifact.array import ArrayArtifact
@@ -45,7 +44,6 @@ if TYPE_CHECKING:
     from artisan.storage._retained_publication import PublicationExport
     from artisan.storage.core.artifact_store import ArtifactStore
     from artisan.storage.core.fixed_store_view import FixedStoreView
-    from artisan.storage.io.retained_commit import RetainedCommitter
     from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.storage.io.retained_store import open_configured_store
 from artisan.visualization._read import (
@@ -624,7 +622,6 @@ _FAILURES_SCHEMA: dict[str, DataType | DataTypeClass] = {
     "execution_run_id": pl.String,
     "timestamp_start": pl.Datetime("us", "UTC"),
     "code": pl.String,
-    "recovery_hint": pl.String,
     "field": pl.String,
     "suggestions": pl.List(pl.String),
     "units": pl.String,
@@ -674,7 +671,7 @@ def inspect_failures(
 
     Returns:
         DataFrame with columns: step, operation, scope, execution_run_id,
-        timestamp_start, code, recovery_hint, field, suggestions, units, error,
+        timestamp_start, code, field, suggestions, units, error,
         log. ``error`` is the full stored text and is never empty.
         ``operation`` is the step name when the step failed before an operation
         was recorded.
@@ -697,228 +694,6 @@ def inspect_failures(
         ),
         pipeline_run_id=pipeline_run_id,
     )
-
-
-_RECOVERY_ACTIONS = {
-    "CHECK_INPUT": "Check the operation's inputs and parameters against its schema.",
-    "RETRY_LATER": "Retry the run; the failure may be transient.",
-    "TRY_ALTERNATIVE": "Try an alternative operation or configuration.",
-    "REPORT_TO_USER": "Surface this failure to the user; it needs human attention.",
-}
-"""Deterministic recovery_hint → next-action mapping (no heuristics)."""
-
-_DEFAULT_ACTION = "Read the failure log for the full error and traceback."
-_NO_EXECUTION_ACTION = (
-    "Read the error of each unit and step failure; they have no execution or log."
-)
-
-
-class DiagnosisUpstreamScope(BaseModel):
-    """Coverage of the selected failed-output seed and depth-limited walks."""
-
-    seed_limit: int = 10
-    seed_count: int = 0
-    total_seed_count: int | None = 0
-    seed_selection_truncated: bool | None = False
-    depth: int = 2
-    traversal_truncated: bool | None = False
-
-
-class RunDiagnosis(BaseModel):
-    """Composite failure diagnosis for one run — pure composition, no new state.
-
-    Attributes:
-        pipeline_run_id: The diagnosed run.
-        last_status: The run's most recent step status, or None if unknown.
-        failed_steps: The run's ``inspect_failures`` rows. Only rows with
-            ``execution`` scope have an execution ID.
-        similar_runs: Recent runs whose ``last_status`` was ``failed``,
-            excluding this run (context for a recurring failure).
-        upstream_edges: Backward provenance edges from the artifacts the
-            failed steps produced, deduplicated and depth-bounded.
-        suggested_actions: Deterministic next actions derived from the
-            failed steps' ``recovery_hint`` values and scopes.
-        matching_failed_run_count: All other failed run rollups before the
-            recent-run window is applied; not a causal similarity count.
-        similar_run_limit: Maximum number of recent failed runs retained.
-        upstream_scope: Seed selection and depth coverage of the selected
-            upstream edge union, independent of response pagination.
-    """
-
-    pipeline_run_id: str
-    last_status: str | None
-    failed_steps: list[dict[str, Any]]
-    similar_runs: list[dict[str, Any]]
-    upstream_edges: list[dict[str, str]]
-    suggested_actions: list[str]
-    matching_failed_run_count: int
-    similar_run_limit: int = 5
-    upstream_scope: DiagnosisUpstreamScope
-
-
-def diagnose_run(
-    delta_root: str,
-    pipeline_run_id: str,
-    *,
-    storage: StorageConfig | None = None,
-    files_root: str | None = None,
-) -> RunDiagnosis:
-    """Diagnose one run's failures from one captured store view.
-
-    Failure membership, run history and backward lineage use the same lifecycle
-    and table versions. ``suggested_actions`` maps the recorded failures'
-    ``recovery_hint`` values to fixed actions.
-
-    Args:
-        delta_root: Path to Delta Lake root.
-        pipeline_run_id: The run to diagnose.
-        storage: Storage configuration for cloud backends. Defaults to
-            local filesystem.
-        files_root: Managed carrier root; required for nonlocal/custom storage.
-
-    Returns:
-        A ``RunDiagnosis``. A run without failures yields a diagnosis with no
-        failed steps.
-
-    Raises:
-        IncompatibleStoreError: The root lacks the current store-format contract.
-        FileNotFoundError: Required tables are missing after store-format
-            validation, propagated from the underlying readers.
-    """
-    from artisan.orchestration.engine.retained_run_status import _summarize_runs
-    from artisan.storage.core.step_history import (
-        read_step_history,
-        select_current_steps,
-    )
-    from artisan.visualization.retained_inspect import _failure_rows
-
-    committer = open_configured_store(
-        delta_root, files_root=files_root, storage=storage
-    )
-    with read_view(committer) as (snapshot, view):
-        lifecycle, attempts = read_step_history(snapshot)
-        states = select_current_steps(attempts, pipeline_run_id)
-        failed_steps = _failure_rows(snapshot, lifecycle, states).to_dicts()
-        runs = _summarize_runs(lifecycle, attempts).to_dicts()
-        edges, scope = _failure_upstream_edges(committer, view, failed_steps)
-    return _diagnosis(pipeline_run_id, failed_steps, runs, edges, scope)
-
-
-def _diagnosis(
-    pipeline_run_id: str,
-    failed_steps: list[dict[str, Any]],
-    runs: list[dict[str, Any]],
-    upstream_edges: list[dict[str, str]],
-    upstream_scope: DiagnosisUpstreamScope,
-) -> RunDiagnosis:
-    """Rank and summarize one already captured report without further store reads."""
-    last_status = next(
-        (r["last_status"] for r in runs if r["pipeline_run_id"] == pipeline_run_id),
-        None,
-    )
-    matching_runs = [
-        r
-        for r in runs
-        if r["pipeline_run_id"] != pipeline_run_id and r["last_status"] == "failed"
-    ]
-    matching_runs.sort(key=lambda row: row["pipeline_run_id"])
-    matching_runs.sort(
-        key=lambda row: (row["started_at"] is not None, row["started_at"]),
-        reverse=True,
-    )
-    similar_runs = matching_runs[:5]
-
-    hints = {
-        hint
-        for step in failed_steps
-        if isinstance(hint := step.get("recovery_hint"), str)
-    }
-    suggested = list(
-        dict.fromkeys(
-            _RECOVERY_ACTIONS.get(hint, _DEFAULT_ACTION) for hint in sorted(hints)
-        )
-    )
-    executions = [step for step in failed_steps if step["execution_run_id"]]
-    if not suggested and executions:
-        suggested = [_DEFAULT_ACTION]
-    if len(executions) < len(failed_steps):
-        suggested.append(_NO_EXECUTION_ACTION)
-
-    return RunDiagnosis(
-        pipeline_run_id=pipeline_run_id,
-        last_status=last_status,
-        failed_steps=failed_steps,
-        similar_runs=similar_runs,
-        upstream_edges=upstream_edges,
-        suggested_actions=suggested,
-        matching_failed_run_count=len(matching_runs),
-        upstream_scope=upstream_scope,
-    )
-
-
-def _failure_upstream_edges(
-    committer: RetainedCommitter,
-    view: FixedStoreView,
-    failed_steps: list[dict[str, Any]],
-) -> tuple[list[dict[str, str]], DiagnosisUpstreamScope]:
-    """Read failed-output membership and provenance from the same captured view."""
-    from artisan.storage.core.provenance_store import ProvenanceStore
-
-    execution_ids = {
-        step["execution_run_id"]
-        for step in failed_steps
-        if step["execution_run_id"] is not None
-    }
-    if not execution_ids:
-        return [], DiagnosisUpstreamScope()
-    output_ids = (
-        view.execution_edges()
-        .filter(
-            pl.col("execution_run_id").is_in(execution_ids)
-            & (pl.col("direction") == "output")
-        )
-        .select("artifact_id")
-        .collect()["artifact_id"]
-        .to_list()
-    )
-    adjacency = ProvenanceStore(
-        committer.delta_root,
-        fs=committer.fs,
-        storage_options=committer.storage_options,
-        files_root=committer.files_root,
-        _view=view,
-    ).load_backward_map()
-    return _upstream_from_seeds(output_ids, adjacency)
-
-
-def _upstream_from_seeds(
-    output_ids: list[str],
-    adjacency: dict[str, list[str]],
-) -> tuple[list[dict[str, str]], DiagnosisUpstreamScope]:
-    """Walk ten deterministic seeds and preserve selection/depth coverage."""
-    from artisan.provenance.reader import _walk_edges
-
-    all_ids = sorted(set(output_ids))
-    scope = DiagnosisUpstreamScope(
-        seed_count=min(10, len(all_ids)),
-        total_seed_count=len(all_ids),
-        seed_selection_truncated=len(all_ids) > 10,
-    )
-    pairs: set[tuple[str, str]] = set()
-    for artifact_id in all_ids[: scope.seed_limit]:
-        walk = _walk_edges(
-            adjacency, artifact_id, direction="backward", depth=scope.depth
-        )
-        scope.traversal_truncated = bool(scope.traversal_truncated or walk.truncated)
-        pairs.update(
-            (edge["source_artifact_id"], edge["target_artifact_id"])
-            for edge in walk.edges
-        )
-    edges = [
-        {"source_artifact_id": source, "target_artifact_id": target}
-        for source, target in sorted(pairs)
-    ]
-    return edges, scope
 
 
 def inspect_step(

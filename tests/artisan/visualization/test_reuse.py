@@ -10,7 +10,6 @@ from fixtures.retained_inspection import inspection_store
 
 from artisan.errors import OutcomeSelectionError
 from artisan.execution.lineage.graph import OccurrenceGraph
-from artisan.inspection.reuse import explain_reuse_payload
 from artisan.orchestration.engine.retained_step_results import RetainedStepResults
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas.composites.plan import (
@@ -189,14 +188,6 @@ def test_explain_reuse_is_untruncated_while_legacy_inspection_caps_at_50(
     # Default selection without step filter selects the latest started step of the run.
     default_explanation = explain_reuse(root, "run-2")
     assert default_explanation == explanation
-
-    # Legacy inspection payload stays capped at 50 with omitted_setting_count=10.
-    legacy = explain_reuse_payload(
-        str(root), pipeline_run_id="run-2", step_name="transform"
-    )
-    assert legacy["projection_version"] == "1"
-    assert len(legacy["settings_changed"]) == 50
-    assert legacy["omitted_setting_count"] == 10
 
 
 def test_explain_reuse_notes_and_selection_errors(tmp_path: Path) -> None:

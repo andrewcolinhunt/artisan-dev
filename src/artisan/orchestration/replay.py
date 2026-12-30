@@ -383,6 +383,4 @@ def _diagnostic_coverage(
 
 
 def _error(code: str, message: str) -> ArtisanError:
-    return ArtisanError(
-        code, message, error_type="validation", recovery_hint="CHECK_INPUT"
-    )
+    return ArtisanError(code, message, error_type="validation")

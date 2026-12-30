@@ -52,7 +52,6 @@ class CommandOwnershipError(ArtisanError):
             code=ErrorCode.OP_EXECUTE_FAILED,
             message=message,
             error_type="compute",
-            recovery_hint="REPORT_TO_USER",
         )
         self.cleanup_outcome = OwnershipOutcome("unknown", reason=message)
         self.cleanup_deadline: float | None = None

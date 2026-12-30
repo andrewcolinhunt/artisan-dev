@@ -86,7 +86,6 @@ from artisan.visualization import (
     inspect_failures,
     read_history,
 )
-from artisan.visualization.inspect import diagnose_run
 
 from .conftest import create_native_pipeline
 
@@ -498,9 +497,6 @@ def test_all_settled_with_sealed_units_matches_uninterrupted_status_and_reasons(
     failures = inspect_failures(str(tmp_path / "delta"), pipeline_run_id=run_id)
     assert failures.height == 1
     assert "unit 1 authored failure" in failures["error"][0]
-    diag_report = diagnose_run(str(tmp_path / "delta"), run_id)
-    assert len(diag_report.failed_steps) == 1
-    assert "unit 1 authored failure" in diag_report.failed_steps[0]["error"]
     with closing(open_configured_store(str(tmp_path / "delta"))) as check:
         src = read_execution_source(check, runner.failed_deliveries[1].delivery_id)
         assert isinstance(src, FailedScientificExecutionSource)

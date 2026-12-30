@@ -18,7 +18,6 @@ from fixtures.pipeline_store import pipeline_store
 from fixtures.store_sequence import assert_sequence_extends, read_store_sequence
 from fsspec.implementations.local import LocalFileSystem
 
-from artisan.inspection.artifact_detail import inspect_artifact_payload
 from artisan.orchestration import (
     PipelineManager,
     StepStatus,
@@ -89,11 +88,13 @@ def _read_generated_outputs(delta_root: str, run_id: str) -> None:
     )
     assert observations.population_status == "available"
     assert inspect_metrics(delta_root, pipeline_run_id=run_id).height == 2
+    store = ArtifactStore(delta_root)
     for artifact_id in set(
         pl.read_delta(f"{delta_root}/artifacts/csvs")["artifact_id"]
     ):
-        payload = inspect_artifact_payload(root=delta_root, artifact_id=artifact_id)
-        assert payload["artifact_type"] == "csv"
+        artifact = store.get_artifact(artifact_id)
+        assert artifact is not None
+        assert artifact.artifact_type == "csv"
 
 
 @pytest.mark.parametrize(

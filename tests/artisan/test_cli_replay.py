@@ -37,7 +37,6 @@ def test_replay_rejects_remote_store_roots_with_config_envelope(tmp_path, capsys
     payload = json.loads(capsys.readouterr().out)
     assert payload["code"] == "incompatible_store"
     assert payload["error_type"] == "config"
-    assert payload["recovery_hint"] == "CHECK_INPUT"
     assert "Remote pipeline stores are currently unsupported" in payload["message"]
 
 

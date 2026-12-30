@@ -1,11 +1,11 @@
-"""Exact retained metric populations with unchanged assessment and comparison math."""
+"""Exact retained metric populations and schema discovery."""
 
 from __future__ import annotations
 
 import polars as pl
 from pydantic import ValidationError
 
-from artisan.errors import AssessmentSpecError, OutcomeSelectionError
+from artisan.errors import OutcomeSelectionError
 from artisan.orchestration.engine.retained_artifact_query import (
     _references,
     _step_exports,
@@ -19,30 +19,18 @@ from artisan.storage.core.step_history import read_step_history
 from artisan.storage.io.retained_commit import RetainedCommitter
 from artisan.storage.io.retained_read import RetainedReadSnapshot
 from artisan.visualization._read import select_step_attempt
-from artisan.visualization.comparison import (
-    ComparisonSpec,
-    MetadataKeyMatch,
-    RunComparison,
-    _compare_observations,
-    _validated_spec,
-)
 from artisan.visualization.outcomes import (
-    AssessmentSpec,
     MetricObservation,
     MetricObservationSet,
     MetricSchema,
-    MetricValueSet,
-    OutcomeAssessment,
     OutcomeSelection,
     ResolvedOutcomeSelection,
-    _evaluate_observations,
     _observation_set,
     _observations_from_rows,
     _population_state,
     _Projection,
     _resolve_selection,
     _summarize_metric_schema_rows,
-    _value_records_from_rows,
 )
 
 
@@ -63,45 +51,6 @@ def read_retained_metric_observations(
     return _read_populations(
         committer, (selection,), metric_paths, metadata_keys=metadata_keys
     )[0]
-
-
-def assess_retained_outcomes(
-    committer: RetainedCommitter,
-    selection: OutcomeSelection,
-    spec: AssessmentSpec,
-) -> OutcomeAssessment:
-    """Apply the existing exact numeric assessment to one verified population."""
-    try:
-        spec = AssessmentSpec.model_validate(spec)
-    except ValidationError as error:
-        msg = "Invalid assessment specification"
-        raise AssessmentSpecError(msg) from error
-    observed = read_retained_metric_observations(
-        committer, selection, [check.metric_path for check in spec.checks]
-    )
-    return _evaluate_observations(observed, spec)
-
-
-def compare_retained_runs(
-    committer: RetainedCommitter,
-    baseline: OutcomeSelection,
-    candidate: OutcomeSelection,
-    spec: ComparisonSpec,
-) -> RunComparison:
-    """Compare two populations selected and acquired from the same fresh read."""
-    spec = _validated_spec(spec)
-    paths = [metric.metric_path for metric in spec.metrics]
-    if spec.assessment is not None:
-        paths.extend(check.metric_path for check in spec.assessment.checks)
-    metadata_keys = (
-        list(spec.matching.match_keys)
-        if isinstance(spec.matching, MetadataKeyMatch)
-        else []
-    )
-    sides = _read_populations(
-        committer, (baseline, candidate), paths, metadata_keys=metadata_keys
-    )
-    return _compare_observations(sides[0], sides[1], spec)
 
 
 def _read_populations(
@@ -330,54 +279,4 @@ def read_retained_metric_schema(
             observation_count=count,
             metric_fields=fields,
             metadata_keys_present=metadata_keys,
-        )
-
-
-def read_retained_metric_values(
-    committer: RetainedCommitter,
-    *,
-    pipeline_run_id: str,
-    step_name: str | None = None,
-    step_number: int | None = None,
-    step_run_id: str | None = None,
-    role: str | None = None,
-    metric_paths: list[list[str]] | None = None,
-    metadata_keys: list[str] | None = None,
-) -> MetricValueSet:
-    """Read exact unrounded metric values for one resolved step attempt and role."""
-    with committer._read_snapshot() as snapshot:
-        _, attempts = read_step_history(snapshot)
-        state, selection, available_roles = _resolve_metric_role_selection(
-            snapshot,
-            attempts,
-            pipeline_run_id=pipeline_run_id,
-            step_name=step_name,
-            step_number=step_number,
-            step_run_id=step_run_id,
-            role=role,
-        )
-        population, role_validation, reason = _population_state(state, selection.role)
-        if population != "available":
-            return MetricValueSet(
-                selection=selection,
-                available_roles=available_roles,
-                population_status=population,
-                role_validation=role_validation,
-                reason=reason,
-                records=[],
-            )
-        rows, origins = _load_metric_rows_for_role(snapshot, state, selection)
-        records = _value_records_from_rows(
-            rows,
-            origins,
-            metric_paths=metric_paths,
-            metadata_keys=metadata_keys,
-        )
-        return MetricValueSet(
-            selection=selection,
-            available_roles=available_roles,
-            population_status=population,
-            role_validation=role_validation,
-            reason=reason,
-            records=records,
         )

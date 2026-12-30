@@ -188,28 +188,6 @@ class TestExternalToolErrorEnvelope:
         assert err.envelope.code == "op_execute_failed"
         assert err.envelope.error_type == "compute"
 
-    def test_nonzero_exit_reports_to_user(self):
-        err = ExternalToolError(
-            message="boom",
-            command=["tool"],
-            return_code=3,
-            stdout="",
-            stderr="",
-            runtime=None,
-        )
-        assert err.envelope.recovery_hint == "REPORT_TO_USER"
-
-    def test_timeout_sentinel_retries_later(self):
-        err = ExternalToolError(
-            message="timed out",
-            command=["tool"],
-            return_code=-1,
-            stdout="",
-            stderr="",
-            runtime=None,
-        )
-        assert err.envelope.recovery_hint == "RETRY_LATER"
-
 
 @pytest.mark.parametrize("streaming", [False, True])
 def test_real_command_output_and_nonzero_status(streaming, capsys):

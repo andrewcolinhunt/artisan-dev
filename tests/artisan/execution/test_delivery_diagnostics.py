@@ -150,7 +150,6 @@ class _StructuredFailure(_CommandMetric):
                 error_type="validation",
                 field=f"params.{_SECRET}",
                 suggestions=[_SECRET],
-                recovery_hint="CHECK_INPUT",
             ) from cause
 
 
@@ -382,7 +381,6 @@ def test_closed_structured_failure_preserves_cause_and_redacts_fields(
     assert diagnostic.call_path == (("failure",) if nested else ())
     assert diagnostic.error_envelope is not None
     assert diagnostic.error_envelope["code"] == "synthetic_failure"
-    assert diagnostic.error_envelope["recovery_hint"] == "CHECK_INPUT"
     assert diagnostic.error_envelope["cause"]["type"] == "ValueError"
     assert diagnostic.error_envelope["suggestions"] == ["<redacted>"]
     assert diagnostic.invocations[0].error_envelope == diagnostic.error_envelope

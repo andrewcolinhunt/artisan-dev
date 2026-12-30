@@ -250,7 +250,6 @@ def qualify_failed_command(root: Path, runner: LocalRunner) -> dict[str, object]
     row = failures[0]
     assert row["execution_run_id"] == delivery.delivery_id
     assert row["code"] == "op_execute_failed"
-    assert row["recovery_hint"] == "REPORT_TO_USER"
     assert row["log"]
     log = root / "logs" / "failures" / row["log"]
     assert log.is_file()

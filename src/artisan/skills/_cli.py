@@ -61,11 +61,7 @@ def _dispatch(args: argparse.Namespace) -> tuple[int, Any]:
     if command == "show":
         from artisan.skills._discovery import read_skill_topic
 
-        return 0, read_skill_topic(
-            args.name,
-            args.topic,
-            default_to_overview=True,
-        )
+        return 0, read_skill_topic(args.name, args.topic)
 
     if command == "sync":
         from artisan.skills._sync import DEFAULT_TARGET_DIR, sync_skills

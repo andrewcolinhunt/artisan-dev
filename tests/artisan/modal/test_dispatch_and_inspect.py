@@ -590,16 +590,18 @@ def test_inspect_modal_run_handles_expired_call_graph_honestly(
     assert report.steps[0].units[0].remote_status == "EXPIRED_OR_NOT_FOUND"
 
 
-def test_mcp_run_status_never_imports_modal(tmp_path: Path) -> None:
+def test_run_status_never_imports_modal(tmp_path: Path) -> None:
     import subprocess
 
     root = tmp_path / "delta"
-    commit_inspection_attempt(root, run_id="run-mcp-local", name="op", status="running")
+    commit_inspection_attempt(
+        root, run_id="run-status-local", name="op", status="running"
+    )
     program = (
         "import sys; "
-        "from artisan.inspection.runs import status_payload; "
-        f"payload = status_payload({str(root)!r}, 'run-mcp-local'); "
-        "assert payload['pipeline_run_id'] == 'run-mcp-local'; "
+        "from artisan.orchestration import run_status; "
+        f"status = run_status({str(root)!r}, 'run-status-local'); "
+        "assert status.pipeline_run_id == 'run-status-local'; "
         "assert 'modal' not in sys.modules; "
         "assert 'artisan.modal' not in sys.modules"
     )

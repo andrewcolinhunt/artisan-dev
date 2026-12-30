@@ -15,7 +15,6 @@ from fixtures.retained_inspection import commit_inspection_attempt
 from fixtures.retained_results import retained_case
 
 from artisan.errors import PersistenceIntegrityError, StoreIntegrityError
-from artisan.inspection import inspect_evidence
 from artisan.orchestration import list_runs
 from artisan.orchestration.engine.retained_run_status import (
     list_retained_runs,
@@ -86,9 +85,9 @@ def test_empty_history_preserves_existing_columns_and_dtypes(
     }
 
 
-@pytest.mark.parametrize("capability", ["list_runs", "get_run_status"])
+@pytest.mark.parametrize("reader", ["list_runs", "run_status"])
 def test_public_run_history_opens_only_proof_tables(
-    committer: RetainedCommitter, monkeypatch: pytest.MonkeyPatch, capability: str
+    committer: RetainedCommitter, monkeypatch: pytest.MonkeyPatch, reader: str
 ) -> None:
     tracker = RetainedStepTracker(committer, "run")
     attempt = _pending(tracker, "a")
@@ -101,11 +100,12 @@ def test_public_run_history_opens_only_proof_tables(
         init(self, path, *args, **kwargs)
 
     monkeypatch.setattr(DeltaSnapshot, "__init__", track)
-    arguments = {"pipeline_run_id": "run"} if capability == "get_run_status" else {}
-    result = inspect_evidence(capability, arguments, delta_root=committer.delta_root)
-    payload = result.model_dump()
-    row = payload["items"][0] if capability == "list_runs" else payload
-    assert row["last_status"] == "running"
+    if reader == "list_runs":
+        runs = list_runs(committer.delta_root)
+        assert runs.row(0, named=True)["last_status"] == "running"
+    else:
+        status = run_status(committer.delta_root, "run")
+        assert status.last_status == "running"
     assert set(opened) == {
         ASSIGNMENT_DECISIONS_PATH,
         TablePath.LOGICAL_COMMITS.value,
@@ -147,9 +147,9 @@ def test_public_run_history_rejects_missing_or_malformed_proof_tables(
 
     message = "unexpected schema" if malformed else "required Delta table"
     with pytest.raises(StoreIntegrityError, match=message):
-        inspect_evidence("list_runs", {}, delta_root=root)
+        list_runs(root)
     with pytest.raises(StoreIntegrityError, match=message):
-        inspect_evidence("get_run_status", {"pipeline_run_id": "run"}, delta_root=root)
+        run_status(root, "run")
     assert path.exists() == malformed
 
 
@@ -179,7 +179,7 @@ def test_run_history_rejects_missing_active_control_file(
     committer.fs.rm(controls.delta.file_uris()[0])
 
     with pytest.raises(StoreIntegrityError, match="required Delta table"):
-        inspect_evidence("list_runs", {}, delta_root=root)
+        list_runs(root)
 
 
 def test_history_keeps_latest_positions_start_times_and_unknown_ownership(

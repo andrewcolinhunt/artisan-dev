@@ -1,4 +1,4 @@
-"""Unit tests for Layer A run status, watermark performance, CLI/MCP, and abandonment checks."""
+"""Unit tests for Layer A run status, watermark performance, CLI, and abandonment checks."""
 
 from __future__ import annotations
 
@@ -22,7 +22,6 @@ from artisan import cli
 from artisan.errors import StoreIntegrityError
 from artisan.execution.recording.dispatch_receipts import write_dispatch_receipt
 from artisan.execution.recording.progress_diagnostics import write_unit_progress
-from artisan.inspection.runs import status_payload
 from artisan.modal import inspect as modal_inspect
 from artisan.orchestration import (
     AbandonStepResult,
@@ -295,15 +294,6 @@ def test_layer_a_running_multi_unit_progress_and_surfaces(
     assert cli_out["steps"][0]["total_units"] == 10
     assert cli_out["steps"][0]["accepted_units"] == 2
     assert cli_out["steps"][0]["active_progress_omitted"] == 1
-
-    # Inspection / MCP payload inherits all additive Layer A + Layer B fields
-    mcp_payload = status_payload(str(root), "run-layer-a")
-    mcp_step = mcp_payload["steps"]["items"][0]
-    assert mcp_step["total_units"] == 10
-    assert mcp_step["dispatched_units"] == 2
-    assert mcp_step["ownership_resolved"] is False
-    assert len(mcp_step["active_progress"]) == 5
-    assert mcp_step["active_progress_omitted"] == 1
 
 
 def test_layer_a_watermark_performance_on_large_running_step(tmp_path: Path) -> None:

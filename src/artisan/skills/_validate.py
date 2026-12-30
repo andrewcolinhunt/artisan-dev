@@ -281,7 +281,6 @@ def validate_skills(path: str | Path) -> SkillValidationReport:
             error_type="validation",
             field="path",
             hint="Pass a skill directory containing SKILL.md or a parent skills/ directory.",
-            recovery_hint="CHECK_INPUT",
         )
 
     issues: list[SkillValidationIssue] = []

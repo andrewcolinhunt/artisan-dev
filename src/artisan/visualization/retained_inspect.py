@@ -402,7 +402,6 @@ def _failures_without_execution(
             execution_run_id=None,
             timestamp_start=started_at[step_run_id],
             code=None,
-            recovery_hint=None,
             field=None,
             suggestions=None,
             units=units,
@@ -502,7 +501,6 @@ def _execution_failures(
                     if diagnostic is not None
                     else None,
                     code=envelope.code if envelope else None,
-                    recovery_hint=envelope.recovery_hint if envelope else None,
                     field=envelope.field if envelope else None,
                     suggestions=envelope.suggestions if envelope else None,
                     units=None,

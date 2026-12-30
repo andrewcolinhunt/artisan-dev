@@ -1,4 +1,4 @@
-"""Tests for skill discovery, entry points, syncing, validation, and generalized guides."""
+"""Tests for skill discovery, entry points, syncing, and validation."""
 
 from __future__ import annotations
 
@@ -16,12 +16,6 @@ import pytest
 
 from artisan.cli import main
 from artisan.errors import ArtisanError, ErrorCode
-from artisan.inspection import (
-    list_guides,
-    list_operating_guides,
-    read_guide,
-    read_operating_guide,
-)
 from artisan.skills import (
     SKILL_ENTRY_POINT_GROUP,
     SkillProviderRoot,
@@ -139,10 +133,10 @@ def test_resolve_package_skills_root_invalid_bundle_never_falls_back(
 
     with pytest.raises(ArtisanError) as caught:
         resolve_package_skills_root("fake_pkg", dist_name="fake-pkg")
-    assert caught.value.code == ErrorCode.OPERATING_GUIDANCE_UNAVAILABLE
+    assert caught.value.code == ErrorCode.SKILL_UNAVAILABLE
 
 
-def test_entry_point_discovery_and_generalized_guides(
+def test_entry_point_discovery_and_skill_topics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     downstream_root = tmp_path / "downstream_skills"
@@ -171,43 +165,29 @@ def test_entry_point_discovery_and_generalized_guides(
     assert domain.distribution == "domain-pkg"
     assert domain.package_version == "0.9.0"
     assert domain.origin == "package"
+    assert domain.default_topic == "overview"
     assert [topic.topic for topic in domain.topics] == ["details", "overview"]
 
-    catalog = list_guides()
-    by_id = {entry.guide_id: entry for entry in catalog.guides}
-    assert "domain-pipeline" in by_id
-    assert by_id["pipeline-operate"].default_topic == "workflow"
-    assert by_id["domain-pipeline"].default_topic == "overview"
-
-    # Generalized guide reads both built-in and downstream topics.
-    domain_overview = read_guide("domain-pipeline")
+    # read_skill_topic reads both built-in and downstream topics.
+    domain_overview = read_skill_topic("domain-pipeline")
     assert domain_overview.topic == "overview"
+    assert domain_overview.resource == "SKILL.md"
     assert domain_overview.distribution == "domain-pkg"
     assert domain_overview.package_version == "0.9.0"
     assert "# Domain Pipeline" in domain_overview.markdown
 
-    domain_details = read_guide("domain-pipeline", "details")
+    domain_details = read_skill_topic("domain-pipeline", "details")
     assert domain_details.resource == "references/details.md"
     assert "# Domain Details" in domain_details.markdown
 
-    # pipeline-operate keeps default topic="workflow" and exact legacy compatibility.
-    op_default = read_guide("pipeline-operate")
-    legacy_default = read_operating_guide()
-    assert op_default.topic == "workflow"
-    assert op_default.markdown == legacy_default.markdown
-    assert op_default.content_digest == legacy_default.content_digest
-    assert [t.topic for t in list_operating_guides().topics] == [
-        "assessment-and-comparison",
-        "evidence-exports",
-        "workflow",
-    ]
-
-    # artisan skills show defaults to SKILL.md while accepting --topic stem/workflow.
-    skill_overview = read_skill_topic("pipeline-operate", default_to_overview=True)
+    # Default topic for built-in skills is SKILL.md ("overview").
+    skill_overview = read_skill_topic("pipeline-operate")
+    assert skill_overview.topic == "overview"
     assert skill_overview.resource == "SKILL.md"
-    skill_wf_by_stem = read_skill_topic("pipeline-operate", "operating-guide")
-    assert skill_wf_by_stem.resource == "references/operating-guide.md"
-    assert skill_wf_by_stem.topic == "workflow"
+
+    with pytest.raises(ArtisanError) as caught:
+        read_skill_topic("domain-pipeline", "nonexistent-topic")
+    assert caught.value.code == ErrorCode.UNKNOWN_SKILL_TOPIC
 
 
 def test_entry_point_accepts_plain_path_and_detects_collision(
@@ -237,7 +217,6 @@ def test_entry_point_accepts_plain_path_and_detects_collision(
     with pytest.raises(ArtisanError) as caught:
         discover_skills()
     assert caught.value.code == ErrorCode.SKILL_NAME_COLLISION
-    assert caught.value.envelope.recovery_hint == "CHECK_INPUT"
     assert "pkg-a" in str(caught.value)
     assert "pkg-b" in str(caught.value)
 
@@ -269,8 +248,8 @@ from artisan.skills import discover_skills, validate_skills
 skills = discover_skills()
 assert len(skills) >= 5
 assert validate_skills(Path({str(_REPO_ROOT / "skills")!r})).valid is True
-blocked = ('artisan.inspection', 'artisan.storage', 'artisan.orchestration',
-           'artisan.registry', 'artisan_mcp', 'fastmcp', 'polars', 'deltalake', 'modal')
+blocked = ('artisan.storage', 'artisan.orchestration',
+           'artisan.registry', 'polars', 'deltalake', 'modal')
 loaded = [m for m in sys.modules if any(m == b or m.startswith(b + '.') for b in blocked)]
 assert not loaded, f'Unexpected heavy imports: {{loaded}}'
 """
@@ -498,7 +477,7 @@ def test_validate_skills_passes_builtin_and_catches_all_violations(
     assert "exceeds_guide_budget" not in codes
 
 
-def test_cli_skills_and_guide_end_to_end(
+def test_cli_skills_end_to_end(
     tmp_path: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
     target = tmp_path / ".agents" / "skills"
@@ -534,7 +513,12 @@ def test_cli_skills_and_guide_end_to_end(
     list_payload = json.loads(capfd.readouterr().out)
     assert all(item["sync_state"] == "synced" for item in list_payload["skills"])
 
-    # skills show and guide show work across all skills
+    # skills show works for default overview and reference topics
+    assert main(["skills", "show", "pipeline-operate", "--json"]) == 0
+    overview_payload = json.loads(capfd.readouterr().out)
+    assert overview_payload["topic"] == "overview"
+    assert overview_payload["resource"] == "SKILL.md"
+
     assert (
         main(
             ["skills", "show", "pipeline-write", "--topic", "modal-execution", "--json"]
@@ -544,19 +528,15 @@ def test_cli_skills_and_guide_end_to_end(
     show_payload = json.loads(capfd.readouterr().out)
     assert show_payload["resource"] == "references/modal-execution.md"
 
-    assert (
-        main(
-            ["guide", "show", "pipeline-write", "--topic", "modal-execution", "--json"]
-        )
-        == 0
-    )
-    guide_payload = json.loads(capfd.readouterr().out)
-    assert guide_payload["guide_id"] == "pipeline-write"
-    assert guide_payload["topic"] == "modal-execution"
-    assert guide_payload["distribution"] == "dexterity-artisan"
-
-    # Unknown skill emits structured error envelope under --json
+    # Unknown skill and unknown topic emit structured error envelopes under --json
     assert main(["skills", "show", "nonexistent-skill", "--json"]) == 1
     err_payload = json.loads(capfd.readouterr().out)
     assert err_payload["code"] == ErrorCode.UNKNOWN_SKILL
+
+    assert (
+        main(["skills", "show", "pipeline-operate", "--topic", "../private", "--json"])
+        == 1
+    )
+    topic_err = json.loads(capfd.readouterr().out)
+    assert topic_err["code"] == ErrorCode.UNKNOWN_SKILL_TOPIC
     assert discovery_mod.SKILL_ENTRY_POINT_GROUP == "artisan.skills"

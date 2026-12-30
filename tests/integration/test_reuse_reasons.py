@@ -8,18 +8,18 @@ import pytest
 from fixtures.retained_execution import BaseNativeRunner, NativeSoftware
 from fixtures.store_search import ReadLinks
 
-from artisan.inspection import inspect_evidence
 from artisan.operations.curator import Merge
 from artisan.operations.examples import (
     DataGenerator,
     DataTransformer,
 )
-from artisan.orchestration import PipelineManager
+from artisan.orchestration import PipelineManager, run_status
 from artisan.orchestration._run_display import software_notices
 from artisan.schemas.enums import CachePolicy
 from artisan.schemas.orchestration.step_lifecycle import StepStatus
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.storage.io.assignment_journal import AssignmentJournal
+from artisan.visualization import explain_reuse
 
 from .test_cache_policies import _generate, _pipeline, _PolicyNested, _transform
 
@@ -49,13 +49,10 @@ _ONE_WORKER = {"max_workers": 1}
 
 
 def _explain(roots: dict[str, str], pipeline: PipelineManager, result: StepResult):
-    return inspect_evidence(
-        "explain_reuse",
-        {
-            "pipeline_run_id": pipeline.config.pipeline_run_id,
-            "step_run_id": result.step_run_id,
-        },
-        delta_root=roots["delta_root"],
+    return explain_reuse(
+        roots["delta_root"],
+        pipeline.config.pipeline_run_id,
+        step_run_id=result.step_run_id,
     )
 
 
@@ -69,12 +66,9 @@ def test_counts_cover_reused_missed_and_whole_step_reuse(pipeline_env):
         assert "cache_reuse" not in source.metadata
         assert _counts(mixed) == {"reused": 2, "no_match": 1}
         assert _shown(pipeline, mixed) == "not reused: no matching earlier result"
-        status = inspect_evidence(
-            "get_run_status",
-            {"pipeline_run_id": pipeline.config.pipeline_run_id},
-            delta_root=pipeline_env["delta_root"],
-        ).model_dump()
-        assert status["steps"]["items"][1]["cache_reuse"]["reused"] == 2
+        status = run_status(pipeline_env["delta_root"], pipeline.config.pipeline_run_id)
+        assert status.steps[1].cache_reuse is not None
+        assert status.steps[1].cache_reuse.reused == 2
     with _pipeline(pipeline_env, policy=CachePolicy.STEP_COMPLETED) as (pipeline, _):
         whole = _transform(pipeline, _generate(pipeline))
         assert whole.status == StepStatus.PARTIAL

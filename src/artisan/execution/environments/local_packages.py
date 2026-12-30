@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-import tomli
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
@@ -48,7 +48,7 @@ class LocalPackageSelection:
 def validate_source_profile(root: Path, locked: LocalPackageInput) -> dict[str, Any]:
     """Reject source builds whose inputs cannot be captured by the static profile."""
     project_file = source_entry(root, "pyproject.toml")
-    document = tomli.loads(project_file.read_bytes().decode("utf-8"))
+    document = tomllib.loads(project_file.read_bytes().decode("utf-8"))
     build = document.get("build-system", {})
     if build.get("build-backend") != "hatchling.build" or "backend-path" in build:
         _unsupported("custom build backend")

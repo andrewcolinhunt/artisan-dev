@@ -113,7 +113,6 @@ class FailExecuteArtisan(_GenBase):
             code="op_execute_failed",
             message="boom in execute (ArtisanError)",
             error_type="runtime",
-            recovery_hint="REPORT_TO_USER",
             field="my_field",
             suggestions=["do_x", "do_y"],
         )
@@ -200,7 +199,6 @@ class FailCuratorArtisan(_CuratorBase):
             code="op_execute_failed",
             message="boom in curator (ArtisanError)",
             error_type="runtime",
-            recovery_hint="CHECK_INPUT",
         )
 
 

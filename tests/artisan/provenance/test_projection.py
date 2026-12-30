@@ -284,7 +284,6 @@ def test_project_lineage_disambiguates_alignment_rmsd_ancestors_by_edge_source_r
     err = exc_info.value
     assert err.code == ErrorCode.LINEAGE_AMBIGUOUS
     assert err.error_type == "validation"
-    assert err.envelope.recovery_hint == "CHECK_INPUT"
     assert err.envelope.field == "parent"
     assert "parent" in str(err)
     assert ids["design_1"] in str(err)

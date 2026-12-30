@@ -166,7 +166,6 @@ def _steps_with_params(
                 error_type="validation",
                 field=f"params.{name}",
                 suggestions=difflib.get_close_matches(name, known),
-                recovery_hint="CHECK_INPUT",
             )
     return [
         state

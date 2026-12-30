@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import stat
+import tomllib
 from collections.abc import Container, Mapping
 from dataclasses import dataclass
 from importlib.resources.abc import Traversable
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal, cast
 
-import tomli
 import yaml  # type: ignore[import-untyped]
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
@@ -228,7 +228,7 @@ def read_environment_inputs(
         raise ValueError(msg)
     manifest_name = declaration.manifest.name
     manifest_bytes = source_entry(root, manifest_name).read_bytes()
-    document = tomli.loads(manifest_bytes.decode("utf-8"))
+    document = tomllib.loads(manifest_bytes.decode("utf-8"))
     project = document if manifest_name == "pixi.toml" else document["tool"]["pixi"]
     sections = _selected_sections(project, declaration.name, platform=platform)
     paths = set(_extra_assets(document))
@@ -320,7 +320,7 @@ def resolve_overlay_roots(declaration: Environment) -> dict[str, Path]:
         if not pyproject.is_file():
             msg = f"Overlay package requires a pyproject.toml: {overlay_dir}"
             raise ValueError(msg)
-        document = tomli.loads(pyproject.read_bytes().decode("utf-8"))
+        document = tomllib.loads(pyproject.read_bytes().decode("utf-8"))
         project = _table(document.get("project", {}), "overlay project")
         raw_name = project.get("name")
         if not isinstance(raw_name, str) or not raw_name:
@@ -758,7 +758,7 @@ def _validate_unselected_metadata(
     for path in paths:
         if PurePosixPath(path).name != "pyproject.toml":
             continue
-        document = tomli.loads(source_entry(root, path).read_bytes().decode("utf-8"))
+        document = tomllib.loads(source_entry(root, path).read_bytes().decode("utf-8"))
         project, build = document.get("project", {}), document.get("build-system", {})
         hatch = document.get("tool", {}).get("hatch", {})
         if (
@@ -857,7 +857,7 @@ def _base_locked_package_versions(
             )
             entry = source_entry(base_root, pyproject_rel)
             if entry.is_file():
-                pkg_doc = tomli.loads(entry.read_bytes().decode("utf-8"))
+                pkg_doc = tomllib.loads(entry.read_bytes().decode("utf-8"))
                 project = pkg_doc.get("project", {})
                 if isinstance(project, dict):
                     versions[pkg.name] = _try_parse_version(project.get("version"))
@@ -900,7 +900,7 @@ def _read_overlay_packages(
         if not pyproject.is_file():
             msg = f"Overlay package requires a pyproject.toml: {overlay_dir}"
             raise ValueError(msg)
-        document = tomli.loads(pyproject.read_bytes().decode("utf-8"))
+        document = tomllib.loads(pyproject.read_bytes().decode("utf-8"))
         project = _table(document.get("project", {}), "overlay project")
         raw_name = project.get("name")
         raw_version = project.get("version")

@@ -1,4 +1,4 @@
-"""Precision, lifecycle and integrity checks for accepted metric assessment."""
+"""Precision, lifecycle and integrity checks for accepted metric observations."""
 
 from __future__ import annotations
 
@@ -12,15 +12,12 @@ import pytest
 from deltalake import write_deltalake
 from fixtures.outcome_store import append_metric_attempt, metric_execution
 from fixtures.retained_inspection import inspection_store
-from pydantic import ValidationError
 
 from artisan.errors import (
     ArtifactIntegrityError,
-    AssessmentSpecError,
     OutcomeSelectionError,
     StoreIntegrityError,
 )
-from artisan.inspection import inspect_evidence
 from artisan.orchestration.engine.retained_step_tracker import RetainedStepTracker
 from artisan.schemas import CSVArtifact, MetricArtifact
 from artisan.schemas.orchestration.step_lifecycle import (
@@ -31,10 +28,7 @@ from artisan.schemas.orchestration.step_lifecycle import (
 from artisan.schemas.orchestration.step_result import StepResult
 from artisan.visualization import retained_outcomes
 from artisan.visualization.outcomes import (
-    AssessmentCheck,
-    AssessmentSpec,
     OutcomeSelection,
-    assess_outcomes,
     read_metric_observations,
 )
 
@@ -53,27 +47,6 @@ def _metric(
     return MetricArtifact.draft(values, f"{name}.json", 0, metadata=metadata).finalize()
 
 
-def _spec(
-    *,
-    threshold: int | float = 0.8,
-    operator: str = "ge",
-    path: list[str] | None = None,
-    expected_count: int | None = None,
-) -> AssessmentSpec:
-    return AssessmentSpec(
-        label="quality",
-        checks=[
-            AssessmentCheck(
-                check_id="quality",
-                metric_path=path or ["score"],
-                operator=operator,
-                threshold=threshold,
-            )
-        ],
-        expected_count=expected_count,
-    )
-
-
 def _rewrite_metrics(
     root: Path, transform: Callable[[pl.DataFrame], pl.DataFrame]
 ) -> None:
@@ -82,7 +55,7 @@ def _rewrite_metrics(
     write_deltalake(str(table), ac.Table.from_arrow(transform(rows)), mode="overwrite")
 
 
-def test_assessment_uses_raw_precision_and_complete_population(tmp_path) -> None:
+def test_observations_use_raw_precision_and_complete_population(tmp_path) -> None:
     selection = append_metric_attempt(
         tmp_path / "store",
         [
@@ -91,17 +64,13 @@ def test_assessment_uses_raw_precision_and_complete_population(tmp_path) -> None
             _metric({"other": 1}, "missing"),
         ],
     )
-    report = assess_outcomes(
-        str(tmp_path / "store"), selection, _spec(expected_count=3)
-    )
-    assert report.assessment_status == "incomplete"
-    assert report.count_check.status == "pass"
-    check = report.checks[0]
-    assert (check.pass_count, check.fail_count, check.unassessed_count) == (1, 1, 1)
-    assert check.evaluation_error_count == 0
-    assert check.evaluated_count == 2
-    assert check.coverage == 2 / 3
-    assert {item.checks[0].value for item in report.observations} == {
+    report = read_metric_observations(str(tmp_path / "store"), selection, [["score"]])
+    assert report.population_status == "available"
+    assert report.observation_count == 3
+    statuses = [item.measurements[0].status for item in report.observations]
+    assert statuses.count("valid") == 2
+    assert statuses.count("unassessed") == 1
+    assert {item.measurements[0].value for item in report.observations} == {
         0.80001,
         0.79999,
         None,
@@ -110,43 +79,38 @@ def test_assessment_uses_raw_precision_and_complete_population(tmp_path) -> None
 
 
 @pytest.mark.parametrize(
-    ("content", "path", "threshold", "verdict", "reason"),
+    ("content", "path", "status", "reason"),
     [
-        ({"score": 9007199254740993}, ["score"], 9007199254740992.0, "pass", None),
-        ({"nested": {"": 3}}, ["nested", ""], 3, "fail", None),
-        ({"score": True}, ["score"], 0, "unassessed", "non_numeric_value"),
-        ({"score": "1"}, ["score"], 0, "unassessed", "non_numeric_value"),
-        ({"score": None}, ["score"], 0, "unassessed", "null_value"),
-        ({"score": []}, ["score"], 0, "unassessed", "non_scalar_value"),
-        ({"score": {}}, ["score"], 0, "unassessed", "non_scalar_value"),
-        ({"score": 1}, ["score", "x"], 0, "unassessed", "non_object_path"),
-        ({"other": 1}, ["score"], 0, "unassessed", "missing_key"),
-        (b'{"score":NaN}', ["score"], 0, "unassessed", "nonfinite_value"),
-        (b'{"score":1e999}', ["score"], 0, "unassessed", "nonfinite_value"),
-        (b'{"score":2,"unused":NaN}', ["score"], 0, "pass", None),
+        ({"score": 9007199254740993}, ["score"], "valid", None),
+        ({"nested": {"": 3}}, ["nested", ""], "valid", None),
+        ({"score": True}, ["score"], "unassessed", "non_numeric_value"),
+        ({"score": "1"}, ["score"], "unassessed", "non_numeric_value"),
+        ({"score": None}, ["score"], "unassessed", "null_value"),
+        ({"score": []}, ["score"], "unassessed", "non_scalar_value"),
+        ({"score": {}}, ["score"], "unassessed", "non_scalar_value"),
+        ({"score": 1}, ["score", "x"], "unassessed", "non_object_path"),
+        ({"other": 1}, ["score"], "unassessed", "missing_key"),
+        (b'{"score":NaN}', ["score"], "unassessed", "nonfinite_value"),
+        (b'{"score":1e999}', ["score"], "unassessed", "nonfinite_value"),
+        (b'{"score":2,"unused":NaN}', ["score"], "valid", None),
         (
             b'{"score":1,"score":2}',
             ["score"],
-            0,
             "evaluation_error",
             "duplicate_object_key",
         ),
-        (b'{"score":', ["score"], 0, "evaluation_error", "invalid_json"),
-        (b'{"score":"\xff"}', ["score"], 0, "evaluation_error", "invalid_utf8"),
-        (b"[1,2]", ["score"], 0, "evaluation_error", "non_object_root"),
+        (b'{"score":', ["score"], "evaluation_error", "invalid_json"),
+        (b'{"score":"\xff"}', ["score"], "evaluation_error", "invalid_utf8"),
+        (b"[1,2]", ["score"], "evaluation_error", "non_object_root"),
     ],
 )
 def test_measurements_preserve_numeric_and_invalid_evidence(
-    tmp_path, content, path, threshold, verdict, reason
+    tmp_path, content, path, status, reason
 ) -> None:
     selection = append_metric_attempt(tmp_path / "store", [_metric(content)])
-    report = assess_outcomes(
-        str(tmp_path / "store"),
-        selection,
-        _spec(threshold=threshold, operator="gt", path=path),
-    )
-    result = report.observations[0].checks[0]
-    assert (result.status, result.reason) == (verdict, reason)
+    report = read_metric_observations(str(tmp_path / "store"), selection, [path])
+    result = report.observations[0].measurements[0]
+    assert (result.status, result.reason) == (status, reason)
     serialized = report.model_dump_json()
     json.loads(serialized, parse_constant=lambda value: pytest.fail(value))
     if isinstance(content, dict) and content.get("score") == 9007199254740993:
@@ -175,52 +139,38 @@ def test_unavailable_attempts_do_not_validate_cleared_or_dynamic_roles(
             "Unavailable attempts must not scan membership"
         ),
     )
-    report = assess_outcomes(
-        str(tmp_path / "store"), selection, _spec(expected_count=0)
-    )
+    report = read_metric_observations(str(tmp_path / "store"), selection, [["score"]])
     assert report.population_status == "unavailable"
     assert report.role_validation == role_validation
     assert report.observation_count is None
-    assert report.checks[0].evaluated_count is None
-    assert report.count_check.status == "unassessed"
-    assert report.assessment_status == "unassessed"
-    assert report.execution_status.value == status
+    assert report.observations == []
+    assert report.selection.execution_status.value == status
 
 
-def test_partial_assessment_preserves_execution_state(tmp_path) -> None:
+def test_partial_observations_preserve_execution_state(tmp_path) -> None:
     selection = append_metric_attempt(
         tmp_path / "store", [_metric({"score": 1})], status="partial"
     )
-    report = assess_outcomes(str(tmp_path / "store"), selection, _spec())
-    assert report.assessment_status == "pass"
-    assert report.execution_status is StepStatus.PARTIAL
+    report = read_metric_observations(str(tmp_path / "store"), selection, [["score"]])
+    assert report.population_status == "available"
+    assert report.selection.execution_status is StepStatus.PARTIAL
     assert report.observation_count == 1
 
 
-@pytest.mark.parametrize("expected", [None, 0, 3])
-def test_empty_population_never_passes_overall(tmp_path, expected) -> None:
+def test_empty_population_returns_zero_observations(tmp_path) -> None:
     selection = append_metric_attempt(tmp_path / "store", [])
-    report = assess_outcomes(
-        str(tmp_path / "store"),
-        selection,
-        AssessmentSpec(label="empty", expected_count=expected),
-    )
+    report = read_metric_observations(str(tmp_path / "store"), selection, [["score"]])
+    assert report.population_status == "available"
     assert report.observation_count == 0
-    assert report.assessment_status == "unassessed"
-    assert report.reason == ("no_criteria" if expected is None else "empty_population")
-    if expected is not None:
-        assert report.count_check.status == ("pass" if expected == 0 else "fail")
+    assert report.observations == []
 
 
-def test_count_only_does_not_judge_malformed_content(tmp_path) -> None:
+def test_empty_projection_does_not_decode_malformed_content(tmp_path) -> None:
     selection = append_metric_attempt(tmp_path / "store", [_metric(b"bad-json")])
-    report = assess_outcomes(
-        str(tmp_path / "store"),
-        selection,
-        AssessmentSpec(label="count", expected_count=1),
-    )
-    assert report.assessment_status == "pass"
-    assert report.checks == []
+    report = read_metric_observations(str(tmp_path / "store"), selection, [])
+    assert report.population_status == "available"
+    assert report.observation_count == 1
+    assert report.observations[0].measurements == []
 
 
 def test_current_retry_does_not_fall_back_to_success(tmp_path) -> None:
@@ -228,15 +178,11 @@ def test_current_retry_does_not_fall_back_to_success(tmp_path) -> None:
     old = append_metric_attempt(root, [_metric({"score": 1})])
     latest = append_metric_attempt(root, [], status="failed")
     current = old.model_copy(update={"step_run_id": None})
-    assert (
-        assess_outcomes(str(root), current, _spec()).selection.step_run_id
-        == latest.step_run_id
-    )
-    assert (
-        assess_outcomes(str(root), current, _spec()).population_status == "unavailable"
-    )
-    historical = assess_outcomes(str(root), old, _spec())
-    assert historical.assessment_status == "pass"
+    current_obs = read_metric_observations(str(root), current, [["score"]])
+    assert current_obs.selection.step_run_id == latest.step_run_id
+    assert current_obs.population_status == "unavailable"
+    historical = read_metric_observations(str(root), old, [["score"]])
+    assert historical.population_status == "available"
     assert historical.selection.step_run_id == old.step_run_id
 
 
@@ -253,23 +199,13 @@ def test_repeated_names_select_highest_current_position_or_explicit_attempt(
     observed = read_metric_observations(root_path, named, [["score"]])
     assert observed.selection.step_run_id == high.step_run_id
     assert observed.observations[0].measurements[0].value == 0.5
-    assessed = assess_outcomes(root_path, named, _spec())
-    assert assessed.selection.step_run_id == high.step_run_id
-    assert assessed.assessment_status == "fail"
-    inspection = inspect_evidence(
-        "assess_outcomes",
-        {**named.model_dump(mode="json"), "spec": _spec().model_dump(mode="json")},
-        delta_root=root_path,
-    ).model_dump()
-    assert inspection["selection"]["step_run_id"] == high.step_run_id
-    assert inspection["assessment_status"] == "fail"
-    explicit = assess_outcomes(root_path, positioned, _spec())
+    explicit = read_metric_observations(root_path, positioned, [["score"]])
     assert explicit.selection.step_run_id == low.step_run_id
-    assert explicit.assessment_status == "pass"
+    assert explicit.observations[0].measurements[0].value == 1
 
     for status in ("pending", "failed"):
         latest = append_metric_attempt(root, [], step_number=5, status=status)
-        current = assess_outcomes(root_path, named, _spec())
+        current = read_metric_observations(root_path, named, [["score"]])
         assert current.selection.step_run_id == latest.step_run_id
         assert current.selection.execution_status.value == status
         assert current.population_status == "unavailable"
@@ -280,12 +216,12 @@ def test_repeated_names_select_highest_current_position_or_explicit_attempt(
         root, [], step_number=5, step_name="renamed", status="pending"
     )
     assert (
-        assess_outcomes(root_path, named, _spec()).selection.step_run_id
+        read_metric_observations(root_path, named, [["score"]]).selection.step_run_id
         == low.step_run_id
     )
-    historical = assess_outcomes(root_path, high, _spec())
+    historical = read_metric_observations(root_path, high, [["score"]])
     assert historical.selection.step_run_id == high.step_run_id
-    assert historical.observations[0].checks[0].value == 0.5
+    assert historical.observations[0].measurements[0].value == 0.5
     for selector in (
         {"step_number": 2},
         {"pipeline_run_id": "another"},
@@ -293,7 +229,7 @@ def test_repeated_names_select_highest_current_position_or_explicit_attempt(
     ):
         mismatch = high.model_copy(update=selector)
         with pytest.raises(OutcomeSelectionError, match="No attempt"):
-            assess_outcomes(root_path, mismatch, _spec())
+            read_metric_observations(root_path, mismatch, [["score"]])
 
 
 def test_named_metric_selection_does_not_search_older_positions_for_a_role(
@@ -319,7 +255,7 @@ def test_cached_membership_keeps_current_and_origin_distinct(tmp_path) -> None:
         step_number=5,
         reuse_execution_ids=[metric_execution(root, source)],
     )
-    report = assess_outcomes(str(root), current, _spec())
+    report = read_metric_observations(str(root), current, [["score"]])
     assert report.selection.disposition.value == "cache_hit"
     assert report.observation_count == 1
     row = report.observations[0]
@@ -343,17 +279,16 @@ def test_repeated_output_edges_count_one_artifact_membership(tmp_path) -> None:
     root = tmp_path / "store"
     metric = _metric({"score": 1})
     selection = append_metric_attempt(root, [metric, metric])
-    report = assess_outcomes(str(root), selection, _spec(expected_count=1))
+    report = read_metric_observations(str(root), selection, [["score"]])
     assert report.observation_count == 1
     assert report.counting_basis == "unique_attempt_role_artifact"
-    assert report.count_check.status == "pass"
 
 
 def test_diagnostic_attempt_is_excluded(tmp_path) -> None:
     root = tmp_path / "store"
     selection = append_metric_attempt(root, [], status="running", replay_of="a" * 32)
     with pytest.raises(OutcomeSelectionError, match="Diagnostic"):
-        assess_outcomes(str(root), selection, _spec())
+        read_metric_observations(str(root), selection, [["score"]])
 
 
 @pytest.mark.parametrize("declared_type", ["csv", "any"])
@@ -420,7 +355,7 @@ def test_persisted_artifact_inconsistency_is_not_a_quality_verdict(
     }
     _rewrite_metrics(root, transforms[mutation])
     with pytest.raises((ArtifactIntegrityError, StoreIntegrityError)):
-        assess_outcomes(str(root), selection, _spec())
+        read_metric_observations(str(root), selection, [["score"]])
 
 
 @pytest.mark.parametrize("value", ["\ud800", {"nested": ["\udfff"]}, {"\ud800": 1}])
@@ -439,31 +374,7 @@ def test_unencodable_selected_metadata_is_explicitly_invalid(tmp_path, value) ->
     assert artifact.metadata["case"] == value
 
 
-@pytest.mark.parametrize(
-    "change",
-    [
-        {"threshold": True},
-        {"threshold": "0.8"},
-        {"threshold": float("inf")},
-        {"threshold": float("nan")},
-        {"metric_path": []},
-        {"metric_path": ["x"] * 17},
-        {"check_id": "é" * 33},
-        {"metric_path": ["é" * 129]},
-    ],
-)
-def test_criteria_reject_lossy_or_unbounded_inputs(change) -> None:
-    data = {
-        "check_id": "score",
-        "metric_path": ["score"],
-        "operator": "ge",
-        "threshold": 0.8,
-    }
-    with pytest.raises(ValidationError):
-        AssessmentCheck(**{**data, **change})
-
-
-def test_invalid_specs_and_projection_fail_before_io(monkeypatch) -> None:
+def test_invalid_projection_fails_before_io(monkeypatch) -> None:
     monkeypatch.setattr(
         "artisan.storage.io.retained_store.open_configured_store",
         lambda *args, **kwargs: pytest.fail("I/O"),
@@ -471,34 +382,17 @@ def test_invalid_specs_and_projection_fail_before_io(monkeypatch) -> None:
     selection = OutcomeSelection(
         pipeline_run_id="run", step_name="score", role="metrics"
     )
-    broken = _spec().model_copy(update={"expected_count": True})
-    with pytest.raises(AssessmentSpecError):
-        assess_outcomes("unused", selection, broken)
     with pytest.raises(OutcomeSelectionError):
         read_metric_observations("unused", selection, [[f"k{i}"] for i in range(41)])
     for invalid in (False, "", {}, ()):
         with pytest.raises(OutcomeSelectionError):
             read_metric_observations("unused", selection, [], metadata_keys=invalid)
-    with pytest.raises(ValidationError):
-        AssessmentSpec(
-            label="too large",
-            checks=[
-                AssessmentCheck(
-                    check_id=str(i),
-                    metric_path=["x" * 256] * 16,
-                    operator="eq",
-                    threshold=0,
-                )
-                for i in range(20)
-            ],
-        )
-    with pytest.raises(ValidationError):
-        AssessmentSpec(label="duplicate", checks=[_spec().checks[0]] * 2)
-    with pytest.raises(ValidationError):
-        AssessmentSpec(label="bad version", schema_version=True)
+    for bad_path in ([], ["x"] * 17, ["é" * 129]):
+        with pytest.raises(OutcomeSelectionError):
+            read_metric_observations("unused", selection, [bad_path])
 
 
-def test_evidence_identity_binds_projection_but_not_check_criteria(tmp_path) -> None:
+def test_evidence_identity_binds_projection(tmp_path) -> None:
     root = tmp_path / "store"
     selection = append_metric_attempt(
         root, [_metric({"score": 1}, metadata={"case": "a"})]
@@ -510,10 +404,6 @@ def test_evidence_identity_binds_projection_but_not_check_criteria(tmp_path) -> 
     )
     assert first.evidence_id == reordered.evidence_id
     assert first.evidence_id != metadata.evidence_id
-    one = assess_outcomes(str(root), selection, _spec(threshold=0))
-    two = assess_outcomes(str(root), selection, _spec(threshold=2))
-    assert one.evidence_id == two.evidence_id
-    assert one.spec_id != two.spec_id
 
 
 def test_unknown_cancellation_is_not_cancelled_and_changes_evidence(tmp_path) -> None:

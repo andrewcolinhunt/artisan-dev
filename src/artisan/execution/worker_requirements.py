@@ -7,13 +7,13 @@ import json
 import os
 import sys
 import sysconfig
+import tomllib
 from collections.abc import Iterator, Mapping, Sequence
 from importlib.resources.abc import Traversable
 from pathlib import Path
 from types import ModuleType
 from typing import cast, get_args
 
-import tomli
 from packaging.utils import canonicalize_name
 from pydantic import BaseModel
 
@@ -255,7 +255,7 @@ def _declared_overlay_sources(
         if not pyproject.is_file():
             msg = f"Overlay package requires a pyproject.toml: {overlay_dir}"
             raise ValueError(msg)
-        document = tomli.loads(pyproject.read_bytes().decode("utf-8"))
+        document = tomllib.loads(pyproject.read_bytes().decode("utf-8"))
         project = document.get("project", {})
         raw_name = project.get("name") if isinstance(project, dict) else None
         if not isinstance(raw_name, str) or not raw_name:

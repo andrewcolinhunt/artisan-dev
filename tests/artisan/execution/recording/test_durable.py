@@ -114,7 +114,6 @@ def test_error_envelope_preserves_machine_fields_under_secret_collisions():
         "error_type": "io",
         "code": "io",
         "message": "message",
-        "recovery_hint": "RETRY_LATER",
         "cause": {"type": "RuntimeError", "message": "message"},
     }
     clean = sanitize_error_envelope(recorder, original)
